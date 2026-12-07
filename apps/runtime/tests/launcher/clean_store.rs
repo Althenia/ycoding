@@ -40,7 +40,7 @@ async fn assert_no_sessions(client: &mut Client) {
     assert!(listed.data.data.items.is_empty());
 }
 
-#[tokio::test]
+#[compio::test]
 async fn startup_reports_readiness_and_recovery_durations_at_info() {
     let directory = Directory::new();
     let (runtime, client) = open(&directory).await;
@@ -86,7 +86,7 @@ async fn startup_reports_readiness_and_recovery_durations_at_info() {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn ready_runtime_serves_session_inventory_before_optional_maintenance() {
     let directory = Directory::new();
     let (runtime, mut client) = open(&directory).await;
@@ -115,7 +115,7 @@ async fn ready_runtime_serves_session_inventory_before_optional_maintenance() {
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn legacy_startup_fills_missing_canonical_prompts_without_replacing_customizations() {
     use ycoding_core::ycoding_store::{backup, project, session::SessionTable};
 
@@ -384,7 +384,7 @@ fn native_identity(target: &Path) -> [u8; 16] {
     identity
 }
 
-#[tokio::test]
+#[compio::test]
 async fn stable_first_run_keeps_bun_transcripts_and_sidecars_untouched() {
     let directory = Directory::new();
     let source = directory.0.join("data/ycoding/ycoding.db");
@@ -413,7 +413,7 @@ async fn stable_first_run_keeps_bun_transcripts_and_sidecars_untouched() {
     close_bun(bun);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn existing_empty_native_store_ignores_bun_data_added_after_startup() {
     let directory = Directory::new();
     let (runtime, mut client) = open(&directory).await;
@@ -435,7 +435,7 @@ async fn existing_empty_native_store_ignores_bun_data_added_after_startup() {
     close_bun(bun);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn stale_bun_import_staging_is_left_untouched() {
     let directory = Directory::new();
     let target = directory.0.join("data/ycoding/core.redb");

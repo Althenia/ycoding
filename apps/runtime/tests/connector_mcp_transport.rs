@@ -3,6 +3,7 @@ mod remote_derived_support;
 mod support;
 
 use connector_support::{Command, Opening, Relay, WAIT};
+use maitake_sync::{Semaphore, WaitQueue};
 use prost::Message;
 use remote_derived_support::{Access, Fixture, Saved, world};
 use std::{
@@ -13,7 +14,6 @@ use std::{
     },
 };
 use support::{operation, session_scope, text};
-use tokio::sync::{Notify, Semaphore};
 use ycoding_core::{
     event_feed::Data,
     remote::Device,
@@ -40,7 +40,7 @@ static NEXT: AtomicUsize = AtomicUsize::new(0);
 struct Calls {
     root: String,
     started: Mutex<Vec<String>>,
-    entered: Notify,
+    entered: WaitQueue,
     block: AtomicBool,
     gate: Semaphore,
 }
@@ -51,9 +51,9 @@ impl Calls {
     }
 
     async fn wait_started(&self, count: usize) {
-        tokio::time::timeout(WAIT, async {
+        ycoding_core::exec::timeout(WAIT, async {
             while self.started.lock().unwrap().len() < count {
-                self.entered.notified().await;
+                let _ = self.entered.wait().await;
             }
         })
         .await
@@ -74,9 +74,9 @@ fn dispatcher(calls: Arc<Calls>) -> Dispatcher {
                         panic!("Session-scoped interrupt");
                     };
                     calls.started.lock().unwrap().push(id.clone());
-                    calls.entered.notify_one();
+                    calls.entered.wake();
                     if id == calls.root && calls.block.load(Ordering::Acquire) {
-                        calls.gate.acquire().await.unwrap().forget();
+                        calls.gate.acquire(1).await.unwrap().forget();
                     }
                     Ok(v5::SessionInterruptResult { data: v5::Empty {} })
                 }
@@ -142,7 +142,7 @@ impl Harness {
         let calls = Arc::new(Calls {
             root: fixture.root.clone(),
             started: Mutex::new(Vec::new()),
-            entered: Notify::new(),
+            entered: WaitQueue::new(),
             block: AtomicBool::new(false),
             gate: Semaphore::new(0),
         });
@@ -169,7 +169,7 @@ impl Harness {
     }
 
     async fn ready(&mut self) {
-        tokio::time::timeout(
+        ycoding_core::exec::timeout(
             WAIT,
             self.control
                 .observe()
@@ -232,7 +232,7 @@ impl Harness {
 
     async fn settled(&mut self, id: &str) -> v5::result::Outcome {
         let generation = self.opening.generation;
-        let frame = tokio::time::timeout(WAIT, async {
+        let frame = ycoding_core::exec::timeout(WAIT, async {
             loop {
                 let seen = self.relay.frames.recv().await.unwrap();
                 if seen.generation != generation {
@@ -294,7 +294,7 @@ fn retired_relay_mcp_operations_have_no_descriptor_or_handler() {
     }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[compio::test]
 async fn a_stale_enabled_relay_mcp_state_is_never_advertised_or_rewritten() {
     let mut harness = Harness::with_historical_state(HISTORICAL_STATE).await;
     harness.ready().await;
@@ -323,7 +323,7 @@ async fn a_stale_enabled_relay_mcp_state_is_never_advertised_or_rewritten() {
     harness.close().await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[compio::test]
 async fn an_unsolicited_relay_mcp_acknowledgement_closes_the_connection_as_incompatible() {
     let mut harness = Harness::new().await;
     harness.ready().await;
@@ -336,7 +336,7 @@ async fn an_unsolicited_relay_mcp_acknowledgement_closes_the_connection_as_incom
         }))
         .await;
     harness.relay.closed(generation).await;
-    tokio::time::timeout(
+    ycoding_core::exec::timeout(
         WAIT,
         harness
             .control
@@ -351,7 +351,7 @@ async fn an_unsolicited_relay_mcp_acknowledgement_closes_the_connection_as_incom
     harness.close().await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[compio::test]
 async fn same_session_mutations_queue_while_reads_and_other_sessions_proceed() {
     let mut harness = Harness::new().await;
     harness.ready().await;
@@ -414,7 +414,7 @@ async fn next_quota(harness: &mut Harness, prefix: &str) -> String {
     String::from_utf16(&ycoding_protocol::decode_lossless(&quota.window_id, 64).unwrap()).unwrap()
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[compio::test]
 async fn quota_pace_alerts_forward_once_per_connection_and_settle_only_on_relay_result() {
     let mut harness = Harness::new().await;
     harness.ready().await;

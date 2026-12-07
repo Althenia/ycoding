@@ -1,10 +1,14 @@
-use futures_util::{SinkExt, StreamExt};
-use std::sync::Arc;
-use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
-    net::TcpListener,
+use compio::{
+    BufResult,
+    io::{AsyncRead, AsyncWriteExt},
+    net::{TcpListener, TcpStream},
 };
-use tokio_tungstenite::{accept_hdr_async, tungstenite::handshake::server};
+use compio_ws::{
+    accept_hdr_async,
+    tungstenite::{Message as WsMessage, handshake::server},
+};
+use futures_util::StreamExt;
+use std::sync::Arc;
 use ycoding_ai::{
     auth::Credential,
     llm::{Message, Model, Request},
@@ -13,11 +17,11 @@ use ycoding_ai::{
 };
 use ycoding_schema::parse_json;
 
-async fn read(socket: &mut tokio::net::TcpStream) -> (String, serde_json::Value) {
+async fn read(socket: &mut TcpStream) -> (String, serde_json::Value) {
     let mut bytes = Vec::new();
-    let mut chunk = [0; 1024];
     loop {
-        let count = socket.read(&mut chunk).await.unwrap();
+        let BufResult(res, chunk) = socket.read(Vec::with_capacity(1024)).await;
+        let count = res.unwrap();
         assert_ne!(count, 0);
         bytes.extend_from_slice(&chunk[..count]);
         if let Some(end) = bytes.windows(4).position(|window| window == b"\r\n\r\n") {
@@ -55,11 +59,15 @@ fn request(model: &Model, user: Option<&str>, cache: Option<&str>) -> Request {
     request
 }
 const COMPLETED: &str = "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"fixture-response\",\"status\":\"completed\",\"output\":[],\"usage\":{\"input_tokens\":1,\"output_tokens\":0,\"total_tokens\":1}}}\n\n";
-async fn reply(socket: &mut tokio::net::TcpStream, token: Option<&str>) {
+async fn reply(socket: &mut TcpStream, token: Option<&str>) {
     let header = token
         .map(|token| format!("x-codex-turn-state: {token}\r\n"))
         .unwrap_or_default();
-    socket.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\n{header}Connection: close\r\n\r\n{COMPLETED}", COMPLETED.len()).as_bytes()).await.unwrap();
+    socket
+        .write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\n{header}Connection: close\r\n\r\n{COMPLETED}", COMPLETED.len()))
+        .await
+        .0
+        .unwrap();
 }
 
 #[test]
@@ -124,12 +132,12 @@ fn codex_keeps_request_affinity_and_input_prefix_when_runtime_state_changes() {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn codex_http_affinity_remembers_first_state_per_user_cache_and_account() {
-    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+    compio::time::timeout(std::time::Duration::from_secs(10), async {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
-        let server = tokio::spawn(async move {
+        let server = compio::runtime::spawn(async move {
             let expected = [
                 None,
                 Some("first"),
@@ -223,7 +231,7 @@ async fn codex_http_affinity_remembers_first_state_per_user_cache_and_account() 
 
 #[test]
 fn codex_prefix_and_turn_state_follow_distinct_boundaries() {
-    use reqwest::header::HeaderMap;
+    use http::HeaderMap;
     use ycoding_ai::llm::{Part, ToolDefinition};
     use ycoding_schema::{JsonValue, stringify_json};
 
@@ -301,12 +309,12 @@ fn codex_prefix_and_turn_state_follow_distinct_boundaries() {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn codex_turn_state_token_and_fifo_capacity_are_bounded() {
-    tokio::time::timeout(std::time::Duration::from_secs(20), async {
+    compio::time::timeout(std::time::Duration::from_secs(20), async {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
-        let server = tokio::spawn(async move {
+        let server = compio::runtime::spawn(async move {
             for index in 0..518 {
                 let (mut socket, _) = listener.accept().await.unwrap();
                 let (headers, _) = read(&mut socket).await;
@@ -371,15 +379,19 @@ impl server::Callback for CodexHeaders {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn codex_http_errors_redact_bearer_account_and_new_turn_state() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
-    let server = tokio::spawn(async move {
+    let server = compio::runtime::spawn(async move {
         let (mut socket, _) = listener.accept().await.unwrap();
         read(&mut socket).await;
         let body = "fixture-token fixture-account fixture-state rejected";
-        socket.write_all(format!("HTTP/1.1 401 Unauthorized\r\nx-codex-turn-state: fixture-state\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await.unwrap();
+        socket
+            .write_all(format!("HTTP/1.1 401 Unauthorized\r\nx-codex-turn-state: fixture-state\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()))
+            .await
+            .0
+            .unwrap();
     });
     let mut model = selected(Some("fixture-account"), false, Arc::default());
     Arc::make_mut(&mut model.route).endpoint.base_url = format!("http://{address}");
@@ -394,12 +406,12 @@ async fn codex_http_errors_redact_bearer_account_and_new_turn_state() {
     }
     server.await.unwrap();
 }
-#[tokio::test]
+#[compio::test]
 async fn codex_websocket_uses_native_responses_frames_and_affinity_without_http_state() {
-    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+    compio::time::timeout(std::time::Duration::from_secs(5), async {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
-        let server = tokio::spawn(async move {
+        let server = compio::runtime::spawn(async move {
             let (socket, _) = listener.accept().await.unwrap();
             let mut socket = accept_hdr_async(socket, CodexHeaders).await.unwrap();
             let message = socket.next().await.unwrap().unwrap().into_text().unwrap();
@@ -407,7 +419,7 @@ async fn codex_websocket_uses_native_responses_frames_and_affinity_without_http_
             assert_eq!(body["type"], "response.create");
             assert!(body.get("stream").is_none());
             socket
-                .send(tokio_tungstenite::tungstenite::Message::Text(
+                .send(WsMessage::Text(
                     COMPLETED
                         .trim()
                         .strip_prefix("data: ")
@@ -430,12 +442,12 @@ async fn codex_websocket_uses_native_responses_frames_and_affinity_without_http_
     .unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn codex_http_error_response_does_not_pin_turn_state() {
-    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+    compio::time::timeout(std::time::Duration::from_secs(10), async {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
-        let server = tokio::spawn(async move {
+        let server = compio::runtime::spawn(async move {
             let mut captured = Vec::new();
             for (status, reason) in [
                 (429, "Too Many Requests"),
@@ -446,14 +458,12 @@ async fn codex_http_error_response_does_not_pin_turn_state() {
                 captured.push(headers);
                 let body = "transient failure";
                 socket
-                    .write_all(
-                        format!(
-                            "HTTP/1.1 {status} {reason}\r\nx-codex-turn-state: poison_error_token\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                            body.len()
-                        )
-                        .as_bytes(),
-                    )
+                    .write_all(format!(
+                        "HTTP/1.1 {status} {reason}\r\nx-codex-turn-state: poison_error_token\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    ))
                     .await
+                    .0
                     .unwrap();
 
                 let (mut socket, _) = listener.accept().await.unwrap();

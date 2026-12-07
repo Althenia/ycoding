@@ -175,7 +175,7 @@ struct Inner {
     model_services: ModelServicesFactory,
     creator: Option<Arc<dyn MemberCreator>>,
     senders: Mutex<BTreeMap<session::Id, session::Id>>,
-    creation_locks: Mutex<BTreeMap<session::Id, Weak<tokio::sync::Mutex<()>>>>,
+    creation_locks: Mutex<BTreeMap<session::Id, Weak<maitake_sync::Mutex<()>>>>,
 }
 
 impl Runtime {
@@ -195,6 +195,9 @@ impl Runtime {
     }
     pub fn coordination(&self) -> &Service {
         &self.0.coordination
+    }
+    pub fn client(&self) -> &ycoding_store::Client {
+        self.0.coordination.client()
     }
     pub fn creator(&self) -> Option<Arc<dyn MemberCreator>> {
         self.0.creator.clone()
@@ -898,7 +901,7 @@ impl Runtime {
             match locks.get(&input.id).and_then(Weak::upgrade) {
                 Some(lock) => lock,
                 None => {
-                    let lock = Arc::new(tokio::sync::Mutex::new(()));
+                    let lock = Arc::new(maitake_sync::Mutex::new(()));
                     locks.insert(input.id.clone(), Arc::downgrade(&lock));
                     lock
                 }

@@ -176,7 +176,7 @@ impl Prober for Probing {
         Box::pin(async move {
             let now = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
             self.widest.fetch_max(now, Ordering::SeqCst);
-            tokio::task::yield_now().await;
+            ycoding_core::exec::yield_now().await;
             self.in_flight.fetch_sub(1, Ordering::SeqCst);
             self.results
                 .lock()
@@ -450,7 +450,7 @@ fn completion(outcome: Outcome) -> Completion {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn disabled_mode_returns_the_current_version_and_runs_nothing() {
     let mut setup = Setup::new(single(vec![edit(Component::SystemPrompt, "p", "x")]));
     setup.settings.mode = Mode::Disabled;
@@ -470,7 +470,7 @@ async fn disabled_mode_returns_the_current_version_and_runs_nothing() {
     assert_eq!(rig.proposing.reflected.load(Ordering::SeqCst), 0);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn zero_budget_is_refused() {
     let mut setup = Setup::new(single(vec![]));
     setup.settings.max_tokens = 0;
@@ -481,7 +481,7 @@ async fn zero_budget_is_refused() {
     ));
 }
 
-#[tokio::test]
+#[compio::test]
 async fn adaptive_mode_skips_when_the_baseline_is_sufficient() {
     let mut setup = Setup::new(single(vec![edit(Component::SystemPrompt, "p", "x")]));
     setup.settings.mode = Mode::Adaptive;
@@ -530,7 +530,7 @@ async fn adaptive_mode_skips_when_the_baseline_is_sufficient() {
     assert_eq!(rig.proposing.reflected.load(Ordering::SeqCst), 0);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn adaptive_mode_adopts_a_probed_improvement_as_a_persisted_child_version() {
     let edits = vec![edit(
         Component::SystemPrompt,
@@ -602,7 +602,7 @@ async fn adaptive_mode_adopts_a_probed_improvement_as_a_persisted_child_version(
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn candidates_outside_the_ceiling_are_never_probed() {
     let mut setup = Setup::new(Box::new(|base| {
         vec![
@@ -655,7 +655,7 @@ async fn candidates_outside_the_ceiling_are_never_probed() {
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn proposals_beyond_the_step_count_are_truncated_before_probing() {
     let mut setup = Setup::new(Box::new(|base| {
         (0..3)
@@ -675,7 +675,7 @@ async fn proposals_beyond_the_step_count_are_truncated_before_probing() {
     assert_eq!(rig.probing.probed.lock().unwrap().len(), 2);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn only_authorized_edits_with_contrast_evidence_from_probed_candidates_are_kept() {
     struct Mixed(Proposing);
     impl Proposer for Mixed {
@@ -747,7 +747,7 @@ async fn only_authorized_edits_with_contrast_evidence_from_probed_candidates_are
     }));
 }
 
-#[tokio::test]
+#[compio::test]
 async fn only_completed_in_budget_probes_with_matching_ids_can_authorize_edits() {
     let attempts = [
         ("valid", "valid", Outcome::Completed, 10, 10, "completed"),
@@ -858,7 +858,7 @@ async fn only_completed_in_budget_probes_with_matching_ids_can_authorize_edits()
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn rejected_probe_costs_reduce_the_shared_budget_without_wrapping() {
     let limit = u64::MAX;
     for (id, tokens, latency) in [
@@ -912,7 +912,7 @@ async fn rejected_probe_costs_reduce_the_shared_budget_without_wrapping() {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn guardrails_can_be_added_but_never_replaced_or_removed() {
     let setup = Setup::new(Box::new(|base| {
         let add = edit(Component::Guardrails, "no-force-push", "Never force-push.");
@@ -948,7 +948,7 @@ async fn guardrails_can_be_added_but_never_replaced_or_removed() {
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn probes_run_concurrently_inside_the_token_budget() {
     for mode in [Mode::Parallel, Mode::Adaptive] {
         let mut setup = Setup::new(Box::new(|base| {
@@ -984,7 +984,7 @@ async fn probes_run_concurrently_inside_the_token_budget() {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_rival_publication_wins_and_the_session_keeps_its_baseline() {
     let rival_harness = Harness {
         items: [(
@@ -1018,7 +1018,7 @@ async fn a_rival_publication_wins_and_the_session_keeps_its_baseline() {
     assert_eq!(rig.engine.current().await.unwrap(), rival);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn sequential_mode_runs_one_probe_at_a_time_with_a_shared_run_budget() {
     let mut setup = Setup::new(Box::new(|base| {
         (base.edits.len()..base.edits.len() + 3)
@@ -1059,7 +1059,7 @@ async fn sequential_mode_runs_one_probe_at_a_time_with_a_shared_run_budget() {
     assert_eq!(prepared.probes.len(), 4);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn sequential_mode_builds_on_each_round_and_publishes_once() {
     let mut setup = Setup::new(Box::new(|base| {
         let edit = if base.parent.is_none() {
@@ -1099,7 +1099,7 @@ async fn sequential_mode_builds_on_each_round_and_publishes_once() {
     assert_eq!(adoptions, 1);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn adoption_requires_a_matched_probe_of_the_composed_revision() {
     let edit = edit(Component::SystemPrompt, "verify", "Run the focused check.");
     let genesis = rules::genesis();
@@ -1136,7 +1136,7 @@ async fn adoption_requires_a_matched_probe_of_the_composed_revision() {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn the_next_task_does_not_inherit_a_published_execution_harness() {
     let rig = Setup::new(Box::new({
         let calls = AtomicUsize::new(0);
@@ -1165,7 +1165,7 @@ async fn the_next_task_does_not_inherit_a_published_execution_harness() {
     assert_eq!(rig.engine.current().await.unwrap(), first.version);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn rollback_repoints_to_a_stored_version_and_rejects_unknown_ones() {
     let rig = Setup::new(single(vec![edit(Component::SystemPrompt, "p", "x")])).rig();
     let genesis = rules::genesis();
@@ -1191,7 +1191,7 @@ async fn rollback_repoints_to_a_stored_version_and_rejects_unknown_ones() {
     ));
 }
 
-#[tokio::test]
+#[compio::test]
 async fn reflection_records_only_supported_lessons_and_marks_guesses_as_assumed() {
     let mut observed = lesson();
     observed.id = "Linker Order!".into();
@@ -1275,7 +1275,7 @@ fn memory() -> Memory {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn experiences_write_to_the_current_store_and_recall_previous_evidence() {
     let current = memory();
     let previous = memory();
@@ -1302,7 +1302,7 @@ async fn experiences_write_to_the_current_store_and_recall_previous_evidence() {
     assert_eq!(old.recall(&asking, 5).await.unwrap(), [entry]);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn experiences_round_trip_through_the_okf_memory_store() {
     let memory = memory();
     let notes = MemoryExperiences::new(memory.service.clone(), Scope::Repository);
@@ -1350,7 +1350,7 @@ async fn experiences_round_trip_through_the_okf_memory_store() {
     assert!(notes.recall(&asking, 5).await.unwrap().is_empty());
 }
 
-#[tokio::test]
+#[compio::test]
 async fn the_version_store_refuses_stale_forged_and_malformed_publications() {
     let dir = Dir::new();
     let store = FileVersions::new(dir.0.join("store"));
@@ -1439,7 +1439,7 @@ fn guides(guidance: &[String]) -> bool {
         .any(|part| part.contains("### linker fails with undefined symbols"))
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_fabricated_citation_is_assumed_without_evidence_and_never_recalled_as_evidence() {
     let (memory, stored) = settle(&[FABRICATED, "session ses_old step 4"]).await;
     assert_eq!(stored.basis, Basis::Assumed);
@@ -1452,7 +1452,7 @@ async fn a_fabricated_citation_is_assumed_without_evidence_and_never_recalled_as
     assert!(!guides(&guidance), "{guidance:?}");
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_mixed_citation_keeps_only_the_valid_reference() {
     let real = settled();
     let (memory, stored) = settle(&[&real, FABRICATED, &real]).await;
@@ -1464,7 +1464,7 @@ async fn a_mixed_citation_keeps_only_the_valid_reference() {
     assert!(guides(&guidance), "{guidance:?}");
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_valid_citation_is_observed_with_exactly_that_reference_and_recalled() {
     let real = settled();
     let (memory, stored) = settle(&[&real]).await;
@@ -1476,7 +1476,7 @@ async fn a_valid_citation_is_observed_with_exactly_that_reference_and_recalled()
     assert!(guides(&guidance), "{guidance:?}");
 }
 
-#[tokio::test]
+#[compio::test]
 async fn reflection_never_writes_verification_into_the_okf_concept() {
     let real = settled();
     for cited in [vec![real.as_str()], vec![FABRICATED], vec![]] {
@@ -1495,7 +1495,7 @@ async fn reflection_never_writes_verification_into_the_okf_concept() {
 }
 
 #[cfg(target_os = "linux")]
-#[tokio::test]
+#[compio::test]
 async fn verified_canonical_proposal_waits_for_operator_without_mutation() {
     use ycoding_core::{harness::CANONICAL_AGENTS, resources::config::Roots};
     const BEFORE: &str = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";

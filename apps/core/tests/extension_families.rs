@@ -211,7 +211,7 @@ async fn start(
     .await
 }
 
-#[tokio::test]
+#[compio::test]
 async fn ordered_real_process_hooks_resources_context_and_subscription_consumers() {
     let fixture = ToolFixture::new();
     let registry = fixture.registry();
@@ -369,7 +369,7 @@ async fn ordered_real_process_hooks_resources_context_and_subscription_consumers
     fixture.cleanup();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn untrusted_domain_registrations_and_transforms_require_a_caller() {
     for (mode, registered, marker) in [("familyA", true, "A"), ("familyB", false, "B")] {
         let fixture = ToolFixture::new();
@@ -412,7 +412,7 @@ async fn untrusted_domain_registrations_and_transforms_require_a_caller() {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn callback_only_process_requires_caller_authority_without_domain_materialization() {
     let fixture = ToolFixture::new();
     let registry = fixture.registry();
@@ -543,7 +543,7 @@ async fn callback_only_process_requires_caller_authority_without_domain_material
     fixture.cleanup();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn family_grants_revision_fences_exit_and_subscription_deadlines() {
     for mode in [
         "family_bad_subscription",
@@ -580,7 +580,7 @@ async fn family_grants_revision_fences_exit_and_subscription_deadlines() {
             );
             assert!(updates.next().unwrap().is_none());
         }
-        tokio::time::timeout(Duration::from_secs(3), extension.closed())
+        ycoding_core::exec::timeout(Duration::from_secs(3), extension.closed())
             .await
             .unwrap();
         assert!(
@@ -596,7 +596,7 @@ async fn family_grants_revision_fences_exit_and_subscription_deadlines() {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn context_rejects_unowned_idless_duplicate_and_relabelled_messages() {
     for mode in [
         "family_context_idless",
@@ -635,7 +635,7 @@ async fn context_rejects_unowned_idless_duplicate_and_relabelled_messages() {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn subscription_quota_covers_queued_and_handed_deliveries() {
     let fixture = ToolFixture::new();
     let registry = fixture.registry();
@@ -652,7 +652,7 @@ async fn subscription_quota_covers_queued_and_handed_deliveries() {
         Err(Error::Capacity),
         "queued delivery ownership must already consume the quota"
     );
-    tokio::time::timeout(Duration::from_secs(3), extension.closed())
+    ycoding_core::exec::timeout(Duration::from_secs(3), extension.closed())
         .await
         .unwrap();
     assert_eq!(extension.publish(&event), Err(Error::Stopped));
@@ -670,7 +670,7 @@ async fn subscription_quota_covers_queued_and_handed_deliveries() {
     fixture.cleanup();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn after_hook_revalidates_structured_output_without_masking_tool_failure() {
     let fixture = ToolFixture::new();
     let registry = fixture.registry();
@@ -719,7 +719,7 @@ fn agent_updated() -> ycoding_schema::event::EphemeralPayload<ycoding_schema::ag
     .unwrap()
 }
 
-#[tokio::test]
+#[compio::test]
 async fn late_subscriptions_follow_grants_release_and_known_identities() {
     for (mode, delivered) in [
         ("family_unsubscribe", Some(0)),
@@ -740,7 +740,7 @@ async fn late_subscriptions_follow_grants_release_and_known_identities() {
                 assert_eq!(extension.publish(&agent_updated()), Ok(count), "{mode}");
             }
             None => {
-                tokio::time::timeout(Duration::from_secs(3), extension.closed())
+                ycoding_core::exec::timeout(Duration::from_secs(3), extension.closed())
                     .await
                     .unwrap();
                 assert!(registry.materialize(&[]).definitions.is_empty(), "{mode}");
@@ -756,7 +756,7 @@ async fn late_subscriptions_follow_grants_release_and_known_identities() {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn exited_generation_hooks_stop_running_for_later_calls() {
     let fixture = ToolFixture::new();
     let registry = fixture.registry();
@@ -764,7 +764,7 @@ async fn exited_generation_hooks_stop_running_for_later_calls() {
         .await
         .unwrap();
     stalled.publish(&agent_updated()).unwrap();
-    tokio::time::timeout(Duration::from_secs(3), stalled.closed())
+    ycoding_core::exec::timeout(Duration::from_secs(3), stalled.closed())
         .await
         .unwrap();
     let live = start(&fixture, "familyB", 1, &[], &registry).await.unwrap();
@@ -803,7 +803,7 @@ fn duplicate_family_scope_grants_are_rejected() {
     fixture.cleanup();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn all_tool_transforms_precede_context_hooks_in_host_order() {
     let fixture = ToolFixture::new();
     let registry = fixture.registry();
@@ -865,14 +865,14 @@ fn invalid_family_scope_is_rejected_before_launch() {
     fixture.cleanup();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn unsolicited_transform_results_close_and_revoke_the_generation() {
     let fixture = ToolFixture::new();
     let registry = fixture.registry();
     let extension = start(&fixture, "family_unsolicited", 0, &[], &registry)
         .await
         .unwrap();
-    tokio::time::timeout(Duration::from_secs(3), extension.closed())
+    ycoding_core::exec::timeout(Duration::from_secs(3), extension.closed())
         .await
         .unwrap();
     assert!(registry.materialize(&[]).definitions.is_empty());
@@ -881,7 +881,7 @@ async fn unsolicited_transform_results_close_and_revoke_the_generation() {
     fixture.cleanup();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn context_preserves_all_part_kinds_lossless_content_and_cache_metadata() {
     use ycoding_ai::{
         cache::Hint,
@@ -965,7 +965,7 @@ async fn context_preserves_all_part_kinds_lossless_content_and_cache_metadata() 
     fixture.cleanup();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn after_hooks_keep_output_and_visible_result_independent_and_bounded() {
     for mode in ["family_after_result_only", "family_after_output_only"] {
         let fixture = ToolFixture::new();
@@ -1014,7 +1014,7 @@ impl Write for Logs {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn failed_context_hook_logs_a_warning_with_identity_and_continues() {
     let logs = Logs::default();
     let writer = logs.clone();
@@ -1072,7 +1072,7 @@ async fn failed_context_hook_logs_a_warning_with_identity_and_continues() {
     assert!(!line.contains("secret-payload"), "{line}");
     assert_eq!(logged.matches("Session context hook failed").count(), 1);
 }
-#[tokio::test]
+#[compio::test]
 async fn stage_materialization_applies_only_the_requested_domain_without_emitting() {
     let fixture = ToolFixture::new();
     let registry = fixture.registry();

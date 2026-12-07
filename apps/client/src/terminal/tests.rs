@@ -1,7 +1,7 @@
 use super::*;
 use crate::tests::InspectHandshake;
-use tokio::net::TcpListener;
-use tokio_tungstenite::{accept_hdr_async, tungstenite::handshake::server::Request};
+use compio::net::TcpListener;
+use compio_ws::{accept_hdr_async, tungstenite::handshake::server::Request};
 
 fn control(value: Value) -> Message {
     let mut bytes = vec![0];
@@ -9,7 +9,7 @@ fn control(value: Value) -> Message {
     Message::Binary(bytes.into())
 }
 
-#[tokio::test]
+#[compio::test]
 async fn ticketed_attachment_replays_then_accepts_only_the_current_writer() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let origin = Url::parse(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
@@ -89,12 +89,12 @@ async fn ticketed_attachment_replays_then_accepts_only_the_current_writer() {
                     .await
                     .unwrap();
                 assert!(!matches!(
-                    socket.next().await,
-                    Some(Ok(Message::Binary(_) | Message::Text(_)))
+                    socket.read().await,
+                    Ok(Message::Binary(_) | Message::Text(_))
                 ));
             } else {
                 assert_eq!(
-                    socket.next().await.unwrap().unwrap().into_data().as_ref(),
+                    socket.read().await.unwrap().into_data().as_ref(),
                     b"accepted"
                 );
                 socket
@@ -187,8 +187,8 @@ async fn ticketed_attachment_replays_then_accepts_only_the_current_writer() {
                 .is_err()
         );
     };
-    tokio::time::timeout(TIMEOUT, async {
-        tokio::join!(server, client);
+    compio::time::timeout(TIMEOUT, async {
+        futures_util::join!(server, client);
     })
     .await
     .unwrap();

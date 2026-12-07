@@ -5,13 +5,14 @@ use std::{
     time::Duration,
 };
 
+use compio::{
+    buf::{BufResult, IntoInner as _, IoBuf as _},
+    io::{AsyncRead, AsyncReadExt as _, AsyncWriteAtExt as _},
+    process::Command,
+};
 use ring::{
     digest::{Context, SHA256},
     rand::{SecureRandom, SystemRandom},
-};
-use tokio::{
-    io::{AsyncRead, AsyncReadExt, AsyncWriteExt},
-    process::Command,
 };
 
 use super::ReleaseAssets;
@@ -111,12 +112,12 @@ fn checksum_entry(manifest: &str, asset: &str) -> Option<String> {
 }
 
 async fn receive(
-    reader: impl AsyncRead + Unpin,
+    reader: impl AsyncRead,
     destination: &Path,
     maximum: u64,
 ) -> Result<String, StageError> {
     let mut reader = reader.take(maximum + 1);
-    let mut file = tokio::fs::OpenOptions::new()
+    let mut file = compio::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .mode(0o600)
@@ -124,26 +125,30 @@ async fn receive(
         .await
         .map_err(|_| StageError::Staging)?;
     let mut digest = Context::new(&SHA256);
-    let mut buffer = [0; 32 * 1024];
+    let mut buffer = Vec::with_capacity(32 * 1024);
     let mut size = 0_u64;
     loop {
-        let count = reader
-            .read(&mut buffer)
-            .await
-            .map_err(|_| StageError::Download)?;
+        buffer.clear();
+        let BufResult(res, returned) = reader.read(buffer).await;
+        buffer = returned;
+        let count = res.map_err(|_| StageError::Download)?;
         if count == 0 {
             break;
         }
+        let offset = size;
         size += count as u64;
         if size > maximum {
             return Err(StageError::TooLarge);
         }
-        file.write_all(&buffer[..count])
-            .await
-            .map_err(|_| StageError::Staging)?;
         digest.update(&buffer[..count]);
+        let BufResult(res, returned) = file
+            .write_all_at(buffer.slice(..count), offset)
+            .await
+            .into_inner();
+        buffer = returned;
+        res.map_err(|_| StageError::Staging)?;
     }
-    file.flush().await.map_err(|_| StageError::Staging)?;
+    file.close().await.map_err(|_| StageError::Staging)?;
     Ok(digest_hex(digest.finish().as_ref()))
 }
 
@@ -156,23 +161,16 @@ async fn download(
     let mut child = download_command(url, maximum, timeout.as_secs())
         .spawn()
         .map_err(|_| StageError::Download)?;
+    let mut guard = crate::runtime::KillOnDrop::new(child.id());
     let stdout = child.stdout.take().ok_or(StageError::Download)?;
     let stderr = child.stderr.take().ok_or(StageError::Download)?;
-    tokio::time::timeout(timeout, async {
+    crate::runtime::timeout(timeout, async move {
         let digest = receive(stdout, destination, maximum).await?;
-        let mut status = Vec::new();
-        stderr
-            .take(4)
-            .read_to_end(&mut status)
-            .await
-            .map_err(|_| StageError::Download)?;
-        if !child
-            .wait()
-            .await
-            .map_err(|_| StageError::Download)?
-            .success()
-            || !matches!(status.as_slice(), [b'2', b'0'..=b'9', b'0'..=b'9'])
-        {
+        let BufResult(res, status) = stderr.take(4).read_to_end(Vec::new()).await;
+        res.map_err(|_| StageError::Download)?;
+        let exit = child.wait().await.map_err(|_| StageError::Download)?;
+        guard.disarm();
+        if !exit.success() || !matches!(status.as_slice(), [b'2', b'0'..=b'9', b'0'..=b'9']) {
             return Err(StageError::Download);
         }
         Ok(digest)
@@ -209,9 +207,11 @@ fn download_command(url: &str, maximum: u64, seconds: u64) -> Command {
         .arg("--")
         .arg(url)
         .stdin(Stdio::null())
+        .unwrap()
         .stdout(Stdio::piped())
+        .unwrap()
         .stderr(Stdio::piped())
-        .kill_on_drop(true);
+        .unwrap();
     command
 }
 
@@ -229,7 +229,7 @@ async fn prepare(
         CHECKSUM_TIMEOUT,
     )
     .await?;
-    let manifest = tokio::fs::read(&checksums)
+    let manifest = compio::fs::read(&checksums)
         .await
         .map_err(|_| StageError::Staging)?;
     let expected = checksum_entry(&String::from_utf8_lossy(&manifest), &release.archive_name)
@@ -280,7 +280,7 @@ mod tests {
         ).unwrap()
     }
 
-    #[tokio::test]
+    #[compio::test]
     async fn staging_only_retains_a_verified_archive_and_cleans_up_failures() {
         let root = fixture_directory();
         let installed = root.0.join("Desktop.app");
@@ -323,7 +323,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[compio::test]
     async fn production_entry_rejects_invalid_bundle_before_download() {
         assert!(matches!(
             stage(Path::new("not-a-bundle"), &assets()).await,
@@ -331,7 +331,7 @@ mod tests {
         ));
     }
 
-    #[tokio::test]
+    #[compio::test]
     async fn archive_receive_is_bounded_and_will_not_reopen_existing_file() {
         let root = fixture_directory();
         let file = root.0.join("archive");
@@ -350,7 +350,6 @@ mod tests {
         let release = assets();
         let command =
             download_command(&release.archive_url, MAX_ARCHIVE, ARCHIVE_TIMEOUT.as_secs());
-        let command = command.as_std();
         assert_eq!(command.get_program(), "/usr/bin/curl");
         let arguments = command.get_args().collect::<Vec<_>>();
         assert_eq!(

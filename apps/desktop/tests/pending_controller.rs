@@ -1,11 +1,11 @@
 mod workspace_support;
 
+use maitake_sync::WaitQueue;
 use serde_json::json;
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
 };
-use tokio::sync::Notify;
 use workspace_support::{Script, get, json_domain, operation, request_data, success};
 use ycoding_desktop::{
     Workspace, WorkspaceError,
@@ -27,10 +27,10 @@ fn permission(revision: u64) -> PendingAnswer {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn late_list_after_reconnection_never_sends_answer() {
-    let entered = Arc::new(Notify::new());
-    let finish = Arc::new(Notify::new());
+    let entered = Arc::new(WaitQueue::new());
+    let finish = Arc::new(WaitQueue::new());
     let client = Script::new({
         let (entered, finish) = (entered.clone(), finish.clone());
         move |request| {
@@ -40,8 +40,8 @@ async fn late_list_after_reconnection_never_sends_answer() {
                     operation(&request).diagnostic_name,
                     "session.permission.list"
                 );
-                entered.notify_one();
-                finish.notified().await;
+                entered.wake();
+                let _ = finish.wait().await;
                 Ok(success(
                     request,
                     json!({"data":[{"id":"per_exact","sessionID":"ses_selected","action":"read","resources":[]}]}),
@@ -51,15 +51,16 @@ async fn late_list_after_reconnection_never_sends_answer() {
     });
     let workspace = Workspace::default();
     workspace.connect(1, client.clone()).unwrap();
-    let answer = tokio::spawn({
+    let answer = compio::runtime::spawn({
         let workspace = workspace.clone();
         async move { workspace.answer(permission(1)).await }
     });
-    tokio::time::timeout(std::time::Duration::from_secs(2), entered.notified())
+    compio::time::timeout(std::time::Duration::from_secs(2), entered.wait())
         .await
+        .unwrap()
         .unwrap();
     workspace.connect(2, client.clone()).unwrap();
-    finish.notify_one();
+    finish.wake();
     assert!(matches!(
         answer.await.unwrap(),
         Err(WorkspaceError::NotSent(_))
@@ -71,10 +72,10 @@ async fn late_list_after_reconnection_never_sends_answer() {
     assert_eq!(client.calls().len(), 1);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn in_flight_permission_reply_is_not_confirmed_or_replayed() {
-    let entered = Arc::new(Notify::new());
-    let finish = Arc::new(Notify::new());
+    let entered = Arc::new(WaitQueue::new());
+    let finish = Arc::new(WaitQueue::new());
     let client = Script::new({
         let (entered, finish) = (entered.clone(), finish.clone());
         move |request| {
@@ -86,8 +87,8 @@ async fn in_flight_permission_reply_is_not_confirmed_or_replayed() {
                         json!({"data":[{"id":"per_exact","sessionID":"ses_selected","action":"read","resources":[]}]}),
                     ),
                     "session.permission.reply" => {
-                        entered.notify_one();
-                        finish.notified().await;
+                        entered.wake();
+                        let _ = finish.wait().await;
                         success(request, json!({"data":{}}))
                     }
                     operation => panic!("unexpected {operation}"),
@@ -97,19 +98,20 @@ async fn in_flight_permission_reply_is_not_confirmed_or_replayed() {
     });
     let workspace = Workspace::default();
     workspace.connect(1, client.clone()).unwrap();
-    let answer = tokio::spawn({
+    let answer = compio::runtime::spawn({
         let workspace = workspace.clone();
         async move { workspace.answer(permission(1)).await }
     });
-    tokio::time::timeout(std::time::Duration::from_secs(2), entered.notified())
+    compio::time::timeout(std::time::Duration::from_secs(2), entered.wait())
         .await
+        .unwrap()
         .unwrap();
     assert!(matches!(
         workspace.answer(permission(1)).await,
         Err(WorkspaceError::NotSent(_))
     ));
     workspace.connect(2, client.clone()).unwrap();
-    finish.notify_one();
+    finish.wake();
     assert!(matches!(
         answer.await.unwrap(),
         Err(WorkspaceError::NotConfirmed(_))
@@ -127,7 +129,7 @@ async fn in_flight_permission_reply_is_not_confirmed_or_replayed() {
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn form_reply_round_trips_literal_proto_key_and_cancel_refuses_settled_form() {
     let open = Arc::new(AtomicBool::new(true));
     let client = Script::new({
@@ -182,7 +184,7 @@ async fn form_reply_round_trips_literal_proto_key_and_cancel_refuses_settled_for
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn recovery_review_targets_listed_item_and_owning_session() {
     let client = Script::new(|request| {
         Box::pin(async move {
@@ -226,7 +228,7 @@ async fn recovery_review_targets_listed_item_and_owning_session() {
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn pending_preserves_always_patterns_sorts_oldest_first_and_omits_awaiting_input_cue() {
     let client = Script::new(|request| {
         Box::pin(async move {

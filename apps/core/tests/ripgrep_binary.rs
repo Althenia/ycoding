@@ -130,13 +130,13 @@ struct Standin {
     endpoint: String,
     requests: Arc<AtomicUsize>,
     urls: Mutex<Vec<String>>,
-    http: reqwest::Client,
+    http: cyper::Client,
 }
 
 struct HeldDownload {
     http: Arc<Standin>,
-    started: tokio::sync::Notify,
-    release: tokio::sync::Notify,
+    started: maitake_sync::WaitQueue,
+    release: maitake_sync::WaitQueue,
     attempts: AtomicUsize,
 }
 impl Download for HeldDownload {
@@ -146,8 +146,8 @@ impl Download for HeldDownload {
     ) -> Pin<Box<dyn Future<Output = Result<Vec<u8>, Error>> + Send + 'a>> {
         Box::pin(async move {
             self.attempts.fetch_add(1, Ordering::SeqCst);
-            self.started.notify_one();
-            self.release.notified().await;
+            self.started.wake();
+            let _ = self.release.wait().await;
             self.http.get(url).await
         })
     }
@@ -165,6 +165,9 @@ impl Download for Standin {
             let response = self
                 .http
                 .get(format!("{}{}", self.endpoint, parsed.path()))
+                .map_err(|e| Error {
+                    message: e.to_string(),
+                })?
                 .send()
                 .await
                 .map_err(|e| Error {
@@ -186,8 +189,11 @@ impl Download for Standin {
     }
 }
 
-async fn standin(bytes: Vec<u8>, status: u16) -> (Arc<Standin>, tokio::task::JoinHandle<()>) {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+async fn standin(
+    bytes: Vec<u8>,
+    status: u16,
+) -> (Arc<Standin>, ycoding_core::exec::TaskHandle<()>) {
+    let listener = compio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let endpoint = format!("http://{}", listener.local_addr().unwrap());
     let requests = Arc::new(AtomicUsize::new(0));
     let count = requests.clone();
@@ -206,17 +212,16 @@ async fn standin(bytes: Vec<u8>, status: u16) -> (Arc<Standin>, tokio::task::Joi
                 (axum::http::StatusCode::from_u16(status).unwrap(), bytes)
             }
         });
-    let task = tokio::spawn(async move {
-        axum::serve(listener, app).await.unwrap();
+    let task = ycoding_core::exec::spawn_local(async move {
+        cyper_axum::serve(listener, app).await.unwrap();
     });
     (
         Arc::new(Standin {
             endpoint,
             requests,
             urls: Mutex::new(Vec::new()),
-            http: reqwest::Client::builder()
+            http: ycoding_core::exec::http_client_builder()
                 .no_proxy()
-                .retry(reqwest::retry::never())
                 .build()
                 .unwrap(),
         }),
@@ -248,7 +253,7 @@ fn archive(key: &str, name: &str, bytes: &[u8]) -> Vec<u8> {
     tar.into_inner().unwrap().finish().unwrap()
 }
 
-#[tokio::test]
+#[compio::test]
 async fn acquisition_child() {
     let Ok(case) = std::env::var("YCODING_RG_CASE") else {
         return;
@@ -287,7 +292,7 @@ async fn acquisition_child() {
         "archive-error" => b"invalid archive".to_vec(),
         _ => archive(key, name, b"downloaded-binary"),
     };
-    let (http, server) = standin(bytes, if case == "http-error" { 503 } else { 200 }).await;
+    let (http, mut server) = standin(bytes, if case == "http-error" { 503 } else { 200 }).await;
     if case == "cache" {
         std::fs::write(&target, "cached").unwrap();
         #[cfg(unix)]
@@ -328,8 +333,8 @@ async fn acquisition_child() {
         "cancel" => {
             let held = Arc::new(HeldDownload {
                 http: http.clone(),
-                started: tokio::sync::Notify::new(),
-                release: tokio::sync::Notify::new(),
+                started: maitake_sync::WaitQueue::new(),
+                release: maitake_sync::WaitQueue::new(),
                 attempts: AtomicUsize::new(0),
             });
             let service = Arc::new(Service::with_download(
@@ -338,17 +343,17 @@ async fn acquisition_child() {
                 held.clone(),
             ));
             let first = service.clone();
-            let first = tokio::spawn(async move { first.filepath().await });
-            held.started.notified().await;
+            let mut first = ycoding_core::exec::spawn(async move { first.filepath().await });
+            let _ = held.started.wait().await;
             first.abort();
             assert!(first.await.unwrap_err().is_cancelled());
-            held.release.notify_one();
+            held.release.wake();
             assert_eq!(service.filepath().await.unwrap(), target);
             assert_eq!(held.attempts.load(Ordering::SeqCst), 1);
             assert_eq!(http.requests.load(Ordering::SeqCst), 1);
         }
         "tar" | "zip" => {
-            let mut callers = tokio::task::JoinSet::new();
+            let mut callers = ycoding_core::exec::JoinSet::new();
             for _ in 0..16 {
                 let service = service.clone();
                 callers.spawn(async move { service.filepath().await });
@@ -388,7 +393,7 @@ async fn acquisition_child() {
             assert_eq!(http.requests.load(Ordering::SeqCst), 0);
         }
         "empty" | "http-error" => {
-            let mut callers = tokio::task::JoinSet::new();
+            let mut callers = ycoding_core::exec::JoinSet::new();
             for _ in 0..16 {
                 let service = service.clone();
                 callers.spawn(async move { service.filepath().await.unwrap_err() });
@@ -422,7 +427,10 @@ async fn acquisition_child() {
                     endpoint: "http://127.0.0.1:0".into(),
                     requests: http.requests.clone(),
                     urls: Mutex::new(Vec::new()),
-                    http: reqwest::Client::builder().no_proxy().build().unwrap(),
+                    http: ycoding_core::exec::http_client_builder()
+                        .no_proxy()
+                        .build()
+                        .unwrap(),
                 }),
             );
             let error = offline.filepath().await.unwrap_err();
@@ -445,7 +453,8 @@ async fn acquisition_child() {
                 } else {
                     "rg"
                 };
-                let (missing, task) = standin(archive(key, "README.md", b"no binary"), 200).await;
+                let (missing, mut task) =
+                    standin(archive(key, "README.md", b"no binary"), 200).await;
                 let missing_bin = bin.join(key);
                 let missing = Service::with_download(missing_bin.clone(), key.into(), missing);
                 let error = missing.filepath().await.unwrap_err();
@@ -479,7 +488,7 @@ async fn acquisition_child() {
     assert!(server.await.unwrap_err().is_cancelled());
 }
 
-#[tokio::test]
+#[compio::test]
 async fn system_path_child() {
     let Some(system) = std::env::var_os("YCODING_RG_SYSTEM") else {
         return;
@@ -492,7 +501,7 @@ async fn system_path_child() {
     assert_eq!(service.filepath().await.unwrap(), expected);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn windows_path_child() {
     let Some(bin) = std::env::var_os("YCODING_RG_BIN") else {
         return;
@@ -504,7 +513,10 @@ async fn windows_path_child() {
         endpoint: "http://127.0.0.1:0".into(),
         requests: Arc::new(AtomicUsize::new(0)),
         urls: Mutex::new(Vec::new()),
-        http: reqwest::Client::builder().no_proxy().build().unwrap(),
+        http: ycoding_core::exec::http_client_builder()
+            .no_proxy()
+            .build()
+            .unwrap(),
     });
     let service = Service::with_download(bin.into(), "x64-win32".into(), http);
     assert_eq!(

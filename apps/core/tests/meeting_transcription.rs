@@ -1,12 +1,12 @@
 #![cfg(unix)]
 
+use see::sync as watch;
 use serde_json::{Value, json};
 use std::future::Future;
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
-use tokio::sync::watch;
 use ycoding_core::meeting::config::TranscriptionConfig;
 use ycoding_core::meeting::pcm::{AudioChunk, AudioSource};
 use ycoding_core::meeting::transcription::{
@@ -152,7 +152,7 @@ impl Drop for Scratch {
 }
 
 async fn timed<T>(future: impl Future<Output = T>) -> T {
-    tokio::time::timeout(Duration::from_secs(30), future)
+    ycoding_core::exec::timeout(Duration::from_secs(30), future)
         .await
         .expect("test exceeded its hard timeout")
 }
@@ -169,7 +169,7 @@ async fn reaped(pid: i32) -> bool {
         if gone(pid) {
             return true;
         }
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        ycoding_core::exec::sleep(Duration::from_millis(50)).await;
     }
     false
 }
@@ -202,7 +202,7 @@ async fn ready(
     (provider, config)
 }
 
-#[tokio::test]
+#[compio::test]
 async fn starts_python_with_the_exact_embedded_worker_source_and_an_isolated_model_cache() {
     timed(async {
         let scratch = Scratch::new();
@@ -220,7 +220,7 @@ async fn starts_python_with_the_exact_embedded_worker_source_and_an_isolated_mod
     .await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn initialize_transcribe_health_and_dispose_follow_the_worker_protocol() {
     timed(async {
         let scratch = Scratch::new();
@@ -290,7 +290,7 @@ async fn initialize_transcribe_health_and_dispose_follow_the_worker_protocol() {
     .await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn provider_configuration_changes_require_a_new_provider() {
     timed(async {
         let scratch = Scratch::new();
@@ -307,7 +307,7 @@ async fn provider_configuration_changes_require_a_new_provider() {
     .await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_missing_local_model_is_reported_and_never_downloaded_implicitly() {
     timed(async {
         let scratch = Scratch::new();
@@ -329,7 +329,7 @@ async fn a_missing_local_model_is_reported_and_never_downloaded_implicitly() {
     .await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn model_installation_requires_explicit_authorization_before_any_worker_starts() {
     timed(async {
         let scratch = Scratch::new();
@@ -371,7 +371,7 @@ async fn model_installation_requires_explicit_authorization_before_any_worker_st
     .await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn model_inventory_reports_local_availability_for_every_registered_model_and_reaps_the_worker()
  {
     timed(async {
@@ -394,7 +394,7 @@ async fn model_inventory_reports_local_availability_for_every_registered_model_a
     .await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn correlated_worker_failures_are_sanitized_and_bounded() {
     timed(async {
         let scratch = Scratch::new();
@@ -420,7 +420,7 @@ async fn correlated_worker_failures_are_sanitized_and_bounded() {
     .await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_crash_adds_only_recent_stderr_and_marks_health_unavailable() {
     timed(async {
         let scratch = Scratch::new();
@@ -455,7 +455,7 @@ async fn a_crash_adds_only_recent_stderr_and_marks_health_unavailable() {
     .await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn an_unresponsive_worker_times_out_within_its_bound_and_is_reaped() {
     timed(async {
         let scratch = Scratch::new();
@@ -472,7 +472,7 @@ async fn an_unresponsive_worker_times_out_within_its_bound_and_is_reaped() {
     .await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_missing_worker_executable_is_a_visible_start_failure_without_child_state() {
     timed(async {
         let config = TranscriptionConfig::parse(
@@ -489,7 +489,7 @@ async fn a_missing_worker_executable_is_a_visible_start_failure_without_child_st
     .await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn oversized_audio_and_hints_are_rejected_instead_of_dropped() {
     timed(async {
         let scratch = Scratch::new();
@@ -595,7 +595,7 @@ async fn oversized_audio_and_hints_are_rejected_instead_of_dropped() {
     .await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn cancelling_an_active_request_stops_the_worker_and_reports_cancellation() {
     timed(async {
         let scratch = Scratch::new();
@@ -610,10 +610,10 @@ async fn cancelling_an_active_request_stops_the_worker_and_reports_cancellation(
             },
         );
         let cancelled = async {
-            tokio::time::sleep(Duration::from_millis(300)).await;
+            ycoding_core::exec::sleep(Duration::from_millis(300)).await;
             cancel.send(true).unwrap();
         };
-        let (result, ()) = tokio::join!(pending, cancelled);
+        let (result, ()) = futures_util::join!(pending, cancelled);
         assert_eq!(result.unwrap_err().kind, ErrorKind::Cancelled);
         let health = provider.health_check().await.unwrap();
         assert!(!health.healthy && !health.initialized);
@@ -638,7 +638,7 @@ async fn cancelling_an_active_request_stops_the_worker_and_reports_cancellation(
     .await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn invalid_or_oversized_worker_output_fails_visibly_and_kills_the_worker() {
     timed(async {
         for (mode, expected) in [
@@ -660,7 +660,7 @@ async fn invalid_or_oversized_worker_output_fails_visibly_and_kills_the_worker()
     .await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn disposal_escalates_to_kill_for_a_worker_that_ignores_termination() {
     timed(async {
         let scratch = Scratch::new();

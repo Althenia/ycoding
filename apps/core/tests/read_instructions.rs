@@ -18,7 +18,7 @@ use ycoding_store::session::{Message, MessageTable, Sequence, SequenceTable};
 mod support;
 include!("tool_fixture.rs");
 
-#[tokio::test]
+#[compio::test]
 async fn capabilities_filter_global_upward_and_nested_agents_paths() {
     use ycoding_core::{
         resources::instruction_discovery,
@@ -186,14 +186,14 @@ fn synthetics(store: &ycoding_store::Store) -> Vec<session_message::Synthetic> {
         .collect()
 }
 
-#[tokio::test]
+#[compio::test]
 async fn overlapping_concurrent_loads_publish_each_path_once_in_input_order() {
     let (store, root, config) = setup(None);
     fs::write(root.path().join("first.md"), "one").unwrap();
     fs::write(root.path().join("second.md"), "two").unwrap();
     let service = Arc::new(loader(&store, root.path(), config));
     let session_id = id();
-    let (left, right) = tokio::join!(
+    let (left, right) = futures_util::join!(
         service.load(
             &session_id,
             vec![root.path().join("first.md"), root.path().join("second.md")]
@@ -241,7 +241,7 @@ async fn overlapping_concurrent_loads_publish_each_path_once_in_input_order() {
     assert_eq!(messages[0].metadata, Some(expected_metadata));
 }
 
-#[tokio::test]
+#[compio::test]
 async fn fresh_loader_uses_context_metadata_and_reinjects_only_after_context_compaction() {
     let (store, root, config) = setup(None);
     let path = root.path().join("nested/AGENTS.md");
@@ -312,7 +312,7 @@ async fn fresh_loader_uses_context_metadata_and_reinjects_only_after_context_com
     assert_eq!(synthetics(&store).len(), 1);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn unreadable_paths_are_skipped_and_no_event_is_published_when_none_are_readable() {
     let (store, root, config) = setup(None);
     let missing = root.path().join("missing.md");
@@ -336,7 +336,7 @@ async fn unreadable_paths_are_skipped_and_no_event_is_published_when_none_are_re
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn byte_limit_and_outside_root_description_match_read_rendering() {
     let (store, root, config) = setup(Some(3));
     let path = root.path().join("AGENTS.md");

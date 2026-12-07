@@ -8,7 +8,7 @@ use v5::form_field::Kind;
 use ycoding_protocol::v5;
 
 async fn bounded<F: std::future::Future>(future: F) -> F::Output {
-    tokio::time::timeout(Duration::from_secs(60), future)
+    ycoding_core::exec::timeout(Duration::from_secs(60), future)
         .await
         .expect("test exceeded its time bound")
 }
@@ -181,12 +181,12 @@ fn status(state: &v5::FormState) -> &'static str {
     }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn clean_restart_restores_pending_session_forms_without_reviving_settled_forms() {
     restart_session_forms(None).await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn clean_restart_restores_pending_forms_without_booting_location() {
     bounded(async {
         let fixture = launcher::Directory::new();
@@ -350,12 +350,12 @@ async fn clean_restart_restores_pending_forms_without_booting_location() {
     .await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn an_owned_malformed_form_checkpoint_does_not_block_other_sessions() {
     restart_session_forms(Some(CheckpointDamage::Definition)).await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn duplicate_pending_forms_for_one_owner_do_not_block_other_sessions() {
     restart_session_forms(Some(CheckpointDamage::Duplicate)).await;
 }
@@ -572,7 +572,7 @@ async fn restart_session_forms(damage: Option<CheckpointDamage>) {
     .await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn global_forms_are_created_listed_and_settled_in_the_selected_location_only() {
     bounded(async {
         insert_project("prj_global_one", "/global/forms/one").await;
@@ -727,7 +727,7 @@ async fn global_forms_are_created_listed_and_settled_in_the_selected_location_on
     .await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn forms_round_trip_through_their_session_and_settle_once() {
     bounded(async {
         insert_session("ses_form_a", "/loc/form", None).await;
@@ -908,7 +908,7 @@ async fn forms_round_trip_through_their_session_and_settle_once() {
     .await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn cancelled_forms_conflicts_invalid_definitions_and_scope_failures_are_typed() {
     bounded(async {
         insert_session("ses_form_c", "/loc/form-cancel", None).await;

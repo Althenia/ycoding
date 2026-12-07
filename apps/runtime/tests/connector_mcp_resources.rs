@@ -128,7 +128,7 @@ async fn read(cx: &Context, uri: &str) -> Response {
     .await
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn the_resource_server_publishes_no_resources_and_every_read_is_missing() {
     let fixture = Fixture::new().await;
     let cx = context(&fixture);
@@ -153,7 +153,7 @@ async fn the_resource_server_publishes_no_resources_and_every_read_is_missing() 
     fixture.close().await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn the_tool_listing_carries_no_ui_resource_or_demo_tool() {
     let fixture = Fixture::new().await;
     let cx = context(&fixture);
@@ -180,7 +180,7 @@ async fn the_tool_listing_carries_no_ui_resource_or_demo_tool() {
     fixture.close().await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn an_expired_authenticated_peer_cannot_discover_or_read_resources() {
     let fixture = Fixture::new().await;
     let mut cx = context(&fixture);

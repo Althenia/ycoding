@@ -1,8 +1,8 @@
+use maitake_sync::WaitQueue;
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
 };
-use tokio::sync::Notify;
 
 #[derive(Clone)]
 pub struct HandlerContext {
@@ -16,26 +16,26 @@ pub struct Signal(Arc<State>);
 #[derive(Default)]
 struct State {
     cancelled: AtomicBool,
-    notification: Notify,
+    notification: WaitQueue,
 }
 
 impl Signal {
     pub fn cancel(&self) {
         self.0.cancelled.store(true, Ordering::Release);
-        self.0.notification.notify_waiters();
+        self.0.notification.wake_all();
     }
     pub fn is_cancelled(&self) -> bool {
         self.0.cancelled.load(Ordering::Acquire)
     }
     pub async fn cancelled(&self) {
         loop {
-            let notification = self.0.notification.notified();
-            tokio::pin!(notification);
-            notification.as_mut().enable();
+            let notification = self.0.notification.wait();
+            futures_util::pin_mut!(notification);
+            let _ = notification.as_mut().subscribe();
             if self.is_cancelled() {
                 return;
             }
-            notification.await;
+            let _ = notification.await;
         }
     }
     pub fn any(signals: &[Signal]) -> LinkedSignal {
@@ -48,7 +48,7 @@ impl Signal {
             for input in signals {
                 let input = input.clone();
                 let output = combined.clone();
-                tasks.push(tokio::spawn(async move {
+                tasks.push(crate::exec::spawn(async move {
                     input.cancelled().await;
                     output.cancel();
                 }));
@@ -63,7 +63,7 @@ impl Signal {
 
 pub struct LinkedSignal {
     signal: Signal,
-    tasks: Vec<tokio::task::JoinHandle<()>>,
+    tasks: Vec<crate::exec::TaskHandle<()>>,
 }
 impl LinkedSignal {
     pub fn signal(&self) -> Signal {
@@ -72,7 +72,7 @@ impl LinkedSignal {
 }
 impl Drop for LinkedSignal {
     fn drop(&mut self) {
-        for task in &self.tasks {
+        for task in &mut self.tasks {
             task.abort();
         }
     }

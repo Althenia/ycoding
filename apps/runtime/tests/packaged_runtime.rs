@@ -46,7 +46,7 @@ fn extracted(root: &Path) -> Vec<PathBuf> {
     found
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 #[ignore = "requires YCODING_TEST_PACKAGED_CLI and YCODING_TEST_RELEASE_RUNTIME from a fresh native build"]
 async fn embedded_native_payload_is_exact_authenticated_and_corruption_is_refused() {
     let directory = Directory::new();

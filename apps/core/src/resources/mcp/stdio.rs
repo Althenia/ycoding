@@ -1,17 +1,15 @@
-use crate::platform::process::{self, Chunk, Process, StreamKind};
-use rmcp::{
-    RoleClient,
-    model::{ClientJsonRpcMessage, ServerJsonRpcMessage},
-    transport::Transport,
+use super::{
+    protocol::{ClientJsonRpcMessage, ServerJsonRpcMessage},
+    session::Transport,
 };
-use std::{io, time::Duration};
-use tokio::sync::mpsc;
+use crate::platform::process::{self, Chunk, Process, StreamKind};
+use std::{future::Future, io, time::Duration};
 
 const MAX_LINE_BYTES: usize = 8 * 1024 * 1024;
 
 pub(crate) struct Stdio {
     process: Process,
-    output: mpsc::Receiver<Chunk>,
+    output: process::OutputReceiver,
     buffer: Vec<u8>,
 }
 
@@ -32,9 +30,26 @@ impl Stdio {
     }
 }
 
+trait ChunkSource {
+    fn recv_chunk(&self) -> impl Future<Output = Option<Chunk>>;
+}
+
+impl ChunkSource for process::OutputReceiver {
+    async fn recv_chunk(&self) -> Option<Chunk> {
+        self.recv().await.ok()
+    }
+}
+
+#[cfg(test)]
+impl ChunkSource for async_channel::Receiver<Chunk> {
+    async fn recv_chunk(&self) -> Option<Chunk> {
+        self.recv().await.ok()
+    }
+}
+
 async fn read_line(
     buffer: &mut Vec<u8>,
-    output: &mut mpsc::Receiver<Chunk>,
+    output: &impl ChunkSource,
     max_bytes: usize,
 ) -> io::Result<Option<Vec<u8>>> {
     loop {
@@ -55,7 +70,7 @@ async fn read_line(
                 format!("MCP stdio message exceeds {max_bytes} byte limit"),
             ));
         }
-        let Some(chunk) = output.recv().await else {
+        let Some(chunk) = output.recv_chunk().await else {
             return Ok(None);
         };
         if chunk.kind != StreamKind::Stdout {
@@ -77,7 +92,7 @@ async fn read_line(
     }
 }
 
-impl Transport<RoleClient> for Stdio {
+impl Transport for Stdio {
     type Error = io::Error;
     fn send(
         &mut self,
@@ -92,7 +107,7 @@ impl Transport<RoleClient> for Stdio {
     }
     async fn receive(&mut self) -> Option<ServerJsonRpcMessage> {
         loop {
-            match read_line(&mut self.buffer, &mut self.output, MAX_LINE_BYTES).await {
+            match read_line(&mut self.buffer, &self.output, MAX_LINE_BYTES).await {
                 Ok(Some(line)) => {
                     if let Ok(message) = super::transport::server_message(&line) {
                         return Some(message);
@@ -119,9 +134,9 @@ impl Transport<RoleClient> for Stdio {
 mod tests {
     use super::*;
 
-    #[tokio::test]
+    #[compio::test]
     async fn read_line_rejects_oversized_unterminated_chunks_and_clears_buffer() {
-        let (tx, mut rx) = mpsc::channel(4);
+        let (tx, rx) = async_channel::bounded(4);
         tx.send(Chunk {
             kind: StreamKind::Stdout,
             bytes: vec![b'a'; 64],
@@ -135,14 +150,14 @@ mod tests {
         .await
         .unwrap();
         let mut buffer = Vec::new();
-        let error = read_line(&mut buffer, &mut rx, 128).await.unwrap_err();
+        let error = read_line(&mut buffer, &rx, 128).await.unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::InvalidData);
         assert!(buffer.is_empty());
     }
 
-    #[tokio::test]
+    #[compio::test]
     async fn read_line_rejects_oversized_terminated_line_and_accepts_within_limit() {
-        let (tx, mut rx) = mpsc::channel(4);
+        let (tx, rx) = async_channel::bounded(4);
         let mut exact = vec![b'x'; 127];
         exact.push(b'\n');
         tx.send(Chunk {
@@ -166,11 +181,8 @@ mod tests {
         .await
         .unwrap();
         let mut buffer = Vec::new();
-        assert_eq!(
-            read_line(&mut buffer, &mut rx, 128).await.unwrap(),
-            Some(exact)
-        );
-        let error = read_line(&mut buffer, &mut rx, 128).await.unwrap_err();
+        assert_eq!(read_line(&mut buffer, &rx, 128).await.unwrap(), Some(exact));
+        let error = read_line(&mut buffer, &rx, 128).await.unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::InvalidData);
         assert!(buffer.is_empty());
     }

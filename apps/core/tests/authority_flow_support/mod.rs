@@ -250,7 +250,7 @@ pub async fn until<T>(mut probe: impl FnMut() -> Option<T>) -> T {
         if let Some(value) = probe() {
             return value;
         }
-        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        ycoding_core::exec::sleep(std::time::Duration::from_millis(10)).await;
     }
     panic!("condition not reached within 10 seconds")
 }

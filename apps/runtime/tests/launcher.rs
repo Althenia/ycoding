@@ -1040,7 +1040,7 @@ fn invalid_stable_sqlite_at_the_default_path_is_ignored() {
     assert!(directory.0.join("data/ycoding-beta/ycoding.redb").is_file());
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn real_binary_v5_health_and_stop_identity() {
     use prost::Message;
     use ycoding_protocol::v5;
@@ -1196,7 +1196,7 @@ fn unreadable_store_is_refused_with_a_sanitized_diagnostic_and_left_unchanged() 
     assert!(!directory.registration("local").exists());
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn managed_service_shutdown_suspends_sessions_still_running() {
     use prost::Message;
     use ycoding_core::ycoding_store::{
@@ -1204,18 +1204,18 @@ async fn managed_service_shutdown_suspends_sessions_still_running() {
     };
     use ycoding_protocol::v5;
     let directory = Directory::new();
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let listener = compio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let endpoint = format!("http://{}", listener.local_addr().unwrap());
-    let (started, mut attempts) = tokio::sync::mpsc::unbounded_channel::<()>();
-    tokio::spawn(async move {
-        axum::serve(
+    let (started, attempts) = async_channel::unbounded::<()>();
+    ycoding_core::exec::spawn_local(async move {
+        cyper_axum::serve(
             listener,
             axum::Router::new().route(
                 "/chat/completions",
                 axum::routing::post(move || {
                     let started = started.clone();
                     async move {
-                        started.send(()).unwrap();
+                        started.try_send(()).unwrap();
                         std::future::pending::<String>().await
                     }
                 }),
@@ -1223,7 +1223,8 @@ async fn managed_service_shutdown_suspends_sessions_still_running() {
         )
         .await
         .unwrap();
-    });
+    })
+    .detach();
     let config = directory.0.join("config/ycoding");
     std::fs::create_dir_all(&config).unwrap();
     std::fs::write(
@@ -1316,7 +1317,7 @@ async fn managed_service_shutdown_suspends_sessions_still_running() {
             )
             .await,
     );
-    tokio::time::timeout(std::time::Duration::from_secs(30), attempts.recv())
+    ycoding_core::exec::timeout(std::time::Duration::from_secs(30), attempts.recv())
         .await
         .unwrap()
         .unwrap();
@@ -1460,7 +1461,7 @@ mod store_path {
     }
 
     fn finish(directory: &Directory, channel: &str, command: Command) -> (Option<i32>, String) {
-        let mut runtime = Runtime::spawn(command, &SERVE);
+        let mut runtime = Runtime::spawn(command, &["--stdio", "--port", "0"]);
         let deadline = Instant::now() + Duration::from_secs(20);
         let status = loop {
             if let Some(status) = runtime.child.try_wait().unwrap() {
@@ -1648,7 +1649,7 @@ mod store_path {
         assert_eq!(support::units(&missing.session_id), id);
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[compio::test]
     async fn restarted_runtime_recovers_session_events_after_the_saved_cursor() {
         use prost::Message;
         let directory = Directory::new();
@@ -1687,7 +1688,7 @@ mod store_path {
                 },
             )
             .await;
-            let position = tokio::time::timeout(Duration::from_secs(10), async {
+            let position = ycoding_core::exec::timeout(Duration::from_secs(10), async {
                 loop {
                     for batch in live.batches.drain(..) {
                         assert_eq!(batch.subscription_id, sub);
@@ -1733,7 +1734,7 @@ mod store_path {
             )
             .await;
         let replay = restored.subscribe_log(&request, scope).await;
-        tokio::time::timeout(Duration::from_secs(10), async {
+        ycoding_core::exec::timeout(Duration::from_secs(10), async {
             while !restored.ended.contains(&replay) {
                 restored.step().await;
                 assert!(restored.close.is_none());
@@ -1762,7 +1763,7 @@ mod store_path {
         stop(runtime);
     }
 
-    #[tokio::test]
+    #[compio::test]
     async fn archive_with_missing_recorded_directory() {
         let directory = Directory::new();
         let location = mkdir(&directory.0.join("member"), 0o700);
@@ -1893,7 +1894,7 @@ mod store_path {
         }
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[compio::test]
     async fn memory_store_keeps_no_files_and_forgets_data_after_restart() {
         for (channel, data, state, tmp) in [
             ("local", "data/ycoding", "state/ycoding", "tmp/ycoding"),
@@ -1982,7 +1983,10 @@ mod store_path {
             assert_eq!(projects(&target), Vec::<String>::new(), "{channel}");
             assert_eq!(
                 store_files(&directory.0.join("data")),
-                vec![slot_name.to_string()],
+                vec![
+                    slot_name.to_string(),
+                    format!("{slot_name}.storage-budget.lock"),
+                ],
                 "{channel}: no slot companion appears"
             );
             assert_eq!(
@@ -2632,7 +2636,7 @@ mod store_path {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn damaged_prepared_histogram_serves_session_inventory_and_recovers_dashboard() {
     use prost::Message;
     use std::ops::Bound;
@@ -2793,7 +2797,7 @@ async fn damaged_prepared_histogram_serves_session_inventory_and_recovers_dashbo
             .collect::<Vec<_>>(),
         ["ses_healthy"]
     );
-    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(45);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(45);
     loop {
         let report: v5::UsageDashboardResult = success(
             client
@@ -2815,10 +2819,10 @@ async fn damaged_prepared_histogram_serves_session_inventory_and_recovers_dashbo
             }
             v5::usage_dashboard_info::Kind::Value1(_) => {
                 assert!(
-                    tokio::time::Instant::now() < deadline,
+                    std::time::Instant::now() < deadline,
                     "dashboard stayed preparing"
                 );
-                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                ycoding_core::exec::sleep(std::time::Duration::from_millis(20)).await;
             }
             state => panic!("unexpected dashboard state: {state:?}"),
         }

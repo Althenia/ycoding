@@ -1,5 +1,7 @@
 use super::{Error, credential_id, ensure_supported, now};
+use crate::exec::TaskHandle;
 use crate::resources::credential::{Info, Service};
+use async_broadcast as broadcast;
 use std::{
     collections::BTreeMap,
     fmt,
@@ -8,7 +10,6 @@ use std::{
     sync::{Arc, Mutex, Weak},
     time::Duration,
 };
-use tokio::{sync::broadcast, task::JoinHandle};
 use ycoding_schema::{
     DomainEncode, LosslessString, connection, integration, integration_id::IntegrationMethodId,
 };
@@ -255,9 +256,9 @@ struct Attempt {
     persisting: bool,
     submitted: bool,
     remove_at: Option<i64>,
-    task: Option<JoinHandle<()>>,
-    submission: Option<JoinHandle<()>>,
-    cancellation: Option<tokio::sync::watch::Sender<bool>>,
+    task: Option<TaskHandle<()>>,
+    submission: Option<TaskHandle<()>>,
+    cancellation: Option<see::sync::Sender<bool>>,
     message: Option<LosslessString>,
 }
 #[derive(Clone, Copy, PartialEq)]
@@ -276,7 +277,7 @@ struct State {
     draft: Draft,
     wellknown: Vec<(LosslessString, LosslessString, Vec<LosslessString>)>,
     attempts: BTreeMap<integration::AttemptId, Attempt>,
-    scrubber: Option<JoinHandle<()>>,
+    scrubber: Option<TaskHandle<()>>,
 }
 struct Inner {
     event_source: crate::event_feed::EventSource,
@@ -286,6 +287,7 @@ struct Inner {
     claude: Option<crate::resources::model::ClaudeHost>,
     state: Mutex<State>,
     events: broadcast::Sender<Event>,
+    _events_inactive: broadcast::InactiveReceiver<Event>,
 }
 #[derive(Clone)]
 pub struct Registry(Arc<Inner>);
@@ -306,22 +308,22 @@ impl Inner {
         if self.event_source.emit(data).is_err() {
             eprintln!("Integration event publication failed");
         }
-        let _ = self.events.send(event);
+        let _ = self.events.try_broadcast(event);
     }
 }
 
 pub struct WellKnown {
-    discovery: tokio::sync::Mutex<crate::resources::discovery::wellknown::Service>,
+    discovery: maitake_sync::Mutex<crate::resources::discovery::wellknown::Service>,
     registries: Mutex<Vec<Weak<Inner>>>,
-    updated: tokio::sync::watch::Sender<u64>,
+    updated: see::sync::Sender<u64>,
 }
 
 impl WellKnown {
     pub fn new(discovery: crate::resources::discovery::wellknown::Service) -> Self {
         Self {
-            discovery: tokio::sync::Mutex::new(discovery),
+            discovery: maitake_sync::Mutex::new(discovery),
             registries: Mutex::new(Vec::new()),
-            updated: tokio::sync::watch::channel(0).0,
+            updated: see::sync::channel(0).0,
         }
     }
     pub async fn attach(
@@ -354,7 +356,7 @@ impl WellKnown {
         let mut discovery = self.discovery.lock().await;
         discovery.add(origin, time).await?;
         self.publish(discovery.snapshot())?;
-        self.updated.send_replace(discovery.revision());
+        let _ = self.updated.send_replace(discovery.revision());
         Ok(())
     }
     pub async fn remove(
@@ -365,7 +367,7 @@ impl WellKnown {
         let mut discovery = self.discovery.lock().await;
         discovery.remove(origin, time).await?;
         self.publish(discovery.snapshot())?;
-        self.updated.send_replace(discovery.revision());
+        let _ = self.updated.send_replace(discovery.revision());
         Ok(())
     }
     pub async fn refresh(&self) -> Result<bool, crate::resources::discovery::wellknown::Error> {
@@ -374,7 +376,7 @@ impl WellKnown {
             return Ok(false);
         }
         self.publish(discovery.snapshot())?;
-        self.updated.send_replace(discovery.revision());
+        let _ = self.updated.send_replace(discovery.revision());
         Ok(true)
     }
     pub async fn configuration(
@@ -384,7 +386,7 @@ impl WellKnown {
     {
         self.discovery.lock().await.configuration(credentials).await
     }
-    pub fn updated(&self) -> tokio::sync::watch::Receiver<u64> {
+    pub fn updated(&self) -> see::sync::Receiver<u64> {
         self.updated.subscribe()
     }
     fn publish(
@@ -431,6 +433,9 @@ impl Registry {
         preparation: super::Preparation,
         claude: Option<crate::resources::model::ClaudeHost>,
     ) -> Self {
+        let (mut events, events_rx) = broadcast::broadcast(128);
+        events.set_overflow(true);
+        let events_inactive = events_rx.deactivate();
         let registry = Self(Arc::new(Inner {
             event_source: Default::default(),
             credentials,
@@ -446,12 +451,13 @@ impl Registry {
                 attempts: BTreeMap::new(),
                 scrubber: None,
             }),
-            events: broadcast::channel(128).0,
+            events,
+            _events_inactive: events_inactive,
         }));
         let inner = Arc::downgrade(&registry.0);
-        let task = tokio::spawn(async move {
+        let task = crate::exec::spawn(async move {
             loop {
-                tokio::time::sleep(Duration::from_secs(30)).await;
+                crate::exec::sleep(Duration::from_secs(30)).await;
                 let Some(inner) = inner.upgrade() else {
                     return;
                 };
@@ -469,7 +475,7 @@ impl Registry {
         registry
     }
     pub fn subscribe(&self) -> broadcast::Receiver<Event> {
-        self.0.events.subscribe()
+        self.0.events.new_receiver()
     }
     pub fn bind_events(
         &self,
@@ -1111,7 +1117,7 @@ impl Registry {
         if let Some(callback) = callback {
             let registry = self.clone();
             let worker_id = id.clone();
-            let task = tokio::spawn(async move {
+            let task = crate::exec::spawn(async move {
                 let result = callback.await;
                 let _ = registry
                     .settle(&worker_id, result, now().unwrap_or(time))
@@ -1163,7 +1169,7 @@ impl Registry {
         let callback = match completion {
             Completion::Exchange(callback) => callback,
             Completion::Submit(submit, code) => {
-                let (sender, receiver) = tokio::sync::oneshot::channel();
+                let (sender, receiver) = futures_channel::oneshot::channel();
                 {
                     let mut state = self.0.state.lock().map_err(|_| Error::Closed)?;
                     let attempt = state
@@ -1173,7 +1179,7 @@ impl Registry {
                             attempt.status == super::Status::Pending && !attempt.persisting
                         })
                         .ok_or(Error::Rejected)?;
-                    attempt.submission = Some(tokio::spawn(async move {
+                    attempt.submission = Some(crate::exec::spawn(async move {
                         let _ = sender.send(submit(code).await);
                     }));
                 }
@@ -1191,7 +1197,7 @@ impl Registry {
                             !attempt.persisting && attempt.status != super::Status::Complete
                         })
                         .and_then(|attempt| attempt.task.take());
-                    if let Some(task) = task {
+                    if let Some(mut task) = task {
                         task.abort();
                         if task.await.is_err_and(|error| !error.is_cancelled()) {
                             return Err(Error::UnknownOutcome);
@@ -1201,13 +1207,13 @@ impl Registry {
                 return result;
             }
         };
-        let (sender, receiver) = tokio::sync::oneshot::channel();
+        let (sender, receiver) = futures_channel::oneshot::channel();
         {
             let mut state = self.0.state.lock().map_err(|_| Error::Closed)?;
             let attempt = state.attempts.get_mut(id).ok_or(Error::Rejected)?;
             let registry = self.clone();
             let id = id.clone();
-            attempt.task = Some(tokio::spawn(async move {
+            attempt.task = Some(crate::exec::spawn(async move {
                 let result = registry.settle(&id, callback.await, time).await;
                 let _ = sender.send(result);
             }));
@@ -1310,7 +1316,7 @@ impl Registry {
                     };
                     attempt.remove_at = Some(time.saturating_add(60_000));
                     attempt.authorization.take();
-                    if let Some(task) = attempt.submission.as_ref() {
+                    if let Some(task) = attempt.submission.as_mut() {
                         task.abort();
                     }
                     return Err(*error);
@@ -1336,7 +1342,7 @@ impl Registry {
             attempt.persisting = false;
             attempt.remove_at = Some(time.saturating_add(60_000));
             attempt.authorization.take();
-            if let Some(task) = attempt.submission.as_ref() {
+            if let Some(task) = attempt.submission.as_mut() {
                 task.abort();
             }
         }
@@ -1378,9 +1384,9 @@ impl Registry {
         };
         if let Some(mut attempt) = attempt {
             if let Some(signal) = attempt.cancellation.take() {
-                signal.send_replace(true);
+                let _ = signal.send_replace(true);
             }
-            for task in [attempt.task.take(), attempt.submission.take()]
+            for mut task in [attempt.task.take(), attempt.submission.take()]
                 .into_iter()
                 .flatten()
             {
@@ -1437,15 +1443,15 @@ impl Registry {
                     attempt.status = super::Status::Expired;
                     attempt.authorization.take();
                     attempt.remove_at = Some(time.saturating_add(60_000));
-                    if let Some(task) = attempt.task.take() {
+                    if let Some(mut task) = attempt.task.take() {
                         if let Some(signal) = attempt.cancellation.take() {
-                            signal.send_replace(true);
+                            let _ = signal.send_replace(true);
                         } else {
                             task.abort();
                         }
                         tasks.push(task);
                     }
-                    if let Some(task) = attempt.submission.take() {
+                    if let Some(mut task) = attempt.submission.take() {
                         task.abort();
                         tasks.push(task);
                     }
@@ -1516,11 +1522,11 @@ impl Registry {
         )?;
         let registry = self.clone();
         let id = attempt.attempt_id.clone();
-        let (signal, receiver) = tokio::sync::watch::channel(false);
+        let (signal, receiver) = see::sync::channel(false);
         let mut state = self.0.state.lock().map_err(|_| Error::Closed)?;
         let pending = state.attempts.get_mut(&id).ok_or(Error::Rejected)?;
         pending.cancellation = Some(signal);
-        pending.task = Some(tokio::spawn(async move {
+        pending.task = Some(crate::exec::spawn(async move {
             let result = registry.run_command(&id, command, receiver).await;
             let _ = registry.settle(&id, result, now().unwrap_or(time)).await;
         }));
@@ -1530,7 +1536,7 @@ impl Registry {
         })
     }
     pub async fn shutdown(&self) -> Result<(), Error> {
-        let (scrubber, tasks) = {
+        let (scrubber, mut tasks) = {
             let mut state = self.0.state.lock().map_err(|_| Error::Closed)?;
             state.closed = true;
             let tasks = state
@@ -1542,13 +1548,13 @@ impl Registry {
                         attempt.authorization.take();
                     }
                     if let Some(signal) = attempt.cancellation.take() {
-                        signal.send_replace(true);
+                        let _ = signal.send_replace(true);
                     }
                     let graceful = attempt.kind == Kind::Command || attempt.persisting;
                     [attempt.task.take(), attempt.submission.take()]
                         .into_iter()
                         .flatten()
-                        .map(move |task| {
+                        .map(move |mut task| {
                             if !graceful {
                                 task.abort();
                             }
@@ -1558,14 +1564,14 @@ impl Registry {
                 .collect::<Vec<_>>();
             (state.scrubber.take(), tasks)
         };
-        if let Some(task) = scrubber {
+        if let Some(mut task) = scrubber {
             task.abort();
             if task.await.is_err_and(|error| !error.is_cancelled()) {
                 return Err(Error::UnknownOutcome);
             }
         }
-        for (task, persisting) in &tasks {
-            if !persisting {
+        for (task, persisting) in &mut tasks {
+            if !*persisting {
                 task.abort();
             }
         }
@@ -1580,10 +1586,10 @@ impl Registry {
         &self,
         id: &integration::AttemptId,
         command: Vec<LosslessString>,
-        mut cancellation: tokio::sync::watch::Receiver<bool>,
+        mut cancellation: see::sync::Receiver<bool>,
     ) -> Result<Secret, Error> {
         use crate::platform::process;
-        if *cancellation.borrow() {
+        if *cancellation.borrow_and_update() {
             return Err(Error::Rejected);
         }
         let mut command = process::Command::new(
@@ -1610,37 +1616,72 @@ impl Registry {
                 return Err(Error::Rejected);
             }
         };
-        let mut output = process.take_output().ok_or(Error::Rejected)?;
+        let output = process.take_output().ok_or(Error::Rejected)?;
         let mut stdout = Vec::new();
         let mut stderr = String::new();
         let mut held = Vec::new();
         let mut decoder_started = false;
         let mut cancelled = false;
         loop {
-            tokio::select! {
-                changed = cancellation.changed(), if !cancelled => {
-                    if changed.is_err() || *cancellation.borrow() {
-                        cancelled = true;
-                        process.terminate(process::Termination::Cancelled).await.map_err(|_| Error::UnknownOutcome)?;
-                    }
-                }
-                chunk = output.recv() => {
-                    let Some(chunk) = chunk else { break; };
-                    match chunk.kind {
-                        process::StreamKind::Stdout => stdout.extend(chunk.bytes),
-                        process::StreamKind::Stderr => {
-                            held.extend(chunk.bytes);
-                            let end = crate::platform::shell::paging::page_end(&held, held.len(), false);
-                            let text = String::from_utf8_lossy(&held[..end]);
-                            if !decoder_started && !text.is_empty() {
-                                decoder_started = true;
-                                stderr.push_str(text.strip_prefix('\u{feff}').unwrap_or(&text));
-                            } else { stderr.push_str(&text); }
-                            held.drain(..end);
-                            if !stderr.is_empty() { self.command_message(id, stderr.clone())?; }
+            let mut cancelled_now = false;
+            let mut next_chunk = None;
+            {
+                use futures_util::FutureExt;
+                let changed_res = {
+                    let mut cancel_fut = std::pin::pin!(
+                        async {
+                            if cancelled {
+                                std::future::pending().await
+                            } else {
+                                cancellation.changed().await
+                            }
                         }
-                        process::StreamKind::Fd(_) => (),
+                        .fuse()
+                    );
+                    let mut chunk_fut = std::pin::pin!(output.recv().fuse());
+                    futures_util::select! {
+                        changed = cancel_fut => Some(changed),
+                        chunk = chunk_fut => {
+                            next_chunk = Some(chunk);
+                            None
+                        }
                     }
+                };
+                if let Some(changed) = changed_res {
+                    cancelled_now = changed.is_err() || *cancellation.borrow_and_update();
+                }
+            }
+            if cancelled_now {
+                cancelled = true;
+                process
+                    .terminate(process::Termination::Cancelled)
+                    .await
+                    .map_err(|_| Error::UnknownOutcome)?;
+                continue;
+            }
+            if let Some(chunk) = next_chunk {
+                let Ok(chunk) = chunk else {
+                    break;
+                };
+                match chunk.kind {
+                    process::StreamKind::Stdout => stdout.extend(chunk.bytes),
+                    process::StreamKind::Stderr => {
+                        held.extend(chunk.bytes);
+                        let end =
+                            crate::platform::shell::paging::page_end(&held, held.len(), false);
+                        let text = String::from_utf8_lossy(&held[..end]);
+                        if !decoder_started && !text.is_empty() {
+                            decoder_started = true;
+                            stderr.push_str(text.strip_prefix('\u{feff}').unwrap_or(&text));
+                        } else {
+                            stderr.push_str(&text);
+                        }
+                        held.drain(..end);
+                        if !stderr.is_empty() {
+                            self.command_message(id, stderr.clone())?;
+                        }
+                    }
+                    process::StreamKind::Fd(_) => (),
                 }
             }
         }

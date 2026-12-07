@@ -60,7 +60,7 @@ impl From<ycoding_store::Error> for Error {
 pub struct Service {
     entries: Vec<Entry>,
     store: ycoding_store::Client,
-    http: reqwest::Client,
+    http: crate::exec::HttpClient,
     env: BTreeMap<String, String>,
     revision: u64,
 }
@@ -69,10 +69,7 @@ impl Service {
         Ok(Self {
             entries: Vec::new(),
             store,
-            http: reqwest::Client::builder()
-                .retry(reqwest::retry::never())
-                .build()
-                .map_err(|_| Error::Http)?,
+            http: crate::exec::HttpClient::default_client(),
             env,
             revision: 0,
         })
@@ -84,7 +81,9 @@ impl Service {
             .fetch(
                 self.http
                     .get(url)
-                    .header(reqwest::header::ACCEPT, "application/json"),
+                    .map_err(|_| Error::Http)?
+                    .header(http::header::ACCEPT, "application/json")
+                    .map_err(|_| Error::Http)?,
             )
             .await?;
         let object = object(&value)?;
@@ -175,10 +174,10 @@ impl Service {
                     &self.env,
                 )
             };
-            let mut headers = reqwest::header::HeaderMap::new();
+            let mut headers = http::HeaderMap::new();
             headers.insert(
-                reqwest::header::ACCEPT,
-                reqwest::header::HeaderValue::from_static("application/json"),
+                http::header::ACCEPT,
+                http::header::HeaderValue::from_static("application/json"),
             );
             if let Some(configured) = &remote.headers {
                 for (key, value) in configured.iter() {
@@ -198,14 +197,18 @@ impl Service {
                         .rposition(|b| !b" \t".contains(b))
                         .map_or(start, |i| i + 1);
                     headers.insert(
-                        reqwest::header::HeaderName::from_bytes(text(key)?.as_bytes())
+                        http::header::HeaderName::from_bytes(text(key)?.as_bytes())
                             .map_err(|_| Error::Http)?,
-                        reqwest::header::HeaderValue::from_bytes(&bytes[start..end])
+                        http::header::HeaderValue::from_bytes(&bytes[start..end])
                             .map_err(|_| Error::Http)?,
                     );
                 }
             }
-            let request = self.http.get(substitute(&remote.url)).headers(headers);
+            let request = self
+                .http
+                .get(substitute(&remote.url))
+                .map_err(|_| Error::Http)?
+                .headers(headers);
             let remote = self.fetch(request).await?;
             let remote = config(&remote)?;
             let nested = object(&remote)?
@@ -372,16 +375,12 @@ impl Service {
             .await?;
         Ok(())
     }
-    async fn fetch(&self, request: reqwest::RequestBuilder) -> Result<JsonValue, Error> {
-        let bytes = request
-            .send()
-            .await
-            .map_err(|_| Error::Http)?
-            .error_for_status()
-            .map_err(|_| Error::Http)?
-            .bytes()
-            .await
-            .map_err(|_| Error::Http)?;
+    async fn fetch(&self, request: cyper::RequestBuilder) -> Result<JsonValue, Error> {
+        let response = request.send().await.map_err(|_| Error::Http)?;
+        if !response.status().is_success() {
+            return Err(Error::Http);
+        }
+        let bytes = response.bytes().await.map_err(|_| Error::Http)?;
         let text = String::from_utf8_lossy(&bytes);
         parse_json(text.strip_prefix('\u{feff}').unwrap_or(&text))
             .map_err(|_| Error::InvalidManifest)

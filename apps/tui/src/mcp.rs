@@ -7,10 +7,10 @@ use crate::{
     terminal::{self, Key, Line},
     wire,
 };
+use compio::time::timeout;
 use crossterm::style::{Color, ContentStyle};
 use serde_json::{Value, json};
 use std::time::Duration;
-use tokio::time::timeout;
 use ycoding_client::{Client, Location, Scope};
 
 const TOGGLE_TIMEOUT: Duration = Duration::from_secs(120);

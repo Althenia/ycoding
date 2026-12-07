@@ -9,10 +9,10 @@ use crate::{
     terminal::{self, Key, Line},
     wire::{self, field},
 };
+use compio::time::timeout;
 use crossterm::style::{Attribute, Color, ContentStyle};
 use serde_json::{Value, json};
 use std::{collections::BTreeSet, time::Duration};
-use tokio::time::timeout;
 use ycoding_client::{Client, Location, Scope};
 
 const TITLE: &str = "Switch session";
@@ -707,7 +707,7 @@ pub(crate) async fn perform(
 }
 
 async fn activity(client: &Client, mut known: Vec<Value>) -> Activity {
-    let (pinned, decisions, outstanding) = tokio::join!(
+    let (pinned, decisions, outstanding) = futures_util::join!(
         wire::read(
             client,
             "session.list",
@@ -778,7 +778,7 @@ async fn activity(client: &Client, mut known: Vec<Value>) -> Activity {
         (None, None) => None,
         (decided, queued) => Some(decided.into_iter().chain(queued).flatten().collect()),
     };
-    let (waiting, running) = tokio::join!(resolve(waiting_ids), resolve(busy));
+    let (waiting, running) = futures_util::join!(resolve(waiting_ids), resolve(busy));
     let mut roots = Vec::<Value>::new();
     let mut ids_of = |found: Option<Vec<Value>>| {
         found.map(|found| {
@@ -1672,9 +1672,7 @@ mod tests {
                 json!({"id": "ses_plain_titled", "title": "Dots · unattributed"}),
             ),
         ]);
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .build()
-            .unwrap();
+        let rt = compio::runtime::Runtime::new().unwrap();
         rt.block_on(async {
             let load = |id: String| {
                 let value = store.get(&id).cloned();

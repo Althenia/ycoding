@@ -46,7 +46,7 @@ fn put(store: &Store, key: &str, value: JsonValue) {
         .unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn global_access_defaults_off_persists_and_preserves_unrelated_data() {
     let store = store();
     put(
@@ -90,19 +90,19 @@ async fn global_access_defaults_off_persists_and_preserves_unrelated_data() {
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn concurrent_cas_has_one_winner_and_stale_noops_conflict() {
     let store = store();
     let left = access(&store);
     let right = access(&store);
-    let (a, b) = tokio::join!(left.set(true, 0), right.set(true, 0));
+    let (a, b) = futures_util::join!(left.set(true, 0), right.set(true, 0));
     assert_eq!(usize::from(a.is_ok()) + usize::from(b.is_ok()), 1);
     assert!(matches!(a.err().or(b.err()), Some(Error::Conflict)));
     assert!(matches!(left.set(true, 0).await, Err(Error::Conflict)));
     assert_eq!(left.get().unwrap().revision, 1);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn malformed_preference_fails_closed_without_overwrite() {
     for raw in [
         r#"{"enabled":true,"revision":-1}"#,
@@ -133,7 +133,7 @@ async fn malformed_preference_fails_closed_without_overwrite() {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn enabling_and_enabled_noops_require_current_trusted_configuration() {
     let store = store();
     let configuration = Arc::new(Mutex::new(ready()));
@@ -178,7 +178,7 @@ impl Transport for Status {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn transport_attachment_has_one_owner_and_old_release_cannot_remove_replacement() {
     let store = store();
     let service = access(&store);
@@ -219,14 +219,14 @@ async fn transport_attachment_has_one_owner_and_old_release_cannot_remove_replac
 }
 
 struct Delayed {
-    entered: tokio::sync::Notify,
-    proceed: tokio::sync::Notify,
+    entered: maitake_sync::WaitQueue,
+    proceed: maitake_sync::WaitQueue,
 }
 impl Transport for Delayed {
     fn status(&self) -> ycoding_core::dots::access::StatusFuture<'_> {
         Box::pin(async {
-            self.entered.notify_one();
-            self.proceed.notified().await;
+            self.entered.wake();
+            let _ = self.proceed.wait().await;
             Ok(TransportStatus::connected("Stale.local"))
         })
     }
@@ -244,7 +244,7 @@ impl Transport for Delayed {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn delayed_status_is_fenced_by_off_on_transport_and_configuration_replacement() {
     for change in ["access", "transport", "configuration"] {
         let store = store();
@@ -261,8 +261,8 @@ async fn delayed_status_is_fenced_by_off_on_transport_and_configuration_replacem
         });
         let attached = service.attach_transport(transport.clone()).unwrap();
         let reading = service.clone();
-        let task = tokio::spawn(async move { reading.status().await.unwrap() });
-        transport.entered.notified().await;
+        let task = ycoding_core::exec::spawn(async move { reading.status().await.unwrap() });
+        let _ = transport.entered.wait().await;
         match change {
             "access" => {
                 service.set(false, 1).await.unwrap();
@@ -271,7 +271,7 @@ async fn delayed_status_is_fenced_by_off_on_transport_and_configuration_replacem
             "transport" => attached.release(),
             _ => configuration.lock().unwrap().profile = Some("replacement".into()),
         }
-        transport.proceed.notify_one();
+        transport.proceed.wake();
         let status = task.await.unwrap();
         assert_eq!(
             status.connection.state,
@@ -287,7 +287,7 @@ async fn delayed_status_is_fenced_by_off_on_transport_and_configuration_replacem
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn display_is_bounded_and_errors_use_fixed_guidance() {
     let store = store();
     let service = Access::new(
@@ -323,7 +323,7 @@ async fn display_is_bounded_and_errors_use_fixed_guidance() {
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn displayed_text_is_sliced_by_utf16_units_and_may_end_in_a_lone_surrogate() {
     let store = store();
     let cut = format!("{}\u{1f600}", "x".repeat(255));
@@ -418,7 +418,7 @@ fn computer(state: ComputerState, problem: Option<ComputerProblem>) -> ComputerS
     ComputerStatus::new(state, problem)
 }
 
-#[tokio::test]
+#[compio::test]
 async fn computer_status_uses_fixed_guidance_and_exists_only_while_a_transport_is_attached() {
     let store = store();
     let service = access(&store);
@@ -509,7 +509,7 @@ async fn computer_status_uses_fixed_guidance_and_exists_only_while_a_transport_i
     assert_eq!(service.status().await.unwrap().computer, None);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn attaching_a_computer_needs_an_owner_enabled_access_and_a_ready_configuration() {
     let store = store();
     let service = access(&store);
@@ -567,7 +567,7 @@ async fn attaching_a_computer_needs_an_owner_enabled_access_and_a_ready_configur
     assert_eq!(unready_machine.attaches(), 0);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn attaching_reports_the_transport_outcome_and_maps_failures_to_fixed_guidance() {
     let store = store();
     let service = access(&store);
@@ -630,7 +630,7 @@ async fn attaching_reports_the_transport_outcome_and_maps_failures_to_fixed_guid
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn computer_attachment_forwards_the_replace_others_consent_and_expected_target() {
     let store = store();
     let service = access(&store);
@@ -668,8 +668,8 @@ async fn computer_attachment_forwards_the_replace_others_consent_and_expected_ta
 }
 
 struct Gated {
-    entered: tokio::sync::Notify,
-    proceed: tokio::sync::Notify,
+    entered: maitake_sync::WaitQueue,
+    proceed: maitake_sync::WaitQueue,
 }
 impl Transport for Gated {
     fn status(&self) -> ycoding_core::dots::access::StatusFuture<'_> {
@@ -677,8 +677,8 @@ impl Transport for Gated {
     }
     fn computer(&self) -> ComputerFuture<'_> {
         Box::pin(async {
-            self.entered.notify_one();
-            self.proceed.notified().await;
+            self.entered.wake();
+            let _ = self.proceed.wait().await;
             Ok(computer(ComputerState::Attached, None))
         })
     }
@@ -693,23 +693,23 @@ impl Transport for Gated {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_revision_change_during_the_computer_read_reports_it_unavailable_without_guidance() {
     let store = store();
     let service = access(&store);
     service.set(true, 0).await.unwrap();
     let gated = Arc::new(Gated {
-        entered: tokio::sync::Notify::new(),
-        proceed: tokio::sync::Notify::new(),
+        entered: maitake_sync::WaitQueue::new(),
+        proceed: maitake_sync::WaitQueue::new(),
     });
     let _attached = service.attach_transport(gated.clone()).unwrap();
-    let reading = tokio::spawn({
+    let reading = ycoding_core::exec::spawn({
         let service = service.clone();
         async move { service.status().await }
     });
-    gated.entered.notified().await;
+    let _ = gated.entered.wait().await;
     service.set(false, 1).await.unwrap();
-    gated.proceed.notify_one();
+    gated.proceed.wake();
     let status = reading.await.unwrap().unwrap();
     assert_eq!(
         status.computer,
@@ -726,23 +726,23 @@ async fn a_revision_change_during_the_computer_read_reports_it_unavailable_witho
     assert_eq!(status.connection.hostname, None);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn replacing_the_owner_during_the_computer_read_drops_the_computer() {
     let store = store();
     let service = access(&store);
     service.set(true, 0).await.unwrap();
     let gated = Arc::new(Gated {
-        entered: tokio::sync::Notify::new(),
-        proceed: tokio::sync::Notify::new(),
+        entered: maitake_sync::WaitQueue::new(),
+        proceed: maitake_sync::WaitQueue::new(),
     });
     let attached = service.attach_transport(gated.clone()).unwrap();
-    let reading = tokio::spawn({
+    let reading = ycoding_core::exec::spawn({
         let service = service.clone();
         async move { service.status().await }
     });
-    gated.entered.notified().await;
+    let _ = gated.entered.wait().await;
     attached.release();
-    gated.proceed.notify_one();
+    gated.proceed.wake();
     let status = reading.await.unwrap().unwrap();
     assert_eq!(status.computer, None);
     assert_eq!(status.connection.state, "unavailable");

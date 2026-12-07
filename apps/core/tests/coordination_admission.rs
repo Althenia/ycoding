@@ -223,7 +223,7 @@ async fn state(runtime: &Runtime, master: &session::Id) -> c::MemberState {
         .state
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn admitted_project_input_reaches_execution_through_pause_gate_restart_and_settlement() {
     let fixture = fixture(["ses_alpha"].into_iter().chain(STARTUP)).await;
     let Fixture {

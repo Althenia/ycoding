@@ -57,6 +57,36 @@ for name, allowed in expected.items():
         if missing:
             errors.append(f"{name} is missing required {label} workspace dependencies: {', '.join(sorted(missing))}")
 
+forbidden_direct_deps = {
+    "tokio",
+    "tokio-util",
+    "tokio-rustls",
+    "tokio-openssl",
+    "tokio-tungstenite",
+    "reqwest",
+    "rmcp",
+    "qmux",
+    "web-transport-moq",
+    "web-transport-trait",
+    "moq-noq",
+}
+apps_root = (root / "apps").resolve()
+for package_id in sorted(workspace_ids):
+    package = packages[package_id]
+    manifest_dir = Path(package["manifest_path"]).resolve().parent
+    if not manifest_dir.is_relative_to(apps_root):
+        continue
+    found_by_kind = {}
+    for dependency in package.get("dependencies", []):
+        dep_name = dependency["name"]
+        if dep_name in forbidden_direct_deps:
+            label = dependency.get("kind") or "normal"
+            found_by_kind.setdefault(label, set()).add(dep_name)
+    for label, names in sorted(found_by_kind.items()):
+        errors.append(
+            f"{package['name']} has forbidden direct {label} dependencies: {', '.join(sorted(names))}"
+        )
+
 browser_roots = ("apps/web/src", "extensions/chrome")
 for name in ("ycoding-core", "ycoding-store"):
     package = by_name.get(name)

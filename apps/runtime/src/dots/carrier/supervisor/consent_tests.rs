@@ -36,10 +36,10 @@ fn allow_enrolls_attaches_with_native_host_access_and_retires_on_revoke() {
         );
         return;
     }
-    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let runtime = compio::runtime::Runtime::new().unwrap();
     let joined = ProductionOwner::scope(&runtime, |owner| {
         runtime.block_on(async {
-            tokio::time::timeout(Duration::from_secs(15), journey(owner))
+            ycoding_core::exec::timeout(Duration::from_secs(15), journey(owner))
                 .await
                 .unwrap();
         });
@@ -95,7 +95,7 @@ async fn journey(owner: Handle) {
         None,
     )
     .unwrap();
-    let (dial, mut peers) = test_support::dial();
+    let (dial, peers) = test_support::dial();
     let registry = Arc::new(FakeRegistry::default());
     let posts = Arc::new(Posts::default());
     let attaches = Arc::new(AtomicUsize::new(0));
@@ -151,7 +151,7 @@ async fn journey(owner: Handle) {
     });
     use ycoding_core::dots::conversation::{Socket, SocketError, SocketFuture};
     struct DesktopPeer {
-        reports: tokio::sync::mpsc::UnboundedSender<JsonValue>,
+        reports: async_channel::Sender<JsonValue>,
         replies: std::collections::VecDeque<Message>,
     }
     impl Socket for DesktopPeer {
@@ -187,7 +187,7 @@ async fn journey(owner: Handle) {
             } else {
                 assert_eq!(method, &JsonValue::String("thread/environmentReady".into()));
                 self.reports
-                    .send(j.field("params").unwrap().0.clone())
+                    .try_send(j.field("params").unwrap().0.clone())
                     .unwrap();
                 ObjectEncoder::new().finish()
             };
@@ -214,7 +214,7 @@ async fn journey(owner: Handle) {
             })
         }
     }
-    let (reports, mut reported) = tokio::sync::mpsc::unbounded_channel();
+    let (reports, reported) = async_channel::unbounded();
     struct RejectEvents;
     impl ycoding_core::mcp_events::Transport for RejectEvents {
         fn send(
@@ -343,7 +343,7 @@ async fn journey(owner: Handle) {
         registry.registered.lock().unwrap()[0].environment_id,
         "exec-1"
     );
-    let ready = tokio::time::timeout(Duration::from_secs(2), reported.recv())
+    let ready = ycoding_core::exec::timeout(Duration::from_secs(2), reported.recv())
         .await
         .expect("attached executor did not report readiness to its placed Dot thread")
         .unwrap();

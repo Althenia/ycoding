@@ -1,20 +1,22 @@
+use compio::{
+    BufResult,
+    io::{AsyncRead, AsyncWriteExt},
+    net::TcpListener,
+};
+use futures_util::FutureExt;
 use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
     sync::{Arc, Mutex},
 };
-use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
-    net::TcpListener,
-    task::{JoinHandle, JoinSet},
-};
+use ycoding_core::exec::{JoinSet, TaskHandle};
 use ycoding_core::resources::mcp::client::{Connection, Error, Hooks};
 use ycoding_schema::{DomainDecode, mcp::ServerConfig, mcp_skill::Reason, parse_json};
 
 struct Server {
     url: String,
     state: Arc<Mutex<State>>,
-    task: JoinHandle<()>,
+    task: TaskHandle<()>,
 }
 #[derive(Default)]
 struct State {
@@ -36,45 +38,79 @@ impl Server {
             ..State::default()
         }));
         let observed = state.clone();
-        let task = tokio::spawn(async move {
+        let task = ycoding_core::exec::spawn_local(async move {
             let mut connections = JoinSet::new();
             loop {
-                tokio::select! {
-                    incoming=listener.accept()=>{let (mut stream,_)=incoming.unwrap();let state=observed.clone();connections.spawn(async move {
-                        let mut request=Vec::new();let mut buffer=[0;2048];
-                        let headers_end=loop {let length=stream.read(&mut buffer).await.unwrap();if length==0 {return}request.extend_from_slice(&buffer[..length]);if let Some(offset)=request.windows(4).position(|window|window==b"\r\n\r\n") {break offset+4}};
-                        let headers=String::from_utf8(request[..headers_end].to_vec()).unwrap();
-                        let method=headers.split_whitespace().next().unwrap();
-                        let length=headers.lines().find_map(|line|line.split_once(':').filter(|(key,_)|key.eq_ignore_ascii_case("content-length")).map(|(_,value)|value.trim().parse::<usize>().unwrap())).unwrap_or(0);
-                        while request.len()<headers_end+length {let length=stream.read(&mut buffer).await.unwrap();if length==0{return}request.extend_from_slice(&buffer[..length]);}
-                        let body=if length==0{Value::Null}else{serde_json::from_slice(&request[headers_end..headers_end+length]).unwrap()};
-                        let (status,content_type,response)={
-                        let mut state=state.lock().unwrap();state.requests.push((method.into(),headers.clone(),body.clone()));
-                        if method!="POST" {(405,"application/json",String::new())}else if body.get("id").is_none(){(202,"application/json",String::new())}else{
-                            let params=&body["params"];
-                            let result=match body["method"].as_str().unwrap() {
-                                "initialize"=>Ok(json!({"protocolVersion":"2025-11-25","serverInfo":{"name":"loopback","version":"1"},"capabilities":{"tools":{"listChanged":true},"prompts":{},"resources":{"listChanged":true},"extensions":{"io.modelcontextprotocol/skills":{"directoryRead":true}}},"instructions":"  Use loopback tools.  "})),
-                                "tools/list"=>Ok(if state.duplicate || params.get("cursor").is_none(){let mut value=json!({"tools":[{"name":"first","inputSchema":{"type":"object"},"outputSchema":{"type":"object","properties":{"value":{"type":"string"}},"required":["value"]}}],"nextCursor":"second"});if state.unicode_output {value["tools"][0]["outputSchema"]["properties"]["value"]["minLength"]=json!(2);}value}else{json!({"tools":[{"name":"second","inputSchema":{"type":"object"},"outputSchema":{"type":"object","properties":{"value":{"type":"number"}},"required":["value"]}}]})}),
-                                "tools/call"=>Ok(json!({"content":[],"structuredContent":{"value":if state.unicode_output {json!("💡")}else if params["name"]=="first"{json!(42)}else{json!(1)}}})),
-                                "prompts/list"=>Ok(json!({"prompts":[{"name":"hello","arguments":[{"name":"person","required":true}]}]})),
-                                "prompts/get"=>Ok(json!({"messages":[{"role":"user","content":{"type":"text","text":"Hello"}}]})),
-                                "resources/list" if state.unsupported=>Err(-32601),
-                                "resources/list"=>Ok(json!({"resources":[{"name":"readme","uri":"test://readme"}]})),
-                                "resources/templates/list"=>Ok(json!({"resourceTemplates":[{"name":"item","uriTemplate":"test://item/{id}"}]})),
-                                "skills/list"=>Ok(json!({"resultType":"complete","ttlMs":0,"cacheScope":"server","skills":[skill_entry()]})),
-                                "skills/get"=>Ok(json!({"resultType":"complete","ttlMs":0,"cacheScope":"server","skill":if state.wrong_skill {let mut value=skill_entry();value["uri"]=json!("skill://other/SKILL.md");value}else{skill_entry()}})),
-                                "resources/directory/read"=>Ok(json!({"resultType":"complete","resources":[{"uri":"skill://a/SKILL.md","name":"SKILL.md"}]})),
-                                "resources/read"=>Ok(json!({"contents":[{"uri":params["uri"],"text":if state.corrupt{"# Other\n"}else{"# Guide\n"}}]})),
-                                _=>Err(-32601),
+                let incoming = if connections.is_empty() {
+                    listener.accept().await
+                } else {
+                    let next = futures_util::select! {
+                        incoming = listener.accept().fuse() => Some(incoming),
+                        completed = connections.join_next().fuse() => {
+                            completed.unwrap().unwrap();
+                            None
+                        }
+                    };
+                    let Some(incoming) = next else {
+                        continue;
+                    };
+                    incoming
+                };
+                let (mut stream, _) = incoming.unwrap();
+                let state = observed.clone();
+                connections.spawn_local(async move {
+                    let mut request = Vec::new();
+                    let headers_end = loop {
+                        let BufResult(res, buffer) = stream.read(Vec::with_capacity(2048)).await;
+                        let length = res.unwrap();
+                        if length == 0 {
+                            return;
+                        }
+                        request.extend_from_slice(&buffer[..length]);
+                        if let Some(offset) = request.windows(4).position(|window| window == b"\r\n\r\n") {
+                            break offset + 4;
+                        }
+                    };
+                    let headers = String::from_utf8(request[..headers_end].to_vec()).unwrap();
+                    let method = headers.split_whitespace().next().unwrap();
+                    let length = headers.lines().find_map(|line| line.split_once(':').filter(|(key, _)| key.eq_ignore_ascii_case("content-length")).map(|(_, value)| value.trim().parse::<usize>().unwrap())).unwrap_or(0);
+                    while request.len() < headers_end + length {
+                        let BufResult(res, buffer) = stream.read(Vec::with_capacity(2048)).await;
+                        let length = res.unwrap();
+                        if length == 0 {
+                            return;
+                        }
+                        request.extend_from_slice(&buffer[..length]);
+                    }
+                    let body = if length == 0 { Value::Null } else { serde_json::from_slice(&request[headers_end..headers_end + length]).unwrap() };
+                    let (status, content_type, response) = {
+                        let mut state = state.lock().unwrap();
+                        state.requests.push((method.into(), headers.clone(), body.clone()));
+                        if method != "POST" { (405, "application/json", String::new()) } else if body.get("id").is_none() { (202, "application/json", String::new()) } else {
+                            let params = &body["params"];
+                            let result = match body["method"].as_str().unwrap() {
+                                "initialize" => Ok(json!({"protocolVersion":"2025-11-25","serverInfo":{"name":"loopback","version":"1"},"capabilities":{"tools":{"listChanged":true},"prompts":{},"resources":{"listChanged":true},"extensions":{"io.modelcontextprotocol/skills":{"directoryRead":true}}},"instructions":"  Use loopback tools.  "})),
+                                "tools/list" => Ok(if state.duplicate || params.get("cursor").is_none() { let mut value = json!({"tools":[{"name":"first","inputSchema":{"type":"object"},"outputSchema":{"type":"object","properties":{"value":{"type":"string"}},"required":["value"]}}],"nextCursor":"second"}); if state.unicode_output { value["tools"][0]["outputSchema"]["properties"]["value"]["minLength"] = json!(2); } value } else { json!({"tools":[{"name":"second","inputSchema":{"type":"object"},"outputSchema":{"type":"object","properties":{"value":{"type":"number"}},"required":["value"]}}]}) }),
+                                "tools/call" => Ok(json!({"content":[],"structuredContent":{"value":if state.unicode_output { json!("💡") } else if params["name"] == "first" { json!(42) } else { json!(1) }}})),
+                                "prompts/list" => Ok(json!({"prompts":[{"name":"hello","arguments":[{"name":"person","required":true}]}]})),
+                                "prompts/get" => Ok(json!({"messages":[{"role":"user","content":{"type":"text","text":"Hello"}}]})),
+                                "resources/list" if state.unsupported => Err(-32601),
+                                "resources/list" => Ok(json!({"resources":[{"name":"readme","uri":"test://readme"}]})),
+                                "resources/templates/list" => Ok(json!({"resourceTemplates":[{"name":"item","uriTemplate":"test://item/{id}"}]})),
+                                "skills/list" => Ok(json!({"resultType":"complete","ttlMs":0,"cacheScope":"server","skills":[skill_entry()]})),
+                                "skills/get" => Ok(json!({"resultType":"complete","ttlMs":0,"cacheScope":"server","skill":if state.wrong_skill { let mut value = skill_entry(); value["uri"] = json!("skill://other/SKILL.md"); value } else { skill_entry() }})),
+                                "resources/directory/read" => Ok(json!({"resultType":"complete","resources":[{"uri":"skill://a/SKILL.md","name":"SKILL.md"}]})),
+                                "resources/read" => Ok(json!({"contents":[{"uri":params["uri"],"text":if state.corrupt { "# Other\n" } else { "# Guide\n" }}]})),
+                                _ => Err(-32601),
                             };
-                            let response=match result {Ok(result)=>json!({"jsonrpc":"2.0","id":body["id"],"result":result}),Err(code)=>json!({"jsonrpc":"2.0","id":body["id"],"error":{"code":code,"message":"Method not found"}})};
-                            if state.sse{(200,"text/event-stream",format!("event: message\ndata: {response}\n\n"))}else{(200,"application/json",response.to_string())}
-                        }};
-                        let headers=format!("HTTP/1.1 {status} OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",response.len());
-                        stream.write_all(headers.as_bytes()).await.unwrap();stream.write_all(response.as_bytes()).await.unwrap();
-                    });},
-                    completed=connections.join_next(),if !connections.is_empty()=>{completed.unwrap().unwrap();},
-                }
+                            let response = match result { Ok(result) => json!({"jsonrpc":"2.0","id":body["id"],"result":result}), Err(code) => json!({"jsonrpc":"2.0","id":body["id"],"error":{"code":code,"message":"Method not found"}}) };
+                            if state.sse { (200, "text/event-stream", format!("event: message\ndata: {response}\n\n")) } else { (200, "application/json", response.to_string()) }
+                        }
+                    };
+                    let headers = format!("HTTP/1.1 {status} OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", response.len());
+                    stream.write_all(headers).await.0.unwrap();
+                    stream.write_all(response).await.0.unwrap();
+                });
             }
         });
         Self { url, state, task }
@@ -94,7 +130,7 @@ impl Server {
         .await
         .unwrap()
     }
-    async fn close(self) {
+    async fn close(mut self) {
         self.task.abort();
         assert!(self.task.await.unwrap_err().is_cancelled());
     }
@@ -104,7 +140,7 @@ fn skill_entry() -> Value {
     json!({"uri":"skill://a/SKILL.md","frontmatter":{"name":"a","description":"d"},"resources":[{"uri":"skill://a/SKILL.md","digest":ycoding_core::resources::mcp::skills::digest(b"# Guide\n"),"size":8}]})
 }
 
-#[tokio::test]
+#[compio::test]
 async fn real_http_json_and_sse_catalog_call_prompt_resource_and_skill_flow() {
     for sse in [false, true] {
         let server = Server::new(sse).await;
@@ -193,7 +229,7 @@ async fn real_http_json_and_sse_catalog_call_prompt_resource_and_skill_flow() {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn unsupported_resource_methods_are_cached_and_duplicate_cursors_fail() {
     let server = Server::new(false).await;
     let connection = server.connect().await;
@@ -230,7 +266,7 @@ async fn unsupported_resource_methods_are_cached_and_duplicate_cursors_fail() {
     server.close().await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn wire_headers_and_close_match_the_typescript_transport_contract() {
     let server = Server::new(false).await;
     let connection = server.connect().await;
@@ -277,7 +313,7 @@ async fn wire_headers_and_close_match_the_typescript_transport_contract() {
     server.close().await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn output_schema_string_lengths_count_unicode_code_points_not_utf16_units() {
     let server = Server::new(false).await;
     server.state.lock().unwrap().unicode_output = true;

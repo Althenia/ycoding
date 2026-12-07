@@ -25,7 +25,7 @@ fn context() -> Context {
     Context::new("ses_unified", "build", "msg_unified", "outer_call").unwrap()
 }
 
-#[tokio::test]
+#[compio::test]
 async fn direct_tool_is_discoverable_and_callable_in_code_mode() {
     let registry = registry();
     let tool = Arc::new(DynamicTool::new(
@@ -75,7 +75,7 @@ async fn direct_tool_is_discoverable_and_callable_in_code_mode() {
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn nested_tool_runs_registry_hooks_with_outer_call_identity() {
     let registry = registry();
     let seen = Arc::new(Mutex::new(Vec::new()));

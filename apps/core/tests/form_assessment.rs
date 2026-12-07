@@ -99,7 +99,7 @@ fn data(harness: &Harness, kind: &str) -> Vec<JsonValue> {
 }
 
 async fn settle(wait: Wait<form::State>) -> form::State {
-    tokio::time::timeout(BOUND, wait)
+    ycoding_core::exec::timeout(BOUND, wait)
         .await
         .expect("form did not settle")
         .expect("form sender dropped")
@@ -126,7 +126,7 @@ fn auto_answer() -> Option<Automatic> {
     })
 }
 
-#[tokio::test]
+#[compio::test]
 async fn manual_waits_for_a_typed_answer_without_any_assessment() {
     let (harness, root) = session(DecisionMode::Manual).await;
     let forms = service(&harness);
@@ -150,7 +150,7 @@ async fn manual_waits_for_a_typed_answer_without_any_assessment() {
     assert_eq!(kinds(&harness), ["form.created", "form.replied"]);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn auto_answers_the_unique_recommended_option_then_the_first_valid_option() {
     for (field, expected) in [
         (
@@ -178,7 +178,7 @@ async fn auto_answers_the_unique_recommended_option_then_the_first_valid_option(
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn auto_answers_free_text_numbers_and_booleans_with_valid_fallbacks() {
     let (harness, root) = session(DecisionMode::Auto).await;
     let forms = service(&harness);
@@ -203,7 +203,7 @@ async fn auto_answers_free_text_numbers_and_booleans_with_valid_fallbacks() {
     assert!(forms.get(&info.id).unwrap().assessment.is_none());
 }
 
-#[tokio::test]
+#[compio::test]
 async fn auto_answers_external_acknowledgements_awake_or_asleep() {
     for asleep in [false, true] {
         let (harness, root) = session(DecisionMode::Auto).await;
@@ -227,7 +227,7 @@ async fn auto_answers_external_acknowledgements_awake_or_asleep() {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn switching_to_auto_answers_a_pending_form_once() {
     let (harness, root) = session(DecisionMode::Manual).await;
     let forms = service(&harness);
@@ -250,7 +250,7 @@ async fn switching_to_auto_answers_a_pending_form_once() {
     assert_eq!(data(&harness, "form.replied").len(), 1);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn manual_defers_while_asleep_without_answering() {
     let (harness, root) = session(DecisionMode::Manual).await;
     harness.autonomy().set_defer(&root, true).await.unwrap();
@@ -292,7 +292,7 @@ fn reconsider(
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn native_coordination_settles_an_auto_answer_once_with_coordinator_attribution() {
     let (harness, root) = session(DecisionMode::Manual).await;
     let forms = service(&harness);
@@ -345,7 +345,7 @@ async fn native_coordination_settles_an_auto_answer_once_with_coordinator_attrib
     assert!(matches!(repeated.outcome, DecisionOutcome::Stale));
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_coordinator_supplied_answer_is_stored_with_its_source() {
     let (harness, root) = session(DecisionMode::Manual).await;
     let forms = service(&harness);
@@ -391,7 +391,7 @@ async fn a_coordinator_supplied_answer_is_stored_with_its_source() {
     assert_eq!(forms.settlement(&missing).err(), Some(FormsError::NotFound));
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_client_supplied_assessment_is_discarded_at_creation() {
     let (harness, root) = session(DecisionMode::Manual).await;
     let forms = service(&harness);

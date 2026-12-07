@@ -4,12 +4,13 @@ use super::{
     value::{concat, os_text},
 };
 use crate::{platform::diff, session::projector};
+use async_channel as mpsc;
+use futures_channel::oneshot;
 use std::{
     path::PathBuf,
     sync::{Arc, Mutex},
     time::{SystemTime, UNIX_EPOCH},
 };
-use tokio::sync::{mpsc, oneshot};
 use ycoding_schema::{JsonValue, LosslessString, ObjectEncoder, session};
 use ycoding_store::session::NewEvent;
 
@@ -72,7 +73,7 @@ enum Job {
 
 pub(crate) struct SessionTranscript {
     options: TranscriptOptions,
-    queue: mpsc::UnboundedSender<Job>,
+    queue: mpsc::Sender<Job>,
 }
 
 fn now_ms() -> i64 {
@@ -94,9 +95,9 @@ fn inside(directory: &str, target: &str) -> Option<String> {
 
 impl SessionTranscript {
     pub(crate) fn new(options: TranscriptOptions) -> Arc<Self> {
-        let (queue, mut jobs) = mpsc::unbounded_channel::<Job>();
-        tokio::spawn(async move {
-            while let Some(job) = jobs.recv().await {
+        let (queue, jobs) = mpsc::unbounded::<Job>();
+        crate::exec::spawn(async move {
+            while let Ok(job) = jobs.recv().await {
                 match job {
                     Job::Run(work) => work.await,
                     Job::Flush(done) => {
@@ -104,12 +105,13 @@ impl SessionTranscript {
                     }
                 }
             }
-        });
+        })
+        .detach();
         Arc::new(Self { options, queue })
     }
 
     fn enqueue(&self, work: impl std::future::Future<Output = ()> + Send + 'static) {
-        let _ = self.queue.send(Job::Run(Box::pin(work)));
+        let _ = self.queue.try_send(Job::Run(Box::pin(work)));
     }
 
     fn publish(&self, type_: &'static str, data: JsonValue) -> BoxFuture<'static, ()> {
@@ -301,7 +303,7 @@ impl ProcessRecording for Recording {
             .finish();
         let publish = self.transcript.publish("session.shell.ended.1", data);
         self.transcript.enqueue(async move {
-            if let Err(error) = tokio::fs::write(&file, &output).await {
+            if let Err(error) = crate::exec::fs::write(&file, &output).await {
                 tracing::warn!(%error, "CCA transcript recording failed");
             }
             publish.await;
@@ -334,9 +336,9 @@ impl Recorder for Arc<SessionTranscript> {
         self.enqueue(async move {
             let prepared = async {
                 if let Some(parent) = file.parent() {
-                    tokio::fs::create_dir_all(parent).await?;
+                    crate::exec::fs::create_dir_all(parent).await?;
                 }
-                tokio::fs::write(&file, b"").await
+                crate::exec::fs::write(&file, b"").await
             }
             .await;
             if let Err(error) = prepared {
@@ -498,7 +500,7 @@ impl Recorder for Arc<SessionTranscript> {
 
     fn flush(&self) -> BoxFuture<'static, ()> {
         let (done, wait) = oneshot::channel();
-        let queued = self.queue.send(Job::Flush(done)).is_ok();
+        let queued = self.queue.try_send(Job::Flush(done)).is_ok();
         Box::pin(async move {
             if queued {
                 let _ = wait.await;

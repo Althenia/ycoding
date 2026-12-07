@@ -30,7 +30,7 @@ impl ProcessAttempt for Fake {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn process_attempt_streams_text_tool_call_and_usage() {
     let mut route = Route::openai_chat();
     route.transport = Transport::Process(Arc::new(Fake));

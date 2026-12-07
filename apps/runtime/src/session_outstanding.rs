@@ -15,7 +15,7 @@ pub async fn read(
     let orchestration = core.orchestration.clone();
     let jobs = core.execution.jobs().clone();
     let failures = request.query.failures.unwrap_or(false);
-    let found = tokio::task::spawn_blocking(move || {
+    let found = ycoding_core::exec::spawn_blocking(move || {
         outstanding::read(&sessions, &orchestration, &jobs, &active, failures)
     })
     .await

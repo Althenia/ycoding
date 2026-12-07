@@ -68,7 +68,7 @@ fn the_catalog_is_the_palette_plus_every_advertised_slash_command_without_aliase
     let mut expected = vec!["palette"];
     expected.extend(BUILT_IN_SLASH_COMMANDS.iter().map(|command| command.name));
     assert_eq!(ids, expected);
-    assert_eq!(ids.len(), 65);
+    assert_eq!(ids.len(), 66);
     assert_eq!(
         parse_overrides(Some(
             r#"{"companion":{"key":"J","modifier":"primary-shift"}}"#

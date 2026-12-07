@@ -33,7 +33,7 @@ use ycoding_runtime::{
 };
 
 struct Access(String);
-static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+static SERIAL: maitake_sync::Mutex<()> = maitake_sync::Mutex::new(());
 
 impl Credentials for Access {
     fn enrolled(&self) -> ycoding_runtime::Boxed<Result<Enrolled, Error>> {
@@ -68,7 +68,7 @@ async fn status(relay: &mut Relay, generation: usize, attention: &[&str]) -> v5:
     status
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn completion_fixture_preserves_typed_session_lifecycle_reads() {
     let _serial = SERIAL.lock().await;
     let id = session::Id::new("ses_status_lifecycle").unwrap();
@@ -85,10 +85,10 @@ async fn completion_fixture_preserves_typed_session_lifecycle_reads() {
     }));
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn authoritative_family_requests_failures_and_reconnect_publish_status() {
     let _serial = SERIAL.lock().await;
-    tokio::time::timeout(Duration::from_secs(60), async {
+    ycoding_core::exec::timeout(Duration::from_secs(60), async {
         let root = session::Id::new("ses_get").unwrap();
         let child = session::Id::new("ses_status_child").unwrap();
         world().store.submit(|tx| {
@@ -172,7 +172,7 @@ async fn authoritative_family_requests_failures_and_reconnect_publish_status() {
     }).await.unwrap();
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn completion_baseline_pages_are_bounded_ordered_and_terminated() {
     let _serial = SERIAL.lock().await;
     use ycoding_core::ycoding_store::session::{NewEvent, SessionTable, append};
@@ -452,7 +452,7 @@ async fn connect(relay: &Relay, name: &str) -> (Connector, Control) {
     (connector, control)
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn lost_work_is_reported_loss_only_and_yields_to_requests_and_failures() {
     let _serial = SERIAL.lock().await;
     const MINE: &[&str] = &[
@@ -461,7 +461,7 @@ async fn lost_work_is_reported_loss_only_and_yields_to_requests_and_failures() {
         "ses_cs_lost_pending",
         "ses_cs_failed",
     ];
-    tokio::time::timeout(Duration::from_secs(60), async {
+    ycoding_core::exec::timeout(Duration::from_secs(60), async {
         for id in MINE {
             support::insert_session(id, "/project", None).await;
         }
@@ -496,10 +496,10 @@ async fn lost_work_is_reported_loss_only_and_yields_to_requests_and_failures() {
     .unwrap();
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn open_review_items_hold_attention_without_a_live_waiter_until_withdrawn() {
     let _serial = SERIAL.lock().await;
-    tokio::time::timeout(Duration::from_secs(60), async {
+    ycoding_core::exec::timeout(Duration::from_secs(60), async {
         support::insert_session("ses_cs_review", "/project", None).await;
         world()
             .store

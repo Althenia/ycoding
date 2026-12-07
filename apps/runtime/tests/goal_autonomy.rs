@@ -3,17 +3,15 @@ mod production_owner;
 
 mod support;
 
+use compio::net::TcpListener;
+use futures_channel::oneshot;
 use prost::{Message, Name};
 use std::{
     collections::{BTreeMap, VecDeque},
     sync::{Arc, Mutex},
     time::Duration,
 };
-use tokio::{
-    net::TcpListener,
-    sync::{mpsc, oneshot},
-    time::timeout,
-};
+use ycoding_core::exec::timeout;
 use ycoding_core::session::autonomy::{RequestFailure, RequestStatus};
 use ycoding_core::{
     resources::{catalog::models_dev, config},
@@ -307,7 +305,7 @@ async fn native_spending_turn(
     core: &Core,
     client: &mut support::Client,
     id: &session::Id,
-    turns: &mut tokio::sync::watch::Receiver<usize>,
+    turns: &mut see::sync::Receiver<usize>,
 ) {
     use ycoding_core::{
         event_feed::{Data, Payload, Scope},
@@ -320,11 +318,11 @@ async fn native_spending_turn(
         .await
         .unwrap();
     let (_, location) = core.locations.session(id).unwrap();
-    let ready = Arc::new(tokio::sync::Notify::new());
+    let ready = Arc::new(maitake_sync::WaitQueue::new());
     let wake = ready.clone();
     let events = core
         .events
-        .subscribe(Scope::Session(id.clone()), None, move || wake.notify_one())
+        .subscribe(Scope::Session(id.clone()), None, move || wake.wake())
         .unwrap();
     let effects = std::sync::atomic::AtomicUsize::new(0);
     let (request_id, wait) = location
@@ -367,7 +365,7 @@ async fn native_spending_turn(
                     return;
                 }
             }
-            ready.notified().await;
+            let _ = ready.wait().await;
         }
     })
     .await
@@ -462,12 +460,12 @@ async fn flow(host: &production_owner::Host, settlement: bool) {
         replies.lock().unwrap().push_back((200, STEER));
     }
     let scripted = replies.clone();
-    let (requests, mut received) = mpsc::unbounded_channel();
-    let hold = Arc::new(tokio::sync::Mutex::new(None::<oneshot::Receiver<()>>));
+    let (requests, received) = async_channel::unbounded();
+    let hold = Arc::new(maitake_sync::Mutex::new(None::<oneshot::Receiver<()>>));
     let held = hold.clone();
-    let (stop_provider, stopped_provider) = tokio::sync::watch::channel(false);
+    let (stop_provider, stopped_provider) = see::sync::channel(false);
     let stopped_requests = stopped_provider.clone();
-    let (turn_count, mut turns) = tokio::sync::watch::channel(0_usize);
+    let (turn_count, mut turns) = see::sync::channel(0_usize);
     let handler = axum::routing::post(move |body: axum::body::Bytes| {
         let scripted = scripted.clone();
         let first_turn = first_turn.clone();
@@ -481,7 +479,7 @@ async fn flow(host: &production_owner::Host, settlement: bool) {
                     .unwrap();
             let helper = stringify_json(&body).contains("Recent conversation context:");
             if helper {
-                requests.send(body).unwrap();
+                requests.try_send(body).unwrap();
                 if let Some(gate) = held.lock().await.take() {
                     let _ = gate.await;
                 }
@@ -518,9 +516,9 @@ async fn flow(host: &production_owner::Host, settlement: bool) {
     let router = axum::Router::new()
         .route("/chat/completions", handler.clone())
         .route("/responses", handler);
-    let provider = tokio::spawn(async move {
+    let provider = ycoding_core::exec::spawn_local(async move {
         let mut stopped = stopped_provider;
-        axum::serve(listener, router)
+        cyper_axum::serve(listener, router)
             .with_graceful_shutdown(async move {
                 let _ = stopped.wait_for(|stopped| *stopped).await;
             })
@@ -913,7 +911,7 @@ async fn flow(host: &production_owner::Host, settlement: bool) {
         *hold.lock().await = Some(gate);
         let expected =
             std::env::var("YCODING_TEST_GOAL_EXPECT").unwrap_or_else(|_| "Goal accepted".into());
-        let mut terminal = tokio::process::Command::new("python3")
+        let terminal = compio::process::Command::new("python3")
             .arg(concat!(
                 env!("CARGO_MANIFEST_DIR"),
                 "/tests/fixtures/goal/tui.py"
@@ -922,7 +920,6 @@ async fn flow(host: &production_owner::Host, settlement: bool) {
             .arg(format!("http://{}", server.address()))
             .arg(root.join("project"))
             .arg(&expected)
-            .kill_on_drop(true)
             .spawn()
             .unwrap();
         let status = terminal.wait().await.unwrap();
@@ -932,7 +929,8 @@ async fn flow(host: &production_owner::Host, settlement: bool) {
             .unwrap()
             .unwrap();
         if let Ok(ms) = std::env::var("YCODING_TEST_GOAL_HOLD_MS") {
-            tokio::time::sleep(Duration::from_millis(ms.parse().expect("hold duration"))).await;
+            ycoding_core::exec::sleep(Duration::from_millis(ms.parse().expect("hold duration")))
+                .await;
         }
         release.send(()).unwrap();
         wait_status(&core, &id, 1, RequestStatus::Active).await;
@@ -1226,7 +1224,7 @@ async fn flow(host: &production_owner::Host, settlement: bool) {
     replies.lock().unwrap().push_back((200, SYNTHESIS));
     let mut peer = support::Client::open(server.address(), &[]).await.unwrap();
     let generation = generation + 1;
-    let (first, second) = tokio::join!(
+    let (first, second) = futures_util::join!(
         client.call(
             "session.autonomy.set",
             support::session_scope("ses_goal"),

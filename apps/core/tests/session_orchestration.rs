@@ -213,7 +213,7 @@ async fn raw_change(
         .map(|_| ())
 }
 
-#[tokio::test]
+#[compio::test]
 async fn launch_creates_a_background_child_session_with_durable_task_and_pending_input() {
     let harness = harness();
     let parent_ceiling = ruleset(r#"[{"action":"question","resource":"*","effect":"deny"}]"#);
@@ -286,7 +286,7 @@ async fn launch_creates_a_background_child_session_with_durable_task_and_pending
     assert_eq!(harness.service.list(&id("ses_one")).unwrap(), vec![task]);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn selected_context_is_admitted_once_and_launch_retries_do_not_reread_parent_messages() {
     let harness = harness();
     let selected_id = message("msg_selected");
@@ -362,7 +362,7 @@ async fn selected_context_is_admitted_once_and_launch_retries_do_not_reread_pare
     ));
 }
 
-#[tokio::test]
+#[compio::test]
 async fn an_unavailable_selected_message_fails_before_child_creation() {
     let harness = harness();
     let selected = ycoding_core::session::shared_context::Selection::decode(
@@ -390,7 +390,7 @@ async fn an_unavailable_selected_message_fails_before_child_creation() {
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn identical_launch_retries_return_the_task_and_conflicting_retries_are_rejected() {
     let harness = harness();
     let first = harness
@@ -429,7 +429,7 @@ async fn identical_launch_retries_return_the_task_and_conflicting_retries_are_re
     ));
 }
 
-#[tokio::test]
+#[compio::test]
 async fn nesting_is_bounded_and_the_ceiling_inherits_transitively_without_escalation() {
     let harness = harness();
     let child = harness
@@ -483,7 +483,7 @@ async fn nesting_is_bounded_and_the_ceiling_inherits_transitively_without_escala
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn ownership_is_enforced_for_every_parent_control() {
     let harness = harness();
     let child = launched(&harness, "call_1").await;
@@ -519,7 +519,7 @@ async fn ownership_is_enforced_for_every_parent_control() {
     assert!(harness.service.get(&id("ses_one"), &child).is_ok());
 }
 
-#[tokio::test]
+#[compio::test]
 async fn questions_wait_for_a_human_unless_the_family_is_autonomous() {
     let harness = harness();
     let child = launched(&harness, "call_1").await;
@@ -604,7 +604,7 @@ async fn questions_wait_for_a_human_unless_the_family_is_autonomous() {
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn an_active_parent_goal_never_answers_child_questions() {
     let harness = harness();
     let child = launched(&harness, "call_1").await;
@@ -626,7 +626,7 @@ async fn an_active_parent_goal_never_answers_child_questions() {
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_waiting_child_question_notifies_the_parent_once_and_the_answer_resumes_the_child_with_provenance()
  {
     let harness = harness();
@@ -709,7 +709,7 @@ async fn a_waiting_child_question_notifies_the_parent_once_and_the_answer_resume
     ));
 }
 
-#[tokio::test]
+#[compio::test]
 async fn settlement_notifies_the_parent_once_and_is_idempotent() {
     let harness = harness();
     let child = launched(&harness, "call_1").await;
@@ -759,7 +759,7 @@ async fn settlement_notifies_the_parent_once_and_is_idempotent() {
     assert!(notifications(&harness.store)[0].delivered == 1);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn cancel_interrupts_once_and_rejects_settled_tasks() {
     let harness = harness();
     let child = launched(&harness, "call_1").await;
@@ -792,7 +792,7 @@ async fn cancel_interrupts_once_and_rejects_settled_tasks() {
     ));
 }
 
-#[tokio::test]
+#[compio::test]
 async fn notification_wake_storage_failures_propagate_and_leave_the_original_notice_retryable() {
     struct FailedWake;
     impl Execution for FailedWake {
@@ -839,7 +839,7 @@ async fn notification_wake_storage_failures_propagate_and_leave_the_original_not
     assert_eq!(notifications(&harness.store)[0].delivered, 1);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn parent_messages_restart_a_terminal_child_only_for_new_pending_work() {
     let harness = harness();
     let child = launched(&harness, "call_1").await;
@@ -872,7 +872,7 @@ async fn parent_messages_restart_a_terminal_child_only_for_new_pending_work() {
     assert!(harness.service.resume(&id("ses_one"), &child).await.is_ok());
 }
 
-#[tokio::test]
+#[compio::test]
 async fn parent_input_is_held_behind_a_staged_child_revert_without_waking_it() {
     let harness = harness();
     let child = launched(&harness, "call_1").await;
@@ -928,7 +928,7 @@ async fn parent_input_is_held_behind_a_staged_child_revert_without_waking_it() {
     assert_eq!(harness.recorder.woken().len(), woken);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn an_answer_to_a_waiting_child_is_held_behind_a_staged_revert_without_waking_it() {
     let harness = harness();
     let child = launched(&harness, "call_1").await;
@@ -956,7 +956,7 @@ async fn an_answer_to_a_waiting_child_is_held_behind_a_staged_revert_without_wak
     assert_eq!(harness.recorder.woken().len(), woken);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_notification_is_held_behind_a_staged_parent_revert_without_waking_the_parent() {
     let harness = harness();
     let child = launched(&harness, "call_1").await;
@@ -977,7 +977,7 @@ async fn a_notification_is_held_behind_a_staged_parent_revert_without_waking_the
     assert_eq!(harness.recorder.woken().len(), woken);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn progress_is_bounded_and_rejected_outside_running() {
     let harness = harness();
     let child = launched(&harness, "call_1").await;
@@ -996,7 +996,7 @@ async fn progress_is_bounded_and_rejected_outside_running() {
     ));
 }
 
-#[tokio::test]
+#[compio::test]
 async fn invalid_projected_transitions_are_rejected_without_changing_the_task() {
     let harness = harness();
     let child = launched(&harness, "call_1").await;
@@ -1027,7 +1027,7 @@ async fn invalid_projected_transitions_are_rejected_without_changing_the_task() 
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn team_view_rehydrates_from_durable_state_and_observations_ignore_clocks() {
     let harness = harness();
     let first = launched(&harness, "call_1").await;
@@ -1110,7 +1110,7 @@ async fn team_view_rehydrates_from_durable_state_and_observations_ignore_clocks(
     assert!(view.text.len() <= TEAM_VIEW_BYTES);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn live_task_owner_survives_startup() {
     let harness = harness();
     let child = launched(&harness, "call_live").await;
@@ -1217,7 +1217,7 @@ fn restart_events(harness: &Harness) -> Vec<ycoding_store::session::Event> {
 }
 
 #[cfg(unix)]
-#[tokio::test]
+#[compio::test]
 async fn live_external_task_owner_survives_reopen_and_is_lost_after_exit() {
     let path = TaskDatabase(std::env::temp_dir().join(format!(
             "ycoding-owner-fence-{}-{}.redb",
@@ -1227,12 +1227,11 @@ async fn live_external_task_owner_survives_reopen_and_is_lost_after_exit() {
                 .unwrap()
                 .as_nanos()
         )));
-    let mut owner = tokio::process::Command::new("sleep")
+    let mut owner = compio::process::Command::new("sleep")
         .arg("60")
-        .kill_on_drop(true)
         .spawn()
         .unwrap();
-    let identity = ledger::identify(owner.id().unwrap()).await.unwrap();
+    let identity = ledger::identify(owner.id()).await.unwrap();
     let harness = persistent_harness(&path.0, true);
     let child = launched(&harness, "call_external").await;
     set_owner(
@@ -1250,7 +1249,7 @@ async fn live_external_task_owner_survives_reopen_and_is_lost_after_exit() {
     assert_eq!(task_row(&harness.store, &child), before);
     assert!(restart_events(&harness).is_empty());
     assert!(harness.recorder.woken().is_empty());
-    owner.kill().await.unwrap();
+    owner.kill().unwrap();
     owner.wait().await.unwrap();
     assert_eq!(
         harness.service.reconcile_stale().await.unwrap(),
@@ -1291,7 +1290,7 @@ async fn live_external_task_owner_survives_reopen_and_is_lost_after_exit() {
     close(harness);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn missing_dead_and_reused_pid_owners_become_lost_once() {
     let harness = harness();
     let identity = ledger::identify(std::process::id()).await.unwrap();
@@ -1341,7 +1340,8 @@ async fn missing_dead_and_reused_pid_owners_become_lost_once() {
     let woken = harness.recorder.woken();
     let revision = orchestration_revision(&harness.store, "ses_one");
     let other = Service::new(harness.sessions.clone(), harness.recorder.clone());
-    let (first, second) = tokio::join!(harness.service.reconcile_stale(), other.reconcile_stale());
+    let (first, second) =
+        futures_util::join!(harness.service.reconcile_stale(), other.reconcile_stale());
     assert_eq!(first.unwrap() + second.unwrap(), children.len());
     for child in &children {
         let row = task_row(&harness.store, child);
@@ -1386,7 +1386,7 @@ async fn missing_dead_and_reused_pid_owners_become_lost_once() {
     assert_eq!(harness.recorder.woken(), woken_after_launch);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn process_list_failure_defers_reconciliation() {
     let harness = harness();
     let child = launched(&harness, "call_unreadable").await;
@@ -1426,7 +1426,7 @@ async fn process_list_failure_defers_reconciliation() {
     assert_eq!(harness.recorder.woken(), woken);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn restart_loss_rebuilds_task_projection_and_outbox_from_durable_history() {
     let original = harness();
     let child = raw_launch(&original, "ses_two", "call_rebuild").await;
@@ -1479,7 +1479,7 @@ async fn restart_loss_rebuilds_task_projection_and_outbox_from_durable_history()
     assert!(rebuilt.recorder.woken().is_empty());
 }
 
-#[tokio::test]
+#[compio::test]
 async fn empty_startup_skips_process_listing_and_settles_once() {
     let harness = harness();
     assert_eq!(
@@ -1509,7 +1509,7 @@ async fn empty_startup_skips_process_listing_and_settles_once() {
     assert_eq!(task_row(&store, &child).state.as_str(), Some("running"));
 }
 
-#[tokio::test]
+#[compio::test]
 async fn launch_start_answer_claim_owner_other_changes_preserve_it() {
     let harness = harness();
     let child = raw_launch(&harness, "ses_two", "call_claims").await;
@@ -1635,7 +1635,7 @@ async fn launch_start_answer_claim_owner_other_changes_preserve_it() {
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn restart_reconciliation_marks_active_tasks_lost_without_waking_the_parent() {
     let harness = harness();
     let running = launched(&harness, "call_1").await;
@@ -1691,7 +1691,7 @@ async fn restart_reconciliation_marks_active_tasks_lost_without_waking_the_paren
     assert!(harness.sessions.pending(&expected).unwrap().is_some());
 }
 
-#[tokio::test]
+#[compio::test]
 async fn child_autonomy_inherits_the_strongest_ancestor_level_but_no_goal_authority() {
     let harness = harness();
     let child = launched(&harness, "call_1").await;
@@ -1718,7 +1718,7 @@ async fn child_autonomy_inherits_the_strongest_ancestor_level_but_no_goal_author
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn goal_continuation_waits_for_active_children() {
     use ycoding_core::session::autonomy::{Steer, SteerFuture, SteerRequest, continue_goal};
     struct Next;
@@ -1849,7 +1849,7 @@ async fn admit(harness: &Harness, child: &session::Id, message_id: &str) {
         .unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn deleting_a_child_session_removes_its_task_and_bumps_the_parent_revision() {
     let harness = harness();
     let child = launched(&harness, "call_1").await;
@@ -1888,7 +1888,7 @@ async fn deleting_a_child_session_removes_its_task_and_bumps_the_parent_revision
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn step_events_mark_and_clear_the_in_flight_attempt() {
     let harness = harness();
     let child = launched(&harness, "call_1").await;
@@ -1913,7 +1913,7 @@ async fn step_events_mark_and_clear_the_in_flight_attempt() {
     assert_eq!(task_row(&harness.store, &child).attempt_started, 0);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn recovery_never_replays_an_in_flight_attempt_and_drains_only_durable_pending_work() {
     let harness = harness();
     let cancelling = launched(&harness, "call_cancelling").await;
@@ -1966,7 +1966,7 @@ async fn recovery_never_replays_an_in_flight_attempt_and_drains_only_durable_pen
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn recovery_restarts_terminal_and_starting_tasks_only_with_durable_pending_work() {
     let harness = harness();
     let finished = launched(&harness, "call_finished").await;
@@ -1992,7 +1992,7 @@ async fn recovery_restarts_terminal_and_starting_tasks_only_with_durable_pending
     assert_eq!(harness.recorder.woken().len(), woken_before + 2);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_starting_task_without_durable_pending_work_is_started_then_lost() {
     let harness = harness();
     let starting = raw_launch(&harness, "ses_two", "call_starting").await;
@@ -2034,7 +2034,7 @@ fn names(tasks: &[ycoding_schema::session_orchestration::Task]) -> Vec<String> {
         .collect()
 }
 
-#[tokio::test]
+#[compio::test]
 async fn pages_rank_pinned_then_waiting_starting_running_cancelling_and_settled_with_symmetric_cursors()
  {
     let harness = harness();
@@ -2199,7 +2199,7 @@ async fn launch_holding(harness: &Harness, guardrails: &Guardrails, call: &str) 
         .session_id
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_launched_child_holds_one_subagent_slot_and_the_limit_message_names_its_setting() {
     let harness = harness();
     let guardrails = guarded(&harness.store, 1);
@@ -2235,7 +2235,7 @@ async fn a_launched_child_holds_one_subagent_slot_and_the_limit_message_names_it
     reserved(&guardrails, "call_3").await.unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn every_terminal_child_transition_releases_its_subagent_slot() {
     for ending in ["failed", "lost", "cancelled", "restart"] {
         let harness = harness();
@@ -2274,7 +2274,7 @@ async fn every_terminal_child_transition_releases_its_subagent_slot() {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_launch_that_does_not_create_a_child_releases_the_reserved_slot() {
     let harness = harness();
     let guardrails = guarded(&harness.store, 1);
@@ -2291,7 +2291,7 @@ async fn a_launch_that_does_not_create_a_child_releases_the_reserved_slot() {
     assert_eq!(subagents(&guardrails), 0);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_launch_retry_keeps_exactly_one_slot_for_the_child() {
     let harness = harness();
     let guardrails = guarded(&harness.store, 1);
@@ -2307,7 +2307,7 @@ async fn a_launch_retry_keeps_exactly_one_slot_for_the_child() {
     assert_eq!(subagents(&guardrails), 0);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn nested_launches_share_the_root_family_subagent_limit() {
     let harness = harness();
     let guardrails = guarded(&harness.store, 1);
@@ -2333,7 +2333,7 @@ async fn nested_launches_share_the_root_family_subagent_limit() {
     assert_eq!(subagents(&guardrails), 1);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_guardrail_rejection_other_than_capacity_names_the_target() {
     let harness = harness();
     let guardrails = guarded(&harness.store, 1);
@@ -2360,7 +2360,7 @@ async fn a_guardrail_rejection_other_than_capacity_names_the_target() {
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_failed_child_wake_releases_the_launch_reservation() {
     struct Closed;
     impl Execution for Closed {
@@ -2393,7 +2393,7 @@ async fn a_failed_child_wake_releases_the_launch_reservation() {
 #[path = "session_orchestration/questions.rs"]
 mod question_policy_tests;
 
-#[tokio::test]
+#[compio::test]
 async fn starting_shared_context_retry_reuses_pruned_durable_input_and_rejects_foreign_projection()
 {
     use ycoding_store::session::{ContextStateTable, MessageTable};
@@ -2608,7 +2608,7 @@ async fn settle_raised_review(guardrails: &Guardrails, human: bool) {
         if let Some((_, request)) = guardrails.list_ordered().into_iter().next() {
             break request;
         }
-        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        ycoding_core::exec::sleep(std::time::Duration::from_millis(10)).await;
     };
     let session = id("ses_one");
     if human {
@@ -2651,7 +2651,7 @@ async fn settle_raised_review(guardrails: &Guardrails, human: bool) {
     assert!(settled.settled);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn subagent_preflight_reports_coordinator_feedback_and_keeps_a_human_decline_generic() {
     for scenario in ["coordinator", "human"] {
         let harness = harness();
@@ -2675,7 +2675,7 @@ async fn subagent_preflight_reports_coordinator_feedback_and_keeps_a_human_decli
         let parent = id("ses_one");
         let target: ycoding_schema::agent::Id = "explore".into();
         let reserving = reserve(&guardrails, &parent, &target, "Explore", &call);
-        let message = tokio::join!(
+        let message = futures_util::join!(
             reserving,
             settle_raised_review(&guardrails, scenario == "human")
         )
@@ -2757,7 +2757,7 @@ fn task_state(harness: &Harness, child: &session::Id) -> State {
     harness.service.get(&id("ses_one"), child).unwrap().state
 }
 
-#[tokio::test]
+#[compio::test]
 async fn supervising_settlement_holds_completion_and_hands_back_once_per_new_text() {
     let harness = harness();
     let child = launched(&harness, "call_sv_settle").await;
@@ -2824,7 +2824,7 @@ async fn supervising_settlement_holds_completion_and_hands_back_once_per_new_tex
     assert_eq!(notices_for(&rows, &child, "handback").len(), 2);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn supervising_progress_notifies_once_per_new_text_and_memberless_progress_is_silent() {
     let harness = harness();
     let child = launched(&harness, "call_sv_progress").await;
@@ -2871,7 +2871,7 @@ async fn supervising_progress_notifies_once_per_new_text_and_memberless_progress
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn supervising_change_requires_completed_with_members_and_started_resumes_it() {
     let harness = harness();
     let child = launched(&harness, "call_sv_change").await;
@@ -2922,7 +2922,7 @@ async fn supervising_change_requires_completed_with_members_and_started_resumes_
     assert_eq!(task_state(&harness, &child), State::Running);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn supervising_task_accepts_send_and_cancel() {
     let harness = harness();
     let child = launched(&harness, "call_sv_send_cancel").await;
@@ -2959,7 +2959,7 @@ async fn supervising_task_accepts_send_and_cancel() {
     assert_eq!(cancelled.state, State::Cancelled);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn mcp_completion_revives_a_settled_subagent_and_leaves_a_failed_one_idle() {
     let harness = harness();
     let woken = || harness.recorder.woken();
@@ -3002,7 +3002,7 @@ async fn mcp_completion_revives_a_settled_subagent_and_leaves_a_failed_one_idle(
     assert_eq!(woken().len(), before);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_repeated_mcp_completion_reuses_one_deterministic_notice_id() {
     let harness = harness();
     let notifier = mcp_notifier(harness.service.clone());
@@ -3024,7 +3024,7 @@ async fn a_repeated_mcp_completion_reuses_one_deterministic_notice_id() {
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn external_source_subagent_settles_and_dispatches_notification_outbox() {
     let harness = harness();
     let source = ycoding_schema::tool_invocation::Source::External(
@@ -3083,7 +3083,7 @@ fn notice_revision(row: &ycoding_store::session::Pending) -> i64 {
     *revision as i64
 }
 
-#[tokio::test]
+#[compio::test]
 async fn notification_outbox_delivers_revisions_in_numeric_order_within_same_millisecond() {
     let harness = harness();
     let child = launched(&harness, "call_same_ms_order").await;
@@ -3125,7 +3125,7 @@ async fn notification_outbox_delivers_revisions_in_numeric_order_within_same_mil
     assert_eq!(revisions, (1..=12).collect::<Vec<_>>());
 }
 
-#[tokio::test]
+#[compio::test]
 async fn notification_outbox_blocks_later_notices_for_same_task_when_earlier_returns_retry() {
     use std::sync::atomic::{AtomicUsize, Ordering};
 

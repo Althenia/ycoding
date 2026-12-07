@@ -100,10 +100,10 @@ fn policy_uses_reverse_source_order_last_matching_statement_and_reload() {
     assert_eq!(catalog.available(&[]).len(), 2);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn denied_provider_has_no_discovery_or_selected_generation_effects() {
     let calls = Arc::new(AtomicUsize::new(0));
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let listener = compio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let endpoint = format!("http://{}", listener.local_addr().unwrap());
     let app = Router::new()
         .route(
@@ -114,9 +114,9 @@ async fn denied_provider_has_no_discovery_or_selected_generation_effects() {
             }),
         )
         .with_state(calls.clone());
-    let (stop, stopped) = tokio::sync::oneshot::channel();
-    let task = tokio::spawn(async move {
-        axum::serve(listener, app)
+    let (stop, stopped) = futures_channel::oneshot::channel();
+    let task = ycoding_core::exec::spawn_local(async move {
+        cyper_axum::serve(listener, app)
             .with_graceful_shutdown(async {
                 let _ = stopped.await;
             })
@@ -173,7 +173,7 @@ async fn denied_provider_has_no_discovery_or_selected_generation_effects() {
     task.await.unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn denied_selected_profile_never_refreshes_credentials() {
     use ycoding_schema::{DomainEncode, integration_id::IntegrationMethodId};
     let store = Store::disposable(

@@ -1,5 +1,12 @@
 #![allow(dead_code)]
 
+use compio::{
+    BufResult,
+    io::{AsyncRead, AsyncWriteExt},
+    net::{TcpListener, TcpStream},
+};
+use futures_util::FutureExt;
+use maitake_sync::WaitQueue;
 use std::{
     collections::BTreeMap,
     path::PathBuf,
@@ -8,11 +15,6 @@ use std::{
         atomic::{AtomicUsize, Ordering},
     },
     time::Duration,
-};
-use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
-    net::TcpListener,
-    sync::Notify,
 };
 use ycoding_core::{
     event_feed::{Feed, Item, Payload, Scope as FeedScope, Subscriber},
@@ -85,9 +87,9 @@ pub enum Reply {
 
 struct State {
     reply: Mutex<Reply>,
-    gate: Mutex<Option<Arc<Notify>>>,
+    gate: Mutex<Option<Arc<WaitQueue>>>,
     seen: Mutex<Vec<JsonValue>>,
-    started: Notify,
+    started: WaitQueue,
     closed: AtomicUsize,
 }
 
@@ -104,17 +106,18 @@ impl Provider {
             reply: Mutex::new(Reply::Text(String::new())),
             gate: Mutex::new(None),
             seen: Mutex::new(Vec::new()),
-            started: Notify::new(),
+            started: WaitQueue::new(),
             closed: AtomicUsize::new(0),
         });
         let address = format!("http://{}", listener.local_addr().unwrap());
         let shared = state.clone();
-        tokio::spawn(async move {
+        ycoding_core::exec::spawn_local(async move {
             loop {
                 let (stream, _) = listener.accept().await.unwrap();
-                tokio::spawn(serve(stream, shared.clone()));
+                ycoding_core::exec::spawn_local(serve(stream, shared.clone())).detach();
             }
-        });
+        })
+        .detach();
         Self { address, state }
     }
 
@@ -122,14 +125,14 @@ impl Provider {
         *self.state.reply.lock().unwrap() = reply;
     }
 
-    pub fn hold(&self) -> Arc<Notify> {
-        let gate = Arc::new(Notify::new());
+    pub fn hold(&self) -> Arc<WaitQueue> {
+        let gate = Arc::new(WaitQueue::new());
         *self.state.gate.lock().unwrap() = Some(gate.clone());
         gate
     }
 
     pub async fn started(&self) {
-        tokio::time::timeout(Duration::from_secs(10), self.state.started.notified())
+        let _ = ycoding_core::exec::timeout(Duration::from_secs(10), self.state.started.wait())
             .await
             .expect("the provider received no request");
     }
@@ -143,17 +146,16 @@ impl Provider {
             if self.state.closed.load(Ordering::SeqCst) >= count {
                 return;
             }
-            tokio::time::sleep(Duration::from_millis(25)).await;
+            ycoding_core::exec::sleep(Duration::from_millis(25)).await;
         }
         panic!("the provider connection was not closed by the client");
     }
 }
 
-async fn serve(mut stream: tokio::net::TcpStream, state: Arc<State>) {
+async fn serve(mut stream: TcpStream, state: Arc<State>) {
     let mut request = Vec::new();
-    let mut buffer = [0u8; 4096];
     let boundary = loop {
-        let read = stream.read(&mut buffer).await.unwrap();
+        let (read, buffer) = stream.read(Vec::with_capacity(4096)).await.unwrap();
         if read == 0 {
             return;
         }
@@ -172,23 +174,26 @@ async fn serve(mut stream: tokio::net::TcpStream, state: Arc<State>) {
         })
         .unwrap();
     while request.len() - boundary < length {
-        let read = stream.read(&mut buffer).await.unwrap();
+        let (read, buffer) = stream.read(Vec::with_capacity(4096)).await.unwrap();
         request.extend_from_slice(&buffer[..read]);
     }
     state.seen.lock().unwrap().push(
         parse_json(std::str::from_utf8(&request[boundary..boundary + length]).unwrap()).unwrap(),
     );
-    state.started.notify_one();
+    state.started.wake();
     let gate = state.gate.lock().unwrap().clone();
     if let Some(gate) = gate {
-        tokio::select! {
-            _ = gate.notified() => {}
-            read = stream.read(&mut buffer) => {
-                if read.unwrap_or(0) == 0 {
-                    state.closed.fetch_add(1, Ordering::SeqCst);
-                    return;
-                }
+        let closed = {
+            let mut read_fut = std::pin::pin!(stream.read(Vec::with_capacity(4096)).fuse());
+            let mut gate_fut = std::pin::pin!(gate.wait().fuse());
+            futures_util::select! {
+                _ = gate_fut => false,
+                BufResult(read, _) = read_fut => read.unwrap_or(0) == 0,
             }
+        };
+        if closed {
+            state.closed.fetch_add(1, Ordering::SeqCst);
+            return;
         }
     }
     let (status, kind, body) = match &*state.reply.lock().unwrap() {
@@ -213,7 +218,7 @@ async fn serve(mut stream: tokio::net::TcpStream, state: Arc<State>) {
         "HTTP/1.1 {status} Response\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
     );
-    let _ = stream.write_all(response.as_bytes()).await;
+    let _ = stream.write_all(response.into_bytes()).await;
 }
 
 fn sse(text: &str, reason: &str) -> String {

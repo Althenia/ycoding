@@ -7,15 +7,20 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+async-channel.workspace = true
+compio = { workspace = true, features = ["ring"] }
+compio-ws.workspace = true
+cyper.workspace = true
+futures-channel.workspace = true
 futures-util.workspace = true
+http = "=1.5.0"
+maitake-sync.workspace = true
 prost.workspace = true
-reqwest.workspace = true
+see.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 tempfile = "3"
-tokio.workspace = true
-tokio-tungstenite.workspace = true
 url.workspace = true
 ycoding-moq = { path = "../moq" }
 ycoding-protocol = { path = "../protocol" }

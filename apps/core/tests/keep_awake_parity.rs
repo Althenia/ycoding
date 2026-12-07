@@ -33,9 +33,9 @@ fn counted() -> (Service, Arc<AtomicUsize>) {
     )
 }
 async fn eventually(mut done: impl FnMut() -> bool) {
-    tokio::time::timeout(Duration::from_secs(5), async {
+    ycoding_core::exec::timeout(Duration::from_secs(5), async {
         while !done() {
-            tokio::task::yield_now().await;
+            ycoding_core::exec::yield_now().await;
         }
     })
     .await
@@ -52,7 +52,7 @@ fn macos_inhibitor_holds_display_and_idle_sleep_for_the_owner_pid() {
     assert!(matches!(command.stderr, Output::Ignore));
 }
 
-#[tokio::test]
+#[compio::test]
 async fn unsupported_does_not_create_worker_or_spawn() {
     let service = Service::with_command(false, Arc::new(|| panic!("unsupported platform spawned")));
     assert_eq!(service.get().state, State::Unsupported);
@@ -66,16 +66,16 @@ async fn unsupported_does_not_create_worker_or_spawn() {
     service.close().await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn idempotent_concurrent_enables_serialized_switches_and_owner_close() {
     let (service, count) = counted();
     assert_eq!(service.get().state, State::Off);
     assert_eq!(service.get().display, Some(State::Off));
-    let (a, b, c) = tokio::join!(service.set(true), service.set(true), service.set(true));
+    let (a, b, c) = futures_util::join!(service.set(true), service.set(true), service.set(true));
     assert_eq!([a.state, b.state, c.state], [State::On; 3]);
     assert_eq!([a.display, b.display, c.display], [Some(State::On); 3]);
     assert_eq!(count.load(Ordering::SeqCst), 1);
-    let (off, on) = tokio::join!(service.set(false), service.set(true));
+    let (off, on) = futures_util::join!(service.set(false), service.set(true));
     assert_eq!([off.state, on.state], [State::Off, State::On]);
     assert_eq!(
         [off.display, on.display],
@@ -88,7 +88,7 @@ async fn idempotent_concurrent_enables_serialized_switches_and_owner_close() {
     assert_eq!(service.set(true).await.state, State::Off);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn spawn_failure_redacts_command_and_recovers() {
     let broken = Arc::new(AtomicBool::new(true));
     let failure = broken.clone();
@@ -115,7 +115,7 @@ async fn spawn_failure_redacts_command_and_recovers() {
     service.close().await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn early_exit_reports_code_and_disable_resets() {
     let service =
         Service::with_command(true, Arc::new(|| Command::new("/bin/sh", ["-c", "exit 3"])));
@@ -169,7 +169,7 @@ impl Drop for Fixture {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn unexpected_signal_exit_has_no_rearm_and_recovers_on_request() {
     let fixture = Arc::new(Fixture::new("signal"));
     let command = fixture.clone();
@@ -204,7 +204,7 @@ async fn unexpected_signal_exit_has_no_rearm_and_recovers_on_request() {
     service.close().await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn cancellation_during_grace_reaps_child_and_never_publishes_on() {
     let fixture = Arc::new(Fixture::new("cancel"));
     let state = LidFixture::new();
@@ -218,7 +218,7 @@ async fn cancellation_during_grace_reaps_child_and_never_publishes_on() {
     );
     service.recover().await;
     let starting = service.clone();
-    let task = tokio::spawn(async move { starting.set(true).await });
+    let mut task = ycoding_core::exec::spawn(async move { starting.set(true).await });
     let pid = fixture.pid().await;
     assert_eq!(service.get().state, State::Off);
     task.abort();
@@ -229,7 +229,7 @@ async fn cancellation_during_grace_reaps_child_and_never_publishes_on() {
     assert!(!is_alive(pid).unwrap());
 }
 
-#[tokio::test]
+#[compio::test]
 async fn dropping_last_owner_and_cancelled_close_both_release_child() {
     for action in ["drop", "close"] {
         let fixture = Arc::new(Fixture::new(action));
@@ -239,8 +239,8 @@ async fn dropping_last_owner_and_cancelled_close_both_release_child() {
         let pid = fixture.pid().await;
         if action == "close" {
             let closing = service.clone();
-            let task = tokio::spawn(async move { closing.close().await });
-            tokio::task::yield_now().await;
+            let mut task = ycoding_core::exec::spawn(async move { closing.close().await });
+            ycoding_core::exec::yield_now().await;
             task.abort();
             let _ = task.await;
         }
@@ -249,7 +249,7 @@ async fn dropping_last_owner_and_cancelled_close_both_release_child() {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn cancellation_during_disable_or_close_finishes_termination_before_off() {
     for action in ["disable-delayed", "close-delayed"] {
         let fixture = Arc::new(Fixture::new(action));
@@ -278,7 +278,7 @@ async fn cancellation_during_disable_or_close_finishes_termination_before_off() 
         assert_eq!(service.set(true).await.state, State::On);
         let pid = fixture.pid().await;
         let closing = service.clone();
-        let task = tokio::spawn(async move {
+        let mut task = ycoding_core::exec::spawn(async move {
             if action == "disable-delayed" {
                 closing.set(false).await;
             } else {
@@ -297,17 +297,17 @@ async fn cancellation_during_disable_or_close_finishes_termination_before_off() 
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn owner_close_waiting_for_startup_retains_cleanup_when_cancelled() {
     let fixture = Arc::new(Fixture::new("startup-close"));
     let command = fixture.clone();
     let service = Service::with_command(true, Arc::new(move || command.command()));
     let starting = service.clone();
-    let startup = tokio::spawn(async move { starting.set(true).await });
+    let mut startup = ycoding_core::exec::spawn(async move { starting.set(true).await });
     let pid = fixture.pid().await;
     let closing = service.clone();
-    let close = tokio::spawn(async move { closing.close().await });
-    tokio::task::yield_now().await;
+    let mut close = ycoding_core::exec::spawn(async move { closing.close().await });
+    ycoding_core::exec::yield_now().await;
     close.abort();
     let _ = close.await;
     startup.abort();
@@ -316,7 +316,7 @@ async fn owner_close_waiting_for_startup_retains_cleanup_when_cancelled() {
     eventually(|| !is_alive(pid).unwrap()).await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn independent_root_holds_preserve_manual_preference_until_the_last_release() {
     let (service, count) = counted();
     assert_eq!(service.hold("ses_first").await.state, State::On);
@@ -339,7 +339,7 @@ async fn independent_root_holds_preserve_manual_preference_until_the_last_releas
     service.close().await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn unsupported_platform_reports_holds_without_claiming_inhibition() {
     let service = Service::with_command(false, Arc::new(|| panic!("unsupported spawned")));
     let held = service.hold("ses_root").await;
@@ -402,7 +402,7 @@ impl Drop for LidFixture {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn manual_restart_reapplies_on_and_preserves_explicit_off_during_defer() {
     let fixture = LidFixture::new();
     let apply = |enabled| if enabled { LidState::On } else { LidState::Off };
@@ -438,14 +438,14 @@ async fn manual_restart_reapplies_on_and_preserves_explicit_off_during_defer() {
     third.close().await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn manual_restart_clears_stale_lid_state_before_applying_the_saved_on() {
     let fixture = LidFixture::new();
     std::fs::write(fixture.file(), r#"{"armed":true}"#).unwrap();
     std::fs::write(fixture.manual_file(), "true").unwrap();
-    let (sent, mut received) = tokio::sync::mpsc::unbounded_channel();
+    let (sent, received) = async_channel::unbounded();
     let service = fixture.service(move |enabled| {
-        sent.send(enabled).unwrap();
+        sent.try_send(enabled).unwrap();
         if enabled { LidState::On } else { LidState::Off }
     });
     assert_eq!(service.recover().await.state, State::On);
@@ -454,7 +454,7 @@ async fn manual_restart_clears_stale_lid_state_before_applying_the_saved_on() {
     service.close().await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn manual_restart_keeps_defer_only_holds_out_of_preferences() {
     let fixture = LidFixture::new();
     let first = fixture.service(|enabled| if enabled { LidState::On } else { LidState::Off });
@@ -470,7 +470,7 @@ async fn manual_restart_keeps_defer_only_holds_out_of_preferences() {
     second.close().await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn manual_restart_preserves_intent_when_the_inhibitor_cannot_start() {
     let fixture = LidFixture::new();
     let first = Service::with_lid(
@@ -491,7 +491,7 @@ async fn manual_restart_preserves_intent_when_the_inhibitor_cannot_start() {
     second.close().await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn manual_restart_surfaces_unusable_preferences_without_enabling_lid_control() {
     let fixture = LidFixture::new();
     std::fs::create_dir(fixture.manual_file()).unwrap();
@@ -507,28 +507,28 @@ async fn manual_restart_surfaces_unusable_preferences_without_enabling_lid_contr
     service.close().await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn lid_marker_precedes_native_apply_reapplies_and_clears_on_close() {
     let fixture = LidFixture::new();
     let marker = fixture.file();
-    let (sent, mut received) = tokio::sync::mpsc::unbounded_channel();
+    let (sent, received) = async_channel::unbounded();
     let service = fixture.service(move |enabled| {
         if enabled {
             let value: serde_json::Value =
                 serde_json::from_slice(&std::fs::read(&marker).unwrap()).unwrap();
             assert_eq!(value["armed"], true);
         }
-        sent.send(enabled).unwrap();
+        sent.try_send(enabled).unwrap();
         if enabled { LidState::On } else { LidState::Off }
     });
     assert_eq!(service.set(true).await.lid, Some(LidState::On));
     assert!(fixture.armed());
     for _ in 0..2 {
         assert_eq!(
-            tokio::time::timeout(Duration::from_secs(5), received.recv())
+            ycoding_core::exec::timeout(Duration::from_secs(5), received.recv())
                 .await
                 .unwrap(),
-            Some(true)
+            Ok(true)
         );
     }
     service.close().await;
@@ -537,15 +537,15 @@ async fn lid_marker_precedes_native_apply_reapplies_and_clears_on_close() {
     assert!(!fixture.armed());
 }
 
-#[tokio::test]
+#[compio::test]
 async fn startup_recovers_an_armed_marker_and_preserves_failed_recovery() {
     for failed in [false, true] {
         let fixture = LidFixture::new();
         std::fs::write(fixture.file(), r#"{"armed":true}"#).unwrap();
-        let (sent, mut received) = tokio::sync::mpsc::unbounded_channel();
+        let (sent, received) = async_channel::unbounded();
         let service = fixture.service(move |enabled| {
             assert!(!enabled);
-            sent.send(()).unwrap();
+            sent.try_send(()).unwrap();
             if failed {
                 LidState::Error
             } else {
@@ -568,7 +568,7 @@ async fn startup_recovers_an_armed_marker_and_preserves_failed_recovery() {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn lid_errors_and_unsupported_do_not_claim_lid_control_or_hide_idle_success() {
     for lid in [LidState::Error, LidState::Unsupported] {
         let fixture = LidFixture::new();
@@ -612,7 +612,7 @@ fn lid_lock_process_probe() {
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn lid_ownership_is_exclusive_across_processes_and_transfers_after_release() {
     let fixture = LidFixture::new();
     let owner = fixture.service(|enabled| if enabled { LidState::On } else { LidState::Off });

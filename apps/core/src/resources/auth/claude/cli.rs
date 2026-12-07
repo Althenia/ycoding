@@ -1,11 +1,12 @@
 use super::Error;
+use crate::exec::{fs, timeout};
+use compio::{io::AsyncReadExt, process::Command};
 use serde::Deserialize;
 use std::{
     path::{Path, PathBuf},
     process::Stdio,
     time::Duration,
 };
-use tokio::{fs, io::AsyncReadExt, process::Command, time::timeout};
 
 const CONFIG_DIRECTORY_VERSION: (u32, u32, u32) = (2, 1, 268);
 const MAX_OUTPUT: u64 = 8192;
@@ -151,70 +152,74 @@ async fn output_with_timeout(
     args: &[&str],
     deadline: Duration,
 ) -> Result<(Vec<u8>, std::process::ExitStatus), Error> {
-    let mut command = Command::new(executable);
-    command
-        .args(prefix)
-        .args(args)
-        .current_dir(directory)
-        .env_clear();
-    for key in [
-        "HOME",
-        "PATH",
-        "TMPDIR",
-        "LANG",
-        "LC_ALL",
-        "LC_CTYPE",
-        "DBUS_SESSION_BUS_ADDRESS",
-        "XDG_RUNTIME_DIR",
-    ] {
-        if let Some(value) = std::env::var_os(key) {
-            command.env(key, value);
+    let executable = executable.to_path_buf();
+    let directory = directory.to_path_buf();
+    let prefix = prefix.to_vec();
+    let args: Vec<String> = args.iter().map(|arg| (*arg).to_owned()).collect();
+    crate::exec::spawn_local(async move {
+        let mut command = Command::new(&executable);
+        command
+            .args(&prefix)
+            .args(&args)
+            .current_dir(&directory)
+            .env_clear();
+        for key in [
+            "HOME",
+            "PATH",
+            "TMPDIR",
+            "LANG",
+            "LC_ALL",
+            "LC_CTYPE",
+            "DBUS_SESSION_BUS_ADDRESS",
+            "XDG_RUNTIME_DIR",
+        ] {
+            if let Some(value) = std::env::var_os(key) {
+                command.env(key, value);
+            }
         }
-    }
-    command
-        .env("CLAUDE_CONFIG_DIR", directory)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .kill_on_drop(true);
-    #[cfg(unix)]
-    command.process_group(0);
-    let mut child = crate::platform::process::tree::Owned::new(
-        command.spawn().map_err(|_| Error::ClaudeCliMissing)?,
-        cfg!(unix),
-    );
-    let stdout = child.stdout.take().ok_or(Error::Rejected)?;
-    let settled = timeout(deadline, async {
-        let mut output = Vec::new();
-        stdout
-            .take(MAX_OUTPUT + 1)
-            .read_to_end(&mut output)
-            .await
-            .map_err(|_| Error::Rejected)?;
-        if output.len() as u64 > MAX_OUTPUT {
-            return Err(Error::ClaudeCliIncompatible);
+        command.env("CLAUDE_CONFIG_DIR", &directory);
+        let _ = command.stdin(Stdio::null());
+        let _ = command.stdout(Stdio::piped());
+        let _ = command.stderr(Stdio::null());
+        #[cfg(unix)]
+        command.process_group(0);
+        let mut child = crate::platform::process::tree::Owned::new(
+            command.spawn().map_err(|_| Error::ClaudeCliMissing)?,
+            cfg!(unix),
+        );
+        let stdout = child.stdout.take().ok_or(Error::Rejected)?;
+        let settled = timeout(deadline, async {
+            let compio::BufResult(res, output) =
+                stdout.take(MAX_OUTPUT + 1).read_to_end(Vec::new()).await;
+            res.map_err(|_| Error::Rejected)?;
+            if output.len() as u64 > MAX_OUTPUT {
+                return Err(Error::ClaudeCliIncompatible);
+            }
+            let status = child
+                .wait()
+                .await
+                .map_err(|_| Error::ClaudeCliIncompatible)?;
+            Ok((output, status))
+        })
+        .await;
+        let error = match settled {
+            Ok(Ok(result)) => return Ok(result),
+            Ok(Err(error)) => error,
+            Err(_) => Error::Rejected,
+        };
+        #[cfg(unix)]
+        if let Some(pid) = child.id() {
+            unsafe {
+                libc::kill(-(pid as i32), libc::SIGKILL);
+            }
         }
-        let status = child
-            .wait()
-            .await
-            .map_err(|_| Error::ClaudeCliIncompatible)?;
-        Ok((output, status))
+        #[cfg(windows)]
+        let _ = child.start_kill();
+        let _ = child.wait().await;
+        Err(error)
     })
-    .await;
-    let error = match settled {
-        Ok(Ok(result)) => return Ok(result),
-        Ok(Err(error)) => error,
-        Err(_) => Error::Rejected,
-    };
-    #[cfg(unix)]
-    if let Some(pid) = child.id() {
-        unsafe {
-            libc::kill(-(pid as i32), libc::SIGKILL);
-        }
-    }
-    let _ = child.kill().await;
-    let _ = child.wait().await;
-    Err(error)
+    .await
+    .map_err(|_| Error::Rejected)?
 }
 
 pub(super) async fn probe(
@@ -315,7 +320,7 @@ esac
 
     const MATCH: &str = r#"printf '{"configDirectory":"%s","authMethod":"claude.ai","loggedIn":true}\n' "$CLAUDE_CONFIG_DIR""#;
 
-    #[tokio::test]
+    #[compio::test]
     async fn subprocess_rejects_credentials_linked_outside_the_selected_profile() {
         let fixture = Fixture::new();
         let profile = fixture.0.join("profile");
@@ -340,7 +345,7 @@ esac
         assert!(probe(&exe, &profile).await.is_ok());
     }
 
-    #[tokio::test]
+    #[compio::test]
     async fn subprocess_requires_the_exact_profile_and_authentication_method() {
         let fixture = Fixture::new();
         let profile = fixture.0.join("profile");
@@ -383,7 +388,7 @@ esac
         }
     }
 
-    #[tokio::test]
+    #[compio::test]
     async fn parser_requires_a_supported_version_and_complete_unambiguous_status() {
         for input in [
             b"2.1.267".as_slice(),
@@ -428,7 +433,7 @@ esac
         );
     }
 
-    #[tokio::test]
+    #[compio::test]
     async fn output_timeout_kills_forked_descendant_process_group() {
         let fixture = Fixture::new();
         let profile = fixture.0.join("profile");
@@ -457,9 +462,9 @@ esac
             .trim()
             .parse()
             .expect("valid descendant pid");
-        let gone = tokio::time::timeout(Duration::from_secs(3), async {
+        let gone = crate::exec::timeout(Duration::from_secs(3), async {
             while crate::platform::process::is_alive(descendant).unwrap_or(false) {
-                tokio::time::sleep(Duration::from_millis(10)).await;
+                crate::exec::sleep(Duration::from_millis(10)).await;
             }
         })
         .await;

@@ -5,8 +5,10 @@ use super::{
 mod present;
 
 use crate::connector::mcp::direct_outcome;
+use maitake_sync::WaitQueue;
 pub use present::{BoardReader, BoardSummary};
 use present::{Presentation, board_change, board_presentation, describe, label};
+use see::sync as watch;
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     future::Future,
@@ -18,7 +20,6 @@ use std::{
     },
     time::Duration,
 };
-use tokio::sync::{Notify, broadcast, mpsc, watch};
 use ycoding_core::{
     dots::{
         access::{ConversationError, ConversationErrorCode},
@@ -197,7 +198,7 @@ pub trait DotMessenger: Send + Sync {
         input: JsonValue,
     ) -> MessengerFuture<'a, Result<JsonValue, MessengerError>>;
 
-    fn subscribe_turn_idle(&self) -> Option<broadcast::Receiver<String>> {
+    fn subscribe_turn_idle(&self) -> Option<async_broadcast::Receiver<String>> {
         None
     }
 }
@@ -345,7 +346,7 @@ impl DotMessenger for ConversationMessenger {
         })
     }
 
-    fn subscribe_turn_idle(&self) -> Option<broadcast::Receiver<String>> {
+    fn subscribe_turn_idle(&self) -> Option<async_broadcast::Receiver<String>> {
         Some(self.0.subscribe_turn_idle())
     }
 }
@@ -484,7 +485,7 @@ struct CancelOnDrop(watch::Sender<bool>);
 
 impl Drop for CancelOnDrop {
     fn drop(&mut self) {
-        let _ = self.0.send(true);
+        let _ = self.0.send_replace(true);
     }
 }
 
@@ -535,7 +536,7 @@ struct SubscriptionEntry {
     recent_keys: BTreeSet<DedupKey>,
     recent_order: VecDeque<DedupKey>,
     mcp_push: Option<StdioPush>,
-    sender: Option<mpsc::Sender<QueuedWake>>,
+    sender: Option<async_channel::Sender<QueuedWake>>,
     _cancel: Option<CancelOnDrop>,
 }
 
@@ -852,7 +853,7 @@ struct RouterInner {
     next_id: AtomicU64,
     next_seq: AtomicU64,
     stop: watch::Sender<bool>,
-    worker: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    worker: Mutex<Option<ycoding_core::exec::TaskHandle<()>>>,
     _host_subscription: Mutex<Option<native::Subscription>>,
 }
 
@@ -903,7 +904,7 @@ impl DotEventRouter {
         host: Option<native::Host>,
         retry_delays: Vec<Duration>,
     ) -> Self {
-        let (stop, mut stopped) = watch::channel(false);
+        let (stop, stopped) = watch::channel(false);
         let router = Self(Arc::new(RouterInner {
             feed: feed.clone(),
             sessions,
@@ -933,14 +934,15 @@ impl DotEventRouter {
                 .lock()
                 .unwrap_or_else(|error| error.into_inner()) = Some(subscription);
         }
-        let notify = Arc::new(Notify::new());
+        let notify = Arc::new(WaitQueue::new());
         let wake = notify.clone();
         if let Ok(mut subscriber) =
-            feed.subscribe_types(Scope::Global, FEED_TYPES, move || wake.notify_one())
+            feed.subscribe_types(Scope::Global, FEED_TYPES, move || wake.wake())
         {
             let weak = Arc::downgrade(&router.0);
             let feed = feed.clone();
-            let handle = tokio::spawn(async move {
+            let handle = ycoding_core::exec::spawn(async move {
+                use futures_util::FutureExt;
                 loop {
                     if *stopped.borrow() {
                         break;
@@ -953,10 +955,11 @@ impl DotEventRouter {
                             DotEventRouter(inner).handle_item(&item).await;
                         }
                         Ok(None) => {
-                            tokio::select! {
-                                biased;
-                                _ = stopped.changed() => break,
-                                _ = notify.notified() => {}
+                            let mut stop = std::pin::pin!(stopped.changed().fuse());
+                            let mut wait = std::pin::pin!(notify.wait().fuse());
+                            futures_util::select_biased! {
+                                _ = stop => break,
+                                _ = wait => {}
                             }
                         }
                         Err(_) => {
@@ -964,17 +967,21 @@ impl DotEventRouter {
                                 "Event router feed subscription overflowed; resubscribing"
                             );
                             let wake = notify.clone();
-                            match feed.subscribe_types(Scope::Global, FEED_TYPES, move || {
-                                wake.notify_one()
-                            }) {
+                            match feed
+                                .subscribe_types(Scope::Global, FEED_TYPES, move || wake.wake())
+                            {
                                 Ok(next_subscriber) => {
                                     subscriber = next_subscriber;
                                 }
                                 Err(_) => {
-                                    tokio::select! {
-                                        biased;
-                                        _ = stopped.changed() => break,
-                                        _ = tokio::time::sleep(Duration::from_millis(250)) => {}
+                                    let mut stop = std::pin::pin!(stopped.changed().fuse());
+                                    let mut timer = std::pin::pin!(
+                                        ycoding_core::exec::sleep(Duration::from_millis(250))
+                                            .fuse()
+                                    );
+                                    futures_util::select_biased! {
+                                        _ = stop => break,
+                                        _ = timer => {}
                                     }
                                 }
                             }
@@ -1012,7 +1019,7 @@ impl DotEventRouter {
     }
 
     pub async fn shutdown(&self) {
-        let _ = self.0.stop.send(true);
+        let _ = self.0.stop.send_replace(true);
         let handle = self
             .0
             .worker
@@ -1210,7 +1217,7 @@ impl DotEventRouter {
                                     .finish(),
                             )
                             .finish();
-                        if let Err(mpsc::error::TrySendError::Full(_)) =
+                        if let Err(async_channel::TrySendError::Full(_)) =
                             sender.try_send(QueuedWake { payload })
                         {
                             sub.last_error = Some("delivery queue full".to_owned());
@@ -1657,9 +1664,9 @@ impl DotEventRouter {
                 },
                 Some(messenger),
             ) => {
-                let (tx, rx) = mpsc::channel(SUBSCRIPTION_QUEUE_CAPACITY);
+                let (tx, rx) = async_channel::bounded(SUBSCRIPTION_QUEUE_CAPACITY);
                 let (cancel_tx, cancel_rx) = watch::channel(false);
-                tokio::spawn(run_subscription_worker(SubscriptionWorker {
+                ycoding_core::exec::spawn(run_subscription_worker(SubscriptionWorker {
                     weak: Arc::downgrade(&self.0),
                     subscription_id: id.clone(),
                     resolved_thread_id: resolved_thread_id.clone(),
@@ -1668,7 +1675,8 @@ impl DotEventRouter {
                     stopped: self.0.stop.subscribe(),
                     cancel: cancel_rx,
                     rx,
-                }));
+                }))
+                .detach();
                 (Some(tx), Some(CancelOnDrop(cancel_tx)))
             }
             _ => (None, None),
@@ -2111,19 +2119,19 @@ impl DotEventRouter {
             Ok(value) => value as usize,
             Err(message) => return invalid(message),
         };
-        let notify = Arc::new(Notify::new());
+        let notify = Arc::new(WaitQueue::new());
         let wake = notify.clone();
         let Ok(subscriber) = self
             .0
             .feed
-            .subscribe_types(Scope::Global, FEED_TYPES, move || wake.notify_one())
+            .subscribe_types(Scope::Global, FEED_TYPES, move || wake.wake())
         else {
             return failed("tool.unavailable", "Event feed is unavailable");
         };
-        let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms);
+        let deadline = std::time::Instant::now() + Duration::from_millis(timeout_ms);
         let mut collected = Vec::new();
         loop {
-            let notified = notify.notified();
+            let notified = notify.wait();
             while collected.len() < max_events {
                 match subscriber.next() {
                     Ok(Some(item)) => {
@@ -2165,7 +2173,7 @@ impl DotEventRouter {
             if cancellation.is_cancelled() {
                 return external::Outcome::Cancelled;
             }
-            let now = tokio::time::Instant::now();
+            let now = std::time::Instant::now();
             if now >= deadline {
                 return completed(
                     ObjectEncoder::new()
@@ -2175,11 +2183,14 @@ impl DotEventRouter {
                         .finish(),
                 );
             }
-            tokio::select! {
-                biased;
-                _ = cancellation.cancelled() => return external::Outcome::Cancelled,
-                _ = notified => {}
-                _ = tokio::time::sleep_until(deadline) => {
+            use futures_util::FutureExt;
+            let mut cancelled = std::pin::pin!(cancellation.cancelled().fuse());
+            let mut wait = std::pin::pin!(notified.fuse());
+            let mut timer = std::pin::pin!(ycoding_core::exec::sleep_until(deadline).fuse());
+            futures_util::select_biased! {
+                _ = cancelled => return external::Outcome::Cancelled,
+                _ = wait => {}
+                _ = timer => {
                     return completed(
                         ObjectEncoder::new()
                             .field("matched", &false)
@@ -2358,7 +2369,10 @@ pub fn definitions_for(has_dot_delivery: bool) -> Vec<ToolDefinition> {
     tools
 }
 
-async fn wait_for_thread_idle(receiver: &mut Option<broadcast::Receiver<String>>, thread_id: &str) {
+async fn wait_for_thread_idle(
+    receiver: &mut Option<async_broadcast::Receiver<String>>,
+    thread_id: &str,
+) {
     let Some(receiver) = receiver.as_mut() else {
         std::future::pending::<()>().await;
         return;
@@ -2367,8 +2381,8 @@ async fn wait_for_thread_idle(receiver: &mut Option<broadcast::Receiver<String>>
         match receiver.recv().await {
             Ok(id) if id.is_empty() || id == thread_id => return,
             Ok(_) => {}
-            Err(broadcast::error::RecvError::Lagged(_)) => return,
-            Err(broadcast::error::RecvError::Closed) => {
+            Err(async_broadcast::RecvError::Overflowed(_)) => return,
+            Err(async_broadcast::RecvError::Closed) => {
                 std::future::pending::<()>().await;
                 return;
             }
@@ -2384,7 +2398,7 @@ struct SubscriptionWorker {
     retry_delays: Vec<Duration>,
     stopped: watch::Receiver<bool>,
     cancel: watch::Receiver<bool>,
-    rx: mpsc::Receiver<QueuedWake>,
+    rx: async_channel::Receiver<QueuedWake>,
 }
 
 async fn run_subscription_worker(worker: SubscriptionWorker) {
@@ -2394,23 +2408,28 @@ async fn run_subscription_worker(worker: SubscriptionWorker) {
         resolved_thread_id,
         messenger,
         retry_delays,
-        mut stopped,
-        mut cancel,
-        mut rx,
+        stopped,
+        cancel,
+        rx,
     } = worker;
     let mut turn_idle = messenger.subscribe_turn_idle();
     loop {
         if *stopped.borrow() || *cancel.borrow() {
             break;
         }
-        let wake = tokio::select! {
-            biased;
-            _ = stopped.changed() => break,
-            _ = cancel.changed() => break,
-            next = rx.recv() => match next {
-                Some(wake) => wake,
-                None => break,
-            },
+        let wake = {
+            use futures_util::FutureExt;
+            let mut stop = std::pin::pin!(stopped.changed().fuse());
+            let mut cancel_fut = std::pin::pin!(cancel.changed().fuse());
+            let mut recv = std::pin::pin!(rx.recv().fuse());
+            futures_util::select_biased! {
+                _ = stop => break,
+                _ = cancel_fut => break,
+                next = recv => match next {
+                    Ok(wake) => wake,
+                    Err(_) => break,
+                },
+            }
         };
         let mut transient_attempt = 0usize;
         let mut busy_attempt = 0usize;
@@ -2495,11 +2514,16 @@ async fn run_subscription_worker(worker: SubscriptionWorker) {
                         break;
                     };
                     transient_attempt += 1;
-                    tokio::select! {
-                        biased;
-                        _ = stopped.changed() => return,
-                        _ = cancel.changed() => return,
-                        _ = tokio::time::sleep(delay) => {}
+                    {
+                        use futures_util::FutureExt;
+                        let mut stop = std::pin::pin!(stopped.changed().fuse());
+                        let mut cancel_fut = std::pin::pin!(cancel.changed().fuse());
+                        let mut timer = std::pin::pin!(ycoding_core::exec::sleep(delay).fuse());
+                        futures_util::select_biased! {
+                            _ = stop => return,
+                            _ = cancel_fut => return,
+                            _ = timer => {}
+                        }
                     }
                 }
                 NextAction::WaitBusy => {
@@ -2509,12 +2533,20 @@ async fn run_subscription_worker(worker: SubscriptionWorker) {
                         .copied()
                         .unwrap_or(Duration::from_secs(5));
                     busy_attempt = busy_attempt.saturating_add(1);
-                    tokio::select! {
-                        biased;
-                        _ = stopped.changed() => return,
-                        _ = cancel.changed() => return,
-                        _ = wait_for_thread_idle(&mut turn_idle, &resolved_thread_id) => {}
-                        _ = tokio::time::sleep(delay) => {}
+                    {
+                        use futures_util::FutureExt;
+                        let mut stop = std::pin::pin!(stopped.changed().fuse());
+                        let mut cancel_fut = std::pin::pin!(cancel.changed().fuse());
+                        let mut idle = std::pin::pin!(
+                            wait_for_thread_idle(&mut turn_idle, &resolved_thread_id).fuse()
+                        );
+                        let mut timer = std::pin::pin!(ycoding_core::exec::sleep(delay).fuse());
+                        futures_util::select_biased! {
+                            _ = stop => return,
+                            _ = cancel_fut => return,
+                            _ = idle => {}
+                            _ = timer => {}
+                        }
                     }
                 }
             }
@@ -3758,7 +3790,7 @@ mod tests {
                         let scripted = self.send_outcomes.lock().unwrap().pop_front();
                         if let Some((delay, outcome)) = scripted {
                             if !delay.is_zero() {
-                                tokio::time::sleep(delay).await;
+                                ycoding_core::exec::sleep(delay).await;
                             }
                             if outcome.is_ok() {
                                 self.sent.lock().unwrap().push(input);
@@ -3810,13 +3842,43 @@ mod tests {
             .unwrap();
     }
 
+    pub(super) async fn synthetic_rest_response(
+        client: cyper::Client,
+        status: u16,
+        body: &'static str,
+    ) -> Result<cyper::Response, cyper::Error> {
+        use compio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
+        let address = compio::runtime::spawn(async move {
+            let listener = compio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind synthetic rest listener");
+            let address = listener.local_addr().expect("synthetic rest address");
+            compio::runtime::spawn(async move {
+                if let Ok((mut stream, _)) = listener.accept().await {
+                    let _ = stream.read(Vec::with_capacity(4096)).await;
+                    let response = format!(
+                        "HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(response.into_bytes()).await;
+                    let _ = stream.shutdown().await;
+                }
+            })
+            .detach();
+            address
+        })
+        .await
+        .expect("synthetic rest listener task");
+        client.get(format!("http://{address}/"))?.send().await
+    }
+
     async fn wait_for_sent(messenger: &MockMessenger, expected: usize) {
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
-        while tokio::time::Instant::now() < deadline {
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while std::time::Instant::now() < deadline {
             if messenger.sent().len() >= expected {
                 return;
             }
-            tokio::time::sleep(Duration::from_millis(10)).await;
+            ycoding_core::exec::sleep(Duration::from_millis(10)).await;
         }
         panic!(
             "timed out waiting for {expected} Dot wake deliveries; got {}",
@@ -3830,7 +3892,7 @@ mod tests {
             .unwrap_or_else(|| panic!("missing structuredContent: {:?}", outcome.0))
     }
 
-    #[tokio::test]
+    #[compio::test]
     async fn dot_event_router_delivers_all_categories_for_session_descendants_and_machine_wide() {
         let production = crate::production::tests::fixture("{}", "{}");
         let client = production.client();
@@ -4227,7 +4289,7 @@ mod tests {
         );
 
         host.access.set(false, 1).await.unwrap();
-        tokio::time::sleep(Duration::from_millis(40)).await;
+        ycoding_core::exec::sleep(Duration::from_millis(40)).await;
         let after_off = structured(
             router
                 .call(
@@ -4248,7 +4310,7 @@ mod tests {
         router.shutdown().await;
     }
 
-    #[tokio::test]
+    #[compio::test]
     async fn events_wait_returns_immediately_on_matching_event_and_times_out_cleanly() {
         let production = crate::production::tests::fixture("{}", "{}");
         let client = production.client();
@@ -4270,7 +4332,7 @@ mod tests {
         let waiter = {
             let router = router.clone();
             let ctx = ctx.clone();
-            tokio::spawn(async move {
+            ycoding_core::exec::spawn(async move {
                 router
                     .call(
                         "events_wait",
@@ -4291,7 +4353,7 @@ mod tests {
             })
         };
 
-        tokio::time::sleep(Duration::from_millis(30)).await;
+        ycoding_core::exec::sleep(Duration::from_millis(30)).await;
         let now = crate::ids::now_millis();
         sessions
             .publish(NewEvent {
@@ -4340,7 +4402,7 @@ mod tests {
         router.shutdown().await;
     }
 
-    #[tokio::test]
+    #[compio::test]
     async fn subagent_thread_owns_event_subscription_and_current_without_host_id_fails_closed() {
         let production = crate::production::tests::fixture("{}", "{}");
         let client = production.client();
@@ -4492,7 +4554,7 @@ mod tests {
         router.shutdown().await;
     }
 
-    #[tokio::test]
+    #[compio::test]
     async fn dot_mode_disables_events_wait_and_retries_transient_push_deliveries() {
         let dot_defs = definitions_for(true);
         assert!(
@@ -4625,7 +4687,7 @@ mod tests {
             })
             .await
             .unwrap();
-        tokio::time::sleep(Duration::from_millis(40)).await;
+        ycoding_core::exec::sleep(Duration::from_millis(40)).await;
         assert!(
             messenger.attempts().is_empty(),
             "session.execution.started must not wake default subscribers"
@@ -4686,7 +4748,7 @@ mod tests {
         router.shutdown().await;
     }
 
-    #[tokio::test]
+    #[compio::test]
     async fn admission_unknown_is_not_counted_delivered_and_does_not_retry() {
         let production = crate::production::tests::fixture("{}", "{}");
         let client = production.client();
@@ -4746,7 +4808,7 @@ mod tests {
             })
             .await
             .unwrap();
-        tokio::time::sleep(Duration::from_millis(80)).await;
+        ycoding_core::exec::sleep(Duration::from_millis(80)).await;
         assert_eq!(messenger.attempts().len(), 1);
         let subs = structured(
             router
@@ -4774,7 +4836,7 @@ mod tests {
         router.shutdown().await;
     }
 
-    #[tokio::test]
+    #[compio::test]
     async fn per_subscription_deliveries_preserve_fifo_order_across_retries() {
         let production = crate::production::tests::fixture("{}", "{}");
         let client = production.client();
@@ -4867,7 +4929,7 @@ mod tests {
         router.shutdown().await;
     }
 
-    #[tokio::test]
+    #[compio::test]
     async fn decision_events_cover_cancellations_suppress_allow_noise_dedup_and_extract_metadata() {
         let production = crate::production::tests::fixture("{}", "{}");
         let client = production.client();
@@ -5218,7 +5280,7 @@ mod tests {
             .unwrap();
 
         wait_for_sent(&messenger, 10).await;
-        tokio::time::sleep(Duration::from_millis(60)).await;
+        ycoding_core::exec::sleep(Duration::from_millis(60)).await;
         let sent = messenger.sent();
         let bodies = sent
             .iter()
@@ -5260,7 +5322,7 @@ mod tests {
         router.shutdown().await;
     }
 
-    #[tokio::test]
+    #[compio::test]
     async fn question_kind_form_matches_question_only_subscriber() {
         let production = crate::production::tests::fixture("{}", "{}");
         let client = production.client();
@@ -5369,7 +5431,7 @@ mod tests {
             })),
         });
         wait_for_sent(&messenger, 2).await;
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        ycoding_core::exec::sleep(Duration::from_millis(50)).await;
         let sent = messenger.sent();
         let bodies = sent
             .iter()
@@ -5386,7 +5448,7 @@ mod tests {
         router.shutdown().await;
     }
 
-    #[tokio::test]
+    #[compio::test]
     async fn configuration_change_retires_all_state_and_gates_has_dot_delivery() {
         let production = crate::production::tests::fixture("{}", "{}");
         let client = production.client();
@@ -5448,7 +5510,7 @@ mod tests {
             .unwrap();
 
         host.grant_scope().await;
-        tokio::time::sleep(Duration::from_millis(40)).await;
+        ycoding_core::exec::sleep(Duration::from_millis(40)).await;
         assert!(router.has_dot_delivery());
         let subs = structured(
             router
@@ -5488,12 +5550,12 @@ mod tests {
 
         let rev = host.access.get().unwrap().revision;
         host.access.set(false, rev).await.unwrap();
-        tokio::time::sleep(Duration::from_millis(40)).await;
+        ycoding_core::exec::sleep(Duration::from_millis(40)).await;
         assert!(!router.has_dot_delivery());
         router.shutdown().await;
     }
 
-    #[tokio::test]
+    #[compio::test]
     async fn feed_overflow_resubscribes_and_continues_delivering() {
         let production = crate::production::tests::fixture("{}", "{}");
         let client = production.client();
@@ -5554,7 +5616,7 @@ mod tests {
                 )),
             });
         }
-        tokio::time::sleep(Duration::from_millis(80)).await;
+        ycoding_core::exec::sleep(Duration::from_millis(80)).await;
         let before = messenger.sent().len();
         sessions
             .publish(NewEvent {
@@ -5614,7 +5676,7 @@ mod tests {
         assert!(rendered.contains("message=Thread is archived"));
     }
 
-    #[tokio::test]
+    #[compio::test]
     async fn events_subscribe_returns_already_pending_decisions_and_adjusts_next_action() {
         let production = crate::production::tests::fixture("{}", "{}");
         let client = production.client();
@@ -5840,7 +5902,7 @@ mod tests {
         router.shutdown().await;
     }
 
-    #[tokio::test]
+    #[compio::test]
     async fn question_only_subscription_matches_live_child_questions_and_open_free_text_forms() {
         use ycoding_core::ycoding_schema::{
             agent, model, provider, session_delivery, session_message, session_orchestration,
@@ -6126,7 +6188,7 @@ mod tests {
             .unwrap();
 
         wait_for_sent(&messenger, 4).await;
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        ycoding_core::exec::sleep(Duration::from_millis(50)).await;
         let sent = messenger.sent();
         let bodies = sent
             .iter()
@@ -6166,7 +6228,7 @@ mod tests {
         router.shutdown().await;
     }
 
-    #[tokio::test]
+    #[compio::test]
     async fn session_status_idle_and_blocking_canonical_events_wake_without_conflating_idle_with_completion()
      {
         use ycoding_core::{
@@ -6307,7 +6369,7 @@ mod tests {
                 status: session_status_event::Info::Busy,
             })),
         });
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        ycoding_core::exec::sleep(Duration::from_millis(50)).await;
         assert!(
             messenger.sent().is_empty(),
             "session.status busy must not wake"
@@ -6395,7 +6457,7 @@ mod tests {
             })
             .await
             .unwrap();
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        ycoding_core::exec::sleep(Duration::from_millis(50)).await;
         assert_eq!(
             messenger.sent().len(),
             2,
@@ -6585,16 +6647,16 @@ mod tests {
         );
         assert!(escalated_wake.contains("request per_esc_1"));
 
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        ycoding_core::exec::sleep(Duration::from_millis(50)).await;
         assert_eq!(messenger.sent().len(), 8);
         router.shutdown().await;
     }
 
-    #[tokio::test]
+    #[compio::test]
     async fn real_conversation_routing_delivers_to_root_messaging_room_and_verified_subagent_thread_and_handles_rejections()
      {
+        use compio_ws::tungstenite::Message as WsMessage;
         use std::sync::atomic::AtomicUsize;
-        use tokio_tungstenite::tungstenite::Message as WsMessage;
         use ycoding_core::{
             dots::access::{
                 ComputerAttach, ComputerDetach, ComputerFuture, ComputerRemove,
@@ -6627,9 +6689,9 @@ mod tests {
         }
 
         struct RoutingTestSocket {
-            incoming: mpsc::UnboundedReceiver<WsMessage>,
-            replies: mpsc::UnboundedSender<WsMessage>,
-            connected: Arc<Notify>,
+            incoming: async_channel::Receiver<WsMessage>,
+            replies: async_channel::Sender<WsMessage>,
+            connected: Arc<WaitQueue>,
             ws_requests: Arc<Mutex<Vec<(String, JsonValue)>>>,
             initialized: bool,
         }
@@ -6676,7 +6738,7 @@ mod tests {
                             .finish();
                         let _ = self
                             .replies
-                            .send(WsMessage::Text(stringify_json(&reply).into()));
+                            .try_send(WsMessage::Text(stringify_json(&reply).into()));
                     }
                     "thread/list" => {
                         let reply = ObjectEncoder::new()
@@ -6691,7 +6753,7 @@ mod tests {
                             .finish();
                         let _ = self
                             .replies
-                            .send(WsMessage::Text(stringify_json(&reply).into()));
+                            .try_send(WsMessage::Text(stringify_json(&reply).into()));
                     }
                     "thread/resume" => {
                         let thread_id = text(get(&params, "threadId")).unwrap_or_default();
@@ -6731,7 +6793,7 @@ mod tests {
                             .finish();
                         let _ = self
                             .replies
-                            .send(WsMessage::Text(stringify_json(&reply).into()));
+                            .try_send(WsMessage::Text(stringify_json(&reply).into()));
                     }
                     "turn/start" => {
                         let thread_id = text(get(&params, "threadId")).unwrap_or_default();
@@ -6749,10 +6811,10 @@ mod tests {
                                     .finish();
                                 let _ = self
                                     .replies
-                                    .send(WsMessage::Text(stringify_json(&reply).into()));
+                                    .try_send(WsMessage::Text(stringify_json(&reply).into()));
                             }
                             "thr_sub_uncertain" => {
-                                let _ = self.replies.send(WsMessage::Close(None));
+                                let _ = self.replies.try_send(WsMessage::Close(None));
                             }
                             _ => {
                                 let reply = ObjectEncoder::new()
@@ -6771,7 +6833,7 @@ mod tests {
                                     .finish();
                                 let _ = self
                                     .replies
-                                    .send(WsMessage::Text(stringify_json(&reply).into()));
+                                    .try_send(WsMessage::Text(stringify_json(&reply).into()));
                             }
                         }
                     }
@@ -6782,7 +6844,7 @@ mod tests {
                             .finish();
                         let _ = self
                             .replies
-                            .send(WsMessage::Text(stringify_json(&reply).into()));
+                            .try_send(WsMessage::Text(stringify_json(&reply).into()));
                     }
                 }
                 Ok(())
@@ -6799,9 +6861,9 @@ mod tests {
             ) -> conversation::SocketFuture<'_, Option<Result<WsMessage, conversation::SocketError>>>
             {
                 if std::mem::take(&mut self.initialized) {
-                    self.connected.notify_one();
+                    self.connected.wake();
                 }
-                Box::pin(async { self.incoming.recv().await.map(Ok) })
+                Box::pin(async { self.incoming.recv().await.ok().map(Ok) })
             }
         }
 
@@ -6817,7 +6879,7 @@ mod tests {
             .attach_transport(Arc::new(NoopTransport))
             .unwrap();
 
-        let ws_connected = Arc::new(Notify::new());
+        let ws_connected = Arc::new(WaitQueue::new());
         let ws_connects = Arc::new(AtomicUsize::new(0));
         let ws_requests = Arc::new(Mutex::new(Vec::<(String, JsonValue)>::new()));
         let room_posts = Arc::new(Mutex::new(Vec::<JsonValue>::new()));
@@ -6828,7 +6890,7 @@ mod tests {
             let ws_requests = ws_requests.clone();
             Arc::new(move |_| {
                 ws_connects.fetch_add(1, Ordering::Relaxed);
-                let (replies, incoming) = mpsc::unbounded_channel();
+                let (replies, incoming) = async_channel::unbounded();
                 let socket = RoutingTestSocket {
                     incoming,
                     replies,
@@ -6842,7 +6904,7 @@ mod tests {
 
         let rest: conversation::RestDriver = {
             let room_posts = room_posts.clone();
-            Arc::new(move |_, request| {
+            Arc::new(move |client, request| {
                 let room_posts = room_posts.clone();
                 Box::pin(async move {
                     let path = request.url().path().to_owned();
@@ -6869,7 +6931,7 @@ mod tests {
                         ("POST", "/backend-api/messaging/rooms/room_root_1/messages") => {
                             let bytes = request
                                 .body()
-                                .and_then(|body| body.as_bytes())
+                                .as_bytes()
                                 .expect("room POST must carry a body");
                             let parsed = parse_json(std::str::from_utf8(bytes).unwrap()).unwrap();
                             room_posts.lock().unwrap().push(parsed);
@@ -6900,11 +6962,7 @@ mod tests {
                         | ("GET", "/v1/threads/thr_stale_1") => (404, r#"{"detail":"not found"}"#),
                         _ => panic!("unexpected REST request {method} {path}"),
                     };
-                    Ok(axum::http::Response::builder()
-                        .status(status)
-                        .body(body.to_owned())
-                        .unwrap()
-                        .into())
+                    synthetic_rest_response(client, status, body).await
                 })
             })
         };
@@ -6917,8 +6975,9 @@ mod tests {
             watch::channel(None).1,
         )
         .unwrap();
-        tokio::time::timeout(Duration::from_secs(5), ws_connected.notified())
+        ycoding_core::exec::timeout(Duration::from_secs(5), ws_connected.wait())
             .await
+            .unwrap()
             .unwrap();
 
         let orchestration =
@@ -7335,7 +7394,7 @@ mod tests {
             text(items.first().and_then(|item| get(item, "text"))).map(str::to_owned)
         };
 
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
         loop {
             let room_texts = room_posts
                 .lock()
@@ -7366,14 +7425,14 @@ mod tests {
             if root_ready && sub_turns >= 2 {
                 break;
             }
-            if tokio::time::Instant::now() >= deadline {
+            if std::time::Instant::now() >= deadline {
                 panic!(
                     "timed out waiting for routed wakes; room_texts={room_texts:#?}, sub_turns={sub_turns}"
                 );
             }
-            tokio::time::sleep(Duration::from_millis(20)).await;
+            ycoding_core::exec::sleep(Duration::from_millis(20)).await;
         }
-        tokio::time::sleep(Duration::from_millis(60)).await;
+        ycoding_core::exec::sleep(Duration::from_millis(60)).await;
 
         let captured_room = room_posts.lock().unwrap().clone();
         let captured_ws = ws_requests.lock().unwrap().clone();
@@ -7478,7 +7537,7 @@ mod tests {
             .await
             .unwrap();
 
-        let dead_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        let dead_deadline = std::time::Instant::now() + Duration::from_secs(3);
         let dead_entry = loop {
             let subs = structured(
                 router
@@ -7504,12 +7563,12 @@ mod tests {
             {
                 break entry;
             }
-            if tokio::time::Instant::now() >= dead_deadline {
+            if std::time::Instant::now() >= dead_deadline {
                 panic!("timed out waiting for dead thread rejection");
             }
-            tokio::time::sleep(Duration::from_millis(10)).await;
+            ycoding_core::exec::sleep(Duration::from_millis(10)).await;
         };
-        tokio::time::sleep(Duration::from_millis(120)).await;
+        ycoding_core::exec::sleep(Duration::from_millis(120)).await;
         let dead_turn_attempts = ws_requests
             .lock()
             .unwrap()
@@ -7570,7 +7629,7 @@ mod tests {
             .await
             .unwrap();
 
-        let uncertain_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        let uncertain_deadline = std::time::Instant::now() + Duration::from_secs(3);
         loop {
             let subs = structured(
                 router
@@ -7594,16 +7653,17 @@ mod tests {
             if done {
                 break;
             }
-            if tokio::time::Instant::now() >= uncertain_deadline {
+            if std::time::Instant::now() >= uncertain_deadline {
                 panic!("timed out waiting for uncertain delivery admission");
             }
-            tokio::time::sleep(Duration::from_millis(10)).await;
+            ycoding_core::exec::sleep(Duration::from_millis(10)).await;
         }
 
-        tokio::time::timeout(Duration::from_secs(5), ws_connected.notified())
+        ycoding_core::exec::timeout(Duration::from_secs(5), ws_connected.wait())
             .await
+            .unwrap()
             .unwrap();
-        tokio::time::sleep(Duration::from_millis(80)).await;
+        ycoding_core::exec::sleep(Duration::from_millis(80)).await;
         assert!(ws_connects.load(Ordering::Relaxed) >= 2);
         let uncertain_turn_attempts = ws_requests
             .lock()
@@ -7650,10 +7710,10 @@ mod tests {
         conversation.close().await.unwrap();
     }
 
-    #[tokio::test]
+    #[compio::test]
     async fn subagent_unresolvable_thread_rejected_at_subscribe_and_active_turn_wakes_are_queued() {
+        use compio_ws::tungstenite::Message as WsMessage;
         use std::sync::atomic::AtomicBool;
-        use tokio_tungstenite::tungstenite::Message as WsMessage;
         use ycoding_core::dots::access::{
             ComputerAttach, ComputerDetach, ComputerRemove, ComputerStatus, Transport,
             TransportStatus,
@@ -7707,9 +7767,9 @@ mod tests {
         }
 
         struct BusyAndUnresolvableSocket {
-            incoming: mpsc::UnboundedReceiver<WsMessage>,
-            replies: mpsc::UnboundedSender<WsMessage>,
-            connected: Arc<Notify>,
+            incoming: async_channel::Receiver<WsMessage>,
+            replies: async_channel::Sender<WsMessage>,
+            connected: Arc<WaitQueue>,
             ws_requests: Arc<Mutex<Vec<(String, JsonValue)>>>,
             coord_busy: Arc<AtomicBool>,
             initialized: bool,
@@ -7757,7 +7817,7 @@ mod tests {
                             .finish();
                         let _ = self
                             .replies
-                            .send(WsMessage::Text(stringify_json(&reply).into()));
+                            .try_send(WsMessage::Text(stringify_json(&reply).into()));
                     }
                     "thread/list" => {
                         let reply = ObjectEncoder::new()
@@ -7772,7 +7832,7 @@ mod tests {
                             .finish();
                         let _ = self
                             .replies
-                            .send(WsMessage::Text(stringify_json(&reply).into()));
+                            .try_send(WsMessage::Text(stringify_json(&reply).into()));
                     }
                     "thread/resume" => {
                         let thread_id = text(get(&params, "threadId")).unwrap_or_default();
@@ -7806,7 +7866,7 @@ mod tests {
                         };
                         let _ = self
                             .replies
-                            .send(WsMessage::Text(stringify_json(&reply).into()));
+                            .try_send(WsMessage::Text(stringify_json(&reply).into()));
                     }
                     "turn/start" => {
                         let thread_id = text(get(&params, "threadId")).unwrap_or_default();
@@ -7824,7 +7884,7 @@ mod tests {
                                 .finish();
                             let _ = self
                                 .replies
-                                .send(WsMessage::Text(stringify_json(&reply).into()));
+                                .try_send(WsMessage::Text(stringify_json(&reply).into()));
                         } else {
                             if thread_id == "thr_work_coord" {
                                 self.coord_busy.store(true, Ordering::Release);
@@ -7845,7 +7905,7 @@ mod tests {
                                 .finish();
                             let _ = self
                                 .replies
-                                .send(WsMessage::Text(stringify_json(&reply).into()));
+                                .try_send(WsMessage::Text(stringify_json(&reply).into()));
                         }
                     }
                     _ => {
@@ -7855,7 +7915,7 @@ mod tests {
                             .finish();
                         let _ = self
                             .replies
-                            .send(WsMessage::Text(stringify_json(&reply).into()));
+                            .try_send(WsMessage::Text(stringify_json(&reply).into()));
                     }
                 }
                 Ok(())
@@ -7872,9 +7932,9 @@ mod tests {
             ) -> conversation::SocketFuture<'_, Option<Result<WsMessage, conversation::SocketError>>>
             {
                 if std::mem::take(&mut self.initialized) {
-                    self.connected.notify_one();
+                    self.connected.wake();
                 }
-                Box::pin(async { self.incoming.recv().await.map(Ok) })
+                Box::pin(async { self.incoming.recv().await.ok().map(Ok) })
             }
         }
 
@@ -7890,10 +7950,10 @@ mod tests {
             .attach_transport(Arc::new(NoopTransport))
             .unwrap();
 
-        let ws_connected = Arc::new(Notify::new());
+        let ws_connected = Arc::new(WaitQueue::new());
         let ws_requests = Arc::new(Mutex::new(Vec::<(String, JsonValue)>::new()));
         let coord_busy = Arc::new(AtomicBool::new(false));
-        let (ws_push, ws_incoming) = mpsc::unbounded_channel();
+        let (ws_push, ws_incoming) = async_channel::unbounded();
         let ws_incoming = Arc::new(Mutex::new(Some(ws_incoming)));
 
         let connect: conversation::Connect = {
@@ -7916,7 +7976,7 @@ mod tests {
             })
         };
 
-        let rest: conversation::RestDriver = Arc::new(|_, request| {
+        let rest: conversation::RestDriver = Arc::new(|client, request| {
             Box::pin(async move {
                 let (status, body) = match (request.method().as_str(), request.url().path()) {
                     ("GET", "/backend-api/tbo") => (
@@ -7942,11 +8002,7 @@ mod tests {
                     }
                     (method, path) => panic!("unexpected REST request {method} {path}"),
                 };
-                Ok(axum::http::Response::builder()
-                    .status(status)
-                    .body(body.to_owned())
-                    .unwrap()
-                    .into())
+                synthetic_rest_response(client, status, body).await
             })
         });
 
@@ -7958,8 +8014,9 @@ mod tests {
             watch::channel(None).1,
         )
         .unwrap();
-        tokio::time::timeout(Duration::from_secs(5), ws_connected.notified())
+        ycoding_core::exec::timeout(Duration::from_secs(5), ws_connected.wait())
             .await
+            .unwrap()
             .unwrap();
 
         let router = DotEventRouter::with_messenger_and_retries(
@@ -8111,7 +8168,7 @@ mod tests {
             let coord_sub_id = coord_sub_id.clone();
             let coord_ctx = coord_ctx.clone();
             async move {
-                let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+                let deadline = std::time::Instant::now() + Duration::from_secs(3);
                 loop {
                     let subs = structured(
                         router
@@ -8133,10 +8190,10 @@ mod tests {
                     {
                         return entry.clone();
                     }
-                    if tokio::time::Instant::now() >= deadline {
+                    if std::time::Instant::now() >= deadline {
                         panic!("timed out waiting for hostReceivedCount={target}; subs={subs:?}");
                     }
-                    tokio::time::sleep(Duration::from_millis(10)).await;
+                    ycoding_core::exec::sleep(Duration::from_millis(10)).await;
                 }
             }
         };
@@ -8254,10 +8311,10 @@ mod tests {
             })
             .await
             .unwrap();
-        tokio::time::sleep(Duration::from_millis(120)).await;
+        ycoding_core::exec::sleep(Duration::from_millis(120)).await;
 
         coord_busy.store(false, Ordering::Release);
-        let _ = ws_push.send(WsMessage::Text(
+        let _ = ws_push.try_send(WsMessage::Text(
             stringify_json(
                 &ObjectEncoder::new()
                     .field("method", "turn/completed")

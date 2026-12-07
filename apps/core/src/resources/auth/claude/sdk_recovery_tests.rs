@@ -1,6 +1,6 @@
 use super::*;
-use tokio::sync::oneshot;
-use tokio_util::sync::CancellationToken;
+use crate::exec::CancellationToken;
+use futures_channel::oneshot;
 
 fn sdk() -> Sdk {
     let environment = BTreeMap::from([
@@ -14,7 +14,7 @@ fn sdk() -> Sdk {
 }
 
 #[cfg(unix)]
-#[tokio::test]
+#[compio::test]
 async fn cancellation_retires_the_slot_and_waits_for_its_active_owner() {
     let sdk = sdk();
     let id = "ses_synthetic".into();
@@ -22,7 +22,7 @@ async fn cancellation_retires_the_slot_and_waits_for_its_active_owner() {
     let mut cancelled = slot.cancelled.subscribe();
     let worker_slot = slot.clone();
     let (started, ready) = oneshot::channel();
-    let worker = tokio::spawn(async move {
+    let worker = crate::exec::spawn(async move {
         let _state = worker_slot.state.lock().await;
         started.send(()).unwrap();
         wait_cancelled(&mut cancelled).await;
@@ -37,7 +37,7 @@ async fn cancellation_retires_the_slot_and_waits_for_its_active_owner() {
 }
 
 #[cfg(unix)]
-#[tokio::test]
+#[compio::test]
 async fn a_tool_result_can_only_settle_its_original_pending_call_once() {
     let name_map = NameMap::from_logical_names(ProviderKind::ClaudeCode, &["read"]).unwrap();
     for (id, name, trailing, has_steer, expected) in [
@@ -79,7 +79,7 @@ async fn a_tool_result_can_only_settle_its_original_pending_call_once() {
             },
         );
         let mut turn = Turn {
-            request: tokio::spawn(std::future::pending()),
+            request: crate::exec::spawn(std::future::pending()),
             stream: Stream::default(),
             proposals: VecDeque::new(),
             awaiting,
@@ -825,7 +825,7 @@ fn claude_stream_always_rejects_native_tools_and_subagent_frames() {
 }
 
 #[cfg(unix)]
-#[tokio::test]
+#[compio::test]
 async fn claude_parallel_tool_calls_admit_in_one_batch_and_deliver_both_results() {
     let name_map =
         NameMap::from_logical_names(ProviderKind::ClaudeCode, &["read", "grep"]).unwrap();
@@ -944,7 +944,7 @@ async fn claude_parallel_tool_calls_admit_in_one_batch_and_deliver_both_results(
         },
     );
     let mut turn = Turn {
-        request: tokio::spawn(std::future::pending()),
+        request: crate::exec::spawn(std::future::pending()),
         stream,
         proposals: VecDeque::new(),
         awaiting,
@@ -963,7 +963,7 @@ async fn claude_parallel_tool_calls_admit_in_one_batch_and_deliver_both_results(
 }
 
 #[cfg(unix)]
-#[tokio::test]
+#[compio::test]
 async fn claude_protocol_preserves_output_schema_and_multimodal_tool_results() {
     use ycoding_schema::llm::{ToolContent, ToolFileContent, ToolTextContent};
 
@@ -1052,7 +1052,7 @@ async fn claude_protocol_preserves_output_schema_and_multimodal_tool_results() {
         },
     );
     let mut turn = Turn {
-        request: tokio::spawn(std::future::pending()),
+        request: crate::exec::spawn(std::future::pending()),
         stream: Stream::default(),
         proposals: VecDeque::new(),
         awaiting,
@@ -1077,7 +1077,7 @@ async fn claude_protocol_preserves_output_schema_and_multimodal_tool_results() {
 }
 
 #[cfg(unix)]
-#[tokio::test]
+#[compio::test]
 async fn claude_mid_tool_steer_reopens_on_canonical_history_with_tool_result_and_steer() {
     let mut request = Request::new(Route::anthropic().model("claude-sonnet-4-6"));
     request.messages = vec![
@@ -1226,7 +1226,7 @@ fn non_streamed_assistant_frame_preserves_output_and_bounded_thinking_tokens() {
 }
 
 #[cfg(unix)]
-#[tokio::test]
+#[compio::test]
 async fn sdk_session_lru_evicts_oldest_idle_slot_at_capacity_and_rejects_when_all_active() {
     let idle_sdk = sdk();
     let mut idle_ids = Vec::new();
@@ -1258,7 +1258,7 @@ async fn sdk_session_lru_evicts_oldest_idle_slot_at_capacity_and_rejects_when_al
 }
 
 #[cfg(unix)]
-#[tokio::test]
+#[compio::test]
 async fn claude_warm_reuse_recheck_blocks_shell_deny() {
     use crate::{
         process::guardrails::{Guardrails, Limits, Settings},

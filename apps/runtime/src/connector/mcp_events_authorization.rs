@@ -1,10 +1,15 @@
 use super::{Control, Credentials, Peer, mcp::Lease};
+use futures_util::FutureExt as _;
 use std::{
+    cell::Cell,
     collections::BTreeMap,
+    future::Future,
+    pin::Pin,
     sync::{
         Arc, Mutex,
         atomic::{AtomicU64, Ordering},
     },
+    task::{Context, Poll},
     time::Duration,
 };
 use ycoding_core::{
@@ -67,8 +72,29 @@ pub struct NativeRegistration {
     epoch: LosslessString,
 }
 
-tokio::task_local! {
-    static NATIVE_REQUEST: ();
+thread_local! {
+    static NATIVE_REQUEST: Cell<bool> = const { Cell::new(false) };
+}
+
+struct NativeScope<F> {
+    future: F,
+}
+
+impl<F: Future> Future for NativeScope<F> {
+    type Output = F::Output;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        struct Reset(bool);
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                NATIVE_REQUEST.set(self.0);
+            }
+        }
+        let previous = NATIVE_REQUEST.replace(true);
+        let _reset = Reset(previous);
+        let future = unsafe { self.map_unchecked_mut(|this| &mut this.future) };
+        future.poll(cx)
+    }
 }
 enum Reply {
     Supported,
@@ -191,10 +217,37 @@ impl Authorizer {
                 peer.device()
             ));
             let combined = Cancellation::default();
-            let response = tokio::select! {biased;
-                _=cancellation.cancelled()=>{combined.cancel();return Err(unavailable());},
-                _=authority.cancelled()=>{combined.cancel();return Err(unauthorized());},
-                response=tokio::time::timeout(Duration::from_secs(10),deps.http.post(authorization::Request{url:url.to_string(),bearer:credential.token.clone(),body:stringify_json(&body.finish())},combined.clone()))=>{combined.cancel();response.map_err(|_|unavailable())??},
+            let response = {
+                let mut cancel = std::pin::pin!(cancellation.cancelled().fuse());
+                let mut auth = std::pin::pin!(authority.cancelled().fuse());
+                let mut req = std::pin::pin!(
+                    ycoding_core::exec::timeout(
+                        Duration::from_secs(10),
+                        deps.http.post(
+                            authorization::Request {
+                                url: url.to_string(),
+                                bearer: credential.token.clone(),
+                                body: stringify_json(&body.finish()),
+                            },
+                            combined.clone(),
+                        ),
+                    )
+                    .fuse()
+                );
+                futures_util::select_biased! {
+                    _ = cancel => {
+                        combined.cancel();
+                        return Err(unavailable());
+                    }
+                    _ = auth => {
+                        combined.cancel();
+                        return Err(unauthorized());
+                    }
+                    response = req => {
+                        combined.cancel();
+                        response.map_err(|_| unavailable())??
+                    }
+                }
             };
             if cancellation.is_cancelled()
                 || authority.is_cancelled()
@@ -287,13 +340,21 @@ impl Authorizer {
                 expires_at: *expires as i64,
             }))
         };
-        tokio::select! {biased;_=cancellation.cancelled()=>Err(unavailable()),_=authority.cancelled()=>Err(unauthorized()),result=tokio::time::timeout(Duration::from_secs(10),work)=>result.map_err(|_|unavailable())?}
+        let mut cancel = std::pin::pin!(cancellation.cancelled().fuse());
+        let mut auth = std::pin::pin!(authority.cancelled().fuse());
+        let mut run =
+            std::pin::pin!(ycoding_core::exec::timeout(Duration::from_secs(10), work).fuse());
+        futures_util::select_biased! {
+            _ = cancel => Err(unavailable()),
+            _ = auth => Err(unauthorized()),
+            result = run => result.map_err(|_| unavailable())?,
+        }
     }
 }
 
 impl NativeRegistry {
     pub async fn scope<F: std::future::Future>(&self, future: F) -> F::Output {
-        NATIVE_REQUEST.scope((), future).await
+        NativeScope { future }.await
     }
 
     pub fn register(&self, input: NativeInput) -> Result<NativeRegistration, Failure> {
@@ -455,7 +516,7 @@ impl Drop for NativeRegistration {
 impl Authorization for Authorizer {
     fn capabilities(&self, cancellation: Cancellation) -> ResultFuture<'_, bool> {
         Box::pin(async move {
-            if NATIVE_REQUEST.try_with(|_| ()).is_ok() {
+            if NATIVE_REQUEST.get() {
                 return Ok(self.native.capable(&cancellation).await);
             }
             if self

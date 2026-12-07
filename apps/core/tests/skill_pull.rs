@@ -1,3 +1,9 @@
+use compio::{
+    io::{AsyncRead, AsyncWriteExt},
+    net::TcpListener,
+};
+use futures_channel::oneshot;
+use futures_util::FutureExt;
 use std::{
     collections::BTreeMap,
     fs,
@@ -6,11 +12,6 @@ use std::{
         Arc, Mutex,
         atomic::{AtomicU64, Ordering},
     },
-};
-use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
-    net::TcpListener,
-    sync::oneshot,
 };
 use ycoding_core::resources::skill::discovery;
 use ycoding_schema::{JsonValue, parse_json, stringify_json};
@@ -26,7 +27,7 @@ struct Fixture {
     base: String,
     state: Arc<Mutex<State>>,
     stop: oneshot::Sender<()>,
-    task: tokio::task::JoinHandle<()>,
+    task: ycoding_core::exec::TaskHandle<()>,
 }
 impl Fixture {
     async fn new(index: &str, files: &[(&str, &str)]) -> Self {
@@ -49,13 +50,12 @@ impl Fixture {
         }));
         let server = state.clone();
         let (stop, mut stopped) = oneshot::channel();
-        let task = tokio::spawn(async move {
+        let task = ycoding_core::exec::spawn_local(async move {
             loop {
-                let (mut socket, _) = tokio::select! { _ = &mut stopped => break, value = listener.accept() => value.unwrap() };
+                let (mut socket, _) = futures_util::select! { _ = (&mut stopped).fuse() => break, value = listener.accept().fuse() => value.unwrap() };
                 let mut request = Vec::new();
                 loop {
-                    let mut chunk = [0; 4096];
-                    let n = socket.read(&mut chunk).await.unwrap();
+                    let (n, chunk) = socket.read(Vec::with_capacity(4096)).await.unwrap();
                     request.extend_from_slice(&chunk[..n]);
                     if n == 0 || request.windows(4).any(|p| p == b"\r\n\r\n") {
                         break;
@@ -90,7 +90,7 @@ impl Fixture {
                 }
                 let status = if body.is_some() { 200 } else { 404 };
                 let body = body.unwrap_or_else(|| "Not found".into());
-                let written=socket.write_all(format!("HTTP/1.1 {status} response\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).as_bytes()).await;
+                let written = socket.write_all(format!("HTTP/1.1 {status} response\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).into_bytes()).await.0;
                 if let Err(e) = written {
                     assert!(matches!(
                         e.kind(),
@@ -114,7 +114,7 @@ impl Fixture {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn skill_pull_rejects_traversal_absolute_cross_origin_and_encoded_escapes_before_file_requests()
  {
     let f = Fixture::new(r#"{"skills":[{"name":"../outside","files":["SKILL.md"]},{"name":"file-escape","files":["SKILL.md","../outside.md"]},{"name":"absolute","files":["SKILL.md","/tmp/outside.md"]},{"name":"remote","files":["SKILL.md","https://evil.example.test/outside"]},{"name":"encoded","files":["SKILL.md","%2e%2e/outside.md"]},{"name":"slash","files":["SKILL.md","a%2fb"]},{"name":"bad-encoding","files":["SKILL.md","%ZZ"]}]}"#, &[]).await;
@@ -125,7 +125,7 @@ async fn skill_pull_rejects_traversal_absolute_cross_origin_and_encoded_escapes_
     f.finish().await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn skill_pull_downloads_nested_files_and_version_changes_publish_complete_snapshots() {
     let f = Fixture::new(r#"{"skills":[{"name":"deploy","version":"1","files":["SKILL.md","references/guide.md"]}]}"#, &[("/catalog/deploy/SKILL.md","Old"),("/catalog/deploy/references/guide.md","Guide")]).await;
     let result = discovery::pull(&f.base, &f.root).await.unwrap();
@@ -184,7 +184,7 @@ async fn skill_pull_downloads_nested_files_and_version_changes_publish_complete_
     f.finish().await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn skill_service_memoizes_only_url_pull_and_rereads_downloaded_files() {
     let f = Fixture::new(
         r#"{"skills":[{"name":"deploy","files":["SKILL.md"]}]}"#,
@@ -213,7 +213,7 @@ async fn skill_service_memoizes_only_url_pull_and_rereads_downloaded_files() {
     f.finish().await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn cancelling_version_refresh_retains_old_cache_and_leaves_no_staging_or_workers() {
     let f = Fixture::new(
         r#"{"skills":[{"name":"deploy","version":"1","files":["SKILL.md"]}]}"#,
@@ -238,8 +238,8 @@ async fn cancelling_version_refresh_retains_old_cache_and_leaves_no_staging_or_w
     }
     let url = f.base.clone();
     let cache = f.root.clone();
-    let pull = tokio::spawn(async move { discovery::pull(&url, &cache).await });
-    tokio::time::timeout(std::time::Duration::from_secs(5), ready)
+    let mut pull = ycoding_core::exec::spawn(async move { discovery::pull(&url, &cache).await });
+    ycoding_core::exec::timeout(std::time::Duration::from_secs(5), ready)
         .await
         .unwrap()
         .unwrap();

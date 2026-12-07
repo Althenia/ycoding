@@ -2,7 +2,7 @@ include!("tool_fixture.rs");
 use std::sync::Arc;
 use ycoding_core::extension::{Activation, Host, Launch, Options};
 
-#[tokio::test]
+#[compio::test]
 async fn activation_closure_is_visible_through_a_retained_binding() {
     let fixture = ToolFixture::new();
     let activation = Arc::new(Activation::new(

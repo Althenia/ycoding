@@ -1,13 +1,14 @@
 mod support;
 
+use maitake_sync::Mutex;
 use prost::{Message, Name};
 use std::{sync::Arc, time::Duration};
 use support::*;
-use tokio::{sync::Mutex, time::timeout};
+use ycoding_core::exec::timeout;
 use ycoding_protocol::{connection::Outcome, v5};
 use ycoding_runtime::{LocalAuth, Subscriptions, standard};
 
-static SERIAL: Mutex<()> = Mutex::const_new(());
+static SERIAL: Mutex<()> = Mutex::new(());
 
 fn global() -> v5::Scope {
     v5::Scope {
@@ -130,7 +131,7 @@ async fn until(client: &mut Client, done: impl Fn(&Client) -> bool) {
 async fn subscriber_count(expected: usize) {
     timeout(Duration::from_secs(10), async {
         while world().core.events.subscribers() != expected {
-            tokio::task::yield_now().await;
+            ycoding_core::exec::yield_now().await;
         }
     })
     .await
@@ -178,7 +179,7 @@ async fn ownership(log: bool, input: &str) {
     server.shutdown().await.unwrap();
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn event_subscription_is_owned_by_the_authenticated_connection() {
     let _serial = SERIAL.lock().await;
     timeout(Duration::from_secs(60), ownership(false, "msg_sub_event"))
@@ -186,7 +187,7 @@ async fn event_subscription_is_owned_by_the_authenticated_connection() {
         .unwrap();
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn log_follow_is_owned_by_the_authenticated_connection() {
     let _serial = SERIAL.lock().await;
     timeout(Duration::from_secs(60), ownership(true, "msg_sub_log"))
@@ -194,7 +195,7 @@ async fn log_follow_is_owned_by_the_authenticated_connection() {
         .unwrap();
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn disconnect_removes_both_stream_entries_and_reconnect_cannot_release_peer_entries() {
     let _serial = SERIAL.lock().await;
     timeout(Duration::from_secs(60), async {

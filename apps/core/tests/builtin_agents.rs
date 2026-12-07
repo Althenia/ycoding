@@ -1040,7 +1040,7 @@ use ycoding_schema::session_scope::Scope;
 
 mod prompt_support;
 
-#[tokio::test]
+#[compio::test]
 async fn primary_agent_effective_prompt_uses_native_delegation_outside_a_project() {
     let world = prompt_support::world().await;
     let text = prompt_support::effective_prompt(&world, "ses_other", "yangi").await;

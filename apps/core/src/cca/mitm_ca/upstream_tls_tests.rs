@@ -231,14 +231,24 @@ fn server_config(
     Arc::new(config)
 }
 
+async fn loopback_pair() -> (compio::net::TcpStream, compio::net::TcpStream) {
+    let listener = compio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (client, server) =
+        futures_util::join!(compio::net::TcpStream::connect(addr), listener.accept());
+    (client.unwrap(), server.unwrap().0)
+}
+
 async fn handshake(root: &Root, host: &str, config: Arc<ServerConfig>) -> bool {
-    let (client_io, server_io) = tokio::io::duplex(64 * 1024);
-    let acceptor = tokio_rustls::TlsAcceptor::from(config);
+    let (client_io, server_io) = loopback_pair().await;
+    let acceptor = compio_tls::TlsAcceptor::from(config);
 
     let (server_result, client_result) =
-        tokio::join!(async { acceptor.accept(server_io).await }, async {
+        futures_util::join!(async { acceptor.accept(server_io).await }, async {
             connect_upstream(root, host, client_io).await
-        },);
+        });
 
     let client_ok = match &client_result {
         Ok(_) => true,
@@ -264,13 +274,13 @@ async fn handshake(root: &Root, host: &str, config: Arc<ServerConfig>) -> bool {
 async fn connect_upstream(
     root: &Root,
     host: &str,
-    stream: tokio::io::DuplexStream,
-) -> Result<tokio_openssl::SslStream<tokio::io::DuplexStream>, MitmError> {
+    stream: compio::net::TcpStream,
+) -> Result<compio_tls::TlsStream<compio::net::TcpStream>, MitmError> {
     let connector = upstream_openssl_connector(std::slice::from_ref(&root.pem))?;
     connector.connect(host, stream).await
 }
 
-#[tokio::test]
+#[compio::test]
 async fn permitted_directory_name_accepts_matching_leaf() {
     let root = issue_root(Some(synthetic_dn()), None);
     let leaf = issue_synthetic_leaf(
@@ -288,7 +298,7 @@ async fn permitted_directory_name_accepts_matching_leaf() {
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn permitted_directory_name_rejects_outside_leaf() {
     let root = issue_root(Some(synthetic_dn()), None);
     let leaf = issue_synthetic_leaf(&root, leaf_dn("Other"), vec![dns("service.example.test")]);
@@ -302,7 +312,7 @@ async fn permitted_directory_name_rejects_outside_leaf() {
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn excluded_directory_name_rejects_matching_leaf() {
     let root = issue_root(None, Some(synthetic_dn()));
     let leaf = issue_synthetic_leaf(
@@ -320,7 +330,7 @@ async fn excluded_directory_name_rejects_matching_leaf() {
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn permitted_directory_name_accepts_on_tls12_and_tls13() {
     let root = issue_root(Some(synthetic_dn()), None);
     for versions in [&[&TLS12][..], &[&TLS13][..]] {
@@ -340,7 +350,7 @@ async fn permitted_directory_name_accepts_on_tls12_and_tls13() {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn unconstrained_root_identity_cases() {
     let root = issue_root(None, None);
     let sans = || {
@@ -379,7 +389,7 @@ async fn unconstrained_root_identity_cases() {
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn wildcard_dns_san_matches_one_label_only() {
     let root = issue_root(None, None);
     for (host, succeeds) in [
@@ -401,7 +411,7 @@ async fn wildcard_dns_san_matches_one_label_only() {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn partial_wildcard_dns_san_matches_subdomain() {
     let root = issue_root(None, None);
     for (host, succeeds) in [
@@ -423,7 +433,7 @@ async fn partial_wildcard_dns_san_matches_subdomain() {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn common_name_fallback_without_san() {
     let root = issue_root(None, None);
     let leaf = issue_synthetic_leaf(&root, leaf_dn("Synthetic"), vec![]);
@@ -446,7 +456,7 @@ async fn common_name_fallback_without_san() {
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn common_name_fallback_with_ip_only_san() {
     let root = issue_root(None, None);
     let ip_san = GeneralName::IpAddress(OctetString::new(vec![127, 0, 0, 1]).unwrap());
@@ -461,7 +471,7 @@ async fn common_name_fallback_with_ip_only_san() {
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn common_name_fallback_with_uri_only_san() {
     let root = issue_root(None, None);
     let uri_san = GeneralName::UniformResourceIdentifier(
@@ -478,7 +488,7 @@ async fn common_name_fallback_with_uri_only_san() {
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn dns_san_present_disables_common_name_fallback() {
     let root = issue_root(None, None);
     let leaf = issue_synthetic_leaf(&root, leaf_dn("Synthetic"), vec![dns("other.example.test")]);
@@ -501,7 +511,7 @@ async fn dns_san_present_disables_common_name_fallback() {
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn malformed_dns_san_fails_closed_without_common_name_fallback() {
     let root = issue_root(None, None);
     let leaf = issue_synthetic_leaf_with_raw_san(&root, leaf_dn("Synthetic"), &[0x82, 0x01, 0xff]);
@@ -520,7 +530,7 @@ async fn malformed_dns_san_fails_closed_without_common_name_fallback() {
     assert!(result.unwrap_err().contains("not in cert altnames"));
 }
 
-#[tokio::test]
+#[compio::test]
 async fn embedded_wildcard_under_untrusted_root_is_rejected() {
     let root = issue_root(None, None);
     let untrusted = issue_root(None, None);
@@ -541,11 +551,11 @@ fn ssl_connector_protocol_contract() {
     let connector = upstream_openssl_connector(&[root.pem]).unwrap();
     assert_eq!(
         connector.min_proto_version(),
-        Some(openssl::ssl::SslVersion::TLS1_2)
+        Some(rustls::ProtocolVersion::TLSv1_2)
     );
     assert_eq!(
         connector.max_proto_version(),
-        Some(openssl::ssl::SslVersion::TLS1_3)
+        Some(rustls::ProtocolVersion::TLSv1_3)
     );
 }
 

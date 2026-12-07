@@ -52,24 +52,25 @@ fn execute(args: &clap::ArgMatches) -> Result<u8> {
         _ => None,
     };
     let following = watch.as_ref().is_some_and(|(_, follow)| follow.is_some());
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()?;
+    let runtime = compio::runtime::Runtime::new()?;
     runtime.block_on(async {
-        use tokio::signal::unix::{signal, SignalKind};
-        let mut interrupt = signal(SignalKind::interrupt())?;
-        let mut terminate = signal(SignalKind::terminate())?;
-        let stop = async { tokio::select! { _=interrupt.recv()=>{}, _=terminate.recv()=>{} } };
-        tokio::pin!(stop);
+        use futures_util::{FutureExt as _, select, select_biased};
+        let stop = async {
+            select! {
+                _ = compio::signal::unix::signal(libc::SIGINT).fuse() => {},
+                _ = compio::signal::unix::signal(libc::SIGTERM).fuse() => {},
+            }
+        }
+        .fuse();
+        let mut stop = std::pin::pin!(stop);
         let resolution = |failure| if following { follow_state::failure("observer-failed") } else { failure };
         let explicit = server.clone();
         let args = crate::launch::Arguments::operator(server, standalone);
         let Some((mut target, location, _)) = crate::launch::Target::prepare(args, stop.as_mut()).await.map_err(resolution)? else { return Ok(0); };
         let result = async {
-            let mut client = tokio::select! {
-                biased;
-                _ = &mut stop => return Ok(0),
-                client = target.connect_operator() => client.map_err(resolution)?,
+            let mut client = select_biased! {
+                _ = stop.as_mut() => return Ok(0),
+                client = target.connect_operator().fuse() => client.map_err(resolution)?,
             };
             if client.version() != crate::launch::VERSION {
                 if following {
@@ -80,15 +81,13 @@ fn execute(args: &clap::ArgMatches) -> Result<u8> {
             }
             let result = match watch {
                 Some((options, Some(config))) => follow::run(&mut target, &mut client, location, options, config, stop.as_mut()).await,
-                Some((options, None)) => tokio::select! {
-                    biased;
-                    _ = &mut stop => Ok(0),
-                    result = watch::run(&mut target, &mut client, options) => result,
+                Some((options, None)) => select_biased! {
+                    _ = stop.as_mut() => Ok(0),
+                    result = watch::run(&mut target, &mut client, options).fuse() => result,
                 },
-                None => tokio::select! {
-                    biased;
-                    _ = &mut stop => Ok(0),
-                    result = list(&client, command.1.get_flag("json")) => result,
+                None => select_biased! {
+                    _ = stop.as_mut() => Ok(0),
+                    result = list(&client, command.1.get_flag("json")).fuse() => result,
                 },
             };
             let closed = client.shutdown().await.map_err(io::Error::other).map_err(resolution);

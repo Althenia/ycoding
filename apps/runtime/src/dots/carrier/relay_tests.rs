@@ -7,6 +7,7 @@ use super::relay_wire::{
     RECORD_PLAINTEXT_BYTES, RESET_REASON,
 };
 use super::test_support::{self, TestClock, WALL_BASE};
+use maitake_sync::{Semaphore, WaitQueue};
 use std::{
     future::Future,
     pin::Pin,
@@ -16,7 +17,6 @@ use std::{
     },
     time::Duration,
 };
-use tokio::sync::{Notify, Semaphore, mpsc};
 use ycoding_core::dots::noise;
 
 fn frame(stream: &str, body: Body) -> Vec<u8> {
@@ -325,7 +325,7 @@ impl Acceptor for Fake {
                 Mode::SkipAuthorize => {}
                 Mode::Accept | Mode::Block => {
                     if mode == Mode::Block {
-                        gate.acquire().await.unwrap().forget();
+                        gate.acquire(1).await.unwrap().forget();
                     }
                     authorize(
                         noise::PublicKey {
@@ -350,11 +350,11 @@ pub(super) struct Harness {
     carrier: Carrier,
     fake: Arc<Fake>,
     sent: Arc<Mutex<Vec<Frame>>>,
-    output_ready: Arc<Notify>,
+    output_ready: Arc<WaitQueue>,
     refuse_output: Arc<AtomicBool>,
     validations: Arc<Mutex<Vec<(String, String)>>>,
     deny_validation: Arc<AtomicBool>,
-    channels: mpsc::UnboundedReceiver<Channel>,
+    channels: async_channel::Receiver<Channel>,
     finish_immediately: Arc<AtomicBool>,
     clock: TestClock,
 }
@@ -367,7 +367,7 @@ impl Harness {
             calls: AtomicUsize::new(0),
         });
         let sent = Arc::new(Mutex::new(Vec::new()));
-        let output_ready = Arc::new(Notify::new());
+        let output_ready = Arc::new(WaitQueue::new());
         let refuse_output = Arc::new(AtomicBool::new(false));
         let output: Output = {
             let (sent, ready, refuse) = (sent.clone(), output_ready.clone(), refuse_output.clone());
@@ -378,7 +378,7 @@ impl Harness {
                 sent.lock()
                     .unwrap()
                     .push(wire::decode(&bytes).expect("carrier emitted an undecodable frame"));
-                ready.notify_one();
+                ready.wake();
                 Ok(())
             })
         };
@@ -399,7 +399,7 @@ impl Harness {
                 })
             })
         };
-        let (open, channels) = mpsc::unbounded_channel();
+        let (open, channels) = async_channel::unbounded();
         let finish_immediately = Arc::new(AtomicBool::new(false));
         let on_channel: OnChannel = {
             let finish = finish_immediately.clone();
@@ -407,7 +407,7 @@ impl Harness {
                 let (open, finish) = (open.clone(), finish.clone());
                 Box::pin(async move {
                     let mut closed = channel.closed();
-                    let _ = open.send(channel);
+                    let _ = open.try_send(channel);
                     if finish.load(Ordering::SeqCst) {
                         return;
                     }
@@ -488,7 +488,7 @@ impl Harness {
 
     pub(super) async fn open(&mut self, stream: &str) -> Channel {
         self.handshake(stream);
-        tokio::time::timeout(Duration::from_secs(5), self.channels.recv())
+        ycoding_core::exec::timeout(Duration::from_secs(5), self.channels.recv())
             .await
             .expect("no channel opened")
             .unwrap()
@@ -500,7 +500,7 @@ impl Harness {
         id: u32,
     ) -> ycoding_core::ycoding_schema::JsonValue {
         use ycoding_core::ycoding_schema::{JsonValue, parse_json};
-        tokio::time::timeout(Duration::from_secs(5), async {
+        ycoding_core::exec::timeout(Duration::from_secs(5), async {
             let mut decoder = MessageDecoder::default();
             let mut seen = 0;
             loop {
@@ -518,7 +518,7 @@ impl Harness {
                     }
                     seen = sent.len();
                 }
-                self.output_ready.notified().await;
+                let _ = self.output_ready.wait().await;
             }
         })
         .await
@@ -535,16 +535,16 @@ async fn eventually(mut condition: impl FnMut() -> bool) {
         if condition() {
             return;
         }
-        tokio::time::sleep(Duration::from_millis(10)).await;
+        ycoding_core::exec::sleep(Duration::from_millis(10)).await;
     }
     panic!("condition was not reached");
 }
 
 async fn settle() {
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    ycoding_core::exec::sleep(Duration::from_millis(100)).await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_handshake_is_authorized_once_answered_and_opens_a_channel() {
     let mut harness = Harness::standard();
     let channel = harness.open("stream-1").await;
@@ -565,7 +565,7 @@ async fn a_handshake_is_authorized_once_answered_and_opens_a_channel() {
     harness.carrier.close().await.unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn inbound_messages_are_decrypted_reordered_and_delivered_in_order() {
     let mut harness = Harness::standard();
     let channel = harness.open("stream-1").await;
@@ -583,7 +583,7 @@ async fn inbound_messages_are_decrypted_reordered_and_delivered_in_order() {
     harness.carrier.close().await.unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_duplicate_data_frame_is_consumed_exactly_once() {
     let mut harness = Harness::standard();
     let channel = harness.open("stream-1").await;
@@ -601,7 +601,7 @@ async fn a_duplicate_data_frame_is_consumed_exactly_once() {
     harness.carrier.close().await.unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn outbound_messages_are_framed_chunked_encrypted_and_sequenced() {
     let mut harness = Harness::standard();
     let channel = harness.open("stream-1").await;
@@ -638,7 +638,7 @@ async fn outbound_messages_are_framed_chunked_encrypted_and_sequenced() {
     harness.carrier.close().await.unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_failed_send_retires_the_stream() {
     let mut harness = Harness::standard();
     let channel = harness.open("refused").await;
@@ -657,7 +657,7 @@ async fn a_failed_send_retires_the_stream() {
     harness.carrier.close().await.unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn failed_handshakes_are_reset_counted_and_cool_down_after_eight() {
     let mut harness = Harness::standard();
     *harness.fake.mode.lock().unwrap() = Mode::Fail;
@@ -680,9 +680,9 @@ async fn failed_handshakes_are_reset_counted_and_cool_down_after_eight() {
     harness.carrier.close().await.unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn an_acceptance_that_never_authorized_is_rejected() {
-    let mut harness = Harness::standard();
+    let harness = Harness::standard();
     *harness.fake.mode.lock().unwrap() = Mode::SkipAuthorize;
     harness.handshake("unauthorized");
     eventually(|| harness.resets("unauthorized") == 1).await;
@@ -702,7 +702,7 @@ async fn an_acceptance_that_never_authorized_is_rejected() {
     harness.carrier.close().await.unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_repeated_handshake_resets_without_disturbing_the_open_stream() {
     let mut harness = Harness::standard();
     let channel = harness.open("stream-1").await;
@@ -714,9 +714,9 @@ async fn a_repeated_handshake_resets_without_disturbing_the_open_stream() {
     harness.carrier.close().await.unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn frames_for_one_stream_are_processed_in_arrival_order() {
-    let mut harness = Harness::standard();
+    let harness = Harness::standard();
     *harness.fake.mode.lock().unwrap() = Mode::Block;
     harness.handshake("racing");
     eventually(|| harness.fake.calls.load(Ordering::SeqCst) == 1).await;
@@ -726,7 +726,7 @@ async fn frames_for_one_stream_are_processed_in_arrival_order() {
     assert_eq!(harness.resets("racing"), 0);
     assert_eq!(harness.fake.calls.load(Ordering::SeqCst), 1);
     harness.fake.gate.add_permits(1000);
-    let channel = tokio::time::timeout(Duration::from_secs(5), harness.channels.recv())
+    let channel = ycoding_core::exec::timeout(Duration::from_secs(5), harness.channels.recv())
         .await
         .unwrap()
         .unwrap();
@@ -740,9 +740,9 @@ async fn frames_for_one_stream_are_processed_in_arrival_order() {
     harness.carrier.close().await.unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_reset_during_validation_discards_the_pending_handshake_silently() {
-    let mut harness = Harness::standard();
+    let harness = Harness::standard();
     harness.data("unknown", 0, b"x");
     eventually(|| harness.resets("unknown") == 1).await;
     *harness.fake.mode.lock().unwrap() = Mode::Block;
@@ -767,7 +767,7 @@ async fn a_reset_during_validation_discards_the_pending_handshake_silently() {
     harness.carrier.close().await.unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn active_and_pending_stream_limits_reset_new_handshakes() {
     let mut harness = Harness::standard();
     let mut open = Vec::new();
@@ -792,7 +792,7 @@ async fn active_and_pending_stream_limits_reset_new_handshakes() {
     harness.carrier.close().await.unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn protocol_violations_close_the_stream_and_reset() {
     type Violation = (&'static str, Box<dyn Fn(&Harness)>);
     let violations: Vec<Violation> = vec![
@@ -845,7 +845,7 @@ async fn protocol_violations_close_the_stream_and_reset() {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn unread_messages_are_bounded_per_stream_and_across_the_carrier() {
     let mut harness = Harness::new(8, 1_000_000);
     let channel = harness.open("s").await;
@@ -872,7 +872,7 @@ async fn unread_messages_are_bounded_per_stream_and_across_the_carrier() {
     harness.carrier.close().await.unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_peer_reset_closes_the_stream_without_echoing_and_allows_a_new_handshake() {
     let mut harness = Harness::standard();
     let channel = harness.open("s").await;
@@ -891,7 +891,7 @@ async fn a_peer_reset_closes_the_stream_without_echoing_and_allows_a_new_handsha
     harness.carrier.close().await.unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_finished_consumer_retires_its_stream() {
     let mut harness = Harness::standard();
     harness.finish_immediately.store(true, Ordering::SeqCst);
@@ -901,7 +901,7 @@ async fn a_finished_consumer_retires_its_stream() {
     harness.carrier.close().await.unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn queued_messages_remain_readable_after_the_stream_closes() {
     let mut harness = Harness::standard();
     let channel = harness.open("s").await;
@@ -918,7 +918,7 @@ async fn queued_messages_remain_readable_after_the_stream_closes() {
     harness.carrier.close().await.unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn closing_the_carrier_cancels_streams_and_ignores_later_frames() {
     let mut harness = Harness::standard();
     let channel = harness.open("s").await;
@@ -934,7 +934,7 @@ async fn closing_the_carrier_cancels_streams_and_ignores_later_frames() {
     assert_eq!(harness.fake.calls.load(Ordering::SeqCst), 1);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn undecodable_and_bodyless_frames_are_ignored() {
     let mut harness = Harness::standard();
     let _channel = harness.open("s").await;

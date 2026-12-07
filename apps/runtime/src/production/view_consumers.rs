@@ -1,3 +1,5 @@
+use maitake_sync::WaitQueue;
+use see::sync as watch;
 use std::{
     sync::{
         Arc,
@@ -6,10 +8,6 @@ use std::{
     },
     thread::JoinHandle,
     time::{Duration, Instant},
-};
-use tokio::{
-    runtime::Handle,
-    sync::{Notify, watch},
 };
 use ycoding_core::ycoding_store::{
     Client, Error, TableSpec,
@@ -24,19 +22,15 @@ type Consume = fn(&Client) -> Result<Consumed, Error>;
 
 pub(super) struct ViewConsumers {
     stopped: Arc<AtomicBool>,
-    shutdown: Arc<Notify>,
+    shutdown: Arc<WaitQueue>,
     wake: SyncSender<()>,
     task: Option<JoinHandle<()>>,
 }
 
 impl ViewConsumers {
-    pub(super) fn start(
-        client: Client,
-        ready: Option<watch::Receiver<bool>>,
-        runtime: Handle,
-    ) -> Option<Self> {
+    pub(super) fn start(client: Client, ready: Option<watch::Receiver<bool>>) -> Option<Self> {
         let stopped = Arc::new(AtomicBool::new(false));
-        let shutdown = Arc::new(Notify::new());
+        let shutdown = Arc::new(WaitQueue::new());
         let (wake, incoming) = mpsc::sync_channel(1);
         let signal = wake.clone();
         let live = stopped.clone();
@@ -50,11 +44,17 @@ impl ViewConsumers {
         });
         let live = stopped.clone();
         let halt = shutdown.clone();
-        let task = std::thread::Builder::new()
+        let task = match std::thread::Builder::new()
             .name("ycoding-view-consumers".into())
-            .spawn(move || run(client, live, halt, incoming, ready, runtime))
-            .map_err(|error| tracing::error!("view consumers failed to start ({error})"))
-            .ok()?;
+            .spawn(move || run(client, live, halt, incoming, ready))
+        {
+            Ok(task) => task,
+            Err(error) => {
+                stopped.store(true, Ordering::Release);
+                tracing::error!("view consumers failed to start ({error})");
+                return None;
+            }
+        };
         let _ = wake.try_send(());
         Some(Self {
             stopped,
@@ -66,7 +66,7 @@ impl ViewConsumers {
 
     pub(super) fn stop(&mut self) {
         self.stopped.store(true, Ordering::Release);
-        self.shutdown.notify_waiters();
+        self.shutdown.wake_all();
         let _ = self.wake.try_send(());
         if let Some(task) = self.task.take() {
             let _ = task.join();
@@ -83,23 +83,29 @@ impl Drop for ViewConsumers {
 fn run(
     client: Client,
     stopped: Arc<AtomicBool>,
-    shutdown: Arc<Notify>,
+    shutdown: Arc<WaitQueue>,
     incoming: mpsc::Receiver<()>,
     ready: Option<watch::Receiver<bool>>,
-    runtime: Handle,
 ) {
     if let Some(mut ready) = ready {
+        let Ok(runtime) = compio::runtime::Runtime::new() else {
+            return;
+        };
         let admitted = runtime.block_on(async {
-            let halted = shutdown.notified();
-            tokio::pin!(halted);
-            halted.as_mut().enable();
+            let mut halted = std::pin::pin!(shutdown.wait());
+            let _ = halted.as_mut().subscribe();
             if stopped.load(Ordering::Acquire) {
                 return false;
             }
-            tokio::select! {
-                _ = halted => false,
-                ready = ready.wait_for(|ready| *ready) => ready.is_ok(),
-            }
+            let waited = {
+                let ready_wait = std::pin::pin!(ready.wait_for(|ready| *ready));
+                match futures_util::future::select(halted, ready_wait).await {
+                    futures_util::future::Either::Left(_) => Some(false),
+                    futures_util::future::Either::Right((Ok(_), _)) => Some(true),
+                    futures_util::future::Either::Right((Err(_), _)) => None,
+                }
+            };
+            waited.unwrap_or_else(|| *ready.borrow_and_update())
         });
         if !admitted {
             return;
@@ -162,11 +168,11 @@ fn run(
 #[cfg(test)]
 mod tests {
     use super::{ViewConsumers, facts, usage_cells, workspace_view};
+    use see::sync as watch;
     use std::{
         path::PathBuf,
         time::{Duration, Instant},
     };
-    use tokio::sync::watch;
     use ycoding_core::ycoding_store::{Metadata, Options, Store, native, project};
 
     struct TempDir(PathBuf);
@@ -190,7 +196,7 @@ mod tests {
         }
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[compio::test]
     async fn view_consumers_waits_for_readiness_and_stops_cleanly_while_gated() {
         let dir = TempDir::new("view-consumers-ready");
         let file = dir.0.join("core.redb");
@@ -233,13 +239,8 @@ mod tests {
         drop(initial);
 
         let (_tx_unused, rx_unused) = watch::channel(false);
-        let mut gated = ViewConsumers::start(
-            store.client(),
-            Some(rx_unused),
-            tokio::runtime::Handle::current(),
-        )
-        .unwrap();
-        tokio::time::sleep(Duration::from_millis(150)).await;
+        let mut gated = ViewConsumers::start(store.client(), Some(rx_unused)).unwrap();
+        ycoding_core::exec::sleep(Duration::from_millis(150)).await;
         let snapshot = store.snapshot().unwrap();
         assert_eq!(
             facts::position(&snapshot, workspace_view::CONSUMER)
@@ -257,22 +258,17 @@ mod tests {
         );
         drop(snapshot);
 
-        tokio::time::timeout(
+        ycoding_core::exec::timeout(
             Duration::from_secs(2),
-            tokio::task::spawn_blocking(move || gated.stop()),
+            ycoding_core::exec::spawn_blocking(move || gated.stop()),
         )
         .await
         .expect("stop() hung while waiting for readiness")
         .unwrap();
 
         let (ready_tx, ready_rx) = watch::channel(false);
-        let mut consumers = ViewConsumers::start(
-            store.client(),
-            Some(ready_rx),
-            tokio::runtime::Handle::current(),
-        )
-        .unwrap();
-        tokio::time::sleep(Duration::from_millis(150)).await;
+        let mut consumers = ViewConsumers::start(store.client(), Some(ready_rx)).unwrap();
+        ycoding_core::exec::sleep(Duration::from_millis(150)).await;
         let snapshot = store.snapshot().unwrap();
         assert_eq!(
             facts::position(&snapshot, workspace_view::CONSUMER)
@@ -288,7 +284,7 @@ mod tests {
         );
         drop(snapshot);
 
-        ready_tx.send_replace(true);
+        let _ = ready_tx.send_replace(true);
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
             let snapshot = store.snapshot().unwrap();
@@ -302,9 +298,9 @@ mod tests {
                 Instant::now() < deadline,
                 "view consumers did not catch up after readiness: ws={ws:?}, uc={uc:?}"
             );
-            tokio::time::sleep(Duration::from_millis(20)).await;
+            ycoding_core::exec::sleep(Duration::from_millis(20)).await;
         }
-        tokio::task::spawn_blocking(move || consumers.stop())
+        ycoding_core::exec::spawn_blocking(move || consumers.stop())
             .await
             .unwrap();
         store.shutdown().unwrap();

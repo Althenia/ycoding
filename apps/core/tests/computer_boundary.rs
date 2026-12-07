@@ -13,7 +13,7 @@ impl Invoke for Native {
     fn invoke<'a>(
         &'a self,
         request: Request,
-        _signal: tokio::sync::watch::Receiver<bool>,
+        _signal: see::sync::Receiver<bool>,
     ) -> computer::Future<'a, Result<Success, NativeError>> {
         Box::pin(async move {
             self.0
@@ -101,7 +101,7 @@ fn context() -> Context {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn permission_then_deny_capable_skip_review_precedes_any_native_dispatch() {
     for deny in [false, true] {
         let calls = Arc::new(Mutex::new(Vec::new()));
@@ -133,7 +133,7 @@ async fn permission_then_deny_capable_skip_review_precedes_any_native_dispatch()
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn finder_paths_are_resolved_before_permission_and_inspection() {
     let calls = Arc::new(Mutex::new(Vec::new()));
     let host = Host {

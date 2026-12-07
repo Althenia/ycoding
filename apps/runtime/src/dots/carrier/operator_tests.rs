@@ -96,7 +96,7 @@ fn embedded_skill_is_a_compact_native_mcp_workflow() {
     assert!(SKILL.contains("project_delete"));
 }
 
-#[tokio::test]
+#[compio::test]
 async fn ensure_writes_an_absent_skill_and_its_parents() {
     let directory = Directory::new();
     ensure(directory.data()).await.unwrap();
@@ -107,7 +107,7 @@ async fn ensure_writes_an_absent_skill_and_its_parents() {
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn ensure_publishes_native_tools_in_the_advertised_capability_root() {
     let directory = Directory::new();
     let stale_manifest = directory
@@ -209,7 +209,7 @@ async fn ensure_publishes_native_tools_in_the_advertised_capability_root() {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn ensure_removes_the_replaced_skill_directory_but_keeps_foreign_files() {
     let directory = Directory::new();
     let replaced = directory
@@ -230,7 +230,7 @@ async fn ensure_removes_the_replaced_skill_directory_but_keeps_foreign_files() {
     assert_eq!(std::fs::read(replaced.join("notes.md")).unwrap(), b"kept\n");
 }
 
-#[tokio::test]
+#[compio::test]
 async fn installed_operator_explains_target_selection_without_a_source_session() {
     let directory = Directory::new();
     ensure(directory.data()).await.unwrap();
@@ -257,7 +257,7 @@ async fn installed_operator_explains_target_selection_without_a_source_session()
     assert!(!skill.contains("Use the task’s recorded Session"));
 }
 
-#[tokio::test]
+#[compio::test]
 async fn ensure_leaves_equal_bytes_untouched() {
     let directory = Directory::new();
     ensure(directory.data()).await.unwrap();
@@ -291,7 +291,7 @@ async fn ensure_leaves_equal_bytes_untouched() {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn ensure_replaces_stale_bytes() {
     let directory = Directory::new();
     std::fs::create_dir_all(directory.skill().parent().unwrap()).unwrap();
@@ -300,7 +300,7 @@ async fn ensure_replaces_stale_bytes() {
     assert_eq!(std::fs::read(directory.skill()).unwrap(), SKILL.as_bytes());
 }
 
-#[tokio::test]
+#[compio::test]
 async fn ensure_replaces_invalid_utf8_bytes() {
     let directory = Directory::new();
     std::fs::create_dir_all(directory.skill().parent().unwrap()).unwrap();
@@ -309,7 +309,7 @@ async fn ensure_replaces_invalid_utf8_bytes() {
     assert_eq!(std::fs::read(directory.skill()).unwrap(), SKILL.as_bytes());
 }
 
-#[tokio::test]
+#[compio::test]
 async fn ensure_propagates_a_nonmissing_read_failure() {
     let directory = Directory::new();
     std::fs::create_dir_all(directory.skill()).unwrap();
@@ -319,7 +319,7 @@ async fn ensure_propagates_a_nonmissing_read_failure() {
     assert_eq!(error.kind(), read.kind());
 }
 
-#[tokio::test]
+#[compio::test]
 async fn ensure_propagates_a_blocked_ancestor_read_failure() {
     let directory = Directory::new();
     std::fs::create_dir(directory.data()).unwrap();
@@ -333,7 +333,7 @@ async fn ensure_propagates_a_blocked_ancestor_read_failure() {
 // A dangling symlink reads as missing for every caller, root included, so these
 // failure paths do not depend on permission bits that privileged users bypass.
 #[cfg(unix)]
-#[tokio::test]
+#[compio::test]
 async fn ensure_propagates_a_directory_creation_failure() {
     let directory = Directory::new();
     let parent = directory.skill().parent().unwrap().to_path_buf();
@@ -351,7 +351,7 @@ async fn ensure_propagates_a_directory_creation_failure() {
 }
 
 #[cfg(unix)]
-#[tokio::test]
+#[compio::test]
 async fn ensure_propagates_a_write_failure() {
     let directory = Directory::new();
     std::fs::create_dir_all(directory.skill().parent().unwrap()).unwrap();
@@ -366,7 +366,7 @@ async fn ensure_propagates_a_write_failure() {
     assert!(!target.parent().unwrap().exists());
 }
 
-#[tokio::test]
+#[compio::test]
 async fn prepare_ensures_the_skill_before_running_next_once() {
     let directory = Directory::new();
     let skill = directory.skill();
@@ -383,7 +383,7 @@ async fn prepare_ensures_the_skill_before_running_next_once() {
     assert_eq!(calls.load(Ordering::SeqCst), 1);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn prepare_skips_next_when_ensure_fails() {
     let directory = Directory::new();
     std::fs::create_dir_all(directory.skill()).unwrap();
@@ -400,7 +400,7 @@ async fn prepare_skips_next_when_ensure_fails() {
     assert_eq!(calls.load(Ordering::SeqCst), 0);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn prepare_propagates_the_downstream_held_unchanged() {
     let directory = Directory::new();
     let calls = Arc::new(AtomicUsize::new(0));

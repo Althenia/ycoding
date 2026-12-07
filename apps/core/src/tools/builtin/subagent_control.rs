@@ -115,7 +115,7 @@ impl Tool for SubagentControl {
                         expected_model,
                         model,
                         resolver: &self.switch,
-                        authorize: Some(tokio::sync::Mutex::new(authorize)),
+                        authorize: Some(maitake_sync::Mutex::new(authorize)),
                         permitted: Some(Arc::new(move || {
                             matches!(
                                 permitted_policy.permissions.evaluate_effective(

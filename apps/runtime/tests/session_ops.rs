@@ -94,7 +94,7 @@ async fn seed(id: &str) {
         .unwrap();
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn wire_synthetic_retry_fork_daybreak_and_file_changes_use_durable_core_state() {
     seed("ses_ops_flow").await;
     let server = start(services(LocalAuth::disabled(), true), standard().unwrap()).await;
@@ -294,7 +294,7 @@ async fn wire_synthetic_retry_fork_daybreak_and_file_changes_use_durable_core_st
     server.shutdown().await.unwrap();
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn wire_operations_return_declared_missing_conflict_and_scope_errors() {
     seed("ses_ops_errors").await;
     let server = start(services(LocalAuth::disabled(), true), standard().unwrap()).await;
@@ -384,7 +384,7 @@ async fn wire_operations_return_declared_missing_conflict_and_scope_errors() {
     server.shutdown().await.unwrap();
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn synthetic_default_resume_wakes_but_staged_revert_holds_admission() {
     seed("ses_ops_resume").await;
     seed("ses_ops_revert").await;

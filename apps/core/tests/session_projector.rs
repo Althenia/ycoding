@@ -40,7 +40,7 @@ fn assistant(service: &Service, id: &str) -> session_message::Assistant {
     *assistant
 }
 
-#[tokio::test]
+#[compio::test]
 async fn folds_terminal_text_reasoning_usage_and_consumption_without_extra_durable_facts() {
     let store = support::store();
     let service = Service::new(store.client());
@@ -113,7 +113,7 @@ async fn folds_terminal_text_reasoning_usage_and_consumption_without_extra_durab
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn newer_steps_clear_retry_and_terminal_events_do_not_revive_stale_assistants() {
     let store = support::store();
     let service = Service::new(store.client());
@@ -166,7 +166,7 @@ async fn newer_steps_clear_retry_and_terminal_events_do_not_revive_stale_assista
     assert!(assistant(&service, "msg_first").retry.is_some());
 }
 
-#[tokio::test]
+#[compio::test]
 async fn owned_events_do_not_update_another_session_or_create_missing_assistants() {
     let store = support::store();
     let service = Service::new(store.client());
@@ -203,7 +203,7 @@ async fn owned_events_do_not_update_another_session_or_create_missing_assistants
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn trusted_observations_have_correct_roles_and_invalid_or_duplicate_projection_rolls_back() {
     let store = support::store();
     let service = Service::new(store.client());
@@ -271,7 +271,7 @@ async fn trusted_observations_have_correct_roles_and_invalid_or_duplicate_projec
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn verified_work_completion_is_a_durable_fact_with_no_projected_state() {
     let store = support::store();
     let service = Service::new(store.client());
@@ -314,7 +314,7 @@ async fn verified_work_completion_is_a_durable_fact_with_no_projected_state() {
     assert!(service.publish(rolled_back).await.is_err());
 }
 
-#[tokio::test]
+#[compio::test]
 async fn execution_terminal_clears_retry_on_the_latest_completed_assistant() {
     let store = support::store();
     let service = Service::new(store.client());
@@ -340,7 +340,7 @@ async fn execution_terminal_clears_retry_on_the_latest_completed_assistant() {
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn tool_parts_fold_by_call_identity_and_preserve_provider_state_and_failure_progress() {
     let store = support::store();
     let service = Service::new(store.client());
@@ -448,7 +448,7 @@ async fn tool_parts_fold_by_call_identity_and_preserve_provider_state_and_failur
     assert!(state.input.is_empty() && state.structured.is_empty() && state.content.is_empty());
 }
 
-#[tokio::test]
+#[compio::test]
 async fn tool_success_keeps_typed_result_and_step_recovery_keeps_existing_parts() {
     let store = support::store();
     let service = Service::new(store.client());
@@ -513,7 +513,7 @@ async fn tool_success_keeps_typed_result_and_step_recovery_keeps_existing_parts(
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn guardrail_approvals_are_durable_events_that_project_no_message() {
     let store = support::store();
     let service = Service::new(store.client());
@@ -556,7 +556,7 @@ fn reroute(id: &str, now: i64, assistant: &str, to: &str, message: &str) -> NewE
     )
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_rerouted_step_records_each_abandoned_model_and_restarts_the_assistant() {
     let store = support::store();
     let service = Service::new(store.client());
@@ -624,7 +624,7 @@ async fn a_rerouted_step_records_each_abandoned_model_and_restarts_the_assistant
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_reroute_for_a_missing_assistant_creates_no_message() {
     let store = support::store();
     let service = Service::new(store.client());

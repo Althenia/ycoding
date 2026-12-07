@@ -24,7 +24,7 @@ use ycoding_schema::{
 };
 use ycoding_store::{TableSpec, mcp_events::SubscriptionTable};
 
-#[tokio::test]
+#[compio::test]
 async fn discovery_contains_exactly_the_seven_released_names_and_no_sensitive_data() {
     let fixture = Fixture::new();
     assert!(fixture.service.status().await);
@@ -54,7 +54,7 @@ async fn discovery_contains_exactly_the_seven_released_names_and_no_sensitive_da
     assert!(fixture.subscriptions().is_empty());
 }
 
-#[tokio::test]
+#[compio::test]
 async fn subscribe_resolves_the_outer_request_and_refresh_preserves_identity_and_creation_time() {
     let fixture = Fixture::new();
     let first = fixture.subscribe("session.progress").await;
@@ -84,7 +84,7 @@ async fn subscribe_resolves_the_outer_request_and_refresh_preserves_identity_and
     assert_eq!(fixture.callback.requests.lock().unwrap().len(), 1);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn every_principal_filter_and_delivery_dimension_has_an_independent_identity() {
     let fixture = Fixture::new();
     fixture.subscribe("session.progress").await;
@@ -145,7 +145,7 @@ async fn every_principal_filter_and_delivery_dimension_has_an_independent_identi
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn ttl_is_finite_clamped_and_capped_by_the_exact_grant() {
     for (ttl, expected) in [
         (Value::Null, DAY),
@@ -170,7 +170,7 @@ async fn ttl_is_finite_clamped_and_capped_by_the_exact_grant() {
     assert_eq!(fixture.subscriptions()[0].expires_at, NOW + 500);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn invalid_requests_unknown_sessions_and_unavailable_authority_never_activate_subscriptions()
 {
     for value in [
@@ -221,7 +221,7 @@ async fn invalid_requests_unknown_sessions_and_unavailable_authority_never_activ
     assert!(fixture.callback.requests.lock().unwrap().is_empty());
 }
 
-#[tokio::test]
+#[compio::test]
 async fn attention_and_terminal_events_are_sanitized_and_idle_does_not_mean_work_completion() {
     let fixture = Fixture::new();
     for name in [
@@ -300,7 +300,7 @@ async fn attention_and_terminal_events_are_sanitized_and_idle_does_not_mean_work
     assert_eq!(completed, 1);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn current_ancestry_includes_future_descendants_without_cross_session_leakage() {
     let fixture = Fixture::new();
     fixture.subscribe("session.error").await;
@@ -338,7 +338,7 @@ async fn current_ancestry_includes_future_descendants_without_cross_session_leak
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn dedupe_and_progress_coalescing_keep_identity_and_the_exact_thirty_second_boundary() {
     let fixture = Fixture::new();
     fixture.subscribe("session.progress").await;
@@ -384,7 +384,7 @@ async fn dedupe_and_progress_coalescing_keep_identity_and_the_exact_thirty_secon
     assert_eq!(fixture.outbox().len(), 3);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn retries_keep_event_bytes_and_order_while_refreshing_signatures_and_timestamp_headers() {
     let fixture = Fixture::new();
     fixture.subscribe("session.completed").await;
@@ -461,7 +461,7 @@ async fn retries_keep_event_bytes_and_order_while_refreshing_signatures_and_time
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn five_failures_exhaust_delivery_and_410_or_413_are_never_retried() {
     for status in [410, 413, 503] {
         let fixture = Fixture::new();
@@ -496,7 +496,7 @@ async fn five_failures_exhaust_delivery_and_410_or_413_are_never_retried() {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn fresh_exact_grant_authorization_controls_each_attempt_and_unavailability_only_postpones() {
     for category in ["unavailable", "unauthorized"] {
         let fixture = Fixture::new();
@@ -539,7 +539,7 @@ async fn fresh_exact_grant_authorization_controls_each_attempt_and_unavailabilit
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn expiry_replacement_grants_and_cancelled_authority_never_start_a_callback() {
     for mode in ["expiry", "grant", "generation"] {
         let fixture = Fixture::new();
@@ -561,7 +561,7 @@ async fn expiry_replacement_grants_and_cancelled_authority_never_start_a_callbac
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn request_cancellation_does_not_own_subscription_but_current_authority_cancels_inflight_delivery()
  {
     let fixture = Fixture::new();
@@ -583,7 +583,7 @@ async fn request_cancellation_does_not_own_subscription_but_current_authority_ca
             json!({"sessionID":"ses_root"}),
         )
         .await;
-    let started = Arc::new(tokio::sync::Notify::new());
+    let started = Arc::new(maitake_sync::WaitQueue::new());
     fixture
         .callback
         .replies
@@ -591,12 +591,16 @@ async fn request_cancellation_does_not_own_subscription_but_current_authority_ca
         .unwrap()
         .push_back(Reply::Wait(started.clone()));
     let service = fixture.service.clone();
-    let task = tokio::spawn(async move { service.dispatch_once(Cancellation::default()).await });
-    tokio::time::timeout(std::time::Duration::from_secs(3), started.notified())
+    let task =
+        ycoding_core::exec::spawn(
+            async move { service.dispatch_once(Cancellation::default()).await },
+        );
+    ycoding_core::exec::timeout(std::time::Duration::from_secs(3), started.wait())
         .await
+        .unwrap()
         .unwrap();
     fixture.authority.generation.lock().unwrap().cancel();
-    tokio::time::timeout(std::time::Duration::from_secs(3), task)
+    ycoding_core::exec::timeout(std::time::Duration::from_secs(3), task)
         .await
         .unwrap()
         .unwrap()
@@ -607,7 +611,7 @@ async fn request_cancellation_does_not_own_subscription_but_current_authority_ca
     assert_eq!(fixture.callback.deliveries().len(), 1);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn rotation_verifies_before_replacement_and_dual_signatures_expire_at_two_minutes() {
     let fixture = Fixture::new();
     fixture.subscribe("session.completed").await;
@@ -668,7 +672,7 @@ async fn rotation_verifies_before_replacement_and_dual_signatures_expire_at_two_
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn replay_cursors_are_scoped_and_never_advance_past_pending_rows() {
     let fixture = Fixture::new();
     let initial = fixture.subscribe("session.completed").await;
@@ -716,7 +720,7 @@ async fn replay_cursors_are_scoped_and_never_advance_past_pending_rows() {
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn retention_keeps_exact_cutoff_pending_rows_and_marks_old_cursors_truncated() {
     let fixture = Fixture::new();
     let initial = fixture.subscribe("session.completed").await;
@@ -745,7 +749,7 @@ async fn retention_keeps_exact_cutoff_pending_rows_and_marks_old_cursors_truncat
     assert_eq!(encoded(&result)["truncated"], true);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn unsubscribe_is_exact_identity_scoped_idempotent_and_kills_only_its_own_outbox() {
     let fixture = Fixture::new();
     fixture.subscribe("session.completed").await;
@@ -791,7 +795,7 @@ async fn unsubscribe_is_exact_identity_scoped_idempotent_and_kills_only_its_own_
     assert_eq!(fixture.callback.deliveries().len(), 1);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn restart_cancels_only_unresolved_ephemeral_attention_not_durable_deferred_reviews() {
     let fixture = Fixture::new();
     fixture.subscribe("session.question.changed").await;
@@ -828,7 +832,7 @@ async fn restart_cancels_only_unresolved_ephemeral_attention_not_durable_deferre
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn feed_overflow_is_unavailable_and_cannot_be_used_as_a_replay_cursor() {
     let fixture = Fixture::new();
     let feed = Feed::attach_with(&fixture.store.client(), 2, 1);
@@ -863,7 +867,7 @@ async fn feed_overflow_is_unavailable_and_cannot_be_used_as_a_replay_cursor() {
     assert!(!fixture.service.status().await);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn failed_verification_keeps_previous_rotation_material_and_rechecks_grant_after_success() {
     for response in [
         HttpResponse {
@@ -919,7 +923,7 @@ async fn failed_verification_keeps_previous_rotation_material_and_rechecks_grant
     assert!(fixture.subscriptions().is_empty());
 }
 
-#[tokio::test]
+#[compio::test]
 async fn corrupt_ciphertext_fails_closed_without_replacing_secret_material_or_creating_a_delivery()
 {
     let fixture = Fixture::new();
@@ -957,7 +961,7 @@ async fn corrupt_ciphertext_fails_closed_without_replacing_secret_material_or_cr
     assert_eq!(fixture.outbox()[0].dead, 1);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn dispatch_is_bounded_to_one_hundred_rows_and_history_keeps_stable_event_bytes_across_service_recreation()
  {
     let fixture = Fixture::new();
@@ -1004,7 +1008,7 @@ async fn dispatch_is_bounded_to_one_hundred_rows_and_history_keeps_stable_event_
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn transient_transport_errors_retry_without_losing_the_original_outbox_identity() {
     let fixture = Fixture::new();
     fixture.subscribe("session.error").await;
@@ -1038,7 +1042,7 @@ async fn transient_transport_errors_retry_without_losing_the_original_outbox_ide
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn review_settlement_uses_the_stored_form_payload_and_origin_when_the_live_event_omits_them()
 {
     let fixture = Fixture::new();
@@ -1080,7 +1084,7 @@ async fn review_settlement_uses_the_stored_form_payload_and_origin_when_the_live
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn returned_watermark_stops_before_the_first_pending_event_and_cleanup_does_not_remove_pending_history()
  {
     let fixture = Fixture::new();
@@ -1107,7 +1111,7 @@ async fn returned_watermark_stops_before_the_first_pending_event_and_cleanup_doe
     assert_eq!(fixture.subscriptions()[0].pruned_through, 0);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn stored_subscription_hash_matches_the_released_canonical_json_and_exact_callback_bytes() {
     let fixture = Fixture::new();
     fixture.subscribe("session.progress").await;
@@ -1134,7 +1138,7 @@ async fn stored_subscription_hash_matches_the_released_canonical_json_and_exact_
     assert_eq!(fixture.subscriptions().len(), 2);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn the_owned_worker_captures_the_native_feed_and_ignores_unrelated_usage_traffic() {
     let fixture = Fixture::new();
     fixture.subscribe("session.question.changed").await;
@@ -1151,7 +1155,7 @@ async fn the_owned_worker_captures_the_native_feed_and_ignores_unrelated_usage_t
             data: usage.clone(),
         });
     }
-    let started = Arc::new(tokio::sync::Notify::new());
+    let started = Arc::new(maitake_sync::WaitQueue::new());
     fixture
         .callback
         .replies
@@ -1173,8 +1177,9 @@ async fn the_owned_worker_captures_the_native_feed_and_ignores_unrelated_usage_t
         )
         .unwrap(),
     });
-    tokio::time::timeout(std::time::Duration::from_secs(3), started.notified())
+    ycoding_core::exec::timeout(std::time::Duration::from_secs(3), started.wait())
         .await
+        .unwrap()
         .unwrap();
     assert_eq!(fixture.outbox().len(), 1);
     assert_eq!(
@@ -1182,7 +1187,7 @@ async fn the_owned_worker_captures_the_native_feed_and_ignores_unrelated_usage_t
         Some("session.question.changed")
     );
     assert!(fixture.service.status().await);
-    tokio::time::timeout(
+    ycoding_core::exec::timeout(
         std::time::Duration::from_secs(3),
         fixture.service.shutdown(),
     )
@@ -1192,7 +1197,7 @@ async fn the_owned_worker_captures_the_native_feed_and_ignores_unrelated_usage_t
     assert!(!fixture.service.status().await);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn disabled_subscriptions_reject_refresh_without_reactivation_rotation_or_replay() {
     let fixture = Fixture::new();
     let initial = fixture.subscribe("session.completed").await;
@@ -1237,7 +1242,7 @@ async fn disabled_subscriptions_reject_refresh_without_reactivation_rotation_or_
     assert!(fixture.callback.deliveries().is_empty());
 }
 
-#[tokio::test]
+#[compio::test]
 async fn failed_response_assembly_rolls_back_registration_rotation_and_replay() {
     let limit = chrono::DateTime::<chrono::Utc>::MAX_UTC.timestamp_millis();
     let fixture = Fixture::new();
@@ -1404,7 +1409,7 @@ fn assert_signed(request: &ycoding_core::mcp_events::HttpRequest) {
 }
 
 #[cfg(unix)]
-#[tokio::test]
+#[compio::test]
 async fn imported_active_subscriptions_fail_closed_on_missing_or_conflicting_native_and_stable_keys()
  {
     for (label, native, stable) in [
@@ -1454,7 +1459,7 @@ async fn imported_active_subscriptions_fail_closed_on_missing_or_conflicting_nat
 }
 
 #[cfg(unix)]
-#[tokio::test]
+#[compio::test]
 async fn a_stable_or_native_key_that_authenticates_imported_secrets_signs_delivery_under_fresh_grants()
  {
     for (label, native, stable) in [
@@ -1507,7 +1512,7 @@ async fn a_stable_or_native_key_that_authenticates_imported_secrets_signs_delive
 }
 
 #[cfg(unix)]
-#[tokio::test]
+#[compio::test]
 async fn inactive_imported_subscriptions_do_not_block_native_key_creation() {
     use std::os::unix::fs::MetadataExt;
     let directory = KeyDirectory::new("inactive", None, None);
@@ -1606,7 +1611,7 @@ fn request_hash() -> String {
         .collect()
 }
 
-#[tokio::test]
+#[compio::test]
 async fn subscription_outcomes_log_a_request_hash_and_categorized_failures_without_private_material()
  {
     let logs = Logs::default();
@@ -1646,7 +1651,7 @@ async fn subscription_outcomes_log_a_request_hash_and_categorized_failures_witho
     logs.assert_private();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn webhook_failures_and_disable_paths_log_bounded_outcomes_without_claiming_delivery() {
     let logs = Logs::default();
     let _guard = logs.capture();
@@ -1737,7 +1742,7 @@ async fn webhook_failures_and_disable_paths_log_bounded_outcomes_without_claimin
     logs.assert_private();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn cancellation_before_the_store_write_persists_nothing_and_releases_the_mutation_lane() {
     let fixture = Fixture::new();
     let request = Cancellation::default();
@@ -1756,7 +1761,7 @@ async fn cancellation_before_the_store_write_persists_nothing_and_releases_the_m
     assert!(fixture.subscriptions().is_empty());
     assert!(fixture.outbox().is_empty());
     *fixture.callback.after_verification.lock().unwrap() = None;
-    tokio::time::timeout(
+    ycoding_core::exec::timeout(
         std::time::Duration::from_secs(3),
         fixture.subscribe("session.completed"),
     )

@@ -294,7 +294,7 @@ fn seed_history(store: &Store) {
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn loads_current_revert_storage() {
     let (store, service) = seeded();
     store
@@ -329,7 +329,7 @@ async fn loads_current_revert_storage() {
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn projects_staged_cleared_and_committed_reverts() {
     let (store, service) = seeded();
     put_message(
@@ -452,7 +452,7 @@ async fn projects_staged_cleared_and_committed_reverts() {
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn committed_revert_prunes_only_this_sessions_boundary_messages_and_pending_input() {
     let (store, service) = seeded();
     seed_history(&store);
@@ -469,7 +469,7 @@ async fn committed_revert_prunes_only_this_sessions_boundary_messages_and_pendin
     assert_eq!(pending_ids(&store, "ses_two"), vec!["msg_pending_other"]);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn committed_revert_rejects_a_missing_or_foreign_boundary_without_side_effects() {
     let (store, service) = seeded();
     seed_history(&store);
@@ -493,7 +493,7 @@ async fn committed_revert_rejects_a_missing_or_foreign_boundary_without_side_eff
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn plan_collects_first_snapshot_per_file_from_assistant_messages_after_the_boundary() {
     let (store, _service) = seeded();
     seed_history(&store);
@@ -520,7 +520,7 @@ async fn plan_collects_first_snapshot_per_file_from_assistant_messages_after_the
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn plan_fails_with_message_not_found_for_a_missing_or_foreign_boundary() {
     let (store, _service) = seeded();
     seed_history(&store);
@@ -538,7 +538,7 @@ async fn plan_fails_with_message_not_found_for_a_missing_or_foreign_boundary() {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn stage_captures_restores_planned_files_and_publishes_the_diffed_revert() {
     let (store, service) = seeded();
     seed_history(&store);
@@ -570,7 +570,7 @@ async fn stage_captures_restores_planned_files_and_publishes_the_diffed_revert()
     assert_eq!(stored.time.updated.epoch_millis(), 50);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn stage_reuses_the_staged_original_and_lets_planned_trees_override_its_files() {
     let (store, service) = seeded();
     seed_history(&store);
@@ -604,7 +604,7 @@ async fn stage_reuses_the_staged_original_and_lets_planned_trees_override_its_fi
     assert_eq!(revert.snapshot, Some(tree("tree_first")));
 }
 
-#[tokio::test]
+#[compio::test]
 async fn stage_without_files_restores_only_the_original_selection_and_diffs_no_paths() {
     let (store, service) = seeded();
     seed_history(&store);
@@ -637,7 +637,7 @@ async fn stage_without_files_restores_only_the_original_selection_and_diffs_no_p
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn stage_without_a_snapshot_still_restores_the_plan_and_publishes_an_empty_diff() {
     let (store, service) = seeded();
     seed_history(&store);
@@ -663,7 +663,7 @@ async fn stage_without_a_snapshot_still_restores_the_plan_and_publishes_an_empty
     assert_eq!(revert.files, Some(vec![]));
 }
 
-#[tokio::test]
+#[compio::test]
 async fn stage_fails_before_publishing_when_the_boundary_is_missing_or_restore_fails() {
     let (store, service) = seeded();
     seed_history(&store);
@@ -706,7 +706,7 @@ async fn stage_fails_before_publishing_when_the_boundary_is_missing_or_restore_f
     assert!(info(&service, "ses_one").revert.is_none());
 }
 
-#[tokio::test]
+#[compio::test]
 async fn clear_restores_the_original_files_then_publishes_cleared() {
     let (store, service) = seeded();
     seed_history(&store);
@@ -731,7 +731,7 @@ async fn clear_restores_the_original_files_then_publishes_cleared() {
     assert_eq!(cleared.time.updated.epoch_millis(), 60);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn clear_without_a_snapshot_publishes_without_restoring_and_without_a_revert_is_a_no_op() {
     let (store, service) = seeded();
     seed_history(&store);
@@ -761,7 +761,7 @@ async fn clear_without_a_snapshot_publishes_without_restoring_and_without_a_reve
     assert!(info(&service, "ses_one").revert.is_none());
 }
 
-#[tokio::test]
+#[compio::test]
 async fn commit_without_a_revert_is_a_no_op_and_with_one_prunes_history() {
     let (store, service) = seeded();
     seed_history(&store);
@@ -823,7 +823,7 @@ async fn promoted_boundary(service: &Service) {
     service.promote_steers(&id("ses_one"), 11).await.unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn admitting_a_prompt_commits_a_staged_revert_first() {
     let (store, service) = seeded();
     promoted_boundary(&service).await;
@@ -856,7 +856,7 @@ async fn admitting_a_prompt_commits_a_staged_revert_first() {
     assert_eq!(all_pending(&service, "ses_one"), vec!["msg_after"]);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn retrying_an_already_admitted_prompt_does_not_commit_a_staged_revert() {
     let (store, service) = seeded();
     promoted_boundary(&service).await;
@@ -893,7 +893,7 @@ async fn retrying_an_already_admitted_prompt_does_not_commit_a_staged_revert() {
     assert!(all_pending(&service, "ses_one").is_empty());
 }
 
-#[tokio::test]
+#[compio::test]
 async fn synthetic_input_is_held_behind_a_staged_revert_and_discarded_on_commit() {
     let (_store, service) = seeded();
     promoted_boundary(&service).await;
@@ -925,7 +925,7 @@ async fn synthetic_input_is_held_behind_a_staged_revert_and_discarded_on_commit(
     assert!(all_pending(&service, "ses_one").is_empty());
 }
 
-#[tokio::test]
+#[compio::test]
 async fn synthetic_input_wakes_without_a_staged_revert_and_unknown_sessions_are_rejected() {
     let (_store, service) = seeded();
     let admitted = service
@@ -940,7 +940,7 @@ async fn synthetic_input_wakes_without_a_staged_revert_and_unknown_sessions_are_
     assert!(service.pending(&message_id("msg_ghost")).unwrap().is_none());
 }
 
-#[tokio::test]
+#[compio::test]
 async fn committed_after_reports_only_a_later_committed_revert_of_this_session() {
     let (store, service) = seeded();
     seed_history(&store);
@@ -1008,7 +1008,7 @@ impl Runs for FakeRuns {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn revert_operations_reject_an_active_session_without_side_effects() {
     let (store, service) = seeded();
     seed_history(&store);
@@ -1050,7 +1050,7 @@ async fn revert_operations_reject_an_active_session_without_side_effects() {
     assert_eq!(message_ids(&store, "ses_one").len(), 6);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn revert_operations_reject_an_unknown_session() {
     let (_store, service) = seeded();
     let runs = FakeRuns::idle();
@@ -1062,7 +1062,7 @@ async fn revert_operations_reject_an_unknown_session() {
     assert!(runs.wakes().is_empty());
 }
 
-#[tokio::test]
+#[compio::test]
 async fn idle_stage_and_commit_run_without_waking_and_clear_wakes_the_session() {
     let (store, service) = seeded();
     seed_history(&store);
@@ -1112,7 +1112,7 @@ async fn idle_stage_and_commit_run_without_waking_and_clear_wakes_the_session() 
     assert_eq!(runs.wakes().len(), 2);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn clear_reports_a_wake_failure_after_the_revert_was_cleared() {
     let (store, service) = seeded();
     seed_history(&store);

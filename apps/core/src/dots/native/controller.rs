@@ -141,7 +141,7 @@ impl NativeController {
                 if end {
                     break None;
                 }
-                tokio::task::yield_now().await;
+                crate::exec::yield_now().await;
                 self.0.validate(None)?;
             };
             self.0.validate(None)?;

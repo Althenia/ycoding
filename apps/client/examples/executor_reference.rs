@@ -22,7 +22,7 @@ enum Mode<'a> {
     View(&'a str, Option<usize>),
 }
 
-#[tokio::main]
+#[compio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<_> = env::args_os().skip(1).map(PathBuf::from).collect();
     let (registration, mode) = match args.as_slice() {
@@ -184,7 +184,7 @@ async fn smoke(
         .map_err(|error| format!("replay: {error}"))?;
     let mut delivered = HashSet::new();
     let mut created = false;
-    while let Some(event) = tokio::time::timeout(Duration::from_secs(10), replay.next()).await?? {
+    while let Some(event) = compio::time::timeout(Duration::from_secs(10), replay.next()).await?? {
         if event.kind != EventKind::Synced {
             let checkpoint = event
                 .checkpoint
@@ -252,7 +252,7 @@ async fn verify_reconnect(
         .replay(current, &id, Some(&checkpoint), false)
         .await?;
     let mut synced = false;
-    while let Some(event) = tokio::time::timeout(Duration::from_secs(10), resumed.next()).await?? {
+    while let Some(event) = compio::time::timeout(Duration::from_secs(10), resumed.next()).await?? {
         require(
             event.kind == EventKind::Synced && !synced,
             "reconnect repeated a durable position or watermark",
@@ -264,7 +264,7 @@ async fn verify_reconnect(
         "resumed stream lost the durable watermark",
     )?;
     let mut transient = backend.transient(current, &id).await?;
-    let connected = tokio::time::timeout(Duration::from_secs(10), transient.next()).await??;
+    let connected = compio::time::timeout(Duration::from_secs(10), transient.next()).await??;
     require(
         connected
             .is_some_and(|event| event.kind == EventKind::Connected && event.checkpoint.is_none()),
@@ -395,7 +395,7 @@ async fn collect_view(
     let mut details = Vec::new();
     let mut commands = HashMap::new();
     let mut counts = BTreeMap::new();
-    while let Some(event) = tokio::time::timeout(Duration::from_secs(10), replay.next()).await?? {
+    while let Some(event) = compio::time::timeout(Duration::from_secs(10), replay.next()).await?? {
         let label = match event.kind {
             EventKind::Message => "message",
             EventKind::Command => "command",

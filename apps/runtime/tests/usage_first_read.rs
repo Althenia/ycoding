@@ -47,7 +47,7 @@ async fn eventually<Q: Message, R: Message + Default>(
         if !matches!(&outcome, Outcome::Rejected(_)) || std::time::Instant::now() >= deadline {
             return success(outcome);
         }
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        ycoding_core::exec::sleep(std::time::Duration::from_millis(100)).await;
     }
 }
 
@@ -57,7 +57,7 @@ fn stop(mut runtime: Runtime, client: Client) {
     assert!(runtime.wait().success());
 }
 
-#[tokio::test]
+#[compio::test]
 async fn first_usage_read_returns_the_persisted_totals_without_a_warmup_request() {
     let directory = Directory::new();
     let (runtime, mut client) = start(&directory).await;

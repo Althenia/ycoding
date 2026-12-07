@@ -209,7 +209,7 @@ fn inputs() -> integration::Inputs {
     integration::Inputs(ycoding_schema::JsonObject::new())
 }
 
-#[tokio::test]
+#[compio::test]
 async fn refresh_rotates_the_stored_tokens_and_reports_the_new_expiry() {
     let harness = harness();
     let work = harness
@@ -240,7 +240,7 @@ async fn refresh_rotates_the_stored_tokens_and_reports_the_new_expiry() {
     harness.finish().await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn failed_refresh_reports_the_failure_projects_refresh_failed_and_recovers_on_success() {
     let harness = harness();
     let work = harness.profile("work", oauth("at-1", "rt-1", FUTURE)).await;
@@ -280,7 +280,7 @@ async fn failed_refresh_reports_the_failure_projects_refresh_failed_and_recovers
     harness.finish().await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn refresh_refuses_keys_unknown_profiles_and_sign_ins_without_a_refresh_method() {
     let harness = harness();
     let api = harness.profile("api", key("sk-synthetic")).await;
@@ -327,7 +327,7 @@ async fn refresh_refuses_keys_unknown_profiles_and_sign_ins_without_a_refresh_me
     harness.finish().await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn reconnect_replaces_only_the_targeted_profile_in_place_after_success() {
     let harness = harness();
     let work = harness.profile("work", oauth("at-1", "rt-1", FUTURE)).await;
@@ -372,7 +372,7 @@ async fn reconnect_replaces_only_the_targeted_profile_in_place_after_success() {
     harness.finish().await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn cancelled_or_failed_reconnect_keeps_the_existing_credential() {
     let harness = harness();
     let work = harness.profile("work", oauth("at-1", "rt-1", FUTURE)).await;
@@ -423,7 +423,7 @@ async fn cancelled_or_failed_reconnect_keeps_the_existing_credential() {
     harness.finish().await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn reconnect_and_key_replacement_reject_unknown_or_foreign_targets_without_side_effects() {
     let harness = harness();
     harness.profile("work", oauth("at-1", "rt-1", FUTURE)).await;
@@ -479,7 +479,7 @@ async fn reconnect_and_key_replacement_reject_unknown_or_foreign_targets_without
     harness.finish().await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn replacing_a_key_keeps_the_profile_identity_and_converts_a_failed_sign_in_to_connected() {
     let harness = harness();
     let work = harness.profile("work", oauth("at-1", "rt-1", FUTURE)).await;
@@ -520,7 +520,7 @@ async fn replacing_a_key_keeps_the_profile_identity_and_converts_a_failed_sign_i
     harness.finish().await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn connections_report_expired_oauth_and_leave_env_and_unconnected_integrations_statusless() {
     let harness = harness();
     let stale = harness

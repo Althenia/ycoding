@@ -2,13 +2,12 @@ use crate::{
     auth::origin_allowed, convert, dispatch::Invocation, platform_services, server::Shared,
 };
 use axum::{
-    extract::{
-        Path, State, WebSocketUpgrade,
-        ws::{CloseFrame, Message, WebSocket},
-    },
+    extract::{Path, State},
     http::{HeaderMap, StatusCode, Uri},
     response::{IntoResponse, Response},
 };
+use cyper_axum::ws::{CloseCode, CloseFrame, Message, WebSocket, WebSocketUpgrade};
+use futures_util::FutureExt as _;
 use std::{collections::HashMap, sync::Arc, time::Duration};
 use ycoding_core::{
     platform::pty::{
@@ -94,57 +93,138 @@ pub async fn upgrade(
         return StatusCode::FORBIDDEN.into_response();
     }
     upgrade.on_upgrade(move |socket| async move {
-        let attachment = services.pty.attach(&scope.pty_id, &scope.session_id, Some(scope.generation), offset, scope.access, scope.fence);
+        let attachment = services.pty.attach(
+            &scope.pty_id,
+            &scope.session_id,
+            Some(scope.generation),
+            offset,
+            scope.access,
+            scope.fence,
+        );
         let mut stopped = shared.shutdown.subscribe();
         let mut socket = socket;
         let mut attachment = match attachment {
             Ok(attachment) => attachment,
-            Err(error) => { let code = match error.kind() { std::io::ErrorKind::NotFound | std::io::ErrorKind::BrokenPipe => 4404, std::io::ErrorKind::OutOfMemory => 4408, std::io::ErrorKind::PermissionDenied if error.to_string().contains("fence") => 4409, _ => 4403 }; let _ = close(&mut socket, code).await; return; }
+            Err(error) => {
+                let code = match error.kind() {
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::BrokenPipe => 4404,
+                    std::io::ErrorKind::OutOfMemory => 4408,
+                    std::io::ErrorKind::PermissionDenied if error.to_string().contains("fence") => {
+                        4409
+                    }
+                    _ => 4403,
+                };
+                let _ = close(&mut socket, code).await;
+                return;
+            }
         };
-        if replay(&mut socket, &attachment.replay).await.is_err() { return; }
+        if replay(&mut socket, &attachment.replay).await.is_err() {
+            return;
+        }
         attachment.activate();
         loop {
-            tokio::select! {
-                _ = async { let _ = stopped.wait_for(|stopped| *stopped).await; } => {
-                    let _ = send(&mut socket, protocol::control_frame(&ControlFrame::End { generation: scope.generation, reason: "service_shutdown".into(), exit_code: None })).await;
+            enum Event {
+                Stop,
+                Inbound(Option<Result<Message, axum::Error>>),
+                Delivery(Option<pty::Delivery>),
+            }
+            let event = {
+                let mut stop = std::pin::pin!(
+                    async {
+                        let _ = stopped.wait_for(|stopped| *stopped).await;
+                    }
+                    .fuse()
+                );
+                let mut inbound = std::pin::pin!(socket.recv().fuse());
+                let mut delivery = std::pin::pin!(attachment.recv().fuse());
+                futures_util::select! {
+                    _ = stop => Event::Stop,
+                    message = inbound => Event::Inbound(message),
+                    delivery = delivery => Event::Delivery(delivery.ok()),
+                }
+            };
+            match event {
+                Event::Stop => {
+                    let _ = send(
+                        &mut socket,
+                        protocol::control_frame(&ControlFrame::End {
+                            generation: scope.generation,
+                            reason: "service_shutdown".into(),
+                            exit_code: None,
+                        }),
+                    )
+                    .await;
                     let _ = close(&mut socket, 1012).await;
                     return;
                 }
-                message = socket.recv() => {
+                Event::Inbound(message) => {
                     let text = match message {
                         Some(Ok(Message::Binary(bytes))) => protocol::decode_input(&bytes),
                         Some(Ok(Message::Text(text))) => protocol::decode_text_input(&text),
-                        Some(Ok(Message::Ping(bytes))) => { if socket.send(Message::Pong(bytes)).await.is_err() { return; } continue; }
+                        Some(Ok(Message::Ping(bytes))) => {
+                            if socket.send(Message::Pong(bytes)).await.is_err() {
+                                return;
+                            }
+                            continue;
+                        }
                         Some(Ok(Message::Pong(_))) => continue,
                         _ => return,
                     };
                     if let Some(text) = text
                         && !attachment.write(&text).await.unwrap_or(false)
                     {
-                        let _ = close(&mut socket, 4409).await; return;
+                        let _ = close(&mut socket, 4409).await;
+                        return;
                     }
                 }
-                delivery = attachment.recv() => {
-                    match delivery {
-                        Ok(pty::Delivery::Chunk(chunk)) => {
-                            if send(&mut socket, protocol::control_frame(&ControlFrame::Chunk { generation: chunk.generation, start_offset: chunk.start_offset, end_offset: chunk.end_offset })).await.is_err() || send(&mut socket, protocol::data_frame(&chunk.data)).await.is_err() { return; }
-                        }
-                        Ok(pty::Delivery::End(end)) => {
-                            let code = if end.reason == "service_shutdown" { 1012 } else if end.reason == "overflow" { 4408 } else { 1000 };
-                            let _ = send(&mut socket, protocol::control_frame(&ControlFrame::End { generation: end.generation, reason: end.reason, exit_code: end.exit_code.map(|code| code as u64) })).await;
-                            let _ = close(&mut socket, code).await;
+                Event::Delivery(delivery) => match delivery {
+                    Some(pty::Delivery::Chunk(chunk)) => {
+                        if send(
+                            &mut socket,
+                            protocol::control_frame(&ControlFrame::Chunk {
+                                generation: chunk.generation,
+                                start_offset: chunk.start_offset,
+                                end_offset: chunk.end_offset,
+                            }),
+                        )
+                        .await
+                        .is_err()
+                            || send(&mut socket, protocol::data_frame(&chunk.data))
+                                .await
+                                .is_err()
+                        {
                             return;
                         }
-                        Err(_) => return,
                     }
-                }
+                    Some(pty::Delivery::End(end)) => {
+                        let code = if end.reason == "service_shutdown" {
+                            1012
+                        } else if end.reason == "overflow" {
+                            4408
+                        } else {
+                            1000
+                        };
+                        let _ = send(
+                            &mut socket,
+                            protocol::control_frame(&ControlFrame::End {
+                                generation: end.generation,
+                                reason: end.reason,
+                                exit_code: end.exit_code.map(|code| code as u64),
+                            }),
+                        )
+                        .await;
+                        let _ = close(&mut socket, code).await;
+                        return;
+                    }
+                    None => return,
+                },
             }
         }
     })
 }
 
 async fn send(socket: &mut WebSocket, bytes: Vec<u8>) -> Result<(), ()> {
-    tokio::time::timeout(
+    ycoding_core::exec::timeout(
         Duration::from_secs(1),
         socket.send(Message::Binary(bytes.into())),
     )
@@ -153,10 +233,10 @@ async fn send(socket: &mut WebSocket, bytes: Vec<u8>) -> Result<(), ()> {
     .map_err(|_| ())
 }
 async fn close(socket: &mut WebSocket, code: u16) -> Result<(), ()> {
-    tokio::time::timeout(
+    ycoding_core::exec::timeout(
         Duration::from_secs(1),
         socket.send(Message::Close(Some(CloseFrame {
-            code,
+            code: CloseCode::from(code),
             reason: "".into(),
         }))),
     )

@@ -8,7 +8,7 @@ use ycoding_core::ycoding_schema::{LosslessString, parse_json};
 use ycoding_protocol::v5;
 use ycoding_runtime::{LocalAuth, standard};
 
-static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+static SERIAL: maitake_sync::Mutex<()> = maitake_sync::Mutex::new(());
 
 const ASSESSMENT: &str = r#"{"mode":"yolo","sourceSessionID":"ses_judge","fields":[{"key":"plan","status":"assessed","reason":"close \ud800","grades":[{"choice":"a","confidence":0.5,"evidence":"near"}],"recommendation":["a","b"],"confidence":0.75},{"key":"other","status":"not_assessed","reason":"skipped"}]}"#;
 const ESCALATION: &str = r#"{"reasons":[{"sessionID":"ses_driver","reason":"outside \ud800 target"},{"sessionID":"ses_master","reason":"confirm"}]}"#;
@@ -108,10 +108,10 @@ fn feed_data_decodes_the_new_events_with_their_session_and_optional_fields() {
     );
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn assessment_and_escalation_events_cross_the_real_subscription_losslessly() {
     let _serial = SERIAL.lock().await;
-    tokio::time::timeout(Duration::from_secs(60), async {
+    ycoding_core::exec::timeout(Duration::from_secs(60), async {
         let server = start(services(LocalAuth::disabled(), true), standard().unwrap()).await;
         let mut client = Client::open(server.address(), &[]).await.unwrap();
         let everything = subscribe(&mut client, global()).await;

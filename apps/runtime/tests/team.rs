@@ -3,7 +3,7 @@ mod support;
 use prost::{Message, Name};
 use std::time::Duration;
 use support::*;
-use tokio::time::timeout;
+use ycoding_core::exec::timeout;
 use ycoding_core::session::{
     autonomy::{DecisionMode, Goal},
     orchestration::{LaunchInput, Prepared},
@@ -59,7 +59,7 @@ fn goal_set(goal: v5::session_autonomy_set_value1_goal::Kind) -> v5::session_aut
     })
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn autonomy_get_and_set_round_trip_the_durable_state() {
     bounded(async {
         let server = start(services(LocalAuth::disabled(), true), standard().unwrap()).await;
@@ -506,7 +506,7 @@ fn state(task: &v5::SessionOrchestrationTask) -> v5::SessionOrchestrationTaskSta
     v5::SessionOrchestrationTaskState::try_from(task.state).unwrap()
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn subagent_list_pages_owned_children_with_a_summary_and_parent_bound_cursors() {
     bounded(async {
         let server = start(services(LocalAuth::disabled(), true), standard().unwrap()).await;
@@ -635,7 +635,7 @@ async fn subagent_list_pages_owned_children_with_a_summary_and_parent_bound_curs
     .await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn subagent_controls_act_on_owned_children_and_reject_foreign_or_unknown_ones() {
     bounded(async {
         let server = start(services(LocalAuth::disabled(), true), standard().unwrap()).await;

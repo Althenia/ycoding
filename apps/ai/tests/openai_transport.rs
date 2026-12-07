@@ -1,9 +1,10 @@
-use futures_util::{SinkExt, StreamExt};
-use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
-    net::TcpListener,
+use compio::{
+    BufResult,
+    io::{AsyncRead, AsyncWriteExt},
+    net::{TcpListener, TcpStream},
 };
-use tokio_tungstenite::{accept_async, tungstenite::Message};
+use compio_ws::{accept_async, tungstenite::Message};
+use futures_util::StreamExt;
 use ycoding_ai::{
     auth::{Auth, Credential},
     llm::{self, Request},
@@ -12,11 +13,11 @@ use ycoding_ai::{
 };
 use ycoding_schema::{parse_json, stringify_json};
 
-async fn read_request(socket: &mut tokio::net::TcpStream) -> String {
+async fn read_request(socket: &mut TcpStream) -> String {
     let mut bytes = Vec::new();
-    let mut chunk = [0; 1024];
     loop {
-        let count = socket.read(&mut chunk).await.unwrap();
+        let BufResult(res, chunk) = socket.read(Vec::with_capacity(1024)).await;
+        let count = res.unwrap();
         assert_ne!(count, 0);
         bytes.extend_from_slice(&chunk[..count]);
         if let Some(end) = bytes.windows(4).position(|window| window == b"\r\n\r\n") {
@@ -36,7 +37,7 @@ async fn read_request(socket: &mut tokio::net::TcpStream) -> String {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn recorded_chat_matches_exact_request_and_late_usage() {
     let fixture: serde_json::Value =
         serde_json::from_str(include_str!("fixtures/openai-chat-text.json")).unwrap();
@@ -44,13 +45,20 @@ async fn recorded_chat_matches_exact_request_and_late_usage() {
     let body = fixture["response"]["body"].as_str().unwrap().to_owned();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
-    let server = tokio::spawn(async move {
+    let server = compio::runtime::spawn(async move {
         let (mut socket, _) = listener.accept().await.unwrap();
         let actual = read_request(&mut socket).await;
         assert_eq!(actual.split_once("\r\n\r\n").unwrap().1, expected);
-        socket.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\n\r\n",body.len()).as_bytes()).await.unwrap();
+        socket
+            .write_all(format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\n\r\n",
+                body.len()
+            ))
+            .await
+            .0
+            .unwrap();
         for byte in body.bytes() {
-            socket.write_all(&[byte]).await.unwrap();
+            socket.write_all([byte]).await.0.unwrap();
         }
     });
     let mut route = Route::openai_chat();
@@ -79,12 +87,12 @@ async fn recorded_chat_matches_exact_request_and_late_usage() {
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn responses_websocket_wire_replay_and_terminal_do_not_require_close() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
-    let (release_tx, release_rx) = tokio::sync::oneshot::channel();
-    let server = tokio::spawn(async move {
+    let (release_tx, release_rx) = futures_channel::oneshot::channel();
+    let server = compio::runtime::spawn(async move {
         let (socket, _) = listener.accept().await.unwrap();
         let mut socket = accept_async(socket).await.unwrap();
         let message = socket.next().await.unwrap().unwrap().into_text().unwrap();
@@ -142,7 +150,7 @@ async fn responses_websocket_wire_replay_and_terminal_do_not_require_close() {
     assert!(encoded.contains("metadata"));
 }
 
-#[tokio::test]
+#[compio::test]
 async fn recorded_responses_matches_schema_order_and_preserves_encrypted_replay() {
     let expected = include_str!("fixtures/openai-responses-reasoning-request.json")
         .trim()
@@ -150,11 +158,15 @@ async fn recorded_responses_matches_schema_order_and_preserves_encrypted_replay(
     let body = include_str!("fixtures/openai-responses-reasoning.sse").to_owned();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
-    let server = tokio::spawn(async move {
+    let server = compio::runtime::spawn(async move {
         let (mut socket, _) = listener.accept().await.unwrap();
         let actual = read_request(&mut socket).await;
         assert_eq!(actual.split_once("\r\n\r\n").unwrap().1, expected);
-        socket.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\n\r\n{body}",body.len()).as_bytes()).await.unwrap();
+        socket
+            .write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\n\r\n{body}", body.len()))
+            .await
+            .0
+            .unwrap();
     });
     let mut common = Config::new(Auth::bearer(Credential::value("fixture")));
     common.base_url = Some(format!("http://{address}/v1"));

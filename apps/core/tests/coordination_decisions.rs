@@ -126,7 +126,8 @@ struct Pending {
     permissions: Permissions,
     session: SessionId,
     id: permission::Id,
-    waiting: tokio::task::JoinHandle<Result<(), ycoding_core::tools::policy::permissions::Error>>,
+    waiting:
+        ycoding_core::exec::TaskHandle<Result<(), ycoding_core::tools::policy::permissions::Error>>,
 }
 
 async fn pending(mode: &str, metadata: Option<&str>) -> Pending {
@@ -140,13 +141,13 @@ async fn pending(mode: &str, metadata: Option<&str>) -> Pending {
     );
     let request = request(&session, metadata);
     let id = request.id.clone();
-    let waiting = tokio::spawn({
+    let waiting = ycoding_core::exec::spawn({
         let permissions = permissions.clone();
         async move { permissions.assert(request, None).await }
     });
-    tokio::time::timeout(BOUND, async {
+    ycoding_core::exec::timeout(BOUND, async {
         while permissions.list().is_empty() {
-            tokio::time::sleep(Duration::from_millis(5)).await;
+            ycoding_core::exec::sleep(Duration::from_millis(5)).await;
         }
     })
     .await
@@ -160,7 +161,7 @@ async fn pending(mode: &str, metadata: Option<&str>) -> Pending {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn escalation_keeps_the_fingerprint_and_records_the_chain_once() {
     let pending = pending("manual", None).await;
     let before = pending.permissions.snapshot(&pending.id).unwrap();
@@ -187,7 +188,7 @@ async fn escalation_keeps_the_fingerprint_and_records_the_chain_once() {
     assert!(pending.permissions.snapshot(&pending.id).is_some());
 }
 
-#[tokio::test]
+#[compio::test]
 async fn escalation_with_a_changed_fingerprint_or_stale_location_is_stale() {
     let pending = pending("manual", None).await;
     let snapshot = pending.permissions.snapshot(&pending.id).unwrap();
@@ -225,7 +226,7 @@ async fn escalation_with_a_changed_fingerprint_or_stale_location_is_stale() {
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn manual_permissions_keep_native_reconsideration_pending_and_settle_a_coordinator_decline() {
     let pending = pending("manual", None).await;
     let fingerprint = pending
@@ -255,7 +256,7 @@ async fn manual_permissions_keep_native_reconsideration_pending_and_settle_a_coo
     assert_eq!(declined.outcome, DecisionOutcome::Denied);
     assert!(declined.settled);
     assert!(
-        tokio::time::timeout(BOUND, pending.waiting)
+        ycoding_core::exec::timeout(BOUND, pending.waiting)
             .await
             .unwrap()
             .unwrap()
@@ -263,7 +264,7 @@ async fn manual_permissions_keep_native_reconsideration_pending_and_settle_a_coo
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_changed_fingerprint_is_stale_and_leaves_the_request_pending() {
     let pending = pending("manual", None).await;
     let result = pending
@@ -278,7 +279,7 @@ async fn a_changed_fingerprint_is_stale_and_leaves_the_request_pending() {
     assert!(pending.permissions.snapshot(&pending.id).is_some());
 }
 
-#[tokio::test]
+#[compio::test]
 async fn revoked_delegation_or_stale_location_escalates_without_settling() {
     let pending = pending("manual", None).await;
     let fingerprint = pending
@@ -304,7 +305,7 @@ async fn revoked_delegation_or_stale_location_escalates_without_settling() {
     assert!(pending.permissions.snapshot(&pending.id).is_some());
 }
 
-#[tokio::test]
+#[compio::test]
 async fn coordinator_approval_settles_a_request_marked_require_explicit_decision() {
     let pending = pending("manual", Some(r#"{"requireExplicitDecision":true}"#)).await;
     let fingerprint = pending
@@ -324,7 +325,7 @@ async fn coordinator_approval_settles_a_request_marked_require_explicit_decision
     assert!(result.settled);
     assert!(pending.permissions.snapshot(&pending.id).is_none());
     assert!(
-        tokio::time::timeout(BOUND, pending.waiting)
+        ycoding_core::exec::timeout(BOUND, pending.waiting)
             .await
             .unwrap()
             .unwrap()

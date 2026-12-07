@@ -57,7 +57,7 @@ fn a_session_form_stays_pending_for_a_day_and_validates_the_late_reply() {
     assert_eq!(service.reply(&input.id, late), Err(Error::AlreadySettled));
 }
 
-#[tokio::test]
+#[compio::test]
 async fn global_forms_need_no_session_and_remain_location_owned() {
     let fixture = Fixture::default();
     let service = Forms::new(fixture.authority(), fixture.publisher());
@@ -124,7 +124,7 @@ async fn global_forms_need_no_session_and_remain_location_owned() {
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn form_answer_cancel_retention_and_publication_failure() {
     let fixture = Fixture::default();
     let now = Arc::new(AtomicU64::new(1));
@@ -231,7 +231,7 @@ async fn enable_auto_answer(fixture: &Fixture, session: &str) {
     .await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn autonomous_forms_use_valid_defaults_and_leave_impossible_fields_pending() {
     let fixture = Fixture::default();
     let root = fixture.session("ses_root", None, 2, false, None);
@@ -293,7 +293,7 @@ async fn autonomous_forms_use_valid_defaults_and_leave_impossible_fields_pending
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn yolo_without_an_evaluator_fills_valid_options_patterns_numbers_and_optional_fields() {
     let fixture = Fixture::default();
     fixture.session_with("ses_yolo", None, ["manual", "manual", "yolo"], false, None);
@@ -324,7 +324,7 @@ async fn yolo_without_an_evaluator_fills_valid_options_patterns_numbers_and_opti
     assert!(service.list(None).is_empty());
 }
 
-#[tokio::test]
+#[compio::test]
 async fn question_answers_are_owned_by_location_and_interruption_cleans_pending() {
     let fixture = Fixture::default();
     fixture.session("ses_root", None, 0, false, None);
@@ -396,7 +396,7 @@ fn form_error_messages_preserve_utf16_field_keys() {
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn enclosing_timeouts_cancel_forms_and_remove_questions() {
     let fixture = Fixture::default();
     fixture.session("ses_timeout", None, 0, false, None);
@@ -407,7 +407,7 @@ async fn enclosing_timeouts_cancel_forms_and_remove_questions() {
         r#"[{"key":"name","type":"string","required":true}]"#,
     );
     assert!(
-        tokio::time::timeout(
+        ycoding_core::exec::timeout(
             std::time::Duration::ZERO,
             service.ask(input.clone()).unwrap()
         )
@@ -421,14 +421,14 @@ async fn enclosing_timeouts_cancel_forms_and_remove_questions() {
         panic!("expected pending");
     };
     assert!(
-        tokio::time::timeout(std::time::Duration::ZERO, wait)
+        ycoding_core::exec::timeout(std::time::Duration::ZERO, wait)
             .await
             .is_err()
     );
     assert!(questions.list().is_empty());
 }
 
-#[tokio::test]
+#[compio::test]
 async fn unanswered_forms_and_questions_stay_pending_until_explicit_settlement() {
     let fixture = Fixture::default();
     let session = fixture.session("ses_waiting", None, 0, false, None);
@@ -447,12 +447,12 @@ async fn unanswered_forms_and_questions_stay_pending_until_explicit_settlement()
     };
     let mut question_wait = Box::pin(question_wait);
     assert!(
-        tokio::time::timeout(std::time::Duration::from_millis(20), &mut wait)
+        ycoding_core::exec::timeout(std::time::Duration::from_millis(20), &mut wait)
             .await
             .is_err()
     );
     assert!(
-        tokio::time::timeout(std::time::Duration::from_millis(20), &mut question_wait)
+        ycoding_core::exec::timeout(std::time::Duration::from_millis(20), &mut question_wait)
             .await
             .is_err()
     );
@@ -481,7 +481,7 @@ async fn unanswered_forms_and_questions_stay_pending_until_explicit_settlement()
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_human_reply_settles_a_global_form_without_late_events() {
     let fixture = Fixture::default();
     let forms = Forms::new(fixture.authority(), fixture.publisher());
@@ -492,7 +492,7 @@ async fn a_human_reply_settles_a_global_form_without_late_events() {
     );
     let mut wait = Box::pin(forms.ask(input.clone()).unwrap());
     assert!(
-        tokio::time::timeout(std::time::Duration::from_millis(20), &mut wait)
+        ycoding_core::exec::timeout(std::time::Duration::from_millis(20), &mut wait)
             .await
             .is_err()
     );

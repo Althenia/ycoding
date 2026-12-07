@@ -29,7 +29,7 @@ It does not own protocol definitions (`apps/protocol`), the carrier (`apps/moq`)
 
 ## Rules
 
-- Workspace dependencies are `ycoding-moq`, `ycoding-protocol` and `ycoding-schema` only. Never add `core`, `runtime`, `store` or `ai`; `apps/runtime` uses this crate only as a dev-dependency.
+- Workspace dependencies are `ycoding-moq`, `ycoding-protocol` and `ycoding-schema` only. Never add `core`, `runtime`, `store` or `ai`; `apps/runtime` uses this crate only as a dev-dependency. Async I/O uses `compio`, `cyper` (for `/api/health` in `src/endpoint.rs`), and runtime-neutral sync primitives (`async-channel`, `futures-channel`, `maitake-sync`), with no direct `tokio` or `reqwest` dependencies.
 - The library never retries or replays a call. `Error::Unsent` means the request never crossed the send boundary; `Error::Unknown` means it did without a known settlement. Callers reconcile through a canonical read.
 - Trust the runtime only through the health identity and the pinned certificate digests. Do not follow redirects, send credentials through a proxy or accept an unpinned certificate.
 - A gap, a changed source epoch or an interrupted stream is an error, never an empty success. The cursor advances only on durable items or the synchronization watermark ([gaps](../../docs/architecture.md#snapshots-watermarks-and-gaps)).

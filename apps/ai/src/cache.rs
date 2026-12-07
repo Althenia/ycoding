@@ -283,7 +283,7 @@ fn markable(part: &Part, gpt: bool) -> bool {
     }
 }
 pub fn is_public_openai_responses_endpoint(endpoint: &str) -> bool {
-    let Ok(url) = reqwest::Url::parse(endpoint) else {
+    let Ok(url) = url::Url::parse(endpoint) else {
         return false;
     };
     url.scheme() == "https"
@@ -335,6 +335,17 @@ pub fn apply(request: &mut Request) {
         },
     );
     let tail = Hint::ephemeral(ttl);
+    let order: Vec<usize> = if (route.protocol.id() == "anthropic-messages"
+        || route.id == "ai-sdk:@ai-sdk/anthropic")
+        && anthropic_capabilities(&request.model.id).mid_conversation_system
+    {
+        crate::anthropic::place_system_update_indices(&request.messages)
+            .into_iter()
+            .map(|(index, _)| index)
+            .collect()
+    } else {
+        (0..request.messages.len()).collect()
+    };
     let manual: Vec<_> = request
         .tools
         .iter()
@@ -347,21 +358,15 @@ pub fn apply(request: &mut Request) {
                 .enumerate()
                 .filter_map(|(index, part)| part.cache.clone().map(|hint| ((1, index, 0), hint))),
         )
-        .chain(
-            request
-                .messages
+        .chain(order.iter().enumerate().flat_map(|(pos, &index)| {
+            request.messages[index]
+                .content
                 .iter()
                 .enumerate()
-                .flat_map(|(index, message)| {
-                    message
-                        .content
-                        .iter()
-                        .enumerate()
-                        .filter_map(move |(part, value)| {
-                            value.cache().cloned().map(|hint| ((2, index, part), hint))
-                        })
-                }),
-        )
+                .filter_map(move |(part, value)| {
+                    value.cache().cloned().map(|hint| ((2, pos, part), hint))
+                })
+        }))
         .collect();
     let mut remaining = 4usize.saturating_sub(manual.len());
     let mut reserve = |position: (usize, usize, usize), hint: &Hint| {
@@ -442,29 +447,33 @@ pub fn apply(request: &mut Request) {
             || assistant_allowed && role == Role::Assistant
             || public_responses && role == Role::System
     };
-    let candidates: Vec<_> = request
-        .messages
+    let candidates: Vec<_> = order
         .iter()
         .enumerate()
-        .filter(|(_, message)| {
+        .filter(|(_, index)| {
+            let message = &request.messages[**index];
             !message.volatile
                 && role_allowed(message.role)
                 && message.content.iter().any(|part| markable(part, gpt))
         })
-        .map(|(index, _)| index)
+        .map(|(pos, _)| pos)
         .collect();
     let mut selected = match strategy {
         None => Vec::new(),
-        Some(MessageStrategy::LatestUser) => request
-            .messages
+        Some(MessageStrategy::LatestUser) => order
             .iter()
-            .rposition(|message| message.role == Role::User && !message.volatile)
+            .rposition(|&index| {
+                let message = &request.messages[index];
+                message.role == Role::User && !message.volatile
+            })
             .into_iter()
             .collect(),
-        Some(MessageStrategy::LatestAssistant) => request
-            .messages
+        Some(MessageStrategy::LatestAssistant) => order
             .iter()
-            .rposition(|message| message.role == Role::Assistant && !message.volatile)
+            .rposition(|&index| {
+                let message = &request.messages[index];
+                message.role == Role::Assistant && !message.volatile
+            })
             .into_iter()
             .collect(),
         Some(MessageStrategy::Tail(count)) => {
@@ -489,10 +498,9 @@ pub fn apply(request: &mut Request) {
                     .copied()
                     .collect::<Vec<_>>()
             } else {
-                let latest_assistant = request
-                    .messages
+                let latest_assistant = order
                     .iter()
-                    .rposition(|message| message.role == Role::Assistant);
+                    .rposition(|&index| request.messages[index].role == Role::Assistant);
                 let mut selected = Vec::new();
                 if count > 0 {
                     if let Some(last) = candidates.last() {
@@ -523,8 +531,8 @@ pub fn apply(request: &mut Request) {
     };
     selected.sort_unstable();
     selected.dedup();
-    for index in selected {
-        let message = &mut request.messages[index];
+    for pos in selected {
+        let message = &mut request.messages[order[pos]];
         if message.volatile || !role_allowed(message.role) {
             continue;
         }
@@ -534,7 +542,7 @@ pub fn apply(request: &mut Request) {
             .enumerate()
             .rfind(|(_, part)| markable(part, gpt))
             && value.cache().is_none()
-            && reserve((2, index, part), &tail)
+            && reserve((2, pos, part), &tail)
         {
             value.set_cache(Some(tail.clone()));
         }

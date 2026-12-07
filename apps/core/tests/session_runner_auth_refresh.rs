@@ -1,3 +1,7 @@
+use compio::{
+    io::{AsyncRead, AsyncWriteExt},
+    net::TcpListener,
+};
 use std::{
     collections::BTreeMap,
     ops::Bound,
@@ -5,10 +9,6 @@ use std::{
         Arc, Mutex,
         atomic::{AtomicI64, AtomicU64, Ordering},
     },
-};
-use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
-    net::TcpListener,
 };
 use ycoding_core::{
     resources::{
@@ -58,7 +58,7 @@ type Handler = Arc<dyn Fn(&Seen) -> (u16, &'static str) + Send + Sync>;
 struct Stub {
     url: String,
     seen: Arc<Mutex<Vec<Seen>>>,
-    task: tokio::task::JoinHandle<()>,
+    task: ycoding_core::exec::TaskHandle<()>,
 }
 
 impl Stub {
@@ -67,16 +67,15 @@ impl Stub {
         let url = format!("http://{}", listener.local_addr().unwrap());
         let seen = Arc::new(Mutex::new(Vec::new()));
         let log = seen.clone();
-        let task = tokio::spawn(async move {
+        let task = ycoding_core::exec::spawn_local(async move {
             loop {
                 let (mut stream, _) = listener.accept().await.unwrap();
                 let handler = handler.clone();
                 let log = log.clone();
-                tokio::spawn(async move {
+                ycoding_core::exec::spawn_local(async move {
                     let mut request = Vec::new();
-                    let mut buffer = [0u8; 4096];
                     let boundary = loop {
-                        let read = stream.read(&mut buffer).await.unwrap();
+                        let (read, buffer) = stream.read(Vec::with_capacity(4096)).await.unwrap();
                         if read == 0 {
                             return;
                         }
@@ -95,7 +94,7 @@ impl Stub {
                         })
                         .unwrap_or(0);
                     while request.len() - boundary < length {
-                        let read = stream.read(&mut buffer).await.unwrap();
+                        let (read, buffer) = stream.read(Vec::with_capacity(4096)).await.unwrap();
                         if read == 0 {
                             break;
                         }
@@ -128,8 +127,9 @@ impl Stub {
                         "HTTP/1.1 {status} Response\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                         body.len()
                     );
-                    let _ = stream.write_all(response.as_bytes()).await;
-                });
+                    let _ = stream.write_all(response.into_bytes()).await;
+                })
+                .detach();
             }
         });
         Self { url, seen, task }
@@ -277,7 +277,7 @@ async fn fixture(stored: Stored, llm: Handler, console: Handler) -> Fixture {
     }
 }
 
-async fn finish(fixture: Fixture) {
+async fn finish(mut fixture: Fixture) {
     fixture.llm.task.abort();
     fixture.console.task.abort();
     fixture.coordinator.shutdown().await.unwrap();
@@ -497,7 +497,7 @@ fn stored_access(service: &credential::Service) -> String {
     value.access.to_utf8().unwrap()
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_401_on_a_stored_sign_in_refreshes_once_and_retries_the_step_with_the_new_token() {
     let fixture = fixture(Stored::OAuth, accepts_only("at-new"), console_ok()).await;
     admit(&fixture.service).await;
@@ -525,7 +525,7 @@ async fn a_401_on_a_stored_sign_in_refreshes_once_and_retries_the_step_with_the_
     finish(fixture).await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_second_401_after_the_refresh_fails_with_a_reconnect_error_and_does_not_retry_again() {
     let fixture = fixture(
         Stored::OAuth,
@@ -554,7 +554,7 @@ async fn a_second_401_after_the_refresh_fails_with_a_reconnect_error_and_does_no
     finish(fixture).await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_failed_refresh_fails_the_step_with_the_exact_reason_and_sends_no_second_request() {
     let fixture = fixture(
         Stored::OAuth,
@@ -580,7 +580,7 @@ async fn a_failed_refresh_fails_the_step_with_the_exact_reason_and_sends_no_seco
     finish(fixture).await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_non_401_provider_error_does_not_refresh_the_sign_in() {
     let fixture = fixture(
         Stored::OAuth,
@@ -598,7 +598,7 @@ async fn a_non_401_provider_error_does_not_refresh_the_sign_in() {
     finish(fixture).await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_401_on_an_api_key_profile_is_not_refreshed() {
     let fixture = fixture(Stored::Key, accepts_only("at-new"), console_ok()).await;
     admit(&fixture.service).await;

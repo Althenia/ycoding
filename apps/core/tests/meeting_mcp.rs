@@ -1,11 +1,15 @@
+use compio::{
+    BufResult,
+    io::{AsyncRead, AsyncWriteExt},
+    net::{TcpListener, TcpStream},
+};
+use futures_util::FutureExt;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpListener;
-use tokio::task::{JoinHandle, JoinSet};
+use ycoding_core::exec::{JoinSet, TaskHandle};
 use ycoding_core::meeting::config::KnowledgeBinding;
 use ycoding_core::meeting::intelligence::{
     Generate, Intelligence, Mcp, McpServer, ServiceMcp, Settings,
@@ -27,7 +31,7 @@ struct Wiki {
 struct Server {
     url: String,
     state: Arc<Mutex<Wiki>>,
-    task: JoinHandle<()>,
+    task: TaskHandle<()>,
 }
 
 impl Server {
@@ -40,17 +44,24 @@ impl Server {
             ..Wiki::default()
         }));
         let shared = state.clone();
-        let task = tokio::spawn(async move {
+        let task = ycoding_core::exec::spawn(async move {
             let mut connections = JoinSet::new();
             loop {
-                tokio::select! {
-                    incoming = listener.accept() => {
-                        let (mut stream, _) = incoming.unwrap();
-                        let wiki = shared.clone();
-                        connections.spawn(async move { serve(&mut stream, wiki).await });
-                    },
-                    Some(_) = connections.join_next(), if !connections.is_empty() => {},
-                }
+                let incoming = if connections.is_empty() {
+                    listener.accept().await
+                } else {
+                    let next = futures_util::select! {
+                        incoming = listener.accept().fuse() => Some(incoming),
+                        _ = connections.join_next().fuse() => None,
+                    };
+                    let Some(incoming) = next else {
+                        continue;
+                    };
+                    incoming
+                };
+                let (mut stream, _) = incoming.unwrap();
+                let wiki = shared.clone();
+                connections.spawn(async move { serve(&mut stream, wiki).await });
             }
         });
         Self { url, state, task }
@@ -65,11 +76,11 @@ impl Server {
     }
 }
 
-async fn serve(stream: &mut tokio::net::TcpStream, wiki: Arc<Mutex<Wiki>>) {
+async fn serve(stream: &mut TcpStream, wiki: Arc<Mutex<Wiki>>) {
     let mut request = Vec::new();
-    let mut buffer = [0; 2048];
     let end = loop {
-        let length = stream.read(&mut buffer).await.unwrap();
+        let BufResult(res, buffer) = stream.read(Vec::with_capacity(2048)).await;
+        let length = res.unwrap();
         if length == 0 {
             return;
         }
@@ -88,7 +99,8 @@ async fn serve(stream: &mut tokio::net::TcpStream, wiki: Arc<Mutex<Wiki>>) {
         })
         .unwrap_or(0);
     while request.len() < end + length {
-        let read = stream.read(&mut buffer).await.unwrap();
+        let BufResult(res, buffer) = stream.read(Vec::with_capacity(2048)).await;
+        let read = res.unwrap();
         if read == 0 {
             return;
         }
@@ -111,8 +123,8 @@ async fn serve(stream: &mut tokio::net::TcpStream, wiki: Arc<Mutex<Wiki>>) {
         "HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         payload.len()
     );
-    stream.write_all(head.as_bytes()).await.unwrap();
-    stream.write_all(payload.as_bytes()).await.unwrap();
+    stream.write_all(head).await.0.unwrap();
+    stream.write_all(payload).await.0.unwrap();
 }
 
 fn rpc(body: &Value, wiki: &Mutex<Wiki>) -> Value {
@@ -183,17 +195,17 @@ fn binding() -> KnowledgeBinding {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn the_core_mcp_service_drives_retrieval_review_and_revision_aware_writes_over_a_real_transport()
  {
-    tokio::time::timeout(Duration::from_secs(25), async {
+    ycoding_core::exec::timeout(Duration::from_secs(25), async {
         let root = std::env::temp_dir().join(format!(
             "ycoding-meeting-mcp-{}-{}",
             std::process::id(),
             NEXT.fetch_add(1, Ordering::Relaxed)
         ));
         std::fs::create_dir_all(&root).unwrap();
-        let server = Server::new().await;
+        let mut server = Server::new().await;
         let service = Service::new(&[], root.clone(), "1".into(), BTreeMap::new(), Hooks::default()).unwrap();
         service.add("wiki", server.config()).await.unwrap();
         let mcp = Arc::new(ServiceMcp::new(service));

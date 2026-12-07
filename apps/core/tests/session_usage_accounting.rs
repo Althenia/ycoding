@@ -42,7 +42,7 @@ const NESTED: &str = "ses_acct_nested";
 const SECOND_TASK: &str = "ses_acct_task_two";
 const STRANGER: &str = "ses_acct_stranger";
 const CREATED: i64 = NOW - DAY;
-static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+static SERIAL: maitake_sync::Mutex<()> = maitake_sync::Mutex::new(());
 static NEXT: AtomicU64 = AtomicU64::new(0);
 
 struct Fixture {
@@ -520,7 +520,7 @@ fn family(store: &Fixture) {
     session_row(store, CHILD, Some(ROOT), CREATED);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn prompt_costs_split_main_children_and_sorted_helpers_with_recorded_and_catalog_prices() {
     let _serial = SERIAL.lock().await;
     let store = Fixture::new();
@@ -636,7 +636,7 @@ async fn prompt_costs_split_main_children_and_sorted_helpers_with_recorded_and_c
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn explicit_zero_costs_are_priced_and_count_toward_a_complete_total() {
     let _serial = SERIAL.lock().await;
     let store = Fixture::new();
@@ -666,7 +666,7 @@ async fn explicit_zero_costs_are_priced_and_count_toward_a_complete_total() {
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn unknown_inputs_are_unattributed_units_and_inputs_owned_by_another_prompt_are_omitted() {
     let _serial = SERIAL.lock().await;
     let store = Fixture::new();
@@ -719,7 +719,7 @@ async fn unknown_inputs_are_unattributed_units_and_inputs_owned_by_another_promp
     expect(&costs, "unattributed.requests", "0");
 }
 
-#[tokio::test]
+#[compio::test]
 async fn unprovable_history_stays_unattributed_and_never_prices_a_requested_unit_as_complete() {
     let _serial = SERIAL.lock().await;
     let store = Fixture::new();
@@ -804,7 +804,7 @@ async fn task_family(store: &Fixture, sessions: &store::Service) {
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn recursive_task_costs_count_overlapping_rows_once_and_reconcile_with_prompt_costs() {
     let _serial = SERIAL.lock().await;
     let store = Fixture::new();
@@ -894,7 +894,7 @@ async fn recursive_task_costs_count_overlapping_rows_once_and_reconcile_with_pro
     expect(&child_scoped, "units.0.attribution", &text("unattributed"));
 }
 
-#[tokio::test]
+#[compio::test]
 async fn task_costs_reject_sessions_outside_the_family_or_without_a_task_by_their_own_id() {
     let _serial = SERIAL.lock().await;
     let store = Fixture::new();
@@ -940,7 +940,7 @@ async fn task_costs_reject_sessions_outside_the_family_or_without_a_task_by_thei
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_task_without_a_stored_anchor_resolves_its_launch_input_or_omits_the_anchor() {
     let _serial = SERIAL.lock().await;
     let store = Fixture::new();
@@ -988,7 +988,7 @@ async fn a_task_without_a_stored_anchor_resolves_its_launch_input_or_omits_the_a
     assert!(second.get(&"usageAnchor".into()).is_none());
 }
 
-#[tokio::test]
+#[compio::test]
 async fn the_records_cutoff_and_pruning_marks_make_history_partial_and_withhold_totals() {
     let _serial = SERIAL.lock().await;
     let store = Fixture::new();
@@ -1042,7 +1042,7 @@ async fn the_records_cutoff_and_pruning_marks_make_history_partial_and_withhold_
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn raising_retention_after_a_real_cleanup_preserves_prompt_and_task_pruning_gaps() {
     let _serial = SERIAL.lock().await;
     for task_kind in [false, true] {
@@ -1122,7 +1122,7 @@ async fn raising_retention_after_a_real_cleanup_preserves_prompt_and_task_prunin
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn pruning_user_message_rows_leaves_prompt_and_task_costs_unchanged() {
     let _serial = SERIAL.lock().await;
     let store = Fixture::new();
@@ -1190,7 +1190,7 @@ fn status(costs: &JsonValue, path: &str) -> String {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn prompt_status_is_so_far_while_an_execution_request_helper_span_or_running_task_is_active()
 {
     let _serial = SERIAL.lock().await;
@@ -1281,7 +1281,7 @@ async fn prompt_status_is_so_far_while_an_execution_request_helper_span_or_runni
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn task_status_is_so_far_while_any_session_of_its_family_is_active() {
     let _serial = SERIAL.lock().await;
     let store = Fixture::new();
@@ -1329,7 +1329,7 @@ async fn task_status_is_so_far_while_any_session_of_its_family_is_active() {
     drop(pending);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn activity_belongs_to_one_backend_and_never_leaks_into_another_store() {
     let _serial = SERIAL.lock().await;
     let mut first = Fixture::new();
@@ -1417,7 +1417,7 @@ async fn activity_belongs_to_one_backend_and_never_leaks_into_another_store() {
     assert_eq!(status_in(&mut replacement), "settled");
 }
 
-#[tokio::test]
+#[compio::test]
 async fn reads_page_through_large_ledgers_within_one_consistent_snapshot() {
     let _serial = SERIAL.lock().await;
     let store = Fixture::new();
@@ -1445,7 +1445,7 @@ async fn reads_page_through_large_ledgers_within_one_consistent_snapshot() {
     expect(&task_costs, "total.cost.total", "187.5");
 }
 
-#[tokio::test]
+#[compio::test]
 async fn results_expose_only_identifiers_counts_tokens_costs_and_states() {
     let _serial = SERIAL.lock().await;
     let store = Fixture::new();

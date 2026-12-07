@@ -189,7 +189,7 @@ pub(super) async fn validate(client: &Client, location: &Location, delivery: &Va
                 return Ok(());
             }
             Err(failure) if native::retryable(&failure) && attempt < 9 => {
-                tokio::time::sleep(backoff(attempt)).await
+                compio::time::sleep(backoff(attempt)).await
             }
             Err(_) => break,
         }

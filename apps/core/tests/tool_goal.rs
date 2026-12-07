@@ -72,7 +72,7 @@ fn record(
         .unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn child_rework_requires_evidence_updates_owner_and_preserves_retry_budget() {
     let f = ToolFixture::new();
     let tool = tool(&f);
@@ -135,7 +135,7 @@ async fn child_rework_requires_evidence_updates_owner_and_preserves_retry_budget
     f.cleanup();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn unresolved_owner_failure_blocks_both_completion_actions_until_matching_success() {
     let f = ToolFixture::new();
     let tool = tool(&f);
@@ -220,7 +220,7 @@ fn objective_check_extraction_ignores_filenames_and_normalizes_commands() {
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn named_checks_gate_unrun_stale_failed_and_timeout_runs_across_descendants() {
     let f = ToolFixture::new();
     let tool = tool(&f);
@@ -338,7 +338,7 @@ async fn named_checks_gate_unrun_stale_failed_and_timeout_runs_across_descendant
     f.cleanup();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn identical_rejections_exhaust_only_without_new_owner_or_descendant_work() {
     let f = ToolFixture::new();
     let tool = tool(&f);
@@ -457,7 +457,7 @@ async fn identical_rejections_exhaust_only_without_new_owner_or_descendant_work(
     f.cleanup();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn edits_need_a_later_passing_shell_run_and_goals_without_edits_can_complete() {
     let f = ToolFixture::new();
     let goal_tool = tool(&f);
@@ -554,7 +554,7 @@ async fn edits_need_a_later_passing_shell_run_and_goals_without_edits_can_comple
     f.cleanup();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn open_rework_blocks_both_completion_actions_until_resolved() {
     let f = ToolFixture::new();
     let tool = tool(&f);
@@ -579,7 +579,7 @@ async fn open_rework_blocks_both_completion_actions_until_resolved() {
     f.cleanup();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn reviews_pause_reports_and_identical_rejection_charges() {
     let f = ToolFixture::new();
     let tool = tool(&f);

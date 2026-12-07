@@ -31,7 +31,7 @@ async fn documents(service: &mut Service, base: &Path) -> (Vec<Info>, Vec<Docume
     (infos, documents)
 }
 
-#[tokio::test]
+#[compio::test]
 async fn descriptive_metadata_is_indexed_through_the_document_fields() {
     let base = base("fields");
     write(
@@ -70,7 +70,7 @@ async fn descriptive_metadata_is_indexed_through_the_document_fields() {
     fs::remove_dir_all(base).unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn invalid_descriptive_metadata_skips_the_skill_with_a_diagnostic() {
     let base = base("invalid");
     let manifest = |name: &str, line: &str| {
@@ -114,7 +114,7 @@ async fn invalid_descriptive_metadata_skips_the_skill_with_a_diagnostic() {
     fs::remove_dir_all(base).unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn built_in_skills_have_unprefixed_ids_and_carry_all_descriptive_metadata() {
     let base = base("builtin");
     let mut service = Service::from_entries(&[], &base, &base, &base.join("cache")).unwrap();

@@ -2,6 +2,7 @@ mod connector_support;
 mod support;
 
 use connector_support::{Command, FirstConnection, Relay};
+use maitake_sync::WaitQueue;
 use prost::{Message, Name};
 use std::{
     sync::{
@@ -11,7 +12,6 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use support::{machine, operation, services, session_scope, text, units, world};
-use tokio::sync::Notify;
 use ycoding_core::remote::Device;
 use ycoding_protocol::{OPERATIONS, connection::Budgets, decode_strict, v5};
 use ycoding_runtime::{
@@ -48,8 +48,8 @@ struct Access {
     origin: String,
     device: String,
     calls: Arc<AtomicUsize>,
-    entered: Arc<Notify>,
-    held: Option<Arc<Notify>>,
+    entered: Arc<WaitQueue>,
+    held: Option<Arc<WaitQueue>>,
 }
 
 impl Credentials for Access {
@@ -59,13 +59,13 @@ impl Credentials for Access {
     }
     fn access(&self) -> ycoding_runtime::Boxed<Result<Credential, Error>> {
         self.calls.fetch_add(1, Ordering::AcqRel);
-        self.entered.notify_one();
+        self.entered.wake();
         let origin = self.origin.clone();
         let device = self.device.clone();
         let held = self.held.clone();
         Box::pin(async move {
             if let Some(held) = held {
-                held.notified().await;
+                let _ = held.wait().await;
             }
             Ok(Credential::new(
                 "stand-in-token".into(),
@@ -77,17 +77,17 @@ impl Credentials for Access {
     }
 }
 
-fn access(relay: &Relay, held: Option<Arc<Notify>>) -> Arc<Access> {
+fn access(relay: &Relay, held: Option<Arc<WaitQueue>>) -> Arc<Access> {
     minted(relay, &relay.origin(), "device-a", held)
 }
 
-fn minted(relay: &Relay, origin: &str, device: &str, held: Option<Arc<Notify>>) -> Arc<Access> {
+fn minted(relay: &Relay, origin: &str, device: &str, held: Option<Arc<WaitQueue>>) -> Arc<Access> {
     Arc::new(Access {
         enrolled: relay.origin(),
         origin: origin.into(),
         device: device.into(),
         calls: Arc::new(AtomicUsize::new(0)),
-        entered: Arc::new(Notify::new()),
+        entered: Arc::new(WaitQueue::new()),
         held,
     })
 }
@@ -195,7 +195,7 @@ async fn setup_with_budgets(
 
 async fn wait_state(control: &Control, state: State) {
     let mut observer = control.observe();
-    tokio::time::timeout(
+    ycoding_core::exec::timeout(
         connector_support::WAIT,
         observer.wait_for(|(_, value)| value.state == state),
     )
@@ -269,7 +269,7 @@ fn relay_origin_and_authenticated_device_fail_closed_before_transport() {
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn remote_global_form_selection_is_rejected_before_backend_resolution() {
     let mut settings = services(LocalAuth::disabled(), false);
     settings.core = None;
@@ -307,7 +307,7 @@ async fn remote_global_form_selection_is_rejected_before_backend_resolution() {
     assert_eq!(error.type_name, v5::InvalidRequestError::full_name());
 }
 
-#[tokio::test]
+#[compio::test]
 async fn remote_event_target_must_match_the_authorized_outer_session() {
     let rejected = failure(
         standard()
@@ -336,7 +336,7 @@ async fn remote_event_target_must_match_the_authorized_outer_session() {
     );
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn connector_assets_deliver_metadata_then_exact_raw_bytes_and_empty_body() {
     let directory = std::env::temp_dir().join(format!("connector-assets-{}", std::process::id()));
     std::fs::create_dir_all(&directory).unwrap();
@@ -439,7 +439,7 @@ async fn connector_assets_deliver_metadata_then_exact_raw_bytes_and_empty_body()
     std::fs::remove_dir(directory).unwrap();
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn descriptor_roles_close_local_and_remote_dispatch_in_both_directions() {
     let dispatcher = test_dispatcher();
     let request = request(
@@ -484,7 +484,7 @@ async fn descriptor_roles_close_local_and_remote_dispatch_in_both_directions() {
     }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn scoped_shared_reads_follow_backend_movement_and_reject_unknown_or_deleted_placement() {
     let root = std::env::temp_dir().join(format!("ycoding-connector-scope-{}", std::process::id()));
     let first = root.join("first");
@@ -575,7 +575,7 @@ async fn scoped_shared_reads_follow_backend_movement_and_reject_unknown_or_delet
     assert_eq!(missing.type_name, v5::SessionNotFoundError::full_name());
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn local_remote_controls_validate_boolean_and_persist_last_intent() {
     let saved = Arc::new(AtomicBool::new(false));
     let control = Control::load(Arc::new(Saved(saved.clone())), unenrolled()).await;
@@ -650,7 +650,7 @@ async fn local_remote_controls_validate_boolean_and_persist_last_intent() {
     );
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn preference_file_is_atomic_private_and_preserves_malformed_data() {
     let directory = std::env::temp_dir().join(format!(
         "ycoding-connector-preference-{}",
@@ -681,7 +681,7 @@ async fn preference_file_is_atomic_private_and_preserves_malformed_data() {
     assert_eq!(std::fs::read_dir(directory).unwrap().count(), 1);
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn outbound_connector_authenticates_negotiates_and_dispatches_without_a_local_socket() {
     let mut relay = Relay::start(5, false, Budgets::default()).await;
     let access = access(&relay, None);
@@ -720,7 +720,7 @@ async fn outbound_connector_authenticates_negotiates_and_dispatches_without_a_lo
     relay.shutdown().await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn remote_version_gate_rejects_wrong_ready_revision_but_accepts_digest_skew() {
     for (revision, corrupt, expected) in [(4, false, State::Error), (5, true, State::On)] {
         let mut relay = Relay::start(revision, corrupt, Budgets::default()).await;
@@ -736,7 +736,7 @@ async fn remote_version_gate_rejects_wrong_ready_revision_but_accepts_digest_ske
     }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn mismatched_device_or_origin_never_reaches_the_relay_and_late_credentials_cannot_reenable()
 {
     let relay = Relay::start(5, false, Budgets::default()).await;
@@ -749,14 +749,15 @@ async fn mismatched_device_or_origin_never_reaches_the_relay_and_late_credential
         assert_eq!(relay.upgrades(), 0);
         connector.shutdown().await.unwrap();
     }
-    let held = Arc::new(Notify::new());
+    let held = Arc::new(WaitQueue::new());
     let late = access(&relay, Some(held.clone()));
     let (control, connector, saved) = setup(test_dispatcher(), late.clone()).await;
-    tokio::time::timeout(connector_support::WAIT, late.entered.notified())
+    ycoding_core::exec::timeout(connector_support::WAIT, late.entered.wait())
         .await
+        .unwrap()
         .unwrap();
     control.set(false).await.unwrap();
-    held.notify_one();
+    held.wake();
     connector.shutdown().await.unwrap();
     assert_eq!(relay.upgrades(), 0);
     assert_eq!(control.status().state, State::Off);
@@ -764,7 +765,7 @@ async fn mismatched_device_or_origin_never_reaches_the_relay_and_late_credential
     relay.shutdown().await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn relay_credential_expiry_reconnects_but_device_revocation_stops() {
     let mut relay = Relay::start(5, false, Budgets::default()).await;
     let access = access(&relay, None);
@@ -774,10 +775,13 @@ async fn relay_credential_expiry_reconnects_but_device_revocation_stops() {
     let mut status = control.observe();
 
     first.commands.send(Command::Close(4401)).await.unwrap();
-    let second = tokio::select! {
-        opening = relay.opening() => opening,
-        failed = status.wait_for(|(_, value)| value.state == State::Error) => {
-            panic!("relay credential expiry stopped the connector: {:?}", failed.unwrap().1);
+    let second = {
+        use futures_util::FutureExt;
+        futures_util::select! {
+            opening = relay.opening().fuse() => opening,
+            failed = status.wait_for(|(_, value)| value.state == State::Error).fuse() => {
+                panic!("relay credential expiry stopped the connector: {:?}", failed.unwrap().1);
+            }
         }
     };
     wait_state(&control, State::On).await;
@@ -787,7 +791,7 @@ async fn relay_credential_expiry_reconnects_but_device_revocation_stops() {
     second.commands.send(Command::Close(4403)).await.unwrap();
     wait_state(&control, State::Error).await;
     assert!(
-        tokio::time::timeout(Duration::from_millis(300), relay.openings.recv())
+        ycoding_core::exec::timeout(Duration::from_millis(300), relay.openings.recv())
             .await
             .is_err()
     );
@@ -797,7 +801,7 @@ async fn relay_credential_expiry_reconnects_but_device_revocation_stops() {
     relay.shutdown().await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn relay_close_before_ready_reports_handshake_failure_and_reconnects() {
     assert_eq!(
         relay_retry_message(FirstConnection::CloseBeforeReady(1012)).await,
@@ -805,7 +809,7 @@ async fn relay_close_before_ready_reports_handshake_failure_and_reconnects() {
     );
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn relay_upgrade_refusal_reports_unavailable_and_reconnects() {
     assert_eq!(
         relay_retry_message(FirstConnection::RefuseUpgrade).await,
@@ -813,7 +817,7 @@ async fn relay_upgrade_refusal_reports_unavailable_and_reconnects() {
     );
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn short_established_connections_keep_exponential_backoff() {
     let mut relay = Relay::start(5, false, Budgets::default()).await;
     let saved = Arc::new(AtomicBool::new(false));
@@ -866,7 +870,7 @@ async fn relay_retry_message(first: FirstConnection) -> &'static str {
     )
     .unwrap();
     control.set(true).await.unwrap();
-    let message = tokio::time::timeout(
+    let message = ycoding_core::exec::timeout(
         connector_support::WAIT,
         status.wait_for(|(_, value)| value.state == State::Connecting && value.message.is_some()),
     )
@@ -883,7 +887,7 @@ async fn relay_retry_message(first: FirstConnection) -> &'static str {
     message.unwrap()
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn initial_relay_4401_stops_before_establishment_without_retrying() {
     let mut relay = Relay::spawn(
         5,
@@ -898,7 +902,7 @@ async fn initial_relay_4401_stops_before_establishment_without_retrying() {
     wait_state(&control, State::Error).await;
     relay.closed(first.generation).await;
     assert!(
-        tokio::time::timeout(Duration::from_millis(300), relay.openings.recv())
+        ycoding_core::exec::timeout(Duration::from_millis(300), relay.openings.recv())
             .await
             .is_err()
     );
@@ -908,7 +912,7 @@ async fn initial_relay_4401_stops_before_establishment_without_retrying() {
     relay.shutdown().await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn expired_delivery_credit_reconnects_instead_of_stopping_the_connector() {
     let mut relay = Relay::spawn(
         5,
@@ -930,9 +934,12 @@ async fn expired_delivery_credit_reconnects_instead_of_stopping_the_connector() 
     let first = relay.opening().await;
     relay.matching(first.generation, |frame| matches!(&frame.body, Some(v5::frame::Body::Control(control)) if matches!(control.kind, Some(v5::control::Kind::InventoryInvalidated(_))))).await;
     let mut status = control.observe();
-    let outcome = tokio::select! {
-        opening = relay.opening() => Ok(opening),
-        failed = status.wait_for(|(_, value)| value.state == State::Error) => Err(failed.unwrap().1.clone()),
+    let outcome = {
+        use futures_util::FutureExt;
+        futures_util::select! {
+            opening = relay.opening().fuse() => Ok(opening),
+            failed = status.wait_for(|(_, value)| value.state == State::Error).fuse() => Err(failed.unwrap().1.clone()),
+        }
     };
     if outcome.is_ok() {
         wait_state(&control, State::On).await;
@@ -948,12 +955,12 @@ async fn expired_delivery_credit_reconnects_instead_of_stopping_the_connector() 
     assert_eq!(access.calls.load(Ordering::Acquire), 2);
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn established_disconnect_reconnects_and_unknown_mutations_are_never_replayed() {
     reconnect_without_replay(Some(1001)).await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn abrupt_tcp_disconnect_reconnects_and_unknown_mutations_are_never_replayed() {
     reconnect_without_replay(None).await;
 }
@@ -961,9 +968,9 @@ async fn abrupt_tcp_disconnect_reconnects_and_unknown_mutations_are_never_replay
 async fn reconnect_without_replay(close_code: Option<u16>) {
     let mut relay = Relay::start(5, false, Budgets::default()).await;
     let calls = Arc::new(AtomicUsize::new(0));
-    let started = Arc::new(Notify::new());
-    let release = Arc::new(Notify::new());
-    let finished = Arc::new(Notify::new());
+    let started = Arc::new(WaitQueue::new());
+    let release = Arc::new(WaitQueue::new());
+    let finished = Arc::new(WaitQueue::new());
     let mut dispatcher = test_dispatcher();
     let count = calls.clone();
     let entered = started.clone();
@@ -977,9 +984,9 @@ async fn reconnect_without_replay(close_code: Option<u16>) {
             let ended = ended.clone();
             async move {
                 count.fetch_add(1, Ordering::AcqRel);
-                entered.notify_one();
-                resume.notified().await;
-                ended.notify_one();
+                entered.wake();
+                let _ = resume.wait().await;
+                ended.wake();
                 Ok(v5::KeepAwakeSetResult {
                     data: v5::KeepAwakeStatus {
                         state: 3,
@@ -1003,8 +1010,9 @@ async fn reconnect_without_replay(close_code: Option<u16>) {
             .encode_to_vec(),
         )
         .await;
-    tokio::time::timeout(connector_support::WAIT, started.notified())
+    ycoding_core::exec::timeout(connector_support::WAIT, started.wait())
         .await
+        .unwrap()
         .unwrap();
     let disconnected = std::time::Instant::now();
     if let Some(code) = close_code {
@@ -1028,9 +1036,10 @@ async fn reconnect_without_replay(close_code: Option<u16>) {
         )
         .await;
     assert_eq!(id, new_id);
-    release.notify_one();
-    tokio::time::timeout(connector_support::WAIT, finished.notified())
+    release.wake();
+    ycoding_core::exec::timeout(connector_support::WAIT, finished.wait())
         .await
+        .unwrap()
         .unwrap();
     let frame = relay.matching(second.generation, |frame| matches!(&frame.body, Some(v5::frame::Body::Result(result)) if result.request_id == new_id)).await;
     let Some(v5::frame::Body::Result(result)) = frame.body else {
@@ -1045,7 +1054,7 @@ async fn reconnect_without_replay(close_code: Option<u16>) {
     relay.shutdown().await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn local_socket_rejects_connector_only_requests_even_when_a_handler_is_wired() {
     let calls = Arc::new(AtomicUsize::new(0));
     let count = calls.clone();
@@ -1080,12 +1089,12 @@ async fn local_socket_rejects_connector_only_requests_even_when_a_handler_is_wir
     server.shutdown().await.unwrap();
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn queued_cancel_does_not_start_a_mutation_or_block_independent_reads() {
     let mut relay = Relay::start(5, false, Budgets::default()).await;
     let calls = Arc::new(AtomicUsize::new(0));
-    let entered = Arc::new(Notify::new());
-    let release = Arc::new(Notify::new());
+    let entered = Arc::new(WaitQueue::new());
+    let release = Arc::new(WaitQueue::new());
     let mut dispatcher = test_dispatcher();
     let count = calls.clone();
     let started = entered.clone();
@@ -1097,8 +1106,8 @@ async fn queued_cancel_does_not_start_a_mutation_or_block_independent_reads() {
             let resume = resume.clone();
             async move {
                 count.fetch_add(1, Ordering::AcqRel);
-                started.notify_one();
-                resume.notified().await;
+                started.wake();
+                let _ = resume.wait().await;
                 Ok(v5::KeepAwakeSetResult {
                     data: v5::KeepAwakeStatus {
                         state: 3,
@@ -1123,8 +1132,9 @@ async fn queued_cancel_does_not_start_a_mutation_or_block_independent_reads() {
             payload.clone(),
         )
         .await;
-    tokio::time::timeout(connector_support::WAIT, entered.notified())
+    ycoding_core::exec::timeout(connector_support::WAIT, entered.wait())
         .await
+        .unwrap()
         .unwrap();
     let second = opening
         .request(operation("keepAwake.set").operation_id, machine(), payload)
@@ -1148,14 +1158,14 @@ async fn queued_cancel_does_not_start_a_mutation_or_block_independent_reads() {
         )
         .await;
     relay.matching(opening.generation, |frame| matches!(&frame.body, Some(v5::frame::Body::Result(result)) if result.request_id == read)).await;
-    release.notify_one();
+    release.wake();
     relay.matching(opening.generation, |frame| matches!(&frame.body, Some(v5::frame::Body::Result(result)) if result.request_id == first)).await;
     connector.shutdown().await.unwrap();
     assert_eq!(calls.load(Ordering::Acquire), 1);
     relay.shutdown().await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn bulk_bytes_cross_credit_windows_without_truncation_and_small_results_make_progress() {
     let mut relay = Relay::start(5, false, Budgets::default()).await;
     let expected = v5::WorkspaceListResult {
@@ -1265,7 +1275,7 @@ async fn bulk_bytes_cross_credit_windows_without_truncation_and_small_results_ma
     relay.shutdown().await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn connection_epoch_and_input_byte_limits_reject_before_domain_dispatch() {
     for oversized in [false, true] {
         let mut relay = Relay::start(5, false, Budgets::default()).await;
@@ -1305,7 +1315,7 @@ async fn connection_epoch_and_input_byte_limits_reject_before_domain_dispatch() 
     }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn connector_conflict_has_its_own_backoff_and_disable_cancels_recovery() {
     let mut relay = Relay::start(5, false, Budgets::default()).await;
     let (control, connector, _) = setup(test_dispatcher(), access(&relay, None)).await;
@@ -1329,7 +1339,7 @@ async fn connector_conflict_has_its_own_backoff_and_disable_cancels_recovery() {
     relay.shutdown().await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn managed_child_admission_rejects_input_but_preserves_btw_and_owning_scope() {
     let directory =
         std::env::temp_dir().join(format!("ycoding-connector-family-{}", std::process::id()));
@@ -1527,7 +1537,7 @@ async fn managed_child_admission_rejects_input_but_preserves_btw_and_owning_scop
     );
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn local_control_socket_owns_enable_disable_and_server_lifetime_cleanup() {
     let mut relay = Relay::start(5, false, Budgets::default()).await;
     let saved = Arc::new(AtomicBool::new(false));
@@ -1629,7 +1639,7 @@ impl Credentials for ExpiringAccess {
     }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn in_place_credential_renewal_keeps_one_relay_connection_across_multiple_ttls() {
     let mut relay = Relay::start(5, false, Budgets::default()).await;
     let calls = Arc::new(AtomicUsize::new(0));
@@ -1664,11 +1674,11 @@ async fn in_place_credential_renewal_keeps_one_relay_connection_across_multiple_
             Instant::now() < deadline,
             "expected in-place credential renewals"
         );
-        tokio::time::sleep(Duration::from_millis(25)).await;
+        ycoding_core::exec::sleep(Duration::from_millis(25)).await;
     }
     assert_eq!(control.status().state, State::On);
     assert!(
-        tokio::time::timeout(Duration::from_millis(250), relay.opening())
+        ycoding_core::exec::timeout(Duration::from_millis(250), relay.opening())
             .await
             .is_err(),
         "in-place renewal must not open a replacement relay connection"
@@ -1700,7 +1710,7 @@ async fn in_place_credential_renewal_keeps_one_relay_connection_across_multiple_
     relay.shutdown().await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn revoked_device_during_in_place_renewal_stops_the_connector() {
     let mut relay = Relay::start(5, false, Budgets::default()).await;
     let calls = Arc::new(AtomicUsize::new(0));
@@ -1731,7 +1741,7 @@ async fn revoked_device_during_in_place_renewal_stops_the_connector() {
     relay.closed(opening.generation).await;
     assert_eq!(calls.load(Ordering::Acquire), 2);
     assert!(
-        tokio::time::timeout(Duration::from_millis(200), relay.opening())
+        ycoding_core::exec::timeout(Duration::from_millis(200), relay.opening())
             .await
             .is_err(),
         "revoked renewal must stop without reconnecting"

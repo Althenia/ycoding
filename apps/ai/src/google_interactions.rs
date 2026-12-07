@@ -9,7 +9,7 @@ use crate::{
     },
     route::{Endpoint, Protocol, Route, StreamParser, Transport},
 };
-use reqwest::header::{HeaderMap, HeaderValue};
+use http::header::{HeaderMap, HeaderName, HeaderValue};
 use std::{collections::BTreeMap, sync::Arc};
 use ycoding_schema::{JsonValue, LosslessString, provider};
 
@@ -71,7 +71,7 @@ impl Protocol for Interactions {
             ("accept", "text/event-stream"),
         ] {
             headers.insert(
-                reqwest::header::HeaderName::from_bytes(name.as_bytes())
+                HeaderName::from_bytes(name.as_bytes())
                     .map_err(|_| Error::invalid("Invalid Antigravity identity header"))?,
                 HeaderValue::from_str(value)
                     .map_err(|_| Error::invalid("Invalid Antigravity identity header"))?,
@@ -93,7 +93,7 @@ impl Protocol for Interactions {
         executor: &'a crate::route::Executor,
         prepared: &'a mut crate::route::Prepared,
     ) -> std::pin::Pin<
-        Box<dyn std::future::Future<Output = Result<reqwest::Response, Error>> + Send + 'a>,
+        Box<dyn std::future::Future<Output = Result<cyper::Response, Error>> + Send + 'a>,
     > {
         Box::pin(async move {
             executor.execute(prepared).await.map_err(|mut error| {

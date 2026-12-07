@@ -1,10 +1,10 @@
 include!("policy_fixture.rs");
 
+use maitake_sync::{Semaphore, WaitQueue};
 use std::sync::{
     Arc,
     atomic::{AtomicBool, AtomicUsize, Ordering},
 };
-use tokio::sync::{Notify, Semaphore};
 use ycoding_ai::llm::{ToolDefinition, ToolOutput};
 use ycoding_core::{
     session::store,
@@ -21,7 +21,7 @@ use ycoding_schema::{JsonValue, LosslessString, session, tool_invocation};
 
 struct Control {
     calls: AtomicUsize,
-    started: Notify,
+    started: WaitQueue,
     release: Semaphore,
     duplicate: bool,
 }
@@ -62,8 +62,8 @@ impl Controls for Control {
     ) -> ExternalFuture<'a, Outcome> {
         Box::pin(async move {
             self.calls.fetch_add(1, Ordering::SeqCst);
-            self.started.notify_one();
-            self.release.acquire().await.unwrap().forget();
+            self.started.wake();
+            self.release.acquire(1).await.unwrap().forget();
             Ok(Outcome::Completed(ToolOutput {
                 structured: JsonValue::Bool(true),
                 content: Vec::new(),
@@ -170,7 +170,7 @@ fn current() -> CurrentCheck {
 
 fn tracked_current(
     checks: Arc<AtomicUsize>,
-    ready: Arc<Notify>,
+    ready: Arc<WaitQueue>,
     allowed: Arc<AtomicBool>,
 ) -> CurrentCheck {
     Arc::new(move || {
@@ -179,7 +179,7 @@ fn tracked_current(
         let allowed = allowed.clone();
         Box::pin(async move {
             if checks.fetch_add(1, Ordering::SeqCst) + 1 >= 2 {
-                ready.notify_one();
+                ready.wake();
             }
             if !allowed.load(Ordering::SeqCst) {
                 return Err(Failure::Cancelled);
@@ -207,12 +207,12 @@ fn operation(id: &str, key: u8) -> (Principal, Request) {
     )
 }
 
-#[tokio::test]
+#[compio::test]
 async fn exact_live_control_retry_joins_one_execution_without_resolving_removed_target() {
     let fixture = Fixture::default();
     let control = Arc::new(Control {
         calls: AtomicUsize::new(0),
-        started: Notify::new(),
+        started: WaitQueue::new(),
         release: Semaphore::new(0),
         duplicate: false,
     });
@@ -234,7 +234,7 @@ async fn exact_live_control_retry_joins_one_execution_without_resolving_removed_
         name: "session_remove".into(),
         input: JsonValue::Object(Default::default()),
     };
-    let first = tokio::spawn({
+    let first = ycoding_core::exec::spawn({
         let service = service.clone();
         let principal = principal.clone();
         let request = request.clone();
@@ -244,8 +244,8 @@ async fn exact_live_control_retry_joins_one_execution_without_resolving_removed_
                 .await
         }
     });
-    control.started.notified().await;
-    let second = tokio::spawn({
+    let _ = control.started.wait().await;
+    let second = ycoding_core::exec::spawn({
         let service = service.clone();
         let principal = principal.clone();
         async move {
@@ -266,12 +266,12 @@ async fn exact_live_control_retry_joins_one_execution_without_resolving_removed_
     assert_eq!(control.calls.load(Ordering::SeqCst), 1);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn known_pre_dispatch_rejection_replays_as_failed_not_unknown() {
     let fixture = Fixture::default();
     let control = Arc::new(Control {
         calls: AtomicUsize::new(0),
-        started: Notify::new(),
+        started: WaitQueue::new(),
         release: Semaphore::new(0),
         duplicate: false,
     });
@@ -315,12 +315,12 @@ async fn known_pre_dispatch_rejection_replays_as_failed_not_unknown() {
     assert_eq!(control.calls.load(Ordering::SeqCst), 0);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn model_tool_resolution_requires_native_target_admission() {
     let fixture = Fixture::default();
     let control = Arc::new(Control {
         calls: AtomicUsize::new(0),
-        started: Notify::new(),
+        started: WaitQueue::new(),
         release: Semaphore::new(0),
         duplicate: false,
     });
@@ -343,7 +343,7 @@ async fn model_tool_resolution_requires_native_target_admission() {
     assert_eq!(resolver.0.load(Ordering::SeqCst), 0);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn model_tool_catalog_requires_native_target_admission() {
     let fixture = Fixture::default();
     let resolver = Arc::new(CountingSessions(AtomicUsize::new(0)));
@@ -351,7 +351,7 @@ async fn model_tool_catalog_requires_native_target_admission() {
         store::Service::new(fixture.store.client()),
         Arc::new(Control {
             calls: AtomicUsize::new(0),
-            started: Notify::new(),
+            started: WaitQueue::new(),
             release: Semaphore::new(0),
             duplicate: false,
         }),
@@ -371,7 +371,7 @@ async fn model_tool_catalog_requires_native_target_admission() {
     assert_eq!(resolver.0.load(Ordering::SeqCst), 0);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn model_tool_replay_requires_native_target_admission() {
     let fixture = Fixture::default();
     let control = Arc::new(ReplayControl(AtomicBool::new(true)));
@@ -407,12 +407,12 @@ async fn model_tool_replay_requires_native_target_admission() {
     assert_eq!(resolver.0.load(Ordering::SeqCst), 0);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn dropped_dispatched_invocation_retries_as_unknown_without_replay() {
     let fixture = Fixture::default();
     let control = Arc::new(Control {
         calls: AtomicUsize::new(0),
-        started: Notify::new(),
+        started: WaitQueue::new(),
         release: Semaphore::new(0),
         duplicate: false,
     });
@@ -422,7 +422,7 @@ async fn dropped_dispatched_invocation_retries_as_unknown_without_replay() {
         Arc::new(NoSessions),
     );
     let (principal, request) = operation("request_dropped", 9);
-    let running = tokio::spawn({
+    let mut running = ycoding_core::exec::spawn({
         let service = service.clone();
         let principal = principal.clone();
         let request = request.clone();
@@ -432,7 +432,7 @@ async fn dropped_dispatched_invocation_retries_as_unknown_without_replay() {
                 .await
         }
     });
-    control.started.notified().await;
+    let _ = control.started.wait().await;
     running.abort();
     assert!(running.await.unwrap_err().is_cancelled());
     assert_eq!(
@@ -445,12 +445,12 @@ async fn dropped_dispatched_invocation_retries_as_unknown_without_replay() {
     assert_eq!(control.calls.load(Ordering::SeqCst), 1);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn cancelled_joiner_stops_waiting_without_receiving_the_owner_output() {
     let fixture = Fixture::default();
     let control = Arc::new(Control {
         calls: AtomicUsize::new(0),
-        started: Notify::new(),
+        started: WaitQueue::new(),
         release: Semaphore::new(0),
         duplicate: false,
     });
@@ -460,7 +460,7 @@ async fn cancelled_joiner_stops_waiting_without_receiving_the_owner_output() {
         Arc::new(NoSessions),
     );
     let (principal, request) = operation("request_cancelled_joiner", 10);
-    let owner = tokio::spawn({
+    let owner = ycoding_core::exec::spawn({
         let service = service.clone();
         let principal = principal.clone();
         let request = request.clone();
@@ -470,12 +470,12 @@ async fn cancelled_joiner_stops_waiting_without_receiving_the_owner_output() {
                 .await
         }
     });
-    control.started.notified().await;
+    let _ = control.started.wait().await;
     let checks = Arc::new(AtomicUsize::new(0));
-    let ready = Arc::new(Notify::new());
+    let ready = Arc::new(WaitQueue::new());
     let allowed = Arc::new(AtomicBool::new(true));
     let cancellation = Cancellation::default();
-    let joiner = tokio::spawn({
+    let joiner = ycoding_core::exec::spawn({
         let service = service.clone();
         let principal = principal.clone();
         let request = request.clone();
@@ -487,7 +487,7 @@ async fn cancelled_joiner_stops_waiting_without_receiving_the_owner_output() {
                 .await
         }
     });
-    ready.notified().await;
+    let _ = ready.wait().await;
     cancellation.cancel();
     assert!(matches!(
         joiner.await.unwrap(),
@@ -500,12 +500,12 @@ async fn cancelled_joiner_stops_waiting_without_receiving_the_owner_output() {
     ));
 }
 
-#[tokio::test]
+#[compio::test]
 async fn revoked_joiner_cannot_receive_the_owner_output() {
     let fixture = Fixture::default();
     let control = Arc::new(Control {
         calls: AtomicUsize::new(0),
-        started: Notify::new(),
+        started: WaitQueue::new(),
         release: Semaphore::new(0),
         duplicate: false,
     });
@@ -515,7 +515,7 @@ async fn revoked_joiner_cannot_receive_the_owner_output() {
         Arc::new(NoSessions),
     );
     let (principal, request) = operation("request_revoked_joiner", 11);
-    let owner = tokio::spawn({
+    let owner = ycoding_core::exec::spawn({
         let service = service.clone();
         let principal = principal.clone();
         let request = request.clone();
@@ -525,11 +525,11 @@ async fn revoked_joiner_cannot_receive_the_owner_output() {
                 .await
         }
     });
-    control.started.notified().await;
+    let _ = control.started.wait().await;
     let checks = Arc::new(AtomicUsize::new(0));
-    let ready = Arc::new(Notify::new());
+    let ready = Arc::new(WaitQueue::new());
     let allowed = Arc::new(AtomicBool::new(true));
-    let joiner = tokio::spawn({
+    let joiner = ycoding_core::exec::spawn({
         let service = service.clone();
         let principal = principal.clone();
         let current = tracked_current(checks, ready.clone(), allowed.clone());
@@ -539,7 +539,7 @@ async fn revoked_joiner_cannot_receive_the_owner_output() {
                 .await
         }
     });
-    ready.notified().await;
+    let _ = ready.wait().await;
     allowed.store(false, Ordering::SeqCst);
     control.release.add_permits(1);
     assert!(matches!(
@@ -552,12 +552,12 @@ async fn revoked_joiner_cannot_receive_the_owner_output() {
     ));
 }
 
-#[tokio::test]
+#[compio::test]
 async fn active_invocation_capacity_fails_closed_and_recovers_after_settlement() {
     let fixture = Fixture::default();
     let control = Arc::new(Control {
         calls: AtomicUsize::new(0),
-        started: Notify::new(),
+        started: WaitQueue::new(),
         release: Semaphore::new(0),
         duplicate: false,
     });
@@ -570,14 +570,14 @@ async fn active_invocation_capacity_fails_closed_and_recovers_after_settlement()
     for index in 0..128 {
         let service = service.clone();
         let (principal, request) = operation(&format!("request_capacity_{index}"), index as u8);
-        running.push(tokio::spawn(async move {
+        running.push(ycoding_core::exec::spawn(async move {
             service
                 .invoke(&principal, request, current(), Cancellation::default())
                 .await
         }));
     }
     while control.calls.load(Ordering::SeqCst) < 128 {
-        control.started.notified().await;
+        let _ = control.started.wait().await;
     }
     let (principal, request) = operation("request_over_capacity", 255);
     assert!(matches!(
@@ -594,7 +594,7 @@ async fn active_invocation_capacity_fails_closed_and_recovers_after_settlement()
         ));
     }
     let (principal, request) = operation("request_after_capacity", 254);
-    let invocation = tokio::spawn({
+    let invocation = ycoding_core::exec::spawn({
         let service = service.clone();
         async move {
             service
@@ -602,7 +602,7 @@ async fn active_invocation_capacity_fails_closed_and_recovers_after_settlement()
                 .await
         }
     });
-    control.started.notified().await;
+    let _ = control.started.wait().await;
     control.release.add_permits(1);
     assert!(matches!(
         invocation.await.unwrap().unwrap(),
@@ -610,14 +610,14 @@ async fn active_invocation_capacity_fails_closed_and_recovers_after_settlement()
     ));
 }
 
-#[tokio::test]
+#[compio::test]
 async fn catalog_rejects_duplicate_control_names_instead_of_deduplicating() {
     let fixture = Fixture::default();
     let service = Service::new(
         store::Service::new(fixture.store.client()),
         Arc::new(Control {
             calls: AtomicUsize::new(0),
-            started: Notify::new(),
+            started: WaitQueue::new(),
             release: Semaphore::new(0),
             duplicate: true,
         }),

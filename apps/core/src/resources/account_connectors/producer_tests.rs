@@ -6,6 +6,8 @@ use crate::{
         credential,
     },
 };
+use futures_channel::oneshot;
+use maitake_sync::WaitQueue;
 use std::{
     collections::BTreeMap,
     path::PathBuf,
@@ -14,7 +16,6 @@ use std::{
         atomic::{AtomicBool, AtomicU16, AtomicUsize, Ordering},
     },
 };
-use tokio::sync::{Notify, oneshot};
 use ycoding_schema::parse_json;
 
 pub(super) struct Fixture {
@@ -27,12 +28,12 @@ pub(super) struct Fixture {
     pub live: Arc<AtomicBool>,
     pub status: Arc<AtomicU16>,
     pub failure: Arc<Mutex<String>>,
-    pub entered: Arc<Notify>,
-    pub release_entered: Arc<Notify>,
+    pub entered: Arc<WaitQueue>,
+    pub release_entered: Arc<WaitQueue>,
     pub release_failure: Arc<AtomicBool>,
-    pub authorization_entered: Arc<Notify>,
+    pub authorization_entered: Arc<WaitQueue>,
     pub authorization_gate: Arc<Mutex<Option<oneshot::Receiver<()>>>>,
-    requests: Arc<Mutex<Vec<reqwest::Request>>>,
+    requests: Arc<Mutex<Vec<cyper::Request>>>,
     registry: auth::integration::Registry,
     credentials: credential::Service,
     store: ycoding_store::Store,
@@ -42,9 +43,9 @@ pub(super) struct Fixture {
 struct Authorization {
     releases: Arc<AtomicUsize>,
     denied: Arc<AtomicBool>,
-    release_entered: Arc<Notify>,
+    release_entered: Arc<WaitQueue>,
     release_failure: Arc<AtomicBool>,
-    entered: Arc<Notify>,
+    entered: Arc<WaitQueue>,
     gate: Arc<Mutex<Option<oneshot::Receiver<()>>>>,
 }
 impl crate::cca::error::Authorize for Authorization {
@@ -72,7 +73,7 @@ impl crate::cca::error::Authorize for Authorization {
                 .is_some()
         );
         Box::pin(async move {
-            entered.notify_one();
+            entered.wake();
             if let Some(gate) = gate {
                 gate.await.unwrap();
             }
@@ -82,7 +83,7 @@ impl crate::cca::error::Authorize for Authorization {
             Ok(crate::cca::error::Grant::new(vec![], move || {
                 Box::pin(async move {
                     releases.fetch_add(1, Ordering::AcqRel);
-                    release_entered.notify_one();
+                    release_entered.wake();
                     if release_failure.load(Ordering::Acquire) {
                         Err(())
                     } else {
@@ -138,10 +139,10 @@ impl Fixture {
         let status = Arc::new(AtomicU16::new(200));
         let failure = Arc::new(Mutex::new(String::new()));
         let requests = Arc::new(Mutex::new(vec![]));
-        let entered = Arc::new(Notify::new());
-        let release_entered = Arc::new(Notify::new());
+        let entered = Arc::new(WaitQueue::new());
+        let release_entered = Arc::new(WaitQueue::new());
         let release_failure = Arc::new(AtomicBool::new(false));
-        let authorization_entered = Arc::new(Notify::new());
+        let authorization_entered = Arc::new(WaitQueue::new());
         let authorization_gate = Arc::new(Mutex::new(None));
         let exchange = {
             let (requests, status, failure, entered, live) = (
@@ -151,7 +152,7 @@ impl Fixture {
                 entered.clone(),
                 live.clone(),
             );
-            Arc::new(move |request: reqwest::Request| {
+            Arc::new(move |request: cyper::Request| {
                 let route = request.url().path().to_owned();
                 let phase = failure.lock().unwrap().clone();
                 let status = status.load(Ordering::Acquire);
@@ -160,7 +161,7 @@ impl Fixture {
                 let live = live.clone();
                 Box::pin(async move {
                     if route == "/content" && phase == "blocked" {
-                        entered.notify_one();
+                        entered.wake();
                         std::future::pending::<()>().await;
                     }
                     if route == "/content" && phase == "transfer" {
@@ -202,14 +203,12 @@ impl Fixture {
                     } else {
                         vec![]
                     };
-                    Ok(reqwest::Response::from(
-                        axum::http::Response::builder()
-                            .status(status)
-                            .body(body)
-                            .unwrap(),
-                    ))
+                    Ok(library::ExchangeResponse::Mock {
+                        status: http::StatusCode::from_u16(status).unwrap(),
+                        body: Some(compio::bytes::Bytes::from(body)),
+                    })
                 })
-                    as crate::cca::error::BoxFuture<'static, Result<reqwest::Response, ()>>
+                    as crate::cca::error::BoxFuture<'static, Result<library::ExchangeResponse, ()>>
             }) as library::Exchange
         };
         let check = live.clone();
@@ -339,7 +338,7 @@ impl Fixture {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn absent_disabled_profile_or_scope_replacement_rejects_existing_factory_before_file_io() {
     // Absent, disabled and foreign-profile configuration also refuse a fresh
     // factory. A connector-policy replacement retires the captured scope, but
@@ -383,7 +382,7 @@ async fn absent_disabled_profile_or_scope_replacement_rejects_existing_factory_b
     f.finish().await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn credential_replacement_with_same_label_or_foreign_account_never_dispatches_file_writes() {
     for account in ["synthetic-account", "synthetic-other"] {
         let f = Fixture::new().await;
@@ -406,7 +405,7 @@ async fn credential_replacement_with_same_label_or_foreign_account_never_dispatc
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn authenticated_create_and_signed_transfer_never_share_account_headers() {
     let f = Fixture::new().await;
     let process = f.open("one").await;
@@ -438,7 +437,7 @@ async fn authenticated_create_and_signed_transfer_never_share_account_headers() 
         }
         assert_eq!(requests[1].headers()["x-ms-blob-type"], "BlockBlob");
         assert_eq!(
-            requests[1].body().unwrap().as_bytes().unwrap(),
+            requests[1].body().as_bytes().unwrap().as_ref(),
             b"synthetic report\n"
         );
     }
@@ -446,7 +445,7 @@ async fn authenticated_create_and_signed_transfer_never_share_account_headers() 
     f.finish().await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn retirement_after_each_transport_await_withholds_results_and_releases_grants() {
     for phase in ["retire-create", "retire-transfer", "retire-finalize"] {
         let f = Fixture::new().await;
@@ -479,7 +478,7 @@ async fn retirement_after_each_transport_await_withholds_results_and_releases_gr
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn retirement_during_the_process_reader_prevents_attachment_import_and_authorization() {
     let f = Fixture::new().await;
     let live = f.live.clone();
@@ -510,7 +509,7 @@ async fn retirement_during_the_process_reader_prevents_attachment_import_and_aut
     f.finish().await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn wrong_credential_account_and_generation_are_rejected_at_factory_admission() {
     for field in ["credential", "account", "generation"] {
         let f = Fixture::new().await;
@@ -526,7 +525,7 @@ async fn wrong_credential_account_and_generation_are_rejected_at_factory_admissi
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn estuary_multipart_and_aws_put_keep_the_exact_transport_boundary() {
     for phase in ["estuary", "aws"] {
         let f = Fixture::new().await;
@@ -540,7 +539,7 @@ async fn estuary_multipart_and_aws_put_keep_the_exact_transport_boundary() {
             let requests = f.requests.lock().unwrap();
             let request = &requests[1];
             if phase == "estuary" {
-                assert_eq!(request.method(), reqwest::Method::POST);
+                assert_eq!(request.method(), http::Method::POST);
                 assert_eq!(request.url().host_str(), Some("chatgpt.com"));
                 assert_eq!(
                     request.url().path(),
@@ -553,14 +552,13 @@ async fn estuary_multipart_and_aws_put_keep_the_exact_transport_boundary() {
                 let content_type = request.headers()["content-type"].to_str().unwrap();
                 assert!(content_type.starts_with("multipart/form-data; boundary="));
                 let boundary = content_type.split_once("boundary=").unwrap().1;
-                let body = String::from_utf8(request.body().unwrap().as_bytes().unwrap().to_vec())
-                    .unwrap();
+                let body = String::from_utf8(request.body().as_bytes().unwrap().to_vec()).unwrap();
                 assert!(body.starts_with(&format!("--{boundary}\r\n")));
                 assert!(body.contains("name=\"file\"; filename=\"report.txt\"\r\nContent-Type: text/plain\r\n\r\nsynthetic report\n"));
                 assert!(body.contains("name=\"upload_url\"\r\n\r\nhttps://synthetic.blob.core.windows.net/content?sig=synthetic"));
                 assert!(body.ends_with(&format!("--{boundary}--\r\n")));
             } else {
-                assert_eq!(request.method(), reqwest::Method::PUT);
+                assert_eq!(request.method(), http::Method::PUT);
                 assert_eq!(request.url().host_str(), Some("synthetic.s3.amazonaws.com"));
                 assert_eq!(request.headers()["x-amz-meta-synthetic"], "allowed");
                 assert!(!request.headers().contains_key("x-ms-blob-type"));
@@ -572,18 +570,18 @@ async fn estuary_multipart_and_aws_put_keep_the_exact_transport_boundary() {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn cancelling_factory_open_before_publication_owns_no_upload_or_worker_cleanup() {
     let f = Fixture::new().await;
     let mut input = f.input();
     let block = Arc::new(AtomicBool::new(false));
-    let entered = Arc::new(Notify::new());
+    let entered = Arc::new(WaitQueue::new());
     let (blocked, signalled) = (block.clone(), entered.clone());
     input.scope.current = Arc::new(move || {
         let (blocked, signalled) = (blocked.clone(), signalled.clone());
         Box::pin(async move {
             if blocked.load(Ordering::Acquire) {
-                signalled.notify_one();
+                signalled.wake();
                 std::future::pending::<()>().await;
             }
             Ok(())
@@ -599,8 +597,8 @@ async fn cancelling_factory_open_before_publication_owns_no_upload_or_worker_cle
     );
     block.store(true, Ordering::Release);
     let owner = f.owner("never-published");
-    let opening = tokio::spawn(async move { factory.open(owner).await });
-    entered.notified().await;
+    let mut opening = crate::exec::spawn(async move { factory.open(owner).await });
+    entered.wait().await.unwrap();
     opening.abort();
     assert!(opening.await.is_err_and(|error| error.is_cancelled()));
     assert_eq!(f.releases.load(Ordering::Acquire), 0);
@@ -608,7 +606,7 @@ async fn cancelling_factory_open_before_publication_owns_no_upload_or_worker_cle
     f.finish().await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn omitted_connector_profile_uses_only_the_scope_pin_not_the_active_account() {
     let f = Fixture::new().await;
     std::fs::write(
@@ -625,7 +623,7 @@ async fn omitted_connector_profile_uses_only_the_scope_pin_not_the_active_accoun
     f.finish().await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn keys_and_non_chatgpt_oauth_cannot_be_used_by_the_private_factory() {
     for secret in [
         r#"{"type":"key","key":"synthetic-key"}"#,

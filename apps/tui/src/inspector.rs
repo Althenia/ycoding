@@ -3,9 +3,13 @@ use crate::{
     text_selection::Selection,
     wire::{self, field},
 };
+use compio::time::Interval;
+use futures_util::{FutureExt as _, select};
 use serde_json::{Value, json};
-use std::{io, time::Duration};
-use tokio::time::Interval;
+use std::{
+    io,
+    time::{Duration, Instant},
+};
 use ycoding_client::{
     Client, Location, Scope,
     terminal::{Binding, Control, Owner, Replay, Socket, Target, place},
@@ -495,8 +499,13 @@ async fn load_metadata(
             term.draw(metadata_frame(size, loading))?;
             painted = Some((size, loading));
         }
-        tokio::select! {
-            result = async { pending.as_mut().unwrap().await }, if pending.is_some() => {
+        select! {
+            result = async {
+                match pending.as_mut() {
+                    Some(fut) => fut.await,
+                    None => std::future::pending().await,
+                }
+            }.fuse() => {
                 pending = None;
                 if let Ok((info, binding)) = result
                     && dimensions(&info).is_ok()
@@ -504,7 +513,7 @@ async fn load_metadata(
                     return Ok(Some((info, binding)));
                 }
             }
-            event = term.event(ticks) => {
+            event = term.event(ticks).fuse() => {
                 let size = term.size()?;
                 for key in event?.keys {
                     let key = key.into_key();
@@ -534,7 +543,7 @@ fn connection_result<T>(result: io::Result<T>) -> (Option<T>, &'static str) {
 enum Retry {
     #[default]
     Idle,
-    Scheduled(tokio::time::Instant),
+    Scheduled(Instant),
     OutputLost,
 }
 
@@ -545,7 +554,7 @@ impl Retry {
 
     fn schedule(&mut self, delay: Duration) {
         if self.can_reconnect(false) {
-            *self = Self::Scheduled(tokio::time::Instant::now() + delay);
+            *self = Self::Scheduled(Instant::now() + delay);
         }
     }
 
@@ -556,7 +565,7 @@ impl Retry {
     }
 
     fn due(&self) -> bool {
-        matches!(self, Self::Scheduled(at) if tokio::time::Instant::now() >= *at)
+        matches!(self, Self::Scheduled(at) if Instant::now() >= *at)
     }
 
     fn apply_output(
@@ -642,8 +651,13 @@ pub(crate) async fn run(
             term.draw(next)?;
             painted_controls = Some((size, binding, ready, copy));
         }
-        tokio::select! {
-            incoming = async { events.as_mut().unwrap().next().await }, if events.is_some() => {
+        select! {
+            incoming = async {
+                match events.as_mut() {
+                    Some(events) => events.next().await,
+                    None => std::future::pending().await,
+                }
+            }.fuse() => {
                 let event = match incoming {
                     Ok(Some(event)) => wire::decode(event).ok(),
                     Err(error)
@@ -709,7 +723,12 @@ pub(crate) async fn run(
                     _ => {}
                 }
             }
-            refreshed = async { refresh_read.as_mut().unwrap().await }, if refresh_read.is_some() => {
+            refreshed = async {
+                match refresh_read.as_mut() {
+                    Some(fut) => fut.await,
+                    None => std::future::pending().await,
+                }
+            }.fuse() => {
                 refresh_read = None;
                 if let Ok((next, next_binding)) = refreshed
                     && !exited
@@ -734,7 +753,12 @@ pub(crate) async fn run(
                     info = next;
                 }
             }
-            refreshed = async { exit_read.as_mut().unwrap().await }, if exit_read.is_some() => {
+            refreshed = async {
+                match exit_read.as_mut() {
+                    Some(fut) => fut.await,
+                    None => std::future::pending().await,
+                }
+            }.fuse() => {
                 exit_read = None;
                 if let Ok((next, next_binding)) = refreshed
                     && next_binding.generation == binding.generation
@@ -743,7 +767,12 @@ pub(crate) async fn run(
                     info = next;
                 }
             }
-            opened = async { connecting.as_mut().unwrap().await }, if connecting.is_some() => {
+            opened = async {
+                match connecting.as_mut() {
+                    Some(fut) => fut.await,
+                    None => std::future::pending().await,
+                }
+            }.fuse() => {
                 connecting = None;
                 let (next, label) = connection_result(opened);
                 socket = next;
@@ -752,7 +781,12 @@ pub(crate) async fn run(
                     retry.schedule(Duration::from_secs(1));
                 }
             }
-            event=async {socket.as_mut().unwrap().next().await}, if socket.is_some()=>{
+            event = async {
+                match socket.as_mut() {
+                    Some(socket) => socket.next().await,
+                    None => std::future::pending().await,
+                }
+            }.fuse() => {
                 let result=match event {
                     Ok(bytes)=>retry.apply_output(&mut replay, &mut emulator, &bytes),
                     Err(_)=>{retry.schedule(Duration::from_secs(1));Err(io::Error::other("Unable to connect to terminal"))},
@@ -768,7 +802,7 @@ pub(crate) async fn run(
                 else if replay.ended() {status="Terminal ended".into();socket=None;}
                 else if replay.synchronized() && !exited {status="Synchronized".into();}
             }
-            event=term.event(ticks)=>{
+            event = term.event(ticks).fuse() => {
                 let event=event?;
                 let size=term.size()?;
                 if painted_controls.is_some_and(|(painted_size, _, _, _)| painted_size != size) {
@@ -925,12 +959,36 @@ mod tests {
         );
     }
 
-    #[tokio::test]
+    #[compio::test]
     async fn inspector_reports_a_rejected_socket_upgrade_without_ticket_details() {
-        use tokio::{
-            io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+        use compio::{
+            io::{AsyncBufRead, AsyncWriteExt, BufReader},
             net::TcpListener,
         };
+
+        async fn read_line<R: AsyncBufRead>(reader: &mut R, out: &mut String) -> io::Result<usize> {
+            let mut buf = Vec::new();
+            loop {
+                let available = reader.fill_buf().await?;
+                if available.is_empty() {
+                    break;
+                }
+                let (done, used) = match available.iter().position(|&b| b == b'\n') {
+                    Some(pos) => (true, pos + 1),
+                    None => (false, available.len()),
+                };
+                buf.extend_from_slice(&available[..used]);
+                reader.consume(used);
+                if done {
+                    break;
+                }
+            }
+            let n = buf.len();
+            let text = String::from_utf8(buf)
+                .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+            out.push_str(&text);
+            Ok(n)
+        }
 
         let location = Location {
             directory: "/synthetic".into(),
@@ -963,7 +1021,7 @@ mod tests {
             let (stream, _) = endpoint.accept().await.unwrap();
             let mut stream = BufReader::new(stream);
             let mut request = String::new();
-            stream.read_line(&mut request).await.unwrap();
+            read_line(&mut stream, &mut request).await.unwrap();
             let path = request
                 .strip_prefix("GET ")
                 .and_then(|line| line.strip_suffix(" HTTP/1.1\r\n"))
@@ -981,21 +1039,21 @@ mod tests {
             assert_eq!(query["ticket"], ticket);
             loop {
                 let mut line = String::new();
-                assert_ne!(stream.read_line(&mut line).await.unwrap(), 0);
+                assert_ne!(read_line(&mut stream, &mut line).await.unwrap(), 0);
                 if line == "\r\n" {
                     break;
                 }
             }
             stream
-                .get_mut()
                 .write_all(
                     b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
                 )
                 .await
+                .0
                 .unwrap();
         };
-        let (result, ()) = tokio::time::timeout(Duration::from_secs(5), async {
-            tokio::join!(
+        let (result, ()) = compio::time::timeout(Duration::from_secs(5), async {
+            futures_util::join!(
                 target.connect(&origin, &response, binding, 12),
                 reject_upgrade
             )

@@ -57,7 +57,7 @@ fn response_server(response: String) -> (String, thread::JoinHandle<String>) {
     (url, task)
 }
 
-#[tokio::test]
+#[compio::test]
 async fn fetches_an_http_url_with_permissions_and_format_headers() {
     let fixture = ToolFixture::new();
     let (url, server) = response_server(
@@ -124,25 +124,27 @@ fn html_conversions_drop_active_content_and_preserve_supported_markdown() {
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn authorizes_each_redirect_before_contacting_its_destination() {
     let fixture = ToolFixture::new();
-    let destination_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let destination_listener = compio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let destination = format!("http://{}", destination_listener.local_addr().unwrap());
-    let destination_server = tokio::spawn(async move {
-        match tokio::time::timeout(
+    let destination_server = ycoding_core::exec::spawn_local(async move {
+        match ycoding_core::exec::timeout(
             std::time::Duration::from_secs(1),
             destination_listener.accept(),
         )
         .await
         {
             Ok(Ok((mut socket, _))) => {
-                use tokio::io::AsyncWriteExt;
+                use compio::io::AsyncWriteExt;
                 socket
                     .write_all(
-                        b"HTTP/1.1 200 OK\r\nContent-Length: 7\r\nConnection: close\r\n\r\nprivate",
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 7\r\nConnection: close\r\n\r\nprivate"
+                            .as_slice(),
                     )
                     .await
+                    .0
                     .unwrap();
                 true
             }

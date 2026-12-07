@@ -1,3 +1,5 @@
+use crate::exec::TaskHandle;
+use maitake_sync::Mutex;
 use std::{
     ffi::OsString,
     future::Future,
@@ -5,7 +7,6 @@ use std::{
     pin::Pin,
     sync::Arc,
 };
-use tokio::{sync::Mutex, task::JoinHandle};
 
 pub const VERSION: &str = "15.1.0";
 
@@ -59,16 +60,24 @@ pub trait Download: Send + Sync {
     ) -> Pin<Box<dyn Future<Output = Result<Vec<u8>, Error>> + Send + 'a>>;
 }
 
-pub struct HttpDownload(reqwest::Client);
+pub struct HttpDownload;
 impl HttpDownload {
     pub fn new() -> Result<Self, Error> {
-        reqwest::Client::builder()
-            .https_only(true)
-            .retry(reqwest::retry::never())
-            .build()
-            .map(Self)
-            .map_err(|e| error(e.to_string()))
+        build_http_client()?;
+        Ok(Self)
     }
+}
+fn build_http_client() -> Result<cyper::Client, Error> {
+    crate::exec::http_client_builder()
+        .redirect(cyper::redirect::Policy::custom(|attempt| {
+            if attempt.url().scheme() != "https" {
+                attempt.error("HTTPS only")
+            } else {
+                cyper::redirect::Policy::default().redirect(attempt)
+            }
+        }))
+        .build()
+        .map_err(|e| error(e.to_string()))
 }
 impl Download for HttpDownload {
     fn get<'a>(
@@ -76,9 +85,14 @@ impl Download for HttpDownload {
         url: &'a str,
     ) -> Pin<Box<dyn Future<Output = Result<Vec<u8>, Error>> + Send + 'a>> {
         Box::pin(async move {
-            let response = self
-                .0
+            let parsed = url::Url::parse(url).map_err(|e| error(e.to_string()))?;
+            if parsed.scheme() != "https" {
+                return Err(error(format!("HTTPS only: {url}")));
+            }
+            let client = build_http_client()?;
+            let response = client
                 .get(url)
+                .map_err(|e| error(e.to_string()))?
                 .send()
                 .await
                 .map_err(|e| error(e.to_string()))?;
@@ -108,12 +122,12 @@ struct Acquisition {
 }
 #[derive(Default)]
 struct Cached {
-    task: Option<JoinHandle<Result<PathBuf, Error>>>,
+    task: Option<TaskHandle<Result<PathBuf, Error>>>,
     result: Option<Result<PathBuf, Error>>,
 }
 impl Drop for Cached {
     fn drop(&mut self) {
-        if let Some(task) = &self.task {
+        if let Some(task) = &mut self.task {
             task.abort();
         }
     }
@@ -157,7 +171,7 @@ impl Service {
         }
         let task = cached.task.get_or_insert_with(|| {
             let acquisition = self.acquisition.clone();
-            tokio::spawn(async move { acquisition.acquire().await })
+            crate::exec::spawn(async move { acquisition.acquire().await })
         });
         let result = task
             .await
@@ -182,7 +196,7 @@ impl Acquisition {
         }
         let config = Target::for_key(&self.platform_key)?;
         let url = config.url();
-        tokio::fs::create_dir_all(&self.bin)
+        crate::exec::fs::create_dir_all(&self.bin)
             .await
             .map_err(|e| error(e.to_string()))?;
         let bytes = self.download.get(&url).await?;
@@ -190,16 +204,16 @@ impl Acquisition {
             return Err(error(format!("failed to download ripgrep from {url}")));
         }
         let archive = self.bin.join(config.filename());
-        tokio::fs::write(&archive, bytes)
+        crate::exec::fs::write(&archive, bytes)
             .await
             .map_err(|e| error(e.to_string()))?;
         let bin = self.bin.clone();
         let source = archive.clone();
         let destination = target.clone();
-        tokio::task::spawn_blocking(move || extract(&bin, &source, config, &destination, name))
+        crate::exec::spawn_blocking(move || extract(&bin, &source, config, &destination, name))
             .await
             .map_err(|e| error(e.to_string()))??;
-        let _ = tokio::fs::remove_file(archive).await;
+        let _ = crate::exec::fs::remove_file(archive).await;
         Ok(target)
     }
 }

@@ -12,11 +12,11 @@ use crate::{
     session::{autonomy, review},
     tools::code_mode::Cancellation,
 };
+use futures_channel::oneshot;
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::{Arc, Mutex, OnceLock},
 };
-use tokio::sync::oneshot;
 use ycoding_schema::{
     DomainDecode, LosslessString, ObjectEncoder, question, session_id::SessionId, session_review,
 };
@@ -361,7 +361,7 @@ impl Questions {
             let service = self.clone();
             let id = request.id.clone();
             let req = request;
-            tokio::spawn(async move {
+            crate::exec::spawn(async move {
                 let invocation_key = format!(
                     "question:{}",
                     id_text(&req.id).to_utf8().unwrap_or_default()
@@ -374,7 +374,7 @@ impl Questions {
                     &invocation_key,
                 )
                 .await;
-                if cancel_task.is_cancelled() || sender.is_closed() {
+                if cancel_task.is_cancelled() || sender.is_canceled() {
                     return;
                 }
                 let fresh_autonomy = service
@@ -417,7 +417,7 @@ impl Questions {
                             let _ = sender.send(outcome);
                             return;
                         }
-                        if cancel_task.is_cancelled() || sender.is_closed() {
+                        if cancel_task.is_cancelled() || sender.is_canceled() {
                             return;
                         }
                         if let Err(error) = service.register_with(req, sender, None, true) {
@@ -425,7 +425,8 @@ impl Questions {
                         }
                     }
                 }
-            });
+            })
+            .detach();
             let cancel_service = self.clone();
             return Ok(Admission::Pending(Wait::new(receiver, move || {
                 cancellation.cancel();
@@ -445,9 +446,10 @@ impl Questions {
             };
             let (sender, receiver) = oneshot::channel();
             let publish = self.0.publish.clone();
-            tokio::spawn(async move {
+            crate::exec::spawn(async move {
                 let _ = sender.send(defer(&publish, &reviews, &request, reason, false).await);
-            });
+            })
+            .detach();
             return Ok(Admission::Pending(Wait::new(receiver, || {})));
         }
         let (sender, receiver) = oneshot::channel();

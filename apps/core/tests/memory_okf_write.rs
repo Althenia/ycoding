@@ -102,7 +102,7 @@ fn reason(error: Error) -> String {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn template_generated_concept_carries_empty_verified_and_lifecycle_stamp() {
     let f = Fixture::new();
     let template = templates::by_kind("fact").unwrap();
@@ -125,7 +125,7 @@ async fn template_generated_concept_carries_empty_verified_and_lifecycle_stamp()
     assert!(!concept.summary.meta.sources.is_empty());
 }
 
-#[tokio::test]
+#[compio::test]
 async fn new_write_is_refused_without_a_body() {
     let f = Fixture::new();
     let content = complete("Pin the image.").replace(
@@ -137,7 +137,7 @@ async fn new_write_is_refused_without_a_body() {
     assert!(f.store.read(Scope::Repository, "build/body").is_err());
 }
 
-#[tokio::test]
+#[compio::test]
 async fn new_write_is_refused_without_provenance() {
     let f = Fixture::new();
     let content = complete("Pin the image.").replace(
@@ -152,7 +152,7 @@ async fn new_write_is_refused_without_provenance() {
     assert!(message.contains("source"), "{message}");
 }
 
-#[tokio::test]
+#[compio::test]
 async fn new_write_is_refused_without_an_explicit_verified_state() {
     let f = Fixture::new();
     let content = complete("Pin the image.").replace("verified: []\n", "");
@@ -160,7 +160,7 @@ async fn new_write_is_refused_without_an_explicit_verified_state() {
     assert!(message.contains("verified"), "{message}");
 }
 
-#[tokio::test]
+#[compio::test]
 async fn new_write_is_refused_without_tags() {
     let f = Fixture::new();
     for tags in ["", "tags: []\n"] {
@@ -170,7 +170,7 @@ async fn new_write_is_refused_without_tags() {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn rendered_experience_carries_verified_and_derived_trust() {
     let f = Fixture::new();
     let experience = Experience {
@@ -214,7 +214,7 @@ async fn reviewed(f: &Fixture, id: &str, body: &str) -> (String, String) {
     f.read(id)
 }
 
-#[tokio::test]
+#[compio::test]
 async fn formatting_only_repair_keeps_generated_byte_for_byte() {
     let f = Fixture::new();
     let (before, digest) = reviewed(&f, "build/format", "Pin the image.").await;
@@ -232,7 +232,7 @@ async fn formatting_only_repair_keeps_generated_byte_for_byte() {
     assert_eq!(line(&after, "verified"), line(&before, "verified"));
 }
 
-#[tokio::test]
+#[compio::test]
 async fn link_only_repair_keeps_generated_byte_for_byte() {
     let f = Fixture::new();
     let (before, digest) = reviewed(
@@ -253,7 +253,7 @@ async fn link_only_repair_keeps_generated_byte_for_byte() {
     assert_eq!(line(&after, "verified"), line(&before, "verified"));
 }
 
-#[tokio::test]
+#[compio::test]
 async fn content_edit_refreshes_generated_and_keeps_earlier_verified_entries() {
     let f = Fixture::new();
     let (before, digest) = reviewed(&f, "build/content", "Pin the image.").await;
@@ -286,7 +286,7 @@ async fn content_edit_refreshes_generated_and_keeps_earlier_verified_entries() {
     assert_eq!(line(&after, "verified"), line(&before, "verified"));
 }
 
-#[tokio::test]
+#[compio::test]
 async fn external_type_only_concept_still_loads_and_is_flagged() {
     let f = Fixture::new();
     let root = f.store.status(Scope::Repository).unwrap().root;
@@ -303,7 +303,7 @@ async fn external_type_only_concept_still_loads_and_is_flagged() {
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn plain_write_still_accepts_a_type_only_concept() {
     let f = Fixture::new();
     f.store
@@ -319,7 +319,7 @@ async fn plain_write_still_accepts_a_type_only_concept() {
     assert!(f.store.read(Scope::Repository, "plain").is_ok());
 }
 
-#[tokio::test]
+#[compio::test]
 async fn meaningful_managed_edit_of_a_type_only_concept_is_refused() {
     let f = Fixture::new();
     f.store
@@ -356,12 +356,12 @@ async fn refused_citation(body: &str, expected: &str) {
     assert!(f.store.read(Scope::Repository, "build/cite").is_err());
 }
 
-#[tokio::test]
+#[compio::test]
 async fn declared_source_that_no_claim_cites_is_refused_by_id() {
     refused_citation("Pin the image.\n", "source s1 is never cited").await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn footnote_without_a_declared_source_is_refused_by_id() {
     refused_citation(
         "Pin the image.[^s1] Use digests.[^ghost]\n\n[^s1]: Build guide\n",
@@ -370,7 +370,7 @@ async fn footnote_without_a_declared_source_is_refused_by_id() {
     .await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn footnote_definition_line_alone_does_not_cite_a_source() {
     refused_citation(
         "Pin the image.\n\n[^s1]: Build guide\n",
@@ -379,7 +379,7 @@ async fn footnote_definition_line_alone_does_not_cite_a_source() {
     .await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn escaped_footnote_token_does_not_cite_a_source() {
     refused_citation(
         "Pin the image.\\[^s1]\n\n[^s1]: Build guide\n",
@@ -388,7 +388,7 @@ async fn escaped_footnote_token_does_not_cite_a_source() {
     .await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn inline_code_footnote_token_does_not_cite_a_source() {
     refused_citation(
         "Pin the image with the `[^s1]` syntax.\n\n[^s1]: Build guide\n",
@@ -397,7 +397,7 @@ async fn inline_code_footnote_token_does_not_cite_a_source() {
     .await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn fenced_block_footnote_token_does_not_cite_a_source() {
     refused_citation(
         "Pin the image.\n\n```\nclaim[^s1]\n```\n\n[^s1]: Build guide\n",
@@ -406,7 +406,7 @@ async fn fenced_block_footnote_token_does_not_cite_a_source() {
     .await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn bare_footnote_token_without_a_prose_claim_does_not_cite_a_source() {
     refused_citation(
         "Pin the image.\n\n[^s1]\n\n[^s1]: Build guide\n",
@@ -415,7 +415,7 @@ async fn bare_footnote_token_without_a_prose_claim_does_not_cite_a_source() {
     .await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn every_source_cited_by_a_prose_claim_is_accepted() {
     let f = Fixture::new();
     f.write(
@@ -429,7 +429,7 @@ async fn every_source_cited_by_a_prose_claim_is_accepted() {
     .unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn unchanged_rewrite_omitting_reviewed_verification_keeps_the_digest() {
     let f = Fixture::new();
     let (before, digest) = reviewed(&f, "build/unchanged", "Pin the image.").await;
@@ -454,7 +454,7 @@ async fn unchanged_rewrite_omitting_reviewed_verification_keeps_the_digest() {
     assert_eq!(f.read("build/unchanged").0, before);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn unchanged_rewrite_omitting_an_empty_verified_list_keeps_the_digest() {
     let f = Fixture::new();
     let digest = f

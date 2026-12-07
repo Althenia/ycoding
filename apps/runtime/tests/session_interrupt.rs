@@ -1,12 +1,14 @@
 mod support;
 
+use futures_util::FutureExt;
+use maitake_sync::WaitQueue;
 use prost::Message;
 use std::{
     ops::Bound,
     sync::{Arc, OnceLock},
 };
 use support::{CATALOG, Client, WAIT, record, session_scope, start, success, text};
-use tokio::{sync::Notify, time::timeout};
+use ycoding_core::exec::timeout;
 use ycoding_core::{
     coordination,
     event_feed::Feed,
@@ -41,19 +43,19 @@ const MEMBER: &str = "ses_interrupt_member";
 
 #[derive(Default)]
 struct HeldRunner {
-    original: Arc<Notify>,
-    settling: Arc<Notify>,
-    release: Arc<Notify>,
-    successor: Arc<Notify>,
+    original: Arc<WaitQueue>,
+    settling: Arc<WaitQueue>,
+    release: Arc<WaitQueue>,
+    successor: Arc<WaitQueue>,
 }
 
 impl Runner for HeldRunner {
     fn drain(&self, mut request: DrainRequest) -> RunFuture {
         assert_eq!(request.session_id.as_lossless().as_str(), Some(TARGET));
         if request.force {
-            self.original.notify_one();
+            self.original.wake();
         } else {
-            self.successor.notify_one();
+            self.successor.wake();
         }
         Box::pin(async move { Err(Error::Interrupted(request.cancellation.cancelled().await)) })
     }
@@ -63,8 +65,8 @@ impl Runner for HeldRunner {
         let release = self.release.clone();
         Box::pin(async move {
             if matches!(outcome, Err(Error::Interrupted(InterruptReason::User))) {
-                settling.notify_one();
-                release.notified().await;
+                settling.wake();
+                let _ = release.wait().await;
             }
             Ok(())
         })
@@ -199,7 +201,7 @@ fn interrupt(id: &str) -> Vec<u8> {
     .encode_to_vec()
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn interrupt_replies_after_durable_settlement_without_waiting_for_the_successor() {
     let fixture = Fixture::get();
     let execution = fixture.core.execution;
@@ -207,8 +209,9 @@ async fn interrupt_replies_after_durable_settlement_without_waiting_for_the_succ
     let server = fixture.server().await;
     let mut client = Client::open(server.address(), &[]).await.unwrap();
     execution.request_resume(&id).await.unwrap();
-    timeout(WAIT, fixture.runner.original.notified())
+    timeout(WAIT, fixture.runner.original.wait())
         .await
+        .unwrap()
         .unwrap();
 
     let request = client
@@ -218,13 +221,16 @@ async fn interrupt_replies_after_durable_settlement_without_waiting_for_the_succ
             interrupt(TARGET),
         )
         .await;
-    let mut reply = std::pin::pin!(async move {
-        let reply = client.settle(&request).await;
-        let durable = fixture.execution_events(TARGET, "session.execution.interrupted.1");
-        (reply, durable)
-    });
+    let mut reply = std::pin::pin!(
+        async move {
+            let reply = client.settle(&request).await;
+            let durable = fixture.execution_events(TARGET, "session.execution.interrupted.1");
+            (reply, durable)
+        }
+        .fuse()
+    );
     let prepare_successor = async {
-        fixture.runner.settling.notified().await;
+        let _ = fixture.runner.settling.wait().await;
         fixture
             .core
             .sessions
@@ -245,19 +251,18 @@ async fn interrupt_replies_after_durable_settlement_without_waiting_for_the_succ
             .unwrap();
         execution.wake(&id).unwrap();
     };
-    tokio::select! {
-        biased;
+    futures_util::select_biased! {
         _ = &mut reply => panic!("interrupt replied before settlement"),
-        result = timeout(WAIT, prepare_successor) => result.expect("interrupt did not settle with a queued successor"),
+        result = timeout(WAIT, prepare_successor).fuse() => result.expect("interrupt did not settle with a queued successor"),
     }
-    fixture.runner.release.notify_one();
-    let (started, received) = tokio::join!(
-        timeout(WAIT, fixture.runner.successor.notified()),
+    fixture.runner.release.wake();
+    let (started, received) = futures_util::join!(
+        timeout(WAIT, fixture.runner.successor.wait()),
         timeout(WAIT, &mut reply),
     );
-    started.expect("successor did not start");
+    started.expect("successor did not start").unwrap();
     assert!(execution.active().contains(&id));
-    fixture.runner.release.notify_one();
+    fixture.runner.release.wake();
     execution.interrupt(&id).await.unwrap();
     if received.is_err() {
         let _: v5::SessionInterruptResult = success(timeout(WAIT, reply).await.unwrap().0);
@@ -276,7 +281,7 @@ async fn interrupt_replies_after_durable_settlement_without_waiting_for_the_succ
     assert!(starts[0].seq < durable[0].seq && durable[0].seq < starts[1].seq);
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn interrupting_an_idle_project_master_persists_the_pause_before_replying() {
     let fixture = Fixture::get();
     let id = session::Id::new(MASTER).unwrap();

@@ -62,7 +62,7 @@ impl Drop for Fixture {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn documented_acp_authentication_error_is_reported_as_sign_in_required() {
     let fixture = Fixture::session_error(-32000, "Authentication required");
     assert_eq!(
@@ -71,7 +71,7 @@ async fn documented_acp_authentication_error_is_reported_as_sign_in_required() {
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn other_acp_errors_remain_protocol_failures() {
     let fixture = Fixture::session_error(-32603, "synthetic error");
     assert_eq!(
@@ -80,7 +80,7 @@ async fn other_acp_errors_remain_protocol_failures() {
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn selected_connection_observes_only_confirmed_catalog_options() {
     let script = include_str!("fixtures/antigravity/acp.sh");
     assert!(script.contains(SETTINGS_PATTERN));
@@ -155,7 +155,7 @@ async fn selected_connection_observes_only_confirmed_catalog_options() {
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn unconfirmed_model_and_zero_capacity_are_not_observations() {
     let selected = model::Ref::decode(
         &parse_json(r#"{"providerID":"antigravity","id":"gemini-4-neon","variant":"low"}"#)
@@ -181,7 +181,7 @@ async fn unconfirmed_model_and_zero_capacity_are_not_observations() {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn primary_auth_error_is_not_masked_when_agent_exits_immediately() {
     let fixture = include_str!("fixtures/antigravity/acp.sh");
     let response = r#"    printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32000,"message":"Authentication required"}}\n' "$id"; exit 1 ;;"#;
@@ -201,7 +201,7 @@ async fn primary_auth_error_is_not_masked_when_agent_exits_immediately() {
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn agy_usage_update_ordering_and_unknown_updates_are_handled() {
     let fixture = Fixture::new(
         r#"#!/bin/sh
@@ -281,7 +281,7 @@ done
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn catalog_source_populates_verified_context_capacities_for_all_models() {
     use ycoding_core::tools::builtin::antigravity::CatalogSource;
 

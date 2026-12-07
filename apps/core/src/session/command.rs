@@ -269,7 +269,7 @@ pub(crate) async fn evaluate(
     let mut output = Vec::new();
     let mut start = 0;
     for batch in matches.chunks(2) {
-        let mut tasks = tokio::task::JoinSet::new();
+        let mut tasks = crate::exec::JoinSet::new();
         for (offset, matched) in batch.iter().enumerate() {
             let source = String::from_utf16(matched.captures[1].as_ref().expect("capture"))
                 .map_err(|_| "Shell interpolation is not valid Unicode")?;

@@ -1,5 +1,18 @@
 use super::{KillOptions, KillSignal};
-use std::{future::Future, io, pin::Pin, process::ExitStatus, sync::Arc, time::Duration};
+use futures_channel::oneshot;
+#[cfg(unix)]
+use std::time::Instant;
+use std::{
+    future::Future,
+    io,
+    pin::Pin,
+    process::ExitStatus,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
 
 #[cfg(unix)]
 const TERMINATE_GRACE: Duration = Duration::from_secs(3);
@@ -161,16 +174,16 @@ impl Group {
     }
 
     async fn gone(&mut self, within: Duration) -> io::Result<bool> {
-        let deadline = tokio::time::Instant::now() + within;
+        let deadline = Instant::now() + within;
         loop {
             if self.members().await?.is_empty() {
                 return Ok(true);
             }
-            let now = tokio::time::Instant::now();
+            let now = Instant::now();
             if now >= deadline {
                 return Ok(false);
             }
-            tokio::time::sleep(MEMBERSHIP_POLL.min(deadline - now)).await;
+            crate::exec::sleep(MEMBERSHIP_POLL.min(deadline - now)).await;
         }
     }
 
@@ -197,7 +210,7 @@ impl Group {
 
     pub(crate) async fn terminate(
         &mut self,
-        _child: &mut tokio::process::Child,
+        _child: &mut Owned,
         options: KillOptions,
     ) -> io::Result<Option<ExitStatus>> {
         self.stop(options).await.map(|()| None)
@@ -241,11 +254,16 @@ impl Group {
     }
 
     pub(crate) async fn stop(&mut self, _options: KillOptions) -> io::Result<()> {
-        let status = tokio::process::Command::new("taskkill")
-            .args(["/pid", &self.pid.to_string(), "/T", "/F"])
-            .creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW)
-            .status()
-            .await?;
+        let pid = self.pid;
+        let status = crate::exec::spawn_blocking(move || {
+            use std::os::windows::process::CommandExt;
+            std::process::Command::new("taskkill")
+                .args(["/pid", &pid.to_string(), "/T", "/F"])
+                .creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW)
+                .status()
+        })
+        .await
+        .map_err(io::Error::other)??;
         if status.success() {
             Ok(())
         } else {
@@ -257,7 +275,7 @@ impl Group {
 
     pub(crate) async fn terminate(
         &mut self,
-        child: &mut tokio::process::Child,
+        child: &mut Owned,
         options: KillOptions,
     ) -> io::Result<Option<ExitStatus>> {
         if let Some(status) = child.try_wait()? {
@@ -276,32 +294,111 @@ impl Group {
 }
 
 pub(crate) struct Owned {
-    child: tokio::process::Child,
+    pid: u32,
     grouped: bool,
     pub(crate) released: bool,
+    reaped: Arc<AtomicBool>,
+    status: Option<ExitStatus>,
+    waiter: Option<oneshot::Receiver<io::Result<ExitStatus>>>,
+    pub(crate) stdin: Option<compio::process::ChildStdin>,
+    pub(crate) stdout: Option<compio::process::ChildStdout>,
+    pub(crate) stderr: Option<compio::process::ChildStderr>,
 }
 
 impl Owned {
-    pub(crate) fn new(child: tokio::process::Child, grouped: bool) -> Self {
+    pub(crate) fn new(mut child: compio::process::Child, grouped: bool) -> Self {
+        let pid = child.id();
+        let stdin = child.stdin.take();
+        let stdout = child.stdout.take();
+        let stderr = child.stderr.take();
+        let reaped = Arc::new(AtomicBool::new(false));
+        let reaped_flag = reaped.clone();
+        let (tx, rx) = oneshot::channel();
+        crate::exec::spawn_local(async move {
+            let result = child.wait().await;
+            reaped_flag.store(true, Ordering::Release);
+            let _ = tx.send(result);
+        })
+        .detach();
         Self {
-            child,
+            pid,
             grouped,
             released: false,
+            reaped,
+            status: None,
+            waiter: Some(rx),
+            stdin,
+            stdout,
+            stderr,
         }
     }
-}
 
-impl std::ops::Deref for Owned {
-    type Target = tokio::process::Child;
-
-    fn deref(&self) -> &Self::Target {
-        &self.child
+    pub(crate) fn id(&self) -> Option<u32> {
+        (!self.reaped.load(Ordering::Acquire)).then_some(self.pid)
     }
-}
 
-impl std::ops::DerefMut for Owned {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.child
+    #[cfg(windows)]
+    pub(crate) fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
+        if let Some(status) = self.status {
+            return Ok(Some(status));
+        }
+        if let Some(waiter) = self.waiter.as_mut() {
+            match waiter.try_recv() {
+                Ok(Some(result)) => {
+                    self.waiter = None;
+                    let status = result?;
+                    self.status = Some(status);
+                    return Ok(Some(status));
+                }
+                Ok(None) => return Ok(None),
+                Err(_) => {
+                    self.waiter = None;
+                    return Err(io::Error::other("Child waiter cancelled"));
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    pub(crate) async fn wait(&mut self) -> io::Result<ExitStatus> {
+        if let Some(status) = self.status {
+            return Ok(status);
+        }
+        let waiter = self
+            .waiter
+            .as_mut()
+            .ok_or_else(|| io::Error::other("Child already waited"))?;
+        let result = waiter
+            .await
+            .map_err(|_| io::Error::other("Child waiter cancelled"))?;
+        self.waiter = None;
+        let status = result?;
+        self.status = Some(status);
+        Ok(status)
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn start_kill(&mut self) -> io::Result<()> {
+        if self.reaped.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        use windows_sys::Win32::{
+            Foundation::CloseHandle,
+            System::Threading::{OpenProcess, PROCESS_TERMINATE, TerminateProcess},
+        };
+        let handle = unsafe { OpenProcess(PROCESS_TERMINATE, 0, self.pid) };
+        if handle.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        let ok = unsafe { TerminateProcess(handle, 1) };
+        let error = (ok == 0).then(io::Error::last_os_error);
+        unsafe {
+            CloseHandle(handle);
+        }
+        match error {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
     }
 }
 
@@ -310,7 +407,7 @@ impl Drop for Owned {
         if self.released {
             return;
         }
-        let Some(pid) = self.child.id() else {
+        let Some(pid) = self.id() else {
             return;
         };
         #[cfg(unix)]
@@ -323,39 +420,58 @@ impl Drop for Owned {
         #[cfg(windows)]
         {
             let _ = (pid, self.grouped);
-            let _ = self.child.start_kill();
+            let _ = self.start_kill();
         }
     }
 }
 
 #[cfg(unix)]
 async fn snapshot() -> io::Result<String> {
-    use tokio::io::AsyncReadExt;
-    let mut child = tokio::process::Command::new("ps")
-        .args(["-axo", "pid=,pgid=,rss=,stat=,lstart="])
-        .env("LC_ALL", "C")
-        .env("TZ", "UTC")
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null())
-        .kill_on_drop(true)
-        .spawn()?;
-    let mut bytes = Vec::new();
-    child
-        .stdout
-        .take()
-        .ok_or_else(|| io::Error::other("Missing ps output"))?
-        .take(4 * 1024 * 1024 + 1)
-        .read_to_end(&mut bytes)
-        .await?;
-    if bytes.len() > 4 * 1024 * 1024 {
-        child.kill().await?;
-        return Err(io::Error::other("Process listing exceeded its byte limit"));
-    }
-    if !child.wait().await?.success() {
-        return Err(io::Error::other("Process listing failed"));
-    }
-    Ok(String::from_utf8_lossy(&bytes).into_owned())
+    crate::exec::spawn_local(async move {
+        use compio::io::AsyncReadExt;
+        let mut cmd = compio::process::Command::new("ps");
+        cmd.args(["-axo", "pid=,pgid=,rss=,stat=,lstart="])
+            .env("LC_ALL", "C")
+            .env("TZ", "UTC");
+        let _ = cmd.stdin(std::process::Stdio::null());
+        let _ = cmd.stdout(std::process::Stdio::piped());
+        let _ = cmd.stderr(std::process::Stdio::null());
+        let mut child = cmd.spawn()?;
+        struct KillOnDrop(Option<u32>);
+        impl Drop for KillOnDrop {
+            fn drop(&mut self) {
+                if let Some(pid) = self.0.take() {
+                    unsafe {
+                        libc::kill(pid as i32, libc::SIGKILL);
+                    }
+                }
+            }
+        }
+        let mut guard = KillOnDrop(Some(child.id()));
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| io::Error::other("Missing ps output"))?;
+        let compio::BufResult(res, bytes) = stdout
+            .take(4 * 1024 * 1024 + 1)
+            .read_to_end(Vec::new())
+            .await;
+        res?;
+        if bytes.len() > 4 * 1024 * 1024 {
+            let _ = child.kill();
+            let _ = child.wait().await;
+            guard.0 = None;
+            return Err(io::Error::other("Process listing exceeded its byte limit"));
+        }
+        let status = child.wait().await?;
+        guard.0 = None;
+        if !status.success() {
+            return Err(io::Error::other("Process listing failed"));
+        }
+        Ok(String::from_utf8_lossy(&bytes).into_owned())
+    })
+    .await
+    .map_err(io::Error::other)?
 }
 
 pub async fn identity(pid: u32) -> io::Result<Option<String>> {
@@ -447,19 +563,17 @@ mod windows_tests {
     use crate::platform::process::KillOptions;
     use std::{process::Stdio, sync::Arc};
 
-    #[tokio::test]
+    #[compio::test]
     async fn terminating_an_already_reaped_child_never_signals_the_stored_pid() {
-        let mut exited = tokio::process::Command::new("cmd")
-            .args(["/C", "exit", "0"])
-            .spawn()
-            .unwrap();
+        use super::Owned;
+        let mut exited_cmd = compio::process::Command::new("cmd");
+        exited_cmd.args(["/C", "exit", "0"]);
+        let mut exited = Owned::new(exited_cmd.spawn().unwrap(), false);
         exited.wait().await.unwrap();
-        let mut decoy = tokio::process::Command::new("ping")
-            .args(["-n", "60", "127.0.0.1"])
-            .stdout(Stdio::null())
-            .kill_on_drop(true)
-            .spawn()
-            .unwrap();
+        let mut decoy_cmd = compio::process::Command::new("ping");
+        decoy_cmd.args(["-n", "60", "127.0.0.1"]);
+        let _ = decoy_cmd.stdout(Stdio::null());
+        let mut decoy = Owned::new(decoy_cmd.spawn().unwrap(), false);
         let mut group = Group::new(
             Arc::new(NativeGroupSystem),
             decoy.id().expect("decoy is live"),

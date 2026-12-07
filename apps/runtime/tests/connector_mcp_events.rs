@@ -269,7 +269,7 @@ fn subscribe(fixture: &Fixture) -> String {
     )
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn events_discovery_is_healthy_backend_and_trusted_context_gated_without_changing_tools() {
     let fixture = Fixture::new().await;
     let authority = Arc::new(Authority::default());
@@ -296,7 +296,7 @@ async fn events_discovery_is_healthy_backend_and_trusted_context_gated_without_c
     );
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn a_stale_epoch_or_foreign_device_context_hides_events_and_reaches_no_backend() {
     for (epoch, device) in [("epoch_stale", "device-a"), ("epoch_synthetic", "device-b")] {
         let fixture = Fixture::new().await;
@@ -338,7 +338,7 @@ async fn a_stale_epoch_or_foreign_device_context_hides_events_and_reaches_no_bac
     }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn subscribe_and_unsubscribe_preserve_trusted_outer_context_and_never_accept_body_authority()
 {
     let fixture = Fixture::new().await;
@@ -397,7 +397,7 @@ async fn subscribe_and_unsubscribe_preserve_trusted_outer_context_and_never_acce
     assert_eq!(authority.contexts.lock().unwrap().len(), 2);
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn callback_and_authority_failures_map_to_bounded_protocol_errors_without_secret_echo() {
     for denied in [false, true] {
         let fixture = Fixture::new().await;
@@ -424,7 +424,7 @@ async fn callback_and_authority_failures_map_to_bounded_protocol_errors_without_
     }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn lease_loss_blocks_extension_results_and_a_new_lease_keeps_the_same_backend_rows() {
     let fixture = Fixture::new().await;
     let authority = Arc::new(Authority::default());
@@ -475,7 +475,7 @@ async fn lease_loss_blocks_extension_results_and_a_new_lease_keeps_the_same_back
     assert_eq!(post(&context, "events/list", "{}").await.status, 503);
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn generic_authorization_does_not_require_an_events_service_or_a_signing_key() {
     let fixture = Fixture::new().await;
     let authority = Arc::new(Authority::default());

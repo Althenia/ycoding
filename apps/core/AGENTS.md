@@ -14,6 +14,7 @@ It does not own wire shapes (`apps/schema`, `protocol/ycoding/v5`), storage engi
 
 | Path | Responsibility |
 | --- | --- |
+| `src/exec.rs` | Thread-per-core `CorePool` (`compio::runtime::Runtime` per core), FNV-1a Session-ID core pinning (`spawn_pinned`), `spawn_blocking`, and thread-local per-core `cyper` `HttpClient`. |
 | `src/session` | Admission, run coordinator, runner, autonomy, orchestration, history, compaction ([guide](./src/session/AGENTS.md)). |
 | `src/tools` | Registry, built-in tools, Code Mode, policy services ([guide](./src/tools/AGENTS.md)). |
 | `src/process` | Guardrail classification and review ([guide](./src/process/AGENTS.md)). |
@@ -22,14 +23,16 @@ It does not own wire shapes (`apps/schema`, `protocol/ycoding/v5`), storage engi
 | `src/extension` | Process-extension host and plugins ([guide](./src/extension/AGENTS.md)). |
 | `src/event_feed` | In-process event fan-out ([guide](./src/event_feed/AGENTS.md)). |
 | `src/dots`, `src/cca` | Native Dots host; CCA executor ([dots](./src/dots/AGENTS.md), [cca](./src/cca/AGENTS.md)). |
-| `src/resources`, `src/harness`, `src/instructions` | Configuration, catalogs, credentials, agents, skills, memory, Harness² (own guides). |
-| `src/mcp_events`, `meeting`, `model_incident`, `observability`, `telemetry`, `regexp`, `job.rs`, `remote.rs`, `usage_*.rs` | Supporting services. |
+| `src/resources`, `src/harness`, `src/instructions` | Configuration, catalogs, credentials, in-repo MCP client (`src/resources/mcp/{protocol.rs, session.rs, http.rs, stdio.rs, transport.rs, client.rs, oauth.rs}`), agents, skills, memory, Harness² (own guides). |
+| `src/mcp_events`, `meeting`, `model_incident`, `observability`, `telemetry`, `regexp`, `job.rs`, `remote.rs`, `usage_dashboard.rs`, `usage_view.rs` | Supporting services and prepared CQRS read views. |
 | `tests/` | One integration target per file; `*_support/` directories hold shared helpers. |
 | `build.rs` | Compiles `protocol/ycoding/extension/v6/extension.proto` with `prost-build` (honors `PROTOC`); links the clang runtime on macOS. |
 
 ## Rules
 
-- Workspace dependencies are `ycoding-ai`, `ycoding-jsonc`, `ycoding-schema` and `ycoding-store` only, and no Core source may name `apps/web/src` or `extensions/chrome`; `python3 script/rust-workspace-check.py` enforces both. `src/lib.rs` re-exports `ycoding_ai`, `ycoding_schema` and `ycoding_store` so the runtime names them through Core.
+- Workspace dependencies are `ycoding-ai`, `ycoding-crash`, `ycoding-jsonc`, `ycoding-schema` and `ycoding-store` only, and no Core source may name `apps/web/src` or `extensions/chrome`; `python3 script/rust-workspace-check.py` enforces workspace edges and rejects direct `tokio*`, `reqwest`, `rmcp`, `qmux`, `web-transport-moq`, `web-transport-trait`, and `moq-noq` dependencies. `src/lib.rs` re-exports `ycoding_ai`, `ycoding_crash`, `ycoding_schema` and `ycoding_store` so the runtime names them through Core.
+- Async execution runs on thread-per-core `compio` (`src/exec.rs::CorePool`), using FNV-1a Session-ID core pinning (`spawn_pinned`), `compio::runtime::spawn_blocking` for blocking SQLite, Tantivy, ONNX and synchronous store work, runtime-neutral sync primitives (`async-channel`, `futures-channel`, `see::sync`, `maitake-sync`, `async-broadcast`, `async-lock`), `cyper`/`cyper-axum` HTTP, and `compio-tls`.
+- Downstream consumers (`mcp_events`, `GoalDecisions`, `coordination`, subagent `notifier`) track durable positions or outboxes woken by `event_feed` or store commits so crashes lose no facts; edge read views (`usage_dashboard.rs`, `usage_view.rs`, `session/workspace_view.rs`) serve prepared staged data without read-time aggregation or write-on-read side effects.
 - One prompt loop lives in `src/session/runner`; prediction and prompt generation reuse it.
 - Every tool asks `LeafPolicy` (`src/tools/context/policy.rs`) before it acts: permission first, then the guardrail reservation.
 - A new durable event needs its Schema type and manifest entry, a projector arm and its read-model change together.

@@ -1,5 +1,7 @@
 use super::skills::encode_base64;
 use crate::resources::credential::{Info, Service};
+use async_lock::OnceCell;
+use compio::net::TcpListener;
 use ring::rand::{SecureRandom, SystemRandom};
 use serde_json::{Value, json};
 use std::{
@@ -9,7 +11,6 @@ use std::{
     sync::{Arc, LazyLock, Mutex, PoisonError},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
-use tokio::{net::TcpListener, sync::OnceCell};
 use url::Url;
 use ycoding_schema::{
     DomainEncode, LosslessString, credential,
@@ -197,17 +198,13 @@ impl Discovery {
     }
 }
 
-static HTTP: LazyLock<Result<reqwest::Client, ()>> = LazyLock::new(|| {
-    reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .connect_timeout(Duration::from_secs(10))
-        .timeout(Duration::from_secs(30))
-        .build()
-        .map_err(|_| ())
-});
+const HTTP_TIMEOUT: Duration = Duration::from_secs(30);
 
-fn http() -> Result<&'static reqwest::Client, Error> {
-    HTTP.as_ref().map_err(|_| Error::Discovery)
+static HTTP: LazyLock<crate::exec::HttpClient> =
+    LazyLock::new(crate::exec::HttpClient::no_redirect);
+
+fn http() -> Result<cyper::Client, Error> {
+    HTTP.client().map_err(|_| Error::Discovery)
 }
 
 fn options(config: &RemoteConfig) -> Result<Option<&OAuthConfig>, Error> {
@@ -237,7 +234,7 @@ async fn discover(config: &RemoteConfig, challenge: Option<&str>) -> Result<Disc
     if !["http", "https"].contains(&server_url.scheme()) {
         return Err(Error::InvalidConfiguration);
     }
-    let protected = protected_metadata(client, &server_url, challenge)
+    let protected = protected_metadata(&client, &server_url, challenge)
         .await
         .ok();
     let server = if let Some(issuer) = protected
@@ -285,12 +282,16 @@ async fn discover(config: &RemoteConfig, challenge: Option<&str>) -> Result<Disc
     };
     let mut metadata = None;
     for (path, oidc) in paths {
-        let response = client
+        let request = client
             .get(server.join(&path).map_err(|_| Error::Discovery)?)
+            .map_err(|_| Error::Discovery)?
             .header("MCP-Protocol-Version", "2025-11-25")
+            .map_err(|_| Error::Discovery)?
             .header("Accept", "application/json")
-            .send()
+            .map_err(|_| Error::Discovery)?;
+        let response = crate::exec::timeout(HTTP_TIMEOUT, request.send())
             .await
+            .map_err(|_| Error::Discovery)?
             .map_err(|_| Error::Discovery)?;
         if response.status().is_client_error() {
             continue;
@@ -298,10 +299,7 @@ async fn discover(config: &RemoteConfig, challenge: Option<&str>) -> Result<Disc
         if !response.status().is_success() {
             return Err(Error::Discovery);
         }
-        let value = response
-            .json::<Value>()
-            .await
-            .map_err(|_| Error::Discovery)?;
+        let value = response_json(response, || Error::Discovery).await?;
         super::validation::authorization(&value, oidc)?;
         metadata = Some(value);
         break;
@@ -346,7 +344,7 @@ async fn discover(config: &RemoteConfig, challenge: Option<&str>) -> Result<Disc
 }
 
 async fn protected_metadata(
-    client: &reqwest::Client,
+    client: &cyper::Client,
     server_url: &Url,
     challenge: Option<&str>,
 ) -> Result<Value, Error> {
@@ -359,29 +357,32 @@ async fn protected_metadata(
         .map_err(|_| Error::Discovery)?;
     metadata_url.set_query(server_url.query());
     let metadata_url = advertised.clone().unwrap_or(metadata_url);
-    let mut response = client
+    let request = client
         .get(metadata_url)
+        .map_err(|_| Error::Discovery)?
         .header("MCP-Protocol-Version", "2025-11-25")
-        .send()
+        .map_err(|_| Error::Discovery)?;
+    let mut response = crate::exec::timeout(HTTP_TIMEOUT, request.send())
         .await
+        .map_err(|_| Error::Discovery)?
         .map_err(|_| Error::Discovery)?;
     if advertised.is_none() && response.status().is_client_error() && !path.is_empty() {
-        response = client
+        let fallback = client
             .get(
                 server_url
                     .join("/.well-known/oauth-protected-resource")
                     .map_err(|_| Error::Discovery)?,
             )
+            .map_err(|_| Error::Discovery)?
             .header("MCP-Protocol-Version", "2025-11-25")
-            .send()
+            .map_err(|_| Error::Discovery)?;
+        response = crate::exec::timeout(HTTP_TIMEOUT, fallback.send())
             .await
+            .map_err(|_| Error::Discovery)?
             .map_err(|_| Error::Discovery)?;
     }
     if response.status().is_success() {
-        let value = response
-            .json::<Value>()
-            .await
-            .map_err(|_| Error::Discovery)?;
+        let value = response_json(response, || Error::Discovery).await?;
         super::validation::protected(&value)?;
         Ok(value)
     } else {
@@ -446,20 +447,20 @@ async fn register(discovery: &Discovery, redirect: &str) -> Result<Value, Error>
     if let Some(scope) = &discovery.scope {
         metadata["scope"] = json!(scope);
     }
-    let response = http()?
+    let request = http()?
         .post(endpoint(discovery, "registration_endpoint", "/register")?)
+        .map_err(|_| Error::Registration)?
         .header("Content-Type", "application/json")
-        .body(metadata.to_string())
-        .send()
+        .map_err(|_| Error::Registration)?
+        .body(metadata.to_string());
+    let response = crate::exec::timeout(HTTP_TIMEOUT, request.send())
         .await
+        .map_err(|_| Error::Registration)?
         .map_err(|_| Error::Registration)?;
     if !response.status().is_success() {
         return Err(Error::Registration);
     }
-    let client = response
-        .json::<Value>()
-        .await
-        .map_err(|_| Error::Registration)?;
+    let client = response_json(response, || Error::Registration).await?;
     let mut client = super::validation::client(client)?;
     client["issuer"] = json!(discovery.issuer());
     Ok(client)
@@ -544,6 +545,17 @@ fn prepare_token_request(
     Ok((endpoint, authorization, body))
 }
 
+async fn response_json<F: Fn() -> Error>(
+    response: cyper::Response,
+    error: F,
+) -> Result<Value, Error> {
+    let body = crate::exec::timeout(HTTP_TIMEOUT, response.bytes())
+        .await
+        .map_err(|_| error())?
+        .map_err(|_| error())?;
+    serde_json::from_slice(&body).map_err(|_| error())
+}
+
 async fn send_token_request(
     endpoint: Url,
     authorization: Option<String>,
@@ -552,21 +564,22 @@ async fn send_token_request(
 ) -> Result<Value, Error> {
     let mut request = http()?
         .post(endpoint)
+        .map_err(|_| Error::Rejected)?
         .header("Content-Type", "application/x-www-form-urlencoded")
-        .header("Accept", "application/json");
+        .map_err(|_| Error::Rejected)?
+        .header("Accept", "application/json")
+        .map_err(|_| Error::Rejected)?;
     if let Some(authorization) = authorization {
-        request = request.header("Authorization", authorization);
+        request = request
+            .header("Authorization", authorization)
+            .map_err(|_| Error::Rejected)?;
     }
-    let response = request
-        .body(body)
-        .send()
+    let response = crate::exec::timeout(HTTP_TIMEOUT, request.body(body).send())
         .await
+        .map_err(|_| Error::Rejected)?
         .map_err(|_| Error::Rejected)?;
     let status = response.status();
-    let mut value = response
-        .json::<Value>()
-        .await
-        .map_err(|_| Error::InvalidTokens)?;
+    let mut value = response_json(response, || Error::InvalidTokens).await?;
     if !status.is_success() {
         return Err(
             if ["invalid_grant", "invalid_client", "unauthorized_client"]
@@ -845,9 +858,12 @@ pub async fn authorize(name: &str, config: &RemoteConfig) -> Result<Attempt, Err
         .map(|port| port.get() as u16)
         .or_else(|| configured_redirect.as_ref().and_then(Url::port))
         .unwrap_or(0);
-    let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port))
-        .await
-        .map_err(|_| Error::Callback)?;
+    let listener = crate::exec::spawn_local(async move {
+        TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port)).await
+    })
+    .await
+    .map_err(|_| Error::Callback)?
+    .map_err(|_| Error::Callback)?;
     let redirect = match configured_redirect {
         Some(redirect) => redirect,
         None => Url::parse(&format!(
@@ -957,7 +973,7 @@ pub(crate) async fn renew(
         if refresh_token(&current)?.is_empty() {
             return Err(Error::NeedsAuth);
         }
-        match exchange_refresh(service, &current, config, challenge).await {
+        match Box::pin(exchange_refresh(service, &current, config, challenge)).await {
             Err(Error::IssuerMismatch) => return Err(Error::NeedsAuth),
             Err(Error::NeedsAuth) => {
                 let Some(latest) = service.get(current.id()).map_err(|_| Error::Storage)? else {
@@ -1020,7 +1036,7 @@ async fn exchange_refresh(
     else {
         return Err(Error::InvalidTokens);
     };
-    let discovery = discover(config, challenge).await?;
+    let discovery = Box::pin(discover(config, challenge)).await?;
     let metadata = current
         .metadata
         .as_ref()
@@ -1058,7 +1074,7 @@ async fn exchange_refresh(
             let redirect =
                 string(options(config)?.and_then(|options| options.redirect_uri.as_ref()))?
                     .unwrap_or_else(|| "http://127.0.0.1/callback".into());
-            register(&discovery, &redirect).await?
+            Box::pin(register(&discovery, &redirect)).await?
         }
     };
     client["issuer"] = json!(discovery.issuer());
@@ -1081,8 +1097,13 @@ async fn exchange_refresh(
     ]);
     let mut leader_info = None;
     let (tokens, is_leader) = shared_exchange(endpoint.as_str(), key, &current_refresh, async {
-        let mut tokens =
-            send_token_request(endpoint.clone(), authorization, body, discovery.issuer()).await?;
+        let mut tokens = Box::pin(send_token_request(
+            endpoint.clone(),
+            authorization,
+            body,
+            discovery.issuer(),
+        ))
+        .await?;
         if tokens.get("refresh_token").is_none() {
             tokens["refresh_token"] = json!(current_refresh.as_str());
         }
@@ -1167,28 +1188,30 @@ fn issuer_matches(recorded: &str, current: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    use tokio::{
-        io::{AsyncReadExt, AsyncWriteExt},
-        sync::Barrier,
+    use crate::exec::{TaskHandle, spawn, yield_now};
+    use async_lock::Barrier;
+    use compio::{
+        BufResult,
+        io::{AsyncRead, AsyncWriteExt},
     };
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use ycoding_schema::DomainDecode;
     use ycoding_store::{Catalog, Metadata, Options, Store, resources};
 
     #[derive(Clone)]
     struct TokenGate {
-        trigger: Arc<Mutex<Option<tokio::sync::oneshot::Sender<()>>>>,
-        release: Arc<Mutex<Option<tokio::sync::oneshot::Receiver<()>>>>,
+        trigger: Arc<Mutex<Option<futures_channel::oneshot::Sender<()>>>>,
+        release: Arc<Mutex<Option<futures_channel::oneshot::Receiver<()>>>>,
     }
 
     impl TokenGate {
         fn pair() -> (
             Self,
-            tokio::sync::oneshot::Receiver<()>,
-            tokio::sync::oneshot::Sender<()>,
+            futures_channel::oneshot::Receiver<()>,
+            futures_channel::oneshot::Sender<()>,
         ) {
-            let (trigger_tx, trigger_rx) = tokio::sync::oneshot::channel();
-            let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+            let (trigger_tx, trigger_rx) = futures_channel::oneshot::channel();
+            let (done_tx, done_rx) = futures_channel::oneshot::channel();
             (
                 Self {
                     trigger: Arc::new(Mutex::new(Some(trigger_tx))),
@@ -1203,7 +1226,7 @@ mod tests {
     struct MockOAuthServer {
         url: String,
         token_hits: Arc<AtomicUsize>,
-        task: tokio::task::JoinHandle<()>,
+        task: TaskHandle<()>,
     }
 
     impl MockOAuthServer {
@@ -1219,7 +1242,7 @@ mod tests {
             let token_hits = Arc::new(AtomicUsize::new(0));
             let hits = Arc::clone(&token_hits);
             let issuer = base.clone();
-            let task = tokio::spawn(async move {
+            let task = crate::exec::spawn_local(async move {
                 loop {
                     let Ok((mut stream, _)) = listener.accept().await else {
                         break;
@@ -1228,9 +1251,9 @@ mod tests {
                     let issuer = issuer.clone();
                     let token_gate = token_gate.clone();
                     let discovery_barrier = discovery_barrier.clone();
-                    tokio::spawn(async move {
-                        let mut buf = vec![0_u8; 16 * 1024];
-                        let n = stream.read(&mut buf).await.unwrap_or(0);
+                    crate::exec::spawn_local(async move {
+                        let BufResult(res, buf) = stream.read(Vec::with_capacity(16 * 1024)).await;
+                        let n = res.unwrap_or(0);
                         if n == 0 {
                             return;
                         }
@@ -1300,8 +1323,9 @@ mod tests {
                             "HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
                             payload.len()
                         );
-                        let _ = stream.write_all(response.as_bytes()).await;
-                    });
+                        let _ = stream.write_all(response.into_bytes()).await;
+                    })
+                    .detach();
                 }
             });
             Self {
@@ -1334,7 +1358,7 @@ mod tests {
         .unwrap()
     }
 
-    #[tokio::test]
+    #[compio::test]
     async fn concurrent_renew_bumps_account_generation_once_and_clears_exchanges() {
         let (gate, trigger_rx, done_tx) = TokenGate::pair();
         let server =
@@ -1368,7 +1392,7 @@ mod tests {
             .finish();
         let key = exchange_hash(&[&token_endpoint, "", &body]);
 
-        let release_task = tokio::spawn(async move {
+        let release_task = spawn(async move {
             trigger_rx.await.unwrap();
             loop {
                 let waiters = EXCHANGES
@@ -1380,12 +1404,12 @@ mod tests {
                 if waiters >= 2 {
                     break;
                 }
-                tokio::task::yield_now().await;
+                yield_now().await;
             }
             let _ = done_tx.send(());
         });
 
-        let (first, second) = tokio::join!(
+        let (first, second) = futures_util::join!(
             renew(&credentials, &info, &config, None),
             renew(&credentials, &info, &config, None),
         );
@@ -1415,7 +1439,7 @@ mod tests {
         credentials.shutdown().await.unwrap();
     }
 
-    #[tokio::test]
+    #[compio::test]
     async fn invalid_grant_does_not_delete_concurrent_reauth() {
         let store = test_store();
         let credentials = Service::new(store.client());
@@ -1446,7 +1470,7 @@ mod tests {
         .unwrap();
         let reauth_creds = credentials.clone();
         let reauth_id = info.id().clone();
-        let reauth_task = tokio::spawn(async move {
+        let reauth_task = spawn(async move {
             trigger_rx.await.unwrap();
             reauth_creds
                 .create(reauth_id, method, None, reauth_secret, 2)
@@ -1466,7 +1490,7 @@ mod tests {
         credentials.shutdown().await.unwrap();
     }
 
-    #[tokio::test]
+    #[compio::test]
     async fn cas_persistence_does_not_clobber_concurrent_reauth() {
         let store = test_store();
         let credentials = Service::new(store.client());
@@ -1497,7 +1521,7 @@ mod tests {
         .unwrap();
         let reauth_creds = credentials.clone();
         let reauth_id = info.id().clone();
-        let reauth_task = tokio::spawn(async move {
+        let reauth_task = spawn(async move {
             trigger_rx.await.unwrap();
             reauth_creds
                 .create(reauth_id, method, None, reauth_secret, 2)

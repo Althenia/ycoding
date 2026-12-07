@@ -1,4 +1,5 @@
 mod code_mode_regexp_fixture;
+use maitake_sync::WaitQueue;
 use std::{
     collections::BTreeMap,
     sync::{
@@ -7,7 +8,6 @@ use std::{
     },
     time::Duration,
 };
-use tokio::sync::Notify;
 use ycoding_core::tools::code_mode::{
     Cancellation, DiagnosticKind, ExecutionLimits, ExecutionResult, Runtime, ToolDescription,
     ToolFailure, ToolFuture, ToolHost,
@@ -17,7 +17,7 @@ use ycoding_schema::{JsonValue, LosslessString, parse_json, stringify_json};
 #[derive(Default)]
 struct Gate {
     open: AtomicBool,
-    notification: Notify,
+    notification: WaitQueue,
 }
 
 #[derive(Default)]
@@ -143,7 +143,7 @@ impl ToolHost for Host {
                         .or_default()
                         .clone();
                     let previous = gate.open.swap(true, Ordering::AcqRel);
-                    gate.notification.notify_waiters();
+                    gate.notification.wake_all();
                     Ok(Some(JsonValue::Bool(!previous)))
                 }
                 "host.gated" => {
@@ -151,19 +151,24 @@ impl ToolHost for Host {
                     let gate = self.gates.lock().unwrap().entry(id).or_default().clone();
                     trace.begin(id);
                     loop {
-                        let notified = gate.notification.notified();
-                        tokio::pin!(notified);
-                        notified.as_mut().enable();
+                        let notified = gate.notification.wait();
+                        futures_util::pin_mut!(notified);
+                        let _ = notified.as_mut().subscribe();
                         if gate.open.load(Ordering::Acquire) {
                             trace.complete();
                             return Ok(Some(JsonValue::Number(id as f64)));
                         }
-                        tokio::select! {
-                            _ = cancellation.cancelled() => {
+                        match futures_util::future::select(
+                            std::pin::pin!(cancellation.cancelled()),
+                            notified,
+                        )
+                        .await
+                        {
+                            futures_util::future::Either::Left(_) => {
                                 trace.interrupt();
                                 return Err(ToolFailure::Cancelled);
                             }
-                            _ = notified => {}
+                            futures_util::future::Either::Right(_) => {}
                         }
                     }
                 }
@@ -182,7 +187,7 @@ impl ToolHost for Host {
                     };
                     cancellation.cancelled().await;
                     trace.interrupted.fetch_add(1, Ordering::AcqRel);
-                    tokio::time::sleep(Duration::from_millis(*cleanup as u64)).await;
+                    ycoding_core::exec::sleep(Duration::from_millis(*cleanup as u64)).await;
                     Err(ToolFailure::Cancelled)
                 }
                 other => panic!("Unexpected tool {other}"),
@@ -237,7 +242,7 @@ fn warnings(result: &ExecutionResult) -> Vec<(DiagnosticKind, String)> {
         .collect()
 }
 
-#[tokio::test]
+#[compio::test]
 async fn unawaited_tool_calls_start_eagerly_in_call_order_before_any_await() {
     let (trace, result) = run(
         "const a = tools.host.gated({ id: 1 }); const b = tools.host.gated({ id: 2 }); await tools.host.open({ id: 1 }); await tools.host.open({ id: 2 }); const rb = await b; const ra = await a; return [ra, rb]",
@@ -249,7 +254,7 @@ async fn unawaited_tool_calls_start_eagerly_in_call_order_before_any_await() {
     assert!(trace.max_active() > 1);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn fire_and_forget_call_is_interrupted_when_the_program_returns() {
     let (trace, result) = run("tools.host.pending({ id: 1 }); return \"done\"", guarded()).await;
     assert_eq!(result.value, Ok(json("\"done\"")));
@@ -257,7 +262,7 @@ async fn fire_and_forget_call_is_interrupted_when_the_program_returns() {
     assert_eq!((trace.completed(), trace.interrupted()), (0, 1));
 }
 
-#[tokio::test]
+#[compio::test]
 async fn never_awaited_failing_call_preserves_the_result_and_reports_the_rejection() {
     let (_, result) = run("tools.host.fail({}); return \"done\"", guarded()).await;
     assert_eq!(result.value, Ok(json("\"done\"")));
@@ -267,7 +272,7 @@ async fn never_awaited_failing_call_preserves_the_result_and_reports_the_rejecti
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn output_truncation_bounds_warning_diagnostics_with_an_in_band_marker() {
     let (_, result) = run(
         "for (let i = 0; i < 100; i += 1) Promise.reject(new Error(\"x\".repeat(1000))); return \"done\"",
@@ -288,7 +293,7 @@ async fn output_truncation_bounds_warning_diagnostics_with_an_in_band_marker() {
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_budget_consuming_value_does_not_starve_warnings() {
     let (_, result) = run(
         "Promise.reject(new Error(\"boom\")); return \"x\".repeat(500)",
@@ -309,7 +314,7 @@ async fn a_budget_consuming_value_does_not_starve_warnings() {
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn an_unawaited_async_function_pending_chain_is_interrupted_at_the_return() {
     let (trace, result) = run(
         "const run = async () => { await tools.host.pending({ id: 1 }); tools.host.fail({}) }; run(); return \"done\"",
@@ -322,7 +327,7 @@ async fn an_unawaited_async_function_pending_chain_is_interrupted_at_the_return(
     assert_eq!((trace.completed(), trace.interrupted()), (0, 1));
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_fatal_program_error_cancels_outstanding_work_without_reporting_unhandled_rejections() {
     let (trace, result) = run(
         "tools.host.pending({ id: 1 }); throw new Error(\"boom\")",
@@ -334,7 +339,7 @@ async fn a_fatal_program_error_cancels_outstanding_work_without_reporting_unhand
     assert_eq!((trace.completed(), trace.interrupted()), (0, 1));
 }
 
-#[tokio::test]
+#[compio::test]
 async fn async_function_promises_remain_owned_by_the_execution_after_the_function_returns() {
     let (trace, result) = run(
         "const launch = async () => { tools.host.pending({ id: 1 }); Promise.all([tools.host.pending({ id: 2 })]); return \"returned\" }; return await launch()",
@@ -346,7 +351,7 @@ async fn async_function_promises_remain_owned_by_the_execution_after_the_functio
     assert_eq!((trace.completed(), trace.interrupted()), (0, 2));
 }
 
-#[tokio::test]
+#[compio::test]
 async fn invalid_returned_data_cancels_pending_work() {
     let (trace, result) = run(
         "const pending = tools.host.pending({ id: 1 }); return { pending }",
@@ -360,7 +365,7 @@ async fn invalid_returned_data_cancels_pending_work() {
     assert_eq!((trace.completed(), trace.interrupted()), (0, 1));
 }
 
-#[tokio::test]
+#[compio::test]
 async fn separately_created_aggregate_batches_overlap_before_either_is_awaited() {
     let (trace, result) = run(
         "const first = Promise.all([tools.host.gated({ id: 1 })]); const second = Promise.all([tools.host.gated({ id: 2 })]); await tools.host.open({ id: 1 }); await tools.host.open({ id: 2 }); return [await first, await second]",
@@ -372,7 +377,7 @@ async fn separately_created_aggregate_batches_overlap_before_either_is_awaited()
     assert!(trace.max_active() > 1);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn items_map_tool_calls_run_in_parallel() {
     let (trace, result) = run(
         "const ids = [1, 2, 3, 4]; const calls = ids.map((id) => tools.host.gated({ id })); for (const id of ids) await tools.host.open({ id }); return await Promise.all(calls)",
@@ -383,7 +388,7 @@ async fn items_map_tool_calls_run_in_parallel() {
     assert!(trace.max_active() > 1);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn async_map_callbacks_run_concurrently() {
     let (trace, result) = run(
         "const ids = [1, 2, 3, 4]; const calls = ids.map(async (id) => await tools.host.gated({ id })); for (const id of ids) await tools.host.open({ id }); return await Promise.all(calls)",
@@ -394,7 +399,7 @@ async fn async_map_callbacks_run_concurrently() {
     assert!(trace.max_active() > 1);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn live_tool_call_concurrency_is_not_capped() {
     let (trace, result) = run(
         "const ids = []; for (let i = 0; i < 20; i += 1) ids.push(i); const calls = ids.map((id) => tools.host.gated({ id })); for (const id of ids) await tools.host.open({ id }); const results = await Promise.all(calls); return results.length",
@@ -405,7 +410,7 @@ async fn live_tool_call_concurrency_is_not_capped() {
     assert_eq!(trace.max_active(), 20);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_rejection_settles_before_an_earlier_slow_promise_fulfills() {
     let (trace, result) = run(
         "try { await Promise.all([tools.host.pending({ id: 1 }), tools.host.fail({})]); return -1 } catch { return await tools.host.completed({}) }",
@@ -416,7 +421,7 @@ async fn a_rejection_settles_before_an_earlier_slow_promise_fulfills() {
     assert_eq!((trace.completed(), trace.interrupted()), (0, 1));
 }
 
-#[tokio::test]
+#[compio::test]
 async fn fail_fast_does_not_cancel_a_sibling_the_program_still_holds_and_awaits() {
     let (trace, result) = run(
         "const slow = tools.host.gated({ id: 1 }); try { await Promise.all([slow, tools.host.fail({})]); return \"no\" } catch {} await tools.host.open({ id: 1 }); return await slow",
@@ -427,7 +432,7 @@ async fn fail_fast_does_not_cancel_a_sibling_the_program_still_holds_and_awaits(
     assert_eq!((trace.completed(), trace.interrupted()), (1, 0));
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_slower_observed_sibling_is_interrupted_at_completion_after_failing_fast() {
     let (trace, result) = run(
         "const failLater = async () => { await tools.host.pending({ id: 1 }); throw new Error(\"later\") }; const aggregate = Promise.all([Promise.reject(new Error(\"first\")), failLater()]); try { await aggregate; return \"no\" } catch (error) { return error.message }",
@@ -438,7 +443,7 @@ async fn a_slower_observed_sibling_is_interrupted_at_completion_after_failing_fa
     assert_eq!((trace.completed(), trace.interrupted()), (0, 1));
 }
 
-#[tokio::test]
+#[compio::test]
 async fn exceeding_max_tool_calls_inside_promise_all_is_a_tool_call_limit_diagnostic() {
     let (_, result) = run(
         "return await Promise.all([tools.host.echo({ id: 1 }), tools.host.echo({ id: 2 }), tools.host.echo({ id: 3 })])",
@@ -454,7 +459,7 @@ async fn exceeding_max_tool_calls_inside_promise_all_is_a_tool_call_limit_diagno
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn first_settlement_wins_and_a_direct_loser_is_interrupted_at_completion() {
     let (trace, result) = run(
         "const fast = tools.host.echo({ id: 1 }); const slow = tools.host.pending({ id: 2 }); return await Promise.race([fast, slow])",
@@ -465,7 +470,7 @@ async fn first_settlement_wins_and_a_direct_loser_is_interrupted_at_completion()
     assert_eq!((trace.completed(), trace.interrupted()), (1, 1));
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_nested_aggregate_loser_and_its_members_are_interrupted_at_completion() {
     let (trace, result) = run(
         "const nested = Promise.all([tools.host.pending({ id: 1 }), tools.host.pending({ id: 2 })]); return await Promise.race([\"immediate\", nested])",
@@ -476,7 +481,7 @@ async fn a_nested_aggregate_loser_and_its_members_are_interrupted_at_completion(
     assert_eq!((trace.completed(), trace.interrupted()), (0, 2));
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_plain_value_wins_over_pending_promises() {
     let (trace, result) = run(
         "return await Promise.race([tools.host.pending({ id: 1 }), \"immediate\"])",
@@ -487,7 +492,7 @@ async fn a_plain_value_wins_over_pending_promises() {
     assert_eq!((trace.completed(), trace.interrupted()), (0, 1));
 }
 
-#[tokio::test]
+#[compio::test]
 async fn the_execution_timeout_interrupts_in_flight_calls() {
     let (trace, result) = run(
         "const a = tools.host.pending({ id: 1 }); const b = tools.host.pending({ id: 2 }); return await a",
@@ -505,7 +510,7 @@ async fn the_execution_timeout_interrupts_in_flight_calls() {
     assert_eq!((trace.completed(), trace.interrupted()), (0, 2));
 }
 
-#[tokio::test]
+#[compio::test]
 async fn the_timeout_also_interrupts_calls_inside_promise_all() {
     let (trace, result) = run(
         "return await Promise.all([tools.host.pending({ id: 1 }), tools.host.pending({ id: 2 })])",
@@ -522,7 +527,7 @@ async fn the_timeout_also_interrupts_calls_inside_promise_all() {
     assert_eq!(trace.interrupted(), 2);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_non_settling_race_loser_cannot_hold_the_execution_to_the_timeout() {
     let (trace, result) = run(
         "return await Promise.race([\"winner\", tools.host.pending({ id: 1 })])",
@@ -537,7 +542,7 @@ async fn a_non_settling_race_loser_cannot_hold_the_execution_to_the_timeout() {
 
 const CLEANUP_WARNING: &str = "The program returned, but background work was still running at the 100ms timeout and was interrupted. Await all started promises.";
 
-#[tokio::test]
+#[compio::test]
 async fn a_timeout_during_completion_cleanup_keeps_the_computed_value_and_warns() {
     let (trace, result) = run(
         "tools.host.stubborn({ cleanupMs: 400 }); return \"done\"",
@@ -555,7 +560,7 @@ async fn a_timeout_during_completion_cleanup_keeps_the_computed_value_and_warns(
     assert_eq!((trace.completed(), trace.interrupted()), (0, 1));
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_cleanup_timeout_warning_precedes_settled_rejection_warnings() {
     let (_, result) = run(
         "tools.host.fail({}); tools.host.stubborn({ cleanupMs: 400 }); return \"done\"",
@@ -575,7 +580,7 @@ async fn a_cleanup_timeout_warning_precedes_settled_rejection_warnings() {
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn first_tool_success_wins_and_failing_and_losing_calls_are_handled_silently() {
     let (trace, result) = run(
         "const winner = await Promise.any([tools.host.fail({}), tools.host.echo({ id: 1 }), tools.host.pending({ id: 2 })]); return winner",
@@ -587,7 +592,7 @@ async fn first_tool_success_wins_and_failing_and_losing_calls_are_handled_silent
     assert_eq!(trace.interrupted(), 1);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn an_unawaited_constructed_rejection_is_reported_like_any_unhandled_rejection() {
     let (_, result) = run(
         "new Promise((_, reject) => reject(new Error(\"dropped\"))); await Promise.resolve(); await Promise.resolve(); return \"done\"",
@@ -600,7 +605,7 @@ async fn an_unawaited_constructed_rejection_is_reported_like_any_unhandled_rejec
     assert!(result.warnings[0].message.contains("dropped"));
 }
 
-#[tokio::test]
+#[compio::test]
 async fn promise_returning_string_replacers_are_coerced_synchronously() {
     let (_, result) = run(
         "return \"a1b22\".replace(/\\d+/g, async (match) => await tools.host.decorate(match))",
@@ -619,7 +624,7 @@ async fn promise_returning_string_replacers_are_coerced_synchronously() {
     assert_eq!(result.value, Ok(json("\"a[object Promise]\"")));
 }
 
-#[tokio::test]
+#[compio::test]
 async fn host_boundary_tool_arguments_serialize_dates_and_collections_as_json() {
     let (trace, result) = run(
         "return await tools.host.capture({ when: new Date(0), tags: new Map([[\"a\", 1]]) })",
@@ -639,7 +644,7 @@ async fn host_boundary_tool_arguments_serialize_dates_and_collections_as_json() 
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn tool_arguments_mirror_json_stringify_for_undefined() {
     let (trace, result) = run(
         "await tools.host.capture({ q: undefined, keep: 1 }); await tools.host.capture([1, undefined, 2]); await tools.host.capture({ nested: { a: undefined, b: [undefined] } }); await tools.host.capture(undefined); return { a: undefined }",

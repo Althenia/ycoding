@@ -72,7 +72,7 @@ fn client(endpoint: &str) -> Client {
     Client::new(endpoint, "fixture-version").unwrap()
 }
 
-#[tokio::test]
+#[compio::test]
 async fn openai_device_exchanges_code_once_and_preserves_account_metadata() {
     let mut fixture = Fixture::new(vec![
         Some((
@@ -111,7 +111,7 @@ async fn openai_device_exchanges_code_once_and_preserves_account_metadata() {
     assert!(requests[3].contains("code_verifier=fixture-verifier"));
 }
 
-#[tokio::test]
+#[compio::test]
 async fn manual_exchange_validates_state_and_unknown_outcome_is_not_replayed() {
     let mut fixture = Fixture::new(vec![None]);
     let mut attempt = client(&fixture.endpoint)
@@ -158,7 +158,7 @@ async fn manual_exchange_validates_state_and_unknown_outcome_is_not_replayed() {
     assert_eq!(invalid.status(), Status::Failed);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn refresh_precedes_request_preparation_at_five_minute_boundary() {
     let store = Store::disposable(
         Options::core(),
@@ -204,7 +204,7 @@ async fn refresh_precedes_request_preparation_at_five_minute_boundary() {
     service.shutdown().await.unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn browser_callback_listener_validates_state_exchanges_and_closes() {
     let mut fixture = Fixture::new(vec![Some((
         200,
@@ -228,10 +228,12 @@ async fn browser_callback_listener_validates_state_exchanges_and_closes() {
         .unwrap()
         .1
         .into_owned();
-    let callback = reqwest::Client::new()
+    let callback_client = ycoding_core::exec::http_client().unwrap();
+    let callback = callback_client
         .get(format!("{redirect}?code=code&state={state}"))
+        .unwrap()
         .send();
-    let (secret, response) = tokio::join!(browser.wait(), callback);
+    let (secret, response) = futures_util::join!(browser.wait(), callback);
     let response = response.unwrap();
     assert!(response.status().is_success());
     assert_eq!(
@@ -248,7 +250,7 @@ async fn browser_callback_listener_validates_state_exchanges_and_closes() {
     assert_eq!(value.access.as_str(), Some("browser-access"));
     assert_eq!(browser.status(), Status::Complete);
     assert!(
-        tokio::net::TcpStream::connect(
+        compio::net::TcpStream::connect(
             url::Url::parse(&redirect)
                 .unwrap()
                 .socket_addrs(|| None)
@@ -260,7 +262,7 @@ async fn browser_callback_listener_validates_state_exchanges_and_closes() {
     fixture.finish();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn device_local_expiry_cancel_and_transport_unknown_outcome_never_send_again() {
     let response = Some((
         200,
@@ -282,7 +284,7 @@ async fn device_local_expiry_cancel_and_transport_unknown_outcome_never_send_aga
     assert_eq!(fixture.requests.lock().unwrap().len(), 4);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn request_preparation_rejects_replaced_or_deleted_account_even_with_unexpired_token() {
     let store = Store::disposable(
         Options::core(),
@@ -327,7 +329,7 @@ async fn request_preparation_rejects_replaced_or_deleted_account_even_with_unexp
     service.shutdown().await.unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn manual_oauth_requires_code_persists_once_and_checks_integration_owner() {
     use ycoding_core::resources::auth::ManualAttempt;
     let store = Store::disposable(
@@ -392,7 +394,7 @@ async fn manual_oauth_requires_code_persists_once_and_checks_integration_owner()
     service.shutdown().await.unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn manual_unknown_outcome_and_cancellation_never_reinvoke_callback_or_store() {
     use ycoding_core::resources::auth::ManualAttempt;
     let store = Store::disposable(
@@ -447,7 +449,7 @@ async fn manual_unknown_outcome_and_cancellation_never_reinvoke_callback_or_stor
     service.shutdown().await.unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn malformed_successful_refresh_fences_consumed_token_without_replay() {
     let store = Store::disposable(
         Options::core(),
@@ -497,7 +499,7 @@ async fn malformed_successful_refresh_fences_consumed_token_without_replay() {
     service.shutdown().await.unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn token_exchange_does_not_round_invalid_fractional_expiry_or_default_malformed_fields() {
     for body in [
         r#"{"access_token":"new","refresh_token":"rotated","id_token":"invalid","expires_in":0.0001}"#,
@@ -529,7 +531,7 @@ async fn token_exchange_does_not_round_invalid_fractional_expiry_or_default_malf
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn account_claim_decoder_rejects_malformed_declared_fields_before_account_binding() {
     for body in [
         r#"{"access_token":"access","refresh_token":"refresh","id_token":"e30.eyJjaGF0Z3B0X2FjY291bnRfaWQiOjQyLCJodHRwczovL2FwaS5vcGVuYWkuY29tL2F1dGgiOnsiY2hhdGdwdF9hY2NvdW50X2lkIjoid3JvbmcifX0.x"}"#,
@@ -562,7 +564,7 @@ async fn account_claim_decoder_rejects_malformed_declared_fields_before_account_
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn api_key_login_and_openai_device_enrollment_persist_selected_profile() {
     let store = Store::disposable(
         Options::core(),

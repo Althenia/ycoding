@@ -1,9 +1,10 @@
-use std::sync::{Arc, Mutex};
-use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
-    net::TcpListener,
-    sync::oneshot,
+use compio::{
+    BufResult,
+    io::{AsyncRead, AsyncWriteExt},
+    net::{TcpListener, TcpStream},
 };
+use futures_channel::oneshot;
+use std::sync::{Arc, Mutex};
 use ycoding_ai::{
     auth::{Credential, ProviderAuth},
     llm::{Event, Request},
@@ -11,11 +12,11 @@ use ycoding_ai::{
 };
 use ycoding_schema::parse_json;
 
-async fn read_request(socket: &mut tokio::net::TcpStream) -> String {
+async fn read_request(socket: &mut TcpStream) -> String {
     let mut bytes = Vec::new();
-    let mut chunk = [0; 1024];
     loop {
-        let count = socket.read(&mut chunk).await.unwrap();
+        let BufResult(res, chunk) = socket.read(Vec::with_capacity(1024)).await;
+        let count = res.unwrap();
         assert_ne!(count, 0);
         bytes.extend_from_slice(&chunk[..count]);
         if let Some(end) = bytes.windows(4).position(|window| window == b"\r\n\r\n") {
@@ -57,7 +58,7 @@ fn request(address: std::net::SocketAddr) -> Request {
     request
 }
 
-#[tokio::test]
+#[compio::test]
 async fn recorded_anthropic_request_response_flow() {
     let fixture: serde_json::Value =
         serde_json::from_str(include_str!("fixtures/anthropic-text.json")).unwrap();
@@ -65,11 +66,15 @@ async fn recorded_anthropic_request_response_flow() {
     let body = fixture["response"]["body"].as_str().unwrap().to_owned();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
-    let server = tokio::spawn(async move {
+    let server = compio::runtime::spawn(async move {
         let (mut socket, _) = listener.accept().await.unwrap();
         let actual = read_request(&mut socket).await;
         assert_eq!(actual.split_once("\r\n\r\n").unwrap().1, recorded_request);
-        socket.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\n\r\n{body}",body.len()).as_bytes()).await.unwrap();
+        socket
+            .write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\n\r\n{body}", body.len()))
+            .await
+            .0
+            .unwrap();
     });
     let route = Route::anthropic_compatible(
         format!("http://{address}/v1"),
@@ -101,23 +106,30 @@ async fn recorded_anthropic_request_response_flow() {
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn actual_request_incremental_stream_and_single_attempt() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let (captured_tx, captured_rx) = oneshot::channel();
     let (release_tx, release_rx) = oneshot::channel();
-    let server = tokio::spawn(async move {
+    let server = compio::runtime::spawn(async move {
         let (mut socket, _) = listener.accept().await.unwrap();
         captured_tx.send(read_request(&mut socket).await).unwrap();
         let first = "retry: 1000\r\n\r\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"ไทย\"}}\r\n\r\n";
         let last = "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"input_tokens\":5,\"output_tokens\":2}}\n\ndata: {\"type\":\"message_stop\"}\n\ndata: [DONE]\n\n";
-        socket.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\n\r\n",first.len()+last.len()).as_bytes()).await.unwrap();
+        socket
+            .write_all(format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\n\r\n",
+                first.len() + last.len()
+            ))
+            .await
+            .0
+            .unwrap();
         for byte in first.bytes() {
-            socket.write_all(&[byte]).await.unwrap();
+            socket.write_all([byte]).await.0.unwrap();
         }
         release_rx.await.unwrap();
-        socket.write_all(last.as_bytes()).await.unwrap();
+        socket.write_all(last).await.0.unwrap();
     });
     let attempts = Arc::new(Mutex::new(Vec::new()));
     let executor = executor(&attempts);
@@ -172,16 +184,20 @@ async fn actual_request_incremental_stream_and_single_attempt() {
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn http_failure_redaction_classification_and_no_retry() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
-    let server = tokio::spawn(async move {
+    let server = compio::runtime::spawn(async move {
         let (mut socket, _) = listener.accept().await.unwrap();
         let request = read_request(&mut socket).await;
         assert!(request.contains("fixture-private-token"));
         let body = r#"{"error":{"type":"rate_limit_error","message":"echo fixture-private-token"},"api_key":"other-private-value"}"#;
-        socket.write_all(format!("HTTP/1.1 429 Too Many Requests\r\nRetry-After: 30\r\nX-Request-ID: fixture-request\r\nX-Echo: fixture-private-token\r\nAnthropic-Ratelimit-Input-Tokens-Reset: fixture-private-token\r\nContent-Length: {}\r\n\r\n{body}",body.len()).as_bytes()).await.unwrap();
+        socket
+            .write_all(format!("HTTP/1.1 429 Too Many Requests\r\nRetry-After: 30\r\nX-Request-ID: fixture-request\r\nX-Echo: fixture-private-token\r\nAnthropic-Ratelimit-Input-Tokens-Reset: fixture-private-token\r\nContent-Length: {}\r\n\r\n{body}", body.len()))
+            .await
+            .0
+            .unwrap();
     });
     let attempts = Arc::new(Mutex::new(Vec::new()));
     let error = executor(&attempts)
@@ -214,18 +230,16 @@ async fn http_failure_redaction_classification_and_no_retry() {
 async fn failure_message(body: String) -> String {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
-    let server = tokio::spawn(async move {
+    let server = compio::runtime::spawn(async move {
         let (mut socket, _) = listener.accept().await.unwrap();
         read_request(&mut socket).await;
         socket
-            .write_all(
-                format!(
-                    "HTTP/1.1 404 Not Found\r\nContent-Length: {}\r\n\r\n{body}",
-                    body.len()
-                )
-                .as_bytes(),
-            )
+            .write_all(format!(
+                "HTTP/1.1 404 Not Found\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            ))
             .await
+            .0
             .unwrap();
     });
     let attempts = Arc::new(Mutex::new(Vec::new()));
@@ -237,7 +251,7 @@ async fn failure_message(body: String) -> String {
     error.message
 }
 
-#[tokio::test]
+#[compio::test]
 async fn long_json_failure_surfaces_redacted_provider_message() {
     let reasons = vec!["data policy"; 80].join(",");
     let body = format!(
@@ -250,7 +264,7 @@ async fn long_json_failure_surfaces_redacted_provider_message() {
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn long_non_json_failure_omits_body() {
     assert_eq!(
         failure_message("x".repeat(600)).await,
@@ -258,7 +272,7 @@ async fn long_non_json_failure_omits_body() {
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn empty_failure_body_has_no_trailing_separator() {
     assert_eq!(
         failure_message(String::new()).await,
@@ -266,13 +280,13 @@ async fn empty_failure_body_has_no_trailing_separator() {
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn interruption_before_headers_settles_attempt_once() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let (accepted_tx, accepted_rx) = oneshot::channel();
     let (release_tx, release_rx) = oneshot::channel();
-    let server = tokio::spawn(async move {
+    let server = compio::runtime::spawn(async move {
         let (mut socket, _) = listener.accept().await.unwrap();
         read_request(&mut socket).await;
         accepted_tx.send(()).unwrap();
@@ -281,10 +295,9 @@ async fn interruption_before_headers_settles_attempt_once() {
     let attempts = Arc::new(Mutex::new(Vec::new()));
     let executor = executor(&attempts);
     let request = request(address);
-    let running = tokio::spawn(async move { executor.generate(&request).await });
+    let running = compio::runtime::spawn(async move { executor.generate(&request).await });
     accepted_rx.await.unwrap();
-    running.abort();
-    assert!(running.await.unwrap_err().is_cancelled());
+    assert!(running.cancel().await.is_none());
     release_tx.send(()).unwrap();
     server.await.unwrap();
     let attempts = attempts.lock().unwrap();
@@ -293,29 +306,27 @@ async fn interruption_before_headers_settles_attempt_once() {
     assert_eq!(attempts[1].failure, Some("request"));
 }
 
-#[tokio::test]
+#[compio::test]
 async fn interruption_during_read_and_malformed_settlement() {
     for malformed in [true, false] {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let (release_tx, release_rx) = oneshot::channel();
-        let server = tokio::spawn(async move {
+        let server = compio::runtime::spawn(async move {
             let (mut socket, _) = listener.accept().await.unwrap();
             read_request(&mut socket).await;
             let body = "data: [DONE]\n\n";
             socket
-                .write_all(
-                    format!(
-                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
-                        if malformed {
-                            body.len()
-                        } else {
-                            body.len() + 100
-                        }
-                    )
-                    .as_bytes(),
-                )
+                .write_all(format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
+                    if malformed {
+                        body.len()
+                    } else {
+                        body.len() + 100
+                    }
+                ))
                 .await
+                .0
                 .unwrap();
             if !malformed {
                 release_rx.await.unwrap();

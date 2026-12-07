@@ -1383,7 +1383,7 @@ async fn attempt(
     scope: Scope,
     request: Value,
 ) -> Result<Value, (String, bool)> {
-    match tokio::time::timeout(
+    match compio::time::timeout(
         wire::READ_TIMEOUT,
         client.call(operation, scope, wire::encode(request)),
     )
@@ -1403,7 +1403,7 @@ async fn attempt(
 }
 
 pub(crate) async fn subscribe(client: &Client) -> Option<ycoding_client::Subscription> {
-    tokio::time::timeout(wire::READ_TIMEOUT, client.subscribe_index())
+    compio::time::timeout(wire::READ_TIMEOUT, client.subscribe_index())
         .await
         .ok()?
         .ok()

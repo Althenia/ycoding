@@ -289,7 +289,7 @@ pub(crate) async fn files(
         Scope::Location(location.clone()),
         serde_json::json!({"query":{}}),
     );
-    let (directories, files, references, resources) = tokio::join!(
+    let (directories, files, references, resources) = futures_util::join!(
         find("directory", 8),
         find("file", 20),
         references,

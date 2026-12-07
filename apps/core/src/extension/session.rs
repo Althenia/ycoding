@@ -13,7 +13,8 @@ use crate::{
     },
     tools::context::Context,
 };
-use tokio::sync::watch;
+use futures_util::FutureExt;
+use see::sync as watch;
 use ycoding_schema::{
     DomainDecode, DomainEncode, JsonValue, LosslessString, ObjectEncoder, model, permission,
     session, session_message, session_pending,
@@ -203,7 +204,7 @@ pub(super) async fn generate(
     shared: &Shared,
     context: Option<&Context>,
     input: v6::SessionGenerate,
-    mut cancelled: watch::Receiver<bool>,
+    cancelled: watch::Receiver<bool>,
 ) -> Result<JsonValue, v6::FailureCode> {
     let (host, _reservation) = session_scope(shared, context, "generate").await?;
     let (id, info) = accessible(shared, &input.session)?;
@@ -222,9 +223,18 @@ pub(super) async fn generate(
     if *cancelled.borrow() {
         return Err(rejected());
     }
-    let text = tokio::select! { biased;
-        _ = cancelled.changed() => return Err(rejected()),
-        text = services.generate.generate(&id, prompt, &cancellation) => text.map_err(|_| execution())?,
+    let text = {
+        let mut cancel = std::pin::pin!(cancelled.changed().fuse());
+        let mut generated = std::pin::pin!(
+            services
+                .generate
+                .generate(&id, prompt, &cancellation)
+                .fuse()
+        );
+        futures_util::select_biased! {
+            _ = cancel => return Err(rejected()),
+            text = generated => text.map_err(|_| execution())?,
+        }
     };
     Ok(ObjectEncoder::new().field("text", &text).finish())
 }

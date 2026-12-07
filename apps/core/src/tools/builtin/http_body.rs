@@ -1,3 +1,5 @@
+use futures_util::StreamExt;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Error {
     TooLarge,
@@ -19,7 +21,7 @@ pub fn declared_size(header: &str) -> Option<usize> {
     Some(value as usize)
 }
 
-pub async fn collect(mut response: reqwest::Response, maximum: usize) -> Result<Vec<u8>, Error> {
+pub async fn collect(mut response: cyper::Response, maximum: usize) -> Result<Vec<u8>, Error> {
     let declared = response
         .headers()
         .get("content-length")
@@ -30,7 +32,8 @@ pub async fn collect(mut response: reqwest::Response, maximum: usize) -> Result<
     }
     let mut body =
         Vec::with_capacity(maximum.min(declared.filter(|size| *size > 0).unwrap_or(64 * 1024)));
-    while let Some(chunk) = response.chunk().await.map_err(|_| Error::Network)? {
+    while let Some(chunk) = response.next().await {
+        let chunk = chunk.map_err(|_| Error::Network)?;
         if chunk.len() > maximum.saturating_sub(body.len()) {
             return Err(Error::TooLarge);
         }

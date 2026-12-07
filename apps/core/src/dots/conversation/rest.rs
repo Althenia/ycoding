@@ -4,23 +4,24 @@ use crate::dots::{
     enrollment::cca_headers,
     native::{Configuration, Host, ResolvedCredential},
 };
-use reqwest::{Client, Method, Response};
+use cyper::{Client, Response};
+use futures_util::StreamExt;
+use http::Method;
 use std::{
     collections::BTreeSet,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
-use tokio::time::Instant;
 use ycoding_schema::{JsonValue, parse_json, stringify_json};
 
 const BASE: &str = "https://chatgpt.com/backend-api";
 const HISTORY: &str = "https://codex-cloud-backend.chatgpt.com";
 
 pub type RestDriver = Arc<
-    dyn Fn(Client, reqwest::Request) -> SocketFuture<'static, Result<Response, reqwest::Error>>
+    dyn Fn(Client, cyper::Request) -> SocketFuture<'static, Result<Response, cyper::Error>>
         + Send
         + Sync,
 >;
@@ -28,7 +29,7 @@ pub type RestDriver = Arc<
 #[derive(Clone)]
 pub(super) struct Rest {
     pub host: Host,
-    client: Client,
+    client: crate::exec::HttpClient,
     driver: RestDriver,
     stopped: Arc<AtomicBool>,
     owner: Arc<dyn Fn() -> bool + Send + Sync>,
@@ -66,11 +67,11 @@ impl Rest {
         owner: Arc<dyn Fn() -> bool + Send + Sync>,
         driver: RestDriver,
     ) -> Result<Self, Error> {
-        let client = Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .timeout(Duration::from_secs(15))
-            .build()
-            .map_err(|_| Error::new(Problem::Connection))?;
+        let client = crate::exec::HttpClient::new(|| {
+            crate::exec::http_client_builder()
+                .redirect(cyper::redirect::Policy::none())
+                .build()
+        });
         Ok(Self {
             host,
             client,
@@ -110,6 +111,7 @@ impl Rest {
             .checked_duration_since(Instant::now())
             .ok_or_else(|| Error::new(Problem::Connection))?
             .min(Duration::from_secs(15));
+        let request_deadline = Instant::now() + timeout;
         let mut address =
             url::Url::parse(&format!("{}{path}", if history { HISTORY } else { BASE }))
                 .map_err(|_| Error::new(Problem::Connection))?;
@@ -120,29 +122,35 @@ impl Rest {
                     .map(|(key, value)| (key.as_str(), value.as_str())),
             );
         }
-        let mut request = self
+        let client = self
             .client
+            .client()
+            .map_err(|_| Error::new(Problem::Connection))?;
+        let mut request = client
             .request(if post { Method::POST } else { Method::GET }, address)
-            .bearer_auth(&credential.access_token)
-            .header("ChatGPT-Account-Id", &credential.account_id)
-            .header("originator", cca_headers::ORIGINATOR)
-            .header("user-agent", cca_headers::user_agent())
-            .header("content-type", "application/json")
-            .timeout(timeout);
+            .and_then(|builder| builder.bearer_auth(&credential.access_token))
+            .and_then(|builder| builder.header("ChatGPT-Account-Id", &credential.account_id))
+            .and_then(|builder| builder.header("originator", cca_headers::ORIGINATOR))
+            .and_then(|builder| builder.header("user-agent", cca_headers::user_agent()))
+            .and_then(|builder| builder.header("content-type", "application/json"))
+            .map_err(|_| Error::new(Problem::Connection))?;
         if history {
-            request = request.header("X-OpenAI-Product-Sku", "codex");
+            request = request
+                .header("X-OpenAI-Product-Sku", "codex")
+                .map_err(|_| Error::new(Problem::Connection))?;
         }
         if let Some(body) = body {
             request = request
                 .body(stringify_json(body))
-                .header("content-type", "application/json");
+                .header("content-type", "application/json")
+                .map_err(|_| Error::new(Problem::Connection))?;
         }
-        let request = request
-            .build()
-            .map_err(|_| Error::new(Problem::Connection))?;
-        let mut response = (self.driver)(self.client.clone(), request)
-            .await
-            .map_err(|_| Error::new(Problem::Connection))?;
+        let request = request.build();
+        let mut response =
+            crate::exec::timeout_at(request_deadline, (self.driver)(client, request))
+                .await
+                .map_err(|_| Error::new(Problem::Connection))?
+                .map_err(|_| Error::new(Problem::Connection))?;
         self.fence(&owner.configuration)?;
         let status = response.status().as_u16();
         if status == 401 || (!post && status == 403) {
@@ -160,10 +168,10 @@ impl Rest {
         }
         let mut bytes = Vec::new();
         loop {
-            let chunk = match response.chunk().await {
-                Ok(Some(chunk)) => chunk,
+            let chunk = match crate::exec::timeout_at(request_deadline, response.next()).await {
+                Ok(Some(Ok(chunk))) => chunk,
                 Ok(None) => break,
-                Err(_) => {
+                Ok(Some(Err(_))) | Err(_) => {
                     return if post {
                         Ok((status, None, None))
                     } else {
@@ -204,7 +212,7 @@ impl Rest {
         let Configuration::Enabled { profile, .. } = &owner.configuration else {
             return Err(Error::new(Problem::Configuration));
         };
-        let credential = tokio::time::timeout_at(
+        let credential = crate::exec::timeout_at(
             deadline,
             self.host
                 .credential(profile, Some(owner.credential.access_token.clone())),

@@ -12,11 +12,11 @@ use ycoding_core::platform::browser::{
 use ycoding_schema::{
     DomainDecode, JsonValue, browser, parse_json, session_id::SessionId, stringify_json,
 };
-struct Extension(tokio::sync::mpsc::UnboundedSender<Value>);
+struct Extension(async_channel::Sender<Value>);
 impl Transport for Extension {
     fn send(&self, value: JsonValue) -> bool {
         self.0
-            .send(serde_json::from_str(&stringify_json(&value)).unwrap())
+            .try_send(serde_json::from_str(&stringify_json(&value)).unwrap())
             .is_ok()
     }
     fn close(&self, _code: u16, _reason: &str) {}
@@ -29,8 +29,8 @@ fn receive(bridge: &Bridge, value: Value) {
         .receive(protocol::decode_client(value.to_string().as_bytes()).unwrap())
         .unwrap();
 }
-async fn setup() -> (Arc<Bridge>, tokio::sync::mpsc::UnboundedReceiver<Value>) {
-    let (send, mut frames) = tokio::sync::mpsc::unbounded_channel();
+async fn setup() -> (Arc<Bridge>, async_channel::Receiver<Value>) {
+    let (send, frames) = async_channel::unbounded();
     let bridge = Bridge::new(
         decode(json!(1)),
         SessionId::new("ses_owner").unwrap(),
@@ -44,7 +44,7 @@ async fn setup() -> (Arc<Bridge>, tokio::sync::mpsc::UnboundedReceiver<Value>) {
         &bridge,
         json!({"type":"shared","mode":"profile","tabID":"btab_profile","title":"Profile","url":"https://example.test/","documentGeneration":1,"active":false}),
     );
-    let observing = tokio::spawn({
+    let observing = ycoding_core::exec::spawn({
         let bridge = bridge.clone();
         async move {
             bridge.observe(decode(json!({"sessionID":"ses_owner","tabID":"btab_profile","generation":1,"callID":"observe"}))).await
@@ -58,10 +58,10 @@ async fn setup() -> (Arc<Bridge>, tokio::sync::mpsc::UnboundedReceiver<Value>) {
     observing.await.unwrap().unwrap();
     (bridge, frames)
 }
-#[tokio::test]
+#[compio::test]
 async fn execution_end_waits_for_mutation_then_relinquishes_after_acknowledgement() {
-    let (bridge, mut frames) = setup().await;
-    let action = tokio::spawn({
+    let (bridge, frames) = setup().await;
+    let action = ycoding_core::exec::spawn({
         let bridge = bridge.clone();
         async move {
             bridge.action(decode(json!({"sessionID":"ses_owner","tabID":"btab_profile","generation":1,"documentGeneration":1,"observationRevision":1,"callID":"navigate","action":{"type":"navigate","url":"https://example.test/next"}}))).await
@@ -81,7 +81,7 @@ async fn execution_end_waits_for_mutation_then_relinquishes_after_acknowledgemen
         json!({"type":"result","callID":"navigate","tabID":"btab_profile","generation":1,"documentGeneration":2,"observationRevision":0,"status":"completed","title":"Profile","url":"https://example.test/next"}),
     );
     action.await.unwrap().unwrap();
-    let (result, ()) = tokio::join!(ending, async {
+    let (result, ()) = futures_util::join!(ending, async {
         let release = frames.recv().await.unwrap();
         assert_eq!(release["type"], "relinquish");
         assert_eq!(
@@ -99,11 +99,11 @@ async fn execution_end_waits_for_mutation_then_relinquishes_after_acknowledgemen
         None
     );
 }
-#[tokio::test]
+#[compio::test]
 async fn ownership_end_releases_archived_profile_owner_without_rechecking_session_and_keeps_foreign_tabs()
  {
     let active = Arc::new(Mutex::new(true));
-    let (send, mut frames) = tokio::sync::mpsc::unbounded_channel();
+    let (send, frames) = async_channel::unbounded();
     let bridge = Bridge::new(
         decode(json!(1)),
         SessionId::new("ses_owner").unwrap(),
@@ -122,7 +122,7 @@ async fn ownership_end_releases_archived_profile_owner_without_rechecking_sessio
         &bridge,
         json!({"type":"shared","mode":"profile","tabID":"btab_profile","title":"Profile","url":"https://example.test/","documentGeneration":1,"active":true}),
     );
-    let observing = tokio::spawn({
+    let observing = ycoding_core::exec::spawn({
         let bridge = bridge.clone();
         async move {
             bridge.observe(decode(json!({"sessionID":"ses_owner","tabID":"btab_profile","generation":1,"callID":"observe"}))).await
@@ -138,7 +138,7 @@ async fn ownership_end_releases_archived_profile_owner_without_rechecking_sessio
     bridge
         .release_session(&SessionId::new("ses_owner").unwrap())
         .unwrap();
-    let ending = tokio::spawn({
+    let ending = ycoding_core::exec::spawn({
         let bridge = bridge.clone();
         async move {
             bridge

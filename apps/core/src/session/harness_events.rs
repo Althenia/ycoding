@@ -1,7 +1,7 @@
 use super::{projector, runner::Clock, store::Service};
 use crate::harness::{Detail, Event, Events, Mode, Stage};
+use async_channel as mpsc;
 use std::sync::Arc;
-use tokio::sync::mpsc;
 use ycoding_schema::{
     JsonValue, LosslessString, ObjectEncoder, event, harness as schema, schema::NonNegativeInt,
     session,
@@ -224,25 +224,26 @@ pub async fn record(store: &Service, event: &Event, now: i64) -> Result<(), Erro
 }
 
 pub struct Emitter {
-    sender: mpsc::UnboundedSender<Event>,
+    sender: mpsc::Sender<Event>,
 }
 
 impl Emitter {
     pub fn spawn(store: Service, clock: Arc<dyn Clock>) -> Self {
-        let (sender, mut receiver) = mpsc::unbounded_channel::<Event>();
-        tokio::spawn(async move {
-            while let Some(event) = receiver.recv().await {
+        let (sender, receiver) = mpsc::unbounded::<Event>();
+        crate::exec::spawn(async move {
+            while let Ok(event) = receiver.recv().await {
                 if let Err(error) = record(&store, &event, clock.now()).await {
                     tracing::warn!(%error, "harness event was not recorded");
                 }
             }
-        });
+        })
+        .detach();
         Self { sender }
     }
 }
 
 impl Events for Emitter {
     fn emit(&self, event: Event) {
-        let _ = self.sender.send(event);
+        let _ = self.sender.try_send(event);
     }
 }

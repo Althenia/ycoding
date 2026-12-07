@@ -425,7 +425,7 @@ mod seatbelt {
         );
     }
 
-    #[tokio::test]
+    #[compio::test]
     async fn writes_succeed_only_in_writable_roots_temp_roots_and_devices() {
         let fixture = Fixture::new("writes");
         let root = fixture.dir("root");
@@ -490,7 +490,7 @@ mod seatbelt {
         assert_eq!(devices.stderr, b"z");
     }
 
-    #[tokio::test]
+    #[compio::test]
     async fn network_deny_allows_loopback_and_unix_sockets_but_blocks_other_hosts() {
         let fixture = Fixture::new("network");
         let policy = Policy::new([], Network::Deny);
@@ -526,7 +526,7 @@ mod seatbelt {
         );
     }
 
-    #[tokio::test]
+    #[compio::test]
     async fn network_allow_keeps_loopback() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port().to_string();
@@ -540,7 +540,7 @@ mod seatbelt {
         assert!(listener.accept().is_ok());
     }
 
-    #[tokio::test]
+    #[compio::test]
     async fn confined_command_keeps_environment_cwd_stdin_and_timeout() {
         let fixture = Fixture::new("fields");
         let root = fixture.dir("root");
@@ -589,7 +589,7 @@ mod seatbelt {
         assert!(started.elapsed() < Duration::from_secs(10));
     }
 
-    #[tokio::test]
+    #[compio::test]
     async fn shell_route_runs_through_the_shell_inside_the_sandbox() {
         let mut command = Command::new("printf", ["%s", "routed"]);
         command.shell = Some(ShellRoute::System);
@@ -618,7 +618,7 @@ mod bubblewrap {
         .unwrap()
     }
 
-    #[tokio::test]
+    #[compio::test]
     async fn writes_succeed_only_in_writable_roots_and_network_is_unshared() {
         let fixture = Fixture::new("bwrap");
         let root = fixture.dir("root");

@@ -124,11 +124,11 @@ struct Entry {
     library_processes: Mutex<Vec<Arc<FencedProcess>>>,
     library_failed: AtomicBool,
     opening: AtomicUsize,
-    opened: tokio::sync::Notify,
+    opened: maitake_sync::WaitQueue,
     refs: Mutex<usize>,
     subscriptions: Mutex<Vec<Subscription>>,
     authorization_closing: OnceLock<Mutex<BoxFuture<'static, Result<(), ExecutorError>>>>,
-    closing: tokio::sync::OnceCell<Result<(), ExecutorError>>,
+    closing: async_lock::OnceCell<Result<(), ExecutorError>>,
 }
 
 impl Entry {
@@ -147,7 +147,7 @@ struct Opening<'a>(&'a Entry);
 impl Drop for Opening<'_> {
     fn drop(&mut self) {
         self.0.opening.fetch_sub(1, Ordering::AcqRel);
-        self.0.opened.notify_one();
+        self.0.opened.wake();
     }
 }
 
@@ -160,7 +160,7 @@ struct Inner {
     home: String,
     data: PathBuf,
     entries: Mutex<HashMap<LosslessString, Arc<Entry>>>,
-    locks: Mutex<HashMap<LosslessString, Arc<tokio::sync::Semaphore>>>,
+    locks: Mutex<HashMap<LosslessString, Arc<maitake_sync::Semaphore>>>,
 }
 
 #[derive(Clone)]
@@ -404,7 +404,7 @@ impl ExecutorScopes {
         let expected = self.current_session(entry)?;
         let gate = entry.gate.clone();
         let store = self.0.host.0.options.sessions.clone();
-        let outcome = tokio::task::spawn_blocking(move || {
+        let outcome = crate::exec::spawn_blocking(move || {
             store
                 .client
                 .submit(move |tx| {
@@ -710,11 +710,11 @@ impl ExecutorScopes {
             library_processes: Mutex::new(vec![]),
             library_failed: AtomicBool::new(false),
             opening: AtomicUsize::new(0),
-            opened: tokio::sync::Notify::new(),
+            opened: maitake_sync::WaitQueue::new(),
             refs: Mutex::new(0),
             subscriptions: Mutex::new(vec![]),
             authorization_closing: OnceLock::new(),
-            closing: tokio::sync::OnceCell::new(),
+            closing: async_lock::OnceCell::new(),
         });
         *session_cell
             .lock()
@@ -780,13 +780,13 @@ impl ExecutorScopes {
         }
     }
 
-    fn lock_for(&self, key: &LosslessString) -> Arc<tokio::sync::Semaphore> {
+    fn lock_for(&self, key: &LosslessString) -> Arc<maitake_sync::Semaphore> {
         self.0
             .locks
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .entry(key.to_owned())
-            .or_insert_with(|| Arc::new(tokio::sync::Semaphore::new(1)))
+            .or_insert_with(|| Arc::new(maitake_sync::Semaphore::new(1)))
             .clone()
     }
 
@@ -797,7 +797,7 @@ impl ExecutorScopes {
         cwd: Option<String>,
     ) -> Result<Arc<dyn ExecutorScope>, ExecutorError> {
         let lock = self.lock_for(&key);
-        let _held = lock.acquire().await.map_err(|_| scope_unavailable())?;
+        let _held = lock.acquire(1).await.map_err(|_| scope_unavailable())?;
         let configuration = self.current_configuration()?;
         let cached = self
             .0
@@ -825,7 +825,7 @@ impl ExecutorScopes {
                         scopes: self.clone(),
                         entry: cached,
                         released_ref: AtomicBool::new(false),
-                        released: tokio::sync::OnceCell::new(),
+                        released: async_lock::OnceCell::new(),
                     }));
                 }
             }
@@ -913,7 +913,7 @@ impl ExecutorScopes {
             scopes: self.clone(),
             entry,
             released_ref: AtomicBool::new(false),
-            released: tokio::sync::OnceCell::new(),
+            released: async_lock::OnceCell::new(),
         }))
     }
 
@@ -956,11 +956,12 @@ impl ExecutorScopes {
             .closing
             .get_or_init(|| async {
                 loop {
-                    let opened = entry.opened.notified();
+                    let mut opened = std::pin::pin!(entry.opened.wait());
+                    let _ = opened.as_mut().subscribe();
                     if entry.opening.load(Ordering::Acquire) == 0 {
                         break;
                     }
-                    opened.await;
+                    let _ = opened.await;
                 }
                 let processes = entry
                     .library_processes
@@ -1017,7 +1018,7 @@ struct Handle {
     scopes: ExecutorScopes,
     entry: Arc<Entry>,
     released_ref: AtomicBool,
-    released: tokio::sync::OnceCell<Result<(), ExecutorError>>,
+    released: async_lock::OnceCell<Result<(), ExecutorError>>,
 }
 impl ExecutorScope for Handle {
     fn ensure_current(&self) -> BoxFuture<'_, Result<(), ExecutorError>> {
@@ -1200,7 +1201,7 @@ impl LibraryFactory for FencedFactory {
                 check: check.clone(),
                 closed: AtomicBool::new(false),
                 close_future: OnceLock::new(),
-                closing: tokio::sync::OnceCell::new(),
+                closing: async_lock::OnceCell::new(),
                 entry: Arc::downgrade(&entry),
             });
             entry
@@ -1222,7 +1223,7 @@ struct FencedProcess {
     check: CurrentCheck,
     closed: AtomicBool,
     close_future: OnceLock<Mutex<BoxFuture<'static, Result<(), ExecutorError>>>>,
-    closing: tokio::sync::OnceCell<Result<(), ExecutorError>>,
+    closing: async_lock::OnceCell<Result<(), ExecutorError>>,
     entry: std::sync::Weak<Entry>,
 }
 impl FencedProcess {

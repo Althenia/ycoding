@@ -1,10 +1,16 @@
 use crate::{
     CONTROL_TRACK, Carrier, Error, Incoming, MAX_PRIORITY, Mapping, Options, PublishDoneCode,
     PublishDoneStatus, RESET_DELIVERY_TIMEOUT, Side, TrackEvent, TrackRequest,
+    transport::{TransportError, TransportRecvStream, TransportSendStream, TransportSession},
     wire::{self, Body, Malformed, ReadError, Reader},
 };
 use bytes::{Bytes, BytesMut};
-use futures_util::FutureExt;
+use compio::{
+    runtime::JoinHandle,
+    time::{sleep, timeout},
+};
+use futures_channel::oneshot;
+use futures_util::{FutureExt, future::Fuse, pin_mut, select, select_biased};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     future::pending,
@@ -14,12 +20,6 @@ use std::{
     },
     time::Duration,
 };
-use tokio::{
-    sync::{mpsc, oneshot, watch},
-    task::{AbortHandle, JoinSet},
-    time::{sleep, timeout},
-};
-use web_transport_trait::{Error as _, SendStream as _, Session};
 
 const SETUP_TIMEOUT: Duration = Duration::from_secs(10);
 const SETTLE: Duration = Duration::from_secs(1);
@@ -35,9 +35,7 @@ const WRITE_OBJECTS: usize = 16;
 const MAX_PENDING_ALIASES: usize = 64;
 const MAX_CLOSED_HISTORY: usize = 256;
 
-pub(crate) type OnClose = Box<dyn FnOnce(u16) + Send>;
-
-pub(crate) struct Control<S: Session> {
+pub(crate) struct Control<S: TransportSession> {
     send: S::SendStream,
     reader: Reader<S::RecvStream>,
     peer_max: u64,
@@ -47,9 +45,9 @@ pub(crate) enum SessionCmd {
     Subscribe {
         local_id: u64,
         track: String,
-        durable: mpsc::Sender<TrackEvent>,
-        delta: mpsc::Sender<TrackEvent>,
-        status: mpsc::UnboundedSender<TrackEvent>,
+        durable: async_channel::Sender<TrackEvent>,
+        delta: async_channel::Sender<TrackEvent>,
+        status: async_channel::Sender<TrackEvent>,
     },
     Unsubscribe {
         local_id: u64,
@@ -59,9 +57,9 @@ pub(crate) enum SessionCmd {
 pub(crate) enum TrackDecision {
     Accept {
         priority: u8,
-        cmds: mpsc::UnboundedReceiver<PublishCmd>,
+        cmds: async_channel::Receiver<PublishCmd>,
         abort_end: oneshot::Receiver<(PublishDoneCode, String)>,
-        closed: watch::Sender<bool>,
+        closed: see::sync::Sender<bool>,
     },
     Reject {
         code: u64,
@@ -74,7 +72,7 @@ pub(crate) enum PublishCmd {
     OpenSubgroup {
         id: u64,
         priority: u8,
-        cmds: mpsc::Receiver<Bytes>,
+        cmds: async_channel::Receiver<Bytes>,
         reset: oneshot::Receiver<u32>,
     },
     End {
@@ -87,7 +85,7 @@ fn send_order(moq_priority: u8) -> u8 {
     u8::MAX - moq_priority.min(MAX_PRIORITY)
 }
 
-pub(crate) async fn client_setup<S: Session>(
+pub(crate) async fn client_setup<S: TransportSession>(
     session: &S,
     token: Option<&[u8]>,
 ) -> Result<Control<S>, Error> {
@@ -101,7 +99,10 @@ pub(crate) async fn client_setup<S: Session>(
     result
 }
 
-async fn exchange<S: Session>(session: &S, token: Option<&[u8]>) -> Result<Control<S>, Error> {
+async fn exchange<S: TransportSession>(
+    session: &S,
+    token: Option<&[u8]>,
+) -> Result<Control<S>, Error> {
     timeout(SETUP_TIMEOUT, async {
         let (mut send, receive) = session.open_bi().await.map_err(transport_error)?;
         send.write_all(&wire::client_setup(token))
@@ -123,7 +124,7 @@ async fn exchange<S: Session>(session: &S, token: Option<&[u8]>) -> Result<Contr
     .map_err(|_| Error::Timeout)?
 }
 
-pub(crate) async fn server_setup<S: Session>(
+pub(crate) async fn server_setup<S: TransportSession>(
     session: &S,
 ) -> Result<(Control<S>, Option<Vec<u8>>), Error> {
     timeout(SETUP_TIMEOUT, async {
@@ -147,11 +148,10 @@ pub(crate) async fn server_setup<S: Session>(
     .map_err(|_| Error::Timeout)?
 }
 
-pub(crate) async fn respond<S: Session>(
+pub(crate) async fn respond<S: TransportSession>(
     session: S,
     mut control: Control<S>,
     options: Options,
-    on_close: Option<OnClose>,
 ) -> Result<Carrier, Error> {
     control
         .send
@@ -167,7 +167,6 @@ pub(crate) async fn respond<S: Session>(
         None,
         1,
         None,
-        on_close,
         ready,
     );
     match timeout(SETUP_TIMEOUT, established).await {
@@ -182,11 +181,10 @@ pub(crate) async fn respond<S: Session>(
     }
 }
 
-pub(crate) async fn initiate<S: Session>(
+pub(crate) async fn initiate<S: TransportSession>(
     session: S,
     control: Control<S>,
     options: Options,
-    on_close: Option<OnClose>,
 ) -> Result<Carrier, Error> {
     let (mapping, next_request_id, held_namespace) = if options.allow_tracks {
         if control.peer_max == 0 {
@@ -213,7 +211,6 @@ pub(crate) async fn initiate<S: Session>(
         Some(mapping),
         next_request_id,
         held_namespace,
-        on_close,
         ready,
     );
     match timeout(SETUP_TIMEOUT, established).await {
@@ -228,7 +225,7 @@ pub(crate) async fn initiate<S: Session>(
     }
 }
 
-async fn negotiate_tracks<S: Session>(
+async fn negotiate_tracks<S: TransportSession>(
     session: &S,
 ) -> Result<(Mapping, Option<(S::SendStream, S::RecvStream)>), Error> {
     timeout(SETUP_TIMEOUT, async {
@@ -263,12 +260,12 @@ async fn negotiate_tracks<S: Session>(
     .map_err(|_| Error::Timeout)?
 }
 
-pub(crate) fn reject<S: Session>(session: &S, code: u16, reason: &str) {
+pub(crate) fn reject<S: TransportSession>(session: &S, code: u16, reason: &str) {
     session.close(u32::from(code) + 64, reason);
 }
 
 #[allow(clippy::too_many_arguments)]
-fn spawn<S: Session>(
+fn spawn<S: TransportSession>(
     session: S,
     side: Side,
     control: Control<S>,
@@ -276,15 +273,14 @@ fn spawn<S: Session>(
     initial_mapping: Option<Mapping>,
     next_request_id: u64,
     held_namespace: Option<(S::SendStream, S::RecvStream)>,
-    on_close: Option<OnClose>,
     ready: oneshot::Sender<Result<Mapping, Incoming>>,
 ) -> Carrier {
-    let (outgoing, queued) = mpsc::unbounded_channel();
-    let (deliver, incoming) = mpsc::channel(2);
-    let (commands_tx, commands_rx) = mpsc::unbounded_channel();
-    let (track_requests_tx, track_requests_rx) = mpsc::unbounded_channel();
+    let (outgoing, queued) = async_channel::unbounded();
+    let (deliver, incoming) = async_channel::bounded(2);
+    let (commands_tx, commands_rx) = async_channel::unbounded();
+    let (track_requests_tx, track_requests_rx) = async_channel::unbounded();
     let (close, requested) = oneshot::channel();
-    let task = tokio::spawn(drive(Drive {
+    let task = compio::runtime::spawn(Box::pin(drive(Drive {
         session,
         side,
         control,
@@ -292,14 +288,13 @@ fn spawn<S: Session>(
         initial_mapping,
         next_request_id,
         held_namespace,
-        on_close,
         ready,
         queued,
         deliver,
         commands: commands_rx,
         track_requests: track_requests_tx,
         requested,
-    }));
+    })));
     Carrier {
         mapping: initial_mapping.unwrap_or(Mapping::Legacy),
         outgoing: Some(outgoing),
@@ -312,7 +307,7 @@ fn spawn<S: Session>(
     }
 }
 
-struct Drive<S: Session> {
+struct Drive<S: TransportSession> {
     session: S,
     side: Side,
     control: Control<S>,
@@ -320,12 +315,11 @@ struct Drive<S: Session> {
     initial_mapping: Option<Mapping>,
     next_request_id: u64,
     held_namespace: Option<(S::SendStream, S::RecvStream)>,
-    on_close: Option<OnClose>,
     ready: oneshot::Sender<Result<Mapping, Incoming>>,
-    queued: mpsc::UnboundedReceiver<Bytes>,
-    deliver: mpsc::Sender<Incoming>,
-    commands: mpsc::UnboundedReceiver<SessionCmd>,
-    track_requests: mpsc::UnboundedSender<TrackRequest>,
+    queued: async_channel::Receiver<Bytes>,
+    deliver: async_channel::Sender<Incoming>,
+    commands: async_channel::Receiver<SessionCmd>,
+    track_requests: async_channel::Sender<TrackRequest>,
     requested: oneshot::Receiver<(u16, String, oneshot::Sender<()>)>,
 }
 
@@ -345,11 +339,11 @@ struct PeerRequestWindow {
 struct PeerRequests {
     parity: u64,
     window: Mutex<PeerRequestWindow>,
-    writes: mpsc::UnboundedSender<Bytes>,
+    writes: async_channel::Sender<Bytes>,
 }
 
 impl PeerRequests {
-    fn new(side: Side, writes: mpsc::UnboundedSender<Bytes>) -> Self {
+    fn new(side: Side, writes: async_channel::Sender<Bytes>) -> Self {
         let parity = match side {
             Side::Initiator => 1,
             Side::Responder => 0,
@@ -388,7 +382,7 @@ impl PeerRequests {
             return;
         }
         window.granted = next_granted;
-        let _ = self.writes.send(wire::max_request_id(next_granted));
+        let _ = self.writes.try_send(wire::max_request_id(next_granted));
     }
 }
 
@@ -431,36 +425,55 @@ enum InternalEvent {
 struct QueuedSubscribe {
     local_id: u64,
     track: String,
-    durable: mpsc::Sender<TrackEvent>,
-    delta: mpsc::Sender<TrackEvent>,
-    status: mpsc::UnboundedSender<TrackEvent>,
+    durable: async_channel::Sender<TrackEvent>,
+    delta: async_channel::Sender<TrackEvent>,
+    status: async_channel::Sender<TrackEvent>,
+}
+
+#[derive(Default)]
+struct TaskSet {
+    tasks: Vec<JoinHandle<()>>,
+}
+
+impl TaskSet {
+    fn spawn(&mut self, future: impl std::future::Future<Output = ()> + 'static) {
+        self.reap();
+        self.tasks.push(compio::runtime::spawn(future));
+    }
+
+    fn reap(&mut self) {
+        self.tasks.retain(|handle| !handle.is_finished());
+    }
+
+    async fn join_all(&mut self) {
+        while let Some(handle) = self.tasks.last_mut() {
+            let _ = handle.await;
+            self.tasks.pop();
+        }
+    }
 }
 
 struct OutgoingSub {
     local_id: u64,
     alias: Option<u64>,
-    durable: mpsc::Sender<TrackEvent>,
-    delta: mpsc::Sender<TrackEvent>,
-    status: mpsc::UnboundedSender<TrackEvent>,
-    active_subgroups: HashMap<u64, AbortHandle>,
+    durable: async_channel::Sender<TrackEvent>,
+    delta: async_channel::Sender<TrackEvent>,
+    status: async_channel::Sender<TrackEvent>,
+    active_subgroups: HashMap<u64, JoinHandle<()>>,
     finished_streams: u64,
     pending_done: Option<(PublishDoneStatus, String, u64)>,
     activity: Arc<AtomicU64>,
-    done_timer: Option<AbortHandle>,
+    done_timer: Option<JoinHandle<()>>,
 }
 
 impl OutgoingSub {
     fn abort_all(&mut self) {
-        if let Some(timer) = self.done_timer.take() {
-            timer.abort();
-        }
-        for (_, handle) in self.active_subgroups.drain() {
-            handle.abort();
-        }
+        let _ = self.done_timer.take();
+        self.active_subgroups.clear();
     }
 }
 
-struct Driver<S: Session> {
+struct Driver<S: TransportSession> {
     session: S,
     side: Side,
     options: Options,
@@ -470,7 +483,7 @@ struct Driver<S: Session> {
     next_request_id: u64,
     next_alias: u64,
     peer_requests: Arc<PeerRequests>,
-    writes: mpsc::UnboundedSender<Bytes>,
+    writes: async_channel::Sender<Bytes>,
     control_req: Option<u64>,
     peer_control_sub: Option<u64>,
     control_subscribed_tx: Option<oneshot::Sender<()>>,
@@ -479,11 +492,11 @@ struct Driver<S: Session> {
     control_stream_started: bool,
     control_drain: Option<oneshot::Receiver<()>>,
     ready: Option<oneshot::Sender<Result<Mapping, Incoming>>>,
-    deliver: mpsc::Sender<Incoming>,
-    track_requests: mpsc::UnboundedSender<TrackRequest>,
-    decision_tx: mpsc::UnboundedSender<(u64, TrackDecision)>,
-    internal_tx: mpsc::UnboundedSender<InternalEvent>,
-    tasks: JoinSet<()>,
+    deliver: async_channel::Sender<Incoming>,
+    track_requests: async_channel::Sender<TrackRequest>,
+    decision_tx: async_channel::Sender<(u64, TrackDecision)>,
+    internal_tx: async_channel::Sender<InternalEvent>,
+    tasks: TaskSet,
     queued_subscribes: VecDeque<QueuedSubscribe>,
     local_to_req: HashMap<u64, u64>,
     outgoing_subs: HashMap<u64, OutgoingSub>,
@@ -495,13 +508,13 @@ struct Driver<S: Session> {
     published_tracks: HashMap<u64, oneshot::Sender<()>>,
 }
 
-impl<S: Session> Driver<S> {
+impl<S: TransportSession> Driver<S> {
     fn reap_tasks(&mut self) {
-        while self.tasks.try_join_next().is_some() {}
+        self.tasks.reap();
     }
 
     fn write(&self, message: Bytes) -> Result<(), Malformed> {
-        self.writes.send(message).map_err(|_| Malformed)
+        self.writes.try_send(message).map_err(|_| Malformed)
     }
 
     fn record_closed_alias(&mut self, alias: u64) {
@@ -712,7 +725,7 @@ impl<S: Session> Driver<S> {
                     track: name.to_owned(),
                     decision: Some(decision_tx),
                 };
-                if self.track_requests.send(request).is_err() {
+                if self.track_requests.try_send(request).is_err() {
                     return self.write(wire::request_error(
                         id,
                         wire::DOES_NOT_EXIST,
@@ -730,7 +743,7 @@ impl<S: Session> Driver<S> {
                             reason: "does not exist".into(),
                         },
                     };
-                    let _ = forward_tx.send((id, decision));
+                    let _ = forward_tx.try_send((id, decision));
                 });
                 Ok(())
             }
@@ -787,7 +800,7 @@ impl<S: Session> Driver<S> {
                 self.record_closed_alias(alias);
             }
             sub.abort_all();
-            let _ = sub.status.send(TrackEvent::Rejected { code, reason });
+            let _ = sub.status.try_send(TrackEvent::Rejected { code, reason });
         }
         Ok(())
     }
@@ -813,7 +826,7 @@ impl<S: Session> Driver<S> {
                     self.record_closed_alias(alias);
                 }
                 sub.abort_all();
-                let _ = sub.status.send(TrackEvent::Done {
+                let _ = sub.status.try_send(TrackEvent::Done {
                     code: status,
                     reason,
                 });
@@ -827,9 +840,7 @@ impl<S: Session> Driver<S> {
 
     fn schedule_pending_done(&mut self, req_id: u64) {
         let Some((observed_activity, delay)) = self.outgoing_subs.get_mut(&req_id).map(|sub| {
-            if let Some(timer) = sub.done_timer.take() {
-                timer.abort();
-            }
+            let _ = sub.done_timer.take();
             let delay = if sub.active_subgroups.contains_key(&0) {
                 DONE_ACTIVE_INACTIVITY
             } else {
@@ -840,18 +851,15 @@ impl<S: Session> Driver<S> {
             return;
         };
         let internal_tx = self.internal_tx.clone();
-        self.reap_tasks();
-        let timer = self.tasks.spawn(async move {
+        let timer = compio::runtime::spawn(async move {
             sleep(delay).await;
-            let _ = internal_tx.send(InternalEvent::FinalizeDone {
+            let _ = internal_tx.try_send(InternalEvent::FinalizeDone {
                 req_id,
                 observed_activity,
             });
         });
         if let Some(sub) = self.outgoing_subs.get_mut(&req_id) {
             sub.done_timer = Some(timer);
-        } else {
-            timer.abort();
         }
     }
 
@@ -1098,7 +1106,7 @@ impl<S: Session> Driver<S> {
         self.tasks.spawn(async move {
             let stop = read_control_stream(reader, hdr.extensions, cap, deliver).await;
             let _ = drain_tx.send(());
-            let _ = internal_tx.send(InternalEvent::ControlStop(stop));
+            let _ = internal_tx.try_send(InternalEvent::ControlStop(stop));
         });
         Ok(())
     }
@@ -1126,12 +1134,11 @@ impl<S: Session> Driver<S> {
         let reschedule = hdr.subgroup == 0 && sub.pending_done.is_some();
         let cap = self.options.cap;
         let internal_tx = self.internal_tx.clone();
-        self.reap_tasks();
-        let handle = self.tasks.spawn(async move {
+        let handle = compio::runtime::spawn(async move {
             let outcome =
                 read_dynamic_subgroup(reader, hdr.subgroup, hdr.extensions, cap, target, activity)
                     .await;
-            let _ = internal_tx.send(InternalEvent::SubgroupDone {
+            let _ = internal_tx.try_send(InternalEvent::SubgroupDone {
                 req_id,
                 subgroup: hdr.subgroup,
                 outcome,
@@ -1156,7 +1163,7 @@ impl<S: Session> Driver<S> {
             }
             sub.abort_all();
             let _ = self.write(wire::unsubscribe(req_id));
-            let _ = sub.status.send(TrackEvent::Failed);
+            let _ = sub.status.try_send(TrackEvent::Failed);
         }
     }
 
@@ -1234,13 +1241,34 @@ impl<S: Session> Driver<S> {
             }
             sub.abort_all();
             if let Some((code, reason, _)) = sub.pending_done.take() {
-                let _ = sub.status.send(TrackEvent::Done { code, reason });
+                let _ = sub.status.try_send(TrackEvent::Done { code, reason });
             }
         }
     }
 }
 
-async fn drive<S: Session>(drive: Drive<S>) {
+type ControlRead<E> = Result<(u64, Bytes), ReadError<E>>;
+
+async fn read_control_messages<R: TransportRecvStream>(
+    mut reader: Reader<R>,
+    tx: async_channel::Sender<ControlRead<R::Error>>,
+) -> Stop {
+    loop {
+        match reader.message().await {
+            Ok(message) => {
+                if tx.send(Ok(message)).await.is_err() {
+                    return Stop::Consumer;
+                }
+            }
+            Err(error) => {
+                let _ = tx.send(Err(error)).await;
+                return pending().await;
+            }
+        }
+    }
+}
+
+async fn drive<S: TransportSession>(drive: Drive<S>) {
     let Drive {
         session,
         side,
@@ -1249,22 +1277,21 @@ async fn drive<S: Session>(drive: Drive<S>) {
         initial_mapping,
         next_request_id,
         held_namespace: _held_namespace,
-        on_close,
         ready,
-        mut queued,
+        queued,
         deliver,
-        mut commands,
+        commands,
         track_requests,
-        mut requested,
+        requested,
     } = drive;
 
     let (subscribed_tx, subscription) = oneshot::channel();
-    let (closing, closed) = watch::channel(false);
-    let (drained, mut flushed) = oneshot::channel();
-    let (writes, pending_writes) = mpsc::unbounded_channel();
-    let (decision_tx, mut decisions) = mpsc::unbounded_channel();
-    let (internal_tx, mut internals) = mpsc::unbounded_channel();
-    let (uni_tx, mut unis) = mpsc::unbounded_channel();
+    let (closing, closed) = see::sync::channel(false);
+    let (drained, flushed) = oneshot::channel();
+    let (writes, pending_writes) = async_channel::unbounded();
+    let (decision_tx, decisions) = async_channel::unbounded();
+    let (internal_tx, internals) = async_channel::unbounded();
+    let (uni_tx, unis) = async_channel::unbounded();
     let peer_requests = Arc::new(PeerRequests::new(side, writes.clone()));
 
     let mut driver = Driver {
@@ -1290,7 +1317,7 @@ async fn drive<S: Session>(drive: Drive<S>) {
         track_requests,
         decision_tx,
         internal_tx,
-        tasks: JoinSet::new(),
+        tasks: TaskSet::default(),
         queued_subscribes: VecDeque::new(),
         local_to_req: HashMap::new(),
         outgoing_subs: HashMap::new(),
@@ -1311,66 +1338,115 @@ async fn drive<S: Session>(drive: Drive<S>) {
         return;
     }
 
-    let Control {
-        send, mut reader, ..
-    } = control;
+    let Control { send, reader, .. } = control;
+    let (ctrl_tx, ctrl_rx) = async_channel::bounded(8);
+    let mut ctrl_reader = Box::pin(read_control_messages(reader, ctrl_tx).fuse());
     let mut writer = Box::pin(write_control(send, pending_writes).fuse());
-    let mut publish = Box::pin(
-        publish_control(session.clone(), subscription, &mut queued, closed, drained).fuse(),
-    );
+    let mut publish =
+        Box::pin(publish_control(session.clone(), subscription, &queued, closed, drained).fuse());
     let mut namespaces =
         Box::pin(accept_namespaces(session.clone(), peer_requests, options.allow_tracks).fuse());
     let mut uni_acceptor = Box::pin(accept_unis(session.clone(), uni_tx).fuse());
+    let session_closed = session.closed().fuse();
+    let requested = requested.fuse();
+    pin_mut!(session_closed, requested);
+
+    let mut ctrl_open = true;
+    let mut unis_open = true;
+    let mut commands_open = true;
+    let mut decisions_open = true;
+    let mut internals_open = true;
 
     let (stop, control_receive_done) = loop {
-        tokio::select! {
-            message = reader.message() => match message {
-                Ok((kind, body)) => {
+        let ctrl_fut = if ctrl_open {
+            ctrl_rx.recv().fuse()
+        } else {
+            Fuse::terminated()
+        };
+        let uni_fut = if unis_open {
+            unis.recv().fuse()
+        } else {
+            Fuse::terminated()
+        };
+        let cmd_fut = if commands_open {
+            commands.recv().fuse()
+        } else {
+            Fuse::terminated()
+        };
+        let decision_fut = if decisions_open {
+            decisions.recv().fuse()
+        } else {
+            Fuse::terminated()
+        };
+        let internal_fut = if internals_open {
+            internals.recv().fuse()
+        } else {
+            Fuse::terminated()
+        };
+        pin_mut!(ctrl_fut, uni_fut, cmd_fut, decision_fut, internal_fut);
+
+        select! {
+            message = ctrl_fut => match message {
+                Ok(Ok((kind, body))) => {
                     if driver.handle_control(kind, Body(body)).is_err() {
                         break (Stop::Failed, false);
                     }
                 }
-                Err(error) => break (read_stop(error), false),
+                Ok(Err(error)) => break (read_stop(error), false),
+                Err(_) => ctrl_open = false,
             },
-            stop = &mut writer => break (stop, false),
-            stop = &mut publish => break (stop, false),
-            stop = &mut namespaces => break (stop, false),
-            stop = &mut uni_acceptor => break (stop, false),
-            Some(uni) = unis.recv() => {
-                if let Err(stop) = driver.handle_uni_event(uni) {
-                    break (stop, false);
+            stop = ctrl_reader => break (stop, false),
+            stop = writer => break (stop, false),
+            stop = publish => break (stop, false),
+            stop = namespaces => break (stop, false),
+            stop = uni_acceptor => break (stop, false),
+            uni = uni_fut => match uni {
+                Ok(uni) => {
+                    if let Err(stop) = driver.handle_uni_event(uni) {
+                        break (stop, false);
+                    }
                 }
+                Err(_) => unis_open = false,
             },
-            Some(cmd) = commands.recv() => {
-                if driver.handle_session_cmd(cmd).is_err() {
-                    break (Stop::Failed, false);
+            cmd = cmd_fut => match cmd {
+                Ok(cmd) => {
+                    if driver.handle_session_cmd(cmd).is_err() {
+                        break (Stop::Failed, false);
+                    }
                 }
+                Err(_) => commands_open = false,
             },
-            Some((req_id, decision)) = decisions.recv() => {
-                if driver.handle_track_decision(req_id, decision).is_err() {
-                    break (Stop::Failed, false);
+            decision = decision_fut => match decision {
+                Ok((req_id, decision)) => {
+                    if driver.handle_track_decision(req_id, decision).is_err() {
+                        break (Stop::Failed, false);
+                    }
                 }
+                Err(_) => decisions_open = false,
             },
-            Some(event) = internals.recv() => {
-                let is_control = matches!(event, InternalEvent::ControlStop(_));
-                if let Err(stop) = driver.handle_internal(event) {
-                    break (stop, is_control);
+            event = internal_fut => match event {
+                Ok(event) => {
+                    let is_control = matches!(event, InternalEvent::ControlStop(_));
+                    if let Err(stop) = driver.handle_internal(event) {
+                        break (stop, is_control);
+                    }
                 }
+                Err(_) => internals_open = false,
             },
-            error = session.closed() => break (Stop::Closed(closed_with(&error)), false),
-            request = &mut requested => {
+            error = session_closed => break (Stop::Closed(closed_with(&error)), false),
+            request = requested => {
                 let Ok((code, reason, done)) = request else { return };
                 let _ = closing.send(true);
-                let subscribed = tokio::select! {
-                    result = &mut flushed => result.unwrap_or(false),
-                    _ = &mut publish => false,
-                    _ = sleep(FLUSH) => false,
+                let flush_timer = sleep(FLUSH).fuse();
+                let flushed_fut = flushed.fuse();
+                pin_mut!(flush_timer, flushed_fut);
+                let subscribed = select! {
+                    result = flushed_fut => result.unwrap_or(false),
+                    _ = publish => false,
+                    () = flush_timer => false,
                 };
                 if subscribed {
                     sleep(FLUSH_GRACE).await;
-                }
-                if let Some(on_close) = on_close {
-                    on_close(code);
                 }
                 session.close(u32::from(code) + 64, &reason);
                 let _ = done.send(());
@@ -1406,14 +1482,14 @@ async fn drive<S: Session>(drive: Drive<S>) {
             let _ = ready.send(Err(terminal));
         }
         None => {
-            if let Err(mpsc::error::TrySendError::Full(terminal)) = deliver.try_send(terminal) {
+            if let Err(async_channel::TrySendError::Full(terminal)) = deliver.try_send(terminal) {
                 let _ = timeout(GRACE, deliver.send(terminal)).await;
             }
         }
     }
 }
 
-fn closed_with<E: web_transport_trait::Error>(error: &E) -> Incoming {
+fn closed_with<E: TransportError>(error: &E) -> Incoming {
     match error.session_error() {
         Some((code, reason)) => Incoming::Closed {
             code: code
@@ -1428,11 +1504,11 @@ fn closed_with<E: web_transport_trait::Error>(error: &E) -> Incoming {
     }
 }
 
-async fn write_control<W: web_transport_trait::SendStream>(
+async fn write_control<W: TransportSendStream>(
     mut send: W,
-    mut writes: mpsc::UnboundedReceiver<Bytes>,
+    writes: async_channel::Receiver<Bytes>,
 ) -> Stop {
-    while let Some(message) = writes.recv().await {
+    while let Ok(message) = writes.recv().await {
         if let Err(error) = send.write_all(&message).await {
             return transport_stop(error);
         }
@@ -1440,18 +1516,23 @@ async fn write_control<W: web_transport_trait::SendStream>(
     pending().await
 }
 
-async fn publish_control<S: Session>(
+async fn publish_control<S: TransportSession>(
     session: S,
     subscription: oneshot::Receiver<()>,
-    queued: &mut mpsc::UnboundedReceiver<Bytes>,
-    mut closing: watch::Receiver<bool>,
+    queued: &async_channel::Receiver<Bytes>,
+    mut closing: see::sync::Receiver<bool>,
     drained: oneshot::Sender<bool>,
 ) -> Stop {
-    tokio::select! {
-        result = subscription => if result.is_err() { return pending().await },
-        _ = async { closing.wait_for(|closing| *closing).await.is_ok() } => {
-            let _ = drained.send(false);
-            return pending().await;
+    {
+        let sub_fut = subscription.fuse();
+        let close_fut = closing.wait_for(|closing| *closing).fuse();
+        pin_mut!(sub_fut, close_fut);
+        select! {
+            result = sub_fut => if result.is_err() { return pending().await },
+            _ = close_fut => {
+                let _ = drained.send(false);
+                return pending().await;
+            }
         }
     }
     let mut stream = match session.open_uni().await {
@@ -1465,7 +1546,7 @@ async fn publish_control<S: Session>(
     {
         return transport_stop(error);
     }
-    while let Some(mut frame) = queued.recv().await {
+    while let Ok(mut frame) = queued.recv().await {
         let mut batch = BytesMut::new();
         let mut objects = 0;
         let separate_payload = loop {
@@ -1512,52 +1593,63 @@ async fn recv_oneshot<T>(receiver: &mut Option<oneshot::Receiver<T>>) -> T {
     }
 }
 
+enum TrackWrite<E> {
+    Unsub,
+    Abort(PublishDoneCode, String),
+    Done(Result<(), E>),
+}
+
 #[allow(clippy::too_many_arguments)]
-async fn run_track_publisher<S: Session>(
+async fn run_track_publisher<S: TransportSession>(
     session: S,
     req_id: u64,
     alias: u64,
     priority: u8,
-    mut cmds: mpsc::UnboundedReceiver<PublishCmd>,
+    cmds: async_channel::Receiver<PublishCmd>,
     abort_end: oneshot::Receiver<(PublishDoneCode, String)>,
     unsub: oneshot::Receiver<()>,
-    closed: watch::Sender<bool>,
-    internal_tx: mpsc::UnboundedSender<InternalEvent>,
+    closed: see::sync::Sender<bool>,
+    internal_tx: async_channel::Sender<InternalEvent>,
 ) {
     let mut abort_end = Some(abort_end);
     let mut unsub = Some(unsub);
     let stream_count = Arc::new(AtomicU64::new(0));
-    let (cancel_subgroups_tx, cancel_subgroups_rx) = watch::channel(false);
-    let mut subgroup_tasks: JoinSet<()> = JoinSet::new();
+    let (cancel_subgroups_tx, cancel_subgroups_rx) = see::sync::channel(false);
+    let mut subgroup_tasks = TaskSet::default();
     let mut stream: Option<S::SendStream> = None;
 
     let done = loop {
-        while subgroup_tasks.try_join_next().is_some() {}
-        let cmd = tokio::select! {
-            biased;
-            () = recv_oneshot(&mut unsub) => {
-                if let Some(mut stream) = stream.take() {
-                    stream.reset(0);
-                }
-                let _ = cancel_subgroups_tx.send(true);
-                break None;
-            }
-            (code, reason) = recv_oneshot(&mut abort_end) => {
-                if let Some(mut stream) = stream.take() {
-                    stream.reset(0);
-                }
-                let _ = cancel_subgroups_tx.send(true);
-                break Some((code, reason));
-            }
-            cmd = cmds.recv() => match cmd {
-                Some(cmd) => cmd,
-                None => {
+        subgroup_tasks.reap();
+        let cmd = {
+            let unsub_fut = recv_oneshot(&mut unsub).fuse();
+            let abort_fut = recv_oneshot(&mut abort_end).fuse();
+            let cmd_fut = cmds.recv().fuse();
+            pin_mut!(unsub_fut, abort_fut, cmd_fut);
+            select_biased! {
+                () = unsub_fut => {
                     if let Some(mut stream) = stream.take() {
-                        let _ = stream.finish();
+                        stream.reset(0);
                     }
-                    break Some((PublishDoneCode::TrackEnded, String::new()));
+                    let _ = cancel_subgroups_tx.send(true);
+                    break None;
                 }
-            },
+                (code, reason) = abort_fut => {
+                    if let Some(mut stream) = stream.take() {
+                        stream.reset(0);
+                    }
+                    let _ = cancel_subgroups_tx.send(true);
+                    break Some((code, reason));
+                }
+                cmd = cmd_fut => match cmd {
+                    Ok(cmd) => cmd,
+                    Err(_) => {
+                        if let Some(mut stream) = stream.take() {
+                            let _ = stream.finish();
+                        }
+                        break Some((PublishDoneCode::TrackEnded, String::new()));
+                    }
+                },
+            }
         };
 
         match cmd {
@@ -1591,37 +1683,53 @@ async fn run_track_publisher<S: Session>(
             }
             PublishCmd::Frame(frame) => {
                 if stream.is_none() {
-                    let opened = tokio::select! {
-                        biased;
-                        () = recv_oneshot(&mut unsub) => break None,
-                        (code, reason) = recv_oneshot(&mut abort_end) => break Some((code, reason)),
-                        opened = session.open_uni() => match opened {
-                            Ok(mut s) => {
-                                s.set_priority(send_order(priority));
-                                stream_count.fetch_add(1, Ordering::AcqRel);
-                                let header = wire::subgroup_header(alias, 0, priority);
-                                let wrote = tokio::select! {
-                                    biased;
-                                    () = recv_oneshot(&mut unsub) => {
-                                        s.reset(0);
-                                        break None;
-                                    }
-                                    (code, reason) = recv_oneshot(&mut abort_end) => {
-                                        s.reset(0);
-                                        break Some((code, reason));
-                                    }
-                                    res = s.write_all(&header) => res,
-                                };
-                                if wrote.is_err() {
-                                    s.reset(0);
-                                    break Some((PublishDoneCode::InternalError, "stream write failed".into()));
-                                }
-                                s
-                            }
-                            Err(_) => break None,
+                    let mut s = {
+                        let unsub_fut = recv_oneshot(&mut unsub).fuse();
+                        let abort_fut = recv_oneshot(&mut abort_end).fuse();
+                        let open_fut = session.open_uni().fuse();
+                        pin_mut!(unsub_fut, abort_fut, open_fut);
+                        select_biased! {
+                            () = unsub_fut => break None,
+                            (code, reason) = abort_fut => break Some((code, reason)),
+                            opened = open_fut => match opened {
+                                Ok(s) => s,
+                                Err(_) => break None,
+                            },
                         }
                     };
-                    stream = Some(opened);
+                    s.set_priority(send_order(priority));
+                    stream_count.fetch_add(1, Ordering::AcqRel);
+                    let header = wire::subgroup_header(alias, 0, priority);
+                    let wrote = {
+                        let unsub_fut = recv_oneshot(&mut unsub).fuse();
+                        let abort_fut = recv_oneshot(&mut abort_end).fuse();
+                        let write_fut = s.write_all(&header).fuse();
+                        pin_mut!(unsub_fut, abort_fut, write_fut);
+                        select_biased! {
+                            () = unsub_fut => TrackWrite::Unsub,
+                            (code, reason) = abort_fut => TrackWrite::Abort(code, reason),
+                            res = write_fut => TrackWrite::Done(res),
+                        }
+                    };
+                    match wrote {
+                        TrackWrite::Done(Ok(())) => {}
+                        TrackWrite::Unsub => {
+                            s.reset(0);
+                            break None;
+                        }
+                        TrackWrite::Abort(code, reason) => {
+                            s.reset(0);
+                            break Some((code, reason));
+                        }
+                        TrackWrite::Done(Err(_)) => {
+                            s.reset(0);
+                            break Some((
+                                PublishDoneCode::InternalError,
+                                "stream write failed".into(),
+                            ));
+                        }
+                    }
+                    stream = Some(s);
                 }
                 let s = stream.as_mut().unwrap();
                 let mut batch = BytesMut::new();
@@ -1647,48 +1755,71 @@ async fn run_track_publisher<S: Session>(
                         Err(_) => break None,
                     }
                 };
-                let write_res = tokio::select! {
-                    biased;
-                    () = recv_oneshot(&mut unsub) => {
+                let write_res = {
+                    let unsub_fut = recv_oneshot(&mut unsub).fuse();
+                    let abort_fut = recv_oneshot(&mut abort_end).fuse();
+                    let write_fut = s.write_chunk(batch.freeze()).fuse();
+                    pin_mut!(unsub_fut, abort_fut, write_fut);
+                    select_biased! {
+                        () = unsub_fut => TrackWrite::Unsub,
+                        (code, reason) = abort_fut => TrackWrite::Abort(code, reason),
+                        res = write_fut => TrackWrite::Done(res),
+                    }
+                };
+                match write_res {
+                    TrackWrite::Done(Ok(())) => {}
+                    TrackWrite::Unsub => {
                         s.reset(0);
                         let _ = cancel_subgroups_tx.send(true);
                         break None;
                     }
-                    (code, reason) = recv_oneshot(&mut abort_end) => {
+                    TrackWrite::Abort(code, reason) => {
                         s.reset(0);
                         let _ = cancel_subgroups_tx.send(true);
                         break Some((code, reason));
                     }
-                    res = s.write_chunk(batch.freeze()) => res,
-                };
-                if write_res.is_err() {
-                    if let Some(mut s) = stream.take() {
-                        s.reset(0);
-                    }
-                    let _ = cancel_subgroups_tx.send(true);
-                    break Some((PublishDoneCode::InternalError, "stream write failed".into()));
-                }
-                if let Some(payload) = separate_payload {
-                    let write_res = tokio::select! {
-                        biased;
-                        () = recv_oneshot(&mut unsub) => {
-                            s.reset(0);
-                            let _ = cancel_subgroups_tx.send(true);
-                            break None;
-                        }
-                        (code, reason) = recv_oneshot(&mut abort_end) => {
-                            s.reset(0);
-                            let _ = cancel_subgroups_tx.send(true);
-                            break Some((code, reason));
-                        }
-                        res = s.write_chunk(payload) => res,
-                    };
-                    if write_res.is_err() {
+                    TrackWrite::Done(Err(_)) => {
                         if let Some(mut s) = stream.take() {
                             s.reset(0);
                         }
                         let _ = cancel_subgroups_tx.send(true);
                         break Some((PublishDoneCode::InternalError, "stream write failed".into()));
+                    }
+                }
+                if let Some(payload) = separate_payload {
+                    let write_res = {
+                        let unsub_fut = recv_oneshot(&mut unsub).fuse();
+                        let abort_fut = recv_oneshot(&mut abort_end).fuse();
+                        let write_fut = s.write_chunk(payload).fuse();
+                        pin_mut!(unsub_fut, abort_fut, write_fut);
+                        select_biased! {
+                            () = unsub_fut => TrackWrite::Unsub,
+                            (code, reason) = abort_fut => TrackWrite::Abort(code, reason),
+                            res = write_fut => TrackWrite::Done(res),
+                        }
+                    };
+                    match write_res {
+                        TrackWrite::Done(Ok(())) => {}
+                        TrackWrite::Unsub => {
+                            s.reset(0);
+                            let _ = cancel_subgroups_tx.send(true);
+                            break None;
+                        }
+                        TrackWrite::Abort(code, reason) => {
+                            s.reset(0);
+                            let _ = cancel_subgroups_tx.send(true);
+                            break Some((code, reason));
+                        }
+                        TrackWrite::Done(Err(_)) => {
+                            if let Some(mut s) = stream.take() {
+                                s.reset(0);
+                            }
+                            let _ = cancel_subgroups_tx.send(true);
+                            break Some((
+                                PublishDoneCode::InternalError,
+                                "stream write failed".into(),
+                            ));
+                        }
                     }
                 }
                 if let Some(other) = trailing_cmd {
@@ -1731,29 +1862,35 @@ async fn run_track_publisher<S: Session>(
     let _ = closed.send(true);
     let graceful = matches!(done, Some((PublishDoneCode::TrackEnded, _)));
     if graceful {
-        let drain = async { while subgroup_tasks.join_next().await.is_some() {} };
-        if timeout(FLUSH, drain).await.is_err() {
+        if timeout(FLUSH, subgroup_tasks.join_all()).await.is_err() {
             let _ = cancel_subgroups_tx.send(true);
-            while subgroup_tasks.join_next().await.is_some() {}
+            subgroup_tasks.join_all().await;
         }
     } else {
         let _ = cancel_subgroups_tx.send(true);
-        while subgroup_tasks.join_next().await.is_some() {}
+        subgroup_tasks.join_all().await;
     }
     let done = done.map(|(code, reason)| (code, stream_count.load(Ordering::Acquire), reason));
-    let _ = internal_tx.send(InternalEvent::PublishedEnded { req_id, done });
+    let _ = internal_tx.try_send(InternalEvent::PublishedEnded { req_id, done });
+}
+
+enum SubWrite<E> {
+    Reset(u32),
+    Cancel,
+    TimedOut,
+    Done(Result<(), E>),
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn run_subgroup_publisher<S: Session>(
+async fn run_subgroup_publisher<S: TransportSession>(
     session: S,
     alias: u64,
     subgroup: u64,
     priority: u8,
-    cmds: mpsc::Receiver<Bytes>,
+    cmds: async_channel::Receiver<Bytes>,
     reset: oneshot::Receiver<u32>,
-    cancel: watch::Receiver<bool>,
-    drain: watch::Receiver<bool>,
+    cancel: see::sync::Receiver<bool>,
+    drain: see::sync::Receiver<bool>,
     stream_count: Arc<AtomicU64>,
 ) {
     run_subgroup_publisher_with_timeout(
@@ -1772,79 +1909,96 @@ async fn run_subgroup_publisher<S: Session>(
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn run_subgroup_publisher_with_timeout<S: Session>(
+async fn run_subgroup_publisher_with_timeout<S: TransportSession>(
     session: S,
     alias: u64,
     subgroup: u64,
     priority: u8,
-    mut cmds: mpsc::Receiver<Bytes>,
+    cmds: async_channel::Receiver<Bytes>,
     reset: oneshot::Receiver<u32>,
-    mut cancel: watch::Receiver<bool>,
-    mut drain: watch::Receiver<bool>,
+    mut cancel: see::sync::Receiver<bool>,
+    mut drain: see::sync::Receiver<bool>,
     stream_count: Arc<AtomicU64>,
     delivery_timeout: Duration,
 ) {
     let mut reset = Some(reset);
-    let mut stream = tokio::select! {
-        biased;
-        _ = recv_oneshot(&mut reset) => return,
-        _ = cancel.wait_for(|cancelled| *cancelled) => return,
-        opened = timeout(delivery_timeout, session.open_uni()) => match opened {
-            Ok(Ok(stream)) => stream,
-            Ok(Err(_)) | Err(_) => return,
+    let mut stream = {
+        let reset_fut = recv_oneshot(&mut reset).fuse();
+        let cancel_fut = cancel.wait_for(|cancelled| *cancelled).fuse();
+        let open_fut = timeout(delivery_timeout, session.open_uni()).fuse();
+        pin_mut!(reset_fut, cancel_fut, open_fut);
+        select_biased! {
+            _ = reset_fut => return,
+            _ = cancel_fut => return,
+            opened = open_fut => match opened {
+                Ok(Ok(stream)) => stream,
+                Ok(Err(_)) | Err(_) => return,
+            },
         }
     };
     stream.set_priority(send_order(priority));
     stream_count.fetch_add(1, Ordering::AcqRel);
     let header = wire::subgroup_header(alias, subgroup, priority);
-    let wrote = tokio::select! {
-        biased;
-        code = recv_oneshot(&mut reset) => {
+    let wrote = {
+        let reset_fut = recv_oneshot(&mut reset).fuse();
+        let cancel_fut = cancel.wait_for(|cancelled| *cancelled).fuse();
+        let write_fut = timeout(delivery_timeout, stream.write_all(&header)).fuse();
+        pin_mut!(reset_fut, cancel_fut, write_fut);
+        select_biased! {
+            code = reset_fut => SubWrite::Reset(code),
+            _ = cancel_fut => SubWrite::Cancel,
+            res = write_fut => match res {
+                Ok(res) => SubWrite::Done(res),
+                Err(_) => SubWrite::TimedOut,
+            },
+        }
+    };
+    match wrote {
+        SubWrite::Done(Ok(())) => {}
+        SubWrite::Done(Err(_)) | SubWrite::Cancel => {
+            stream.reset(0);
+            return;
+        }
+        SubWrite::Reset(code) => {
             stream.reset(code);
             return;
         }
-        _ = cancel.wait_for(|cancelled| *cancelled) => {
-            stream.reset(0);
-            return;
-        }
-        res = timeout(delivery_timeout, stream.write_all(&header)) => res,
-    };
-    match wrote {
-        Ok(Ok(())) => {}
-        Ok(Err(_)) => {
-            stream.reset(0);
-            return;
-        }
-        Err(_) => {
+        SubWrite::TimedOut => {
             stream.reset(RESET_DELIVERY_TIMEOUT);
             return;
         }
     }
 
     loop {
-        let frame = tokio::select! {
-            biased;
-            code = recv_oneshot(&mut reset) => {
-                stream.reset(code);
-                return;
-            }
-            _ = cancel.wait_for(|cancelled| *cancelled) => {
-                stream.reset(0);
-                return;
-            }
-            cmd = cmds.recv() => match cmd {
-                Some(frame) => frame,
-                None => {
-                    let _ = stream.finish();
+        let frame = {
+            let reset_fut = recv_oneshot(&mut reset).fuse();
+            let cancel_fut = cancel.wait_for(|cancelled| *cancelled).fuse();
+            let cmd_fut = cmds.recv().fuse();
+            let drain_fut = drain.wait_for(|closed| *closed).fuse();
+            pin_mut!(reset_fut, cancel_fut, cmd_fut, drain_fut);
+            select_biased! {
+                code = reset_fut => {
+                    stream.reset(code);
                     return;
                 }
-            },
-            _ = drain.wait_for(|closed| *closed) => {
-                match cmds.try_recv() {
+                _ = cancel_fut => {
+                    stream.reset(0);
+                    return;
+                }
+                cmd = cmd_fut => match cmd {
                     Ok(frame) => frame,
                     Err(_) => {
                         let _ = stream.finish();
                         return;
+                    }
+                },
+                _ = drain_fut => {
+                    match cmds.try_recv() {
+                        Ok(frame) => frame,
+                        Err(_) => {
+                            let _ = stream.finish();
+                            return;
+                        }
                     }
                 }
             }
@@ -1867,49 +2021,61 @@ async fn run_subgroup_publisher_with_timeout<S: Session>(
                 Err(_) => break None,
             }
         };
-        let write_res = tokio::select! {
-            biased;
-            code = recv_oneshot(&mut reset) => {
+        let write_res = {
+            let reset_fut = recv_oneshot(&mut reset).fuse();
+            let cancel_fut = cancel.wait_for(|cancelled| *cancelled).fuse();
+            let write_fut = timeout(delivery_timeout, stream.write_chunk(batch.freeze())).fuse();
+            pin_mut!(reset_fut, cancel_fut, write_fut);
+            select_biased! {
+                code = reset_fut => SubWrite::Reset(code),
+                _ = cancel_fut => SubWrite::Cancel,
+                res = write_fut => match res {
+                    Ok(res) => SubWrite::Done(res),
+                    Err(_) => SubWrite::TimedOut,
+                },
+            }
+        };
+        match write_res {
+            SubWrite::Done(Ok(())) => {}
+            SubWrite::Done(Err(_)) | SubWrite::Cancel => {
+                stream.reset(0);
+                return;
+            }
+            SubWrite::Reset(code) => {
                 stream.reset(code);
                 return;
             }
-            _ = cancel.wait_for(|cancelled| *cancelled) => {
-                stream.reset(0);
-                return;
-            }
-            res = timeout(delivery_timeout, stream.write_chunk(batch.freeze())) => res,
-        };
-        match write_res {
-            Ok(Ok(())) => {}
-            Ok(Err(_)) => {
-                stream.reset(0);
-                return;
-            }
-            Err(_) => {
+            SubWrite::TimedOut => {
                 stream.reset(RESET_DELIVERY_TIMEOUT);
                 return;
             }
         }
         if let Some(payload) = separate_payload {
-            let write_res = tokio::select! {
-                biased;
-                code = recv_oneshot(&mut reset) => {
+            let write_res = {
+                let reset_fut = recv_oneshot(&mut reset).fuse();
+                let cancel_fut = cancel.wait_for(|cancelled| *cancelled).fuse();
+                let write_fut = timeout(delivery_timeout, stream.write_chunk(payload)).fuse();
+                pin_mut!(reset_fut, cancel_fut, write_fut);
+                select_biased! {
+                    code = reset_fut => SubWrite::Reset(code),
+                    _ = cancel_fut => SubWrite::Cancel,
+                    res = write_fut => match res {
+                        Ok(res) => SubWrite::Done(res),
+                        Err(_) => SubWrite::TimedOut,
+                    },
+                }
+            };
+            match write_res {
+                SubWrite::Done(Ok(())) => {}
+                SubWrite::Done(Err(_)) | SubWrite::Cancel => {
+                    stream.reset(0);
+                    return;
+                }
+                SubWrite::Reset(code) => {
                     stream.reset(code);
                     return;
                 }
-                _ = cancel.wait_for(|cancelled| *cancelled) => {
-                    stream.reset(0);
-                    return;
-                }
-                res = timeout(delivery_timeout, stream.write_chunk(payload)) => res,
-            };
-            match write_res {
-                Ok(Ok(())) => {}
-                Ok(Err(_)) => {
-                    stream.reset(0);
-                    return;
-                }
-                Err(_) => {
+                SubWrite::TimedOut => {
                     stream.reset(RESET_DELIVERY_TIMEOUT);
                     return;
                 }
@@ -1918,13 +2084,13 @@ async fn run_subgroup_publisher_with_timeout<S: Session>(
     }
 }
 
-async fn accept_unis<S: Session>(
+async fn accept_unis<S: TransportSession>(
     session: S,
-    unis: mpsc::UnboundedSender<UniEvent<S::RecvStream>>,
+    unis: async_channel::Sender<UniEvent<S::RecvStream>>,
 ) -> Stop {
-    let mut header_tasks: JoinSet<()> = JoinSet::new();
+    let mut header_tasks = TaskSet::default();
     loop {
-        while header_tasks.try_join_next().is_some() {}
+        header_tasks.reap();
         let stream = match session.accept_uni().await {
             Ok(stream) => stream,
             Err(error) => return transport_stop(error),
@@ -1934,16 +2100,16 @@ async fn accept_unis<S: Session>(
             let mut reader = Reader::new(stream);
             match header(&mut reader).await {
                 Ok(hdr) => {
-                    let _ = unis.send(UniEvent::Header(hdr, reader));
+                    let _ = unis.try_send(UniEvent::Header(hdr, reader));
                 }
                 Err(ReadError::Malformed | ReadError::Finished) => {
-                    let _ = unis.send(UniEvent::MalformedHeader);
+                    let _ = unis.try_send(UniEvent::MalformedHeader);
                 }
                 Err(ReadError::Transport(error)) => {
                     if error.stream_error().is_some() {
-                        let _ = unis.send(UniEvent::MalformedHeader);
+                        let _ = unis.try_send(UniEvent::MalformedHeader);
                     } else {
-                        let _ = unis.send(UniEvent::TransportLost);
+                        let _ = unis.try_send(UniEvent::TransportLost);
                     }
                 }
             }
@@ -1951,11 +2117,11 @@ async fn accept_unis<S: Session>(
     }
 }
 
-async fn read_control_stream<R: web_transport_trait::RecvStream>(
+async fn read_control_stream<R: TransportRecvStream>(
     mut reader: Reader<R>,
     extensions: bool,
     cap: u64,
-    deliver: mpsc::Sender<Incoming>,
+    deliver: async_channel::Sender<Incoming>,
 ) -> Stop {
     loop {
         match next_object(&mut reader, extensions, cap).await {
@@ -1973,12 +2139,12 @@ async fn read_control_stream<R: web_transport_trait::RecvStream>(
     }
 }
 
-async fn read_dynamic_subgroup<R: web_transport_trait::RecvStream>(
+async fn read_dynamic_subgroup<R: TransportRecvStream>(
     mut reader: Reader<R>,
     subgroup: u64,
     extensions: bool,
     cap: u64,
-    deliver: mpsc::Sender<TrackEvent>,
+    deliver: async_channel::Sender<TrackEvent>,
     activity: Arc<AtomicU64>,
 ) -> SubgroupOutcome {
     loop {
@@ -2027,7 +2193,7 @@ async fn read_dynamic_subgroup<R: web_transport_trait::RecvStream>(
     }
 }
 
-async fn header<R: web_transport_trait::RecvStream>(
+async fn header<R: TransportRecvStream>(
     reader: &mut Reader<R>,
 ) -> Result<SubgroupHeader, ReadError<R::Error>> {
     let kind = reader.varint().await?;
@@ -2065,7 +2231,7 @@ enum ObjectError {
     TransportLost,
 }
 
-fn object_read_error<E: web_transport_trait::Error>(error: ReadError<E>) -> ObjectError {
+fn object_read_error<E: TransportError>(error: ReadError<E>) -> ObjectError {
     match error {
         ReadError::Malformed | ReadError::Finished => ObjectError::Malformed,
         ReadError::Transport(error) => match error.stream_error() {
@@ -2075,7 +2241,7 @@ fn object_read_error<E: web_transport_trait::Error>(error: ReadError<E>) -> Obje
     }
 }
 
-async fn next_object<R: web_transport_trait::RecvStream>(
+async fn next_object<R: TransportRecvStream>(
     reader: &mut Reader<R>,
     extensions: bool,
     cap: u64,
@@ -2107,7 +2273,7 @@ async fn next_object<R: web_transport_trait::RecvStream>(
         .map_err(object_read_error)
 }
 
-async fn accept_namespaces<S: Session>(
+async fn accept_namespaces<S: TransportSession>(
     session: S,
     peer_requests: Arc<PeerRequests>,
     allow_tracks: bool,
@@ -2176,7 +2342,7 @@ fn subscribe_namespace_reply(
     Ok((reply.freeze(), true))
 }
 
-fn transport_stop<E: web_transport_trait::Error>(error: E) -> Stop {
+fn transport_stop<E: TransportError>(error: E) -> Stop {
     if error.stream_error().is_some() {
         Stop::Failed
     } else {
@@ -2184,14 +2350,14 @@ fn transport_stop<E: web_transport_trait::Error>(error: E) -> Stop {
     }
 }
 
-fn read_stop<E: web_transport_trait::Error>(error: ReadError<E>) -> Stop {
+fn read_stop<E: TransportError>(error: ReadError<E>) -> Stop {
     match error {
         ReadError::Malformed | ReadError::Finished => Stop::Failed,
         ReadError::Transport(error) => transport_stop(error),
     }
 }
 
-pub(crate) fn transport_error<E: web_transport_trait::Error>(error: E) -> Error {
+pub(crate) fn transport_error<E: TransportError>(error: E) -> Error {
     match error.session_error() {
         Some((code, _)) => Error::Closed(
             code.checked_sub(64)
@@ -2201,7 +2367,7 @@ pub(crate) fn transport_error<E: web_transport_trait::Error>(error: E) -> Error 
     }
 }
 
-fn read_error<E: web_transport_trait::Error>(error: ReadError<E>) -> Error {
+fn read_error<E: TransportError>(error: ReadError<E>) -> Error {
     match error {
         ReadError::Malformed | ReadError::Finished => Error::Protocol,
         ReadError::Transport(error) => transport_error(error),
@@ -2211,6 +2377,7 @@ fn read_error<E: web_transport_trait::Error>(error: ReadError<E>) -> Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use bytes::Buf;
     use std::fmt;
 
     #[derive(Clone, Debug)]
@@ -2228,7 +2395,7 @@ mod tests {
 
     impl std::error::Error for FakeError {}
 
-    impl web_transport_trait::Error for FakeError {
+    impl TransportError for FakeError {
         fn session_error(&self) -> Option<(u32, String)> {
             None
         }
@@ -2244,14 +2411,10 @@ mod tests {
         reset_code: u32,
     }
 
-    impl web_transport_trait::RecvStream for ResetRecvStream {
+    impl TransportRecvStream for ResetRecvStream {
         type Error = FakeError;
 
         fn stop(&mut self, _code: u32) {}
-
-        async fn read(&mut self, _dst: &mut [u8]) -> Result<Option<usize>, Self::Error> {
-            Err(FakeError::StreamReset(self.reset_code))
-        }
 
         async fn read_chunk(&mut self, _max: usize) -> Result<Option<Bytes>, Self::Error> {
             Err(FakeError::StreamReset(self.reset_code))
@@ -2267,7 +2430,7 @@ mod tests {
         fail_writes: bool,
     }
 
-    impl web_transport_trait::SendStream for StalledSendStream {
+    impl TransportSendStream for StalledSendStream {
         type Error = FakeError;
 
         fn set_priority(&mut self, _order: u8) {}
@@ -2282,16 +2445,22 @@ mod tests {
             }
         }
 
-        async fn write(&mut self, _buf: &[u8]) -> Result<usize, Self::Error> {
+        async fn write(&mut self, buf: &[u8]) -> Result<usize, Self::Error> {
             if self.fail_writes {
                 pending().await
             } else {
-                Ok(_buf.len())
+                Ok(buf.len())
             }
         }
 
-        async fn write_chunk(&mut self, _buf: Bytes) -> Result<(), Self::Error> {
-            pending().await
+        async fn write_buf<B: Buf + Send>(&mut self, buf: &mut B) -> Result<usize, Self::Error> {
+            if self.fail_writes {
+                pending().await
+            } else {
+                let len = buf.chunk().len();
+                buf.advance(len);
+                Ok(len)
+            }
         }
 
         async fn closed(&mut self) -> Result<(), Self::Error> {
@@ -2304,7 +2473,7 @@ mod tests {
         reset_tx: Arc<Mutex<Option<oneshot::Sender<u32>>>>,
     }
 
-    impl web_transport_trait::Session for StalledSession {
+    impl TransportSession for StalledSession {
         type SendStream = StalledSendStream;
         type RecvStream = ResetRecvStream;
         type Error = FakeError;
@@ -2334,38 +2503,26 @@ mod tests {
         async fn closed(&self) -> Self::Error {
             pending().await
         }
-
-        fn send_datagram(&self, _payload: Bytes) -> Result<(), Self::Error> {
-            Ok(())
-        }
-
-        async fn recv_datagram(&self) -> Result<Bytes, Self::Error> {
-            pending().await
-        }
-
-        fn max_datagram_size(&self) -> usize {
-            0
-        }
     }
 
-    #[tokio::test]
+    #[compio::test]
     async fn subgroup_zero_stream_reset_emits_track_event() {
         let reader = Reader::new(ResetRecvStream { reset_code: 0x42 });
-        let (deliver_tx, mut deliver_rx) = mpsc::channel(4);
+        let (deliver_tx, deliver_rx) = async_channel::bounded(4);
         let activity = Arc::new(AtomicU64::new(0));
 
         let outcome = read_dynamic_subgroup(reader, 0, false, 1024, deliver_tx, activity).await;
         assert!(matches!(outcome, SubgroupOutcome::Reset));
         assert_eq!(
             deliver_rx.recv().await,
-            Some(TrackEvent::SubgroupReset {
+            Ok(TrackEvent::SubgroupReset {
                 subgroup: 0,
                 code: 0x42,
             })
         );
     }
 
-    #[tokio::test]
+    #[compio::test]
     async fn stalled_subgroup_publisher_resets_stream_on_delivery_timeout() {
         assert_eq!(DELIVERY_TIMEOUT, Duration::from_secs(30));
 
@@ -2373,13 +2530,13 @@ mod tests {
         let session = StalledSession {
             reset_tx: Arc::new(Mutex::new(Some(reset_tx))),
         };
-        let (cmds_tx, cmds_rx) = mpsc::channel(4);
+        let (cmds_tx, cmds_rx) = async_channel::bounded(4);
         let (_sub_reset_tx, sub_reset_rx) = oneshot::channel();
-        let (_cancel_tx, cancel_rx) = watch::channel(false);
-        let (_drain_tx, drain_rx) = watch::channel(false);
+        let (_cancel_tx, cancel_rx) = see::sync::channel(false);
+        let (_drain_tx, drain_rx) = see::sync::channel(false);
         let stream_count = Arc::new(AtomicU64::new(0));
 
-        let task = tokio::spawn(run_subgroup_publisher_with_timeout(
+        let task = compio::runtime::spawn(run_subgroup_publisher_with_timeout(
             session,
             1,
             1,

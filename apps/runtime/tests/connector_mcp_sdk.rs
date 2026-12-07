@@ -171,7 +171,7 @@ fn body(side: &JsonValue) -> Option<JsonValue> {
     }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn the_engine_matches_the_installed_sdk_server_and_serves_its_client() {
     let fixture = Fixture::new().await;
     let peer = Peer::authenticate(
@@ -208,7 +208,7 @@ async fn the_engine_matches_the_installed_sdk_server_and_serves_its_client() {
             Arc::new(std::sync::atomic::AtomicBool::new(false)),
         ),
     });
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let listener = compio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let router = Router::new().route(
         "/api/mcp/devices/device-a",
@@ -217,24 +217,25 @@ async fn the_engine_matches_the_installed_sdk_server_and_serves_its_client() {
             move |headers: HeaderMap, body: Bytes| serve(context.clone(), headers, body)
         }),
     );
-    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let mut server = ycoding_core::exec::spawn_local(async move {
+        cyper_axum::serve(listener, router).await.unwrap()
+    });
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .ancestors()
         .nth(2)
         .unwrap()
         .to_path_buf();
-    let output = tokio::process::Command::new("bun")
+    let mut command = compio::process::Command::new("bun");
+    command
         .args(["-e", SCRIPT])
         .current_dir(root)
         .env(
             "MCP_RUST_URL",
             format!("http://{address}/api/mcp/devices/device-a"),
         )
-        .env("MCP_SESSION", &fixture.root)
-        .stdin(Stdio::null())
-        .output()
-        .await
-        .unwrap();
+        .env("MCP_SESSION", &fixture.root);
+    command.stdin(Stdio::null()).unwrap();
+    let output = command.output().await.unwrap();
     server.abort();
     assert!(
         output.status.success(),

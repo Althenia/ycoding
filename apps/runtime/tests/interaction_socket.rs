@@ -1,23 +1,23 @@
 mod support;
 #[cfg(unix)]
-use futures_util::{SinkExt, StreamExt};
-use std::sync::Arc;
 #[cfg(unix)]
-use std::{net::Ipv4Addr, os::unix::fs::PermissionsExt, path::Path};
+use compio::net::TcpListener;
 #[cfg(unix)]
-use tokio::net::TcpListener;
-#[cfg(unix)]
-use tokio_tungstenite::tungstenite::Message;
-use tokio_tungstenite::{
+use compio_ws::tungstenite::Message;
+use compio_ws::{
     connect_async,
     tungstenite::{self, client::IntoClientRequest},
 };
+use futures_util::StreamExt;
+use std::sync::Arc;
+#[cfg(unix)]
+use std::{net::Ipv4Addr, os::unix::fs::PermissionsExt, path::Path};
 #[cfg(unix)]
 use ycoding_core::platform::interaction::macos;
 use ycoding_core::platform::interaction::{Authority, Options, chrome};
 use ycoding_runtime::{LocalAuth, standard};
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn chrome_socket_is_unavailable_without_native_helper() {
     let authority = Authority::new(Options::default());
     let profiles = std::env::temp_dir().join(format!(
@@ -81,7 +81,7 @@ done
 }
 
 #[cfg(unix)]
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn chrome_socket_is_unavailable_when_native_helper_refuses_hello() {
     let authority = Authority::new(Options::default());
     let directory = std::env::temp_dir().join(format!(
@@ -121,7 +121,7 @@ async fn chrome_socket_is_unavailable_when_native_helper_refuses_hello() {
 }
 
 #[cfg(unix)]
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn chrome_socket_uses_the_bound_origin_and_exact_extension_admission() {
     let authority = Authority::new(Options::default());
     let directory = std::env::temp_dir().join(format!(
@@ -198,7 +198,7 @@ async fn chrome_socket_uses_the_bound_origin_and_exact_extension_admission() {
     let (mut socket, response) = connect_async(request).await.unwrap();
     assert_eq!(response.status().as_u16(), 101);
     socket.send(Message::Text("{}".into())).await.unwrap();
-    let message = tokio::time::timeout(support::WAIT, socket.next())
+    let message = ycoding_core::exec::timeout(support::WAIT, socket.next())
         .await
         .unwrap()
         .unwrap()
@@ -219,12 +219,12 @@ async fn chrome_socket_uses_the_bound_origin_and_exact_extension_admission() {
     std::fs::remove_dir_all(directory).unwrap();
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn absent_native_helper_never_grants_isolated_consent() {
-    let (changes, mut changed) = tokio::sync::mpsc::unbounded_channel();
+    let (changes, changed) = async_channel::unbounded();
     let authority = Authority::new(Options {
         changed: Arc::new(move |_, _| {
-            let _ = changes.send(());
+            let _ = changes.try_send(());
         }),
         ..Options::default()
     });
@@ -253,7 +253,7 @@ async fn absent_native_helper_never_grants_isolated_consent() {
         return;
     }
     let generation = status["generation"].as_str().unwrap().to_owned();
-    tokio::time::timeout(support::WAIT, async {
+    ycoding_core::exec::timeout(support::WAIT, async {
         loop {
             changed.recv().await.unwrap();
             if authority.status("ses_native_absent")["state"] == "stopped" {

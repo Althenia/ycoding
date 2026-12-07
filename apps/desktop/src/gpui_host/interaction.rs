@@ -239,7 +239,7 @@ impl Desktop {
             field,
             invalid,
             Rc::new(move |action| {
-                let _ = sender.send(super::Action::Interaction(action));
+                let _ = sender.try_send(super::Action::Interaction(action));
             }),
         )
         .into_any_element()
@@ -252,7 +252,7 @@ impl Desktop {
             view,
             self.preview_requested(view),
             Rc::new(move |action| {
-                let _ = sender.send(super::Action::Interaction(action));
+                let _ = sender.try_send(super::Action::Interaction(action));
             }),
         )
     }

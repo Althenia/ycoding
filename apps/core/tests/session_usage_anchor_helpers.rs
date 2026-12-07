@@ -1,9 +1,8 @@
-use std::{sync::Arc, time::Duration};
-use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
+use compio::{
+    io::{AsyncRead, AsyncWriteExt},
     net::TcpListener,
-    sync::mpsc,
 };
+use std::{sync::Arc, time::Duration};
 use ycoding_ai::route::Executor;
 use ycoding_core::{
     resources::{
@@ -46,7 +45,7 @@ const PROMPT: &str = "Fix failing build";
 const DECISION: &str = r#"{"provider":"agent","request":{"state":{"action":"read"},"questions":[{"type":"choice","name":"route","instructions":"Choose based on evidence","choices":[{"value":"keep-current"},{"value":"review"}]}]}}"#;
 
 async fn within<T>(future: impl std::future::Future<Output = T>) -> T {
-    tokio::time::timeout(Duration::from_secs(30), future)
+    ycoding_core::exec::timeout(Duration::from_secs(30), future)
         .await
         .expect("operation did not finish within 30 seconds")
 }
@@ -84,19 +83,18 @@ async fn scripted(
     reply: (u16, String),
 ) -> (
     String,
-    mpsc::UnboundedReceiver<JsonValue>,
-    tokio::task::JoinHandle<()>,
+    async_channel::Receiver<JsonValue>,
+    ycoding_core::exec::TaskHandle<()>,
 ) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = format!("http://{}", listener.local_addr().unwrap());
-    let (send, receive) = mpsc::unbounded_channel();
-    let task = tokio::spawn(async move {
+    let (send, receive) = async_channel::unbounded();
+    let task = ycoding_core::exec::spawn_local(async move {
         let (status, reply) = reply;
         let (mut stream, _) = listener.accept().await.unwrap();
         let mut request = Vec::new();
-        let mut buffer = [0u8; 4096];
         let boundary = loop {
-            let read = stream.read(&mut buffer).await.unwrap();
+            let (read, buffer) = stream.read(Vec::with_capacity(4096)).await.unwrap();
             assert!(read > 0);
             request.extend_from_slice(&buffer[..read]);
             if let Some(boundary) = request.windows(4).position(|bytes| bytes == b"\r\n\r\n") {
@@ -113,18 +111,18 @@ async fn scripted(
             })
             .unwrap();
         while request.len() - boundary < length {
-            let read = stream.read(&mut buffer).await.unwrap();
+            let (read, buffer) = stream.read(Vec::with_capacity(4096)).await.unwrap();
             assert!(read > 0);
             request.extend_from_slice(&buffer[..read]);
         }
         let body = parse_json(std::str::from_utf8(&request[boundary..boundary + length]).unwrap())
             .unwrap();
-        send.send(body).unwrap();
+        send.try_send(body).unwrap();
         let response = format!(
             "HTTP/1.1 {status} Response\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
             reply.len()
         );
-        stream.write_all(response.as_bytes()).await.unwrap();
+        stream.write_all(response.into_bytes()).await.0.unwrap();
     });
     (address, receive, task)
 }
@@ -151,8 +149,8 @@ struct World {
     sessions: Service,
     title: title::Service,
     decision: decision::Service,
-    requests: mpsc::UnboundedReceiver<JsonValue>,
-    server: tokio::task::JoinHandle<()>,
+    requests: async_channel::Receiver<JsonValue>,
+    server: ycoding_core::exec::TaskHandle<()>,
 }
 
 async fn world(first: First, decision_reply: bool) -> World {
@@ -319,7 +317,7 @@ fn request(session: &str, input: &str, event: &str) -> Request {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_title_request_is_attributed_to_the_resolved_first_prompt() {
     for (first, expected) in [
         (First::Admitted, Some(anchor("ses_one", "msg_first"))),
@@ -335,7 +333,7 @@ async fn a_title_request_is_attributed_to_the_resolved_first_prompt() {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_decision_request_is_attributed_to_the_sessions_current_prompt_or_to_none() {
     for (first, expected) in [
         (First::Admitted, Some(anchor("ses_one", "msg_first"))),
@@ -388,7 +386,7 @@ fn admit_seeded_user(f: &Fixture) {
         .unwrap();
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn prediction_and_prompt_requests_are_attributed_at_entry() {
     within(async {
         for admitted in [false, true] {
@@ -440,7 +438,7 @@ async fn prediction_and_prompt_requests_are_attributed_at_entry() {
     .await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_goal_request_is_attributed_at_entry() {
     within(async {
         for admitted in [false, true] {

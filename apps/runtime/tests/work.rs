@@ -19,7 +19,7 @@ use ycoding_core::ycoding_store::{
 use ycoding_protocol::v5;
 
 async fn bounded<F: std::future::Future>(future: F) -> F::Output {
-    tokio::time::timeout(Duration::from_secs(60), future)
+    ycoding_core::exec::timeout(Duration::from_secs(60), future)
         .await
         .expect("test exceeded its time bound")
 }
@@ -105,7 +105,7 @@ fn adopt(child: &str, parent: &str) {
         .unwrap();
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn outstanding_ancestry_ignores_idle_families_and_preserves_cycles_and_missing_parents() {
     bounded(async {
         for session in [
@@ -201,7 +201,7 @@ async fn outstanding_ancestry_ignores_idle_families_and_preserves_cycles_and_mis
     .await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn outstanding_reports_work_owed_running_failed_and_lost_sessions() {
     bounded(async {
         for session in [
@@ -362,7 +362,7 @@ fn child_task(
     })
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn outstanding_waiting_includes_the_child_running_parent_and_root_and_is_present_when_empty()
 {
     bounded(async {
@@ -435,7 +435,7 @@ async fn outstanding_waiting_includes_the_child_running_parent_and_root_and_is_p
     .await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn outstanding_lost_excludes_subagents_whose_task_is_terminal() {
     bounded(async {
         for session in ["ses_lost_parent", "ses_lost_finished", "ses_lost_working"] {
@@ -487,7 +487,7 @@ async fn outstanding_lost_excludes_subagents_whose_task_is_terminal() {
     .await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn a_job_shell_notice_for_a_missing_session_fails_as_not_found() {
     bounded(async {
         let error = world()
@@ -568,7 +568,7 @@ fn ephemeral(subscriber: &Subscriber, event_type: &str) -> Ephemeral {
     }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn todo_update_replaces_the_list_publishes_todo_updated_and_reports_unknown_sessions() {
     bounded(async {
         insert_session("ses_todo_update", "/loc/todo", None).await;
@@ -704,7 +704,7 @@ async fn todo_update_replaces_the_list_publishes_todo_updated_and_reports_unknow
     .await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn permission_events_reach_feed_subscribers_and_the_public_wire() {
     bounded(async {
         insert_session("ses_feed_perm", "/loc/feedperm", None).await;

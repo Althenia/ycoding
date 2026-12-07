@@ -1,7 +1,8 @@
 use super::{Cancellation, HttpRequest, HttpResponse, ResultFuture, Transport, failure};
+use futures_util::{FutureExt, Stream, StreamExt};
 use std::{
     collections::BTreeMap,
-    net::{IpAddr, Ipv4Addr, SocketAddr},
+    net::{IpAddr, Ipv4Addr},
     sync::Arc,
     time::Duration,
 };
@@ -161,8 +162,26 @@ impl Transport for ProtectedHttp {
                 }
                 Ok(response)
             };
-            tokio::select! {biased;_=cancellation.cancelled()=>Err(unreachable_endpoint()),result=tokio::time::timeout(timeout,work)=>result.map_err(|_|failure(FailureCategory::CallbackEndpoint,FailureReason::Timeout))?}
+            let cancelled = cancellation.cancelled().fuse();
+            let timed = crate::exec::timeout(timeout, work).fuse();
+            futures_util::pin_mut!(cancelled, timed);
+            futures_util::select_biased! {
+                _ = cancelled => Err(unreachable_endpoint()),
+                result = timed => result.map_err(|_| failure(FailureCategory::CallbackEndpoint, FailureReason::Timeout))?,
+            }
         })
+    }
+}
+
+struct FixedResolver(IpAddr);
+impl cyper::resolve::Resolve for FixedResolver {
+    type Err = cyper::Error;
+
+    async fn resolve(
+        &self,
+        _uri: &http::Uri,
+    ) -> Result<impl Stream<Item = IpAddr> + '_, Self::Err> {
+        Ok(futures_util::stream::once(std::future::ready(self.0)))
     }
 }
 
@@ -170,10 +189,13 @@ struct SystemNetwork;
 impl Network for SystemNetwork {
     fn resolve(&self, hostname: String, _: Cancellation) -> ResultFuture<'_, Vec<IpAddr>> {
         Box::pin(async move {
-            tokio::net::lookup_host((hostname.as_str(), 0))
-                .await
-                .map(|addresses| addresses.map(|address| address.ip()).collect())
-                .map_err(|_| unreachable_endpoint())
+            crate::exec::spawn_blocking(move || {
+                std::net::ToSocketAddrs::to_socket_addrs(&(hostname.as_str(), 0u16))
+            })
+            .await
+            .map_err(|_| unreachable_endpoint())?
+            .map(|addresses| addresses.map(|address| address.ip()).collect())
+            .map_err(|_| unreachable_endpoint())
         })
     }
     fn connect(&self, input: Connect, _: Cancellation) -> ResultFuture<'_, HttpResponse> {
@@ -181,15 +203,12 @@ impl Network for SystemNetwork {
             if input.hostname != input.servername || !is_public_address(input.address) {
                 return Err(rejected());
             }
-            let client = reqwest::Client::builder()
+            let _ = compio::rustls::crypto::ring::default_provider().install_default();
+            let client = crate::exec::http_client_builder()
+                .use_rustls_default()
                 .no_proxy()
-                .https_only(true)
-                .redirect(reqwest::redirect::Policy::none())
-                .timeout(Duration::from_millis(input.timeout_ms.min(10_000)))
-                .resolve_to_addrs(
-                    &input.hostname,
-                    &[SocketAddr::new(input.address, input.port)],
-                )
+                .redirect(cyper::redirect::Policy::none())
+                .custom_resolver(FixedResolver(input.address))
                 .build()
                 .map_err(|_| unreachable_endpoint())?;
             let hostname = if input.hostname.contains(':') {
@@ -197,37 +216,49 @@ impl Network for SystemNetwork {
             } else {
                 input.hostname
             };
-            let mut request =
-                client.post(format!("https://{hostname}:{}{}", input.port, input.path));
-            for (name, value) in input.headers {
-                request = request.header(name, value);
-            }
-            let response = request
-                .body(input.body)
-                .send()
-                .await
+            let mut request = client
+                .post(format!("https://{hostname}:{}{}", input.port, input.path))
                 .map_err(|_| unreachable_endpoint())?;
-            read_response(response).await
+            for (name, value) in input.headers {
+                request = request
+                    .header(name, value)
+                    .map_err(|_| unreachable_endpoint())?;
+            }
+            let timeout = Duration::from_millis(input.timeout_ms.min(10_000));
+            let response = crate::exec::timeout(timeout, request.body(input.body).send())
+                .await
+                .map_err(|_| unreachable_endpoint())?
+                .map_err(|_| unreachable_endpoint())?;
+            let status = response.status().as_u16();
+            let content_length = response.content_length().or_else(|| {
+                response
+                    .headers()
+                    .get(http::header::CONTENT_LENGTH)
+                    .and_then(|value| value.to_str().ok())
+                    .and_then(|value| value.parse().ok())
+            });
+            read_response(status, content_length, response).await
         })
     }
 }
 
-async fn read_response(mut response: reqwest::Response) -> Result<HttpResponse, Failure> {
-    let status = response.status().as_u16();
+async fn read_response<E>(
+    status: u16,
+    content_length: Option<u64>,
+    mut body: impl Stream<Item = Result<compio::bytes::Bytes, E>> + Unpin,
+) -> Result<HttpResponse, Failure> {
     if matches!(status, 410 | 413) {
         return Ok(HttpResponse {
             status,
             body: String::new(),
         });
     }
-    if response
-        .content_length()
-        .is_some_and(|length| length > 262_144)
-    {
+    if content_length.is_some_and(|length| length > 262_144) {
         return Err(payload_too_large());
     }
     let mut bytes = Vec::new();
-    while let Some(chunk) = response.chunk().await.map_err(|_| unreachable_endpoint())? {
+    while let Some(chunk) = body.next().await {
+        let chunk = chunk.map_err(|_| unreachable_endpoint())?;
         if bytes.len().saturating_add(chunk.len()) > 262_144 {
             return Err(payload_too_large());
         }
@@ -263,40 +294,42 @@ mod response_tests {
     use super::read_response;
     use ycoding_schema::mcp_events::FailureReason;
 
-    fn response(status: u16, length: Option<usize>, body: Vec<u8>) -> reqwest::Response {
-        let builder = axum::http::Response::builder().status(status);
-        let builder = match length {
-            Some(length) => builder.header("content-length", length.to_string()),
-            None => builder,
-        };
-        builder.body(reqwest::Body::from(body)).unwrap().into()
+    async fn read(
+        status: u16,
+        length: Option<usize>,
+        body: Vec<u8>,
+    ) -> Result<super::HttpResponse, ycoding_schema::mcp_events::Failure> {
+        let stream = futures_util::stream::once(std::future::ready(Ok::<_, std::io::Error>(
+            compio::bytes::Bytes::from(body),
+        )));
+        read_response(status, length.map(|n| n as u64), stream).await
     }
 
-    #[tokio::test]
+    #[compio::test]
     async fn terminal_status_survives_oversized_or_non_utf8_response_bodies() {
         for status in [410, 413] {
             for (length, body) in [(Some(262_145), vec![b'x'; 262_145]), (None, vec![0xff])] {
-                let result = read_response(response(status, length, body)).await.unwrap();
+                let result = read(status, length, body).await.unwrap();
                 assert_eq!(result.status, status);
                 assert!(result.body.is_empty());
             }
         }
     }
 
-    #[tokio::test]
+    #[compio::test]
     async fn nonterminal_responses_keep_body_limits_and_utf8_failures() {
         for status in [200, 503] {
-            let oversized = read_response(response(status, Some(262_145), vec![b'x'; 262_145]))
+            let oversized = read(status, Some(262_145), vec![b'x'; 262_145])
                 .await
                 .err()
                 .expect("oversized response rejected");
             assert_eq!(oversized.reason, FailureReason::PayloadTooLarge);
-            let invalid = read_response(response(status, None, vec![0xff]))
+            let invalid = read(status, None, vec![0xff])
                 .await
                 .err()
                 .expect("invalid UTF-8 rejected");
             assert_eq!(invalid.reason, FailureReason::EndpointUnreachable);
-            let exact = read_response(response(status, Some(262_144), vec![b'x'; 262_144]))
+            let exact = read(status, Some(262_144), vec![b'x'; 262_144])
                 .await
                 .unwrap();
             assert_eq!(exact.status, status);
@@ -304,12 +337,10 @@ mod response_tests {
         }
     }
 
-    #[tokio::test]
+    #[compio::test]
     async fn bounded_nonterminal_error_and_redirect_bodies_remain_available() {
         for status in [302, 503] {
-            let result = read_response(response(status, Some(9), b"synthetic".to_vec()))
-                .await
-                .unwrap();
+            let result = read(status, Some(9), b"synthetic".to_vec()).await.unwrap();
             assert_eq!(result.status, status);
             assert_eq!(result.body, "synthetic");
         }

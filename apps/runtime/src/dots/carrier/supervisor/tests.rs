@@ -7,7 +7,9 @@ use crate::dots::carrier::{
     relay_wire::{self as wire, Body, Frame},
     test_support::{self, TestClock, TestDial, TestSocket},
 };
+use compio_ws::tungstenite::Message;
 use futures_util::{SinkExt, StreamExt};
+use maitake_sync::Semaphore;
 use std::{
     collections::VecDeque,
     future::Future,
@@ -19,8 +21,6 @@ use std::{
     },
     time::Duration,
 };
-use tokio::sync::{Semaphore, mpsc};
-use tokio_tungstenite::tungstenite::Message;
 use ycoding_core::{
     dots::{
         access,
@@ -263,7 +263,7 @@ impl relay::Acceptor for Accepting {
         let gate = self.gate.clone();
         Box::pin(async move {
             if let Some(gate) = gate {
-                gate.acquire().await.unwrap().forget();
+                gate.acquire(1).await.unwrap().forget();
             }
             authorize(
                 noise::PublicKey {
@@ -452,11 +452,11 @@ struct Harness {
     registry: Arc<FakeRegistry>,
     posts: Arc<Posts>,
     log: Arc<Log>,
-    peers: mpsc::UnboundedReceiver<TestSocket>,
+    peers: async_channel::Receiver<TestSocket>,
     clock: TestClock,
-    armed: mpsc::UnboundedReceiver<u64>,
+    armed: async_channel::Receiver<u64>,
     lines: Arc<Mutex<Vec<String>>>,
-    cleanup_failed: tokio::sync::watch::Receiver<bool>,
+    cleanup_failed: see::sync::Receiver<bool>,
     dials: Arc<AtomicUsize>,
     identities: Arc<Mutex<Vec<noise::PublicKey>>>,
     gate: Arc<Semaphore>,
@@ -499,7 +499,7 @@ async fn start_held(options: Options) -> Result<Harness, PrepareError> {
     let (dial, peers) = test_support::dial();
     let (clock, armed) = test_support::clock();
     let lines = Arc::new(Mutex::new(Vec::new()));
-    let (cleanup_failed, observed_cleanup_failure) = tokio::sync::watch::channel(false);
+    let (cleanup_failed, observed_cleanup_failure) = see::sync::channel(false);
     let cleanup_failed_diagnostic =
         format!("CCA executor {}", super::Diagnostic::CleanupFailed.name());
     let dials = Arc::new(AtomicUsize::new(0));
@@ -542,7 +542,7 @@ async fn start_held(options: Options) -> Result<Harness, PrepareError> {
         diagnostic: Arc::new(move |line| {
             sink.lock().unwrap().push(line.to_owned());
             if line == cleanup_failed_diagnostic.as_str() {
-                cleanup_failed.send_replace(true);
+                let _ = cleanup_failed.send_replace(true);
             }
         }),
         prepare: Box::new(|| Box::pin(async { Ok(()) })),
@@ -573,7 +573,7 @@ async fn start(options: Options) -> Harness {
 
 impl Harness {
     async fn peer(&mut self) -> TestSocket {
-        tokio::time::timeout(Duration::from_secs(5), self.peers.recv())
+        ycoding_core::exec::timeout(Duration::from_secs(5), self.peers.recv())
             .await
             .expect("no connection dialed")
             .unwrap()
@@ -587,7 +587,7 @@ impl Harness {
                 }
             }
         };
-        tokio::time::timeout(Duration::from_secs(5), wait)
+        ycoding_core::exec::timeout(Duration::from_secs(5), wait)
             .await
             .unwrap_or_else(|_| panic!("deadline {deadline} was never armed"));
     }
@@ -605,13 +605,13 @@ impl Harness {
             if condition(self) {
                 return;
             }
-            tokio::time::sleep(Duration::from_millis(10)).await;
+            ycoding_core::exec::sleep(Duration::from_millis(10)).await;
         }
         panic!("condition was not reached; diagnostics: {:?}", self.lines());
     }
 
     async fn stop(self) {
-        tokio::time::timeout(Duration::from_secs(5), self.supervisor.shutdown())
+        ycoding_core::exec::timeout(Duration::from_secs(5), self.supervisor.shutdown())
             .await
             .expect("shutdown did not finish")
             .expect("shutdown failed");
@@ -636,14 +636,14 @@ async fn recorded(
     directory: &Directory,
     ready: impl Fn(&executor::Record) -> bool,
 ) -> executor::Record {
-    tokio::time::timeout(Duration::from_secs(5), async {
+    ycoding_core::exec::timeout(Duration::from_secs(5), async {
         loop {
             if let Ok(Some(record)) = executor::load(&directory.state()).await
                 && ready(&record)
             {
                 return record;
             }
-            tokio::time::sleep(Duration::from_millis(10)).await;
+            ycoding_core::exec::sleep(Duration::from_millis(10)).await;
         }
     })
     .await
@@ -659,7 +659,7 @@ async fn open(peer: &mut TestSocket, stream: &str) {
     ));
     peer.send(Message::Binary(handshake.into())).await.unwrap();
     loop {
-        let message = tokio::time::timeout(Duration::from_secs(5), peer.next())
+        let message = ycoding_core::exec::timeout(Duration::from_secs(5), peer.next())
             .await
             .expect("no handshake reply")
             .unwrap()
@@ -680,7 +680,7 @@ async fn open(peer: &mut TestSocket, stream: &str) {
 
 async fn closed(peer: &mut TestSocket) {
     loop {
-        match tokio::time::timeout(Duration::from_secs(5), peer.next())
+        match ycoding_core::exec::timeout(Duration::from_secs(5), peer.next())
             .await
             .expect("socket stayed open")
         {
@@ -756,7 +756,7 @@ async fn assert_held_preparation(directory: Arc<Directory>, prepare: Prepare, ex
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_held_preparation_blocks_start_before_any_effect() {
     let prepare: Prepare = Box::new(|| {
         Box::pin(async {
@@ -773,7 +773,7 @@ async fn a_held_preparation_blocks_start_before_any_effect() {
     .await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn operator_provisioning_failure_prevents_preflight_and_enrollment() {
     let directory = Directory::new();
     let skill = directory
@@ -795,7 +795,7 @@ async fn operator_provisioning_failure_prevents_preflight_and_enrollment() {
     assert_eq!(calls.load(Ordering::SeqCst), 0);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn preflight_failure_after_operator_provisioning_prevents_enrollment() {
     let directory = Directory::new();
     let skill = directory
@@ -805,7 +805,7 @@ async fn preflight_failure_after_operator_provisioning_prevents_enrollment() {
     let called = calls.clone();
     let next: Prepare = Box::new(move || {
         Box::pin(async move {
-            let bytes = tokio::fs::read(skill).await.unwrap();
+            let bytes = ycoding_core::exec::fs::read(skill).await.unwrap();
             assert_eq!(bytes.len(), 30_096);
             assert_eq!(
                 ycoding_core::session::prompt_cache::sha256(std::str::from_utf8(&bytes).unwrap()),
@@ -822,7 +822,7 @@ async fn preflight_failure_after_operator_provisioning_prevents_enrollment() {
     assert_eq!(calls.load(Ordering::SeqCst), 1);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn unbacked_advertisement_after_operator_and_preflight_prevents_enrollment() {
     use crate::dots::carrier::executor_rpc::{core_adapter, readiness, types};
     let directory = Directory::new();
@@ -833,7 +833,12 @@ async fn unbacked_advertisement_after_operator_and_preflight_prevents_enrollment
     let called = calls.clone();
     let next: Prepare = Box::new(move || {
         Box::pin(async move {
-            assert!(tokio::fs::metadata(skill).await.unwrap().is_file());
+            assert!(
+                ycoding_core::exec::fs::metadata(skill)
+                    .await
+                    .unwrap()
+                    .is_file()
+            );
             called.fetch_add(1, Ordering::SeqCst);
             Ok(())
         })
@@ -903,7 +908,7 @@ fn native_configuration(
     (Arc::new(global), roots)
 }
 
-#[tokio::test]
+#[compio::test]
 async fn disabled_default_keeps_host_and_computer_administration_without_executor_effects() {
     use crate::dots::{NativeExecutor, NativeTransport, executor_configured};
     let fixture = test_support::HostFixture::new().await;
@@ -937,7 +942,7 @@ async fn disabled_default_keeps_host_and_computer_administration_without_executo
     fixture.host.close();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn configured_off_keeps_the_executor_gate_and_can_enable_access_later() {
     use crate::dots::{NativeExecutor, NativeTransport, executor_configured};
     let fixture = test_support::HostFixture::new().await;
@@ -984,7 +989,7 @@ async fn configured_off_keeps_the_executor_gate_and_can_enable_access_later() {
     fixture.host.close();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn configured_hold_is_retained_and_status_transport_preserves_computer_target_checks() {
     use crate::dots::{NativeExecutor, NativeTransport};
     let fixture = test_support::HostFixture::new().await;
@@ -1027,7 +1032,7 @@ async fn configured_hold_is_retained_and_status_transport_preserves_computer_tar
     fixture.host.close();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn captured_startup_environment_survives_the_real_registry_move() {
     use crate::dots::NativePreparation;
     use std::collections::BTreeMap;
@@ -1065,7 +1070,7 @@ async fn captured_startup_environment_survives_the_real_registry_move() {
     registry.shutdown().await.unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn owned_connection_status_tracks_connection_loss_and_joined_shutdown() {
     let mut harness = start(options()).await;
     let mut peer = harness.peer().await;
@@ -1075,7 +1080,7 @@ async fn owned_connection_status_tracks_connection_loss_and_joined_shutdown() {
     *harness.world.configuration.lock().unwrap() = enabled(2, "credential-2", "account-2");
     assert_eq!(harness.supervisor.connection_status().state, "connecting");
     *harness.world.configuration.lock().unwrap() = original;
-    peer.close(None).await.unwrap();
+    peer.close().await.unwrap();
     harness
         .until(|h| h.has("CCA executor connection-dropped"))
         .await;
@@ -1085,7 +1090,7 @@ async fn owned_connection_status_tracks_connection_loss_and_joined_shutdown() {
     assert_eq!(supervisor.connection_status().state, "off");
 }
 
-#[tokio::test]
+#[compio::test]
 async fn failed_preparation_keeps_its_cause_without_becoming_a_hold_or_starting_effects() {
     use ycoding_core::cca::error::ExecutorError;
     let expected = ExecutorError::new(-32603, "synthetic preparation cause");
@@ -1100,7 +1105,7 @@ async fn failed_preparation_keeps_its_cause_without_becoming_a_hold_or_starting_
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_disabled_configuration_idles_until_enabled_and_stops_when_disabled_again() {
     let mut harness = start(Options {
         configuration: native::Configuration::Disabled,
@@ -1108,7 +1113,7 @@ async fn a_disabled_configuration_idles_until_enabled_and_stops_when_disabled_ag
     })
     .await;
     assert_eq!(harness.world.listeners(), 1);
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    ycoding_core::exec::sleep(Duration::from_millis(100)).await;
     assert_eq!(harness.world.credential_calls.load(Ordering::SeqCst), 0);
     assert_eq!(harness.dials.load(Ordering::SeqCst), 0);
 
@@ -1126,7 +1131,7 @@ async fn a_disabled_configuration_idles_until_enabled_and_stops_when_disabled_ag
     harness.stop().await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn shutdown_closes_the_connection_unsubscribes_and_ignores_later_changes() {
     let mut harness = start(options()).await;
     let mut peer = harness.peer().await;
@@ -1138,11 +1143,11 @@ async fn shutdown_closes_the_connection_unsubscribes_and_ignores_later_changes()
     closed(&mut peer).await;
     assert_eq!(world.listeners(), 0);
     world.set(enabled(2, "credential-1", "account-1"));
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    ycoding_core::exec::sleep(Duration::from_millis(100)).await;
     assert_eq!(dials.load(Ordering::SeqCst), 1);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_rotated_credential_with_the_same_label_replaces_identity_and_registration() {
     let mut harness = start(options()).await;
     let mut first = harness.peer().await;
@@ -1173,7 +1178,7 @@ async fn a_rotated_credential_with_the_same_label_replaces_identity_and_registra
     harness.stop().await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_revision_only_change_restarts_the_run_with_a_new_identity() {
     let mut harness = start(options()).await;
     let mut first = harness.peer().await;
@@ -1187,7 +1192,7 @@ async fn a_revision_only_change_restarts_the_run_with_a_new_identity() {
     harness.stop().await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_label_only_change_neither_restarts_nor_renames_within_a_run() {
     let mut harness = start(Options {
         name: Some("Old Name"),
@@ -1197,10 +1202,10 @@ async fn a_label_only_change_neither_restarts_nor_renames_within_a_run() {
     let mut peer = harness.peer().await;
     harness.until(|h| h.has("CCA executor connected")).await;
     *harness.world.name.lock().unwrap() = Some(LosslessString::from("New Name"));
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    ycoding_core::exec::sleep(Duration::from_millis(100)).await;
     assert_eq!(harness.dials.load(Ordering::SeqCst), 1);
 
-    peer.close(None).await.unwrap();
+    peer.close().await.unwrap();
     harness.armed(500).await;
     harness.clock.advance_to(500);
     let _again = harness.peer().await;
@@ -1218,7 +1223,7 @@ async fn a_label_only_change_neither_restarts_nor_renames_within_a_run() {
     harness.stop().await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_new_run_reconciles_first_and_skips_the_rename_when_the_server_confirms_the_label() {
     let directory = Directory::new();
     let first = start(Options {
@@ -1281,7 +1286,7 @@ async fn a_new_run_reconciles_first_and_skips_the_rename_when_the_server_confirm
     second.stop().await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_rename_pending_enrollment_reconciles_at_cold_start_and_registers_only_the_replacement() {
     let directory = Directory::new();
     let mut first = start(Options {
@@ -1336,7 +1341,7 @@ async fn a_rename_pending_enrollment_reconciles_at_cold_start_and_registers_only
     second.stop().await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn reconcile_without_name_confirmation_still_renames_after_the_registry() {
     let directory = Directory::new();
     let mut first = start(Options {
@@ -1402,7 +1407,7 @@ async fn reconcile_without_name_confirmation_still_renames_after_the_registry() 
     second.stop().await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_rename_confirmed_replacement_is_adopted_and_reregistered_with_the_registry() {
     let directory = Directory::new();
     let mut first = start(Options {
@@ -1463,7 +1468,7 @@ async fn a_rename_confirmed_replacement_is_adopted_and_reregistered_with_the_reg
     second.stop().await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn an_unconfirmed_rename_is_reported_and_remembered() {
     let directory = Directory::new();
     let mut first = start(Options {
@@ -1495,7 +1500,7 @@ async fn an_unconfirmed_rename_is_reported_and_remembered() {
     second.stop().await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn reconnects_follow_the_canonical_backoff_schedule() {
     let mut harness = start(Options {
         dial_failures: vec![None; 7],
@@ -1522,7 +1527,7 @@ async fn reconnects_follow_the_canonical_backoff_schedule() {
     harness.stop().await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_stable_connection_resets_the_backoff() {
     let mut harness = start(Options {
         dial_failures: vec![None],
@@ -1534,8 +1539,8 @@ async fn a_stable_connection_resets_the_backoff() {
     let mut peer = harness.peer().await;
     harness.until(|h| h.has("CCA executor connected")).await;
     harness.clock.advance_to(130_500);
-    tokio::time::sleep(Duration::from_millis(100)).await;
-    peer.close(None).await.unwrap();
+    ycoding_core::exec::sleep(Duration::from_millis(100)).await;
+    peer.close().await.unwrap();
     harness.armed(131_000).await;
     harness
         .until(|h| h.has("CCA executor connection-dropped"))
@@ -1545,9 +1550,9 @@ async fn a_stable_connection_resets_the_backoff() {
     harness.stop().await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_definitive_registration_rejection_stops_the_run_without_a_retry() {
-    let mut harness = start(Options {
+    let harness = start(Options {
         registrations: vec![Err(registry::Error::Http {
             status: 403,
             code: None,
@@ -1558,14 +1563,14 @@ async fn a_definitive_registration_rejection_stops_the_run_without_a_retry() {
     harness
         .until(|h| h.has("CCA executor registration-rejected status=403"))
         .await;
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    ycoding_core::exec::sleep(Duration::from_millis(100)).await;
     assert_eq!(harness.dials.load(Ordering::SeqCst), 0);
     assert_eq!(harness.registrations(), 1);
     assert!(harness.armed.try_recv().is_err());
     harness.stop().await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn throttled_and_server_registration_failures_are_retried_after_the_pause() {
     let mut harness = start(Options {
         registrations: vec![
@@ -1604,7 +1609,7 @@ async fn throttled_and_server_registration_failures_are_retried_after_the_pause(
     harness.stop().await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_registration_conflict_is_retried_in_place_with_its_own_delay() {
     let mut harness = start(Options {
         registrations: vec![Err(registry::Error::Http {
@@ -1627,7 +1632,7 @@ async fn a_registration_conflict_is_retried_in_place_with_its_own_delay() {
     harness.stop().await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_client_error_on_dial_replaces_the_registration_but_a_server_error_does_not() {
     let mut harness = start(Options {
         dial_failures: vec![Some(403), Some(500)],
@@ -1646,9 +1651,9 @@ async fn a_client_error_on_dial_replaces_the_registration_but_a_server_error_doe
     harness.stop().await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_credential_for_another_revision_stops_the_run_without_registering() {
-    let mut harness = start(Options {
+    let harness = start(Options {
         configuration: native::Configuration::Disabled,
         ..options()
     })
@@ -1658,7 +1663,7 @@ async fn a_credential_for_another_revision_stops_the_run_without_registering() {
     harness
         .until(|h| h.has("CCA executor credential-unavailable"))
         .await;
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    ycoding_core::exec::sleep(Duration::from_millis(100)).await;
     assert_eq!(harness.world.credential_calls.load(Ordering::SeqCst), 1);
     assert_eq!(harness.registrations(), 0);
     assert_eq!(harness.dials.load(Ordering::SeqCst), 0);
@@ -1667,7 +1672,7 @@ async fn a_credential_for_another_revision_stops_the_run_without_registering() {
     harness.stop().await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_credential_lookup_error_is_retried_after_the_pause() {
     let mut harness = start(Options {
         configuration: native::Configuration::Disabled,
@@ -1687,7 +1692,7 @@ async fn a_credential_lookup_error_is_retried_after_the_pause() {
     harness.stop().await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn cold_connection_readiness_reports_only_the_current_enrolled_environment() {
     let mut harness = start(Options {
         configuration: native::Configuration::Disabled,
@@ -1701,7 +1706,7 @@ async fn cold_connection_readiness_reports_only_the_current_enrolled_environment
     );
     harness.world.set(expected.clone());
     let _peer = harness.peer().await;
-    let ready = tokio::time::timeout(
+    let ready = ycoding_core::exec::timeout(
         Duration::from_secs(5),
         harness.supervisor.wait_ready(&expected),
     )
@@ -1717,7 +1722,7 @@ async fn cold_connection_readiness_reports_only_the_current_enrolled_environment
     harness.stop().await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn opened_channels_invoke_the_serving_callback_and_validate_the_harness_key() {
     let mut harness = start(options()).await;
     let mut peer = harness.peer().await;
@@ -1749,7 +1754,7 @@ async fn opened_channels_invoke_the_serving_callback_and_validate_the_harness_ke
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_failing_serving_callback_is_reported_and_the_connection_keeps_serving() {
     let mut harness = start(Options {
         mode: Mode::Fail,
@@ -1770,7 +1775,7 @@ async fn a_failing_serving_callback_is_reported_and_the_connection_keeps_serving
     harness.stop().await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_dropped_transport_ends_the_channel_as_a_connection_end_and_reconnects() {
     let mut harness = start(options()).await;
     let mut peer = harness.peer().await;
@@ -1778,7 +1783,7 @@ async fn a_dropped_transport_ends_the_channel_as_a_connection_end_and_reconnects
     harness
         .until(|h| !h.log.opened.lock().unwrap().is_empty())
         .await;
-    peer.close(None).await.unwrap();
+    peer.close().await.unwrap();
     harness.armed(500).await;
     assert!(harness.has("CCA executor channel-summary end=connection rpc=>initialize"));
     assert!(harness.has("CCA executor connection-dropped"));
@@ -1787,7 +1792,7 @@ async fn a_dropped_transport_ends_the_channel_as_a_connection_end_and_reconnects
     harness.stop().await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_stopped_run_refuses_a_late_harness_authorization() {
     let mut harness = start(Options {
         gated: true,
@@ -1802,9 +1807,9 @@ async fn a_stopped_run_refuses_a_late_harness_authorization() {
         },
     ));
     peer.send(Message::Binary(handshake.into())).await.unwrap();
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    ycoding_core::exec::sleep(Duration::from_millis(100)).await;
     harness.world.set(native::Configuration::Disabled);
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    ycoding_core::exec::sleep(Duration::from_millis(100)).await;
     harness.gate.add_permits(1);
     closed(&mut peer).await;
     assert!(harness.registry.validated.lock().unwrap().is_empty());
@@ -1812,7 +1817,7 @@ async fn a_stopped_run_refuses_a_late_harness_authorization() {
     harness.stop().await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn sessions_survive_a_reconnect_within_the_ttl_and_close_at_shutdown() {
     let mut harness = start(Options {
         mode: Mode::Sessions,
@@ -1824,7 +1829,7 @@ async fn sessions_survive_a_reconnect_within_the_ttl_and_close_at_shutdown() {
     harness
         .until(|h| h.log.session.lock().unwrap().is_some())
         .await;
-    first.close(None).await.unwrap();
+    first.close().await.unwrap();
     harness.armed(500).await;
     harness.clock.advance_to(500);
     let mut second = harness.peer().await;
@@ -1839,7 +1844,7 @@ async fn sessions_survive_a_reconnect_within_the_ttl_and_close_at_shutdown() {
     assert_eq!(log.closed.load(Ordering::SeqCst), 1);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn rotation_returns_a_close_failure_without_starting_a_replacement_run() {
     let mut harness = start(Options {
         mode: Mode::Sessions,
@@ -1853,7 +1858,7 @@ async fn rotation_returns_a_close_failure_without_starting_a_replacement_run() {
         .await;
     harness.log.fail_close.store(true, Ordering::SeqCst);
     harness.world.set(enabled(2, "credential-2", "account-2"));
-    let failed = tokio::time::timeout(
+    let failed = ycoding_core::exec::timeout(
         Duration::from_secs(5),
         harness.supervisor.completion.clone(),
     )
@@ -1868,7 +1873,7 @@ async fn rotation_returns_a_close_failure_without_starting_a_replacement_run() {
     assert_eq!(harness.world.listeners(), 0);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn rendezvous_cleanup_failure_reaches_shutdown_without_reconnecting() {
     let mut harness = start(Options {
         mode: Mode::Panic,
@@ -1881,18 +1886,19 @@ async fn rendezvous_cleanup_failure_reaches_shutdown_without_reconnecting() {
         .until(|h| h.log.opened.lock().unwrap().len() == 1)
         .await;
     let mut cleanup_failed = harness.cleanup_failed.clone();
-    peer.close(None).await.unwrap();
-    tokio::time::timeout(
+    peer.close().await.unwrap();
+    ycoding_core::exec::timeout(
         Duration::from_secs(5),
         cleanup_failed.wait_for(|failed| *failed),
     )
     .await
     .expect("rendezvous cleanup did not report failure")
     .expect("diagnostics closed before the cleanup failure");
-    let failure = tokio::time::timeout(Duration::from_secs(5), harness.supervisor.shutdown())
-        .await
-        .unwrap()
-        .unwrap_err();
+    let failure =
+        ycoding_core::exec::timeout(Duration::from_secs(5), harness.supervisor.shutdown())
+            .await
+            .unwrap()
+            .unwrap_err();
     let [super::CleanupFailure::Rendezvous(cleanup)] = failure.failures.as_slice() else {
         panic!("unexpected shutdown failures: {failure:?}");
     };
@@ -1909,7 +1915,7 @@ async fn rendezvous_cleanup_failure_reaches_shutdown_without_reconnecting() {
     assert_eq!(harness.supervisor.shutdown().await.unwrap_err(), failure);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_session_detached_past_the_ttl_is_closed_and_not_resumed() {
     let mut harness = start(Options {
         mode: Mode::Sessions,
@@ -1921,7 +1927,7 @@ async fn a_session_detached_past_the_ttl_is_closed_and_not_resumed() {
     harness
         .until(|h| h.log.session.lock().unwrap().is_some())
         .await;
-    first.close(None).await.unwrap();
+    first.close().await.unwrap();
     harness.armed(500).await;
     harness.clock.advance_to(30_000);
     harness
@@ -1937,7 +1943,7 @@ async fn a_session_detached_past_the_ttl_is_closed_and_not_resumed() {
     harness.stop().await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn source_host_follows_the_native_configuration() {
     let fixture = test_support::HostFixture::new().await;
     let source = Source::host(fixture.host.clone(), Arc::new(|| None));

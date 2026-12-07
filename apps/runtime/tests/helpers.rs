@@ -3,7 +3,7 @@ mod support;
 use prost::{Message, Name};
 use std::time::Duration;
 use support::*;
-use tokio::time::timeout;
+use ycoding_core::exec::timeout;
 use ycoding_core::{
     event_feed::{Payload, Scope},
     ycoding_schema::{JsonValue, session},
@@ -113,7 +113,7 @@ fn published_predictions(subscriber: &ycoding_core::event_feed::Subscriber) -> V
         .collect()
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn prediction_returns_the_suggestion_and_publishes_the_ephemeral_event() {
     bounded(async {
         let server = start(services(LocalAuth::disabled(), true), standard().unwrap()).await;
@@ -195,7 +195,7 @@ async fn prediction_returns_the_suggestion_and_publishes_the_ephemeral_event() {
     .await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn prediction_answers_unavailable_without_an_event_for_rejected_ineligible_and_unwired_sessions()
  {
     bounded(async {
@@ -242,7 +242,7 @@ async fn prediction_answers_unavailable_without_an_event_for_rejected_ineligible
     .await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn a_second_prediction_request_cancels_the_first_which_answers_unavailable() {
     bounded(async {
         let server = start(services(LocalAuth::disabled(), true), standard().unwrap()).await;
@@ -252,12 +252,12 @@ async fn a_second_prediction_request_cancels_the_first_which_answers_unavailable
         script.reply(Some("Run the focused tests"));
         let gate = script.hold();
         let (first, second) =
-            tokio::join!(predict(&mut first, "ses_predict_cancel", None), async {
+            futures_util::join!(predict(&mut first, "ses_predict_cancel", None), async {
                 script.started().await;
                 let (second, ()) =
-                    tokio::join!(predict(&mut second, "ses_predict_cancel", None), async {
+                    futures_util::join!(predict(&mut second, "ses_predict_cancel", None), async {
                         script.started().await;
-                        gate.notify_one();
+                        gate.wake();
                     });
                 second
             });
@@ -269,7 +269,7 @@ async fn a_second_prediction_request_cancels_the_first_which_answers_unavailable
     .await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn prompt_generation_returns_the_draft_and_publishes_nothing() {
     bounded(async {
         let server = start(services(LocalAuth::disabled(), true), standard().unwrap()).await;
@@ -306,7 +306,7 @@ async fn prompt_generation_returns_the_draft_and_publishes_nothing() {
     .await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn a_second_prompt_request_cancels_the_first_which_answers_unavailable() {
     bounded(async {
         let server = start(services(LocalAuth::disabled(), true), standard().unwrap()).await;
@@ -316,13 +316,13 @@ async fn a_second_prompt_request_cancels_the_first_which_answers_unavailable() {
         script.reply(Some("Fix the build and verify it."));
         let gate = script.hold();
         let (first, second) =
-            tokio::join!(generate(&mut first, "ses_prompt_cancel", "First"), async {
+            futures_util::join!(generate(&mut first, "ses_prompt_cancel", "First"), async {
                 script.started().await;
-                let (second, ()) = tokio::join!(
+                let (second, ()) = futures_util::join!(
                     generate(&mut second, "ses_prompt_cancel", "Second"),
                     async {
                         script.started().await;
-                        gate.notify_one();
+                        gate.wake();
                     }
                 );
                 second
@@ -335,7 +335,7 @@ async fn a_second_prompt_request_cancels_the_first_which_answers_unavailable() {
     .await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn a_blank_intent_is_an_invalid_request_that_never_reaches_the_helper() {
     bounded(async {
         let server = start(services(LocalAuth::disabled(), true), standard().unwrap()).await;

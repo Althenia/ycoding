@@ -15,6 +15,8 @@ All peers speak MoQ Transport draft-16 (ALPN token `moqt-16`). No other MoQ vers
 
 Cloudflare Workers cannot terminate QUIC, so both relay legs use QMux over WebSocket. The relay terminates MoQ on each leg, applies its existing v5 authorization and forwarding, and re-encodes onto the other leg. It never forwards MoQ objects opaquely.
 
+Native Rust peers implement both carriers in-repo under `apps/moq`: WebTransport (`apps/moq/src/compio_webtransport.rs`) uses `compio-quic` (`feature = "sync"`) with `web-transport-proto` synchronous HTTP/3 codecs, and QMux over WebSocket (`apps/moq/src/compio_qmux.rs`) uses `compio-ws` and `cyper-axum`, matching the TypeScript carrier in `apps/shared/src/protocol/v5/moq.ts`.
+
 A WebSocket upgrade must offer exactly `qmux-01.moqt-16` and the `101` response must select exactly that token; otherwise the peer closes without sending a Frame. The raw-protobuf v5 WebSocket routes `/ws/v5/local`, `/ws/v5/agent` and `/ws/v5/client` do not exist. The v4 JSON relay sockets (`/ws/v4/client`, `/ws/v4/agent`) and the attachment reader are separate contracts.
 
 ## Session mapping
@@ -98,7 +100,7 @@ A v5 close with code `c` and fixed ASCII reason maps to:
 - WebTransport `CLOSE_WEBTRANSPORT_SESSION` code `c + 64` with the reason;
 - QMux `CONNECTION_CLOSE` (application) error code `c + 64` with the reason, followed by WebSocket close code `c`.
 
-The closing peer sends the application close before closing the WebSocket and lets the application close reach the peer first (qmux 0.5.4 reports a transport close without the code when the WebSocket close frame arrives immediately behind it). A receiver maps wire code `w ≥ 64` back to v5 code `w - 64`; any other termination is a close without a v5 code (`unknown`), which settles transmitted work as unknown exactly as a WebSocket close without a frame did. Close codes keep their existing meanings (`1002`, `1008`, `1012`, `4401`, `4403`, `4409`).
+The closing peer sends the application close before closing the WebSocket and lets the application close reach the peer first (sending a WebSocket close frame immediately behind the application close can race delivery and cause the peer to observe a transport close without the code). A receiver maps wire code `w ≥ 64` back to v5 code `w - 64`; any other termination is a close without a v5 code (`unknown`), which settles transmitted work as unknown exactly as a WebSocket close without a frame did. Close codes keep their existing meanings (`1002`, `1008`, `1012`, `4401`, `4403`, `4409`).
 
 ## Limits
 

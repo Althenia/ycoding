@@ -514,7 +514,7 @@ fn a_rejection_uses_its_message_or_the_earlier_escalation_and_otherwise_records_
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn reports_group_filter_sort_and_page_exact_counts() {
     let store = store();
     let other =
@@ -669,7 +669,7 @@ async fn reports_group_filter_sort_and_page_exact_counts() {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn recent_lists_one_model_newest_first_with_identifier_only_items() {
     let store = store();
     let mut rows = (0..30)
@@ -755,7 +755,7 @@ async fn recent_lists_one_model_newest_first_with_identifier_only_items() {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn guidance_renders_fixed_notes_for_repeated_rule_stops_within_the_window() {
     let store = store();
     let mut rows = Vec::new();
@@ -893,7 +893,7 @@ async fn guidance_renders_fixed_notes_for_repeated_rule_stops_within_the_window(
     assert!(elsewhere.text.is_none() && elsewhere.cleared_at.is_none());
 }
 
-#[tokio::test]
+#[compio::test]
 async fn clearing_moves_a_monotonic_watermark_without_deleting_incidents() {
     let store = store();
     put(
@@ -964,7 +964,7 @@ async fn clearing_moves_a_monotonic_watermark_without_deleting_incidents() {
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn guidance_scans_only_the_newest_ten_thousand_guardrail_rows_and_reports_count_every_row() {
     let store = store();
     let mut rows = (0..10_000)
@@ -1004,7 +1004,7 @@ async fn guidance_scans_only_the_newest_ten_thousand_guardrail_rows_and_reports_
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn the_guidance_instruction_source_renders_initial_changed_and_retracted_text() {
     let store = store();
     let now = Arc::new(std::sync::atomic::AtomicI64::new(NOW));

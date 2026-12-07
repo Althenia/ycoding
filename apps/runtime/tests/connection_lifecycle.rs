@@ -2,15 +2,15 @@ mod support;
 
 use std::time::{Duration, Instant};
 use support::*;
-use tokio::time::timeout;
 use ycoding_client::{Client, Domain, Endpoint, Error, Location, Scope, Subscription, from_json};
 use ycoding_core::event_feed::{Data, Ephemeral};
+use ycoding_core::exec::timeout;
 use ycoding_core::ycoding_schema::parse_json;
 use ycoding_protocol::connection::Budgets;
 use ycoding_runtime::{LocalAuth, standard};
 
 const SESSION: &str = "ses_interrupt";
-static EXCLUSIVE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+static EXCLUSIVE: maitake_sync::Mutex<()> = maitake_sync::Mutex::new(());
 
 fn json(text: &str) -> Domain {
     from_json(parse_json(text).unwrap())
@@ -97,7 +97,7 @@ async fn collect(mut stream: Subscription, count: usize) -> (Subscription, Vec<S
     (stream, received)
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn request_burst_beyond_the_rate_window_is_paced_on_one_connection() {
     let _guard = EXCLUSIVE.lock().await;
     let log = runtime_log();
@@ -127,7 +127,7 @@ async fn request_burst_beyond_the_rate_window_is_paced_on_one_connection() {
     server.shutdown().await.unwrap();
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn idle_and_streaming_connection_stays_open_across_heartbeats_with_ordered_delivery() {
     let _guard = EXCLUSIVE.lock().await;
     const EVENTS: usize = 400;
@@ -152,25 +152,25 @@ async fn idle_and_streaming_connection_stays_open_across_heartbeats_with_ordered
 
     let reads = {
         let client = client.clone();
-        tokio::spawn(async move {
+        ycoding_core::exec::spawn(async move {
             for _ in 0..40 {
                 health(&client).await?;
-                tokio::time::sleep(Duration::from_millis(50)).await;
+                ycoding_core::exec::sleep(Duration::from_millis(50)).await;
             }
             Ok::<_, Error>(())
         })
     };
-    let publisher = tokio::spawn(async {
+    let publisher = ycoding_core::exec::spawn(async {
         for index in 0..EVENTS {
             world().core.events.publish(interaction("stream", index));
-            tokio::time::sleep(Duration::from_millis(5)).await;
+            ycoding_core::exec::sleep(Duration::from_millis(5)).await;
         }
     });
     let expected = (0..EVENTS)
         .map(|index| format!("evt_stream_{index}"))
         .collect::<Vec<_>>();
     let ((_events, global_ids), (_session, session_ids)) =
-        tokio::join!(collect(events, EVENTS), collect(session, EVENTS));
+        futures_util::join!(collect(events, EVENTS), collect(session, EVENTS));
     assert_eq!(global_ids, expected);
     assert_eq!(session_ids, expected);
     publisher.await.unwrap();
@@ -180,7 +180,7 @@ async fn idle_and_streaming_connection_stays_open_across_heartbeats_with_ordered
     server.shutdown().await.unwrap();
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn lost_connection_ends_each_stream_once_and_a_new_connection_recovers() {
     let _guard = EXCLUSIVE.lock().await;
     let server = start(
@@ -221,7 +221,7 @@ async fn lost_connection_ends_each_stream_once_and_a_new_connection_recovers() {
     server.shutdown().await.unwrap();
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn local_connect_create_reconnect_resync_and_protocol_rejection_log_safe_diagnostics() {
     let _guard = EXCLUSIVE.lock().await;
     let log = runtime_log();

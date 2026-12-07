@@ -37,9 +37,9 @@ const BOUND: Duration = Duration::from_secs(10);
 const OUTSIDE: &str = "touch /outside/private-target";
 
 async fn until(condition: impl Fn() -> bool) {
-    tokio::time::timeout(BOUND, async {
+    ycoding_core::exec::timeout(BOUND, async {
         while !condition() {
-            tokio::time::sleep(Duration::from_millis(5)).await;
+            ycoding_core::exec::sleep(Duration::from_millis(5)).await;
         }
     })
     .await
@@ -250,7 +250,8 @@ async fn family() -> Family {
     }
 }
 
-type Waiting = tokio::task::JoinHandle<Result<(), ycoding_core::tools::policy::permissions::Error>>;
+type Waiting =
+    ycoding_core::exec::TaskHandle<Result<(), ycoding_core::tools::policy::permissions::Error>>;
 
 impl Family {
     async fn ask_permission(
@@ -270,7 +271,7 @@ impl Family {
             coordination_escalation: None,
         };
         let key = request.id.clone();
-        let waiting = tokio::spawn({
+        let waiting = ycoding_core::exec::spawn({
             let permissions = self.permissions.clone();
             let request = request.clone();
             async move { permissions.assert(request, None).await }
@@ -369,7 +370,7 @@ impl Family {
 }
 
 async fn joined(waiting: Waiting) -> bool {
-    tokio::time::timeout(BOUND, waiting)
+    ycoding_core::exec::timeout(BOUND, waiting)
         .await
         .unwrap()
         .unwrap()
@@ -380,7 +381,7 @@ fn via(result: &ycoding_core::coordination::runtime::DecisionResult) -> Option<S
     result.via.as_ref().and_then(|via| via.to_utf8().ok())
 }
 
-#[tokio::test]
+#[compio::test]
 async fn an_owner_settles_a_member_subagents_permission_ask_and_outside_review_through_the_member()
 {
     let family = family().await;
@@ -426,7 +427,7 @@ async fn an_owner_settles_a_member_subagents_permission_ask_and_outside_review_t
     let result = family.decisions.evaluate(input).await.unwrap();
     assert_eq!(result.outcome, DecisionOutcome::Denied, "{result:?}");
     assert!(
-        tokio::time::timeout(BOUND, wait)
+        ycoding_core::exec::timeout(BOUND, wait)
             .await
             .unwrap()
             .unwrap()
@@ -445,7 +446,7 @@ async fn an_owner_settles_a_member_subagents_permission_ask_and_outside_review_t
         .await
         .unwrap();
     assert_eq!(result.outcome, DecisionOutcome::Allowed, "{result:?}");
-    tokio::time::timeout(BOUND, wait)
+    ycoding_core::exec::timeout(BOUND, wait)
         .await
         .unwrap()
         .unwrap()
@@ -453,7 +454,7 @@ async fn an_owner_settles_a_member_subagents_permission_ask_and_outside_review_t
         .release();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn pending_through_the_member_lists_its_subagents_requests_and_a_request_outside_the_family_stays_out_of_reach()
  {
     let family = family().await;
@@ -542,7 +543,7 @@ async fn pending_through_the_member_lists_its_subagents_requests_and_a_request_o
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_master_escalation_of_a_member_subagents_review_reaches_the_human_in_the_requesting_session()
  {
     let family = family().await;
@@ -579,7 +580,7 @@ async fn a_master_escalation_of_a_member_subagents_review_reaches_the_human_in_t
     assert_eq!(snapshot.fingerprint, fingerprint);
     family.guardrails.cancel(&request.id);
     assert!(
-        tokio::time::timeout(BOUND, wait)
+        ycoding_core::exec::timeout(BOUND, wait)
             .await
             .unwrap()
             .unwrap()
@@ -681,7 +682,7 @@ async fn phase_recovered_child_question(family: &Family, runtimes: &Runtimes) {
     assert_eq!(runtimes.sessions.pending_list(&member_id).unwrap().len(), 1);
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn detaching_member_ignores_settled_external_subagent_notification_without_assistant_fields()
 {
     let family = family().await;
@@ -1255,7 +1256,7 @@ async fn phase_unowned_routing(family: &Family, runtimes: &Runtimes) {
     );
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn a_members_descendant_requests_route_through_the_member_end_to_end() {
     let family = family().await;
     let runtimes = runtime(&family);

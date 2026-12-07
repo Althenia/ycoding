@@ -12,7 +12,7 @@ use ycoding_core::ycoding_schema::{
 use ycoding_protocol::v5;
 use ycoding_runtime::{LocalAuth, standard};
 
-static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+static SERIAL: maitake_sync::Mutex<()> = maitake_sync::Mutex::new(());
 
 fn fixtures() -> Vec<(Ephemeral, v5::PublicEvent)> {
     let fixture = parse_json(include_str!("ephemeral_events/expectations.json")).unwrap();
@@ -97,10 +97,10 @@ fn publications(client: &Client, subscription: &str) -> Vec<v5::public_event::Ki
         .collect()
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn interaction_changes_keep_the_generation_and_session_scope_on_the_wire() {
     let _serial = SERIAL.lock().await;
-    tokio::time::timeout(Duration::from_secs(60), async {
+    ycoding_core::exec::timeout(Duration::from_secs(60), async {
         let generation = "12345678-1234-4234-8234-123456789abc";
         let data = Data::decode(
             "session.interaction.changed",
@@ -157,10 +157,10 @@ async fn interaction_changes_keep_the_generation_and_session_scope_on_the_wire()
     .unwrap();
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn all_ephemerals_cross_real_subscription_with_global_and_session_filtering() {
     let _serial = SERIAL.lock().await;
-    tokio::time::timeout(Duration::from_secs(60), async {
+    ycoding_core::exec::timeout(Duration::from_secs(60), async {
         let server = start(services(LocalAuth::disabled(), true), standard().unwrap()).await;
         let mut client = Client::open(server.address(), &[]).await.unwrap();
         let global = subscribe(&mut client, global()).await;
@@ -235,10 +235,10 @@ async fn all_ephemerals_cross_real_subscription_with_global_and_session_filterin
     .unwrap();
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn quota_pace_milestones_cross_the_real_wire_without_becoming_session_events() {
     let _serial = SERIAL.lock().await;
-    tokio::time::timeout(Duration::from_secs(30), async {
+    ycoding_core::exec::timeout(Duration::from_secs(30), async {
         let server = start(services(LocalAuth::disabled(), true), standard().unwrap()).await;
         let mut client = Client::open(server.address(), &[]).await.unwrap();
         let global = subscribe(&mut client, global()).await;
@@ -313,7 +313,7 @@ async fn quota_pace_milestones_cross_the_real_wire_without_becoming_session_even
     .unwrap();
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn resource_owner_transitions_publish_to_the_real_wire_before_returning() {
     let _serial = SERIAL.lock().await;
     use ycoding_core::resources::{agent, catalog, command, skill};
@@ -322,7 +322,7 @@ async fn resource_owner_transitions_publish_to_the_real_wire_before_returning() 
         schema::AbsolutePath,
         skill::{DirectorySource, Source},
     };
-    tokio::time::timeout(Duration::from_secs(30), async {
+    ycoding_core::exec::timeout(Duration::from_secs(30), async {
         let server = start(services(LocalAuth::disabled(), true), standard().unwrap()).await;
         let mut client = Client::open(server.address(), &[]).await.unwrap();
         let global = subscribe(&mut client, global()).await;
@@ -463,11 +463,11 @@ async fn resource_owner_transitions_publish_to_the_real_wire_before_returning() 
     .unwrap();
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn policy_producers_deliver_ordered_session_events_and_location_owned_global_forms() {
     let _serial = SERIAL.lock().await;
     use ycoding_core::ycoding_schema::{form, guardrail, permission, question, session};
-    tokio::time::timeout(Duration::from_secs(30), async {
+    ycoding_core::exec::timeout(Duration::from_secs(30), async {
         let core = connector_status_support::with_guardrail(&world().core, &world().store);
         let mut server_services = services(LocalAuth::disabled(), true);
         server_services.core = Some(core.clone());
@@ -532,10 +532,13 @@ async fn policy_producers_deliver_ordered_session_events_and_location_owned_glob
     }).await.unwrap();
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn native_platform_and_models_producers_cross_global_and_session_subscriptions() {
     let _serial = SERIAL.lock().await;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use compio::{
+        BufResult,
+        io::{AsyncRead, AsyncWriteExt},
+    };
     use ycoding_core::ycoding_schema::{pty::UpdateInput, schema::AbsolutePath};
     use ycoding_core::{
         platform::{filesystem::watcher, git, pty, shell},
@@ -544,7 +547,7 @@ async fn native_platform_and_models_producers_cross_global_and_session_subscript
             config::{Configuration, LoadOptions, Roots},
         },
     };
-    tokio::time::timeout(Duration::from_secs(30), async {
+    ycoding_core::exec::timeout(Duration::from_secs(30), async {
         let server = start(services(LocalAuth::disabled(), true), standard().unwrap()).await;
         let mut client = Client::open(server.address(), &[]).await.unwrap();
         let global = subscribe(&mut client, global()).await;
@@ -578,13 +581,13 @@ async fn native_platform_and_models_producers_cross_global_and_session_subscript
         let path = root.join("visible.txt");
         std::fs::write(&path, "native").unwrap();
         loop { if watched.recv().await.unwrap().file.as_str() == path.to_str() { break; } }
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let listener = compio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let endpoint = format!("http://{}", listener.local_addr().unwrap());
-        let provider = tokio::spawn(async move {
+        let provider = ycoding_core::exec::spawn(async move {
             let (mut stream, _) = listener.accept().await.unwrap();
-            let mut bytes = [0; 4096];
-            assert!(stream.read(&mut bytes).await.unwrap() > 0);
-            stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}").await.unwrap();
+            let BufResult(read, _) = stream.read(Vec::with_capacity(4096)).await;
+            assert!(read.unwrap() > 0);
+            stream.write_all(&b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}"[..]).await.0.unwrap();
         });
         let models = models_dev::Service::new(models_dev::Options { source: endpoint, cache: root.join("models.json"), file: None, bundled: None, fetch: false, user_agent: "ycoding/test".into() }).unwrap();
         models.event_source.bind(world().core.events.clone(), None).unwrap();
@@ -610,11 +613,11 @@ async fn native_platform_and_models_producers_cross_global_and_session_subscript
     }).await.unwrap();
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn mcp_lifecycle_publishes_status_resources_and_command_updates_on_the_real_wire() {
     let _serial = SERIAL.lock().await;
     use ycoding_core::resources::mcp::{Service, client::Hooks};
-    tokio::time::timeout(Duration::from_secs(30), async {
+    ycoding_core::exec::timeout(Duration::from_secs(30), async {
         let server = start(services(LocalAuth::disabled(), true), standard().unwrap()).await;
         let mut client = Client::open(server.address(), &[]).await.unwrap();
         let global = subscribe(&mut client, global()).await;
@@ -644,11 +647,11 @@ async fn mcp_lifecycle_publishes_status_resources_and_command_updates_on_the_rea
     }).await.unwrap();
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn project_directory_forget_publishes_after_storage_change_and_only_to_global_scope() {
     let _serial = SERIAL.lock().await;
     use ycoding_core::ycoding_store::project::{Directory, DirectoryTable};
-    tokio::time::timeout(Duration::from_secs(30), async {
+    ycoding_core::exec::timeout(Duration::from_secs(30), async {
         let server = start(services(LocalAuth::disabled(), true), standard().unwrap()).await;
         let mut client = Client::open(server.address(), &[]).await.unwrap();
         let global = subscribe(&mut client, global()).await;

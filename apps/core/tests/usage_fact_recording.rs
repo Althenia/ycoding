@@ -181,7 +181,7 @@ fn analytics_count(store: &Store) -> Result<analytics::Value, analytics::Error> 
         .map(|mut tables| tables.remove(0).remove(0).remove(0))
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_recorded_request_writes_its_fact_with_the_ledger_row_and_request_time_dimensions() {
     let world = world();
     let initial = facts::page(&world.snapshot().unwrap(), 0, 100).unwrap();
@@ -254,7 +254,7 @@ async fn a_recorded_request_writes_its_fact_with_the_ledger_row_and_request_time
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn task_path_lists_each_visited_session_with_a_task_row_nearest_first() {
     let world = world();
     for session in ["ses_grand", "ses_task", "ses_plain", "ses_root"] {
@@ -278,7 +278,7 @@ async fn task_path_lists_each_visited_session_with_a_task_row_nearest_first() {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn the_cache_key_is_truncated_to_eight_utf16_code_units() {
     let world = world();
     let units = |text: &str| text.encode_utf16().collect::<Vec<u16>>();
@@ -306,7 +306,7 @@ async fn the_cache_key_is_truncated_to_eight_utf16_code_units() {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn later_moves_and_retitles_never_change_an_earlier_fact() {
     let world = world();
     publish(&world, "ses_root", "prq_early", 1, "abcdefghijkl").await;
@@ -336,7 +336,7 @@ async fn later_moves_and_retitles_never_change_an_earlier_fact() {
     assert_eq!(late.session_updated, 999);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn session_deletion_removes_the_ledger_and_leaves_every_fact() {
     let world = world();
     for session in ["ses_root", "ses_task", "ses_grand", "ses_plain"] {
@@ -371,7 +371,7 @@ async fn session_deletion_removes_the_ledger_and_leaves_every_fact() {
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn the_first_fact_for_a_request_id_wins_over_replays_and_later_events() {
     let world = world();
     let first = world
@@ -459,7 +459,7 @@ async fn the_first_fact_for_a_request_id_wins_over_replays_and_later_events() {
     assert_eq!(ledger.cost, Some(9.0));
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_failed_recording_leaves_no_event_ledger_row_or_fact() {
     let world = world();
     let events = count::<tables::EventTable>(&world);

@@ -1,11 +1,12 @@
 use super::super::catalog::field;
+use crate::exec::TaskHandle;
+use see::sync as watch;
 use std::{
     collections::BTreeMap,
     fmt,
     future::Future,
     sync::{Arc, Mutex},
 };
-use tokio::{sync::watch, task::JoinHandle};
 use ycoding_schema::{
     JsonValue, provider,
     provider_usage::{Snapshot, Window},
@@ -66,7 +67,7 @@ struct Entry {
 #[derive(Default)]
 struct State {
     entries: BTreeMap<String, Entry>,
-    tasks: Vec<JoinHandle<()>>,
+    tasks: Vec<TaskHandle<()>>,
     clock: u64,
     loads: u64,
     closed: bool,
@@ -164,7 +165,7 @@ impl Cache {
                     },
                 );
                 let weak = Arc::downgrade(&self.0);
-                let task = tokio::spawn(async move {
+                let task = crate::exec::spawn(async move {
                     let started = std::time::Instant::now();
                     let loaded = load().await;
                     let Some(state) = weak.upgrade() else {
@@ -255,7 +256,12 @@ impl Cache {
             if let Some(result) = receiver.borrow_and_update().clone() {
                 return result;
             }
-            receiver.changed().await.map_err(|_| Error::Worker)?;
+            if receiver.changed().await.is_err() {
+                return receiver
+                    .borrow_and_update()
+                    .clone()
+                    .unwrap_or(Err(Error::Worker));
+            }
         }
     }
     pub fn peek(&self, key: &str, generation: i64) -> Result<Option<Snapshot>, Error> {
@@ -297,13 +303,15 @@ impl Cache {
         Ok(())
     }
     pub async fn shutdown(&self) -> Result<(), Error> {
-        let tasks = {
+        let mut tasks = {
             let mut state = self.0.lock().map_err(|_| Error::Worker)?;
             state.closed = true;
             std::mem::take(&mut state.tasks)
         };
-        for task in &tasks {
-            task.abort();
+        for task in &mut tasks {
+            if !task.is_finished() {
+                task.abort();
+            }
         }
         for task in tasks {
             if let Err(error) = task.await
@@ -317,7 +325,7 @@ impl Cache {
 }
 impl Drop for State {
     fn drop(&mut self) {
-        for task in &self.tasks {
+        for task in &mut self.tasks {
             task.abort();
         }
     }

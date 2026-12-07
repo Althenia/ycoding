@@ -8,7 +8,7 @@ mod policy_fixture;
 #[path = "../session_support/mod.rs"]
 mod session_support;
 
-#[tokio::test]
+#[compio::test]
 async fn execute_enforces_the_tool_call_budget_at_1000() {
     let registry = registry();
     let calls = Arc::new(AtomicUsize::new(0));
@@ -70,7 +70,7 @@ async fn execute_enforces_the_tool_call_budget_at_1000() {
     assert_eq!(calls.load(Ordering::SeqCst), 1000);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn execute_bounds_serialized_return_at_one_mebibyte() {
     use std::collections::BTreeMap;
     use ycoding_core::tools::builtin::execute::Execute;
@@ -101,7 +101,7 @@ async fn execute_bounds_serialized_return_at_one_mebibyte() {
     assert!(over.text.to_utf8().unwrap().contains("[result truncated: 1048577 bytes exceeds the 1048576-byte output limit; return a smaller value]"));
 }
 
-#[tokio::test]
+#[compio::test]
 async fn execute_output_limit_does_not_truncate_durable_leaf_structured_value() {
     let registry = registry();
     let large = "x".repeat(2 * 1024 * 1024);
@@ -155,7 +155,7 @@ async fn execute_output_limit_does_not_truncate_durable_leaf_structured_value() 
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn nested_progress_keeps_outer_call_metadata_and_content() {
     use ycoding_core::tools::context::Progress;
     use ycoding_schema::llm::{ToolContent, ToolTextContent};
@@ -220,7 +220,7 @@ async fn nested_progress_keeps_outer_call_metadata_and_content() {
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn absent_input_and_null_output_remain_distinct() {
     let registry = registry();
     let leaf = Arc::new(DynamicTool::new(
@@ -265,10 +265,10 @@ async fn absent_input_and_null_output_remain_distinct() {
     assert_eq!(receipts[0].structured, Some(JsonValue::Null));
 }
 
-#[tokio::test]
+#[compio::test]
 async fn concurrent_leaf_receipts_keep_invocation_order_when_completion_reverses() {
     let registry = registry();
-    let gate = Arc::new(tokio::sync::Notify::new());
+    let gate = Arc::new(maitake_sync::WaitQueue::new());
     let leaf_gate = gate.clone();
     let leaf = Arc::new(DynamicTool::new(
         "Ordered",
@@ -279,7 +279,7 @@ async fn concurrent_leaf_receipts_keep_invocation_order_when_completion_reverses
             let gate = leaf_gate.clone();
             Box::pin(async move {
                 if input == JsonValue::String("first".into()) {
-                    gate.notified().await;
+                    let _ = gate.wait().await;
                 }
                 Ok(ToolOutput {
                     structured: input,
@@ -301,12 +301,12 @@ async fn concurrent_leaf_receipts_keep_invocation_order_when_completion_reverses
             let index = receipt.index.get();
             observed.lock().unwrap().push(receipt);
             if index == 1 {
-                gate.notify_one();
+                gate.wake();
             }
             Ok(())
         })
     }));
-    let result = tokio::time::timeout(std::time::Duration::from_secs(5), registry.materialize(&[]).invoke(
+    let result = ycoding_core::exec::timeout(std::time::Duration::from_secs(5), registry.materialize(&[]).invoke(
         "execute", parse_json(r#"{"code":"return await Promise.all([tools.leaf('first'),tools.leaf('second')])"}"#).unwrap(), ctx,
     )).await.expect("concurrent calls did not settle").unwrap();
     assert!(matches!(result.result, ToolResultValue::Text(_)));
@@ -317,7 +317,7 @@ async fn concurrent_leaf_receipts_keep_invocation_order_when_completion_reverses
     assert_ne!(receipts[0].id, receipts[1].id);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn leaf_continuation_waits_for_durable_receipt_acknowledgement() {
     let registry = registry();
     let calls = Arc::new(AtomicUsize::new(0));
@@ -341,8 +341,8 @@ async fn leaf_continuation_waits_for_durable_receipt_acknowledgement() {
     let _scope = registry
         .register(vec![("leaf".into(), leaf)], Options::default())
         .unwrap();
-    let entered = Arc::new(tokio::sync::Notify::new());
-    let release = Arc::new(tokio::sync::Notify::new());
+    let entered = Arc::new(maitake_sync::WaitQueue::new());
+    let release = Arc::new(maitake_sync::WaitQueue::new());
     let first = entered.clone();
     let gate = release.clone();
     let mut ctx = context();
@@ -351,8 +351,8 @@ async fn leaf_continuation_waits_for_durable_receipt_acknowledgement() {
         let gate = gate.clone();
         Box::pin(async move {
             if receipt.index.get() == 0 {
-                first.notify_one();
-                gate.notified().await;
+                first.wake();
+                let _ = gate.wait().await;
             }
             Ok(())
         })
@@ -364,12 +364,12 @@ async fn leaf_continuation_waits_for_durable_receipt_acknowledgement() {
         ctx,
     );
     let observer = async {
-        entered.notified().await;
+        let _ = entered.wait().await;
         assert_eq!(calls.load(Ordering::SeqCst), 1);
-        release.notify_one();
+        release.wake();
     };
-    let (settlement, ()) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
-        tokio::join!(execution, observer)
+    let (settlement, ()) = ycoding_core::exec::timeout(std::time::Duration::from_secs(5), async {
+        futures_util::join!(execution, observer)
     })
     .await
     .expect("receipt acknowledgement was not reached");
@@ -377,7 +377,7 @@ async fn leaf_continuation_waits_for_durable_receipt_acknowledgement() {
     assert_eq!(calls.load(Ordering::SeqCst), 2);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn durable_receipts_survive_later_progress_failure_and_replay() {
     use ycoding_core::session::{projector, store::Service};
     use ycoding_schema::session_message;
@@ -464,7 +464,7 @@ async fn durable_receipts_survive_later_progress_failure_and_replay() {
     assert_eq!(replayed, message);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn nested_builtin_write_obeys_permission_and_preserves_direct_use() {
     use ycoding_core::{
         platform::{filesystem::mutation, git},
@@ -606,7 +606,7 @@ async fn nested_builtin_write_obeys_permission_and_preserves_direct_use() {
     assert!(!root.join("denied.txt").exists());
 }
 
-#[tokio::test]
+#[compio::test]
 async fn cancelled_execution_does_not_dispatch_leaf() {
     let registry = registry();
     let dispatched = Arc::new(AtomicUsize::new(0));
@@ -653,7 +653,7 @@ async fn cancelled_execution_does_not_dispatch_leaf() {
     assert_eq!(dispatched.load(Ordering::SeqCst), 0);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn nested_file_capture_is_preserved() {
     use ycoding_schema::llm::{ToolContent, ToolFileContent};
     let registry = registry();
@@ -717,7 +717,7 @@ fn projection_upserts_trusted_receipts_by_id_and_keeps_unrelated_fields() {
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn receipts_commit_before_continuation_and_keep_identity_and_values() {
     let registry = registry();
     let receipts = Arc::new(Mutex::new(Vec::new()));
@@ -783,7 +783,7 @@ async fn receipts_commit_before_continuation_and_keep_identity_and_values() {
     assert_eq!(receipts[1].input, Some(JsonValue::Bool(true)));
 }
 
-#[tokio::test]
+#[compio::test]
 async fn leaf_failure_is_receipted_and_can_be_caught() {
     let registry = registry();
     let receipts = Arc::new(Mutex::new(Vec::new()));
@@ -829,7 +829,7 @@ async fn leaf_failure_is_receipted_and_can_be_caught() {
     assert_eq!(receipts[0].structured, None);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn publication_failure_cannot_be_caught_or_dispatch_another_leaf() {
     let registry = registry();
     let dispatched = Arc::new(AtomicUsize::new(0));

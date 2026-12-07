@@ -26,7 +26,7 @@ fn analytics_count(store: &Store) -> analytics::Value {
         .remove(0)
 }
 
-#[tokio::test]
+#[compio::test]
 async fn facts_expire_strictly_before_the_usage_days_boundary_regardless_of_their_session() {
     let store = harness::store();
     let h = Harness::new();
@@ -53,7 +53,7 @@ async fn facts_expire_strictly_before_the_usage_days_boundary_regardless_of_thei
     drop(reports);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn usage_days_is_read_again_at_every_sweep_and_never_resurrects_a_fact() {
     let store = harness::store();
     let h = Harness::new();
@@ -78,7 +78,7 @@ async fn usage_days_is_read_again_at_every_sweep_and_never_resurrects_a_fact() {
     drop(reports);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn session_record_cleanup_leaves_facts_untouched() {
     let store = harness::store();
     let h = Harness::new();
@@ -92,7 +92,7 @@ async fn session_record_cleanup_leaves_facts_untouched() {
     drop(reports);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn an_unavailable_report_engine_fences_expired_facts_and_the_next_sweep_completes_the_purge()
 {
     let store = harness::store();
@@ -134,7 +134,7 @@ async fn an_unavailable_report_engine_fences_expired_facts_and_the_next_sweep_co
     drop(reports);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_blocked_backup_prevents_fact_deletion_until_a_verified_backup_exists() {
     let h = Harness::new();
     std::fs::create_dir_all(&h.root).unwrap();

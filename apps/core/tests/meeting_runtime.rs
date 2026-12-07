@@ -1,10 +1,10 @@
+use maitake_sync::{Semaphore, WaitQueue};
 use serde_json::{Value, json};
 use std::future::Future;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use tokio::sync::{Notify, Semaphore};
 use ycoding_core::meeting::BoxFuture;
 use ycoding_core::meeting::bridge::CaptureMessage;
 use ycoding_core::meeting::config::{MeetingConfig, TranscriptionConfig};
@@ -23,7 +23,7 @@ const ALTERNATE_MODEL: &str = "openai/whisper-large-v3";
 static NEXT: AtomicU64 = AtomicU64::new(0);
 
 async fn bounded<T>(work: impl Future<Output = T>) -> T {
-    tokio::time::timeout(Duration::from_secs(25), work)
+    ycoding_core::exec::timeout(Duration::from_secs(25), work)
         .await
         .expect("runtime test exceeded 25 seconds")
 }
@@ -192,7 +192,7 @@ fn silent() -> Script {
     script(|_| async { Ok(Vec::new()) })
 }
 
-#[tokio::test]
+#[compio::test]
 async fn model_switch_drains_healthy_audio_before_disposal_and_preserves_model_attribution() {
     bounded(async {
         let models = Arc::new(Mutex::new(Vec::new()));
@@ -286,14 +286,14 @@ fn backlog(fixture: &Fixture, id: &str) -> u64 {
 }
 
 struct Gate {
-    entered: Arc<Notify>,
+    entered: Arc<WaitQueue>,
     permits: Arc<Semaphore>,
 }
 
 impl Gate {
     fn new() -> Self {
         Self {
-            entered: Arc::new(Notify::new()),
+            entered: Arc::new(WaitQueue::new()),
             permits: Arc::new(Semaphore::new(0)),
         }
     }
@@ -305,8 +305,8 @@ impl Gate {
             let entered = entered.clone();
             let permits = permits.clone();
             async move {
-                entered.notify_one();
-                permits.acquire().await.unwrap().forget();
+                entered.wake();
+                permits.acquire(1).await.unwrap().forget();
                 outcome(&call.chunk)
             }
         })
@@ -317,7 +317,7 @@ impl Gate {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn live_page_admission_preserves_duplicates_bounded_backlog_stop_finalization_and_expiry() {
     bounded(async {
         let gate = Gate::new();
@@ -339,7 +339,7 @@ async fn live_page_admission_preserves_duplicates_bounded_backlog_stop_finalizat
             runtime.capture(audio(0, 0.0)).await.unwrap(),
             json!({ "accepted": true, "duplicate": false })
         );
-        gate.entered.notified().await;
+        let _ = gate.entered.wait().await;
         assert_eq!(
             runtime.capture(audio(0, 0.0)).await.unwrap(),
             json!({ "accepted": true, "duplicate": true })
@@ -389,7 +389,7 @@ async fn live_page_admission_preserves_duplicates_bounded_backlog_stop_finalizat
     .await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn failed_inference_stops_capture_once_keeps_diagnostics_and_permits_retry_after_terminal_stop()
  {
     bounded(async {
@@ -492,7 +492,7 @@ async fn failed_inference_stops_capture_once_keeps_diagnostics_and_permits_retry
     .await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn packets_queued_during_a_failing_inference_never_retry_automatically() {
     bounded(async {
         let gate = Gate::new();
@@ -507,8 +507,8 @@ async fn packets_queued_during_a_failing_inference_never_retry_automatically() {
                 let attempts = attempts.clone();
                 async move {
                     attempts.fetch_add(1, Ordering::SeqCst);
-                    entered.notify_one();
-                    permits.acquire().await.unwrap().forget();
+                    entered.wake();
+                    permits.acquire(1).await.unwrap().forget();
                     Err("RuntimeError: MPS execution failed".into())
                 }
             }
@@ -517,7 +517,7 @@ async fn packets_queued_during_a_failing_inference_never_retry_automatically() {
         let runtime = &fixture.runtime;
         let id = arm(runtime).await;
         runtime.capture(audio(0, 0.0)).await.unwrap();
-        gate.entered.notified().await;
+        let _ = gate.entered.wait().await;
         runtime.capture(audio(1, 1000.0)).await.unwrap();
         gate.open();
         runtime.settled().await;
@@ -532,7 +532,7 @@ async fn packets_queued_during_a_failing_inference_never_retry_automatically() {
     .await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn an_explicitly_selected_replacement_model_recovers_retained_failed_audio() {
     bounded(async {
         let fixture = fixture(script(|call| async move {
@@ -568,7 +568,7 @@ async fn an_explicitly_selected_replacement_model_recovers_retained_failed_audio
     .await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn explicit_retry_replaces_a_crashed_provider_before_processing_its_retained_window() {
     bounded(async {
         let crashed = Arc::new(AtomicBool::new(false));
@@ -601,7 +601,7 @@ async fn explicit_retry_replaces_a_crashed_provider_before_processing_its_retain
     .await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_retry_that_joins_a_failing_inference_shares_its_failure_and_duplicates_never_re_infer() {
     bounded(async {
         let gate = Gate::new();
@@ -616,8 +616,8 @@ async fn a_retry_that_joins_a_failing_inference_shares_its_failure_and_duplicate
                 let attempts = attempts.clone();
                 async move {
                     attempts.fetch_add(1, Ordering::SeqCst);
-                    entered.notify_one();
-                    permits.acquire().await.unwrap().forget();
+                    entered.wake();
+                    permits.acquire(1).await.unwrap().forget();
                     Err("Controlled inference failure".into())
                 }
             }
@@ -629,13 +629,14 @@ async fn a_retry_that_joins_a_failing_inference_shares_its_failure_and_duplicate
             runtime.capture(audio(0, 0.0)).await.unwrap(),
             json!({ "accepted": true, "duplicate": false })
         );
-        gate.entered.notified().await;
+        let _ = gate.entered.wait().await;
         let joined = runtime.control(json!({ "action": "retry", "meetingID": id }));
-        tokio::pin!(joined);
-        tokio::select! {
-            biased;
-            _ = &mut joined => panic!("retry settled before the running inference was released"),
-            _ = std::future::ready(()) => {}
+        futures_util::pin_mut!(joined);
+        match futures_util::future::select(joined.as_mut(), std::future::ready(())).await {
+            futures_util::future::Either::Left(_) => {
+                panic!("retry settled before the running inference was released")
+            }
+            futures_util::future::Either::Right(_) => {}
         }
         runtime
             .control(json!({ "action": "status", "meetingID": id }))
@@ -660,7 +661,7 @@ async fn a_retry_that_joins_a_failing_inference_shares_its_failure_and_duplicate
     .await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn overlapping_windows_are_reconciled_into_one_continuous_transcript() {
     bounded(async {
         let fixture = fixture_with(
@@ -707,7 +708,7 @@ async fn overlapping_windows_are_reconciled_into_one_continuous_transcript() {
     .await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn an_explicitly_configured_fallback_model_takes_over_and_is_reported() {
     bounded(async {
         let fixture = fixture_with(
@@ -742,7 +743,7 @@ async fn an_explicitly_configured_fallback_model_takes_over_and_is_reported() {
     .await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn pressure_replies_busy_without_admitting_input_and_recovers_after_inference() {
     bounded(async {
         let gate = Gate::new();
@@ -757,7 +758,7 @@ async fn pressure_replies_busy_without_admitting_input_and_recovers_after_infere
         let runtime = &fixture.runtime;
         let id = arm(runtime).await;
         runtime.capture(audio(0, 0.0)).await.unwrap();
-        gate.entered.notified().await;
+        let _ = gate.entered.wait().await;
         for sequence in 1..30 {
             assert_eq!(
                 runtime
@@ -785,7 +786,7 @@ async fn pressure_replies_busy_without_admitting_input_and_recovers_after_infere
     .await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn capture_admission_requires_an_armed_ready_meeting_enabled_streaming_and_microphone_consent()
  {
     bounded(async {
@@ -846,7 +847,7 @@ async fn capture_admission_requires_an_armed_ready_meeting_enabled_streaming_and
     .await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn restart_interrupts_lost_captures_never_resumes_volatile_audio_and_closing_records_the_limitation()
  {
     bounded(async {
@@ -932,7 +933,7 @@ async fn restart_interrupts_lost_captures_never_resumes_volatile_audio_and_closi
     .await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn correcting_evidence_unconfirms_findings_stales_proposals_rejects_plans_and_persists_vocabulary()
  {
     bounded(async {
@@ -1035,7 +1036,7 @@ async fn correcting_evidence_unconfirms_findings_stales_proposals_rejects_plans_
     .await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn control_validates_commands_gates_intelligence_and_reviews_findings() {
     bounded(async {
         let fixture = fixture(silent()).await;
@@ -1170,7 +1171,7 @@ async fn control_validates_commands_gates_intelligence_and_reviews_findings() {
     .await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn arming_is_refused_while_failed_audio_is_retained_and_unsupported_models_surface_diagnostics()
  {
     bounded(async {
@@ -1215,7 +1216,7 @@ fn final_segment(meeting: &str, id: &str, sequence: u64, text: &str, state: &str
     })
 }
 
-#[tokio::test]
+#[compio::test]
 async fn stopping_a_capture_runs_incremental_then_final_analysis_into_durable_checkpoints() {
     bounded(async {
         let prompts = Arc::new(Mutex::new(Vec::new()));
@@ -1274,7 +1275,7 @@ async fn stopping_a_capture_runs_incremental_then_final_analysis_into_durable_ch
     .await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn explicit_stop_and_reconciliation_finalize_durable_temporary_evidence_after_restart() {
     bounded(async {
         let first = open(directory(), silent(), base()).await;
@@ -1368,18 +1369,18 @@ async fn explicit_stop_and_reconciliation_finalize_durable_temporary_evidence_af
     .await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn summary_failures_surface_as_state_and_a_running_analysis_blocks_deletion() {
     bounded(async {
-        let entered = Arc::new(Notify::new());
+        let entered = Arc::new(WaitQueue::new());
         let release = Arc::new(Semaphore::new(0));
         let generate: Generate = {
             let (entered, release) = (entered.clone(), release.clone());
             Arc::new(move |_, _| {
                 let (entered, release) = (entered.clone(), release.clone());
                 Box::pin(async move {
-                    entered.notify_one();
-                    release.acquire().await.unwrap().forget();
+                    entered.wake();
+                    release.acquire(1).await.unwrap().forget();
                     Err("provider down".to_owned())
                 })
             })
@@ -1415,7 +1416,7 @@ async fn summary_failures_surface_as_state_and_a_running_analysis_blocks_deletio
             .control(json!({ "action": "summary", "meetingID": "m" }))
             .await
             .unwrap();
-        entered.notified().await;
+        let _ = entered.wait().await;
         assert_eq!(
             runtime.status(Some("m")).unwrap()["analysis"]["status"],
             "analyzing"
@@ -1455,10 +1456,10 @@ async fn summary_failures_surface_as_state_and_a_running_analysis_blocks_deletio
     .await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_plan_generated_from_corrected_evidence_never_becomes_the_current_plan() {
     bounded(async {
-        let entered = Arc::new(Notify::new());
+        let entered = Arc::new(WaitQueue::new());
         let release = Arc::new(Semaphore::new(0));
         let generate: Generate = {
             let (entered, release) = (entered.clone(), release.clone());
@@ -1466,8 +1467,8 @@ async fn a_plan_generated_from_corrected_evidence_never_becomes_the_current_plan
                 let (entered, release) = (entered.clone(), release.clone());
                 Box::pin(async move {
                     if prompt.starts_with("Create a proposed engineering plan") {
-                        entered.notify_one();
-                        release.acquire().await.unwrap().forget();
+                        entered.wake();
+                        release.acquire(1).await.unwrap().forget();
                         return Ok("Implement the approved release".to_owned());
                     }
                     Ok(json!({ "summary": "Release rejected", "findings": [], "proposals": [] }).to_string())
@@ -1489,7 +1490,7 @@ async fn a_plan_generated_from_corrected_evidence_never_becomes_the_current_plan
             .unwrap();
         runtime.control(json!({ "action": "select", "meetingID": "meeting" })).await.unwrap();
         runtime.control(json!({ "action": "plan", "meetingID": "meeting" })).await.unwrap();
-        entered.notified().await;
+        let _ = entered.wait().await;
         runtime
             .control(json!({ "action": "correct", "meetingID": "meeting", "segmentID": "evidence", "text": "Reject release" }))
             .await
@@ -1515,18 +1516,18 @@ async fn a_plan_generated_from_corrected_evidence_never_becomes_the_current_plan
     .await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn closing_joins_owned_analysis_before_the_database_closes() {
     bounded(async {
-        let entered = Arc::new(Notify::new());
+        let entered = Arc::new(WaitQueue::new());
         let release = Arc::new(Semaphore::new(0));
         let generate: Generate = {
             let (entered, release) = (entered.clone(), release.clone());
             Arc::new(move |_, _| {
                 let (entered, release) = (entered.clone(), release.clone());
                 Box::pin(async move {
-                    entered.notify_one();
-                    release.acquire().await.unwrap().forget();
+                    entered.wake();
+                    release.acquire(1).await.unwrap().forget();
                     Ok(json!({ "summary": "Retained analysis result", "findings": [], "proposals": [] }).to_string())
                 })
             })
@@ -1537,8 +1538,8 @@ async fn closing_joins_owned_analysis_before_the_database_closes() {
         fixture.database.put_segment(&final_segment("m", "evidence", 1, "Approve release", "final")).await.unwrap();
         runtime.control(json!({ "action": "select", "meetingID": "m" })).await.unwrap();
         runtime.control(json!({ "action": "summary", "meetingID": "m" })).await.unwrap();
-        entered.notified().await;
-        let closing = tokio::spawn({
+        let _ = entered.wait().await;
+        let closing = ycoding_core::exec::spawn({
             let runtime = runtime.clone();
             async move { runtime.close().await }
         });
@@ -1551,7 +1552,7 @@ async fn closing_joins_owned_analysis_before_the_database_closes() {
     .await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn approve_and_reject_controls_review_proposals_without_a_knowledge_writer() {
     bounded(async {
         let fixture = fixture(silent()).await;

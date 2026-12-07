@@ -2,11 +2,12 @@
 #[path = "session_support/coordination_admission.rs"]
 mod support;
 
+use async_lock::Barrier;
+use maitake_sync::WaitQueue;
 use std::{
     sync::{Arc, OnceLock},
     time::{Duration, Instant},
 };
-use tokio::sync::{Barrier, Notify};
 use ycoding_core::{
     event_feed::Scope,
     tools::{builtin::project::Project, context::Context, registry::Tool},
@@ -14,7 +15,7 @@ use ycoding_core::{
 use ycoding_schema::parse_json;
 use ycoding_store::session::SessionTable;
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[compio::test]
 #[ignore = "local synthetic scheduling measurement"]
 async fn concurrent_project_sends() {
     const MEMBERS: [&str; 8] = [
@@ -38,17 +39,17 @@ async fn concurrent_project_sends() {
     });
     for round in 0..5 {
         let barrier = Arc::new(Barrier::new(MEMBERS.len()));
-        let mut agents = tokio::task::JoinSet::new();
+        let mut agents = ycoding_core::exec::JoinSet::new();
         for name in MEMBERS {
             let session = support::id(name);
-            let wake = Arc::new(Notify::new());
+            let wake = Arc::new(WaitQueue::new());
             let signal = wake.clone();
             let started = fixture
                 .feed
                 .subscribe_types(
                     Scope::Session(session.clone()),
                     &["session.execution.started.1"],
-                    move || signal.notify_one(),
+                    move || signal.wake(),
                 )
                 .unwrap();
             let project = project.clone();
@@ -60,20 +61,21 @@ async fn concurrent_project_sends() {
                 barrier.wait().await;
                 let sent = Instant::now();
                 let observe = async {
-                    wake.notified().await;
+                    let _ = wake.wait().await;
                     assert!(started.next().unwrap().is_some());
                     sent.elapsed().as_micros()
                 };
-                let (response, start_us) = tokio::join!(project.settle(request, context), observe);
+                let (response, start_us) = futures_util::join!(project.settle(request, context), observe);
                 response.unwrap();
                 support::quiesce(execution, &session).await;
                 (name, start_us)
             });
         }
         let mut samples = Vec::new();
-        while let Some(agent) = tokio::time::timeout(Duration::from_secs(30), agents.join_next())
-            .await
-            .unwrap()
+        while let Some(agent) =
+            ycoding_core::exec::timeout(Duration::from_secs(30), agents.join_next())
+                .await
+                .unwrap()
         {
             samples.push(agent.unwrap());
         }

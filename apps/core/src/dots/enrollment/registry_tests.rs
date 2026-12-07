@@ -1,10 +1,12 @@
 use super::*;
-use std::sync::Mutex;
-use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
+use crate::exec::TaskHandle;
+use compio::{
+    buf::BufResult,
+    io::{AsyncRead, AsyncWriteExt},
     net::TcpListener,
-    task::JoinHandle,
 };
+use futures_util::FutureExt;
+use std::sync::Mutex;
 
 fn credential(access: &str) -> Arc<native::ResolvedCredential> {
     Arc::new(native::ResolvedCredential {
@@ -24,17 +26,17 @@ fn http(status: &str, body: &str) -> Vec<u8> {
     .into_bytes()
 }
 
-async fn serve(responses: Vec<Vec<u8>>) -> (String, JoinHandle<Vec<String>>) {
+async fn serve(responses: Vec<Vec<u8>>) -> (String, TaskHandle<Vec<String>>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
-    let task = tokio::spawn(async move {
+    let task = crate::exec::spawn_local(async move {
         let mut requests = vec![];
         for response in responses {
             let (mut stream, _) = listener.accept().await.unwrap();
             let mut received = vec![];
             loop {
-                let mut chunk = [0; 4096];
-                let count = stream.read(&mut chunk).await.unwrap();
+                let BufResult(count, chunk) = stream.read(vec![0u8; 4096]).await;
+                let count = count.unwrap();
                 if count == 0 {
                     break;
                 }
@@ -53,7 +55,7 @@ async fn serve(responses: Vec<Vec<u8>>) -> (String, JoinHandle<Vec<String>>) {
                     }
                 }
             }
-            let _ = stream.write_all(&response).await;
+            let _ = stream.write_all(response).await.0;
             requests.push(String::from_utf8(received).unwrap());
         }
         requests
@@ -268,7 +270,7 @@ fn the_windows_exec_server_identity_reports_the_live_release_and_machine() {
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn registration_posts_the_noise_profile_and_returns_trimmed_connection_details() {
     let (base, server) = serve(vec![http("200 OK", &registered("env/1"))]).await;
     let mut auth = credential("synthetic_access_marker");
@@ -308,7 +310,7 @@ async fn registration_posts_the_noise_profile_and_returns_trimmed_connection_det
     assert_eq!(field(&body, "executor_public_key"), &public_key());
 }
 
-#[tokio::test]
+#[compio::test]
 async fn registration_rejects_inconsistent_or_incomplete_payloads() {
     let environment = |value: &str| value.replace("env-1", "other");
     for (body, reason) in [
@@ -357,7 +359,7 @@ async fn registration_rejects_inconsistent_or_incomplete_payloads() {
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn registration_failures_surface_the_status_and_the_registry_error_code() {
     for (body, code) in [
         (
@@ -406,7 +408,7 @@ fn refresh_to(next: Option<&'static str>, seen: Arc<Mutex<Vec<String>>>) -> Refr
     })
 }
 
-#[tokio::test]
+#[compio::test]
 async fn unauthorized_responses_refresh_once_and_keep_the_renewed_credential() {
     let seen = Arc::new(Mutex::new(vec![]));
     let (base, server) = serve(vec![
@@ -473,7 +475,7 @@ async fn unauthorized_responses_refresh_once_and_keep_the_renewed_credential() {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn redirects_are_request_failures_and_are_never_followed() {
     let other = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let target = other.local_addr().unwrap();
@@ -486,10 +488,10 @@ async fn redirects_are_request_failures_and_are_never_followed() {
         Error::Failed("request failed")
     );
     server.await.unwrap();
-    tokio::select! { biased; result = other.accept() => panic!("redirect target was contacted: {}", result.is_ok()), _ = std::future::ready(()) => {} }
+    futures_util::select_biased! { result = other.accept().fuse() => panic!("redirect target was contacted: {}", result.is_ok()), _ = std::future::ready(()).fuse() => {} }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn validation_sends_the_canonical_stream_header_and_requires_valid_true() {
     let stream = "0123ABCD-4567-89EF-0123-456789ABCDEF";
     let (base, server) = serve(vec![http("200 OK", r#"{"valid":true}"#)]).await;
@@ -605,7 +607,7 @@ async fn validation_sends_the_canonical_stream_header_and_requires_valid_true() 
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn invalid_authorization_lengths_never_reach_the_registry() {
     let mut auth = credential("synthetic_access_marker");
     for authorization in [String::new(), "x".repeat(MAX_AUTHORIZATION_BYTES + 1)] {
@@ -642,15 +644,15 @@ async fn invalid_authorization_lengths_never_reach_the_registry() {
     server.await.unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_stalled_registry_is_a_timeout_failure() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
-    let (release, held) = tokio::sync::oneshot::channel::<()>();
-    let server = tokio::spawn(async move {
+    let (release, held) = futures_channel::oneshot::channel::<()>();
+    let server = crate::exec::spawn_local(async move {
         let (mut stream, _) = listener.accept().await.unwrap();
-        let mut buffer = [0; 4096];
-        let _ = stream.read(&mut buffer).await.unwrap();
+        let BufResult(res, _) = stream.read(vec![0u8; 4096]).await;
+        let _ = res.unwrap();
         let _ = held.await;
     });
     let mut auth = credential("synthetic_access_marker");

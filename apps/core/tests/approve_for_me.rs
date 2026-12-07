@@ -1,3 +1,9 @@
+use compio::{
+    BufResult,
+    io::{AsyncRead, AsyncWriteExt},
+    net::{TcpListener, TcpStream},
+};
+use futures_util::FutureExt;
 use serde_json::{Value, json};
 use std::{
     collections::VecDeque,
@@ -5,12 +11,8 @@ use std::{
     sync::{Arc, Mutex},
     time::Duration,
 };
-use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
-    net::{TcpListener, TcpStream},
-    task::{JoinHandle, JoinSet},
-};
 use ycoding_ai::route::Executor;
+use ycoding_core::exec::{JoinSet, TaskHandle};
 use ycoding_core::{
     process::guardrails::{
         CustomLayer, DEFAULT_RULES, Error as GuardrailError, Guardrails, Input as GuardrailInput,
@@ -116,9 +118,9 @@ fn tool_call_frames(calls: &[(String, String, Value)]) -> String {
 
 async fn read_request(socket: &mut TcpStream) -> Value {
     let mut bytes = Vec::new();
-    let mut buffer = [0u8; 8192];
     let boundary = loop {
-        let count = socket.read(&mut buffer).await.unwrap();
+        let BufResult(res, buffer) = socket.read(Vec::with_capacity(8192)).await;
+        let count = res.unwrap();
         assert_ne!(count, 0);
         bytes.extend_from_slice(&buffer[..count]);
         if let Some(boundary) = bytes.windows(4).position(|bytes| bytes == b"\r\n\r\n") {
@@ -135,7 +137,8 @@ async fn read_request(socket: &mut TcpStream) -> Value {
         })
         .unwrap();
     while bytes.len() < boundary + length {
-        let count = socket.read(&mut buffer).await.unwrap();
+        let BufResult(res, buffer) = socket.read(Vec::with_capacity(8192)).await;
+        let count = res.unwrap();
         assert_ne!(count, 0);
         bytes.extend_from_slice(&buffer[..count]);
     }
@@ -148,10 +151,9 @@ struct Provider {
 }
 
 async fn serve(mut socket: TcpStream, provider: Arc<Provider>, shutdown: Cancellation) {
-    let body = tokio::select! {
-        biased;
-        _ = shutdown.cancelled() => return,
-        body = read_request(&mut socket) => body,
+    let body = futures_util::select_biased! {
+        _ = shutdown.cancelled().fuse() => return,
+        body = read_request(&mut socket).fuse() => body,
     };
     provider.seen.lock().unwrap().push(body);
     let reply = provider
@@ -169,7 +171,7 @@ async fn serve(mut socket: TcpStream, provider: Arc<Provider>, shutdown: Cancell
         "HTTP/1.1 {status} Response\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
     );
-    let _ = socket.write_all(response.as_bytes()).await;
+    let _ = socket.write_all(response).await;
 }
 
 struct IdleDelivery;
@@ -207,13 +209,13 @@ struct Harness {
     forms: Forms,
     orchestration: orchestration::Service,
     shutdown: Cancellation,
-    server: Option<JoinHandle<()>>,
+    server: Option<TaskHandle<()>>,
 }
 
 impl Drop for Harness {
     fn drop(&mut self) {
         self.shutdown.cancel();
-        if let Some(server) = self.server.take() {
+        if let Some(mut server) = self.server.take() {
             server.abort();
         }
     }
@@ -231,20 +233,30 @@ impl Harness {
         let server = {
             let provider = provider.clone();
             let shutdown = shutdown.clone();
-            tokio::spawn(async move {
+            ycoding_core::exec::spawn(async move {
                 let mut peers = JoinSet::new();
                 loop {
-                    tokio::select! {
-                        biased;
-                        _ = shutdown.cancelled() => break,
-                        result = peers.join_next(), if !peers.is_empty() => {
-                            let _ = result;
+                    let accepted = if peers.is_empty() {
+                        futures_util::select_biased! {
+                            _ = shutdown.cancelled().fuse() => break,
+                            accepted = listener.accept().fuse() => accepted,
                         }
-                        accepted = listener.accept() => {
-                            let (socket, _) = accepted.unwrap();
-                            peers.spawn(serve(socket, provider.clone(), shutdown.clone()));
-                        }
-                    }
+                    } else {
+                        let next = futures_util::select_biased! {
+                            _ = shutdown.cancelled().fuse() => break,
+                            result = peers.join_next().fuse() => {
+                                let _ = result;
+                                None
+                            }
+                            accepted = listener.accept().fuse() => Some(accepted),
+                        };
+                        let Some(accepted) = next else {
+                            continue;
+                        };
+                        accepted
+                    };
+                    let (socket, _) = accepted.unwrap();
+                    peers.spawn(serve(socket, provider.clone(), shutdown.clone()));
                 }
             })
         };
@@ -559,9 +571,9 @@ impl Harness {
 }
 
 async fn until(condition: impl Fn() -> bool) {
-    tokio::time::timeout(BOUND, async {
+    ycoding_core::exec::timeout(BOUND, async {
         while !condition() {
-            tokio::time::sleep(Duration::from_millis(5)).await;
+            ycoding_core::exec::sleep(Duration::from_millis(5)).await;
         }
     })
     .await
@@ -587,7 +599,7 @@ fn perm_request(
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn permission_approve_for_me_allows_once_with_provenance_and_never_creates_always_grant() {
     let harness = Harness::new(vec![grade_reply(0.92, 0.08), grade_reply(0.95, 0.05)], true).await;
     let session = harness.session(
@@ -644,7 +656,7 @@ async fn permission_approve_for_me_allows_once_with_provenance_and_never_creates
     assert_eq!(harness.calls(), 2);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn permission_approve_for_me_escalates_on_uncertainty_error_or_missing_reviewer() {
     let harness = Harness::new(
         vec![
@@ -670,7 +682,7 @@ async fn permission_approve_for_me_escalates_on_uncertainty_error_or_missing_rev
     for id in ["per_low", "per_esc", "per_err"] {
         let permissions = harness.permissions.clone();
         let req = perm_request(&session, id, "shell", "rm -rf build");
-        let task = tokio::spawn(async move { permissions.assert(req, None).await });
+        let task = ycoding_core::exec::spawn(async move { permissions.assert(req, None).await });
         until(|| {
             harness
                 .permissions
@@ -706,7 +718,7 @@ async fn permission_approve_for_me_escalates_on_uncertainty_error_or_missing_rev
     );
     let permissions = no_reviewer.permissions.clone();
     let req = perm_request(&session_nr, "per_nr", "edit", "src/lib.rs");
-    let task = tokio::spawn(async move { permissions.assert(req, None).await });
+    let task = ycoding_core::exec::spawn(async move { permissions.assert(req, None).await });
     until(|| !no_reviewer.permissions.list().is_empty()).await;
     no_reviewer
         .permissions
@@ -745,7 +757,7 @@ async fn permission_approve_for_me_escalates_on_uncertainty_error_or_missing_rev
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn permission_approve_for_me_still_blocks_configured_and_ceiling_deny_before_reviewer() {
     let harness = Harness::new(vec![], true).await;
     harness.rules.lock().unwrap().push(permission::Rule {
@@ -800,7 +812,7 @@ async fn permission_approve_for_me_still_blocks_configured_and_ceiling_deny_befo
     assert_eq!(harness.calls(), 0);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn guardrail_approve_for_me_allows_once_without_always_and_blocks_deny() {
     let harness = Harness::new(vec![grade_reply(0.91, 0.09), grade_reply(0.9, 0.1)], true).await;
     let session = harness.session(
@@ -840,7 +852,7 @@ async fn guardrail_approve_for_me_allows_once_without_always_and_blocks_deny() {
                 source: None,
             })
             .unwrap();
-        let reservation = tokio::time::timeout(BOUND, admission.wait.unwrap())
+        let reservation = ycoding_core::exec::timeout(BOUND, admission.wait.unwrap())
             .await
             .unwrap()
             .unwrap()
@@ -862,7 +874,7 @@ async fn guardrail_approve_for_me_allows_once_without_always_and_blocks_deny() {
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn guardrail_approve_for_me_escalates_on_uncertainty_to_dock_or_review_box() {
     let harness = Harness::new(vec![grade_reply(0.3, 0.7)], true).await;
     let session = harness.session(
@@ -894,7 +906,7 @@ async fn guardrail_approve_for_me_escalates_on_uncertainty_to_dock_or_review_box
         .guardrails
         .reply(&session, &request_id, guardrail::Reply::Once)
         .unwrap();
-    tokio::time::timeout(BOUND, admission.wait.unwrap())
+    ycoding_core::exec::timeout(BOUND, admission.wait.unwrap())
         .await
         .unwrap()
         .unwrap()
@@ -925,14 +937,14 @@ async fn guardrail_approve_for_me_escalates_on_uncertainty_to_dock_or_review_box
             source: None,
         })
         .unwrap();
-    let outcome = tokio::time::timeout(BOUND, admission.wait.unwrap())
+    let outcome = ycoding_core::exec::timeout(BOUND, admission.wait.unwrap())
         .await
         .unwrap()
         .unwrap();
     assert!(matches!(outcome, Err(GuardrailError::Deferred { .. })));
 }
 
-#[tokio::test]
+#[compio::test]
 async fn answers_approve_for_me_answers_question_tool_and_escalates_when_uncertain() {
     let confident_reply = document(json!([
         {
@@ -1075,7 +1087,8 @@ async fn answers_approve_for_me_answers_question_tool_and_escalates_when_uncerta
     .unwrap();
     let forms = harness.forms.clone();
     let session_clone = session.clone();
-    let handle = tokio::spawn(async move { tool.settle(uncertain_input, context()).await });
+    let handle =
+        ycoding_core::exec::spawn(async move { tool.settle(uncertain_input, context()).await });
     until(|| !forms.list(Some(session_clone.as_lossless())).is_empty()).await;
     let pending = forms.list(Some(session.as_lossless()));
     assert_eq!(pending.len(), 1);
@@ -1093,7 +1106,7 @@ async fn answers_approve_for_me_answers_question_tool_and_escalates_when_uncerta
     assert!(text.contains(r#""Preferred color?"="green""#), "{text}");
 }
 
-#[tokio::test]
+#[compio::test]
 async fn answers_approve_for_me_handles_typed_forms_external_ack_and_questions_service() {
     let form_reply = document(json!([
         {"name": "f0_confident", "type": "predicate", "answer": true, "choice": null, "score": null, "confidence": 0.9},
@@ -1157,7 +1170,7 @@ async fn answers_approve_for_me_handles_typed_forms_external_ack_and_questions_s
         .unwrap(),
     )
     .unwrap();
-    let state = tokio::time::timeout(BOUND, harness.forms.ask(info.clone()).unwrap())
+    let state = ycoding_core::exec::timeout(BOUND, harness.forms.ask(info.clone()).unwrap())
         .await
         .unwrap()
         .unwrap();
@@ -1193,7 +1206,7 @@ async fn answers_approve_for_me_handles_typed_forms_external_ack_and_questions_s
     .unwrap();
     let answers = match harness.questions.ask(q_req).unwrap() {
         QuestionAdmission::Answered(answers) => answers,
-        QuestionAdmission::Pending(wait) => tokio::time::timeout(BOUND, wait)
+        QuestionAdmission::Pending(wait) => ycoding_core::exec::timeout(BOUND, wait)
             .await
             .unwrap()
             .unwrap()
@@ -1202,7 +1215,7 @@ async fn answers_approve_for_me_handles_typed_forms_external_ack_and_questions_s
     assert_eq!(answers, vec![vec![LosslessString::from("fast")]]);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn child_question_approve_for_me_answers_confidently_and_escalates_when_uncertain() {
     let confident = document(json!([
         {"name": "can_answer_confidently", "type": "predicate", "answer": true, "choice": null, "score": null, "confidence": 0.91},
@@ -1286,7 +1299,7 @@ async fn child_question_approve_for_me_answers_confidently_and_escalates_when_un
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn mode_switch_manual_to_approve_for_me_reconciles_pending_requests_once() {
     let harness = Harness::new(
         vec![
@@ -1320,12 +1333,12 @@ async fn mode_switch_manual_to_approve_for_me_reconciles_pending_requests_once()
     let perm_ok_wait = {
         let p = harness.permissions.clone();
         let req = perm_request(&session, "per_rec_1", "shell", "cargo check");
-        tokio::spawn(async move { p.assert(req, None).await })
+        ycoding_core::exec::spawn(async move { p.assert(req, None).await })
     };
     let perm_esc_wait = {
         let p = harness.permissions.clone();
         let req = perm_request(&session, "per_rec_2", "shell", "rm -rf /tmp/x");
-        tokio::spawn(async move { p.assert(req, None).await })
+        ycoding_core::exec::spawn(async move { p.assert(req, None).await })
     };
     until(|| harness.permissions.list().len() == 2).await;
 
@@ -1383,19 +1396,19 @@ async fn mode_switch_manual_to_approve_for_me_reconciles_pending_requests_once()
         .unwrap();
     harness.forms.reconcile_autonomy(&session).await.unwrap();
 
-    tokio::time::timeout(BOUND, perm_ok_wait)
+    ycoding_core::exec::timeout(BOUND, perm_ok_wait)
         .await
         .unwrap()
         .unwrap()
         .expect("reconciled permission allowed");
-    tokio::time::timeout(BOUND, gr_admission.wait.unwrap())
+    ycoding_core::exec::timeout(BOUND, gr_admission.wait.unwrap())
         .await
         .unwrap()
         .unwrap()
         .expect("reconciled guardrail allowed")
         .release();
     assert_eq!(
-        tokio::time::timeout(BOUND, q_wait)
+        ycoding_core::exec::timeout(BOUND, q_wait)
             .await
             .unwrap()
             .unwrap()
@@ -1403,7 +1416,7 @@ async fn mode_switch_manual_to_approve_for_me_reconciles_pending_requests_once()
         vec![vec![LosslessString::from("yes")]]
     );
     assert!(matches!(
-        tokio::time::timeout(BOUND, form_wait)
+        ycoding_core::exec::timeout(BOUND, form_wait)
             .await
             .unwrap()
             .unwrap(),
@@ -1425,7 +1438,7 @@ async fn mode_switch_manual_to_approve_for_me_reconciles_pending_requests_once()
         .await
         .unwrap();
     harness.forms.reconcile_autonomy(&session).await.unwrap();
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    ycoding_core::exec::sleep(Duration::from_millis(50)).await;
     assert_eq!(
         harness.calls(),
         5,
@@ -1443,7 +1456,7 @@ async fn mode_switch_manual_to_approve_for_me_reconciles_pending_requests_once()
     perm_esc_wait.await.unwrap().unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn default_dangerous_and_custom_guardrail_rules_respect_approve_for_me_and_auto() {
     let harness = Harness::new(
         vec![
@@ -1478,7 +1491,7 @@ async fn default_dangerous_and_custom_guardrail_rules_respect_approve_for_me_and
             source: None,
         })
         .unwrap();
-    tokio::time::timeout(BOUND, default_ok.wait.unwrap())
+    ycoding_core::exec::timeout(BOUND, default_ok.wait.unwrap())
         .await
         .unwrap()
         .unwrap()
@@ -1497,7 +1510,7 @@ async fn default_dangerous_and_custom_guardrail_rules_respect_approve_for_me_and
             source: None,
         })
         .unwrap();
-    tokio::time::timeout(BOUND, custom_ok.wait.unwrap())
+    ycoding_core::exec::timeout(BOUND, custom_ok.wait.unwrap())
         .await
         .unwrap()
         .unwrap()
@@ -1522,7 +1535,7 @@ async fn default_dangerous_and_custom_guardrail_rules_respect_approve_for_me_and
         .guardrails
         .reply(&session, &esc_id, guardrail::Reply::Once)
         .unwrap();
-    tokio::time::timeout(BOUND, default_esc.wait.unwrap())
+    ycoding_core::exec::timeout(BOUND, default_esc.wait.unwrap())
         .await
         .unwrap()
         .unwrap()
@@ -1595,7 +1608,7 @@ async fn default_dangerous_and_custom_guardrail_rules_respect_approve_for_me_and
     assert_eq!(harness.calls(), 3);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn reviewer_read_only_workspace_tools_inspect_file_and_block_traversal() {
     let base = std::env::temp_dir().join(format!(
         "ycoding-afm-tools-{}-{}",
@@ -1684,7 +1697,7 @@ async fn reviewer_read_only_workspace_tools_inspect_file_and_block_traversal() {
     std::fs::remove_dir_all(&base).unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn reviewer_exhausting_tool_rounds_fails_closed_and_escalates() {
     let tool_round = || {
         Reply::ToolCalls(vec![(
@@ -1718,7 +1731,7 @@ async fn reviewer_exhausting_tool_rounds_fails_closed_and_escalates() {
 
     let permissions = harness.permissions.clone();
     let req = perm_request(&session, "per_exhaust", "shell", "unknown-script");
-    let task = tokio::spawn(async move { permissions.assert(req, None).await });
+    let task = ycoding_core::exec::spawn(async move { permissions.assert(req, None).await });
     until(|| !harness.permissions.list().is_empty()).await;
     assert_eq!(harness.calls(), 5);
     assert!(

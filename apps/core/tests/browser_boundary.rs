@@ -110,7 +110,7 @@ impl Policy for Host {
     }
 }
 struct Extension {
-    outbox: tokio::sync::mpsc::UnboundedSender<JsonValue>,
+    outbox: async_channel::Sender<JsonValue>,
     calls: Arc<Mutex<Vec<String>>>,
 }
 impl Transport for Extension {
@@ -119,7 +119,7 @@ impl Transport for Extension {
         if text.contains("\"type\":\"action\"") {
             self.calls.lock().unwrap().push("action".into());
         }
-        self.outbox.send(message).is_ok()
+        self.outbox.try_send(message).is_ok()
     }
     fn close(&self, _code: u16, _reason: &str) {}
 }
@@ -139,14 +139,14 @@ fn receive(bridge: &Bridge, value: serde_json::Value) {
         .unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn leaf_orders_page_interaction_cross_origin_permission_review_and_settlement_reads() {
     let calls = Arc::new(Mutex::new(Vec::new()));
     let host = Host {
         calls: calls.clone(),
         deny: false,
     };
-    let (outbox, mut inbox) = tokio::sync::mpsc::unbounded_channel();
+    let (outbox, inbox) = async_channel::unbounded();
     let bridge = Bridge::new(
         DomainDecode::decode(&JsonValue::Number(1.)).unwrap(),
         SessionId::new("ses_a").unwrap(),
@@ -163,7 +163,7 @@ async fn leaf_orders_page_interaction_cross_origin_permission_review_and_settlem
         &bridge,
         json!({"type":"shared","mode":"profile","tabID":"btab_test","title":"Fixture","url":"https://example.test/form","documentGeneration":1,"active":false}),
     );
-    let observe = tokio::spawn({
+    let observe = ycoding_core::exec::spawn({
         let bridge = bridge.clone();
         async move {
             bridge.observe(DomainDecode::decode(&parse_json(&json!({"sessionID":"ses_a","callID":"observe","tabID":"btab_test","generation":1}).to_string()).unwrap()).unwrap()).await
@@ -177,7 +177,7 @@ async fn leaf_orders_page_interaction_cross_origin_permission_review_and_settlem
     observe.await.unwrap().unwrap();
     let input=boundary::decode_input(&parse_json(&json!({"operation":"action","tabID":"btab_test","generation":"1","documentGeneration":"1","observationRevision":"1","action":{"type":"click","ref":"b1"}}).to_string()).unwrap()).unwrap();
     let context = context();
-    let (result, ()) = tokio::join!(
+    let (result, ()) = futures_util::join!(
         boundary::execute(
             Services {
                 paired: &bridge,
@@ -237,7 +237,7 @@ fn browser_capture_model_output_removes_base64_from_text() {
     assert_eq!(parts[1]["name"], "shared-tab.png");
 }
 
-#[tokio::test]
+#[compio::test]
 async fn leaf_uses_coordinator_pairing_status_without_requiring_an_attached_bridge() {
     let root = std::env::temp_dir().join(format!("ycoding-browser-leaf-{}", std::process::id()));
     std::fs::create_dir_all(&root).unwrap();
@@ -306,7 +306,7 @@ async fn post_open_read_failure(
     error: &str,
     close_failure: bool,
 ) -> (Result<JsonValue, String>, Vec<serde_json::Value>) {
-    let (outbox, mut inbox) = tokio::sync::mpsc::unbounded_channel();
+    let (outbox, inbox) = async_channel::unbounded();
     let bridge = Bridge::new(
         DomainDecode::decode(&JsonValue::Number(1.)).unwrap(),
         SessionId::new("ses_a").unwrap(),
@@ -335,15 +335,26 @@ async fn post_open_read_failure(
     ));
     let mut frames = Vec::new();
     loop {
-        tokio::select! {
-            result=&mut execute=>return (result,frames),
-            frame=inbox.recv()=>{
-                let frame:serde_json::Value=serde_json::from_str(&ycoding_schema::stringify_json(&frame.unwrap())).unwrap();
+        let next = std::pin::pin!(inbox.recv());
+        match futures_util::future::select(execute.as_mut(), next).await {
+            futures_util::future::Either::Left((result, _)) => return (result, frames),
+            futures_util::future::Either::Right((frame, _)) => {
+                let frame: serde_json::Value =
+                    serde_json::from_str(&ycoding_schema::stringify_json(&frame.unwrap())).unwrap();
                 match frame["type"].as_str().unwrap() {
-                    "open"=>receive(&bridge,json!({"type":"opened","callID":frame["callID"],"tabID":frame["tabID"],"generation":1,"documentGeneration":1,"title":"Owned","url":"https://example.test/","active":false})),
-                    "close" if close_failure=>receive(&bridge,json!({"type":"error","callID":frame["callID"],"tabID":frame["tabID"],"generation":1,"dispatched":false,"message":"Close failed"})),
-                    "close"=>receive(&bridge,json!({"type":"closed","callID":frame["callID"],"tabID":frame["tabID"],"generation":1})),
-                    other=>panic!("Unexpected extension command {other}"),
+                    "open" => receive(
+                        &bridge,
+                        json!({"type":"opened","callID":frame["callID"],"tabID":frame["tabID"],"generation":1,"documentGeneration":1,"title":"Owned","url":"https://example.test/","active":false}),
+                    ),
+                    "close" if close_failure => receive(
+                        &bridge,
+                        json!({"type":"error","callID":frame["callID"],"tabID":frame["tabID"],"generation":1,"dispatched":false,"message":"Close failed"}),
+                    ),
+                    "close" => receive(
+                        &bridge,
+                        json!({"type":"closed","callID":frame["callID"],"tabID":frame["tabID"],"generation":1}),
+                    ),
+                    other => panic!("Unexpected extension command {other}"),
                 }
                 frames.push(frame);
             }
@@ -351,14 +362,14 @@ async fn post_open_read_failure(
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_post_open_permission_fault_is_preserved_and_never_dispatches_cleanup() {
     let (result, frames) = post_open_read_failure("Permission storage unavailable", false).await;
     assert_eq!(result.unwrap_err(), "Permission storage unavailable");
     assert_eq!(frames.len(), 1);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_post_open_denial_closes_with_the_exact_cleanup_call_identity() {
     let (result, frames) = post_open_read_failure("denied", false).await;
     assert_eq!(
@@ -372,7 +383,7 @@ async fn a_post_open_denial_closes_with_the_exact_cleanup_call_identity() {
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn failed_denial_cleanup_reports_the_tab_identity_and_manual_recovery() {
     let (result, frames) = post_open_read_failure("denied", true).await;
     assert_eq!(
@@ -385,7 +396,7 @@ async fn failed_denial_cleanup_reports_the_tab_identity_and_manual_recovery() {
     assert_eq!(frames.len(), 2);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_corrected_post_open_permission_closes_the_unapproved_tab() {
     let (result, frames) = post_open_read_failure("corrected", false).await;
     assert_eq!(
@@ -396,8 +407,8 @@ async fn a_corrected_post_open_permission_closes_the_unapproved_tab() {
     assert_eq!(frames[1]["type"], "close");
 }
 
-fn bridge_with_outbox() -> (Arc<Bridge>, tokio::sync::mpsc::UnboundedReceiver<JsonValue>) {
-    let (outbox, inbox) = tokio::sync::mpsc::unbounded_channel();
+fn bridge_with_outbox() -> (Arc<Bridge>, async_channel::Receiver<JsonValue>) {
+    let (outbox, inbox) = async_channel::unbounded();
     let bridge = Bridge::new(
         DomainDecode::decode(&JsonValue::Number(1.)).unwrap(),
         SessionId::new("ses_a").unwrap(),
@@ -423,25 +434,23 @@ fn open_input(call: &str) -> ycoding_schema::browser::OpenInput {
     .unwrap()
 }
 
-async fn next_frame(
-    inbox: &mut tokio::sync::mpsc::UnboundedReceiver<JsonValue>,
-) -> serde_json::Value {
-    let frame = tokio::time::timeout(Duration::from_secs(3), inbox.recv())
+async fn next_frame(inbox: &async_channel::Receiver<JsonValue>) -> serde_json::Value {
+    let frame = ycoding_core::exec::timeout(Duration::from_secs(3), inbox.recv())
         .await
         .expect("extension command was not dispatched")
         .unwrap();
     serde_json::from_str(&ycoding_schema::stringify_json(&frame)).unwrap()
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_revoked_pending_owned_open_is_invalid_and_cannot_be_revived_by_late_frames() {
-    let (bridge, mut inbox) = bridge_with_outbox();
+    let (bridge, inbox) = bridge_with_outbox();
     let session = SessionId::new("ses_a").unwrap();
-    let open = tokio::spawn({
+    let open = ycoding_core::exec::spawn({
         let bridge = bridge.clone();
         async move { bridge.open(open_input("open-revoked")).await }
     });
-    let sent = next_frame(&mut inbox).await;
+    let sent = next_frame(&inbox).await;
     assert_eq!(sent["type"], "open");
     receive(&bridge, json!({"type":"revoked","tabID":sent["tabID"]}));
     assert!(matches!(
@@ -460,11 +469,11 @@ async fn a_revoked_pending_owned_open_is_invalid_and_cannot_be_revived_by_late_f
     );
     assert!(bridge.list(&session).unwrap().is_empty());
 
-    let next = tokio::spawn({
+    let next = ycoding_core::exec::spawn({
         let bridge = bridge.clone();
         async move { bridge.open(open_input("open-after")).await }
     });
-    let sent = next_frame(&mut inbox).await;
+    let sent = next_frame(&inbox).await;
     assert_eq!(sent["type"], "open");
     assert_eq!(sent["callID"], "open-after");
     receive(
@@ -480,14 +489,14 @@ async fn a_revoked_pending_owned_open_is_invalid_and_cannot_be_revived_by_late_f
     assert_eq!(listed[0].mode, Some(ycoding_schema::browser::Mode::Owned));
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_disconnect_during_an_owned_open_stays_unavailable() {
-    let (bridge, mut inbox) = bridge_with_outbox();
-    let open = tokio::spawn({
+    let (bridge, inbox) = bridge_with_outbox();
+    let open = ycoding_core::exec::spawn({
         let bridge = bridge.clone();
         async move { bridge.open(open_input("open-disconnected")).await }
     });
-    assert_eq!(next_frame(&mut inbox).await["type"], "open");
+    assert_eq!(next_frame(&inbox).await["type"], "open");
     bridge.detach();
     assert!(matches!(
         open.await.unwrap().err(),
@@ -495,21 +504,21 @@ async fn a_disconnect_during_an_owned_open_stays_unavailable() {
     ));
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_revoked_pending_profile_observation_stays_unavailable() {
-    let (bridge, mut inbox) = bridge_with_outbox();
+    let (bridge, inbox) = bridge_with_outbox();
     receive(&bridge, json!({"type":"profile_access","enabled":true}));
     receive(
         &bridge,
         json!({"type":"shared","mode":"profile","tabID":"btab_test","title":"Fixture","url":"https://example.test/form","documentGeneration":1,"active":false}),
     );
-    let observe = tokio::spawn({
+    let observe = ycoding_core::exec::spawn({
         let bridge = bridge.clone();
         async move {
             bridge.observe(DomainDecode::decode(&parse_json(&json!({"sessionID":"ses_a","callID":"observe","tabID":"btab_test","generation":1}).to_string()).unwrap()).unwrap()).await
         }
     });
-    assert_eq!(next_frame(&mut inbox).await["type"], "observe");
+    assert_eq!(next_frame(&inbox).await["type"], "observe");
     receive(&bridge, json!({"type":"revoked","tabID":"btab_test"}));
     assert!(matches!(
         observe.await.unwrap().err(),
@@ -587,20 +596,20 @@ impl Policy for Grants {
 
 async fn shared_tab_with(
     elements: serde_json::Value,
-) -> (Arc<Bridge>, tokio::sync::mpsc::UnboundedReceiver<JsonValue>) {
-    let (bridge, mut inbox) = bridge_with_outbox();
+) -> (Arc<Bridge>, async_channel::Receiver<JsonValue>) {
+    let (bridge, inbox) = bridge_with_outbox();
     receive(&bridge, json!({"type":"profile_access","enabled":true}));
     receive(
         &bridge,
         json!({"type":"shared","mode":"profile","tabID":"btab_test","title":"Fixture","url":PAGE,"documentGeneration":1,"active":false}),
     );
-    let observe = tokio::spawn({
+    let observe = ycoding_core::exec::spawn({
         let bridge = bridge.clone();
         async move {
             bridge.observe(DomainDecode::decode(&parse_json(&json!({"sessionID":"ses_a","callID":"observe","tabID":"btab_test","generation":1}).to_string()).unwrap()).unwrap()).await
         }
     });
-    assert_eq!(next_frame(&mut inbox).await["type"], "observe");
+    assert_eq!(next_frame(&inbox).await["type"], "observe");
     receive(
         &bridge,
         json!({"type":"observation","callID":"observe","tabID":"btab_test","generation":1,"documentGeneration":1,"revision":1,"title":"Fixture","url":PAGE,"elements":elements,"truncated":false}),
@@ -611,14 +620,14 @@ async fn shared_tab_with(
 
 async fn run_action(
     bridge: &Arc<Bridge>,
-    inbox: &mut tokio::sync::mpsc::UnboundedReceiver<JsonValue>,
+    inbox: &async_channel::Receiver<JsonValue>,
     policy: &Grants,
     action: serde_json::Value,
     result_url: &str,
 ) -> Result<JsonValue, String> {
     let input = boundary::decode_input(&parse_json(&json!({"operation":"action","tabID":"btab_test","generation":"1","documentGeneration":"1","observationRevision":"1","action":action}).to_string()).unwrap()).unwrap();
     let context = context();
-    let (result, ()) = tokio::join!(
+    let (result, ()) = futures_util::join!(
         boundary::execute(
             Services {
                 paired: bridge,
@@ -644,13 +653,13 @@ fn child_button() -> serde_json::Value {
     json!([{"ref":"b1","role":"button","name":"Child","frame":CHILD}])
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_scripted_top_level_hop_to_the_frame_origin_is_rejected_without_a_navigation_grant() {
-    let (bridge, mut inbox) = shared_tab_with(child_button()).await;
+    let (bridge, inbox) = shared_tab_with(child_button()).await;
     let policy = Grants::new(&["browser_read", "browser_interact"]);
     let result = run_action(
         &bridge,
-        &mut inbox,
+        &inbox,
         &policy,
         json!({"type":"click","ref":"b1"}),
         CHILD,
@@ -664,16 +673,16 @@ async fn a_scripted_top_level_hop_to_the_frame_origin_is_rejected_without_a_navi
     assert!(!policy.requested("browser_navigate", CHILD));
 }
 
-#[tokio::test]
+#[compio::test]
 async fn an_explicit_navigation_grant_allows_the_hop_to_the_frame_origin() {
-    let (bridge, mut inbox) = shared_tab_with(
+    let (bridge, inbox) = shared_tab_with(
         json!([{"ref":"b1","role":"link","name":"Child","frame":CHILD,"destination":CHILD}]),
     )
     .await;
     let policy = Grants::new(&["browser_read", "browser_interact", "browser_navigate"]);
     let result = run_action(
         &bridge,
-        &mut inbox,
+        &inbox,
         &policy,
         json!({"type":"click","ref":"b1"}),
         CHILD,
@@ -684,13 +693,13 @@ async fn an_explicit_navigation_grant_allows_the_hop_to_the_frame_origin() {
     assert!(policy.requested("browser_read", CHILD));
 }
 
-#[tokio::test]
+#[compio::test]
 async fn frame_observe_and_interact_need_only_read_and_interact_grants() {
-    let (bridge, mut inbox) = shared_tab_with(child_button()).await;
+    let (bridge, inbox) = shared_tab_with(child_button()).await;
     let policy = Grants::new(&["browser_read", "browser_interact"]);
     let result = run_action(
         &bridge,
-        &mut inbox,
+        &inbox,
         &policy,
         json!({"type":"click","ref":"b1"}),
         PAGE,
@@ -710,7 +719,7 @@ async fn frame_observe_and_interact_need_only_read_and_interact_grants() {
         .unwrap(),
     )
     .unwrap();
-    let (observed, ()) = tokio::join!(
+    let (observed, ()) = futures_util::join!(
         boundary::execute(
             Services {
                 paired: &bridge,
@@ -721,12 +730,12 @@ async fn frame_observe_and_interact_need_only_read_and_interact_grants() {
             input
         ),
         async {
-            let first = next_frame(&mut inbox).await;
+            let first = next_frame(&inbox).await;
             receive(
                 &bridge,
                 json!({"type":"observation","callID":first["callID"],"tabID":"btab_test","generation":1,"documentGeneration":1,"revision":2,"title":"Fixture","url":PAGE,"elements":[],"frames":[{"url":CHILD,"observed":false}],"truncated":false}),
             );
-            let second = next_frame(&mut inbox).await;
+            let second = next_frame(&inbox).await;
             let mut origins = second["frameOrigins"]
                 .as_array()
                 .unwrap()
@@ -746,7 +755,7 @@ async fn frame_observe_and_interact_need_only_read_and_interact_grants() {
     assert!(!observe_policy.requested("browser_navigate", CHILD));
 }
 
-#[tokio::test]
+#[compio::test]
 async fn clipboard_actions_request_no_frame_origin_permission() {
     for (action, permission) in [
         (json!({"type":"clipboard_read"}), "browser_read"),
@@ -755,18 +764,18 @@ async fn clipboard_actions_request_no_frame_origin_permission() {
             "browser_interact",
         ),
     ] {
-        let (bridge, mut inbox) = shared_tab_with(child_button()).await;
+        let (bridge, inbox) = shared_tab_with(child_button()).await;
         let policy = Grants::new(&["browser_read", "browser_interact"]);
-        let result = run_action(&bridge, &mut inbox, &policy, action, PAGE).await;
+        let result = run_action(&bridge, &inbox, &policy, action, PAGE).await;
         assert!(result.is_ok(), "{permission}: {result:?}");
         assert!(policy.requested(permission, PAGE), "{permission}");
         assert!(!policy.touched("https://child.test"), "{permission}");
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn history_reads_dispatch_through_the_paired_bridge_after_the_history_grant() {
-    let (bridge, mut inbox) = bridge_with_outbox();
+    let (bridge, inbox) = bridge_with_outbox();
     receive(&bridge, json!({"type":"profile_access","enabled":true}));
     let policy = Grants::new(&["browser_history"]);
     let context = context();
@@ -778,7 +787,7 @@ async fn history_reads_dispatch_through_the_paired_bridge_after_the_history_gran
         .unwrap(),
     )
     .unwrap();
-    let (result, command) = tokio::join!(
+    let (result, command) = futures_util::join!(
         boundary::execute(
             Services {
                 paired: &bridge,
@@ -789,7 +798,7 @@ async fn history_reads_dispatch_through_the_paired_bridge_after_the_history_gran
             input
         ),
         async {
-            let command = next_frame(&mut inbox).await;
+            let command = next_frame(&inbox).await;
             receive(
                 &bridge,
                 json!({"type":"history_result","generation":1,"callID":"click","entries":[{"url":PAGE,"title":"Fixture","lastVisitTime":12,"visitCount":3}]}),

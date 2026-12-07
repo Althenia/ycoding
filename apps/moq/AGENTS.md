@@ -18,22 +18,25 @@ It does not own authentication, health, routes or the v5 `Connection` (`apps/run
 | `src/lib.rs` | `Carrier`, `Mapping`, `Options`, `Incoming`, `TrackRequest`, `TrackPublisher`, `SubgroupPublisher`, `TrackReceiver`, `TrackEvent`, `PublishDoneCode`, `PublishDoneStatus`, `Error`, `Side`, path and protocol constants |
 | `src/session.rs` | Session driver: setup, namespace negotiation, sliding `MAX_REQUEST_ID`, base and dynamic track/subgroup publishing and receiving, pending-alias buffering, write batching, fault isolation, close |
 | `src/wire.rs` | Control message and object encoding/decoding (`SUBSCRIBE_NAMESPACE`, `SUBSCRIBE`, `SUBSCRIBE_OK`, `UNSUBSCRIBE`, `PUBLISH_DONE`, `MAX_REQUEST_ID`, `REQUESTS_BLOCKED`, subgroup `0` and explicit subgroup headers), namespace matching, extension skipping |
-| `src/webtransport.rs` | Listener, certificate and digest generation, `dial_webtransport`/`dial_webtransport_with_options` with certificate pinning |
-| `src/websocket.rs` | QMux over WebSocket, subprotocol check, TCP_NODELAY dialing |
+| `src/transport.rs` | Transport session and stream traits (`TransportSession`, `TransportSendStream`, `TransportRecvStream`, `TransportError`) |
+| `src/compio_webtransport.rs` | In-repo Compio QUIC + HTTP/3 WebTransport implementation (`compio-quic` with `feature = "sync"` and `web-transport-proto` synchronous HTTP/3 codecs: `WtListener`, `WtIncoming`, `WtSession`, `dial_session`) |
+| `src/compio_qmux.rs` | In-repo Compio QMux over WebSocket implementation (`compio-ws` and `cyper-axum`: `QmuxSession`, `dial_qmux`, `accept_qmux`, `from_cyper_websocket`) |
+| `src/webtransport.rs` | `Listener`, `Request`, `dial_webtransport`/`dial_webtransport_with_options` over `compio_webtransport` |
+| `src/websocket.rs` | `accept_websocket`/`accept_websocket_with_options`, `dial_websocket`/`dial_websocket_with_options`, `offers_subprotocol` over `compio_qmux` |
 | `tests/carrier.rs`, `tests/carrier/latency.rs` | Loopback pairs over both carriers covering negotiation, multi-track/subgroup delivery, resets, sliding request windows, and fault isolation; `latency.rs` is a module of `carrier.rs` |
-| `tests/typescript.rs`, `tests/fixture/typescript-peer.ts` | Interoperability with the TypeScript carrier, run through Bun |
+| `tests/typescript.rs`, `tests/qmux_typescript.rs`, `tests/fixture/typescript-peer.ts` | Interoperability with the TypeScript carrier, run through Bun |
 
 The wire contract is [`specs/moq-transport.md`](../../specs/moq-transport.md); the transport section of [Architecture](../../docs/architecture.md#transport) places it among the other layers.
 
 ## Rules
 
-- Dependencies are third-party only. The workspace crate `ycoding-protocol` is a dev-dependency for tests. Never depend on `client`, `core` or `runtime`.
+- Dependencies are third-party only (`compio`, `compio-quic`, `compio-ws`, `cyper-axum`, `web-transport-proto`, and runtime-neutral sync primitives; no direct `tokio*`, `qmux`, `web-transport-moq`, `web-transport-trait`, or `moq-noq`). The workspace crate `ycoding-protocol` is a dev-dependency for tests. Never depend on `client`, `core` or `runtime`.
 - One object is exactly one complete encoded v5 Frame. Never reorder, coalesce, drop or replay durable frames; v5 credits and reservations bound durable delivery. Droppable delta subgroups (`SubgroupPublisher`) use a bounded publisher queue (`64` frames) so `send` returns `false` on backpressure for immediate `RESET_DELIVERY_TIMEOUT` reset, and `run_subgroup_publisher` resets stalled transport writes with `RESET_DELIVERY_TIMEOUT` after `30s`.
 - Emit `TrackEvent::SubgroupReset` for subgroup `0` as well as delta subgroups so durable resets trigger resync.
 - When `PUBLISH_DONE` arrives with `TrackEnded`, do not abort an actively-reading subgroup `0` on a fixed drain timer; wait for subgroup `0` EOF or inactivity, and on publish wait for finishing delta subgroups before recording `stream_count`.
 - Reject any other MoQ version, namespace, track, control message or subscription filter exactly as the spec lists. An unknown control message or parameter closes a moq-net session, so send only the listed messages.
-- Map MoQ priority `0..=3` (lower = higher) to `web_transport_trait::SendStream::set_priority(u8::MAX - moq_priority.min(MAX_PRIORITY))` (higher = higher `sendOrder`), while encoding `moq_priority` in `SUBGROUP_HEADER`.
-- Dropping a `web-transport-moq` `SendStream` implicitly sends FIN. Always call `stream.reset(code)` explicitly before dropping a reset subgroup or aborted track stream.
+- Map MoQ priority `0..=3` (lower = higher) to `TransportSendStream::set_priority(u8::MAX - moq_priority.min(MAX_PRIORITY))` (higher = higher `sendOrder`), while encoding `moq_priority` in `SUBGROUP_HEADER`.
+- Dropping a `TransportSendStream` implicitly sends FIN. Always call `stream.reset(code)` explicitly before dropping a reset subgroup or aborted track stream.
 - Enforce strict fault isolation: on `Mapping::Tracks`, any FIN, `RESET_STREAM`, `Oversized`, malformed object, `PUBLISH_DONE`, `REQUEST_ERROR`, or `UNSUBSCRIBE` on a non-control track or subgroup affects only that subgroup or track and never closes the session or sibling tracks. Only a fault on `control`, control stream `0`, transport loss, or `Carrier::close` (or on the single subgroup in `Mapping::Legacy`) ends the session.
 - Keep `MAX_REQUEST_ID` sliding as peer requests arrive and queue outgoing dynamic `SUBSCRIBE`s with `REQUESTS_BLOCKED` if the peer window is temporarily full.
 - Buffer unidirectional streams whose `SUBGROUP_HEADER` overtakes `SUBSCRIBE_OK` in a bounded pending-alias queue (`64` streams) and ignore late streams for recently closed aliases.

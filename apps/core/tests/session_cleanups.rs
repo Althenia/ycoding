@@ -42,15 +42,15 @@ const BOUNDARY: i64 = NOW - 30 * DAY;
 
 struct TestClock {
     now: AtomicI64,
-    sleeping: tokio::sync::Semaphore,
-    tick: tokio::sync::watch::Sender<u64>,
+    sleeping: maitake_sync::Semaphore,
+    tick: see::sync::Sender<u64>,
 }
 impl Default for TestClock {
     fn default() -> Self {
         Self {
             now: AtomicI64::new(NOW),
-            sleeping: tokio::sync::Semaphore::new(0),
-            tick: tokio::sync::watch::channel(0).0,
+            sleeping: maitake_sync::Semaphore::new(0),
+            tick: see::sync::channel(0).0,
         }
     }
 }
@@ -60,7 +60,7 @@ impl Clock for TestClock {
     }
     fn sleep(&self, milliseconds: u64) -> Pin<Box<dyn Future<Output = ()> + Send>> {
         assert_eq!(milliseconds, 3_600_000);
-        let mut tick = self.tick.subscribe();
+        let tick = self.tick.subscribe();
         self.sleeping.add_permits(1);
         Box::pin(async move { tick.changed().await.unwrap() })
     }
@@ -304,7 +304,7 @@ impl Drop for Fixture {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn strict_cutoff_active_exemption_exact_counts_and_durable_history() {
     let store = store();
     let fixture = Fixture::new();
@@ -384,7 +384,7 @@ async fn strict_cutoff_active_exemption_exact_counts_and_durable_history() {
     drop(reports);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn batches_preserve_interleaved_writes() {
     let store = store();
     for index in 0..205 {
@@ -444,7 +444,7 @@ async fn batches_preserve_interleaved_writes() {
     assert_eq!(count::<tables::FileChangeTable>(&store), 1);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn absent_analytics_fences_deleted_usage_and_retries_purge_without_new_deletions() {
     let store = store();
     seed(&store, "ses_old", OLD);
@@ -485,7 +485,7 @@ async fn absent_analytics_fences_deleted_usage_and_retries_purge_without_new_del
     drop(reports);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn usage_batches_preserve_new_requests_and_updated_aggregates() {
     let store = store();
     for index in 0..205 {
@@ -545,7 +545,7 @@ async fn usage_batches_preserve_new_requests_and_updated_aggregates() {
     drop(reports);
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn startup_hourly_single_owner_failures_and_close_drain() {
     static DELAY_FIRST_PAGE: AtomicBool = AtomicBool::new(true);
     const SOURCES: &[analytics::Source] = &[analytics::Source {
@@ -568,7 +568,7 @@ async fn startup_hourly_single_owner_failures_and_close_drain() {
     seed(&store, "ses_startup", OLD);
     let reports = report_support::start_sources(store.client(), SOURCES, false);
     let fixture = Fixture::new();
-    let sweeping = Arc::new(tokio::sync::Semaphore::new(0));
+    let sweeping = Arc::new(maitake_sync::Semaphore::new(0));
     let enabled = Arc::new(AtomicBool::new(false));
     let signal = sweeping.clone();
     let flag = enabled.clone();
@@ -605,23 +605,11 @@ async fn startup_hourly_single_owner_failures_and_close_drain() {
             .await
             .is_err()
     );
-    fixture
-        .clock
-        .sleeping
-        .acquire_many(6)
-        .await
-        .unwrap()
-        .forget();
+    fixture.clock.sleeping.acquire(6).await.unwrap().forget();
     seed(&store, "ses_hourly", OLD);
     assert_eq!(count::<tables::FileChangeTable>(&store), 1);
     fixture.clock.tick.send_modify(|tick| *tick += 1);
-    fixture
-        .clock
-        .sleeping
-        .acquire_many(6)
-        .await
-        .unwrap()
-        .forget();
+    fixture.clock.sleeping.acquire(6).await.unwrap().forget();
     assert_eq!(count::<tables::FileChangeTable>(&store), 0);
     assert!(
         store
@@ -644,7 +632,7 @@ async fn startup_hourly_single_owner_failures_and_close_drain() {
     blocked.recv().unwrap();
     enabled.store(true, Ordering::SeqCst);
     fixture.clock.tick.send_modify(|tick| *tick += 1);
-    sweeping.acquire_many(3).await.unwrap().forget();
+    sweeping.acquire(3).await.unwrap().forget();
     let mut closing = Box::pin(owner.close());
     std::future::poll_fn(|context| {
         assert!(closing.as_mut().poll(context).is_pending());
@@ -664,7 +652,7 @@ async fn startup_hourly_single_owner_failures_and_close_drain() {
     store.shutdown().unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn tool_output_preserves_held_paths_boundary_and_unmanaged_files() {
     let fixture = Fixture::new();
     let directory = fixture.root.join("data/ycoding/tool-output");

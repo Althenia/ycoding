@@ -1,11 +1,11 @@
-use prost::Message;
-use serde_json::json;
-use std::{collections::BTreeSet, path::PathBuf, time::Duration};
-use tokio::{
+use compio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::TcpListener,
     time::timeout,
 };
+use prost::Message;
+use serde_json::json;
+use std::{collections::BTreeSet, path::PathBuf, time::Duration};
 use ycoding_client::{
     Domain,
     executor::{Backend, Error, NativeExecutor, Operation, PromptDelivery, SessionRead},
@@ -78,16 +78,16 @@ impl Fixture {
             body.len(),
             body
         );
-        stream.write_all(reply.as_bytes()).await.unwrap();
+        stream.write_all(reply.into_bytes()).await.0.unwrap();
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn registered_auth_must_be_accepted_on_the_native_carrier() {
     let mut fixture = Fixture::bind().await;
     let registration = fixture.registration();
     let (client, ()) = timeout(LIMIT, async {
-        tokio::join!(NativeExecutor::connect(&registration), async {
+        futures_util::join!(NativeExecutor::connect(&registration), async {
             fixture.health().await;
             let request = fixture.moq.accept().await.unwrap();
             assert_eq!(request.token(), Some(AUTHORIZATION.as_bytes()));
@@ -99,12 +99,12 @@ async fn registered_auth_must_be_accepted_on_the_native_carrier() {
     assert!(matches!(client, Err(Error::Authentication)));
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_sent_prompt_without_a_reply_is_unknown_and_never_replayed() {
     let mut fixture = Fixture::bind().await;
     let registration = fixture.registration();
     timeout(LIMIT, async {
-        let (executor, mut peer) = tokio::join!(
+        let (executor, mut peer) = futures_util::join!(
             NativeExecutor::connect(&registration),
             Peer::connect(&mut fixture)
         );
@@ -116,7 +116,7 @@ async fn a_sent_prompt_without_a_reply_is_unknown_and_never_replayed() {
             text: "synthetic input".into(),
             delivery: PromptDelivery::AdmitOnly,
         };
-        let (reply, ()) = tokio::join!(executor.execute(&fence, prompt()), async {
+        let (reply, ()) = futures_util::join!(executor.execute(&fence, prompt()), async {
             let request = peer.request().await;
             let descriptor = OPERATIONS
                 .iter()
@@ -149,7 +149,7 @@ async fn a_sent_prompt_without_a_reply_is_unknown_and_never_replayed() {
             Err(Error::Unsent(_))
         ));
 
-        let (new_fence, mut peer) = tokio::join!(
+        let (new_fence, mut peer) = futures_util::join!(
             executor.reconnect(&registration),
             Peer::connect(&mut fixture)
         );
@@ -158,7 +158,7 @@ async fn a_sent_prompt_without_a_reply_is_unknown_and_never_replayed() {
             executor.execute(&fence, prompt()).await,
             Err(Error::StaleConnection)
         ));
-        let (reply, ()) = tokio::join!(
+        let (reply, ()) = futures_util::join!(
             executor.execute(
                 &new_fence,
                 Operation::ReadSession {
@@ -183,18 +183,18 @@ async fn a_sent_prompt_without_a_reply_is_unknown_and_never_replayed() {
     .unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_native_list_cursor_keeps_directory_filter_and_sort() {
     let mut fixture = Fixture::bind().await;
     let registration = fixture.registration();
     timeout(LIMIT, async {
-        let (executor, mut peer) = tokio::join!(
+        let (executor, mut peer) = futures_util::join!(
             NativeExecutor::connect(&registration),
             Peer::connect(&mut fixture)
         );
         let mut executor = executor.unwrap();
         let fence = executor.fence().unwrap();
-        let (reply, ()) = tokio::join!(
+        let (reply, ()) = futures_util::join!(
             executor.execute(
                 &fence,
                 Operation::ListSessions {
@@ -240,12 +240,12 @@ async fn a_native_list_cursor_keeps_directory_filter_and_sort() {
     .unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn file_change_reads_prefer_canonical_rows_and_recover_only_completed_receipts() {
     let mut fixture = Fixture::bind().await;
     let registration = fixture.registration();
     timeout(LIMIT, async {
-        let (executor, mut peer) = tokio::join!(
+        let (executor, mut peer) = futures_util::join!(
             NativeExecutor::connect(&registration),
             Peer::connect(&mut fixture)
         );
@@ -259,7 +259,7 @@ async fn file_change_reads_prefer_canonical_rows_and_recover_only_completed_rece
             "type":"tool","id":id,"name":name,"state":{"status":status,"structured":{"files":[file]}}
         });
         let canonical_reply = canonical.clone();
-        tokio::join!(async {
+        futures_util::join!(async {
             for expected in [canonical, fallback] {
                 let reply = executor.execute(&fence, Operation::ReadSession {
                     session_id: SESSION.into(), read: SessionRead::FileChanges,

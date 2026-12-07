@@ -189,7 +189,7 @@ pub(super) async fn complete(dependencies: &Dependencies, task: &Task, call: Cal
         attribution,
     });
     let generated = match call.timeout {
-        Some(limit) => match tokio::time::timeout(limit, generation).await {
+        Some(limit) => match crate::exec::timeout(limit, generation).await {
             Ok(generated) => generated,
             Err(_) => {
                 cancellation.cancel();

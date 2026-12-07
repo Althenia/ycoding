@@ -6,6 +6,7 @@ use crate::{
     },
     tools::code_mode,
 };
+use futures_util::FutureExt;
 use std::{collections::btree_map::Entry, sync::Arc};
 use ycoding_schema::session;
 
@@ -27,17 +28,24 @@ impl Local {
         };
         let cancellation = code_mode::Cancellation::default();
         let cancel = cancellation.clone();
-        let (completed, done) = tokio::sync::watch::channel(false);
-        let task = tokio::spawn(async move {
+        let (completed, done) = see::sync::channel(false);
+        let task = crate::exec::spawn(async move {
             let _owner = owner;
-            let generation = title.generate_for_first_prompt(&session, &cancel);
-            tokio::pin!(generation);
-            let result = tokio::select! {
-                biased;
-                _ = drain.cancelled() => { cancel.cancel(); generation.await }
-                result = &mut generation => result,
+            let result = {
+                let mut generation =
+                    std::pin::pin!(title.generate_for_first_prompt(&session, &cancel).fuse());
+                match futures_util::select_biased! {
+                    _ = drain.cancelled().fuse() => None,
+                    result = generation => Some(result),
+                } {
+                    Some(result) => result,
+                    None => {
+                        cancel.cancel();
+                        generation.await
+                    }
+                }
             };
-            completed.send_replace(true);
+            let _ = completed.send_replace(true);
             result
         });
         entry.insert(TitleTask {

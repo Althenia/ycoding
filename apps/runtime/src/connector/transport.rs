@@ -1,7 +1,10 @@
 use super::{ConnectionFailure, Control, Credentials, Error, Intent, Peer, State, lock, quota};
 use crate::{Bulk, Dispatcher, Environment, Settled, ids, wire_trace::Trace};
 use axum::http::header::AUTHORIZATION;
+use futures_util::FutureExt as _;
+use maitake_sync::{Mutex, Semaphore, WaitQueue};
 use prost::{Message, Name};
+use see::sync as watch;
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     path::PathBuf,
@@ -11,16 +14,12 @@ use std::{
     },
     time::{Duration, Instant},
 };
-use tokio::{
-    runtime::{Handle, RuntimeFlavor},
-    sync::{Mutex, Notify, Semaphore, mpsc, watch},
-    task::JoinHandle,
-};
-use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use ycoding_core::exec::{CancellationToken, TaskHandle};
 use ycoding_core::{
     event_feed::{Payload, Scope, Subscriber},
     ycoding_schema::session,
 };
+use ycoding_moq::tungstenite::client::IntoClientRequest;
 use ycoding_moq::{
     Incoming, Mapping, PublishDoneCode, REQUEST_ERROR_DOES_NOT_EXIST, REQUEST_ERROR_UNAUTHORIZED,
     TrackPublisher, TrackRequest,
@@ -76,9 +75,7 @@ impl Connector {
         environment: Arc<Environment>,
         dispatcher: Arc<Dispatcher>,
     ) -> Result<Self, Error> {
-        let runtime = Handle::current();
-        if runtime.runtime_flavor() != RuntimeFlavor::MultiThread
-            || settings.reconnect_initial.is_zero()
+        if settings.reconnect_initial.is_zero()
             || settings.reconnect_max < settings.reconnect_initial
             || settings.reconnect_reset_after.is_zero()
         {
@@ -89,6 +86,7 @@ impl Connector {
         let task = std::thread::Builder::new()
             .name("ycoding-v5-connector".into())
             .spawn(move || {
+                let runtime = compio::runtime::Runtime::new().map_err(|_| Error::Setup)?;
                 runtime.block_on(supervise(
                     control,
                     settings,
@@ -107,8 +105,8 @@ impl Connector {
 
     pub async fn shutdown(self) -> Result<(), Error> {
         self.control.stop();
-        self.stop.send_replace(true);
-        tokio::task::spawn_blocking(move || self.task.join().map_err(|_| Error::Shutdown)?)
+        let _ = self.stop.send_replace(true);
+        ycoding_core::exec::spawn_blocking(move || self.task.join().map_err(|_| Error::Shutdown)?)
             .await
             .map_err(|_| Error::Shutdown)?
     }
@@ -119,7 +117,7 @@ async fn supervise(
     settings: Settings,
     environment: Arc<Environment>,
     dispatcher: Arc<Dispatcher>,
-    mut stopped: watch::Receiver<bool>,
+    stopped: watch::Receiver<bool>,
 ) -> Result<(), Error> {
     let mut intent = control.subscribe();
     let mut attempt = 0u32;
@@ -133,7 +131,7 @@ async fn supervise(
             quota: quota::Quota::default(),
             feed: None,
             serial: 0,
-            wake: Arc::new(Notify::new()),
+            wake: Arc::new(WaitQueue::new()),
         },
     };
     tasks.pacing.drain(&environment);
@@ -145,7 +143,15 @@ async fn supervise(
         if !current.enabled {
             lease = None;
             lost = None;
-            tokio::select! { _ = intent.changed() => { attempt = 0; }, _ = stopped.changed() => break }
+            match futures_util::future::select(
+                std::pin::pin!(intent.changed()),
+                std::pin::pin!(stopped.changed()),
+            )
+            .await
+            {
+                futures_util::future::Either::Left(_) => attempt = 0,
+                futures_util::future::Either::Right(_) => break,
+            }
             continue;
         }
         if lease.is_none()
@@ -159,7 +165,15 @@ async fn supervise(
                         State::Connecting,
                         Some("Another local server owns the Remote connection; retrying."),
                     );
-                    tokio::select! { _ = tokio::time::sleep(settings.conflict_delay) => {}, _ = intent.changed() => { attempt = 0; }, _ = stopped.changed() => break }
+                    let mut sleep =
+                        std::pin::pin!(ycoding_core::exec::sleep(settings.conflict_delay).fuse());
+                    let mut changed = std::pin::pin!(intent.changed().fuse());
+                    let mut stop = std::pin::pin!(stopped.changed().fuse());
+                    futures_util::select! {
+                        _ = sleep => {}
+                        _ = changed => { attempt = 0; }
+                        _ = stop => break,
+                    }
                     continue;
                 }
                 Err(()) => {
@@ -168,17 +182,44 @@ async fn supervise(
                         State::Error,
                         Some("Could not access remote-connector.lock. Check that the data directory is private and writable."),
                     );
-                    tokio::select! { _ = intent.changed() => { attempt = 0; }, _ = stopped.changed() => break }
+                    match futures_util::future::select(
+                        std::pin::pin!(intent.changed()),
+                        std::pin::pin!(stopped.changed()),
+                    )
+                    .await
+                    {
+                        futures_util::future::Either::Left(_) => attempt = 0,
+                        futures_util::future::Either::Right(_) => break,
+                    }
                     continue;
                 }
             }
         }
         control.publish(current.generation, State::Connecting, None);
         let lifetime = ConnectionLifetime::new(attempt, lost);
-        let result = tokio::select! {
-            result = connect(&settings, &control, current, environment.clone(), dispatcher.clone(), &mut tasks, &lifetime) => result,
-            _ = intent.changed() => { attempt = 0; continue; },
-            _ = stopped.changed() => break,
+        let result = {
+            let mut connecting = std::pin::pin!(
+                connect(
+                    &settings,
+                    &control,
+                    current,
+                    environment.clone(),
+                    dispatcher.clone(),
+                    &mut tasks,
+                    &lifetime,
+                )
+                .fuse()
+            );
+            let mut changed = std::pin::pin!(intent.changed().fuse());
+            let mut stop = std::pin::pin!(stopped.changed().fuse());
+            futures_util::select! {
+                result = connecting => result,
+                _ = changed => {
+                    attempt = 0;
+                    continue;
+                }
+                _ = stop => break,
+            }
         };
         if lifetime
             .established_for()
@@ -229,7 +270,15 @@ async fn supervise(
             );
             lost = None;
             control.publish(current.generation, State::Error, Some(message));
-            tokio::select! { _ = intent.changed() => { attempt = 0; }, _ = stopped.changed() => break }
+            match futures_util::future::select(
+                std::pin::pin!(intent.changed()),
+                std::pin::pin!(stopped.changed()),
+            )
+            .await
+            {
+                futures_util::future::Either::Left(_) => attempt = 0,
+                futures_util::future::Either::Right(_) => break,
+            }
             continue;
         }
         let (delay, message) = if result == Err(Error::Conflict) {
@@ -259,7 +308,16 @@ async fn supervise(
         );
         attempt = attempt.saturating_add(1).min(30);
         control.publish(current.generation, State::Connecting, Some(message));
-        tokio::select! { _ = tokio::time::sleep(delay) => {}, _ = intent.changed() => { attempt = 0; }, _ = stopped.changed() => break }
+        {
+            let mut sleep = std::pin::pin!(ycoding_core::exec::sleep(delay).fuse());
+            let mut changed = std::pin::pin!(intent.changed().fuse());
+            let mut stop = std::pin::pin!(stopped.changed().fuse());
+            futures_util::select! {
+                _ = sleep => {}
+                _ = changed => { attempt = 0; }
+                _ = stop => break,
+            }
+        }
     }
     let mut joined = 0;
     let drain = async {
@@ -275,9 +333,9 @@ async fn supervise(
         Ok(())
     };
     control.publish(intent.borrow().generation, State::Off, None);
-    let result = tokio::time::timeout(Duration::from_secs(10), drain).await;
+    let result = ycoding_core::exec::timeout(Duration::from_secs(10), drain).await;
     if !matches!(result, Ok(Ok(()))) {
-        for job in tasks.jobs.iter().skip(joined) {
+        for job in tasks.jobs.iter_mut().skip(joined) {
             job.abort();
         }
         for job in tasks.jobs.drain(joined..) {
@@ -287,7 +345,7 @@ async fn supervise(
     result.map_err(|_| Error::Shutdown)?
 }
 
-async fn reap(jobs: &mut Vec<JoinHandle<()>>) -> Result<(), Error> {
+async fn reap(jobs: &mut Vec<TaskHandle<()>>) -> Result<(), Error> {
     let mut index = 0;
     while index < jobs.len() {
         if !jobs[index].is_finished() {
@@ -310,7 +368,7 @@ struct Pacing {
     quota: quota::Quota,
     feed: Option<Subscriber>,
     serial: u64,
-    wake: Arc<Notify>,
+    wake: Arc<WaitQueue>,
 }
 
 impl Pacing {
@@ -322,7 +380,7 @@ impl Pacing {
             let wake = self.wake.clone();
             self.feed = core
                 .events
-                .subscribe_types(Scope::Global, quota::TYPES, move || wake.notify_one())
+                .subscribe_types(Scope::Global, quota::TYPES, move || wake.wake())
                 .ok();
         }
         let now = ids::now_millis().max(0) as u64;
@@ -340,7 +398,7 @@ impl Pacing {
 }
 
 struct DispatchTasks {
-    jobs: Vec<JoinHandle<()>>,
+    jobs: Vec<TaskHandle<()>>,
     permits: Arc<Semaphore>,
     lanes: BTreeMap<String, Weak<Mutex<()>>>,
     pacing: Pacing,
@@ -348,7 +406,7 @@ struct DispatchTasks {
 
 struct Work {
     cancelled: Arc<AtomicBool>,
-    read: Option<tokio::task::AbortHandle>,
+    read: Option<CancellationToken>,
     scope: v5::Scope,
     trace: Option<Trace>,
 }
@@ -458,7 +516,7 @@ fn cause(result: &Result<(), Error>) -> &'static str {
 
 impl Drop for Driver {
     fn drop(&mut self) {
-        let _ = self.track_stop.send(true);
+        let _ = self.track_stop.send_replace(true);
         for (_, publisher) in std::mem::take(&mut self.bound_tracks) {
             publisher.end(PublishDoneCode::GoingAway, "connection closing");
         }
@@ -470,7 +528,7 @@ impl Drop for Driver {
             }
             work.cancelled.store(true, Ordering::Release);
             if let Some(read) = &work.read {
-                read.abort();
+                read.cancel();
             }
         }
     }
@@ -567,7 +625,7 @@ async fn connect(
     if !control.current(intent.generation) {
         return Err(Error::Transport);
     }
-    let (enrolled, credential) = tokio::time::timeout(Duration::from_secs(30), async {
+    let (enrolled, credential) = ycoding_core::exec::timeout(Duration::from_secs(30), async {
         Ok::<_, Error>((
             settings.credentials.enrolled().await?,
             settings.credentials.access().await?,
@@ -596,7 +654,7 @@ async fn connect(
         .map_err(|_| Error::Unauthorized)?;
     axum::http::HeaderValue::set_sensitive(&mut authorization, true);
     request.headers_mut().insert(AUTHORIZATION, authorization);
-    let upgrade = tokio::time::timeout(
+    let upgrade = ycoding_core::exec::timeout(
         Duration::from_secs(10),
         ycoding_moq::dial_websocket(request, limits::CLIENT_FRAME_BYTES),
     )
@@ -673,34 +731,33 @@ async fn connect(
     let subscriber = core
         .events
         .subscribe_types(Scope::Global, notifications::TYPES, move || {
-            notification_wake.notify_one()
+            notification_wake.wake()
         })
         .map_err(|_| Error::Transport)?;
     let coordination = core
         .events
         .subscribe_types(Scope::Global, notifications::COORDINATION_TYPES, {
             let wake = wake.clone();
-            move || wake.notify_one()
+            move || wake.wake()
         })
         .map_err(|_| Error::Transport)?;
     let _view_progress = core.sessions.wake_on_view_progress(Arc::downgrade(&wake));
     let mut quota_published = core.quota_published.as_ref().map(watch::Sender::subscribe);
     driver.machine.start(0).map_err(|_| Error::Incompatible)?;
-    let (completed, mut results) =
-        mpsc::channel::<(String, Option<Settled>)>(limits::PENDING_REQUESTS as usize);
+    let (completed, results) =
+        async_channel::bounded::<(String, Option<Settled>)>(limits::PENDING_REQUESTS as usize);
     let mut next_send = Instant::now();
     let mut next_quota_refresh = Instant::now() + QUOTA_REFRESH;
     let mut invalidation_pending = false;
     let mut woken = false;
     let mut credential_expires_at = credential.expires_at;
-    let expiry = tokio::time::sleep(Duration::from_millis(
-        credential_expires_at
-            .saturating_sub(ids::now_millis())
-            .max(0) as u64,
-    ));
-    tokio::pin!(expiry);
-    let renew_at = tokio::time::sleep(renewal_delay(credential_expires_at, ids::now_millis()));
-    tokio::pin!(renew_at);
+    let mut expiry_at = Instant::now()
+        + Duration::from_millis(
+            credential_expires_at
+                .saturating_sub(ids::now_millis())
+                .max(0) as u64,
+        );
+    let mut renew_due = Instant::now() + renewal_delay(credential_expires_at, ids::now_millis());
     let mut renewal: Option<crate::dispatch::Boxed<Result<super::Credential, Error>>> = None;
     loop {
         if !control.current(intent.generation) {
@@ -718,7 +775,7 @@ async fn connect(
         if driver.established {
             let quota_changed = quota_published.as_mut().is_some_and(|publication| {
                 if publication.has_changed().unwrap_or(false) {
-                    publication.borrow_and_update();
+                    let _ = publication.borrow_and_update();
                     true
                 } else {
                     false
@@ -877,18 +934,94 @@ async fn connect(
             let due = driver.started + Duration::from_millis(due);
             deadline = Some(deadline.map_or(due, |value| value.min(due)));
         }
-        tokio::select! {
-            _ = &mut expiry => return Err(ConnectionFailure::CredentialRenewal.into()),
-            _ = &mut renew_at, if driver.established && renewal.is_none() => {
+        enum Event {
+            Expired,
+            StartRenew,
+            Renewed(Result<super::Credential, Error>),
+            Woken,
+            Track(Result<TrackRequest, async_channel::RecvError>),
+            QuotaChanged(bool),
+            Timer,
+            Completed(Result<(String, Option<Settled>), async_channel::RecvError>),
+            Incoming(Incoming),
+        }
+        let event = {
+            let mut expiry = std::pin::pin!(ycoding_core::exec::sleep_until(expiry_at).fuse());
+            let mut renew_at = std::pin::pin!(if driver.established && renewal.is_none() {
+                ycoding_core::exec::sleep_until(renew_due).fuse()
+            } else {
+                futures_util::future::Fuse::terminated()
+            });
+            let mut renewed = std::pin::pin!(
+                async {
+                    match renewal.as_mut() {
+                        Some(fut) => fut.await,
+                        None => std::future::pending().await,
+                    }
+                }
+                .fuse()
+            );
+            let mut wake_wait = std::pin::pin!(wake.wait().fuse());
+            let mut track_wait = std::pin::pin!(
+                async {
+                    match &track_requests {
+                        Some(receiver) => receiver.recv().await,
+                        None => std::future::pending().await,
+                    }
+                }
+                .fuse()
+            );
+            let established = driver.established;
+            let mut quota_wait = std::pin::pin!(
+                async {
+                    if established && let Some(publication) = &mut quota_published {
+                        if publication.changed().await.is_ok() {
+                            let _ = publication.borrow_and_update();
+                            true
+                        } else {
+                            false
+                        }
+                    } else {
+                        std::future::pending().await
+                    }
+                }
+                .fuse()
+            );
+            let mut timer = std::pin::pin!(
+                async {
+                    match deadline {
+                        Some(due) => ycoding_core::exec::sleep_until(due).await,
+                        None => std::future::pending().await,
+                    }
+                }
+                .fuse()
+            );
+            let mut completed_wait = std::pin::pin!(results.recv().fuse());
+            let mut incoming_wait = std::pin::pin!(carrier.recv().fuse());
+            futures_util::select! {
+                _ = expiry => Event::Expired,
+                _ = renew_at => Event::StartRenew,
+                renewed = renewed => Event::Renewed(renewed),
+                _ = wake_wait => Event::Woken,
+                request = track_wait => Event::Track(request),
+                changed = quota_wait => Event::QuotaChanged(changed),
+                _ = timer => Event::Timer,
+                result = completed_wait => Event::Completed(result),
+                incoming = incoming_wait => Event::Incoming(incoming),
+            }
+        };
+        match event {
+            Event::Expired => return Err(ConnectionFailure::CredentialRenewal.into()),
+            Event::StartRenew => {
                 let credentials = settings.credentials.clone();
                 renewal = Some(Box::pin(async move {
-                    tokio::time::timeout(Duration::from_secs(30), credentials.access())
+                    ycoding_core::exec::timeout(Duration::from_secs(30), credentials.access())
                         .await
                         .map_err(|_| Error::Transport)
                         .and_then(|result| result)
                 }));
-            },
-            renewed = async { renewal.as_mut().unwrap().await }, if renewal.is_some() => {
+            }
+            Event::Renewed(renewed) => {
                 renewal = None;
                 match renewed {
                     Ok(next) => {
@@ -899,51 +1032,49 @@ async fn connect(
                             let remaining = Duration::from_millis(
                                 credential_expires_at.saturating_sub(now).max(0) as u64,
                             );
-                            expiry.as_mut().reset(tokio::time::Instant::now() + remaining);
-                            renew_at.as_mut().reset(
-                                tokio::time::Instant::now() + renewal_delay(credential_expires_at, now),
-                            );
+                            expiry_at = Instant::now() + remaining;
+                            renew_due = Instant::now() + renewal_delay(credential_expires_at, now);
                             tracing::debug!("renewed remote device credential in place");
                         } else {
-                            renew_at.as_mut().reset(
-                                tokio::time::Instant::now() + settings.reconnect_initial,
-                            );
+                            renew_due = Instant::now() + settings.reconnect_initial;
                         }
                     }
-                    Err(error @ (Error::Unauthorized | Error::Forbidden | Error::NotEnrolled | Error::EnrollmentStore)) => {
+                    Err(
+                        error @ (Error::Unauthorized
+                        | Error::Forbidden
+                        | Error::NotEnrolled
+                        | Error::EnrollmentStore),
+                    ) => {
                         return Err(error);
                     }
                     Err(_) => {
-                        tracing::debug!("remote device credential renewal failed; retrying before expiry");
-                        renew_at.as_mut().reset(
-                            tokio::time::Instant::now() + settings.reconnect_initial,
+                        tracing::debug!(
+                            "remote device credential renewal failed; retrying before expiry"
                         );
+                        renew_due = Instant::now() + settings.reconnect_initial;
                     }
                 }
+            }
+            Event::Woken => {
+                woken = true;
+            }
+            Event::Track(request) => match request {
+                Ok(request) => driver.handle_track_request(request, core),
+                Err(_) => track_requests = None,
             },
-            _ = wake.notified() => { woken = true; },
-            request = async {
-                match &mut track_requests {
-                    Some(receiver) => receiver.recv().await,
-                    None => std::future::pending().await,
-                }
-            }, if track_requests.is_some() => match request {
-                Some(request) => driver.handle_track_request(request, core),
-                None => track_requests = None,
-            },
-            changed = async {
-                if let Some(publication) = &mut quota_published {
-                    publication.changed().await.is_ok()
+            Event::QuotaChanged(changed) => {
+                if changed {
+                    invalidation_pending = true;
+                    woken = true;
                 } else {
-                    false
+                    quota_published = None;
                 }
-            }, if driver.established && quota_published.is_some() => {
-                invalidation_pending |= changed;
-                woken |= changed;
-            },
-            _ = async { match deadline { Some(due) => tokio::time::sleep_until(due.into()).await, None => std::future::pending().await } } => {},
-            result = results.recv() => {
-                let Some((id, settled)) = result else { return Err(Error::Transport); };
+            }
+            Event::Timer => {}
+            Event::Completed(result) => {
+                let Ok((id, settled)) = result else {
+                    return Err(Error::Transport);
+                };
                 if let Some(work) = driver.work.remove(&id) {
                     if work.cancelled.load(Ordering::Acquire) {
                         continue;
@@ -954,16 +1085,26 @@ async fn connect(
                     let settled = driver.subscription_result(settled, work.scope)?;
                     driver.complete(settled)?;
                 }
-            },
-            incoming = carrier.recv() => {
+            }
+            Event::Incoming(incoming) => {
                 let bytes = match incoming {
                     Incoming::Frame(bytes) => bytes,
                     Incoming::Closed { code: None, .. } => {
-                        tracing::debug!(established = driver.established, "remote session ended without a close code");
-                        return Err(ConnectionFailure::EndedWithoutClose { established: driver.established }.into());
+                        tracing::debug!(
+                            established = driver.established,
+                            "remote session ended without a close code"
+                        );
+                        return Err(ConnectionFailure::EndedWithoutClose {
+                            established: driver.established,
+                        }
+                        .into());
                     }
                     Incoming::Closed { code, .. } => {
-                        tracing::debug!(?code, established = driver.established, "remote session closed by peer");
+                        tracing::debug!(
+                            ?code,
+                            established = driver.established,
+                            "remote session closed by peer"
+                        );
                         return Err(closed(code, driver.established));
                     }
                     Incoming::Oversized(length) => {
@@ -975,45 +1116,84 @@ async fn connect(
                         return Err(Error::Incompatible);
                     }
                 };
-                let token = driver.machine.admit_incoming(bytes.len() as u64).ok_or_else(|| {
-                    tracing::debug!("remote frame admission failed");
-                    Error::Incompatible
-                })?;
+                let token = driver
+                    .machine
+                    .admit_incoming(bytes.len() as u64)
+                    .ok_or_else(|| {
+                        tracing::debug!("remote frame admission failed");
+                        Error::Incompatible
+                    })?;
                 let frame = decode_compatible::<v5::Frame>(&bytes).map_err(|_| {
                     tracing::debug!("remote frame failed decoding");
                     Error::Incompatible
                 })?;
                 let peer_digest = if let Some(v5::frame::Body::Ready(ready)) = &frame.body {
                     driver.epoch = ready.connection_epoch.clone();
-                    Some(ready.contract_digest.iter().map(|byte| format!("{byte:02x}")).collect::<String>())
+                    Some(
+                        ready
+                            .contract_digest
+                            .iter()
+                            .map(|byte| format!("{byte:02x}"))
+                            .collect::<String>(),
+                    )
                 } else {
                     None
                 };
-                let peer_contract = peer_digest.as_deref().map(|digest| &digest[..digest.len().min(12)]);
+                let peer_contract = peer_digest
+                    .as_deref()
+                    .map(|digest| &digest[..digest.len().min(12)]);
                 let ordinal = frame.delivery_ordinal;
-                let decisions = driver.machine.accept_incoming(&token, frame, driver.now()).map_err(protocol_error)?;
+                let decisions = driver
+                    .machine
+                    .accept_incoming(&token, frame, driver.now())
+                    .map_err(protocol_error)?;
                 for decision in decisions {
                     match decision {
                         Decision::Established => {
-                            if let Some(peer_digest) = peer_digest.as_deref().filter(|digest| *digest != CONTRACT_DIGEST) {
-                                tracing::warn!(local_digest = CONTRACT_DIGEST, peer_digest, "Contract digest differs");
+                            if let Some(peer_digest) = peer_digest
+                                .as_deref()
+                                .filter(|digest| *digest != CONTRACT_DIGEST)
+                            {
+                                tracing::warn!(
+                                    local_digest = CONTRACT_DIGEST,
+                                    peer_digest,
+                                    "Contract digest differs"
+                                );
                             }
-                            lifetime.established(&driver.epoch, &environment.services.identity.version, peer_contract);
+                            lifetime.established(
+                                &driver.epoch,
+                                &environment.services.identity.version,
+                                peer_contract,
+                            );
                             if let Some(quota_published) = &mut quota_published {
-                                quota_published.borrow_and_update();
+                                let _ = quota_published.borrow_and_update();
                             }
                             driver.established = true;
                             control.publish(intent.generation, State::On, None);
-                            let body = v5::frame::Body::Control(v5::Control { kind: Some(v5::control::Kind::InventoryInvalidated(v5::InventoryInvalidated {})) });
-                            driver.machine.enqueue(body.clone(), driver.reserve(v5::LedgerClass::Normal, body), driver.now()).map_err(protocol_error)?;
+                            let body = v5::frame::Body::Control(v5::Control {
+                                kind: Some(v5::control::Kind::InventoryInvalidated(
+                                    v5::InventoryInvalidated {},
+                                )),
+                            });
+                            driver
+                                .machine
+                                .enqueue(
+                                    body.clone(),
+                                    driver.reserve(v5::LedgerClass::Normal, body),
+                                    driver.now(),
+                                )
+                                .map_err(protocol_error)?;
                             invalidation_pending = !core.sessions.views_current().unwrap_or(false);
-                        },
+                        }
                         Decision::Request(request) => {
                             driver.consume(ordinal)?;
-                            let descriptor = dispatcher.descriptor(request.operation_id).ok_or(Error::Incompatible)?;
+                            let descriptor = dispatcher
+                                .descriptor(request.operation_id)
+                                .ok_or(Error::Incompatible)?;
                             let trace = Trace::start(descriptor);
                             driver.stash_log(&request, &descriptor.diagnostic_name)?;
-                            let mutation = descriptor.mutation == v5::MutationClass::Mutation as i32;
+                            let mutation =
+                                descriptor.mutation == v5::MutationClass::Mutation as i32;
                             let cancelled = Arc::new(AtomicBool::new(false));
                             let cancellation = cancelled.clone();
                             let id = request.request_id.clone();
@@ -1025,49 +1205,113 @@ async fn connect(
                             let dispatcher = dispatcher.clone();
                             let completed = completed.clone();
                             let control = control.clone();
-                            let permit = tasks.permits.clone().try_acquire_owned().map_err(|_| Error::Transport)?;
+                            let permit = tasks
+                                .permits
+                                .try_acquire_owned(1)
+                                .map_err(|_| Error::Transport)?;
                             tasks.lanes.retain(|_, lane| lane.strong_count() > 0);
                             let lane = if mutation {
-                                let key = match &request.scope.target { Some(v5::scope::Target::Session(id) | v5::scope::Target::Form(id)) => id.clone(), _ => String::new() };
-                                let lock = tasks.lanes.get(&key).and_then(Weak::upgrade).unwrap_or_else(|| Arc::new(Mutex::new(())));
-                                tasks.lanes.insert(key, Arc::downgrade(&lock)); Some(lock)
-                            } else { None };
-                            let job = tokio::spawn(async move {
+                                let key = match &request.scope.target {
+                                    Some(
+                                        v5::scope::Target::Session(id)
+                                        | v5::scope::Target::Form(id),
+                                    ) => id.clone(),
+                                    _ => String::new(),
+                                };
+                                let lock = tasks
+                                    .lanes
+                                    .get(&key)
+                                    .and_then(Weak::upgrade)
+                                    .unwrap_or_else(|| Arc::new(Mutex::new(())));
+                                tasks.lanes.insert(key, Arc::downgrade(&lock));
+                                Some(lock)
+                            } else {
+                                None
+                            };
+                            let read_cancel = (!mutation).then(CancellationToken::new);
+                            let read_token = read_cancel.clone();
+                            let job = ycoding_core::exec::spawn(async move {
                                 let _permit = permit;
-                                let _lane = match &lane { Some(lane) => Some(lane.lock().await), None => None };
-                                if cancellation.load(Ordering::Acquire) || !control.current(intent.generation) { return; }
-                                let settled = dispatcher.invoke_remote(environment, connection_id, &peer, request).await;
+                                let _lane = match &lane {
+                                    Some(lane) => Some(lane.lock().await),
+                                    None => None,
+                                };
+                                if cancellation.load(Ordering::Acquire)
+                                    || !control.current(intent.generation)
+                                {
+                                    return;
+                                }
+                                let invoke = dispatcher.invoke_remote(
+                                    environment,
+                                    connection_id,
+                                    &peer,
+                                    request,
+                                );
+                                let settled = match read_token {
+                                    Some(token) => {
+                                        let cancel = std::pin::pin!(token.cancelled());
+                                        let invoke = std::pin::pin!(invoke);
+                                        match futures_util::future::select(cancel, invoke).await {
+                                            futures_util::future::Either::Left(_) => return,
+                                            futures_util::future::Either::Right((settled, _)) => {
+                                                settled
+                                            }
+                                        }
+                                    }
+                                    None => invoke.await,
+                                };
                                 let _ = completed.send((id, settled)).await;
                             });
-                            driver.work.insert(request_id, Work { cancelled, read: (!mutation).then(|| job.abort_handle()), scope, trace });
+                            driver.work.insert(
+                                request_id,
+                                Work {
+                                    cancelled,
+                                    read: read_cancel,
+                                    scope,
+                                    trace,
+                                },
+                            );
                             tasks.jobs.push(job);
-                        },
+                        }
                         Decision::Control(control) => {
                             match control.kind {
-                                Some(v5::control::Kind::Priority(_)) => {},
-                                Some(v5::control::Kind::SubscriptionSnapshot(snapshot)) => driver.snapshot(snapshot, &dispatcher).await?,
-                                Some(v5::control::Kind::QuotaPaceResult(result)) => tasks.pacing.quota.settle(&result),
+                                Some(v5::control::Kind::Priority(_)) => {}
+                                Some(v5::control::Kind::SubscriptionSnapshot(snapshot)) => {
+                                    driver.snapshot(snapshot, &dispatcher).await?
+                                }
+                                Some(v5::control::Kind::QuotaPaceResult(result)) => {
+                                    tasks.pacing.quota.settle(&result)
+                                }
                                 _ => {
                                     tracing::debug!("remote control has no connector handler");
                                     return Err(Error::Incompatible);
-                                },
+                                }
                             }
                             driver.consume(ordinal)?;
-                        },
-                        Decision::CancelWork { target, mutation: _ } => driver.cancel(&target),
+                        }
+                        Decision::CancelWork {
+                            target,
+                            mutation: _,
+                        } => driver.cancel(&target),
                         Decision::TrackStalled { track_id } => driver.stall_track(&track_id)?,
-                        Decision::EventBatchReleased { .. } => {},
+                        Decision::EventBatchReleased { .. } => {}
                         Decision::Closed(close) => {
                             let reason = close.reason();
-                            tracing::info!(connection = %driver.epoch, initiator = "local", category = ?close.category, code = close.code, "remote connection closed while receiving");
+                            tracing::info!(
+                                connection = %driver.epoch,
+                                initiator = "local",
+                                category = ?close.category,
+                                code = close.code,
+                                "remote connection closed while receiving"
+                            );
                             carrier.close(close.code, reason.as_ref()).await;
                             return Err(driver.protocol_close(close.category));
-                        },
-                        Decision::Send(_) => {},
+                        }
+                        Decision::Send(_) => {}
                         _ => {
                             tracing::debug!("remote decision has no connector handler");
                             return Err(Error::Incompatible);
-                        },
+                        }
                     }
                 }
             }
@@ -1214,7 +1458,7 @@ impl Driver {
             }
             work.cancelled.store(true, Ordering::Release);
             if let Some(read) = work.read {
-                read.abort();
+                read.cancel();
             }
         }
     }
@@ -1257,14 +1501,15 @@ impl Driver {
                 let publisher = request.accept(1);
                 let epoch = self.epoch.clone();
                 let stop = self.track_stop.subscribe();
-                tokio::spawn(crate::tracks::run_index_track(
+                ycoding_core::exec::spawn(crate::tracks::run_index_track(
                     publisher,
                     core.clone(),
                     epoch,
                     source_epoch,
                     true,
                     stop,
-                ));
+                ))
+                .detach();
             }
             crate::tracks::TrackName::SessionLive(session_id) => {
                 let Ok(id) = session::Id::new(session_id.as_str()) else {
@@ -1281,7 +1526,7 @@ impl Driver {
                 let publisher = request.accept(1);
                 let epoch = self.epoch.clone();
                 let stop = self.track_stop.subscribe();
-                tokio::spawn(crate::tracks::run_session_live_track(
+                ycoding_core::exec::spawn(crate::tracks::run_session_live_track(
                     publisher,
                     core.clone(),
                     id,
@@ -1289,7 +1534,8 @@ impl Driver {
                     source_epoch,
                     Some(owner),
                     stop,
-                ));
+                ))
+                .detach();
             }
             crate::tracks::TrackName::SessionLog { session, sub_id } => {
                 let Ok(id) = session::Id::new(session.as_str()) else {
@@ -1310,7 +1556,7 @@ impl Driver {
                 let publisher = request.accept(1);
                 let epoch = self.epoch.clone();
                 let stop = self.track_stop.subscribe();
-                tokio::spawn(crate::tracks::run_session_log_track(
+                ycoding_core::exec::spawn(crate::tracks::run_session_log_track(
                     publisher,
                     core.clone(),
                     id,
@@ -1321,7 +1567,8 @@ impl Driver {
                     source_epoch,
                     Some(owner),
                     stop,
-                ));
+                ))
+                .detach();
             }
             crate::tracks::TrackName::Bulk(transfer_id) => {
                 let known = self

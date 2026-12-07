@@ -2,14 +2,23 @@ use super::{
     cdp, chrome, chrome_target,
     isolated::{ExecutorError, Phase},
 };
-use crate::platform::{identifier, process};
+use crate::{
+    exec::TaskHandle,
+    platform::{identifier, process},
+};
+use compio::{
+    BufResult,
+    io::{AsyncRead, AsyncWrite, AsyncWriteExt},
+};
+use futures_channel::oneshot;
+use futures_util::FutureExt;
+use see::sync as watch;
 use serde_json::json;
-use std::{path::PathBuf, sync::Arc, time::Duration};
-use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
-    sync::{oneshot, watch},
-    task::JoinHandle,
-    time::Instant,
+use std::{
+    path::PathBuf,
+    pin::pin,
+    sync::Arc,
+    time::{Duration, Instant},
 };
 use url::Url;
 
@@ -36,14 +45,14 @@ pub(super) struct Owned {
     page: std::sync::OnceLock<Arc<chrome_target::Shared>>,
     stop: watch::Sender<bool>,
     settled: watch::Receiver<Option<Result<(), ExecutorError>>>,
-    task: tokio::sync::Mutex<Option<JoinHandle<()>>>,
+    task: maitake_sync::Mutex<Option<TaskHandle<()>>>,
 }
 struct Launch {
     options: Options,
     url: Url,
     root: PathBuf,
     client: Arc<cdp::Client>,
-    bridge: tokio::io::DuplexStream,
+    bridge: cdp::DuplexStream,
     stop: watch::Receiver<bool>,
     started: oneshot::Sender<Result<Arc<chrome_target::Shared>, ExecutorError>>,
     deadline: Instant,
@@ -68,8 +77,8 @@ impl Owned {
             identifier("ycoding-isolated-browser-")
                 .map_err(|_| error("Could not allocate an isolated Chrome profile"))?,
         );
-        let (client, bridge) = tokio::io::duplex(8192);
-        let (read, write) = tokio::io::split(client);
+        let (client, bridge) = cdp::duplex(8192);
+        let (read, write) = client.into_split();
         let client = Arc::new(cdp::Client::connect(read, write, options.command_timeout));
         let safety = Arc::new(chrome_target::Safety::new());
         let (stop, signal) =
@@ -79,11 +88,13 @@ impl Owned {
         let task_stop = stop.clone();
         let task_client = client.clone();
         let task_safety = safety.clone();
-        let task = tokio::spawn(async move {
+        let task = crate::exec::spawn(async move {
             let cancellation = cancellation.map(|mut signal| {
-                tokio::spawn(async move {
-                    if signal.wait_for(|cancelled| *cancelled).await.is_ok() {
-                        task_stop.send_replace(true);
+                crate::exec::spawn(async move {
+                    if signal.wait_for(|cancelled| *cancelled).await.is_ok()
+                        || *signal.borrow_and_update()
+                    {
+                        let _ = task_stop.send_replace(true);
                     }
                 })
             });
@@ -99,7 +110,7 @@ impl Owned {
                 safety: task_safety,
             })
             .await;
-            if let Some(task) = cancellation {
+            if let Some(mut task) = cancellation {
                 task.abort();
                 let _ = task.await;
             }
@@ -108,7 +119,7 @@ impl Owned {
                 .await
                 .map_err(|_| error("Chrome control client cleanup failed"));
             let result = combine(result, client_cleanup);
-            settle.send_replace(Some(result));
+            let _ = settle.send_replace(Some(result));
         });
         Ok((
             Self {
@@ -119,7 +130,7 @@ impl Owned {
                 page: std::sync::OnceLock::new(),
                 stop,
                 settled,
-                task: tokio::sync::Mutex::new(Some(task)),
+                task: maitake_sync::Mutex::new(Some(task)),
             },
             receive,
         ))
@@ -147,26 +158,31 @@ impl Owned {
             .await;
     }
     pub(super) async fn shutdown(&self) -> Result<(), ExecutorError> {
-        self.stop.send_replace(true);
+        let _ = self.stop.send_replace(true);
         let mut settled = self.settled.clone();
-        let result = settled
+        let waited = settled
             .wait_for(|result| result.is_some())
             .await
-            .map_err(|_| error("Isolated Chrome cleanup owner failed"))?
-            .clone()
-            .ok_or_else(|| error("Isolated Chrome cleanup did not settle"))?;
+            .map(|guard| guard.clone());
+        let result = match waited {
+            Ok(value) => value,
+            Err(_) => settled.borrow_and_update().clone(),
+        }
+        .ok_or_else(|| error("Isolated Chrome cleanup did not settle"))?;
         let mut task = self.task.lock().await;
-        if let Some(task) = task.as_mut() {
+        if let Some(task) = task.take() {
             task.await
                 .map_err(|_| error("Isolated Chrome cleanup task failed"))?;
         }
-        *task = None;
         result
     }
 }
 impl Drop for Owned {
     fn drop(&mut self) {
-        self.stop.send_replace(true);
+        let _ = self.stop.send_replace(true);
+        if let Some(task) = self.task.get_mut().take() {
+            task.detach();
+        }
     }
 }
 pub(super) fn error(message: impl Into<String>) -> ExecutorError {
@@ -286,16 +302,19 @@ async fn run(launch: Launch) -> Result<(), ExecutorError> {
                 return Ok(());
             }
         };
-        let mut output = child
+        let output = child
             .take_output()
             .ok_or_else(|| error("Chrome did not expose its private control pipe"))?;
         let control = child.control();
-        let (mut outgoing, mut incoming) = tokio::io::split(bridge);
+        let (mut outgoing, mut incoming) = bridge.into_split();
         let writer_control = control.clone();
-        let writer = tokio::spawn(async move {
-            let mut buffer = [0; 8192];
+        let writer = crate::exec::spawn(async move {
+            let mut buffer = Vec::with_capacity(8192);
             loop {
-                let count = outgoing.read(&mut buffer).await?;
+                buffer.clear();
+                let BufResult(res, returned) = outgoing.read(buffer).await;
+                buffer = returned;
+                let count = res?;
                 if count == 0 {
                     break;
                 }
@@ -303,20 +322,19 @@ async fn run(launch: Launch) -> Result<(), ExecutorError> {
             }
             Ok::<(), std::io::Error>(())
         });
-        let reader = tokio::spawn(async move {
-            while let Some(chunk) = output.recv().await {
+        let reader = crate::exec::spawn(async move {
+            while let Ok(chunk) = output.recv().await {
                 if chunk.kind == process::StreamKind::Fd(4) {
-                    incoming.write_all(&chunk.bytes).await?;
+                    incoming.write_all(chunk.bytes).await.0?;
                 }
             }
             incoming.shutdown().await?;
             Ok::<(), std::io::Error>(())
         });
         let cancel = stop.clone();
-        let established = tokio::select! {
-            biased;
-            _ = stop.wait_for(|stop| *stop) => Err(error("Isolated Chrome startup was canceled")),
-            result = tokio::time::timeout_at(deadline, async {
+        let established = {
+            let mut wait_stop = pin!(stop.wait_for(|stop| *stop).fuse());
+            let mut startup = pin!(crate::exec::timeout_at(deadline, async {
                 let remaining = deadline.saturating_duration_since(Instant::now());
                 let response = client
                     .send(
@@ -352,7 +370,12 @@ async fn run(launch: Launch) -> Result<(), ExecutorError> {
                     deadline,
                 })
                 .await
-            }) => result.unwrap_or_else(|_| Err(error("Isolated Chrome startup timed out"))),
+            })
+            .fuse());
+            futures_util::select_biased! {
+                _ = wait_stop => Err(error("Isolated Chrome startup was canceled")),
+                result = startup => result.unwrap_or_else(|_| Err(error("Isolated Chrome startup timed out"))),
+            }
         };
         let (ready, mut guard) = match established {
             Ok(guard) => (Ok(guard.page.clone()), Some(guard)),
@@ -362,18 +385,22 @@ async fn run(launch: Launch) -> Result<(), ExecutorError> {
         let _ = started.send(ready);
         if successful {
             let mut fatal = safety.fatal();
-            tokio::select! {
-                _ = stop.wait_for(|stop| *stop) => {},
-                _ = client.closed() => {},
-                _ = child.wait() => {},
-                _ = fatal.wait_for(|fatal| *fatal) => {},
+            let mut wait_stop = pin!(stop.wait_for(|stop| *stop).fuse());
+            let mut wait_client = pin!(client.closed().fuse());
+            let mut wait_child = pin!(child.wait().fuse());
+            let mut wait_fatal = pin!(fatal.wait_for(|fatal| *fatal).fuse());
+            futures_util::select! {
+                _ = wait_stop => {},
+                _ = wait_client => {},
+                _ = wait_child => {},
+                _ = wait_fatal => {},
             }
         }
         if let Some(guard) = guard.as_mut() {
             guard.stop().await;
         }
         if successful && child.is_running() {
-            let _ = tokio::time::timeout(options.close_timeout, async {
+            let _ = crate::exec::timeout(options.close_timeout, async {
                 if let Some(guard) = &guard {
                     let _ = client
                         .send(
@@ -393,7 +420,7 @@ async fn run(launch: Launch) -> Result<(), ExecutorError> {
         }
         client.close();
         let _ = control.close_fd(3).await;
-        let reaped = match tokio::time::timeout(options.exit_grace, child.wait()).await {
+        let reaped = match crate::exec::timeout(options.exit_grace, child.wait()).await {
             Ok(exit) => exit,
             Err(_) => {
                 child
@@ -405,7 +432,7 @@ async fn run(launch: Launch) -> Result<(), ExecutorError> {
             }
         };
         let swept = child.reap_group(options.exit_grace).await;
-        for task in [writer, reader] {
+        for mut task in [writer, reader] {
             task.abort();
             match task.await {
                 Ok(Ok(())) => {}
@@ -419,7 +446,7 @@ async fn run(launch: Launch) -> Result<(), ExecutorError> {
         swept.map_err(|_| error("Isolated Chrome process group cleanup failed"))
     }
     .await;
-    let cleanup = tokio::fs::remove_dir_all(&root)
+    let cleanup = crate::exec::fs::remove_dir_all(&root)
         .await
         .map_err(|_| error("Isolated Chrome profile cleanup failed"));
     combine(result, cleanup)
@@ -427,7 +454,7 @@ async fn run(launch: Launch) -> Result<(), ExecutorError> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Duration, Options, Owned, PathBuf, identifier, json};
+    use super::{Duration, ExecutorError, Options, Owned, PathBuf, identifier, json, watch};
     use serde_json::Value;
     use std::os::unix::fs::PermissionsExt;
     struct Fixture {
@@ -551,9 +578,9 @@ mod tests {
         }
     }
     async fn eventually(mut condition: impl FnMut() -> bool) {
-        tokio::time::timeout(Duration::from_secs(5), async {
+        crate::exec::timeout(Duration::from_secs(5), async {
             while !condition() {
-                tokio::time::sleep(Duration::from_millis(10)).await;
+                crate::exec::sleep(Duration::from_millis(10)).await;
             }
         })
         .await
@@ -566,15 +593,16 @@ mod tests {
             .await
             .unwrap();
     }
+    async fn wait_settled(settled: &mut watch::Receiver<Option<Result<(), ExecutorError>>>) {
+        if settled.wait_for(|result| result.is_some()).await.is_err() {
+            assert!(settled.borrow_and_update().is_some());
+        }
+    }
     async fn settles(owner: &Owned) {
         let mut settled = owner.settled.clone();
-        tokio::time::timeout(
-            Duration::from_secs(10),
-            settled.wait_for(|result| result.is_some()),
-        )
-        .await
-        .unwrap()
-        .unwrap();
+        crate::exec::timeout(Duration::from_secs(10), wait_settled(&mut settled))
+            .await
+            .unwrap();
     }
     fn attached(session: &str, target: &str, kind: &str, opener: &str, waiting: bool) -> Value {
         json!({"method": "Target.attachedToTarget", "params": {
@@ -620,11 +648,11 @@ mod tests {
         }
     }
     async fn bounded(test: impl std::future::Future<Output = ()>) {
-        tokio::time::timeout(Duration::from_secs(20), test)
+        crate::exec::timeout(Duration::from_secs(20), test)
             .await
             .expect("lifecycle test exceeded 20 seconds");
     }
-    #[tokio::test]
+    #[compio::test]
     async fn startup_deadline_covers_the_probe_and_private_pipe_handshake() {
         bounded(async {
             let fixture = Fixture::new("deadline");
@@ -661,14 +689,14 @@ mod tests {
             .unwrap()
             .success()
     }
-    #[tokio::test]
+    #[compio::test]
     async fn startup_deadline_bounds_a_hung_version_probe_before_any_profile_exists() {
         bounded(async {
             let fixture = Fixture::new("probe-ignore-term");
             let mut options = fixture.options();
             options.startup_timeout = Duration::from_secs(1);
             let started = std::time::Instant::now();
-            let failure = tokio::time::timeout(Duration::from_secs(4), Owned::launch(options))
+            let failure = crate::exec::timeout(Duration::from_secs(4), Owned::launch(options))
                 .await
                 .unwrap()
                 .err()
@@ -679,28 +707,28 @@ mod tests {
         })
         .await;
     }
-    #[tokio::test]
+    #[compio::test]
     async fn canceled_version_probe_that_ignores_term_is_killed_and_reaped() {
         bounded(async {
             let fixture = Fixture::new("probe-ignore-term");
             let mut options = fixture.options();
             options.startup_timeout = Duration::from_secs(30);
-            let (cancel, signal) = tokio::sync::watch::channel(false);
+            let (cancel, signal) = watch::channel(false);
             let (owner, started) = Owned::begin(options, Some(signal)).unwrap();
-            let launch = tokio::spawn(owner.ready(started));
-            let pid = tokio::time::timeout(Duration::from_secs(10), async {
+            let launch = crate::exec::spawn(owner.ready(started));
+            let pid = crate::exec::timeout(Duration::from_secs(10), async {
                 loop {
                     match std::fs::read_to_string(fixture.root.join("probe-pid")) {
                         Ok(pid) if !pid.is_empty() => return pid,
-                        _ => tokio::time::sleep(Duration::from_millis(10)).await,
+                        _ => crate::exec::sleep(Duration::from_millis(10)).await,
                     }
                 }
             })
             .await
             .unwrap();
             assert!(alive(&pid));
-            cancel.send_replace(true);
-            let failure = tokio::time::timeout(Duration::from_secs(3), launch)
+            let _ = cancel.send_replace(true);
+            let failure = crate::exec::timeout(Duration::from_secs(3), launch)
                 .await
                 .unwrap()
                 .unwrap()
@@ -712,21 +740,21 @@ mod tests {
         })
         .await;
     }
-    #[tokio::test]
+    #[compio::test]
     async fn canceled_startup_and_dropped_startup_caller_join_cleanup() {
         bounded(async {
             for drop_caller in [false, true] {
                 let fixture = Fixture::new("hang");
-                let (cancel, signal) = tokio::sync::watch::channel(false);
+                let (cancel, signal) = watch::channel(false);
                 let mut options = fixture.options();
                 options.startup_timeout = Duration::from_secs(30);
                 options.command_timeout = Duration::from_secs(30);
                 let (owner, started) = Owned::begin(options, Some(signal)).unwrap();
                 let mut events = owner.client.subscribe();
                 let mut settled = owner.settled.clone();
-                let task = tokio::spawn(owner.ready(started));
+                let mut task = crate::exec::spawn(owner.ready(started));
                 assert_eq!(
-                    tokio::time::timeout(Duration::from_secs(3), events.recv())
+                    crate::exec::timeout(Duration::from_secs(3), events.recv())
                         .await
                         .unwrap()
                         .unwrap()
@@ -737,22 +765,18 @@ mod tests {
                     task.abort();
                     assert!(matches!(task.await,Err(failure) if failure.is_cancelled()));
                 } else {
-                    cancel.send_replace(true);
+                    let _ = cancel.send_replace(true);
                     assert!(task.await.unwrap().is_err());
                 }
-                tokio::time::timeout(
-                    Duration::from_secs(3),
-                    settled.wait_for(|result| result.is_some()),
-                )
-                .await
-                .unwrap()
-                .unwrap();
+                crate::exec::timeout(Duration::from_secs(3), wait_settled(&mut settled))
+                    .await
+                    .unwrap();
                 fixture.assert_cleanup();
             }
         })
         .await;
     }
-    #[tokio::test]
+    #[compio::test]
     async fn post_allocation_spawn_failure_removes_the_owned_profile() {
         bounded(async {
             let fixture = Fixture::new("spawn-failure");
@@ -762,7 +786,7 @@ mod tests {
         })
         .await;
     }
-    #[tokio::test]
+    #[compio::test]
     async fn ignored_term_is_forced_and_reaped_before_shutdown_settles() {
         bounded(async {
             let fixture = Fixture::new("ignore-term");
@@ -771,7 +795,7 @@ mod tests {
                 serde_json::from_slice(&std::fs::read(fixture.root.join("record")).unwrap())
                     .unwrap();
             assert_eq!(record["pid"], record["group"]);
-            tokio::time::timeout(Duration::from_secs(6), owner.shutdown())
+            crate::exec::timeout(Duration::from_secs(6), owner.shutdown())
                 .await
                 .unwrap()
                 .unwrap();
@@ -779,20 +803,16 @@ mod tests {
         })
         .await;
     }
-    #[tokio::test]
+    #[compio::test]
     async fn drop_signals_the_retained_owner_and_cleanup_failure_is_visible() {
         bounded(async {
             let fixture = Fixture::new("normal");
             let owner = Owned::launch(fixture.options()).await.unwrap();
             let mut settled = owner.settled.clone();
             drop(owner);
-            tokio::time::timeout(
-                Duration::from_secs(3),
-                settled.wait_for(|result| result.is_some()),
-            )
-            .await
-            .unwrap()
-            .unwrap();
+            crate::exec::timeout(Duration::from_secs(3), wait_settled(&mut settled))
+                .await
+                .unwrap();
             fixture.assert_cleanup();
             let owner = Owned::launch(fixture.options()).await.unwrap();
             let record: Value =
@@ -807,7 +827,7 @@ mod tests {
         })
         .await;
     }
-    #[tokio::test]
+    #[compio::test]
     async fn startup_rechecks_version_and_reaps_changed_or_hung_child() {
         bounded(async {
             for mode in ["changed", "hang"] {
@@ -818,7 +838,7 @@ mod tests {
         })
         .await;
     }
-    #[tokio::test]
+    #[compio::test]
     async fn private_pipe_flags_profile_permissions_and_joined_shutdown_match_ts() {
         bounded(async {
             let fixture = Fixture::new("normal");
@@ -854,7 +874,7 @@ mod tests {
         })
         .await;
     }
-    #[tokio::test]
+    #[compio::test]
     async fn spontaneous_child_exit_and_disconnected_pipe_cleanup_without_an_operator() {
         bounded(async {
             for mode in ["Test.exit", "Test.disconnect"] {
@@ -862,20 +882,16 @@ mod tests {
                 let owner = Owned::launch(fixture.options()).await.unwrap();
                 let _ = owner.client.send(mode, json!({}), None, None, None).await;
                 let mut settled = owner.settled.clone();
-                tokio::time::timeout(
-                    Duration::from_secs(3),
-                    settled.wait_for(|result| result.is_some()),
-                )
-                .await
-                .unwrap_or_else(|failure| panic!("{mode}: {failure}"))
-                .unwrap();
+                crate::exec::timeout(Duration::from_secs(3), wait_settled(&mut settled))
+                    .await
+                    .unwrap_or_else(|failure| panic!("{mode}: {failure}"));
                 owner.shutdown().await.unwrap();
                 fixture.assert_cleanup();
             }
         })
         .await;
     }
-    #[tokio::test]
+    #[compio::test]
     async fn helper_processes_in_the_browser_group_are_reaped_on_every_exit_path() {
         bounded(async {
             for (mode, crash) in [("normal", false), ("ignore-term", false), ("normal", true)] {
@@ -896,7 +912,7 @@ mod tests {
         })
         .await;
     }
-    #[tokio::test]
+    #[compio::test]
     async fn unsupported_placement_and_unsafe_pages_launch_nothing() {
         bounded(async {
             for (platform, architecture, url, message) in [
@@ -939,7 +955,7 @@ mod tests {
         })
         .await;
     }
-    #[tokio::test]
+    #[compio::test]
     async fn launch_installs_every_gate_before_any_navigation() {
         bounded(async {
             let fixture = Fixture::new("normal");
@@ -1049,7 +1065,7 @@ mod tests {
         })
         .await;
     }
-    #[tokio::test]
+    #[compio::test]
     async fn a_failing_gate_stops_launch_before_the_next_step_and_cleans_up() {
         bounded(async {
             for (refused, absent) in [
@@ -1073,7 +1089,7 @@ mod tests {
         })
         .await;
     }
-    #[tokio::test]
+    #[compio::test]
     async fn a_contained_popup_is_disabled_intercepted_resumed_and_destroyed() {
         bounded(async {
             let fixture = Fixture::new("normal");
@@ -1149,7 +1165,7 @@ mod tests {
         })
         .await;
     }
-    #[tokio::test]
+    #[compio::test]
     async fn unacknowledged_target_destruction_fails_closed_and_stops_the_browser() {
         bounded(async {
             let fixture = Fixture::with("normal", json!({"no_destroy_ack": true}));
@@ -1178,7 +1194,7 @@ mod tests {
         })
         .await;
     }
-    #[tokio::test]
+    #[compio::test]
     async fn unexpected_targets_are_closed_exactly_without_popup_handling() {
         bounded(async {
             let fixture = Fixture::new("normal");
@@ -1224,7 +1240,7 @@ mod tests {
         })
         .await;
     }
-    #[tokio::test]
+    #[compio::test]
     async fn a_crashed_controllable_target_is_fatal_and_cleaned_up() {
         bounded(async {
             let logs = Captured::default();
@@ -1255,7 +1271,7 @@ mod tests {
         })
         .await;
     }
-    #[tokio::test]
+    #[compio::test]
     async fn downloads_and_file_choosers_are_recorded_without_stopping_the_browser() {
         bounded(async {
             let fixture = Fixture::new("normal");
@@ -1278,7 +1294,7 @@ mod tests {
         })
         .await;
     }
-    #[tokio::test]
+    #[compio::test]
     async fn main_session_requests_are_limited_to_the_approved_origin() {
         bounded(async {
             let fixture = Fixture::new("normal");
@@ -1359,7 +1375,7 @@ mod tests {
         })
         .await;
     }
-    #[tokio::test]
+    #[compio::test]
     async fn child_frame_documents_are_origin_gated_without_failing_the_page() {
         bounded(async {
             let fixture = Fixture::new("normal");
@@ -1408,7 +1424,7 @@ mod tests {
         })
         .await;
     }
-    #[tokio::test]
+    #[compio::test]
     async fn shutdown_disposes_the_context_before_closing_the_browser() {
         bounded(async {
             let fixture = Fixture::new("normal");
@@ -1423,7 +1439,7 @@ mod tests {
         })
         .await;
     }
-    #[tokio::test]
+    #[compio::test]
     async fn dispose_and_close_share_one_bounded_race() {
         bounded(async {
             let fixture = Fixture::with(
@@ -1435,7 +1451,7 @@ mod tests {
             options.close_timeout = Duration::from_secs(1);
             let owner = Owned::launch(options).await.unwrap();
             let started = std::time::Instant::now();
-            tokio::time::timeout(Duration::from_secs(6), owner.shutdown())
+            crate::exec::timeout(Duration::from_secs(6), owner.shutdown())
                 .await
                 .unwrap()
                 .unwrap();
@@ -1444,7 +1460,7 @@ mod tests {
         })
         .await;
     }
-    #[tokio::test]
+    #[compio::test]
     async fn a_browser_that_exits_after_close_is_not_signaled() {
         bounded(async {
             let fixture = Fixture::with("normal", json!({"linger": 0.15, "term_marker": true}));
@@ -1489,7 +1505,7 @@ mod tests {
         action: Value,
         origins: &[&str],
     ) -> Result<super::super::isolated::ActionOutput, super::ExecutorError> {
-        let (_cancel, signal) = tokio::sync::watch::channel(false);
+        let (_cancel, signal) = watch::channel(false);
         owner
             .page()
             .act(
@@ -1502,7 +1518,7 @@ mod tests {
     fn text(value: &ycoding_schema::LosslessString) -> &str {
         value.as_str().unwrap()
     }
-    #[tokio::test]
+    #[compio::test]
     async fn a_page_that_never_commits_fails_the_launch_and_is_reaped() {
         bounded(async {
             let fixture = Fixture::with("normal", json!({"stuck_navigation": true}));
@@ -1514,7 +1530,7 @@ mod tests {
         })
         .await;
     }
-    #[tokio::test]
+    #[compio::test]
     async fn observation_lists_bounded_interactive_elements_and_advances_the_revision() {
         bounded(async {
             let fixture = Fixture::with("normal", page_behavior());
@@ -1567,7 +1583,7 @@ mod tests {
         })
         .await;
     }
-    #[tokio::test]
+    #[compio::test]
     async fn observation_truncates_at_the_element_limit() {
         bounded(async {
             let nodes = (0..201)
@@ -1581,7 +1597,7 @@ mod tests {
         })
         .await;
     }
-    #[tokio::test]
+    #[compio::test]
     async fn a_main_frame_navigation_advances_the_document_generation_and_drops_references() {
         bounded(async {
             let fixture = Fixture::with("normal", page_behavior());
@@ -1612,7 +1628,7 @@ mod tests {
         })
         .await;
     }
-    #[tokio::test]
+    #[compio::test]
     async fn a_destroyed_controllable_target_is_fatal() {
         bounded(async {
             let logs = Captured::default();
@@ -1635,7 +1651,7 @@ mod tests {
         })
         .await;
     }
-    #[tokio::test]
+    #[compio::test]
     async fn pause_blocks_observation_and_actions_and_resume_refuses_after_a_safety_failure() {
         bounded(async {
             let fixture = Fixture::with("normal", page_behavior());
@@ -1673,7 +1689,7 @@ mod tests {
         })
         .await;
     }
-    #[tokio::test]
+    #[compio::test]
     async fn navigate_actions_update_the_allowed_origins_and_deny_their_clipboard_first() {
         bounded(async {
             let fixture = Fixture::with("normal", page_behavior());
@@ -1735,7 +1751,7 @@ mod tests {
         })
         .await;
     }
-    #[tokio::test]
+    #[compio::test]
     async fn click_scrolls_resolves_the_center_and_presses_then_releases() {
         bounded(async {
             let fixture = Fixture::with("normal", page_behavior());
@@ -1777,7 +1793,7 @@ mod tests {
         })
         .await;
     }
-    #[tokio::test]
+    #[compio::test]
     async fn unsafe_clicks_are_refused_before_any_input_is_dispatched() {
         bounded(async {
             let fixture = Fixture::with("normal", page_behavior());
@@ -1819,7 +1835,7 @@ mod tests {
         })
         .await;
     }
-    #[tokio::test]
+    #[compio::test]
     async fn invisible_elements_are_not_clicked() {
         bounded(async {
             let mut behavior = page_behavior();
@@ -1844,7 +1860,7 @@ mod tests {
         })
         .await;
     }
-    #[tokio::test]
+    #[compio::test]
     async fn type_focuses_the_element_then_inserts_text_and_refuses_protected_inputs() {
         bounded(async {
             let fixture = Fixture::with("normal", page_behavior());
@@ -1894,7 +1910,7 @@ mod tests {
         })
         .await;
     }
-    #[tokio::test]
+    #[compio::test]
     async fn scroll_dispatches_a_wheel_event_and_capture_returns_a_checked_screenshot() {
         bounded(async {
             let fixture = Fixture::with("normal", page_behavior());
@@ -1923,7 +1939,7 @@ mod tests {
         })
         .await;
     }
-    #[tokio::test]
+    #[compio::test]
     async fn capture_is_refused_while_a_password_field_is_present() {
         bounded(async {
             let fixture = Fixture::with(
@@ -1948,7 +1964,7 @@ mod tests {
         })
         .await;
     }
-    #[tokio::test]
+    #[compio::test]
     async fn popups_are_reported_as_rejected_and_downloads_fail_the_action() {
         bounded(async {
             let popup = attached("popup-session", "popup-target", "page", "target-main", true);
@@ -1998,7 +2014,7 @@ mod tests {
         })
         .await;
     }
-    #[tokio::test]
+    #[compio::test]
     async fn leaving_the_approved_origin_fails_the_observation_after_dispatch() {
         bounded(async {
             let mut behavior = page_behavior();
@@ -2040,7 +2056,7 @@ mod tests {
     fn session() -> ycoding_schema::session_id::SessionId {
         decode(json!("ses_lifecycle"))
     }
-    #[tokio::test]
+    #[compio::test]
     async fn service_shutdown_joins_ready_or_canceled_startup_process_and_profile() {
         bounded(async {
             for mode in ["ignore-term", "hang"] {
@@ -2049,7 +2065,7 @@ mod tests {
                 let service = service(&fixture);
                 let worker = service.clone();
                 let task_session = session.clone();
-                let start = tokio::spawn(async move {
+                let start = crate::exec::spawn(async move {
                     worker
                         .start(
                             &task_session,
@@ -2074,7 +2090,7 @@ mod tests {
         })
         .await;
     }
-    #[tokio::test]
+    #[compio::test]
     async fn the_isolated_service_drives_a_launched_page_through_observe_act_pause_and_stop() {
         bounded(async {
             let mut behavior = page_behavior();

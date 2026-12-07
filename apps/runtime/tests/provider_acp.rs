@@ -7,12 +7,13 @@ mod fixture;
 #[path = "support/launcher.rs"]
 mod launcher;
 
+use compio::{io::AsyncWriteExt, net::UnixListener};
 use futures_util::FutureExt;
 use std::{
     cell::Cell, os::unix::fs::PermissionsExt, panic::AssertUnwindSafe, path::Path, time::Duration,
 };
-use tokio::{io::AsyncWriteExt, net::UnixListener, time::timeout};
 use ycoding_client::{Client, Endpoint, Location, Scope, Subscription, from_json, to_json};
+use ycoding_core::exec::timeout;
 use ycoding_core::ycoding_schema::{JsonValue, parse_json, stringify_json};
 
 const PASSWORD: &str = "synthetic-acp-fixture";
@@ -20,7 +21,7 @@ const MODEL: &str = r#"{"providerID":"antigravity","id":"gemini-4-neon","variant
 const CLAUDE: &str =
     r#"{"providerID":"anthropic","id":"claude-haiku-5-5","profile":"ACP fixture","variant":"low"}"#;
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn antigravity_acp_recovers_an_answerless_output_limit() {
     let directory = launcher::Directory::new();
     let (mut runtime, _, client, location_scope) = spawn_server(&directory, None, false).await;
@@ -72,7 +73,7 @@ async fn antigravity_acp_recovers_an_answerless_output_limit() {
     assert!(runtime.wait().success());
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn native_acp_turn_gates_tools_and_replays_after_client_reattach() {
     let phase = Cell::new("starting the fixture");
     let directory = launcher::Directory::new();
@@ -97,7 +98,7 @@ async fn native_acp_turn_gates_tools_and_replays_after_client_reattach() {
 }
 
 #[cfg(target_os = "macos")]
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 #[ignore = "requires an explicitly selected Claude subscription, an isolated Location, and a managed runtime from this build"]
 async fn native_acp_claude_subscription_read_smoke() {
     timeout(Duration::from_secs(120), subscription_smoke())
@@ -105,14 +106,14 @@ async fn native_acp_claude_subscription_read_smoke() {
         .unwrap();
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn claude_subscription_tools_route_configured_children_through_the_session_runner() {
     timeout(Duration::from_secs(90), routed_children(CLAUDE, "Claude"))
         .await
         .expect("Claude routing timed out");
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn antigravity_subscription_tools_route_configured_children_through_the_session_runner() {
     timeout(
         Duration::from_secs(90),
@@ -122,7 +123,7 @@ async fn antigravity_subscription_tools_route_configured_children_through_the_se
     .expect("Antigravity routing timed out");
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn antigravity_catalog_is_shared_across_backend_locations_and_sessions() {
     let directory = launcher::Directory::new();
     let blocked = directory.0.join("blocked");
@@ -145,7 +146,7 @@ async fn antigravity_catalog_is_shared_across_backend_locations_and_sessions() {
         );
         async move { call(client, "session.create", scope, &input).await }
     };
-    let (one, two) = tokio::join!(
+    let (one, two) = futures_util::join!(
         create(
             &client,
             first.clone(),
@@ -158,7 +159,7 @@ async fn antigravity_catalog_is_shared_across_backend_locations_and_sessions() {
         field(field(&two, "data"), "id")
     );
     let query = r#"{"query":{}}"#;
-    let (one, two) = tokio::join!(
+    let (one, two) = futures_util::join!(
         call(&client, "model.list", first.clone(), query),
         call(&sibling, "model.list", second.clone(), query),
     );
@@ -181,7 +182,7 @@ async fn antigravity_catalog_is_shared_across_backend_locations_and_sessions() {
                 .any(|variant| optional(variant, "id").and_then(string) == Some("low"))
         );
     }
-    let (_, providers) = tokio::join!(
+    let (_, providers) = futures_util::join!(
         call(&client, "provider.list", first, query),
         call(&sibling, "provider.list", second, query),
     );
@@ -226,7 +227,7 @@ async fn antigravity_catalog_is_shared_across_backend_locations_and_sessions() {
     assert!(runtime.wait().success());
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn antigravity_oauth_route_disables_acp_per_location() {
     let directory = launcher::Directory::new();
     let oauth = directory.0.join("oauth");
@@ -384,20 +385,22 @@ async fn antigravity_oauth_route_disables_acp_per_location() {
 
 async fn routed_children(selection: &str, provider: &str) {
     let directory = launcher::Directory::new();
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let listener = compio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let endpoint = format!("http://{}", listener.local_addr().unwrap());
-    let (requests, mut incoming) = tokio::sync::mpsc::unbounded_channel();
-    let (release, wait) = tokio::sync::watch::channel(false);
+    let (requests, incoming) = async_channel::unbounded();
+    let (release, wait) = see::sync::channel(false);
     let router = axum::Router::new().route("/chat/completions", axum::routing::post(move |body: axum::body::Bytes| {
         let mut wait = wait.clone();
         let request = parse_json(std::str::from_utf8(&body).unwrap()).unwrap();
-        requests.send(request).unwrap();
+        requests.try_send(request).unwrap();
         async move {
             wait.wait_for(|released| *released).await.unwrap();
             ([("content-type", "text/event-stream")], "data: {\"id\":\"child\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Child complete\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n")
         }
     }));
-    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let mut server = ycoding_core::exec::spawn_local(async move {
+        cyper_axum::serve(listener, router).await.unwrap()
+    });
     let (mut runtime, _, client, location) = if provider == "Antigravity" {
         spawn_server(&directory, Some(&endpoint), false).await
     } else {
@@ -529,7 +532,7 @@ async fn subscription_smoke() {
 }
 
 #[cfg(target_os = "macos")]
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 #[ignore = "requires a signed-in Antigravity subscription for agy, an isolated Location, and a managed runtime from this build"]
 async fn native_acp_antigravity_subscription_read_smoke() {
     timeout(Duration::from_secs(180), async {
@@ -847,10 +850,18 @@ async fn exercise(directory: &launcher::Directory, phase: &Cell<&'static str>) {
     let (mut runtime, url, client, location_scope, attempt) = start(directory, None, false).await;
     let connect = || Client::connect(Endpoint::explicit(&url, Some(PASSWORD.into())).unwrap());
     let location = quoted(directory.0.join("project").to_str().unwrap());
-    let gate = UnixListener::bind(directory.0.join("tmp/turn-gate")).unwrap();
-    let finish = UnixListener::bind(directory.0.join("tmp/finish-gate")).unwrap();
-    let claude_gate = UnixListener::bind(directory.0.join("tmp/claude-gate")).unwrap();
-    let claude_finish = UnixListener::bind(directory.0.join("tmp/claude-finish")).unwrap();
+    let gate = UnixListener::bind(directory.0.join("tmp/turn-gate"))
+        .await
+        .unwrap();
+    let finish = UnixListener::bind(directory.0.join("tmp/finish-gate"))
+        .await
+        .unwrap();
+    let claude_gate = UnixListener::bind(directory.0.join("tmp/claude-gate"))
+        .await
+        .unwrap();
+    let claude_finish = UnixListener::bind(directory.0.join("tmp/claude-finish"))
+        .await
+        .unwrap();
     let created = call(
         &client,
         "session.create",
@@ -886,12 +897,12 @@ async fn exercise(directory: &launcher::Directory, phase: &Cell<&'static str>) {
     client.shutdown().await.unwrap();
     let client = connect().await.unwrap();
     let mut events = subscribe(&client, &session).await;
-    held.write_all(b"1").await.unwrap();
+    held.write_all([b'1']).await.0.unwrap();
     phase.set("waiting for the Antigravity tool input");
     next(&mut events, "session.tool.input.ended", None, true).await;
     phase.set("waiting for the Antigravity tool results gate");
     let mut held = wait_for_results_gate(&finish, &mut events).await;
-    held.write_all(b"1").await.unwrap();
+    held.write_all([b'1']).await.0.unwrap();
     phase.set("waiting for Antigravity settlement and replay");
     next(&mut events, "session.execution.succeeded", None, true).await;
     let prompts = std::fs::read_to_string(directory.0.join("tmp/antigravity-prompts")).unwrap();
@@ -1018,12 +1029,12 @@ async fn exercise(directory: &launcher::Directory, phase: &Cell<&'static str>) {
     client.shutdown().await.unwrap();
     let client = connect().await.unwrap();
     let mut events = subscribe(&client, &session).await;
-    held.write_all(b"1").await.unwrap();
+    held.write_all([b'1']).await.0.unwrap();
     phase.set("waiting for the Claude tool input");
     next(&mut events, "session.tool.input.ended", None, true).await;
     phase.set("waiting for the Claude tool results gate");
     let mut held = wait_for_results_gate(&claude_finish, &mut events).await;
-    held.write_all(b"1").await.unwrap();
+    held.write_all([b'1']).await.0.unwrap();
     phase.set("waiting for Claude settlement and replay");
     next(&mut events, "session.execution.succeeded", None, true).await;
     let replay = log(&client, &session, Some(cursor)).await;
@@ -1252,11 +1263,10 @@ async fn next(
 async fn wait_for_results_gate(
     listener: &UnixListener,
     events: &mut Subscription,
-) -> tokio::net::UnixStream {
-    tokio::select! {
-        biased;
-        accepted = listener.accept() => accepted.unwrap().0,
-        _ = next(events, "session.execution.succeeded", None, true) => {
+) -> compio::net::UnixStream {
+    futures_util::select_biased! {
+        accepted = listener.accept().fuse() => accepted.unwrap().0,
+        _ = next(events, "session.execution.succeeded", None, true).fuse() => {
             panic!("offline ACP settled before the provider received both tool results");
         }
     }

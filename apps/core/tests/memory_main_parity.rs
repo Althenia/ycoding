@@ -111,7 +111,7 @@ fn close(left: f64, right: f64) {
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn derived_recall_index_recovers_without_restoring_removed_concepts() {
     let f = Fixture::new(Limits::default());
     f.put("first", "red lantern", "type: Note").await;
@@ -169,7 +169,7 @@ fn preserved(root: &Path) -> Vec<(String, Vec<u8>, SystemTime)> {
         .collect()
 }
 
-#[tokio::test]
+#[compio::test]
 async fn mixed_collection_indexes_unterminated_bytes_and_repairs_only_by_digest() {
     let f = Fixture::new(Limits::default());
     f.put("normal", "other", "type: Decision").await;
@@ -220,7 +220,7 @@ async fn mixed_collection_indexes_unterminated_bytes_and_repairs_only_by_digest(
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn singleton_okf_metadata_is_searchable_without_reserializing_it() {
     let f = Fixture::new(Limits::default());
     let text = "---\ntype: Reference\ntags: reviewed\nsources: {id: spec, resource: 'repo:///SPEC.md'}\nx-extension: {value: 7}\n---\nCobalt.[^spec]\n";
@@ -241,7 +241,7 @@ async fn singleton_okf_metadata_is_searchable_without_reserializing_it() {
     assert!(stored.contains("generated:"), "{stored}");
 }
 
-#[tokio::test]
+#[compio::test]
 async fn new_concepts_require_a_closing_delimiter_and_a_yaml_mapping() {
     let f = Fixture::new(Limits::default());
     for (content, message) in [
@@ -262,7 +262,7 @@ async fn new_concepts_require_a_closing_delimiter_and_a_yaml_mapping() {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn bm25_scores_use_fixed_boosts_and_whole_collection_statistics() {
     let f = Fixture::new(Limits::default());
     f.put("d1", "x y", "type: T\ntitle: kappa").await;
@@ -286,7 +286,7 @@ async fn bm25_scores_use_fixed_boosts_and_whole_collection_statistics() {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn bm25_normalizes_empty_fields_without_nan() {
     let empty = Fixture::new(Limits::default());
     empty.put("e1", "", "type: T\ntitle: kappa").await;
@@ -304,7 +304,7 @@ async fn bm25_normalizes_empty_fields_without_nan() {
     assert!(hits[0].score.is_finite() && hits[0].score > 0.0);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn bm25_ranks_rarity_frequency_and_length_with_stable_id_ties() {
     let rarity = Fixture::new(Limits::default());
     for (id, body) in [
@@ -339,7 +339,7 @@ async fn bm25_ranks_rarity_frequency_and_length_with_stable_id_ties() {
     assert_eq!(hits[1].score, hits[2].score);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn bm25_title_and_id_boost_exceeds_shared_metadata_boost() {
     let f = Fixture::new(Limits::default());
     f.put("kappa", "x", "type: T\ntitle: Other").await;
@@ -364,7 +364,7 @@ async fn bm25_title_and_id_boost_exceeds_shared_metadata_boost() {
     assert!(f.filtered("kappa", None, Some("Kappa")).is_empty());
 }
 
-#[tokio::test]
+#[compio::test]
 async fn search_matches_distinct_whole_tokens_without_prefix_phrase_or_boolean_operators() {
     let f = Fixture::new(Limits::default());
     f.put("p1", "build-cache don't snake_case end.", "type: T")
@@ -385,7 +385,7 @@ async fn search_matches_distinct_whole_tokens_without_prefix_phrase_or_boolean_o
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn search_matches_nfc_equivalent_text_without_accent_folding() {
     let f = Fixture::new(Limits::default());
     let decomposed = note("cafe\u{301} dec", "type: T");
@@ -422,7 +422,7 @@ async fn search_matches_nfc_equivalent_text_without_accent_folding() {
     assert!(snippet(&greek[0]).contains("\u{39f}\u{394}\u{39f}\u{3a3}"));
 }
 
-#[tokio::test]
+#[compio::test]
 async fn snippets_align_to_whole_token_matches_in_surrogate_safe_text() {
     let f = Fixture::new(Limits::default());
     let contents = [
@@ -509,7 +509,7 @@ fn trash_receipts_require_exactly_version_one_and_a_valid_concept_id() {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn vacuum_repairs_an_orphan_receipt_only_through_preview_and_apply() {
     let f = Fixture::new(Limits::default());
     let root = f.root();
@@ -617,7 +617,7 @@ async fn vacuum_repairs_an_orphan_receipt_only_through_preview_and_apply() {
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn vacuum_apply_rejects_an_orphan_receipt_changed_after_preview() {
     let f = Fixture::new(Limits::default());
     let root = f.root();
@@ -652,7 +652,7 @@ async fn vacuum_apply_rejects_an_orphan_receipt_changed_after_preview() {
 }
 
 #[cfg(unix)]
-#[tokio::test]
+#[compio::test]
 async fn vacuum_preserves_unrecognized_oversized_linked_other_version_and_archive_backed_receipts()
 {
     let f = Fixture::new(Limits::default());
@@ -729,7 +729,7 @@ async fn vacuum_preserves_unrecognized_oversized_linked_other_version_and_archiv
     assert!(fs::symlink_metadata(named("7")).unwrap().is_dir());
 }
 
-#[tokio::test]
+#[compio::test]
 async fn unpaired_archives_are_bounded_diagnostics_and_never_removed() {
     let f = Fixture::new(Limits::default());
     let root = f.root();
@@ -794,7 +794,7 @@ async fn unpaired_archives_are_bounded_diagnostics_and_never_removed() {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn orphan_receipt_recovery_is_bounded_by_the_inventory_limit() {
     let f = Fixture::new(Limits {
         max_concepts: 2,
@@ -829,7 +829,7 @@ async fn orphan_receipt_recovery_is_bounded_by_the_inventory_limit() {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn vacuum_reports_committed_removals_when_index_rebuilding_fails_afterward() {
     let f = Fixture::new(Limits::default());
     let live = f.put("live", "Live", "type: T").await;
@@ -860,7 +860,7 @@ async fn vacuum_reports_committed_removals_when_index_rebuilding_fails_afterward
 }
 
 #[cfg(unix)]
-#[tokio::test]
+#[compio::test]
 async fn vacuum_returns_only_removed_paths_with_a_warning_when_a_later_removal_fails() {
     use std::os::unix::fs::PermissionsExt;
     let f = Fixture::new(Limits::default());
@@ -896,7 +896,7 @@ async fn vacuum_returns_only_removed_paths_with_a_warning_when_a_later_removal_f
     assert!(exists(&root.join("zzz/index.md")));
 }
 
-#[tokio::test]
+#[compio::test]
 async fn delete_admission_ignores_unpaired_archives_at_a_one_entry_limit() {
     let f = Fixture::new(Limits {
         max_concepts: 1,
@@ -926,7 +926,7 @@ async fn delete_admission_ignores_unpaired_archives_at_a_one_entry_limit() {
     assert_eq!(fs::read_to_string(&archive).unwrap(), "Unpaired");
 }
 
-#[tokio::test]
+#[compio::test]
 async fn valid_receipts_stay_discoverable_after_capped_unpaired_diagnostics() {
     let f = Fixture::new(Limits {
         max_concepts: 4,

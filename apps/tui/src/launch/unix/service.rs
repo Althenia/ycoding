@@ -1,4 +1,5 @@
 use super::{Identity, Managed, client_error, registration};
+use compio::time::{sleep, timeout};
 use std::{
     ffi::OsString,
     fs::{File, OpenOptions},
@@ -8,7 +9,6 @@ use std::{
     process::ExitCode,
     time::Duration,
 };
-use tokio::time::{sleep, timeout};
 use ycoding_client::{Endpoint, Error};
 
 const HELP: &str = "\
@@ -36,10 +36,8 @@ pub(crate) fn run(args: &[OsString]) -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    let result = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .and_then(|runtime| runtime.block_on(control(action)));
+    let result =
+        compio::runtime::Runtime::new().and_then(|runtime| runtime.block_on(control(action)));
     match result {
         Ok(message) => {
             println!("{}", crate::terminal::safe(&message));
@@ -228,16 +226,27 @@ async fn owns_lease(pid: u64, _: &Path, file: &File) -> io::Result<bool> {
 
 #[cfg(target_os = "macos")]
 async fn owns_lease(pid: u64, path: &Path, _: &File) -> io::Result<bool> {
-    let output = timeout(
-        super::CONNECT_TIMEOUT,
-        tokio::process::Command::new("/usr/sbin/lsof")
-            .args(["-nP", "-a", "-p", &pid.to_string(), "-Fp"])
-            .arg(path)
-            .kill_on_drop(true)
-            .output(),
-    )
-    .await
-    .map_err(|_| io::Error::other("timed out checking the managed service lease owner"))??;
+    let mut command = compio::process::Command::new("/usr/sbin/lsof");
+    command
+        .args(["-nP", "-a", "-p", &pid.to_string(), "-Fp"])
+        .arg(path)
+        .stdout(std::process::Stdio::piped())
+        .unwrap()
+        .stderr(std::process::Stdio::null())
+        .unwrap();
+    let child = command.spawn()?;
+    let child_pid = child.id();
+    let output = match timeout(super::CONNECT_TIMEOUT, child.wait_with_output()).await {
+        Ok(result) => result?,
+        Err(_) => {
+            unsafe {
+                libc::kill(child_pid as libc::pid_t, libc::SIGKILL);
+            }
+            return Err(io::Error::other(
+                "timed out checking the managed service lease owner",
+            ));
+        }
+    };
     Ok(output.status.success()
         && output
             .stdout
@@ -262,9 +271,12 @@ async fn wait_stopped(managed: &Managed, expected: &Identity, lease: &File) -> i
 mod tests {
     use super::*;
     use crate::launch::unix::{Bundle, random_hex};
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use compio::{
+        BufResult,
+        io::{AsyncRead, AsyncWriteExt},
+    };
 
-    #[tokio::test]
+    #[compio::test]
     async fn discovery_retries_a_replaced_registration_but_preserves_stable_auth_failures() {
         let root =
             std::env::temp_dir().join(format!("ycoding-discovery-{}", random_hex().unwrap()));
@@ -277,7 +289,7 @@ mod tests {
             },
             initial: true,
         };
-        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        let listener = compio::net::TcpListener::bind(("127.0.0.1", 0))
             .await
             .unwrap();
         let mut owner = serde_json::json!({
@@ -288,18 +300,24 @@ mod tests {
         for replace in [true, false] {
             let peer = async {
                 let (mut socket, _) = listener.accept().await.unwrap();
-                let mut request = [0; 1024];
-                assert!(socket.read(&mut request).await.unwrap() > 0);
+                let BufResult(res, _) = socket.read(Vec::with_capacity(1024)).await;
+                assert!(res.unwrap() > 0);
                 if replace {
                     owner["id"] = "owner-b".into();
                     let next = root.join("next.json");
                     std::fs::write(&next, owner.to_string()).unwrap();
                     std::fs::rename(next, &managed.registration).unwrap();
                 }
-                socket.write_all(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await.unwrap();
+                socket
+                    .write_all(
+                        b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    )
+                    .await
+                    .0
+                    .unwrap();
             };
             let (result, ()) = timeout(Duration::from_secs(10), async {
-                tokio::join!(discover(&managed), peer)
+                futures_util::join!(discover(&managed), peer)
             })
             .await
             .unwrap();

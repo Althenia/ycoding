@@ -813,7 +813,7 @@ impl Desktop {
                         accessible,
                         Some(selected),
                         Rc::new(move || {
-                            let _ = sender.send(Action::Model(choice.clone()));
+                            let _ = sender.try_send(Action::Model(choice.clone()));
                         }),
                     )
                     .flex_none()
@@ -1226,7 +1226,7 @@ impl Desktop {
 
 fn dot_threads_panel_view(
     state: &State,
-    sender: &mpsc::UnboundedSender<Action>,
+    sender: &Sender<Action>,
     palette: presentation::ShellPalette,
 ) -> gpui::Stateful<Div> {
     let button =
@@ -1238,7 +1238,7 @@ fn dot_threads_panel_view(
                 label,
                 pressed,
                 Rc::new(move || {
-                    let _ = sender.send(action.clone());
+                    let _ = sender.try_send(action.clone());
                 }),
             )
         };
@@ -1396,7 +1396,7 @@ fn sessions_panel_view(
     state: &State,
     session_filter: usize,
     pin_mode: bool,
-    sender: &mpsc::UnboundedSender<Action>,
+    sender: &Sender<Action>,
     palette: presentation::ShellPalette,
 ) -> Div {
     let button = |id: String, label: String, pressed: Option<bool>, action: Action| {
@@ -1407,7 +1407,7 @@ fn sessions_panel_view(
             label,
             pressed,
             Rc::new(move || {
-                let _ = sender.send(action.clone());
+                let _ = sender.try_send(action.clone());
             }),
         )
     };
@@ -1573,7 +1573,7 @@ fn desktop_update_panel(
     phase: &ui::ConnectionPhase,
     (relaunch_blocked, relaunch_attempted): (bool, bool),
     focus: &FocusHandle,
-    sender: mpsc::UnboundedSender<Action>,
+    sender: Sender<Action>,
 ) -> Div {
     let checking = updates.checking;
     let blocked = checking || updates.installing || updates.installed.is_some();
@@ -1593,7 +1593,7 @@ fn desktop_update_panel(
                 None,
                 Rc::new(move || {
                     if !blocked {
-                        let _ = check.send(Action::Intent(Intent::CheckForUpdates));
+                        let _ = check.try_send(Action::Intent(Intent::CheckForUpdates));
                     }
                 }),
             )
@@ -1642,7 +1642,7 @@ fn desktop_update_panel(
                     "Restart Desktop".into(),
                     None,
                     Rc::new(move || {
-                        let _ = restart.send(Action::FinishDesktopUpdate);
+                        let _ = restart.try_send(Action::FinishDesktopUpdate);
                     }),
                 ));
             }
@@ -1666,7 +1666,7 @@ fn desktop_update_panel(
                 "Install update".into(),
                 None,
                 Rc::new(move || {
-                    let _ = install.send(Action::Intent(Intent::InstallDesktopUpdate(
+                    let _ = install.try_send(Action::Intent(Intent::InstallDesktopUpdate(
                         version.clone(),
                     )));
                 }),
@@ -1681,7 +1681,7 @@ fn desktop_update_panel(
             "Release notes".into(),
             None,
             Rc::new(move || {
-                let _ = sender.send(Action::OpenDesktopRelease);
+                let _ = sender.try_send(Action::OpenDesktopRelease);
             }),
         ));
     } else if !checking && updates.error.is_none() {
@@ -1707,10 +1707,7 @@ fn desktop_update_panel(
     panel
 }
 
-fn session_display_choices(
-    appearance: presentation::Presentation,
-    sender: mpsc::UnboundedSender<Action>,
-) -> Div {
+fn session_display_choices(appearance: presentation::Presentation, sender: Sender<Action>) -> Div {
     use presentation::{CompanionLaunch, Grouping};
     let mut panel = column().child(title("Session display"));
     for (name, options) in [
@@ -1791,7 +1788,7 @@ fn session_display_choices(
                     label.into(),
                     Some(change.apply(appearance) == appearance),
                     Rc::new(move || {
-                        let _ = sender.send(Action::Presentation(change));
+                        let _ = sender.try_send(Action::Presentation(change));
                     }),
                 )
                 .role(Role::RadioButton)
@@ -1978,7 +1975,7 @@ pub(super) fn appearance_panel(
     appearance: presentation::Presentation,
     system_dark: bool,
     notice: Option<&str>,
-    sender: mpsc::UnboundedSender<Action>,
+    sender: Sender<Action>,
 ) -> Div {
     use gpui::AnimationExt as _;
     let colors = presentation::shell_palette(appearance.theme, system_dark);
@@ -2014,7 +2011,7 @@ pub(super) fn appearance_panel(
         Rc::new({
             let sender = sender.clone();
             move || {
-                let _ = sender.send(Action::Presentation(PresentationChange::Animations(
+                let _ = sender.try_send(Action::Presentation(PresentationChange::Animations(
                     !appearance.animations,
                 )));
             }
@@ -2035,7 +2032,7 @@ pub(super) fn appearance_panel(
         Rc::new({
             let sender = sender.clone();
             move || {
-                let _ = sender.send(Action::CloseAppearance);
+                let _ = sender.try_send(Action::CloseAppearance);
             }
         }),
     )
@@ -2081,7 +2078,8 @@ pub(super) fn appearance_panel(
                                                 delta.x.into(),
                                                 delta.y.into(),
                                             ) {
-                                                let _ = swipe_sender.send(Action::CloseAppearance);
+                                                let _ =
+                                                    swipe_sender.try_send(Action::CloseAppearance);
                                             }
                                         }
                                     }
@@ -2119,7 +2117,7 @@ pub(super) fn appearance_panel(
             }
             match event.keystroke.key.as_str() {
                 "escape" if !modifiers.shift => {
-                    let _ = keyboard.send(Action::CloseAppearance);
+                    let _ = keyboard.try_send(Action::CloseAppearance);
                 }
                 "tab" => {
                     let current = focus_order
@@ -2218,7 +2216,7 @@ pub(super) fn appearance_panel(
         .occlude()
         .bg(gpui::rgba((colors.terminal << 8) | 140))
         .on_click(move |_, _, _| {
-            let _ = backdrop.send(Action::CloseAppearance);
+            let _ = backdrop.try_send(Action::CloseAppearance);
         });
     let backdrop = if dialog.closing {
         backdrop
@@ -2246,7 +2244,7 @@ pub(super) fn appearance_panel(
 
 fn color_scheme_choices(
     selected: &str,
-    sender: mpsc::UnboundedSender<Action>,
+    sender: Sender<Action>,
     focus: &[FocusHandle; palette::THEMES.len()],
     targets: Option<&AppearanceTargets>,
 ) -> Div {
@@ -2303,7 +2301,7 @@ fn color_scheme_choices(
                 format!("{name}. {description}"),
                 Some(selected == theme),
                 Rc::new(move || {
-                    let _ = sender.send(Action::Presentation(PresentationChange::Theme(theme)));
+                    let _ = sender.try_send(Action::Presentation(PresentationChange::Theme(theme)));
                 }),
             )
             .debug_selector(|| format!("color-scheme-{theme}"))
@@ -2422,7 +2420,7 @@ mod appearance_tests {
         struct Fixture {
             updates: ui::DesktopUpdates,
             focus: FocusHandle,
-            actions: mpsc::UnboundedSender<Action>,
+            actions: Sender<Action>,
         }
         impl Render for Fixture {
             fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
@@ -2436,7 +2434,7 @@ mod appearance_tests {
             }
         }
 
-        let (actions, mut sent) = mpsc::unbounded_channel();
+        let (actions, sent) = async_channel::unbounded();
         let (fixture, cx) = cx.add_window_view(move |_, cx| Fixture {
             updates: ui::DesktopUpdates {
                 latest: Some(ui::DesktopUpdate {
@@ -2494,14 +2492,14 @@ mod appearance_tests {
     fn session_display_choices_emit_explicit_keyboard_and_pointer_values(
         cx: &mut gpui::TestAppContext,
     ) {
-        struct Fixture(mpsc::UnboundedSender<Action>);
+        struct Fixture(Sender<Action>);
         impl Render for Fixture {
             fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
                 session_display_choices(presentation::Presentation::default(), self.0.clone())
             }
         }
 
-        let (sender, mut actions) = mpsc::unbounded_channel();
+        let (sender, actions) = async_channel::unbounded();
         let (_, cx) = cx.add_window_view(move |_, _| Fixture(sender));
         for expected in [
             PresentationChange::CompactPaste(true),
@@ -2544,7 +2542,7 @@ mod appearance_tests {
         cx: &mut gpui::TestAppContext,
     ) {
         struct Appearance {
-            sender: mpsc::UnboundedSender<Action>,
+            sender: Sender<Action>,
             focus: [FocusHandle; palette::THEMES.len()],
         }
 
@@ -2554,7 +2552,7 @@ mod appearance_tests {
             }
         }
 
-        let (sender, mut actions) = mpsc::unbounded_channel();
+        let (sender, actions) = async_channel::unbounded();
         let (_, cx) = cx.add_window_view(move |_, cx| Appearance {
             sender,
             focus: std::array::from_fn(|_| cx.focus_handle().tab_stop(true)),
@@ -2585,7 +2583,7 @@ mod appearance_tests {
             opener: FocusHandle,
             fallback: FocusHandle,
             dialog: Option<AppearanceDialog>,
-            actions: mpsc::UnboundedSender<Action>,
+            actions: Sender<Action>,
         }
 
         impl Render for Fixture {
@@ -2607,7 +2605,7 @@ mod appearance_tests {
                         "Open Appearance".into(),
                         None,
                         Rc::new(move || {
-                            let _ = actions.send(Action::OpenAppearance);
+                            let _ = actions.try_send(Action::OpenAppearance);
                         }),
                     )
                     .track_focus(&self.opener)
@@ -2616,7 +2614,7 @@ mod appearance_tests {
             }
         }
 
-        let (actions, mut sent) = mpsc::unbounded_channel();
+        let (actions, sent) = async_channel::unbounded();
         let (fixture, cx) = cx.add_window_view(move |_, cx| Fixture {
             opener: cx.focus_handle().tab_stop(true),
             fallback: cx.focus_handle(),
@@ -2690,7 +2688,7 @@ mod appearance_tests {
         struct Fixture {
             dialog: AppearanceDialog,
             appearance: presentation::Presentation,
-            actions: mpsc::UnboundedSender<Action>,
+            actions: Sender<Action>,
         }
 
         impl Render for Fixture {
@@ -2705,7 +2703,7 @@ mod appearance_tests {
             }
         }
 
-        let (actions, mut sent) = mpsc::unbounded_channel();
+        let (actions, sent) = async_channel::unbounded();
         let (fixture, cx) = cx.add_window_view(move |_, cx| Fixture {
             dialog: AppearanceDialog {
                 opener: None,
@@ -2823,7 +2821,7 @@ mod appearance_tests {
     ) {
         struct Fixture {
             state: State,
-            sender: mpsc::UnboundedSender<Action>,
+            sender: Sender<Action>,
         }
 
         impl Render for Fixture {
@@ -2894,7 +2892,7 @@ mod appearance_tests {
                 next: None,
             },
         });
-        let (sender, _rx) = mpsc::unbounded_channel();
+        let (sender, _rx) = async_channel::unbounded();
         let (_, cx) = cx.add_window_view(move |_, _| Fixture { state, sender });
         assert!(cx.debug_bounds("overview-session-ses_exec").is_some());
         assert!(cx.debug_bounds("dots-origin-ses_exec").is_some());
@@ -2948,7 +2946,7 @@ mod appearance_tests {
 
         struct SessionsOverviewFixture {
             state: State,
-            sender: mpsc::UnboundedSender<Action>,
+            sender: Sender<Action>,
         }
 
         impl Render for SessionsOverviewFixture {
@@ -2965,7 +2963,7 @@ mod appearance_tests {
 
         struct DotOverviewFixture {
             state: State,
-            sender: mpsc::UnboundedSender<Action>,
+            sender: Sender<Action>,
         }
 
         impl Render for DotOverviewFixture {
@@ -3055,7 +3053,7 @@ mod appearance_tests {
                 .is_none()
         );
 
-        let (sessions_sender, _) = mpsc::unbounded_channel();
+        let (sessions_sender, _) = async_channel::unbounded();
         let (_, sessions_overview_cx) = cx.add_window_view({
             let state = state.clone();
             move |_, _| SessionsOverviewFixture {
@@ -3152,7 +3150,7 @@ mod appearance_tests {
         assert!(dot_rail_cx.debug_bounds("dot-thread-thr_renewal").is_none());
         assert!(dot_rail_cx.debug_bounds("dot-thread-thr_old").is_none());
 
-        let (dot_sender, mut rx) = mpsc::unbounded_channel();
+        let (dot_sender, rx) = async_channel::unbounded();
         let (_, dot_overview_cx) = cx.add_window_view(move |_, _| DotOverviewFixture {
             state,
             sender: dot_sender,

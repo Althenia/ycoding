@@ -288,7 +288,7 @@ fn error_with(sessions: &Service, store: &Store, limits: Limits, uri: &str) -> S
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn managed_uris_reuse_stored_content_and_fall_back_to_recorded_admissions() {
     let temp = Temp::new();
     let store = Store::new(temp.0.join("data")).unwrap();

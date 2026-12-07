@@ -196,7 +196,7 @@ pub async fn diagnostics(
 ) -> Result<v5::SessionDiagnosticsResult, Failure> {
     let core = invocation.core()?.clone();
     let id = invocation.session(&request.params.session_id)?;
-    let diagnostics = tokio::task::spawn_blocking(move || {
+    let diagnostics = ycoding_core::exec::spawn_blocking(move || {
         let boundary = core
             .sessions
             .get(&id)
@@ -226,18 +226,19 @@ pub async fn revert_commit(
     let id = invocation.session(&request.params.session_id)?;
     let sessions = core.sessions.clone();
     let execution = core.execution;
-    let handle = tokio::runtime::Handle::current();
     let committed = {
         let id = id.clone();
-        tokio::task::spawn_blocking(move || {
-            handle.block_on(revert::commit_idle(
+        ycoding_core::exec::spawn_blocking(move || {
+            let runtime = compio::runtime::Runtime::new()?;
+            Ok::<_, std::io::Error>(runtime.block_on(revert::commit_idle(
                 &sessions,
                 execution,
                 &id,
                 crate::ids::now_millis(),
-            ))
+            )))
         })
         .await
+        .map_err(|_| Failure::Unavailable("Session revert unavailable".into()))?
         .map_err(|_| Failure::Unavailable("Session revert unavailable".into()))?
     };
     committed.map_err(|error| session_revert::failure(error, &id))?;

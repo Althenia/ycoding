@@ -439,7 +439,7 @@ async fn cleanup(store: &Store, days: i64, set: &Active) -> usize {
     sweep.deleted
 }
 
-#[tokio::test]
+#[compio::test]
 async fn deletes_an_idle_family_with_its_events_projections_and_orphaned_blobs() {
     let store = store();
     seed(
@@ -482,7 +482,7 @@ async fn deletes_an_idle_family_with_its_events_projections_and_orphaned_blobs()
     assert_eq!(blobs(&store, "old reasoning").provider_state, 0);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn publishes_session_deleted_for_every_member_children_first() {
     let store = store();
     let published = Arc::new(Mutex::new(Vec::new()));
@@ -524,7 +524,7 @@ async fn publishes_session_deleted_for_every_member_children_first() {
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn keeps_families_with_any_activity_inside_the_retention_window() {
     let store = store();
     seed(
@@ -574,7 +574,7 @@ async fn keeps_families_with_any_activity_inside_the_retention_window() {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn keeps_exempt_families() {
     let store = store();
     seed(
@@ -685,7 +685,7 @@ async fn keeps_exempt_families() {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn idle_retention_seals_backup_only_for_an_eligible_family() {
     use ycoding_store::backup;
 
@@ -755,7 +755,7 @@ async fn idle_retention_seals_backup_only_for_an_eligible_family() {
     store.shutdown().unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn rechecks_a_selected_family_inside_its_deletion_transaction() {
     let store = store();
     let sessions = Service::new(store.client());
@@ -796,7 +796,7 @@ async fn rechecks_a_selected_family_inside_its_deletion_transaction() {
     removed(&store, "ses_untouched");
 }
 
-#[tokio::test]
+#[compio::test]
 async fn work_that_starts_between_scan_and_delete_keeps_the_family() {
     let store = store();
     let sessions = Service::new(store.client());
@@ -949,7 +949,7 @@ async fn work_that_starts_between_scan_and_delete_keeps_the_family() {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn deletion_racing_with_concurrent_writers_never_loses_a_touched_family() {
     let store = store();
     let sessions = Service::new(store.client());
@@ -969,7 +969,7 @@ async fn deletion_racing_with_concurrent_writers_never_loses_a_touched_family() 
     let selected = sessions.idle_roots(CUTOFF).unwrap();
     assert_eq!(selected.len(), names.len());
     let client = store.client();
-    let writer = tokio::spawn(async move {
+    let writer = ycoding_core::exec::spawn(async move {
         let mut applied = Vec::new();
         for name in names.iter().copied().step_by(2) {
             let touched = client
@@ -987,7 +987,7 @@ async fn deletion_racing_with_concurrent_writers_never_loses_a_touched_family() 
             if touched {
                 applied.push(name);
             }
-            tokio::task::yield_now().await;
+            ycoding_core::exec::yield_now().await;
         }
         applied
     });
@@ -1001,7 +1001,7 @@ async fn deletion_racing_with_concurrent_writers_never_loses_a_touched_family() 
                 .unwrap()
                 .members,
         );
-        tokio::task::yield_now().await;
+        ycoding_core::exec::yield_now().await;
     }
     let applied = writer.await.unwrap();
 
@@ -1019,7 +1019,7 @@ async fn deletion_racing_with_concurrent_writers_never_loses_a_touched_family() 
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn preserves_blobs_still_referenced_by_a_kept_session() {
     let store = store();
     seed(
@@ -1059,7 +1059,7 @@ async fn preserves_blobs_still_referenced_by_a_kept_session() {
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn deletes_unreferenced_instruction_blobs_across_chunks_after_the_sweep() {
     let store = store();
     let values: Vec<String> = (0..1200).map(|index| format!("chunked {index}")).collect();
@@ -1157,7 +1157,7 @@ fn configuration(document: Option<&str>) -> (Directory, Configuration) {
     (Directory(root), configuration)
 }
 
-#[tokio::test]
+#[compio::test]
 async fn uses_the_configured_retention_days() {
     let (_directory, config) = configuration(Some(r#"{"session_retention":{"days":3}}"#));
     assert!(config.diagnostics.is_empty(), "{:?}", config.diagnostics);

@@ -1,6 +1,6 @@
+use crate::resources::mcp::protocol::ToolAnnotations;
 use crate::resources::provider_mcp::Proposal;
 use ring::digest::{SHA256, digest};
-use rmcp::model::ToolAnnotations;
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -1323,8 +1323,8 @@ fn flatten_object_union(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tokio::sync::oneshot;
-    use tokio_util::sync::CancellationToken;
+    use crate::exec::CancellationToken;
+    use futures_channel::oneshot;
 
     #[test]
     fn name_map_is_deterministic_and_order_independent() {
@@ -1567,8 +1567,14 @@ mod tests {
             )
             .unwrap();
         assert!(batch.is_empty());
-        assert_eq!(rx1.try_recv().unwrap(), ToolResultPayload::text("A"));
-        assert_eq!(rx2.try_recv().unwrap(), ToolResultPayload::text("B"));
+        assert_eq!(
+            rx1.try_recv().unwrap().unwrap(),
+            ToolResultPayload::text("A")
+        );
+        assert_eq!(
+            rx2.try_recv().unwrap().unwrap(),
+            ToolResultPayload::text("B")
+        );
     }
 
     #[test]

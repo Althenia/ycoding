@@ -76,7 +76,7 @@ async fn call(registry: &Registry, input: Value) -> Result<Value, String> {
     Ok(from_store(&output.structured).unwrap())
 }
 
-#[tokio::test]
+#[compio::test]
 async fn meeting_history_is_registered_through_the_core_registry_and_reads_retained_evidence() {
     let root = std::env::temp_dir().join(format!(
         "ycoding-meeting-history-{}-{}",
@@ -153,7 +153,7 @@ async fn meeting_history_is_registered_through_the_core_registry_and_reads_retai
     let _ = std::fs::remove_dir_all(&root);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn the_service_registers_the_tool_and_disposes_it_on_shutdown() {
     let root = std::env::temp_dir().join(format!(
         "ycoding-meeting-history-service-{}-{}",
@@ -173,7 +173,7 @@ async fn the_service_registers_the_tool_and_disposes_it_on_shutdown() {
     service.register_history(&registry).unwrap();
     assert_eq!(registry.materialize(&[]).definitions.len(), 1);
     assert!(service.register_history(&registry).is_ok());
-    tokio::time::timeout(Duration::from_secs(20), service.shutdown())
+    ycoding_core::exec::timeout(Duration::from_secs(20), service.shutdown())
         .await
         .expect("shutdown exceeded 20 seconds")
         .unwrap();

@@ -146,7 +146,7 @@ fn the_advertised_definition_carries_the_typescript_contract() {
     fixture.cleanup();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn status_and_tabs_flow_through_the_boundary_with_read_permission() {
     let fixture = ToolFixture::new();
     let (registry, _registration) = register(&fixture, vec![tab()]);
@@ -163,7 +163,7 @@ async fn status_and_tabs_flow_through_the_boundary_with_read_permission() {
     fixture.cleanup();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_denied_read_permission_still_blocks_the_tab_listing() {
     let fixture = ToolFixture::new();
     let (registry, _registration) = register(&fixture, vec![tab()]);
@@ -177,7 +177,7 @@ async fn a_denied_read_permission_still_blocks_the_tab_listing() {
     fixture.cleanup();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn invalid_operations_and_unconfigured_isolated_mode_fail_without_side_effects() {
     let fixture = ToolFixture::new();
     let (registry, _registration) = register(&fixture, vec![]);
@@ -201,13 +201,13 @@ async fn invalid_operations_and_unconfigured_isolated_mode_fail_without_side_eff
     fixture.cleanup();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn skip_review_admits_ask_reviews_but_a_deny_still_blocks() {
     for (decision, admitted) in [(RuleDecision::Ask, true), (RuleDecision::Deny, false)] {
         let fixture = ToolFixture::new().with_guardrail_rule(decision, "browser_owned_open");
         let opens = Arc::new(AtomicUsize::new(0));
         let (registry, _registration) = register_counting(&fixture, vec![], opens.clone());
-        let settlement = tokio::time::timeout(
+        let settlement = ycoding_core::exec::timeout(
             Duration::from_secs(5),
             invoke(
                 &registry,

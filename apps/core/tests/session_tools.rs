@@ -2,19 +2,20 @@ include!("tool_fixture.rs");
 #[path = "decision_support/mod.rs"]
 mod modes;
 
+use compio::{
+    io::{AsyncRead, AsyncWriteExt},
+    net::TcpListener,
+};
+use futures_util::FutureExt;
+use maitake_sync::WaitQueue;
 use std::{
     collections::BTreeMap,
     ops::Bound,
     sync::{Arc, Mutex},
     time::Duration,
 };
-use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
-    net::TcpListener,
-    sync::Notify,
-    task::JoinHandle,
-};
 use ycoding_ai::{llm, route::Executor};
+use ycoding_core::exec::TaskHandle as JoinHandle;
 use ycoding_core::{
     job,
     resources::{
@@ -63,7 +64,7 @@ use ycoding_store::{
     tuple_key,
 };
 
-#[tokio::test]
+#[compio::test]
 async fn helper_history_pairs_failed_unfinished_calls_without_changing_stored_tool_state() {
     let h = Harness::new(TitleMode::Local, "{}").await;
     let replay = generate::Replay {
@@ -136,8 +137,8 @@ struct Server {
     url: String,
     seen: Arc<Mutex<Vec<JsonValue>>>,
     reply: Arc<Mutex<Reply>>,
-    gate: Arc<Mutex<Option<Arc<Notify>>>>,
-    entered: Arc<Notify>,
+    gate: Arc<Mutex<Option<Arc<WaitQueue>>>>,
+    entered: Arc<WaitQueue>,
     task: JoinHandle<()>,
 }
 impl Server {
@@ -146,52 +147,187 @@ impl Server {
         let url = format!("http://{}", listener.local_addr().unwrap());
         let seen = Arc::new(Mutex::new(Vec::new()));
         let reply = Arc::new(Mutex::new(Reply::Text("Verified response".into())));
-        let gate = Arc::new(Mutex::new(None::<Arc<Notify>>));
-        let entered = Arc::new(Notify::new());
+        let gate = Arc::new(Mutex::new(None::<Arc<WaitQueue>>));
+        let entered = Arc::new(WaitQueue::new());
         let shared = (seen.clone(), reply.clone(), gate.clone(), entered.clone());
-        let task = tokio::spawn(async move {
-            let mut connections = tokio::task::JoinSet::new();
+        let task = ycoding_core::exec::spawn_local(async move {
+            let mut connections = ycoding_core::exec::JoinSet::new();
             loop {
-                tokio::select! {
-                    accepted = listener.accept() => {
-                        let (mut stream, _) = accepted.unwrap(); let shared = shared.clone();
-                        connections.spawn(async move {
-                            let mut buffer = [0;4096]; let mut raw = Vec::new();
-                            let boundary = loop {let read = stream.read(&mut buffer).await.unwrap(); if read == 0 {return;} raw.extend_from_slice(&buffer[..read]); if let Some(boundary) = raw.windows(4).position(|bytes| bytes == b"\r\n\r\n") {break boundary+4;}};
-                            let length = std::str::from_utf8(&raw[..boundary]).unwrap().lines().find_map(|line| line.to_ascii_lowercase().strip_prefix("content-length:").map(|value| value.trim().parse::<usize>().unwrap())).unwrap();
-                            while raw.len()-boundary < length {let read = stream.read(&mut buffer).await.unwrap(); if read == 0 {return;} raw.extend_from_slice(&buffer[..read]);}
-                            let body = std::str::from_utf8(&raw[boundary..boundary+length]).unwrap();
-                            let request = parse_json(body).unwrap_or_else(|_| JsonValue::String(body.into()));
-                            shared.0.lock().unwrap().push(request.clone()); shared.3.notify_one();
-                            let gate = shared.2.lock().unwrap().clone();
-                            if let Some(gate) = gate {tokio::select! {_ = gate.notified() => {}, _ = stream.read(&mut buffer) => return}}
-                            let reply = {
-                                let mut reply = shared.1.lock().unwrap();
-                                let current = reply.clone();
-                                if matches!(current, Reply::EmptyThenText) {
-                                    *reply = Reply::Text("Recovered".into());
-                                }
-                                current
-                            };
-                            let quote = |text: &str| ycoding_schema::stringify_json(&JsonValue::String(text.into()));
-                            let responses = matches!(&request,JsonValue::Object(request) if request.get(&"input".into()).is_some());
-                            let terminal = |usage: bool| if responses {let mut response=serde_json::json!({"id":"reply","output":[]});if usage{response["usage"]=serde_json::json!({"input_tokens":12,"output_tokens":7,"output_tokens_details":{"reasoning_tokens":2},"input_tokens_details":{"cached_tokens":4}});}format!("data: {}\n\n",serde_json::json!({"type":"response.completed","response":response}))} else {format!("data: {{\"id\":\"reply\",\"choices\":[{{\"index\":0,\"delta\":{{}},\"finish_reason\":\"stop\"}}]{} }}\n\ndata: [DONE]\n\n", if usage {",\"usage\":{\"prompt_tokens\":12,\"completion_tokens\":7,\"completion_tokens_details\":{\"reasoning_tokens\":2},\"prompt_tokens_details\":{\"cached_tokens\":4}}"} else {""})};
-                            let text = |text: &str| if responses {format!("data: {}\n\n",serde_json::json!({"type":"response.output_text.delta","item_id":"msg_reply","delta":text}))} else {format!("data: {{\"id\":\"reply\",\"choices\":[{{\"index\":0,\"delta\":{{\"content\":{}}},\"finish_reason\":null}}]}}\n\n", quote(text))};
-                            let tool = |name: &str| if responses {let item=serde_json::json!({"id":"item_done","type":"function_call","call_id":"call_done","name":name,"arguments":"{}"});format!("data: {}\n\ndata: {}\n\n{}",serde_json::json!({"type":"response.output_item.added","item":item.clone()}),serde_json::json!({"type":"response.output_item.done","item":item}),terminal(false))} else {format!("data: {{\"id\":\"reply\",\"choices\":[{{\"index\":0,\"delta\":{{\"tool_calls\":[{{\"index\":0,\"id\":\"call_done\",\"type\":\"function\",\"function\":{{\"name\":{},\"arguments\":\"{{}}\"}}}}]}},\"finish_reason\":null}}]}}\n\ndata: {{\"id\":\"reply\",\"choices\":[{{\"index\":0,\"delta\":{{}},\"finish_reason\":\"tool_calls\"}}]}}\n\ndata: [DONE]\n\n", quote(name))};
-                            let (status, mime, body) = match reply {
-                                Reply::EmptyThenText => (200, "text/event-stream", terminal(true)),
-                                Reply::Text(value) => (200, "text/event-stream", format!("{}{}", text(&value), terminal(true))),
-                                Reply::NoUsage(value) => (200, "text/event-stream", format!("{}{}", text(&value), terminal(false))),
-                                Reply::Unsettled(value) => (200, "text/event-stream", text(&value)),
-                                Reply::Rejected => (400, "application/json", r#"{"error":{"message":"rejected"}}"#.into()),
-                                Reply::Tool(name) => (200, "text/event-stream", tool(&name)),
-                                Reply::Completion => (200, "text/event-stream", if ycoding_schema::stringify_json(&request).contains("Completion declaration recorded") {format!("{}{}", text("Completed and verified."), terminal(true))} else {tool("task_complete")}),
-                            };
-                            let response = format!("HTTP/1.1 {status} Response\r\nContent-Type: {mime}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
-                            let _ = stream.write_all(response.as_bytes()).await;
-                        });
+                let accepted = {
+                    let mut accept_fut = std::pin::pin!(listener.accept().fuse());
+                    let mut next_conn = std::pin::pin!(
+                        async {
+                            if connections.is_empty() {
+                                std::future::pending().await
+                            } else {
+                                connections.join_next().await
+                            }
+                        }
+                        .fuse()
+                    );
+                    futures_util::select! {
+                        accepted = accept_fut => Some(accepted),
+                        _ = next_conn => None,
                     }
-                    _ = connections.join_next(), if !connections.is_empty() => {}
+                };
+                if let Some(accepted) = accepted {
+                    let (mut stream, _) = accepted.unwrap();
+                    let shared = shared.clone();
+                    connections.spawn_local(async move {
+                        let mut raw = Vec::new();
+                        let boundary = loop {
+                            let (read, buffer) =
+                                stream.read(Vec::with_capacity(4096)).await.unwrap();
+                            if read == 0 {
+                                return;
+                            }
+                            raw.extend_from_slice(&buffer[..read]);
+                            if let Some(boundary) =
+                                raw.windows(4).position(|bytes| bytes == b"\r\n\r\n")
+                            {
+                                break boundary + 4;
+                            }
+                        };
+                        let length = std::str::from_utf8(&raw[..boundary])
+                            .unwrap()
+                            .lines()
+                            .find_map(|line| {
+                                line.to_ascii_lowercase()
+                                    .strip_prefix("content-length:")
+                                    .map(|value| value.trim().parse::<usize>().unwrap())
+                            })
+                            .unwrap();
+                        while raw.len() - boundary < length {
+                            let (read, buffer) =
+                                stream.read(Vec::with_capacity(4096)).await.unwrap();
+                            if read == 0 {
+                                return;
+                            }
+                            raw.extend_from_slice(&buffer[..read]);
+                        }
+                        let body = std::str::from_utf8(&raw[boundary..boundary + length]).unwrap();
+                        let request =
+                            parse_json(body).unwrap_or_else(|_| JsonValue::String(body.into()));
+                        shared.0.lock().unwrap().push(request.clone());
+                        shared.3.wake();
+                        let gate = shared.2.lock().unwrap().clone();
+                        if let Some(gate) = gate {
+                            let closed = {
+                                let mut read_fut =
+                                    std::pin::pin!(stream.read(Vec::with_capacity(4096)).fuse());
+                                let mut gate_fut = std::pin::pin!(gate.wait().fuse());
+                                futures_util::select! {
+                                    _ = gate_fut => false,
+                                    _ = read_fut => true,
+                                }
+                            };
+                            if closed {
+                                return;
+                            }
+                        }
+                        let reply = {
+                            let mut reply = shared.1.lock().unwrap();
+                            let current = reply.clone();
+                            if matches!(current, Reply::EmptyThenText) {
+                                *reply = Reply::Text("Recovered".into());
+                            }
+                            current
+                        };
+                        let quote = |text: &str| {
+                            ycoding_schema::stringify_json(&JsonValue::String(text.into()))
+                        };
+                        let responses = matches!(&request, JsonValue::Object(request) if request.get(&"input".into()).is_some());
+                        let terminal = |usage: bool| {
+                            if responses {
+                                let mut response = serde_json::json!({"id":"reply","output":[]});
+                                if usage {
+                                    response["usage"] = serde_json::json!({"input_tokens":12,"output_tokens":7,"output_tokens_details":{"reasoning_tokens":2},"input_tokens_details":{"cached_tokens":4}});
+                                }
+                                format!(
+                                    "data: {}\n\n",
+                                    serde_json::json!({"type":"response.completed","response":response})
+                                )
+                            } else {
+                                format!(
+                                    "data: {{\"id\":\"reply\",\"choices\":[{{\"index\":0,\"delta\":{{}},\"finish_reason\":\"stop\"}}]{} }}\n\ndata: [DONE]\n\n",
+                                    if usage {
+                                        ",\"usage\":{\"prompt_tokens\":12,\"completion_tokens\":7,\"completion_tokens_details\":{\"reasoning_tokens\":2},\"prompt_tokens_details\":{\"cached_tokens\":4}}"
+                                    } else {
+                                        ""
+                                    }
+                                )
+                            }
+                        };
+                        let text = |text: &str| {
+                            if responses {
+                                format!(
+                                    "data: {}\n\n",
+                                    serde_json::json!({"type":"response.output_text.delta","item_id":"msg_reply","delta":text})
+                                )
+                            } else {
+                                format!(
+                                    "data: {{\"id\":\"reply\",\"choices\":[{{\"index\":0,\"delta\":{{\"content\":{}}},\"finish_reason\":null}}]}}\n\n",
+                                    quote(text)
+                                )
+                            }
+                        };
+                        let tool = |name: &str| {
+                            if responses {
+                                let item = serde_json::json!({"id":"item_done","type":"function_call","call_id":"call_done","name":name,"arguments":"{}"});
+                                format!(
+                                    "data: {}\n\ndata: {}\n\n{}",
+                                    serde_json::json!({"type":"response.output_item.added","item":item.clone()}),
+                                    serde_json::json!({"type":"response.output_item.done","item":item}),
+                                    terminal(false)
+                                )
+                            } else {
+                                format!(
+                                    "data: {{\"id\":\"reply\",\"choices\":[{{\"index\":0,\"delta\":{{\"tool_calls\":[{{\"index\":0,\"id\":\"call_done\",\"type\":\"function\",\"function\":{{\"name\":{},\"arguments\":\"{{}}\"}}}}]}},\"finish_reason\":null}}]}}\n\ndata: {{\"id\":\"reply\",\"choices\":[{{\"index\":0,\"delta\":{{}},\"finish_reason\":\"tool_calls\"}}]}}\n\ndata: [DONE]\n\n",
+                                    quote(name)
+                                )
+                            }
+                        };
+                        let (status, mime, body) = match reply {
+                            Reply::EmptyThenText => (200, "text/event-stream", terminal(true)),
+                            Reply::Text(value) => (
+                                200,
+                                "text/event-stream",
+                                format!("{}{}", text(&value), terminal(true)),
+                            ),
+                            Reply::NoUsage(value) => (
+                                200,
+                                "text/event-stream",
+                                format!("{}{}", text(&value), terminal(false)),
+                            ),
+                            Reply::Unsettled(value) => (200, "text/event-stream", text(&value)),
+                            Reply::Rejected => (
+                                400,
+                                "application/json",
+                                r#"{"error":{"message":"rejected"}}"#.into(),
+                            ),
+                            Reply::Tool(name) => (200, "text/event-stream", tool(&name)),
+                            Reply::Completion => (
+                                200,
+                                "text/event-stream",
+                                if ycoding_schema::stringify_json(&request)
+                                    .contains("Completion declaration recorded")
+                                {
+                                    format!(
+                                        "{}{}",
+                                        text("Completed and verified."),
+                                        terminal(true)
+                                    )
+                                } else {
+                                    tool("task_complete")
+                                },
+                            ),
+                        };
+                        let response = format!(
+                            "HTTP/1.1 {status} Response\r\nContent-Type: {mime}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = stream.write_all(response.into_bytes()).await;
+                    });
                 }
             }
         });
@@ -207,13 +343,13 @@ impl Server {
     fn set(&self, reply: Reply) {
         *self.reply.lock().unwrap() = reply;
     }
-    fn hold(&self) -> Arc<Notify> {
-        let gate = Arc::new(Notify::new());
+    fn hold(&self) -> Arc<WaitQueue> {
+        let gate = Arc::new(WaitQueue::new());
         *self.gate.lock().unwrap() = Some(gate.clone());
         gate
     }
     async fn entered(&self) {
-        within(self.entered.notified()).await;
+        let _ = within(self.entered.wait()).await;
     }
 }
 impl Drop for Server {
@@ -222,7 +358,7 @@ impl Drop for Server {
     }
 }
 async fn within<T>(future: impl std::future::Future<Output = T>) -> T {
-    tokio::time::timeout(Duration::from_secs(30), future)
+    ycoding_core::exec::timeout(Duration::from_secs(30), future)
         .await
         .expect("operation exceeded 30 seconds")
 }
@@ -692,7 +828,7 @@ fn refusal_answer() -> &'static str {
     r#"{"decisions":{"version":1,"answers":[{"name":"route","type":"refusal","answer":null,"choice":null,"score":null,"confidence":0}]}}"#
 }
 
-#[tokio::test]
+#[compio::test]
 async fn responses_recovery_preserves_decorated_tool_definitions() {
     let h = Harness::new(TitleMode::Local, "{}").await;
     h.fixture
@@ -808,7 +944,7 @@ async fn responses_recovery_preserves_decorated_tool_definitions() {
     h.close().await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn registry_contracts_are_exact_ts_definitions_and_compaction_is_not_a_model_tool() {
     let h = Harness::new(TitleMode::Local, "{}").await;
     let _interaction = h
@@ -1001,7 +1137,7 @@ async fn registry_contracts_are_exact_ts_definitions_and_compaction_is_not_a_mod
     h.close().await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn todo_registry_denial_has_zero_effect_and_replacement_persists_order_digest_and_notice() {
     let h = Harness::new(TitleMode::Local, "{}").await;
     h.fixture.deny("todowrite", "*");
@@ -1052,7 +1188,7 @@ async fn todo_registry_denial_has_zero_effect_and_replacement_persists_order_dig
     h.close().await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_goal_report_with_open_review_items_is_not_counted() {
     let h = Harness::new(TitleMode::Local, "{}").await;
     let autonomy = autonomy::Service::new(h.fixture.authority.store.client());
@@ -1115,7 +1251,7 @@ async fn a_goal_report_with_open_review_items_is_not_counted() {
     h.close().await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn goal_tool_preserves_user_objective_denial_budget_and_terminal_rules() {
     let h = Harness::new(TitleMode::Local, "{}").await;
     let autonomy = autonomy::Service::new(h.fixture.authority.store.client());
@@ -1237,7 +1373,7 @@ async fn goal_tool_preserves_user_objective_denial_budget_and_terminal_rules() {
     h.close().await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn question_permission_denial_creates_no_form_or_model_request() {
     let h = Harness::new(TitleMode::Local, "{}").await;
     h.fixture.deny("question", "*");
@@ -1256,7 +1392,7 @@ async fn question_permission_denial_creates_no_form_or_model_request() {
     h.close().await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn questions_use_real_forms_tool_ownership_and_recommended_options_with_the_session_toggle() {
     let h = Harness::new(TitleMode::Local, "{}").await;
     let autonomy = autonomy::Service::new(h.fixture.authority.store.client());
@@ -1280,7 +1416,7 @@ async fn questions_use_real_forms_tool_ownership_and_recommended_options_with_th
         .await
         .unwrap();
     assert!(
-        tokio::time::timeout(
+        ycoding_core::exec::timeout(
             Duration::from_millis(500),
             h.registry
                 .materialize(&[])
@@ -1314,7 +1450,7 @@ async fn questions_use_real_forms_tool_ownership_and_recommended_options_with_th
     h.close().await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn human_question_waits_for_real_reply_and_cancellation_cleans_form() {
     let h = Harness::new(TitleMode::Local, "{}").await;
     modes::answers(
@@ -1323,7 +1459,7 @@ async fn human_question_waits_for_real_reply_and_cancellation_cleans_form() {
         modes::auto(false),
     )
     .await;
-    let created = Arc::new(Notify::new());
+    let created = Arc::new(WaitQueue::new());
     let notify = created.clone();
     let original = h.fixture.authority.publisher();
     let forms = Forms::new(
@@ -1332,7 +1468,7 @@ async fn human_question_waits_for_real_reply_and_cancellation_cleans_form() {
             let wake = event.type_ == "form.created";
             let result = original(event);
             if wake {
-                notify.notify_one();
+                notify.wake();
             }
             result
         }),
@@ -1347,10 +1483,10 @@ async fn human_question_waits_for_real_reply_and_cancellation_cleans_form() {
         .unwrap();
     let registry = h.registry.clone();
     let context = h.context();
-    let task = tokio::spawn(async move {
+    let task = ycoding_core::exec::spawn(async move {
         registry.materialize(&[]).invoke("question", parse_json(r#"{"questions":[{"header":"Review","question":"Paste exact evidence","options":[]},{"header":"Extra","question":"Anything else?","options":[]}]}"#).unwrap(), context).await
     });
-    within(created.notified()).await;
+    let _ = within(created.wait()).await;
     assert!(!task.is_finished());
     let form = forms.list(None).pop().unwrap();
     forms
@@ -1370,7 +1506,7 @@ async fn human_question_waits_for_real_reply_and_cancellation_cleans_form() {
     let registry = h.registry.clone();
     let context = h.context();
     let cancelled = context.cancellation.clone();
-    let task = tokio::spawn(async move {
+    let task = ycoding_core::exec::spawn(async move {
         registry
             .materialize(&[])
             .invoke(
@@ -1383,14 +1519,14 @@ async fn human_question_waits_for_real_reply_and_cancellation_cleans_form() {
             )
             .await
     });
-    within(created.notified()).await;
+    let _ = within(created.wait()).await;
     let form = forms.list(None).pop().unwrap();
     cancelled.cancel();
     assert!(within(task).await.unwrap().is_err());
     assert_eq!(forms.state(&form.id).unwrap(), form::State::Cancelled);
     let registry = h.registry.clone();
     let context = h.context();
-    let task = tokio::spawn(async move {
+    let task = ycoding_core::exec::spawn(async move {
         registry
             .materialize(&[])
             .invoke(
@@ -1403,7 +1539,7 @@ async fn human_question_waits_for_real_reply_and_cancellation_cleans_form() {
             )
             .await
     });
-    within(created.notified()).await;
+    let _ = within(created.wait()).await;
     let form = forms.list(None).pop().unwrap();
     forms.cancel(&form.id).unwrap();
     let error = within(task).await.unwrap().unwrap_err();
@@ -1417,7 +1553,7 @@ async fn human_question_waits_for_real_reply_and_cancellation_cleans_form() {
     h.close().await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn task_complete_declares_without_receipt_or_session_mutation_until_final_settlement() {
     let h = Harness::new(TitleMode::Local, "{}").await;
     let before = h.events();
@@ -1434,7 +1570,7 @@ async fn task_complete_declares_without_receipt_or_session_mutation_until_final_
     h.close().await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn subagent_launch_is_background_runs_real_runner_and_records_child_ceiling_and_terminal_notice()
  {
     let h = Harness::new(TitleMode::Local, "{}").await;
@@ -1474,7 +1610,7 @@ async fn subagent_launch_is_background_runs_real_runner_and_records_child_ceilin
     h.close().await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn antigravity_headless_selection_reports_unavailability_without_launch_or_fallback() {
     let h = Harness::new(TitleMode::Local, "{}").await;
     h.models
@@ -1533,7 +1669,7 @@ async fn antigravity_headless_selection_reports_unavailability_without_launch_or
     h.close().await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn blocked_subagent_requests_record_the_reason_and_never_create_a_child() {
     let h = Harness::limited(
         TitleMode::Local,
@@ -1630,11 +1766,11 @@ async fn blocked_subagent_requests_record_the_reason_and_never_create_a_child() 
             .collect::<Vec<_>>(),
         vec![held]
     );
-    gate.notify_waiters();
+    gate.wake_all();
     h.close().await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn subagent_denial_invalid_variant_depth_and_ownership_reject_before_effect() {
     let h = Harness::new(TitleMode::Local, "{}").await;
     let initial = h.unblocked_events();
@@ -1717,7 +1853,7 @@ async fn subagent_denial_invalid_variant_depth_and_ownership_reject_before_effec
     h.close().await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn bounded_child_timeout_interrupts_once_and_records_one_failed_task() {
     let h = Harness::new(TitleMode::Local, "{}").await;
     h.server.hold();
@@ -1754,7 +1890,7 @@ async fn bounded_child_timeout_interrupts_once_and_records_one_failed_task() {
     h.close().await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn parent_send_reactivates_terminal_child_retries_idempotently_and_control_denial_is_zero_effect()
  {
     let h = Harness::new(TitleMode::Local, "{}").await;
@@ -1788,7 +1924,7 @@ async fn parent_send_reactivates_terminal_child_retries_idempotently_and_control
     h.close().await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn parent_switch_model_selects_the_child_model_without_waking_it_and_rejects_foreign_children()
  {
     let h = Harness::new(TitleMode::Local, "{}").await;
@@ -1868,7 +2004,7 @@ async fn parent_switch_model_selects_the_child_model_without_waking_it_and_rejec
     h.close().await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn child_reports_are_durable_parent_owned_and_autonomous_questions_admit_the_recommended_option()
  {
     let h = Harness::new(TitleMode::Local, "{}").await;
@@ -1991,7 +2127,7 @@ async fn child_reports_are_durable_parent_owned_and_autonomous_questions_admit_t
     h.close().await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn decision_registry_denial_has_no_provider_ledger_usage_or_durable_effect() {
     let h = Harness::new(TitleMode::Local, "{}").await;
     h.server.set(Reply::Text(answer().into()));
@@ -2004,7 +2140,7 @@ async fn decision_registry_denial_has_no_provider_ledger_usage_or_durable_effect
     h.close().await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn decision_real_model_returns_typed_confidence_no_tools_and_accounts_usage_and_cache_reporting()
  {
     let h = Harness::new(TitleMode::Local, "{}").await;
@@ -2050,7 +2186,7 @@ async fn decision_real_model_returns_typed_confidence_no_tools_and_accounts_usag
     h.close().await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn decision_refusal_remains_uncertainty_and_missing_usage_is_not_reported_as_zero() {
     let h = Harness::new(TitleMode::Local, "{}").await;
     h.server.set(Reply::NoUsage(refusal_answer().into()));
@@ -2066,7 +2202,7 @@ async fn decision_refusal_remains_uncertainty_and_missing_usage_is_not_reported_
     h.close().await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn decision_invalid_output_provider_failure_unsettled_and_tool_injection_fail_closed_with_bounded_recovery()
  {
     for reply in [
@@ -2093,7 +2229,7 @@ async fn decision_invalid_output_provider_failure_unsettled_and_tool_injection_f
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn decision_cancellation_is_explicit_closes_wait_and_still_records_attempt_without_retry() {
     let h = Harness::new(TitleMode::Local, "{}").await;
     h.server.set(Reply::Text(answer().into()));
@@ -2101,7 +2237,7 @@ async fn decision_cancellation_is_explicit_closes_wait_and_still_records_attempt
     let context = h.context();
     let cancellation = context.cancellation.clone();
     let registry = h.registry.clone();
-    let task = tokio::spawn(async move {
+    let task = ycoding_core::exec::spawn(async move {
         registry
             .materialize(&[])
             .invoke("decision", parse_json(request()).unwrap(), context)
@@ -2116,7 +2252,7 @@ async fn decision_cancellation_is_explicit_closes_wait_and_still_records_attempt
     h.close().await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn decision_invalid_request_errors_are_corrective_and_never_echo_evidence() {
     let h = Harness::new(TitleMode::Local, "{}").await;
     for (question, path) in [
@@ -2224,7 +2360,7 @@ fn judgment_request_bounds_typed_choices_and_strict_json_answers() {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn title_local_off_sole_user_child_exclusion_and_idempotence_have_no_provider_calls() {
     for mode in [TitleMode::Local, TitleMode::Off] {
         let h = Harness::new(mode, "{}").await;
@@ -2282,7 +2418,7 @@ async fn title_local_off_sole_user_child_exclusion_and_idempotence_have_no_provi
     h.close().await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn title_model_uses_helper_accounting_and_failure_renames_to_local_title() {
     for reply in [
         Reply::Text("  Generated Title\nIgnored line".into()),
@@ -2317,7 +2453,7 @@ async fn title_model_uses_helper_accounting_and_failure_renames_to_local_title()
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn title_missing_telemetry_records_zero_usage_but_no_reported_cost_or_cache_hit() {
     let h = Harness::new(TitleMode::Model, "{}").await;
     h.server.set(Reply::NoUsage("Generated Title".into()));
@@ -2378,7 +2514,7 @@ fn image_fallback_block_preserves_toon_verbatim_and_failure_preserves_metadata()
     assert!(failure.contains("Bytes: 3"));
 }
 
-#[tokio::test]
+#[compio::test]
 async fn image_analyzer_real_vision_requests_memoize_success_only_and_enforce_limits() {
     let h = Harness::new(
         TitleMode::Local,
@@ -2453,7 +2589,7 @@ async fn image_analyzer_real_vision_requests_memoize_success_only_and_enforce_li
     h.close().await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn unconfigured_text_only_image_fallback_is_explicit_and_multimodal_models_keep_media() {
     let h = Harness::new(TitleMode::Local, "{}").await;
     let input = image();
@@ -2491,7 +2627,7 @@ async fn unconfigured_text_only_image_fallback_is_explicit_and_multimodal_models
     h.close().await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn transient_generate_uses_fresh_durable_context_and_never_mutates_session_or_ledger() {
     let h = Harness::new(TitleMode::Local, "{}").await;
     h.prompt("Existing durable context", "first").await;
@@ -2521,7 +2657,7 @@ async fn transient_generate_uses_fresh_durable_context_and_never_mutates_session
     h.close().await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn transient_generation_blocks_initial_unavailable_instructions_without_provider_or_durable_effect()
  {
     let h = Harness::new(TitleMode::Local, "{}").await;
@@ -2554,7 +2690,7 @@ async fn transient_generation_blocks_initial_unavailable_instructions_without_pr
     h.close().await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn pre_cancelled_session_tools_perform_no_service_effects() {
     let h = Harness::new(TitleMode::Local, "{}").await;
     let before = h.events();
@@ -2593,7 +2729,7 @@ async fn pre_cancelled_session_tools_perform_no_service_effects() {
     h.close().await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn usage_recorded_projects_helper_totals_and_step_totals_exactly_once_without_message_or_timestamp_change()
  {
     let h = Harness::new(TitleMode::Local, "{}").await;
@@ -2633,7 +2769,7 @@ async fn usage_recorded_projects_helper_totals_and_step_totals_exactly_once_with
     h.close().await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn title_child_exclusion_unavailable_helper_and_model_length_bound_match_ts() {
     let h = Harness::new(TitleMode::Model, "{}").await;
     h.prompt("A local title", "first").await;
@@ -2767,7 +2903,7 @@ fn judgment_accepts_exact_question_and_choice_bounds_and_rejects_excess() {
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn decision_backend_score_and_boolean_predicate_support_explicit_refusal_and_zero_confidence()
 {
     let h = Harness::new(TitleMode::Local, "{}").await;
@@ -2786,7 +2922,7 @@ async fn decision_backend_score_and_boolean_predicate_support_explicit_refusal_a
     h.close().await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn decision_input_byte_limit_prevents_request_and_output_byte_limit_still_accounts_attempt() {
     let h = Harness::new(TitleMode::Local, "{}").await;
     let JsonValue::Object(mut input) = parse_json(request()).unwrap() else {
@@ -2814,7 +2950,7 @@ async fn decision_input_byte_limit_prevents_request_and_output_byte_limit_still_
     h.close().await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn transient_generation_cancels_provider_without_recording_or_promoting_input() {
     let h = Harness::new(TitleMode::Local, "{}").await;
     h.prompt("Durable context", "first").await;
@@ -2824,7 +2960,10 @@ async fn transient_generation_cancels_provider_without_recording_or_promoting_in
     let id = h.context().session_id;
     let cancellation = Cancellation::default();
     let token = cancellation.clone();
-    let task = tokio::spawn(async move { generate.generate(&id, "Private".into(), &token).await });
+    let task =
+        ycoding_core::exec::spawn(
+            async move { generate.generate(&id, "Private".into(), &token).await },
+        );
     h.server.entered().await;
     cancellation.cancel();
     assert!(matches!(
@@ -2836,7 +2975,7 @@ async fn transient_generation_cancels_provider_without_recording_or_promoting_in
     h.close().await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn compaction_advisor_rearms_normal_pressure_skips_helpers_and_retries_failed_rising_edges() {
     let h = Harness::new(TitleMode::Local, "{}").await;
     let advisor = Advisor::new(
@@ -2912,7 +3051,7 @@ async fn compaction_advisor_rearms_normal_pressure_skips_helpers_and_retries_fai
     h.close().await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn compaction_advisor_rising_edge_admits_one_real_durable_job_without_a_model_tool() {
     let h = Harness::new(TitleMode::Local, "{}").await;
     h.prompt("First boundary", "first").await;
@@ -3063,7 +3202,7 @@ async fn compaction_advisor_rising_edge_admits_one_real_durable_job_without_a_mo
     h.close().await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn compaction_advisor_uses_observed_input_tokens_and_reset_failed_unlatches_retry() {
     let h = Harness::new(TitleMode::Local, "{}").await;
     h.prompt("First boundary", "first").await;
@@ -3340,7 +3479,7 @@ async fn compaction_advisor_uses_observed_input_tokens_and_reset_failed_unlatche
     h.close().await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn transient_generation_with_a_tampered_attachment_degrades_to_metadata_without_durable_mutation()
  {
     let h = Harness::new(TitleMode::Local, "{}").await;
@@ -3407,7 +3546,7 @@ async fn transient_generation_with_a_tampered_attachment_degrades_to_metadata_wi
     h.close().await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn image_and_transient_generation_are_explicitly_cancellable_without_a_retry() {
     let h = Harness::new(
         TitleMode::Local,
@@ -3419,8 +3558,9 @@ async fn image_and_transient_generation_are_explicitly_cancellable_without_a_ret
     let info = h.store.get(&h.context().session_id).unwrap().unwrap();
     let cancellation = Cancellation::default();
     let token = cancellation.clone();
-    let task =
-        tokio::spawn(async move { service.analyze(&[image()], Some(&info), None, &token).await });
+    let task = ycoding_core::exec::spawn(async move {
+        service.analyze(&[image()], Some(&info), None, &token).await
+    });
     h.server.entered().await;
     cancellation.cancel();
     assert!(within(task).await.unwrap().is_err());
@@ -3444,7 +3584,7 @@ impl ycoding_core::session::execution::Locations for GlobalLocations {
         Ok(Arc::new(self.local.clone()))
     }
 }
-#[tokio::test]
+#[compio::test]
 async fn task_complete_real_registry_runner_and_execution_publish_one_receipt_after_final_text_settles()
  {
     let h = Harness::new(TitleMode::Local, "{}").await;
@@ -3568,7 +3708,7 @@ fn guarded(
     })
 }
 
-#[tokio::test]
+#[compio::test]
 async fn subagent_custom_guardrail_deny_and_capacity_rejection_produce_no_child_job_activation_or_model_effect()
  {
     for (decision, capacity) in [
@@ -3608,13 +3748,13 @@ async fn subagent_custom_guardrail_deny_and_capacity_rejection_produce_no_child_
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn cancelled_subagent_guardrail_review_releases_review_without_admitting_a_child() {
     let h = Harness::new(TitleMode::Local, "{}").await;
     let autonomy = autonomy::Service::new(h.fixture.authority.store.client());
     modes::guardrails(&autonomy, &h.context().session_id, modes::auto(false)).await;
     let before = h.events();
-    let asked = Arc::new(Notify::new());
+    let asked = Arc::new(WaitQueue::new());
     let signal = asked.clone();
     let original = h.fixture.authority.publisher();
     let policy = guarded(
@@ -3625,7 +3765,7 @@ async fn cancelled_subagent_guardrail_review_releases_review_without_admitting_a
             let wake = event.type_ == "guardrail.asked";
             let result = original(event);
             if wake {
-                signal.notify_one();
+                signal.wake();
             }
             result
         }),
@@ -3640,7 +3780,7 @@ async fn cancelled_subagent_guardrail_review_releases_review_without_admitting_a
     let context = h.context();
     let cancellation = context.cancellation.clone();
     let registry = h.registry.clone();
-    let task = tokio::spawn(async move {
+    let task = ycoding_core::exec::spawn(async move {
         registry
             .materialize(&[])
             .invoke(
@@ -3651,7 +3791,7 @@ async fn cancelled_subagent_guardrail_review_releases_review_without_admitting_a
             )
             .await
     });
-    within(asked.notified()).await;
+    let _ = within(asked.wait()).await;
     let pending = policy
         .guardrails
         .for_session(&h.context().session_id)
@@ -3687,7 +3827,7 @@ async fn cancelled_subagent_guardrail_review_releases_review_without_admitting_a
     h.close().await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn subagent_strict_model_input_rejects_unknown_properties_before_effect() {
     let h = Harness::new(TitleMode::Local, "{}").await;
     assert!(h.call("subagent", r#"{"agent":"explore","description":"Review","prompt":"Review","model":{"providerID":"openai","id":"gpt-reasoning","unknown":"do-not-echo"}}"#).await.output.is_none());
@@ -3702,10 +3842,10 @@ async fn subagent_strict_model_input_rejects_unknown_properties_before_effect() 
     h.close().await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn cancelled_subagent_durable_admission_settles_before_cancelling_the_child() {
     let h = Harness::new(TitleMode::Local, "{}").await;
-    let entered = Arc::new(Notify::new());
+    let entered = Arc::new(WaitQueue::new());
     let signal = entered.clone();
     let (release, released) = std::sync::mpsc::channel();
     let released = Mutex::new(Some(released));
@@ -3723,12 +3863,12 @@ async fn cancelled_subagent_durable_admission_settles_before_cancelling_the_chil
                 let released = released.lock().unwrap().take().unwrap();
                 let receipt = client
                     .submit(move |_| {
-                        signal.notify_one();
+                        signal.wake();
                         released.recv().unwrap();
                         Ok(())
                     })
                     .unwrap();
-                *blocked.lock().unwrap() = Some(tokio::spawn(receipt));
+                *blocked.lock().unwrap() = Some(ycoding_core::exec::spawn(receipt));
             }
             original(event)
         }),
@@ -3746,16 +3886,16 @@ async fn cancelled_subagent_durable_admission_settles_before_cancelling_the_chil
         orchestration::Launch::new(&context.session_id, &context.source, &context.invocation_id)
             .child_id;
     let materialized = h.registry.materialize(&[]);
-    let (result, ()) = tokio::join!(
+    let (result, ()) = futures_util::join!(
         materialized.invoke(
             "subagent",
             parse_json(r#"{"agent":"explore","description":"Review","prompt":"Review"}"#).unwrap(),
             context
         ),
         async {
-            within(entered.notified()).await;
+            let _ = within(entered.wait()).await;
             cancellation.cancel();
-            tokio::task::yield_now().await;
+            ycoding_core::exec::yield_now().await;
             release.send(()).unwrap();
         },
     );
@@ -3783,7 +3923,7 @@ async fn cancelled_subagent_durable_admission_settles_before_cancelling_the_chil
     h.close().await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn helper_model_resolution_cancels_decision_title_image_and_generate_before_provider_effects()
 {
     for kind in ["decision", "title", "image", "generate"] {
@@ -3893,7 +4033,7 @@ async fn helper_model_resolution_cancels_decision_title_image_and_generate_befor
                 }
             }
         };
-        let ((), ()) = tokio::join!(generation, async {
+        let ((), ()) = futures_util::join!(generation, async {
             h.server.entered().await;
             cancellation.cancel();
         });
@@ -3928,7 +4068,7 @@ async fn helper_model_resolution_cancels_decision_title_image_and_generate_befor
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn concurrent_decision_requests_account_each_physical_attempt_with_distinct_ordered_ledger_ordinals()
  {
     let h = Harness::new(TitleMode::Local, "{}").await;
@@ -3940,14 +4080,14 @@ async fn concurrent_decision_requests_account_each_physical_attempt_with_distinc
         set_call(&mut context, call_id);
         within(registry.invoke("decision", parse_json(request()).unwrap(), context))
     };
-    let (first, second, ()) = tokio::join!(
+    let (first, second, ()) = futures_util::join!(
         async { call("call_first").await.unwrap() },
         async { call("call_second").await.unwrap() },
         async {
             while h.server.seen.lock().unwrap().len() < 2 {
                 h.server.entered().await;
             }
-            gate.notify_waiters();
+            gate.wake_all();
         }
     );
     assert!(first.output.is_some());
@@ -3976,7 +4116,7 @@ async fn concurrent_decision_requests_account_each_physical_attempt_with_distinc
     h.close().await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn helper_stream_keeps_catalog_priced_zero_separate_from_unreported_price() {
     let h = Harness::new(TitleMode::Local, "{}").await;
     h.server.set(Reply::Text(answer().into()));
@@ -4033,7 +4173,7 @@ async fn helper_stream_keeps_catalog_priced_zero_separate_from_unreported_price(
     h.close().await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn history_image_lowering_uses_verified_attachments_and_deduplicated_unexecuted_completed_tool_images()
  {
     let h = Harness::new(TitleMode::Local, "{}").await;
@@ -4124,7 +4264,7 @@ async fn history_image_lowering_uses_verified_attachments_and_deduplicated_unexe
     h.close().await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn transient_generation_reads_session_instruction_entries_fresh_and_fences_the_location_without_mutation()
  {
     let h = Harness::new(TitleMode::Local, "{}").await;
@@ -4206,7 +4346,7 @@ async fn w40_decide(
     anchor
 }
 
-#[tokio::test]
+#[compio::test]
 async fn w40_a_nested_decision_inherits_the_in_flight_request_anchor_not_the_current_prompt() {
     use ycoding_core::session::usage_attribution::Attribution;
     let ambient = ycoding_schema::usage_anchor::Ref::decode(
@@ -4219,13 +4359,13 @@ async fn w40_a_nested_decision_inherits_the_in_flight_request_anchor_not_the_cur
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn w40_a_nested_decision_preserves_a_resolved_none_ambient_despite_a_current_prompt() {
     use ycoding_core::session::usage_attribution::Attribution;
     assert_eq!(w40_decide(Attribution::Unanchored).await, None);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn w40_a_decision_without_an_ambient_anchor_takes_the_current_prompt() {
     use ycoding_core::session::usage_attribution::Attribution;
     assert_eq!(
@@ -4242,7 +4382,7 @@ fn graded_route_answer() -> String {
     r#"{"decisions":{"version":1,"answers":[{"name":"route","type":"choice","answer":null,"choice":null,"score":null,"confidence":0,"grades":[{"choice":"keep-current","confidence":0.2,"evidence":"No mutation planned"},{"choice":"review","confidence":0.8,"evidence":"Read only"}]}]}}"#.into()
 }
 
-#[tokio::test]
+#[compio::test]
 async fn decision_graded_choice_returns_grades_without_a_pick_from_one_helper_call_with_usage_accounting()
  {
     let h = Harness::new(TitleMode::Local, "{}").await;
@@ -4283,7 +4423,7 @@ async fn decision_graded_choice_returns_grades_without_a_pick_from_one_helper_ca
     h.close().await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn decision_graded_choice_with_a_pick_or_missing_grades_fails_closed_after_bounded_provider_attempts()
  {
     for reply in [
@@ -4303,7 +4443,7 @@ async fn decision_graded_choice_with_a_pick_or_missing_grades_fails_closed_after
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn decision_graded_refusal_remains_uncertainty() {
     let h = Harness::new(TitleMode::Local, "{}").await;
     h.server.set(Reply::Text(refusal_answer().into()));
@@ -4313,7 +4453,7 @@ async fn decision_graded_refusal_remains_uncertainty() {
     h.close().await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_required_question_waits_for_its_answer_without_a_deadline() {
     let h = Harness::new(TitleMode::Local, "{}").await;
     let forms = Forms::new(
@@ -4328,7 +4468,7 @@ async fn a_required_question_waits_for_its_answer_without_a_deadline() {
         .registry
         .register(vec![("question".into(), tool)], Options::direct())
         .unwrap();
-    let (result, ()) = tokio::join!(
+    let (result, ()) = futures_util::join!(
         h.call(
             "question",
             r#"{"questions":[{"header":"Review","question":"Approve?","options":[]}]}"#,
@@ -4338,7 +4478,7 @@ async fn a_required_question_waits_for_its_answer_without_a_deadline() {
                 if let Some(pending) = forms.list(None).into_iter().next() {
                     break pending;
                 }
-                tokio::task::yield_now().await;
+                ycoding_core::exec::yield_now().await;
             };
             forms
                 .reply(

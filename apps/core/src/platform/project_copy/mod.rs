@@ -23,7 +23,7 @@ pub struct Copies {
     git: Arc<Service>,
     store: Client,
     publisher: Publisher,
-    mutation: tokio::sync::Mutex<()>,
+    mutation: maitake_sync::Mutex<()>,
     retire: Option<Retirement>,
 }
 
@@ -42,7 +42,7 @@ impl Copies {
             git,
             store,
             publisher,
-            mutation: tokio::sync::Mutex::new(()),
+            mutation: maitake_sync::Mutex::new(()),
             retire: None,
         })
     }
@@ -123,7 +123,7 @@ impl Copies {
             .unwrap_or_else(|| super::identifier("copy"))
             .map_err(|cause| error("create", &parent, cause.to_string()))?;
         let git = self.git.clone();
-        let directory = tokio::task::spawn_blocking(move || {
+        let directory = crate::exec::spawn_blocking(move || {
             fs::create_dir_all(&parent)
                 .map_err(|cause| error("create", &parent, cause.to_string()))?;
             let repository = git.discover(&source)?.ok_or_else(|| {
@@ -246,7 +246,7 @@ impl Copies {
         }
         let git = self.git.clone();
         let target = directory.clone();
-        tokio::task::spawn_blocking(move || remove(&git, &target, force))
+        crate::exec::spawn_blocking(move || remove(&git, &target, force))
             .await
             .map_err(|cause| error("remove", &directory, cause.to_string()))??;
         if let Some(retire) = &self.retire {
@@ -284,7 +284,7 @@ impl Copies {
             }
             let git = self.git.clone();
             let source = path.clone();
-            let entries = tokio::task::spawn_blocking(move || {
+            let entries = crate::exec::spawn_blocking(move || {
                 if git.discover(&source)?.is_none() {
                     return Ok(Vec::new());
                 }

@@ -12,7 +12,7 @@ use support::{Fixture, Memory, Options, Reply, drain, field, predictions, text};
 const DRAFT: &str = "Fix the build, keep the public API, and verify with the focused tests.";
 
 async fn within<T>(future: impl std::future::Future<Output = T>) -> T {
-    tokio::time::timeout(Duration::from_secs(30), future)
+    ycoding_core::exec::timeout(Duration::from_secs(30), future)
         .await
         .expect("operation did not finish within 30 seconds")
 }
@@ -35,7 +35,7 @@ fn steer() -> Input {
     input(Mode::Steer, "Cover the regression", vec![])
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn returns_generated_text_for_an_idle_session_and_records_prompt_usage_without_a_transcript_entry()
  {
     within(async {
@@ -68,7 +68,7 @@ async fn returns_generated_text_for_an_idle_session_and_records_prompt_usage_wit
     .await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn generates_for_a_running_child_session_with_an_active_goal_pending_input_and_an_unfinished_reply()
  {
     within(async {
@@ -111,7 +111,7 @@ async fn generates_for_a_running_child_session_with_an_active_goal_pending_input
     .await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn omits_absent_recent_parts_and_bounds_recent_text() {
     within(async {
         let empty = ready(Options {
@@ -158,7 +158,7 @@ async fn omits_absent_recent_parts_and_bounds_recent_text() {
     .await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn memory_is_searched_only_for_selected_scopes_and_ask_counts_as_consent() {
     within(async {
         let f = ready(Options::default()).await;
@@ -226,7 +226,7 @@ async fn memory_is_searched_only_for_selected_scopes_and_ask_counts_as_consent()
     .await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn a_missing_or_foreign_session_blank_intent_and_rejected_output_return_unavailable() {
     within(async {
         let f = ready(Options::default()).await;
@@ -262,7 +262,7 @@ async fn a_missing_or_foreign_session_blank_intent_and_rejected_output_return_un
     .await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn a_rejected_request_and_a_non_stop_finish_return_unavailable() {
     within(async {
         let f = Fixture::new(Options::default()).await;
@@ -275,7 +275,7 @@ async fn a_rejected_request_and_a_non_stop_finish_return_unavailable() {
     .await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn strips_one_wrapping_fence_and_keeps_a_multiline_draft() {
     within(async {
         let f = Fixture::new(Options::default()).await;
@@ -290,18 +290,18 @@ async fn strips_one_wrapping_fence_and_keeps_a_multiline_draft() {
     .await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn a_second_request_cancels_the_first_and_the_first_returns_unavailable() {
     within(async {
         let f = ready(Options::default()).await;
         let gate = f.provider.hold();
         let service = f.prompts();
-        let first = tokio::spawn({
+        let first = ycoding_core::exec::spawn({
             let (service, id) = (service.clone(), f.id.clone());
             async move { service.request(&id, steer()).await }
         });
         f.provider.started().await;
-        let second = tokio::spawn({
+        let second = ycoding_core::exec::spawn({
             let (service, id) = (service.clone(), f.id.clone());
             async move {
                 service
@@ -311,7 +311,7 @@ async fn a_second_request_cancels_the_first_and_the_first_returns_unavailable() 
         });
         assert_eq!(first.await.unwrap(), None);
         f.provider.started().await;
-        gate.notify_one();
+        gate.wake();
         assert_eq!(second.await.unwrap().as_deref(), Some(DRAFT));
         assert_eq!(f.provider.seen().len(), 2);
         f.provider.closed(1).await;
@@ -319,12 +319,12 @@ async fn a_second_request_cancels_the_first_and_the_first_returns_unavailable() 
     .await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn admission_and_execution_start_do_not_cancel_while_move_delete_and_archive_do() {
     within(async {
         let held = ready(Options::default()).await;
         let gate = held.provider.hold();
-        let running = tokio::spawn({
+        let running = ycoding_core::exec::spawn({
             let (service, id) = (held.prompts(), held.id.clone());
             async move { service.request(&id, steer()).await }
         });
@@ -332,7 +332,7 @@ async fn admission_and_execution_start_do_not_cancel_while_move_delete_and_archi
         held.admit("New instruction").await;
         held.publish("session.execution.started.1", r#"{"sessionID":"ses_one"}"#)
             .await;
-        gate.notify_one();
+        gate.wake();
         assert_eq!(running.await.unwrap().as_deref(), Some(DRAFT));
 
         for (kind, data) in [
@@ -345,7 +345,7 @@ async fn admission_and_execution_start_do_not_cancel_while_move_delete_and_archi
         ] {
             let f = ready(Options::default()).await;
             f.provider.hold();
-            let running = tokio::spawn({
+            let running = ycoding_core::exec::spawn({
                 let (service, id) = (f.prompts(), f.id.clone());
                 async move { service.request(&id, steer()).await }
             });
@@ -358,7 +358,7 @@ async fn admission_and_execution_start_do_not_cancel_while_move_delete_and_archi
     .await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn unavailable_memory_and_a_repository_outside_git_degrade_without_failing_the_draft() {
     within(async {
         let failed = ready(Options {
@@ -462,7 +462,7 @@ fn helper_output_filter_unwraps_one_fence_or_quote_pair_and_rejects_unsafe_text(
     }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn an_unresolvable_helper_model_answers_unavailable_before_any_memory_access() {
     within(async {
         let f = ready(Options {

@@ -17,7 +17,7 @@ fn write_skill(directory: &Path, id: &str) {
     .unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn manual_activation_keeps_the_file_discoverable_but_out_of_implicit_guidance() {
     let root = std::env::temp_dir().join(format!("ycoding-activation-{}", std::process::id()));
     fs::create_dir(&root).unwrap();
@@ -56,7 +56,7 @@ async fn manual_activation_keeps_the_file_discoverable_but_out_of_implicit_guida
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn skill_scope_follows_project_then_global_root_containment_of_the_skill_location() {
     let base = std::env::temp_dir().join(format!("ycoding-skill-scope-{}", std::process::id()));
     let _ = fs::remove_dir_all(&base);

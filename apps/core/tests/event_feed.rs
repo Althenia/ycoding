@@ -142,7 +142,7 @@ fn event_source_retains_one_feed_and_location_and_rejects_reassignment() {
     assert!(event.session.is_none());
 }
 
-#[tokio::test]
+#[compio::test]
 async fn committed_events_arrive_after_commit_in_commit_order_across_sessions() {
     let store = support::store();
     let sessions = Service::new(store.client());
@@ -173,7 +173,7 @@ async fn committed_events_arrive_after_commit_in_commit_order_across_sessions() 
     assert_eq!(feed.watermark(), 3);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn an_event_is_visible_in_the_store_before_the_feed_announces_it() {
     let store = support::store();
     let sessions = Service::new(store.client());
@@ -682,7 +682,7 @@ fn durable_resume_reports_pruned_sequence_and_invalid_page() {
     ));
 }
 
-#[tokio::test]
+#[compio::test]
 async fn durable_resume_skips_fork_reserved_sequences_without_hiding_pruned_events() {
     let store = support::store();
     let client = store.client();
@@ -882,7 +882,7 @@ fn the_wake_callback_fires_once_per_matching_event_and_on_overflow() {
     assert_eq!(subscriber.next().unwrap_err(), Overflow { capacity: 1 });
 }
 
-#[tokio::test]
+#[compio::test]
 async fn commits_keep_working_after_the_feed_is_dropped() {
     let store = support::store();
     let sessions = Service::new(store.client());

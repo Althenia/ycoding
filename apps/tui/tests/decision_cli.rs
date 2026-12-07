@@ -12,6 +12,13 @@ fn decision_list_rejects_unknown_options() {
     assert!(!error.contains("[directory]"), "{error}");
 }
 
+use compio::{
+    BufResult,
+    io::{AsyncBufRead, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader},
+    net::TcpListener,
+    time::timeout,
+};
+use futures_util::{FutureExt as _, select, select_biased};
 use prost::Message;
 use serde_json::{Value, json};
 use std::{
@@ -19,11 +26,6 @@ use std::{
     collections::{BTreeSet, HashMap},
     process::Stdio,
     time::Duration,
-};
-use tokio::{
-    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
-    net::TcpListener,
-    time::timeout,
 };
 use ycoding_moq::{Incoming, Listener};
 use ycoding_protocol::{
@@ -671,22 +673,29 @@ async fn run(
     let document = json!({"healthy":true,"version":option_env!("YCODING_VERSION").unwrap_or(env!("CARGO_PKG_VERSION")),"pid":1,"sourceEpoch":SOURCE,"moq":{"port":listener.port(),"certificateSha256":listener.certificate_sha256()}}).to_string();
     let health_server = async {
         let (mut stream, _) = health.accept().await.unwrap();
-        let mut buffer = [0; 4096];
-        let count = stream.read(&mut buffer).await.unwrap();
+        let BufResult(res, buffer) = stream.read(Vec::with_capacity(4096)).await;
+        let count = res.unwrap();
         assert!(String::from_utf8_lossy(&buffer[..count]).starts_with("GET /api/health "));
-        stream.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{document}",document.len()).as_bytes()).await.unwrap();
+        stream
+            .write_all(format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{document}",
+                document.len()
+            ))
+            .await
+            .0
+            .unwrap();
     };
     #[cfg(unix)]
-    let pending_seen = tokio::sync::Notify::new();
+    let pending_seen = maitake_sync::WaitQueue::new();
     #[cfg(unix)]
-    let snapshot_ready = tokio::sync::Notify::new();
+    let snapshot_ready = maitake_sync::WaitQueue::new();
     #[cfg(unix)]
-    let live_form_transition = tokio::sync::Notify::new();
+    let live_form_transition = maitake_sync::WaitQueue::new();
     let requests = RefCell::new(Vec::new());
     let peer = async {
         let incoming = listener.accept().await.unwrap();
         let mut socket = incoming.accept(limits::CLIENT_FRAME_BYTES).await.unwrap();
-        let mut track_requests = socket.take_track_requests();
+        let track_requests = socket.take_track_requests();
         let tracks = socket.mapping() == ycoding_moq::Mapping::Tracks;
         let connection = Connection::new(
             Config {
@@ -728,13 +737,16 @@ async fn run(
         let mut form_open = false;
         loop {
             #[cfg(unix)]
-            let incoming = tokio::select! {
-                Some(track_req) = async {
-                    match track_requests.as_mut() {
-                        Some(rx) => rx.recv().await,
+            let incoming = select! {
+                track_req = async {
+                    match track_requests.as_ref() {
+                        Some(rx) => match rx.recv().await {
+                            Ok(req) => req,
+                            Err(_) => std::future::pending().await,
+                        },
                         None => std::future::pending().await,
                     }
-                } => {
+                }.fuse() => {
                     let name = track_req.track().to_owned();
                     let publisher = track_req.accept(1);
                     requests
@@ -743,7 +755,13 @@ async fn run(
                     peer.register_track(name, publisher);
                     continue;
                 }
-                _ = live_form_transition.notified(), if fixture.live_session_form => {
+                _ = async {
+                    if fixture.live_session_form {
+                        let _ = live_form_transition.wait().await;
+                    } else {
+                        std::future::pending::<()>().await;
+                    }
+                }.fuse() => {
                     form_open = !form_open;
                     let entry = if form_open {
                         json!({"id":"evt_live_form","created":4000,"sourceEpoch":SOURCE,
@@ -755,17 +773,26 @@ async fn run(
                     peer.public_event(&entry);
                     continue;
                 }
-                _ = pending_seen.notified(), if fixture.saved_session => return,
-                incoming = peer.socket.recv() => incoming,
+                _ = async {
+                    if fixture.saved_session {
+                        let _ = pending_seen.wait().await;
+                    } else {
+                        std::future::pending::<()>().await;
+                    }
+                }.fuse() => return,
+                incoming = peer.socket.recv().fuse() => incoming,
             };
             #[cfg(not(unix))]
-            let incoming = tokio::select! {
-                Some(track_req) = async {
-                    match track_requests.as_mut() {
-                        Some(rx) => rx.recv().await,
+            let incoming = select! {
+                track_req = async {
+                    match track_requests.as_ref() {
+                        Some(rx) => match rx.recv().await {
+                            Ok(req) => req,
+                            Err(_) => std::future::pending().await,
+                        },
                         None => std::future::pending().await,
                     }
-                } => {
+                }.fuse() => {
                     let name = track_req.track().to_owned();
                     let publisher = track_req.accept(1);
                     requests
@@ -774,7 +801,7 @@ async fn run(
                     peer.register_track(name, publisher);
                     continue;
                 }
-                incoming = peer.socket.recv() => incoming,
+                incoming = peer.socket.recv().fuse() => incoming,
             };
             let Incoming::Frame(bytes) = incoming else {
                 break;
@@ -834,7 +861,7 @@ async fn run(
                     } else if let Some(answer) = fixture.handle(name, &value, &mut sends) {
                         #[cfg(unix)]
                         if fixture.review_form && name == "session.form.reply" {
-                            pending_seen.notified().await;
+                            pending_seen.wait().await.unwrap();
                         }
                         if fixture.saved_session && name == "session.snapshot" {
                             snapshots += 1;
@@ -844,7 +871,7 @@ async fn run(
                             }
                             #[cfg(unix)]
                             if !fixture.fail_saved_session {
-                                snapshot_ready.notified().await;
+                                snapshot_ready.wait().await.unwrap();
                             }
                         }
                         peer.reply(&request, operation, answer);
@@ -884,24 +911,56 @@ async fn run(
         if fixture.review_form {
             return review_terminal::interact(address, &pending_seen).await;
         }
-        let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_ycoding-tui"))
+        let mut command = compio::process::Command::new(env!("CARGO_BIN_EXE_ycoding-tui"));
+        command
             .env_remove("YCODING_PASSWORD")
             .arg(format!("--server=http://{address}"))
             .arg("decision")
             .args(args)
-            .kill_on_drop(true)
             .stdout(Stdio::piped())
+            .unwrap()
             .stderr(Stdio::piped())
-            .spawn()
             .unwrap();
+        let mut child = command.spawn().unwrap();
+        struct KillOnDrop(Option<u32>);
+        impl Drop for KillOnDrop {
+            fn drop(&mut self) {
+                if let Some(pid) = self.0.take() {
+                    #[cfg(unix)]
+                    unsafe {
+                        libc::kill(pid as libc::pid_t, libc::SIGKILL);
+                    }
+                    #[cfg(not(unix))]
+                    let _ = pid;
+                }
+            }
+        }
+        let mut guard = KillOnDrop(Some(child.id()));
         if !cancel_on_delivery && !fixture.follow_live {
-            return child.wait_with_output().await.unwrap();
+            let result = child.wait_with_output().await.unwrap();
+            guard.0 = None;
+            return result;
         }
         let mut stdout = BufReader::new(child.stdout.take().unwrap());
         let mut bytes = Vec::new();
         loop {
             let mut line = Vec::new();
-            if stdout.read_until(b'\n', &mut line).await.unwrap() == 0 {
+            loop {
+                let available = stdout.fill_buf().await.unwrap();
+                if available.is_empty() {
+                    break;
+                }
+                let (done, used) = match available.iter().position(|&b| b == b'\n') {
+                    Some(pos) => (true, pos + 1),
+                    None => (false, available.len()),
+                };
+                line.extend_from_slice(&available[..used]);
+                stdout.consume(used);
+                if done {
+                    break;
+                }
+            }
+            if line.is_empty() {
                 break;
             }
             bytes.extend(&line);
@@ -909,30 +968,34 @@ async fn run(
                 value["kind"] == "delivery" && value["outcome"] == "delivered"
                     || fixture.follow_live && value["kind"] == "heartbeat"
             }) {
-                assert_eq!(
-                    unsafe { libc::kill(child.id().unwrap() as i32, libc::SIGINT) },
-                    0
-                );
+                #[cfg(unix)]
+                assert_eq!(unsafe { libc::kill(child.id() as i32, libc::SIGINT) }, 0);
+                #[cfg(not(unix))]
+                let _ = child.kill();
                 break;
             }
         }
-        stdout.read_to_end(&mut bytes).await.unwrap();
+        let BufResult(res, tail) = stdout.read_to_end(Vec::new()).await;
+        res.unwrap();
+        bytes.extend(tail);
         let mut result = child.wait_with_output().await.unwrap();
+        guard.0 = None;
         result.stdout = bytes;
         result
     };
     let workflow = async {
-        tokio::pin!(health_server, peer, command);
-        tokio::select! {
-            output = &mut command => output,
-            () = &mut health_server => tokio::select! {
-                biased;
-                () = &mut peer => command.await,
-                output = &mut command => output,
+        let mut health_server = Box::pin(health_server).fuse();
+        let mut peer = Box::pin(peer).fuse();
+        let mut command = Box::pin(command).fuse();
+        select! {
+            output = command => output,
+            () = health_server => select_biased! {
+                () = peer => command.await,
+                output = command => output,
             },
         }
     };
-    let output = timeout(Duration::from_secs(12), workflow)
+    let output = timeout(Duration::from_secs(12), Box::pin(workflow))
         .await
         .unwrap_or_else(|_| {
             panic!(
@@ -958,7 +1021,7 @@ fn output(result: &std::process::Output, exit: i32) -> Value {
     serde_json::from_slice(&result.stdout).unwrap()
 }
 
-#[tokio::test]
+#[compio::test]
 async fn decision_list_uses_typed_peer_for_json_and_exact_shell_text() {
     let (result, calls) = run(
         &["list", "--json"],
@@ -986,7 +1049,7 @@ async fn decision_list_uses_typed_peer_for_json_and_exact_shell_text() {
     assert!(text.contains("Reply [template]: ycoding api session.permission.reply --param sessionID=ses_root --param requestID=per_fixture --data '{\"reply\":\"a'\\''b\"}'\n    Replace the reply"));
 }
 
-#[tokio::test]
+#[compio::test]
 async fn decision_watch_correlates_retained_start_and_never_borrows_later_response() {
     for prune in [false, true] {
         let log = vec![
@@ -1048,7 +1111,7 @@ async fn decision_watch_correlates_retained_start_and_never_borrows_later_respon
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn decision_watch_family_replays_checkpoint_and_scopes_decisions() {
     let logs = || {
         HashMap::from([
@@ -1149,7 +1212,7 @@ async fn decision_watch_family_replays_checkpoint_and_scopes_decisions() {
     assert_eq!(output(&single, 2)["decisions"], json!([item(ROOT)]));
 }
 
-#[tokio::test]
+#[compio::test]
 async fn decision_watch_expiry_and_canonical_errors_leave_stdout_unambiguous() {
     let (timeout, _) = run(
         &["watch", ROOT, "--timeout", "1", "--json"],
@@ -1202,7 +1265,7 @@ async fn decision_watch_expiry_and_canonical_errors_leave_stdout_unambiguous() {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn decision_follow_persists_typed_dot_delivery_and_retains_rejected_batch() {
     let path = std::env::temp_dir()
         .canonicalize()
@@ -1315,7 +1378,7 @@ async fn decision_follow_persists_typed_dot_delivery_and_retains_rejected_batch(
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn decision_watch_timeout_anchor_replays_open_execution_to_settlement() {
     let mut retained = vec![
         event(ROOT, 1, "session.execution.started", json!({})),
@@ -1383,7 +1446,7 @@ async fn decision_watch_timeout_anchor_replays_open_execution_to_settlement() {
     assert_eq!(settled["execution"]["reason"], "user");
 }
 
-#[tokio::test]
+#[compio::test]
 async fn decision_watch_keeps_an_explicit_future_cursor() {
     let (result, calls) = run(
         &[
@@ -1422,7 +1485,7 @@ async fn decision_watch_keeps_an_explicit_future_cursor() {
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn decision_watch_rejects_a_checkpoint_ahead_of_retained_history() {
     let (result, calls) = run(
         &[
@@ -1450,7 +1513,7 @@ async fn decision_watch_rejects_a_checkpoint_ahead_of_retained_history() {
     assert!(!calls.iter().any(|(name, _)| name == "session.log"));
 }
 
-#[tokio::test]
+#[compio::test]
 async fn decision_follow_observes_typed_live_log_and_reply_before_cancellation() {
     let path = std::env::temp_dir().canonicalize().unwrap().join(format!(
         "ycoding-decision-observation-{}",

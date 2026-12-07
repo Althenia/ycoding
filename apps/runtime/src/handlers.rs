@@ -415,7 +415,7 @@ async fn session_snapshot(
         .source_epoch
         .clone();
     let mut limit = request.query.limit.unwrap_or(SNAPSHOT_WINDOW) as usize;
-    tokio::task::spawn_blocking(move || {
+    ycoding_core::exec::spawn_blocking(move || {
         loop {
             let snapshot = core
                 .sessions

@@ -1,18 +1,16 @@
 mod support;
 
+use maitake_sync::Mutex;
 use prost::{Message, Name};
 use std::time::{Duration, Instant};
 use support::*;
-use tokio::{
-    sync::Mutex,
-    time::{sleep, timeout},
-};
 use ycoding_core::event_feed::{Data, Ephemeral};
+use ycoding_core::exec::{sleep, timeout};
 use ycoding_core::ycoding_schema::parse_json;
 use ycoding_protocol::{connection::Budgets, v5};
 use ycoding_runtime::{LocalAuth, standard};
 
-static SERIAL: Mutex<()> = Mutex::const_new(());
+static SERIAL: Mutex<()> = Mutex::new(());
 
 async fn bounded<F: std::future::Future>(future: F) -> F::Output {
     timeout(Duration::from_secs(60), future)
@@ -132,7 +130,7 @@ async fn subscribers_settle_at(expected: usize) {
     }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn global_subscription_streams_committed_events_across_sessions_in_commit_order() {
     let _serial = SERIAL.lock().await;
     bounded(async {
@@ -185,7 +183,7 @@ async fn global_subscription_streams_committed_events_across_sessions_in_commit_
     .await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn session_subscription_receives_only_its_session() {
     let _serial = SERIAL.lock().await;
     bounded(async {
@@ -218,7 +216,7 @@ async fn session_subscription_receives_only_its_session() {
     .await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn unsupported_or_unknown_targets_are_rejected_before_a_subscription_exists() {
     let _serial = SERIAL.lock().await;
     bounded(async {
@@ -246,7 +244,7 @@ async fn unsupported_or_unknown_targets_are_rejected_before_a_subscription_exist
     .await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn unsubscribe_ends_the_stream_and_releases_the_feed_subscriber() {
     let _serial = SERIAL.lock().await;
     bounded(async {
@@ -287,7 +285,7 @@ async fn unsubscribe_ends_the_stream_and_releases_the_feed_subscriber() {
     .await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn disconnect_releases_the_feed_subscriber_and_a_reconnect_resumes_from_the_durable_cursor() {
     let _serial = SERIAL.lock().await;
     bounded(async {
@@ -359,7 +357,7 @@ async fn disconnect_releases_the_feed_subscriber_and_a_reconnect_resumes_from_th
     .await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn reconnect_reconciles_an_unacknowledged_prompt_by_its_durable_identity() {
     let _serial = SERIAL.lock().await;
     bounded(async {
@@ -475,7 +473,7 @@ async fn reconnect_reconciles_an_unacknowledged_prompt_by_its_durable_identity()
     .await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn log_follow_is_driven_by_the_feed_and_releases_it_on_disconnect() {
     let _serial = SERIAL.lock().await;
     bounded(async {
@@ -554,7 +552,7 @@ async fn waits(label: &str, client: &mut Client, mut done: impl FnMut(&Client) -
     }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn an_overflowing_subscription_ends_alone_and_resumes_from_the_durable_cursor() {
     const SESSION: &str = "ses_interrupt";
     const BEFORE_SIBLING: usize = 3_500;
@@ -720,7 +718,7 @@ async fn an_overflowing_subscription_ends_alone_and_resumes_from_the_durable_cur
     .await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 #[ignore = "loopback event.subscribe latency under concurrent subscription churn"]
 async fn delivery_during_concurrent_resubscription() {
     const SESSION: &str = "ses_interrupt";
@@ -807,7 +805,7 @@ async fn delivery_during_concurrent_resubscription() {
                 percentile(99)
             );
         };
-        tokio::join!(churn, receive);
+        futures_util::join!(churn, receive);
         drop((sibling, primary));
         subscribers_settle_at(baseline).await;
         server.shutdown().await.unwrap();
@@ -816,7 +814,7 @@ async fn delivery_during_concurrent_resubscription() {
 }
 
 #[cfg(target_os = "linux")]
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 #[ignore = "Linux idle connection driver context switches"]
 async fn idle_connection_wakeups() {
     fn driver_switches() -> (usize, u64) {
@@ -878,7 +876,7 @@ async fn idle_connection_wakeups() {
     .await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn replay_advances_across_pages_containing_only_internal_events() {
     use ycoding_core::ycoding_store::session::{self as journal, NewEvent};
     const SESSION: &str = "ses_filtered_pages";

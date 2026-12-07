@@ -1,6 +1,7 @@
-use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
-    net::TcpListener,
+use compio::{
+    BufResult,
+    io::{AsyncRead, AsyncWriteExt},
+    net::{TcpListener, TcpStream},
 };
 use ycoding_ai::{
     auth::{Auth, Credential},
@@ -10,11 +11,11 @@ use ycoding_ai::{
 };
 use ycoding_schema::{parse_json, stringify_json};
 
-async fn read_request(socket: &mut tokio::net::TcpStream) -> String {
+async fn read_request(socket: &mut TcpStream) -> String {
     let mut bytes = Vec::new();
-    let mut chunk = [0; 1024];
     loop {
-        let count = socket.read(&mut chunk).await.unwrap();
+        let BufResult(res, chunk) = socket.read(Vec::with_capacity(1024)).await;
+        let count = res.unwrap();
         assert_ne!(count, 0);
         bytes.extend_from_slice(&chunk[..count]);
         if let Some(end) = bytes.windows(4).position(|window| window == b"\r\n\r\n") {
@@ -34,7 +35,7 @@ async fn read_request(socket: &mut tokio::net::TcpStream) -> String {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn recorded_requests_and_responses_are_byte_exact_through_http() {
     for (tool, raw) in [
         (false, include_str!("fixtures/gemini-text.json")),
@@ -45,7 +46,7 @@ async fn recorded_requests_and_responses_are_byte_exact_through_http() {
         let body = fixture["response"]["body"].as_str().unwrap().to_owned();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
-        let server = tokio::spawn(async move {
+        let server = compio::runtime::spawn(async move {
             let (mut socket, _) = listener.accept().await.unwrap();
             let actual = read_request(&mut socket).await;
             assert!(actual.starts_with(
@@ -53,9 +54,13 @@ async fn recorded_requests_and_responses_are_byte_exact_through_http() {
             ));
             assert!(actual.contains("x-goog-api-key: fixture\r\n"));
             assert_eq!(actual.split_once("\r\n\r\n").unwrap().1, expected);
-            socket.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\n\r\n",body.len()).as_bytes()).await.unwrap();
+            socket
+                .write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\n\r\n", body.len()))
+                .await
+                .0
+                .unwrap();
             for chunk in body.as_bytes().chunks(7) {
-                socket.write_all(chunk).await.unwrap();
+                socket.write_all(chunk.to_vec()).await.0.unwrap();
             }
         });
         let route = google::route(google::Config {
@@ -126,7 +131,7 @@ async fn recorded_requests_and_responses_are_byte_exact_through_http() {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn google_http_errors_are_classified_without_credential_disclosure() {
     for (status, message, reason) in [
         (
@@ -152,11 +157,15 @@ async fn google_http_errors_are_classified_without_credential_disclosure() {
     ] {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
-        let server = tokio::spawn(async move {
+        let server = compio::runtime::spawn(async move {
             let (mut socket, _) = listener.accept().await.unwrap();
             read_request(&mut socket).await;
             let body = format!(r#"{{"error":{{"message":"{message} fixture-private-token"}}}}"#);
-            socket.write_all(format!("HTTP/1.1 {status} Error\r\nContent-Type: application/json\r\nContent-Length: {}\r\nRetry-After: 2\r\n\r\n{body}",body.len()).as_bytes()).await.unwrap();
+            socket
+                .write_all(format!("HTTP/1.1 {status} Error\r\nContent-Type: application/json\r\nContent-Length: {}\r\nRetry-After: 2\r\n\r\n{body}", body.len()))
+                .await
+                .0
+                .unwrap();
         });
         let route = google::route(google::Config {
             auth: Some(Auth::header(

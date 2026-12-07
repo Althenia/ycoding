@@ -485,7 +485,7 @@ fn claude_55_cache_minimum_distinguishes_511_from_512_tokens() {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn helper_request_does_not_pollute_step_default_invalidation() {
     use ycoding_core::session::{generation_meter::Outcome, provider_request};
     use ycoding_schema::{DomainDecode, JsonValue, ObjectEncoder, model};

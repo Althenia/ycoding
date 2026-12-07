@@ -1,8 +1,9 @@
-use std::time::Duration;
-use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
+use compio::{
+    BufResult,
+    io::{AsyncRead, AsyncWriteExt},
     net::TcpListener,
 };
+use std::time::Duration;
 use ycoding_ai::{
     auth::{Auth, Credential},
     cache::Policy,
@@ -118,17 +119,17 @@ fn openrouter_is_stateless_and_coordinates_cache_and_reasoning() {
     assert!(body.contains(r#""cache_control":{"type":"ephemeral","ttl":"1h"}"#));
 }
 
-#[tokio::test]
+#[compio::test]
 async fn compatible_usage_opt_out_preserves_observed_usage() {
     const TEXT: &str = "data: {\"choices\":[{\"delta\":{\"content\":\"answer\"},\"finish_reason\":\"stop\"}]}\n\ndata: {\"choices\":[],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":2,\"total_tokens\":12}}\n\ndata: [DONE]\n\n";
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
-    let task = tokio::spawn(async move {
+    let task = compio::runtime::spawn(async move {
         let (mut socket, _) = listener.accept().await.unwrap();
         let mut bytes = Vec::new();
-        let mut chunk = [0; 2048];
         let request = loop {
-            let count = socket.read(&mut chunk).await.unwrap();
+            let BufResult(res, chunk) = socket.read(Vec::with_capacity(2048)).await;
+            let count = res.unwrap();
             assert_ne!(count, 0);
             bytes.extend_from_slice(&chunk[..count]);
             if let Some(end) = bytes.windows(4).position(|window| window == b"\r\n\r\n") {
@@ -149,9 +150,9 @@ async fn compatible_usage_opt_out_preserves_observed_usage() {
             "HTTP/1.1 200 Fixture\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
             TEXT.len()
         );
-        socket.write_all(headers.as_bytes()).await.unwrap();
+        socket.write_all(headers).await.0.unwrap();
         for chunk in TEXT.as_bytes().chunks(7) {
-            socket.write_all(chunk).await.unwrap();
+            socket.write_all(chunk.to_vec()).await.0.unwrap();
         }
         request
     });
@@ -169,7 +170,7 @@ async fn compatible_usage_opt_out_preserves_observed_usage() {
     request.generation.max_tokens = Some(32.0);
     request.provider_options =
         Some(parse_json(r#"{"openai-compatible":{"includeUsage":false}}"#).unwrap());
-    let response = tokio::time::timeout(
+    let response = compio::time::timeout(
         Duration::from_secs(5),
         Executor::new(Executor::http_client().unwrap()).generate(&request),
     )

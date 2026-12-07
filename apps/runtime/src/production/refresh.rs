@@ -10,7 +10,7 @@ pub(super) struct ScopeView {
     location: location::Ref,
     generation: u64,
     state: Mutex<ScopeState>,
-    changed: tokio::sync::Notify,
+    changed: maitake_sync::WaitQueue,
 }
 
 struct ScopeState {
@@ -36,7 +36,7 @@ impl ScopeView {
                 services: None,
                 leases: 0,
             }),
-            changed: tokio::sync::Notify::new(),
+            changed: maitake_sync::WaitQueue::new(),
         }
     }
 
@@ -78,9 +78,8 @@ impl ScopeView {
 
     pub(super) async fn drain(&self) {
         loop {
-            let changed = self.changed.notified();
-            tokio::pin!(changed);
-            changed.as_mut().enable();
+            let mut changed = std::pin::pin!(self.changed.wait());
+            let _ = changed.as_mut().subscribe();
             if self
                 .state
                 .lock()
@@ -90,7 +89,7 @@ impl ScopeView {
             {
                 return;
             }
-            changed.await;
+            let _ = changed.await;
         }
     }
 
@@ -125,7 +124,7 @@ impl Drop for Lease {
         let mut state = self.0.state.lock().unwrap_or_else(PoisonError::into_inner);
         state.leases -= 1;
         drop(state);
-        self.0.changed.notify_waiters();
+        self.0.changed.wake_all();
     }
 }
 
@@ -142,7 +141,7 @@ impl Factory {
             let info = info.clone();
             let scope = scope.clone();
             Box::pin(async move {
-                tokio::task::spawn_blocking(move || {
+                ycoding_core::exec::spawn_blocking(move || {
                     let scope = scope.upgrade().ok_or(run_coordinator::Error::Closed)?;
                     let locations = locations.upgrade().ok_or(run_coordinator::Error::Closed)?;
                     let published = locations.loaded_groups().iter().flatten().any(|services| {
@@ -215,7 +214,7 @@ fn configuration_error(message: &str) -> run_coordinator::Error {
 mod tests {
     use super::*;
 
-    #[tokio::test]
+    #[compio::test]
     async fn private_view_requires_completed_services_and_never_reopens_after_retirement() {
         let fixture = super::super::tests::fixture("{}", "{}");
         let locations = fixture.locations();
@@ -266,7 +265,7 @@ mod tests {
         locations.close().unwrap();
     }
 
-    #[tokio::test]
+    #[compio::test]
     async fn published_refresh_uses_current_location_and_retired_refresh_fails_closed() {
         let fixture = super::super::tests::fixture("{}", "{}");
         let locations = fixture.locations();

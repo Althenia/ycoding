@@ -120,7 +120,7 @@ fn resource_capabilities() -> Value {
     json!({"resources":{"listChanged":true}})
 }
 
-#[tokio::test]
+#[compio::test]
 async fn resource_lists_paginate_and_project_only_the_contract_fields() {
     let table = Table::new(json!({
         "capabilities": resource_capabilities(),
@@ -168,7 +168,7 @@ async fn resource_lists_paginate_and_project_only_the_contract_fields() {
     connection.close().await.unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn resource_requests_are_skipped_when_the_capability_is_absent() {
     let table = Table::new(json!({
         "capabilities": {"tools":{}},
@@ -198,7 +198,7 @@ async fn resource_requests_are_skipped_when_the_capability_is_absent() {
     connection.close().await.unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn unsupported_resource_and_template_list_methods_are_each_requested_once() {
     let table = Table::new(json!({"capabilities": resource_capabilities()}));
     let connection = table.connect().await;
@@ -211,7 +211,7 @@ async fn unsupported_resource_and_template_list_methods_are_each_requested_once(
     connection.close().await.unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn service_resource_catalog_is_fetched_per_call_and_reads_carry_server_and_uri() {
     let contents = json!([
         {"uri":"docs://readme","text":"hello","mimeType":"text/plain"},
@@ -263,7 +263,7 @@ async fn service_resource_catalog_is_fetched_per_call_and_reads_carry_server_and
     service.shutdown().await.unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn resource_list_changed_notifications_surface_only_when_the_server_declares_them() {
     for declared in [true, false] {
         let table = Table::new(json!({
@@ -284,7 +284,7 @@ async fn resource_list_changed_notifications_surface_only_when_the_server_declar
             .unwrap();
         let mut resources_changed = false;
         loop {
-            match tokio::time::timeout(Duration::from_secs(10), events.recv())
+            match ycoding_core::exec::timeout(Duration::from_secs(10), events.recv())
                 .await
                 .unwrap()
                 .unwrap()
@@ -302,7 +302,7 @@ async fn resource_list_changed_notifications_surface_only_when_the_server_declar
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn runtime_lifecycle_reports_unknown_servers_and_replaces_definitions_in_place() {
     let table = Table::new(json!({
         "capabilities": {"tools":{}},
@@ -344,7 +344,7 @@ async fn runtime_lifecycle_reports_unknown_servers_and_replaces_definitions_in_p
     service.shutdown().await.unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn service_checks_the_working_directory_before_spawning_and_connects_from_an_existing_one() {
     let table = Table::new(json!({
         "capabilities": {"tools":{}},
@@ -394,7 +394,7 @@ fn extension_capabilities(directory_read: bool) -> Value {
     json!({"resources":{},"extensions":{EXTENSION: if directory_read {json!({"directoryRead":true})} else {json!({})}}})
 }
 
-#[tokio::test]
+#[compio::test]
 async fn skills_extension_is_ignored_without_its_declaration_or_the_resources_capability() {
     for capabilities in [
         json!({"resources":{}}),
@@ -411,7 +411,7 @@ async fn skills_extension_is_ignored_without_its_declaration_or_the_resources_ca
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn skill_listing_paginates_metadata_only_and_requires_the_result_fields() {
     let first = skill_files("git-workflow", &[("SKILL.md", "# Git\n")]);
     let second = skill_files("refunds", &[("SKILL.md", "# Refunds\n")]);
@@ -454,7 +454,7 @@ async fn skill_listing_paginates_metadata_only_and_requires_the_result_fields() 
     connection.close().await.unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn malformed_and_oversized_skill_entries_are_dropped_from_the_listing() {
     let digest = format!("sha256:{}", "a".repeat(64));
     let resource = |uri: &str, size: u64| json!({"uri":uri,"digest":digest,"size":size});
@@ -482,7 +482,7 @@ async fn malformed_and_oversized_skill_entries_are_dropped_from_the_listing() {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn skill_entries_are_confirmed_by_get_and_files_are_verified_without_listing_reads() {
     let guide = "# Guide\n";
     let git = skill_files(
@@ -541,7 +541,7 @@ async fn skill_entries_are_confirmed_by_get_and_files_are_verified_without_listi
     connection.close().await.unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn dynamic_manifests_list_but_decline_to_load_and_altered_sizes_fail_verification() {
     let mut dynamic = skill_files("git", &[("SKILL.md", "# Git\n")]);
     dynamic["resources"] = json!("dynamic");
@@ -585,7 +585,7 @@ async fn dynamic_manifests_list_but_decline_to_load_and_altered_sizes_fail_verif
     service.shutdown().await.unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn directory_reads_are_gated_paginated_and_project_the_contract_fields() {
     let table = Table::new(json!({
         "capabilities": extension_capabilities(false),

@@ -812,7 +812,7 @@ impl Desktop {
                 accessible,
                 Some(pressed),
                 Rc::new(move || {
-                    let _ = sender.send(action.clone());
+                    let _ = sender.try_send(action.clone());
                 }),
             )
             .when(pressed, |button| {
@@ -977,7 +977,7 @@ impl Desktop {
                                         format!("{label}: {name}"),
                                         Some(pressed),
                                         Rc::new(move || {
-                                            let _ = sender.send(action.clone());
+                                            let _ = sender.try_send(action.clone());
                                         }),
                                     )
                                     .when(pressed, |button| {
@@ -1171,7 +1171,7 @@ fn decision_action_buttons(
     key: &RequestKey,
     decisions: Vec<(&'static str, Decision)>,
     palette: presentation::ShellPalette,
-    sender: mpsc::UnboundedSender<Action>,
+    sender: Sender<Action>,
 ) -> Div {
     let mut actions = div().flex().flex_wrap().gap_2();
     for (label, decision) in decisions {
@@ -1184,7 +1184,7 @@ fn decision_action_buttons(
                 label.into(),
                 None,
                 Rc::new(move || {
-                    let _ = sender.send(action.clone());
+                    let _ = sender.try_send(action.clone());
                 }),
             )
             .hover(move |style| style.bg(rgb(palette.hover))),
@@ -1197,7 +1197,7 @@ fn collapsed_dock_card(
     key: RequestKey,
     item: &ui::PendingRequest,
     palette: presentation::ShellPalette,
-    sender: mpsc::UnboundedSender<Action>,
+    sender: Sender<Action>,
 ) -> gpui::Stateful<Div> {
     let label = view::collapsed_decision_label(item);
     div()
@@ -1217,7 +1217,7 @@ fn collapsed_dock_card(
             label,
             None,
             Rc::new(move || {
-                let _ = sender.send(Action::OpenRequest(key.clone()));
+                let _ = sender.try_send(Action::OpenRequest(key.clone()));
             }),
         ))
 }
@@ -1375,7 +1375,7 @@ mod tests {
             draft: DraftEditor,
             collapsed: Option<RequestKey>,
             sent: Vec<RequestKey>,
-            sender: mpsc::UnboundedSender<Action>,
+            sender: Sender<Action>,
         }
 
         impl Render for DockFixture {
@@ -1512,7 +1512,7 @@ mod tests {
 
         let mut draft = DraftEditor::default();
         draft.edit("Keep my unsent draft".into());
-        let (sender, mut receiver) = mpsc::unbounded_channel();
+        let (sender, receiver) = async_channel::unbounded();
         let (view, cx) = cx.add_window_view(move |_, _| DockFixture {
             state,
             draft,

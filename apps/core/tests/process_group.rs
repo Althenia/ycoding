@@ -264,14 +264,14 @@ impl Escaped {
     }
 
     async fn adopt(&self, leader: &Info) {
-        let writer = tokio::time::timeout(Duration::from_secs(5), async {
+        let writer = ycoding_core::exec::timeout(Duration::from_secs(5), async {
             loop {
                 if let Ok(text) = fs::read_to_string(&self.marker)
                     && let Ok(pid) = text.trim().parse::<i32>()
                 {
                     break pid;
                 }
-                tokio::time::sleep(Duration::from_millis(10)).await;
+                ycoding_core::exec::sleep(Duration::from_millis(10)).await;
             }
         })
         .await
@@ -304,12 +304,12 @@ impl Drop for Escaped {
 }
 
 async fn bounded<T>(future: impl std::future::Future<Output = T>) -> T {
-    tokio::time::timeout(Duration::from_secs(10), future)
+    ycoding_core::exec::timeout(Duration::from_secs(10), future)
         .await
         .expect("group cleanup exceeded its bound")
 }
 
-#[tokio::test]
+#[compio::test]
 async fn members_left_by_an_exited_leader_receive_the_group_signal_until_the_group_empties() {
     let fixture = Fixture::new().await;
     let (gate, wait) = fixture.gate();
@@ -326,7 +326,7 @@ async fn members_left_by_an_exited_leader_receive_the_group_signal_until_the_gro
     fixture.shell.shutdown().await.unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn an_observed_empty_group_or_replacement_leader_permanently_ends_signalling_ownership() {
     for first in [View::EmptyThenReused, View::Replaced] {
         let fixture = Fixture::new().await;
@@ -338,9 +338,9 @@ async fn an_observed_empty_group_or_replacement_leader_permanently_ends_signalli
         escaped.adopt(&info).await;
         fixture.system.observe(&info, first);
         fs::write(&gate, "").unwrap();
-        tokio::time::timeout(Duration::from_secs(5), async {
+        ycoding_core::exec::timeout(Duration::from_secs(5), async {
             while fixture.system.reads() == 0 {
-                tokio::time::sleep(Duration::from_millis(10)).await;
+                ycoding_core::exec::sleep(Duration::from_millis(10)).await;
             }
         })
         .await
@@ -357,7 +357,7 @@ async fn an_observed_empty_group_or_replacement_leader_permanently_ends_signalli
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn kill_confirmation_fails_within_one_second_after_sigkill_and_a_retry_settles_the_command() {
     let fixture = Fixture::new().await;
     let info = fixture.create("exec tail -f /dev/null").await;

@@ -74,14 +74,14 @@ fn assert_pending(wait: &mut (impl Future + Unpin)) {
 }
 
 async fn granted(wait: Wait<Result<Reservation, Error>>) -> Reservation {
-    tokio::time::timeout(Duration::from_secs(5), wait)
+    ycoding_core::exec::timeout(Duration::from_secs(5), wait)
         .await
         .expect("the released shell slot must reach its waiter")
         .unwrap()
         .unwrap()
 }
 
-#[tokio::test]
+#[compio::test]
 async fn shell_admission_reserves_the_root_family_slot_and_waits_without_reserving_another() {
     let fixture = Fixture::default();
     let root = fixture.session("ses_root", None, 0, false, None);
@@ -114,7 +114,7 @@ async fn shell_admission_reserves_the_root_family_slot_and_waits_without_reservi
     independent.release();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn cloned_reservations_release_once_and_drop_returns_only_the_owned_slot() {
     let fixture = Fixture::default();
     let root = fixture.session("ses_root", None, 0, false, None);
@@ -159,7 +159,7 @@ async fn cloned_reservations_release_once_and_drop_returns_only_the_owned_slot()
     assert_eq!(shells(&service, &root), 0);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn cancelled_waiters_and_dropped_unpolled_grants_pass_the_slot_to_the_next_waiter() {
     let fixture = Fixture::default();
     let root = fixture.session("ses_root", None, 0, false, None);
@@ -196,7 +196,7 @@ async fn cancelled_waiters_and_dropped_unpolled_grants_pass_the_slot_to_the_next
     assert_eq!(shells(&service, &root), 0);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn an_approved_shell_review_waits_for_capacity_and_only_its_family_can_approve_it() {
     let fixture = Fixture::default();
     let root = fixture.session("ses_root", None, 0, false, None);
@@ -233,7 +233,7 @@ async fn an_approved_shell_review_waits_for_capacity_and_only_its_family_can_app
     assert_eq!(shells(&service, &root), 0);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn cancelling_an_approved_review_waiter_preserves_the_running_slot_and_later_admission() {
     let fixture = Fixture::default();
     let root = fixture.session("ses_root", None, 0, false, None);
@@ -254,7 +254,7 @@ async fn cancelling_an_approved_review_waiter_preserves_the_running_slot_and_lat
     assert_pending(&mut wait);
     service.cancel(&request.id);
     assert!(
-        tokio::time::timeout(Duration::from_secs(5), wait)
+        ycoding_core::exec::timeout(Duration::from_secs(5), wait)
             .await
             .unwrap()
             .is_err()
@@ -270,7 +270,7 @@ async fn cancelling_an_approved_review_waiter_preserves_the_running_slot_and_lat
         .release();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_failed_admission_event_releases_the_reserved_shell_slot() {
     let fixture = Fixture::default();
     let root = fixture.session("ses_root", None, 0, false, None);

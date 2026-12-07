@@ -151,7 +151,7 @@ pub async fn eventually(what: &str, mut condition: impl FnMut() -> bool) {
     let deadline = Instant::now() + Duration::from_secs(10);
     while !condition() {
         assert!(Instant::now() < deadline, "timed out waiting for {what}");
-        tokio::time::sleep(Duration::from_millis(10)).await;
+        ycoding_core::exec::sleep(Duration::from_millis(10)).await;
     }
 }
 

@@ -20,12 +20,37 @@ const SIDECAR_BYTE_LIMIT: usize = 2048;
 const CONFIDENCE_ESCALATION_THRESHOLD: f64 = 0.8;
 const GRADE_MARGIN_THRESHOLD: f64 = 0.15;
 
-tokio::task_local! {
-    static DECISION_DEPTH: u32;
+thread_local! {
+    static DECISION_DEPTH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
 
 pub fn in_decision_call() -> bool {
-    DECISION_DEPTH.try_with(|depth| *depth > 0).unwrap_or(false)
+    DECISION_DEPTH.with(|depth| depth.get() > 0)
+}
+
+struct DecisionScope<F> {
+    depth: u32,
+    future: Pin<Box<F>>,
+}
+
+impl<F: Future> Future for DecisionScope<F> {
+    type Output = F::Output;
+
+    fn poll(
+        self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Self::Output> {
+        struct Reset(u32);
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                DECISION_DEPTH.with(|cell| cell.set(self.0));
+            }
+        }
+        let this = self.get_mut();
+        let prev = DECISION_DEPTH.with(|cell| cell.replace(this.depth));
+        let _reset = Reset(prev);
+        this.future.as_mut().poll(cx)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -548,8 +573,9 @@ impl DecisionEngine {
         let backend = self.backend.clone();
         let session_owned = session_id.clone();
         let cancel_owned = cancellation.clone();
-        let outcome = DECISION_DEPTH
-            .scope(1, async move {
+        let outcome = DecisionScope {
+            depth: 1,
+            future: Box::pin(async move {
                 let sidecar = if request.include_workspace_sidecar {
                     match backend.session_directory(&session_owned) {
                         Some(dir) => workspace_sidecar(&dir).await,
@@ -659,8 +685,9 @@ impl DecisionEngine {
                 };
                 log_outcome(request.component, &types, &outcome);
                 Ok(outcome)
-            })
-            .await?;
+            }),
+        }
+        .await?;
 
         Ok(outcome)
     }
@@ -1012,18 +1039,23 @@ pub async fn workspace_sidecar(workspace: &Path) -> Option<String> {
         return None;
     }
     let dir = workspace.to_path_buf();
-    let git_output = tokio::time::timeout(
+    let git_dir = dir.clone();
+    let git_output = crate::exec::timeout(
         SIDECAR_TIMEOUT,
-        tokio::process::Command::new("git")
-            .args(["status", "--short", "--branch"])
-            .current_dir(&dir)
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::null())
-            .output(),
+        crate::exec::spawn_local(async move {
+            let mut command = compio::process::Command::new("git");
+            command
+                .args(["status", "--short", "--branch"])
+                .current_dir(&git_dir);
+            let _ = command.stdin(std::process::Stdio::null());
+            let _ = command.stdout(std::process::Stdio::piped());
+            let _ = command.stderr(std::process::Stdio::null());
+            command.output().await
+        }),
     )
     .await
     .ok()
+    .and_then(Result::ok)
     .and_then(Result::ok);
 
     let raw = if let Some(output) = git_output

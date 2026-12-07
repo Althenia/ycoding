@@ -23,7 +23,7 @@ mod support;
 #[path = "session_support/checkpoint.rs"]
 mod checkpoint;
 
-#[tokio::test]
+#[compio::test]
 async fn pruning_removes_only_the_session_attachment_reference_not_the_file() {
     let temp = Temp::new();
     let attachments = Store::new(temp.0.join("data")).unwrap();
@@ -120,7 +120,7 @@ async fn user_message(store: &ycoding_store::Store, session: &str, id: &str, fil
         .unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn reads_only_managed_attachments_referenced_by_that_session() {
     let temp = Temp::new();
     let attachments = Store::new(temp.0.join("data")).unwrap();
@@ -205,7 +205,7 @@ async fn reads_only_managed_attachments_referenced_by_that_session() {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn tampered_references_and_files_read_as_not_found_and_size_is_capped_before_reading() {
     let temp = Temp::new();
     let attachments = Store::new(temp.0.join("data")).unwrap();

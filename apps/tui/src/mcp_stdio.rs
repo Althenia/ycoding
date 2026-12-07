@@ -1,14 +1,14 @@
+#[cfg(test)]
+use compio::io::{AsyncBufRead, AsyncWrite};
+use compio::{
+    BufResult,
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::TcpStream,
+};
 use serde_json::{Value, json};
 use std::{
     ffi::OsString,
     io::{self, BufRead, Write},
-};
-#[cfg(test)]
-use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite};
-use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
-    net::TcpStream,
-    sync::mpsc,
 };
 use url::Url;
 
@@ -72,13 +72,11 @@ pub(crate) fn parse(args: Vec<OsString>) -> io::Result<Invocation> {
 }
 
 pub(crate) fn run(options: Options) -> io::Result<()> {
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()?;
+    let runtime = compio::runtime::Runtime::new()?;
     runtime.block_on(async {
         let args = crate::launch::Arguments::operator(options.server, options.standalone);
         let never = std::future::pending::<()>();
-        tokio::pin!(never);
+        let mut never = std::pin::pin!(never);
         let Some((mut target, _, _)) = crate::launch::Target::prepare(args, never.as_mut()).await?
         else {
             return Err(io::Error::other("connection cancelled"));
@@ -98,7 +96,7 @@ pub(crate) fn run(options: Options) -> io::Result<()> {
 }
 
 async fn bridge_stdio(origin: &Url, password: Option<&str>) -> io::Result<()> {
-    let (tx, mut rx) = mpsc::channel::<io::Result<String>>(64);
+    let (tx, rx) = async_channel::bounded::<io::Result<String>>(64);
     std::thread::spawn(move || {
         let stdin = io::stdin();
         let mut locked = stdin.lock();
@@ -107,40 +105,41 @@ async fn bridge_stdio(origin: &Url, password: Option<&str>) -> io::Result<()> {
             match locked.read_line(&mut line) {
                 Ok(0) => break,
                 Ok(_) => {
-                    if tx.blocking_send(Ok(line)).is_err() {
+                    if tx.send_blocking(Ok(line)).is_err() {
                         break;
                     }
                 }
                 Err(error) => {
-                    let _ = tx.blocking_send(Err(error));
+                    let _ = tx.send_blocking(Err(error));
                     break;
                 }
             }
         }
     });
-    let (out_tx, mut out_rx) = mpsc::unbounded_channel::<String>();
-    let writer = tokio::task::spawn_blocking(move || -> io::Result<()> {
+    let (out_tx, out_rx) = async_channel::unbounded::<String>();
+    let writer = compio::runtime::spawn_blocking(move || -> io::Result<()> {
         let mut stdout = io::stdout();
-        while let Some(reply) = out_rx.blocking_recv() {
+        while let Ok(reply) = out_rx.recv_blocking() {
             stdout.write_all(reply.as_bytes())?;
             stdout.write_all(b"\n")?;
             stdout.flush()?;
         }
         Ok(())
     });
-    let mut in_flight = tokio::task::JoinSet::new();
+    let mut in_flight: Vec<compio::runtime::JoinHandle<()>> = Vec::new();
     let mut read_error = None;
-    while let Some(item) = rx.recv().await {
+    while let Ok(item) = rx.recv().await {
         match item {
             Ok(line) => {
+                in_flight.retain(|task| !task.is_finished());
                 let origin = origin.clone();
                 let password = password.map(str::to_owned);
                 let out_tx = out_tx.clone();
-                in_flight.spawn(async move {
+                in_flight.push(compio::runtime::spawn(async move {
                     if let Some(reply) = handle_line(&line, &origin, password.as_deref()).await {
-                        let _ = out_tx.send(reply);
+                        let _ = out_tx.try_send(reply);
                     }
-                });
+                }));
             }
             Err(error) => {
                 read_error = Some(error);
@@ -148,7 +147,9 @@ async fn bridge_stdio(origin: &Url, password: Option<&str>) -> io::Result<()> {
             }
         }
     }
-    while in_flight.join_next().await.is_some() {}
+    for task in in_flight {
+        let _ = task.await;
+    }
     drop(out_tx);
     let write_result = writer
         .await
@@ -160,42 +161,68 @@ async fn bridge_stdio(origin: &Url, password: Option<&str>) -> io::Result<()> {
 }
 
 #[cfg(test)]
+async fn read_line<R: AsyncBufRead>(reader: &mut R, out: &mut String) -> io::Result<usize> {
+    let mut buf = Vec::new();
+    loop {
+        let available = reader.fill_buf().await?;
+        if available.is_empty() {
+            break;
+        }
+        let (done, used) = match available.iter().position(|&b| b == b'\n') {
+            Some(pos) => (true, pos + 1),
+            None => (false, available.len()),
+        };
+        buf.extend_from_slice(&available[..used]);
+        reader.consume(used);
+        if done {
+            break;
+        }
+    }
+    let n = buf.len();
+    let text = String::from_utf8(buf)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+    out.push_str(&text);
+    Ok(n)
+}
+
+#[cfg(test)]
 pub(crate) async fn bridge<R, W>(
     mut reader: R,
     mut writer: W,
     origin: &Url,
     password: Option<&str>,
-) -> io::Result<()>
+) -> io::Result<W>
 where
-    R: AsyncBufRead + Unpin,
-    W: AsyncWrite + Unpin + Send + 'static,
+    R: AsyncBufRead,
+    W: AsyncWrite + 'static,
 {
-    let (out_tx, mut out_rx) = mpsc::unbounded_channel::<String>();
-    let write_task = tokio::spawn(async move {
-        while let Some(reply) = out_rx.recv().await {
-            writer.write_all(reply.as_bytes()).await?;
-            writer.write_all(b"\n").await?;
+    let (out_tx, out_rx) = async_channel::unbounded::<String>();
+    let write_task = compio::runtime::spawn(async move {
+        while let Ok(reply) = out_rx.recv().await {
+            writer.write_all(reply).await.0?;
+            writer.write_all(b"\n").await.0?;
             writer.flush().await?;
         }
         Ok::<W, io::Error>(writer)
     });
-    let mut in_flight = tokio::task::JoinSet::new();
+    let mut in_flight: Vec<compio::runtime::JoinHandle<()>> = Vec::new();
     let mut line = String::new();
     let mut read_error = None;
     loop {
         line.clear();
-        match reader.read_line(&mut line).await {
+        match read_line(&mut reader, &mut line).await {
             Ok(0) => break,
             Ok(_) => {
+                in_flight.retain(|task| !task.is_finished());
                 let line = line.clone();
                 let origin = origin.clone();
                 let password = password.map(str::to_owned);
                 let out_tx = out_tx.clone();
-                in_flight.spawn(async move {
+                in_flight.push(compio::runtime::spawn(async move {
                     if let Some(reply) = handle_line(&line, &origin, password.as_deref()).await {
-                        let _ = out_tx.send(reply);
+                        let _ = out_tx.try_send(reply);
                     }
-                });
+                }));
             }
             Err(error) => {
                 read_error = Some(error);
@@ -203,15 +230,17 @@ where
             }
         }
     }
-    while in_flight.join_next().await.is_some() {}
+    for task in in_flight {
+        let _ = task.await;
+    }
     drop(out_tx);
-    let _ = write_task
+    let writer = write_task
         .await
         .map_err(|error| io::Error::other(format!("stdout writer failed: {error}")))??;
     if let Some(error) = read_error {
         return Err(error);
     }
-    Ok(())
+    Ok(writer)
 }
 
 async fn handle_line(line: &str, origin: &Url, password: Option<&str>) -> Option<String> {
@@ -282,12 +311,12 @@ async fn post_mcp(origin: &Url, password: Option<&str>, body: &str) -> io::Resul
         request.push_str(&format!("Authorization: Basic {token}\r\n"));
     }
     request.push_str("\r\n");
-    stream.write_all(request.as_bytes()).await?;
-    stream.write_all(body.as_bytes()).await?;
-    stream.flush().await?;
+    stream.write_all(request).await.0?;
+    stream.write_all(body.to_owned()).await.0?;
+    compio::io::AsyncWrite::flush(&mut stream).await?;
 
-    let mut raw = Vec::new();
-    stream.read_to_end(&mut raw).await?;
+    let BufResult(res, raw) = stream.read_to_end(Vec::new()).await;
+    res?;
     parse_http_response(&raw)
 }
 
@@ -346,12 +375,13 @@ fn decode_chunked(mut input: &[u8]) -> io::Result<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::{Value, json};
-    use std::sync::{Arc, Mutex};
-    use tokio::{
-        io::{AsyncReadExt, AsyncWriteExt, BufReader},
+    use compio::{
+        BufResult,
+        io::{AsyncRead, AsyncWriteExt, BufReader},
         net::TcpListener,
     };
+    use serde_json::{Value, json};
+    use std::sync::{Arc, Mutex};
 
     fn os(args: &[&str]) -> Vec<OsString> {
         args.iter().map(OsString::from).collect()
@@ -405,23 +435,20 @@ mod tests {
 
     #[test]
     fn forwards_json_rpc_lines_with_basic_auth_ignores_202_and_recovers_from_errors() {
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
+        let rt = compio::runtime::Runtime::new().unwrap();
         rt.block_on(async {
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let addr = listener.local_addr().unwrap();
             let received = Arc::new(Mutex::new(Vec::<(String, String, String)>::new()));
             let captured = received.clone();
 
-            let server = tokio::spawn(async move {
+            let server = compio::runtime::spawn(async move {
                 for _ in 0..3 {
                     let (mut socket, _) = listener.accept().await.unwrap();
                     let mut raw = Vec::new();
-                    let mut buf = [0u8; 4096];
                     let body = loop {
-                        let read = socket.read(&mut buf).await.unwrap();
+                        let BufResult(res, buf) = socket.read(Vec::with_capacity(4096)).await;
+                        let read = res.unwrap();
                         if read == 0 {
                             break String::new();
                         }
@@ -474,7 +501,7 @@ mod tests {
                             )
                         }
                     };
-                    socket.write_all(response.as_bytes()).await.unwrap();
+                    socket.write_all(response).await.0.unwrap();
                     let _ = socket.shutdown().await;
                 }
             });
@@ -487,18 +514,15 @@ mod tests {
             .join("\n")
                 + "\n";
             let origin = Url::parse(&format!("http://{addr}")).unwrap();
-            let (mut out_reader, out_writer) = tokio::io::duplex(64 * 1024);
-            bridge(
+            let out = bridge(
                 BufReader::new(input.as_bytes()),
-                out_writer,
+                Vec::new(),
                 &origin,
                 Some("secret-pass"),
             )
             .await
             .unwrap();
             server.await.unwrap();
-            let mut out = Vec::new();
-            out_reader.read_to_end(&mut out).await.unwrap();
 
             let requests = received.lock().unwrap();
             assert_eq!(requests.len(), 3);
@@ -522,23 +546,19 @@ mod tests {
 
     #[test]
     fn bridge_handles_concurrent_requests_without_head_of_line_blocking() {
-        let rt = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
-            .enable_all()
-            .build()
-            .unwrap();
+        let rt = compio::runtime::Runtime::new().unwrap();
         rt.block_on(async {
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let addr = listener.local_addr().unwrap();
-            let server = tokio::spawn(async move {
-                let mut tasks = tokio::task::JoinSet::new();
+            let server = compio::runtime::spawn(async move {
+                let mut tasks = Vec::new();
                 for _ in 0..2 {
                     let (mut socket, _) = listener.accept().await.unwrap();
-                    tasks.spawn(async move {
+                    tasks.push(compio::runtime::spawn(async move {
                         let mut raw = Vec::new();
-                        let mut buf = [0u8; 4096];
                         let body = loop {
-                            let read = socket.read(&mut buf).await.unwrap();
+                            let BufResult(res, buf) = socket.read(Vec::with_capacity(4096)).await;
+                            let read = res.unwrap();
                             if read == 0 {
                                 return;
                             }
@@ -562,18 +582,20 @@ mod tests {
                         let parsed: Value = serde_json::from_str(&body).unwrap();
                         let id = parsed["id"].as_i64().unwrap();
                         if id == 1 {
-                            tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+                            compio::time::sleep(std::time::Duration::from_millis(80)).await;
                         }
                         let reply = json!({"jsonrpc":"2.0","id":id,"result":{}}).to_string();
                         let response = format!(
                             "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
                             reply.len()
                         );
-                        socket.write_all(response.as_bytes()).await.unwrap();
+                        socket.write_all(response).await.0.unwrap();
                         let _ = socket.shutdown().await;
-                    });
+                    }));
                 }
-                while tasks.join_next().await.is_some() {}
+                for task in tasks {
+                    let _ = task.await;
+                }
             });
 
             let input = [
@@ -583,13 +605,10 @@ mod tests {
             .join("\n")
                 + "\n";
             let origin = Url::parse(&format!("http://{addr}")).unwrap();
-            let (mut out_reader, out_writer) = tokio::io::duplex(64 * 1024);
-            bridge(BufReader::new(input.as_bytes()), out_writer, &origin, None)
+            let out = bridge(BufReader::new(input.as_bytes()), Vec::new(), &origin, None)
                 .await
                 .unwrap();
             server.await.unwrap();
-            let mut out = Vec::new();
-            out_reader.read_to_end(&mut out).await.unwrap();
             let ids: Vec<i64> = String::from_utf8(out)
                 .unwrap()
                 .lines()

@@ -3,6 +3,7 @@ use crate::{
     resources::{auth::integration::Registry, config},
     tools::policy::permissions::{self, Permissions},
 };
+use futures_util::StreamExt;
 use std::{fmt, sync::Arc, time::Duration};
 use ycoding_schema::{
     JsonObject, JsonValue, LosslessString, connection, credential, parse_json, permission, session,
@@ -10,17 +11,72 @@ use ycoding_schema::{
 
 const BASE: &str = "https://chatgpt.com/backend-api";
 const RESPONSE_LIMIT: usize = 4 * 1024 * 1024;
-const TIMEOUT: Duration = Duration::from_secs(30);
+pub(super) const TIMEOUT: Duration = Duration::from_secs(30);
 
-pub(super) type Exchange = Arc<
-    dyn Fn(reqwest::Request) -> BoxFuture<'static, Result<reqwest::Response, ()>> + Send + Sync,
->;
+pub(super) enum ExchangeResponse {
+    Live(cyper::Response),
+    #[cfg(test)]
+    Mock {
+        status: http::StatusCode,
+        headers: http::HeaderMap,
+        body: Option<compio::bytes::Bytes>,
+    },
+}
+
+impl ExchangeResponse {
+    pub(super) fn status(&self) -> http::StatusCode {
+        match self {
+            Self::Live(response) => response.status(),
+            #[cfg(test)]
+            Self::Mock { status, .. } => *status,
+        }
+    }
+
+    pub(super) fn headers(&self) -> &http::HeaderMap {
+        match self {
+            Self::Live(response) => response.headers(),
+            #[cfg(test)]
+            Self::Mock { headers, .. } => headers,
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn headers_mut(&mut self) -> &mut http::HeaderMap {
+        match self {
+            Self::Live(response) => response.headers_mut(),
+            Self::Mock { headers, .. } => headers,
+        }
+    }
+
+    pub(super) fn content_length(&self) -> Option<u64> {
+        match self {
+            Self::Live(response) => response.content_length(),
+            #[cfg(test)]
+            Self::Mock { body, .. } => body.as_ref().map(|bytes| bytes.len() as u64),
+        }
+    }
+
+    pub(super) async fn next_chunk(&mut self) -> Result<Option<compio::bytes::Bytes>, ()> {
+        match self {
+            Self::Live(response) => match response.next().await {
+                Some(Ok(chunk)) => Ok(Some(chunk)),
+                Some(Err(_)) => Err(()),
+                None => Ok(None),
+            },
+            #[cfg(test)]
+            Self::Mock { body, .. } => Ok(body.take()),
+        }
+    }
+}
+
+pub(super) type Exchange =
+    Arc<dyn Fn(cyper::Request) -> BoxFuture<'static, Result<ExchangeResponse, ()>> + Send + Sync>;
 
 pub struct Reader {
     configuration: Arc<config::Configuration>,
     integration: Registry,
     permissions: Permissions,
-    client: reqwest::Client,
+    client: crate::exec::HttpClient,
     exchange: Exchange,
 }
 
@@ -124,13 +180,7 @@ impl Reader {
         integration: Registry,
         permissions: Permissions,
     ) -> Result<Self, Error> {
-        let client = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .retry(reqwest::retry::never())
-            .https_only(true)
-            .timeout(TIMEOUT)
-            .build()
-            .map_err(|_| Error::request_failed())?;
+        let client = crate::exec::HttpClient::no_redirect();
         let http = client.clone();
         Ok(Self {
             configuration,
@@ -139,7 +189,16 @@ impl Reader {
             client,
             exchange: Arc::new(move |request| {
                 let http = http.clone();
-                Box::pin(async move { http.execute(request).await.map_err(|_| ()) })
+                Box::pin(async move {
+                    if request.url().scheme() != "https" {
+                        return Err(());
+                    }
+                    let response = crate::exec::timeout(TIMEOUT, http.execute(request))
+                        .await
+                        .map_err(|_| ())?
+                        .map_err(|_| ())?;
+                    Ok(ExchangeResponse::Live(response))
+                })
             }),
         })
     }
@@ -314,14 +373,19 @@ impl Reader {
         let mut request = self
             .client
             .get(format!("{BASE}{route}"))
-            .timeout(TIMEOUT)
+            .map_err(|_| Error::request_failed())?
             .bearer_auth(&prepared.access)
+            .map_err(|_| Error::request_failed())?
             .header("ChatGPT-Account-Id", &prepared.account)
-            .header("content-type", "application/json");
+            .map_err(|_| Error::request_failed())?
+            .header("content-type", "application/json")
+            .map_err(|_| Error::request_failed())?;
         for (name, value) in ycoding_ai::openai_codex::headers() {
-            request = request.header(name, value);
+            request = request
+                .header(name, value)
+                .map_err(|_| Error::request_failed())?;
         }
-        let request = request.build().map_err(|_| Error::request_failed())?;
+        let request = request.build();
         let mut response = (self.exchange)(request)
             .await
             .map_err(|_| Error::request_failed())?;
@@ -335,7 +399,7 @@ impl Reader {
         }
         let declared = response
             .headers()
-            .get(reqwest::header::CONTENT_LENGTH)
+            .get(http::header::CONTENT_LENGTH)
             .and_then(|value| value.to_str().ok())
             .and_then(|value| value.parse::<u64>().ok());
         if declared
@@ -346,7 +410,7 @@ impl Reader {
         }
         let mut bytes = Vec::new();
         while let Some(chunk) = response
-            .chunk()
+            .next_chunk()
             .await
             .map_err(|_| Error::invalid_response())?
         {

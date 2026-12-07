@@ -188,7 +188,7 @@ fn legacy_rows() -> Vec<(String, Option<String>, i64, Option<i64>)> {
 
 const LEDGERS: [&str; 2] = [LEDGER, "session-decision-modes-v1"];
 
-#[tokio::test]
+#[compio::test]
 async fn legacy_rows_migrate_to_per_category_modes_once_and_every_other_value_is_kept() {
     let store = support::store();
     insert(&store, legacy_rows());
@@ -276,7 +276,7 @@ async fn legacy_rows_migrate_to_per_category_modes_once_and_every_other_value_is
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn legacy_category_flags_and_boolean_yolo_both_migrate_to_auto() {
     let store = support::store();
     let cases = [
@@ -336,7 +336,7 @@ async fn legacy_category_flags_and_boolean_yolo_both_migrate_to_auto() {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_row_already_in_the_new_shape_is_never_rewritten() {
     let store = support::store();
     let stored = r#"{"mode":"normal","permissions":"auto","guardrails":"manual","answers":"yolo","sleep":{}}"#;
@@ -354,7 +354,7 @@ async fn a_row_already_in_the_new_shape_is_never_rewritten() {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn the_ledgers_protect_legacy_shaped_rows_written_after_the_migration() {
     let store = support::store();
     let service = Service::new(store.client());
@@ -377,7 +377,7 @@ async fn the_ledgers_protect_legacy_shaped_rows_written_after_the_migration() {
     assert_eq!(read, State::default());
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_stable_store_that_already_migrated_reads_boolean_yolo_as_auto() {
     let store = support::store();
     stable_migration(&store, STABLE_TOGGLE);
@@ -427,7 +427,7 @@ async fn a_stable_store_that_already_migrated_reads_boolean_yolo_as_auto() {
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn an_unrelated_stable_migration_does_not_change_boolean_handling() {
     let store = support::store();
     stable_migration(&store, "20261017090000_session-yolo-level");
@@ -445,7 +445,7 @@ async fn an_unrelated_stable_migration_does_not_change_boolean_handling() {
     assert_modes(&store, "ses_legacy_true", ["auto", "auto", "manual"]);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn every_level_is_migrated_across_bounded_batches() {
     let store = support::store();
     insert(

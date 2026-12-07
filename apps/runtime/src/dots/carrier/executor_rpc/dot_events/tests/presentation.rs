@@ -74,7 +74,7 @@ const BANNED: [&str; 7] = [
     "state=",
 ];
 
-#[tokio::test]
+#[compio::test]
 async fn completion_wake_is_a_short_label_with_one_next_action_and_a_reference_line() {
     fixture!(sessions, messenger, router, _host, _feed, "ses_present");
     let ctx = StdioContext {
@@ -109,7 +109,7 @@ async fn completion_wake_is_a_short_label_with_one_next_action_and_a_reference_l
     router.shutdown().await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn actionable_wake_keeps_exact_ids_for_text_only_hosts_and_approves_nothing() {
     fixture!(_sessions, messenger, router, _host, feed, "ses_actionable");
     let ctx = StdioContext {
@@ -128,7 +128,7 @@ async fn actionable_wake_keeps_exact_ids_for_text_only_hosts_and_approves_nothin
     permission_asked(&feed, "evt_perm_1", "ses_actionable", "per_1");
     permission_asked(&feed, "evt_perm_1_again", "ses_actionable", "per_1");
     wait_for_sent(&messenger, 1).await;
-    tokio::time::sleep(Duration::from_millis(60)).await;
+    ycoding_core::exec::sleep(Duration::from_millis(60)).await;
 
     let bodies = sent_texts(&messenger);
     assert_eq!(
@@ -152,7 +152,7 @@ async fn actionable_wake_keeps_exact_ids_for_text_only_hosts_and_approves_nothin
     router.shutdown().await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn structured_hosts_get_ids_as_metadata_and_identity_is_stable_across_formats() {
     fixture!(_sessions, messenger, router, _host, feed, "ses_formats");
     let dot = StdioContext {
@@ -183,7 +183,7 @@ async fn structured_hosts_get_ids_as_metadata_and_identity_is_stable_across_form
     let waiter = {
         let router = router.clone();
         let context = connection.context.clone();
-        tokio::spawn(async move {
+        ycoding_core::exec::spawn(async move {
             call(
                 &router,
                 "events_wait",
@@ -196,7 +196,7 @@ async fn structured_hosts_get_ids_as_metadata_and_identity_is_stable_across_form
             .await
         })
     };
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    ycoding_core::exec::sleep(Duration::from_millis(50)).await;
     permission_asked(&feed, "evt_formats_1", "ses_formats", "per_formats");
     wait_for_sent(&messenger, 1).await;
     wait_for("MCP frame", || {
@@ -256,7 +256,7 @@ async fn structured_hosts_get_ids_as_metadata_and_identity_is_stable_across_form
     router.shutdown().await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn unchanged_board_updates_are_suppressed_and_real_changes_stay_concise() {
     fixture!(_sessions, messenger, router, _host, feed, "ses_board");
     let reviews = BoardSummary {
@@ -300,10 +300,10 @@ async fn unchanged_board_updates_are_suppressed_and_real_changes_stay_concise() 
 
     for (index, revision) in [1, 1, 2, 2, 3].into_iter().enumerate() {
         coordination_updated(&feed, &format!("evt_board_{index}"), revision);
-        tokio::time::sleep(Duration::from_millis(40)).await;
+        ycoding_core::exec::sleep(Duration::from_millis(40)).await;
     }
     wait_for_sent(&messenger, 3).await;
-    tokio::time::sleep(Duration::from_millis(80)).await;
+    ycoding_core::exec::sleep(Duration::from_millis(80)).await;
 
     let bodies = sent_texts(&messenger);
     assert_eq!(
@@ -325,7 +325,7 @@ async fn unchanged_board_updates_are_suppressed_and_real_changes_stay_concise() 
     router.shutdown().await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn board_updates_are_never_suppressed_when_the_board_cannot_be_read() {
     fixture!(_sessions, messenger, router, _host, feed, "ses_blind");
     let router = router.with_board_reader(scripted_board(vec![None, None]));
@@ -358,7 +358,7 @@ async fn board_updates_are_never_suppressed_when_the_board_cannot_be_read() {
     router.shutdown().await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_replayed_feed_event_wakes_once() {
     fixture!(_sessions, messenger, router, _host, feed, "ses_replay");
     let ctx = StdioContext {
@@ -383,7 +383,7 @@ async fn a_replayed_feed_event_wakes_once() {
     coordination_updated(&feed, "evt_replayed", 7);
     coordination_updated(&feed, "evt_replayed", 7);
     wait_for_sent(&messenger, 1).await;
-    tokio::time::sleep(Duration::from_millis(80)).await;
+    ycoding_core::exec::sleep(Duration::from_millis(80)).await;
     assert_eq!(messenger.sent().len(), 1);
     router.shutdown().await;
 }

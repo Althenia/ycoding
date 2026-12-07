@@ -307,7 +307,7 @@ fn assistant_after_boundary(session: &str, id: &str, seq: i64, start: &str, file
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn revert_stage_and_clear_move_real_files_between_snapshots() {
     let fixture = Fixture::new();
     fixture.write("project/tracked.txt", "one\n");

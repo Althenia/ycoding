@@ -661,12 +661,16 @@ impl NetworkPolicyDecider {
                 None => std::future::pending::<()>().await,
             }
         };
-        tokio::select! {
+        use futures_util::FutureExt;
+        let mut call = std::pin::pin!(call.fuse());
+        let mut timer = std::pin::pin!(ycoding_core::exec::sleep(self.timeout).fuse());
+        let mut shutdown = std::pin::pin!(shutdown.fuse());
+        futures_util::select! {
             result = call => match result {
                 Ok(value) => decode_network_policy_response(&value),
                 Err(_) => not_allowed(),
             },
-            _ = tokio::time::sleep(self.timeout) => {
+            _ = timer => {
                 controller.abort();
                 not_allowed()
             }

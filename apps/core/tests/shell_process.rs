@@ -17,7 +17,7 @@ fn command(text: &str) -> Command {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn exits_stdin_environment_and_bounded_output() {
     let mut cmd = command("read x; printf '%s:%s' \"$x\" \"$WP009_TEST\"; printf err >&2; exit 7");
     cmd.env = BTreeMap::from([("WP009_TEST".into(), "value".into())]);
@@ -39,7 +39,7 @@ async fn exits_stdin_environment_and_bounded_output() {
     assert!(result.require_exit_in(&[7]).is_ok());
 }
 
-#[tokio::test]
+#[compio::test]
 async fn signal_settlement_is_not_a_successful_exit() {
     let mut child = process::spawn(command("kill -TERM $$")).await.unwrap();
     assert_eq!(child.wait().await.unwrap().signal, Some(libc::SIGTERM));
@@ -50,7 +50,7 @@ async fn signal_settlement_is_not_a_successful_exit() {
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn line_stream_filters_empty_lines_preserves_utf8_and_checks_only_explicit_exit_codes() {
     let mut stream = process::run_stream(
         command("printf 'é\\r\\n\\nline\\ntail'; printf why >&2; exit 7"),
@@ -85,16 +85,16 @@ async fn line_stream_filters_empty_lines_preserves_utf8_and_checks_only_explicit
     assert!(result.is_err());
 }
 
-#[tokio::test]
+#[compio::test]
 async fn streaming_interleave_cancellation_and_tree_kill() {
     let mut child = process::spawn(command(
         "printf out; read x; printf err >&2; read x; printf end; read x",
     ))
     .await
     .unwrap();
-    let mut output = child.take_output().unwrap();
+    let output = child.take_output().unwrap();
     assert_eq!(
-        tokio::time::timeout(Duration::from_secs(5), output.recv())
+        ycoding_core::exec::timeout(Duration::from_secs(5), output.recv())
             .await
             .unwrap()
             .unwrap()
@@ -102,7 +102,7 @@ async fn streaming_interleave_cancellation_and_tree_kill() {
         StreamKind::Stdout
     );
     child.write(b"one\n".to_vec()).await.unwrap();
-    let chunk = tokio::time::timeout(Duration::from_secs(5), output.recv())
+    let chunk = ycoding_core::exec::timeout(Duration::from_secs(5), output.recv())
         .await
         .unwrap()
         .unwrap();
@@ -112,7 +112,7 @@ async fn streaming_interleave_cancellation_and_tree_kill() {
     );
     child.write(b"two\n".to_vec()).await.unwrap();
     assert_eq!(
-        tokio::time::timeout(Duration::from_secs(5), output.recv())
+        ycoding_core::exec::timeout(Duration::from_secs(5), output.recv())
             .await
             .unwrap()
             .unwrap()
@@ -121,7 +121,7 @@ async fn streaming_interleave_cancellation_and_tree_kill() {
     );
     child.terminate(Termination::Cancelled).await.unwrap();
     assert_eq!(
-        tokio::time::timeout(Duration::from_secs(5), child.wait())
+        ycoding_core::exec::timeout(Duration::from_secs(5), child.wait())
             .await
             .unwrap()
             .unwrap()
@@ -131,10 +131,10 @@ async fn streaming_interleave_cancellation_and_tree_kill() {
     assert!(process::identity(child.pid()).await.unwrap().is_none());
 
     let mut child = process::spawn(command("trap '' TERM; /bin/sh -c 'trap \"\" TERM; /bin/sh -c \"trap \\\"\\\" TERM; echo grand:\\$\\$; exec tail -f /dev/null\" & echo child:$$; wait' & wait")).await.unwrap();
-    let mut output = child.take_output().unwrap();
+    let output = child.take_output().unwrap();
     let mut text = String::new();
     let mut pids = Vec::new();
-    tokio::time::timeout(Duration::from_secs(5), async {
+    ycoding_core::exec::timeout(Duration::from_secs(5), async {
         while pids.len() < 2 {
             text.push_str(&String::from_utf8_lossy(
                 &output.recv().await.unwrap().bytes,
@@ -151,7 +151,7 @@ async fn streaming_interleave_cancellation_and_tree_kill() {
     .await
     .unwrap();
     child.set_timeout(Duration::from_millis(1)).await.unwrap();
-    let exit = tokio::time::timeout(Duration::from_secs(8), child.wait())
+    let exit = ycoding_core::exec::timeout(Duration::from_secs(8), child.wait())
         .await
         .unwrap()
         .unwrap();
@@ -164,7 +164,7 @@ async fn streaming_interleave_cancellation_and_tree_kill() {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn spawn_failure_and_cwd_error_are_reported() {
     assert!(
         process::spawn(Command::new("/definitely-missing-wp009", [] as [&str; 0]))
@@ -176,7 +176,7 @@ async fn spawn_failure_and_cwd_error_are_reported() {
     assert!(process::spawn(cmd).await.is_err());
 }
 
-#[tokio::test]
+#[compio::test]
 async fn spawned_process_owns_a_detached_session_and_group() {
     let mut child = process::spawn(command("exec tail -f /dev/null"))
         .await
@@ -226,45 +226,46 @@ fn sandbox_prepare_confines_sandboxed_and_leaves_full_access_unconfined() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn output_backpressure_does_not_prevent_timeout_tree_cleanup() {
     let mut cmd = command("yes wp009-output-pressure");
     cmd.timeout = Duration::from_millis(100);
     let mut child = process::spawn(cmd).await.unwrap();
-    let mut output = child.take_output().unwrap();
-    let first = tokio::time::timeout(Duration::from_secs(5), output.recv())
+    let output = child.take_output().unwrap();
+    let first = ycoding_core::exec::timeout(Duration::from_secs(5), output.recv())
         .await
         .unwrap()
         .unwrap();
     assert!(!first.bytes.is_empty());
     let identity = process::identity(child.pid()).await.unwrap().unwrap();
-    tokio::time::timeout(Duration::from_secs(5), async {
+    ycoding_core::exec::timeout(Duration::from_secs(5), async {
         loop {
             if process::identity(child.pid()).await.unwrap().as_ref() != Some(&identity) {
                 break;
             }
-            tokio::task::yield_now().await;
+            ycoding_core::exec::yield_now().await;
         }
     })
     .await
     .expect("timeout must reap the root even when output delivery is backpressured");
-    while output.recv().await.is_some() {}
+    while output.recv().await.is_ok() {}
     assert_eq!(child.wait().await.unwrap().reason, Termination::Timeout);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn blocked_stdin_write_does_not_prevent_cancellation() {
     let mut child = process::spawn(command("printf READY; exec tail -f /dev/null"))
         .await
         .unwrap();
-    let mut output = child.take_output().unwrap();
+    let output = child.take_output().unwrap();
     assert_eq!(output.recv().await.unwrap().bytes, b"READY");
     let control = child.control();
-    let writer = tokio::spawn(async move { control.write(vec![b'x'; 2 * 1024 * 1024]).await });
+    let writer =
+        ycoding_core::exec::spawn(async move { control.write(vec![b'x'; 2 * 1024 * 1024]).await });
     child.set_timeout(Duration::from_millis(10)).await.unwrap();
-    let result = tokio::time::timeout(Duration::from_secs(5), child.wait()).await;
+    let result = ycoding_core::exec::timeout(Duration::from_secs(5), child.wait()).await;
     drop(child);
-    let write_result = tokio::time::timeout(Duration::from_secs(5), writer)
+    let write_result = ycoding_core::exec::timeout(Duration::from_secs(5), writer)
         .await
         .unwrap()
         .unwrap();
@@ -277,11 +278,11 @@ async fn blocked_stdin_write_does_not_prevent_cancellation() {
         Termination::Timeout
     );
 }
-#[tokio::test]
+#[compio::test]
 async fn run_keeps_command_timeout_when_no_run_override_is_supplied() {
     let mut cmd = command("printf ready; exec tail -f /dev/null");
     cmd.timeout = Duration::from_millis(20);
-    let result = tokio::time::timeout(
+    let result = ycoding_core::exec::timeout(
         Duration::from_secs(1),
         process::run(cmd, RunOptions::default()),
     )
@@ -289,16 +290,16 @@ async fn run_keeps_command_timeout_when_no_run_override_is_supplied() {
     assert!(result.is_ok(), "run discarded the command deadline");
     assert!(result.unwrap().is_err());
 }
-#[tokio::test]
+#[compio::test]
 async fn configurable_codex_shutdown_terms_waits_half_second_and_forces_stubborn_child() {
     let mut child = process::spawn(command(
         "trap '' TERM; printf READY; exec tail -f /dev/null",
     ))
     .await
     .unwrap();
-    let mut output = child.take_output().unwrap();
+    let output = child.take_output().unwrap();
     assert_eq!(output.recv().await.unwrap().bytes, b"READY");
-    let started = tokio::time::Instant::now();
+    let started = std::time::Instant::now();
     let exit = child.shutdown(Duration::from_millis(500)).await.unwrap();
     assert_eq!(exit.signal, Some(libc::SIGKILL));
     assert!(started.elapsed() >= Duration::from_millis(450));
@@ -307,7 +308,7 @@ async fn configurable_codex_shutdown_terms_waits_half_second_and_forces_stubborn
         "Codex shutdown used the shell's three-second grace"
     );
 }
-#[tokio::test]
+#[compio::test]
 async fn termination_grants_the_grace_to_group_members_after_the_leader_exits_first() {
     let marker = std::env::temp_dir().join(format!(
         "ycoding-w50-grace-{}-{}",
@@ -321,18 +322,18 @@ async fn termination_grants_the_grace_to_group_members_after_the_leader_exits_fi
     )))
     .await
     .unwrap();
-    let mut output = child.take_output().unwrap();
+    let output = child.take_output().unwrap();
     assert_eq!(
-        tokio::time::timeout(Duration::from_secs(5), output.recv())
+        ycoding_core::exec::timeout(Duration::from_secs(5), output.recv())
             .await
             .unwrap()
             .unwrap()
             .bytes,
         b"READY"
     );
-    let started = tokio::time::Instant::now();
+    let started = std::time::Instant::now();
     child.terminate(Termination::Killed).await.unwrap();
-    let exit = tokio::time::timeout(Duration::from_secs(8), child.wait())
+    let exit = ycoding_core::exec::timeout(Duration::from_secs(8), child.wait())
         .await
         .unwrap();
     let written = std::fs::read_to_string(&marker);
@@ -346,7 +347,7 @@ async fn termination_grants_the_grace_to_group_members_after_the_leader_exits_fi
     assert!(started.elapsed() < Duration::from_secs(3));
 }
 
-#[tokio::test]
+#[compio::test]
 async fn line_stream_strips_only_the_initial_decoder_bom() {
     let mut stream = process::run_stream(
         command(r"printf '\357\273\277first\n\357\273\277second\n'"),

@@ -12,7 +12,9 @@ use super::{
     },
     native::{Configuration, Host},
 };
+use crate::exec::JoinSet;
 use durable::Reply;
+use see::sync as watch;
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::{
@@ -21,7 +23,6 @@ use std::{
     },
     time::Duration,
 };
-use tokio::{sync::watch, task::JoinSet};
 use ycoding_schema::{JsonValue, LosslessString, ObjectEncoder, stringify_json};
 
 #[derive(Clone, Copy)]
@@ -164,7 +165,8 @@ impl Drop for Completion {
     fn drop(&mut self) {
         let unfinished = self.result.borrow().is_none();
         if unfinished {
-            self.result
+            let _ = self
+                .result
                 .send_replace(Some(Err(Error::new(Problem::Connection))));
         }
         if let Some(owner) = self.owner.upgrade() {
@@ -278,7 +280,7 @@ impl Service {
                 };
                 tasks.spawn(async move {
                     let value = work.run(operation, request, &expected).await;
-                    completion.result.send_replace(Some(value));
+                    let _ = completion.result.send_replace(Some(value));
                 });
                 receiver
             }
@@ -293,14 +295,21 @@ impl Service {
                     .map_err(Error::public)?;
                 return value.map_err(Error::public);
             }
-            result
-                .changed()
-                .await
-                .map_err(|_| Error::new(Problem::Connection).public())?;
+            if result.changed().await.is_err() {
+                if let Some(value) = result.borrow_and_update().clone() {
+                    self.0
+                        .work
+                        .rest
+                        .fence(&configuration)
+                        .map_err(Error::public)?;
+                    return value.map_err(Error::public);
+                }
+                return Err(Error::new(Problem::Connection).public());
+            }
         }
     }
 
-    pub fn subscribe_turn_idle(&self) -> tokio::sync::broadcast::Receiver<String> {
+    pub fn subscribe_turn_idle(&self) -> async_broadcast::Receiver<String> {
         self.0.work.durable.subscribe_turn_idle()
     }
 
@@ -313,7 +322,7 @@ impl Service {
                 .tasks
                 .lock()
                 .unwrap_or_else(|error| error.into_inner());
-            std::mem::replace(&mut *tasks, JoinSet::new())
+            std::mem::take(&mut *tasks)
         };
         let mut failed = false;
         while let Some(result) = tasks.join_next().await {
@@ -329,13 +338,13 @@ impl Service {
 
 impl Work {
     async fn context(&self) -> Result<rest::Context, Error> {
-        tokio::time::timeout(Duration::from_secs(30), self.rest.context())
+        crate::exec::timeout(Duration::from_secs(30), self.rest.context())
             .await
             .map_err(|_| Error::new(Problem::Connection))?
     }
 
     async fn member(&self, thread: &str) -> Result<Member, Error> {
-        tokio::time::timeout(Duration::from_secs(30), async {
+        crate::exec::timeout(Duration::from_secs(30), async {
             let primary = self.context().await?;
             let primary_members = self.rest.members(&primary).await?;
             if primary_members.iter().any(|id| id == thread) {
@@ -468,7 +477,7 @@ impl Work {
             if &owner.configuration != expected {
                 return Err(Error::new(Problem::Configuration));
             }
-            let (members, tasks, catalog) = tokio::join!(
+            let (members, tasks, catalog) = futures_util::join!(
                 self.rest.members(&owner),
                 self.rest.tasks(&owner),
                 self.catalog(expected)
@@ -559,7 +568,7 @@ impl Work {
                 ]);
                 let summary_path = format!("/v1/threads/{}", rest::segment(&thread));
                 let turns_path = format!("/v2/threads/{}/turns", rest::segment(&thread));
-                let (summary, history) = tokio::try_join!(
+                let (summary, history) = futures_util::try_join!(
                     self.rest.get(&owner, &summary_path, &[], true),
                     self.rest.get(&owner, &turns_path, &query, true)
                 )?;

@@ -1,6 +1,7 @@
 use super::{
     Cancellation, HttpRequest, Service, identity, random_id, storage, timestamp, unavailable, utf8,
 };
+use futures_util::FutureExt;
 use ring::hmac;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -161,7 +162,7 @@ impl Service {
             if total < 100 {
                 return Ok(deadline);
             }
-            tokio::task::yield_now().await;
+            crate::exec::yield_now().await;
         }
     }
 
@@ -221,7 +222,7 @@ impl Service {
             if total < 100 {
                 return Ok(());
             }
-            tokio::task::yield_now().await;
+            crate::exec::yield_now().await;
         }
     }
 
@@ -254,7 +255,7 @@ impl Service {
                 return Ok(false);
             }
             after = entries.last().map(|entry| entry.cursor.clone());
-            tokio::task::yield_now().await;
+            crate::exec::yield_now().await;
         }
     }
 
@@ -297,7 +298,7 @@ impl Service {
 
     pub async fn dispatch_once(&self, cancellation: Cancellation) -> Result<(), Failure> {
         let result = self.dispatch_pending(cancellation).await;
-        self.delivery_wake.notify_one();
+        self.delivery_wake.wake();
         result
     }
 
@@ -339,7 +340,7 @@ impl Service {
             if rows.len() == 100 || total < 100 {
                 break;
             }
-            tokio::task::yield_now().await;
+            crate::exec::yield_now().await;
         }
         drop(snapshot);
         let mut blocked = BTreeSet::new();
@@ -501,7 +502,20 @@ impl Service {
                 ),
                 timeout_ms: timeout,
             };
-            let sent = tokio::select! {biased;_=cancellation.cancelled()=>{token.cancel();Err(super::authorization_unavailable())},result=self.send(request,token.clone(),Some(permit.cancellation.clone()))=>result};
+            let sent = {
+                let cancelled = cancellation.cancelled().fuse();
+                let send = self
+                    .send(request, token.clone(), Some(permit.cancellation.clone()))
+                    .fuse();
+                futures_util::pin_mut!(cancelled, send);
+                futures_util::select_biased! {
+                    _ = cancelled => {
+                        token.cancel();
+                        Err(super::authorization_unavailable())
+                    }
+                    result = send => result,
+                }
+            };
             self.inflight
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -634,7 +648,7 @@ impl Service {
                         break;
                     }
                     cursor = entries.last().map(|entry| entry.cursor.clone());
-                    tokio::task::yield_now().await;
+                    crate::exec::yield_now().await;
                 }
                 if later {
                     continue;
@@ -675,12 +689,12 @@ impl Service {
                     .map_err(storage)?
                     .await
                     .map_err(storage)?;
-                self.delivery_wake.notify_one();
+                self.delivery_wake.wake();
             }
             if total < 100 {
                 return Ok(());
             }
-            tokio::task::yield_now().await;
+            crate::exec::yield_now().await;
         }
     }
 }

@@ -4,20 +4,21 @@
 mod launcher;
 mod support;
 
-use launcher::{Directory, Runtime, read, string};
-use prost::Message;
-use std::{net::SocketAddr, os::unix::fs::PermissionsExt, process::Command, time::Duration};
-use tokio::{
+use compio::{
+    BufResult,
     io::{AsyncReadExt, AsyncWriteExt},
     net::TcpStream,
 };
+use launcher::{Directory, Runtime, read, string};
+use prost::Message;
+use std::{net::SocketAddr, os::unix::fs::PermissionsExt, process::Command, time::Duration};
 use ycoding_core::meeting::discovery;
 use ycoding_core::ycoding_schema::{JsonValue, parse_json, stringify_json};
 use ycoding_protocol::v5;
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn packaged_runtime_serves_the_existing_meeting_clients_without_adjacent_assets() {
-    tokio::time::timeout(Duration::from_secs(90), async {
+    ycoding_core::exec::timeout(Duration::from_secs(90), async {
         let directory = Directory::new();
         let project = directory.0.join("project");
         let package = directory.0.join("package");
@@ -141,7 +142,7 @@ async fn packaged_runtime_serves_the_existing_meeting_clients_without_adjacent_a
             Some(&JsonValue::Array(vec![]))
         );
 
-        let inventory = tokio::time::timeout(Duration::from_secs(25), meeting_request(
+        let inventory = ycoding_core::exec::timeout(Duration::from_secs(25), meeting_request(
             address,
             "/control",
             Some(&bridge.descriptor().token),
@@ -190,16 +191,14 @@ async fn meeting_request(
     });
     let mut stream = TcpStream::connect(address).await.unwrap();
     stream
-        .write_all(
-            format!(
-                "{method} {path} HTTP/1.1\r\nHost: {address}\r\nConnection: close\r\n{authorization}{content}"
-            )
-            .as_bytes(),
-        )
+        .write_all(format!(
+            "{method} {path} HTTP/1.1\r\nHost: {address}\r\nConnection: close\r\n{authorization}{content}"
+        ))
         .await
+        .0
         .unwrap();
-    let mut response = String::new();
-    stream.read_to_string(&mut response).await.unwrap();
+    let BufResult(res, response) = stream.read_to_string(String::new()).await;
+    res.unwrap();
     let (head, body) = response.split_once("\r\n\r\n").unwrap();
     assert_eq!(head.lines().next().unwrap(), "HTTP/1.1 200 OK", "{path}");
     assert!(

@@ -69,7 +69,7 @@ async fn services(
     seen: Arc<std::sync::Mutex<Vec<Value>>>,
 ) -> (
     ycoding_core::extension::SessionServices,
-    tokio::task::JoinHandle<()>,
+    ycoding_core::exec::TaskHandle<()>,
 ) {
     use ycoding_core::{
         resources::{
@@ -78,9 +78,9 @@ async fn services(
         session::{generate, runner},
         tools::policy::helper,
     };
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let listener = compio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
-    let server = tokio::spawn(async move {
+    let server = ycoding_core::exec::spawn(async move {
         let app = axum::Router::new().route(
             "/chat/completions",
             axum::routing::post(move |body: String| {
@@ -91,7 +91,7 @@ async fn services(
                 }
             }),
         );
-        axum::serve(listener, app).await.unwrap();
+        cyper_axum::serve(listener, app).await.unwrap();
     });
     let mut catalog = Catalog::default();
     catalog.configure(&[parse_json(&serde_json::json!({"providers":{"fixture":{"package":"@ycoding-ai/ai/providers/openai-compatible","settings":{"apiKey":"fixture-key","baseURL":url},"models":{"code":{"name":"Code","capabilities":{"input":["text"],"output":["text"]}}}}}}).to_string()).unwrap()]).unwrap();
@@ -240,7 +240,7 @@ async fn summary(fixture: &ToolFixture, scopes: &[&str], host: Host) -> Value {
     serde_json::from_str(&stringify_json(&settlement.output.unwrap().structured)).unwrap()
 }
 
-#[tokio::test]
+#[compio::test]
 async fn session_calls_stay_inside_the_hosts_location_and_follow_durable_admission() {
     let store = support::store();
     let mut far = support::record("ses_far");
@@ -277,7 +277,7 @@ async fn session_calls_stay_inside_the_hosts_location_and_follow_durable_admissi
     let id = |value: &str| session::Id::new(value).unwrap();
     let fixture = ToolFixture::new();
     let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
-    let (services, server) = services(&fixture, &sessions, store.client(), seen.clone()).await;
+    let (services, mut server) = services(&fixture, &sessions, store.client(), seen.clone()).await;
     let services = Arc::new(services);
     let host = || Host {
         sessions: Some(SessionHost {

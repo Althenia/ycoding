@@ -5,7 +5,7 @@ use ycoding_core::resources::{
 use ycoding_schema::{DomainDecode, location, parse_json, schema::NonNegativeInt};
 use ycoding_store::{Metadata, Options, Store, native};
 
-#[tokio::test]
+#[compio::test]
 async fn stale_publication_cannot_replace_current_generation() {
     let store = Store::disposable(
         Options::core(),

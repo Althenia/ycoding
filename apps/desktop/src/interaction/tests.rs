@@ -139,7 +139,7 @@ fn preview_requires_explicit_reveal_and_discards_stale_event_generations() {
     assert!(flow.next().is_none());
 }
 
-#[tokio::test]
+#[compio::test]
 async fn stop_does_not_wait_for_an_in_flight_resume() {
     let generation = Generation(GENERATION.into());
     let mut flow = Flow::new(owner(), true);
@@ -154,7 +154,7 @@ async fn stop_does_not_wait_for_an_in_flight_resume() {
         })),
     );
     flow.command(Command::Resume(generation.clone()));
-    let resume = tokio::spawn(std::future::pending::<()>());
+    let resume = crate::runtime::spawn(std::future::pending::<()>());
     flow.flight = Some((1, flow.next().unwrap(), resume.abort_handle()));
     flow.command(Command::Stop(generation.clone()));
     assert!(!resume.is_finished());
@@ -236,7 +236,7 @@ impl Client for ClientFixture {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn native_interaction_calls_carry_the_exact_session_revision_and_generation() {
     let client = Arc::new(ClientFixture {
         endpoint: "http://127.0.0.1:1234".parse().unwrap(),

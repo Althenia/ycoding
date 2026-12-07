@@ -11,6 +11,12 @@ local-bundle = []
 visual-fixture = ["dep:gpui_macos", "gpui_macos/test-support"]
 
 [dependencies]
+async-channel.workspace = true
+compio.workspace = true
+futures-channel.workspace = true
+futures-util.workspace = true
+maitake-sync.workspace = true
+see.workspace = true
 ycoding-client = { path = "../client" }
 ycoding-crash = { path = "../crash" }
 ycoding-jsonc = { path = "../jsonc" }
@@ -24,7 +30,6 @@ serde = { workspace = true, features = ["alloc"] }
 serde_json.workspace = true
 syntect = { version = "=5.3.0", default-features = false, features = ["default-fancy"] }
 thiserror.workspace = true
-tokio.workspace = true
 two-face = { version = "=0.5.3", default-features = false, features = ["syntect-fancy"] }
 url.workspace = true
 vt100 = "0.16"

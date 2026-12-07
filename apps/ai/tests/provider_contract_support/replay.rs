@@ -1,10 +1,12 @@
-use std::{collections::VecDeque, time::Duration};
-use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
+use compio::{
+    BufResult,
+    io::{AsyncRead, AsyncWrite, AsyncWriteExt},
     net::TcpListener,
-    sync::oneshot,
-    task::JoinHandle,
+    runtime::JoinHandle,
 };
+use futures_channel::oneshot;
+use futures_util::FutureExt;
+use std::{collections::VecDeque, time::Duration};
 
 pub struct Reply {
     pub method: &'static str,
@@ -56,23 +58,23 @@ impl Replay {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
         let origin = base.clone();
-        let (stop, mut stopped) = oneshot::channel();
-        let task = tokio::spawn(async move {
+        let (stop, stopped) = oneshot::channel();
+        let task = compio::runtime::spawn(async move {
+            let mut stopped = stopped.fuse();
             let mut replies = VecDeque::from(replies);
             let mut captured = Vec::new();
             loop {
-                let (mut socket, _) = tokio::select! {
-                    biased;
-                    accepted = listener.accept() => accepted.unwrap(),
-                    _ = &mut stopped => break,
+                let (mut socket, _) = futures_util::select_biased! {
+                    accepted = listener.accept().fuse() => accepted.unwrap(),
+                    _ = stopped => break,
                 };
-                let observed = tokio::time::timeout(Duration::from_secs(15), async {
+                let observed = compio::time::timeout(Duration::from_secs(15), async {
                     let mut bytes = Vec::new();
-                    let mut buffer = [0; 4096];
                     let boundary = loop {
-                        let count = socket.read(&mut buffer).await.unwrap();
+                        let BufResult(res, chunk) = socket.read(Vec::with_capacity(4096)).await;
+                        let count = res.unwrap();
                         assert_ne!(count, 0, "request headers truncated");
-                        bytes.extend_from_slice(&buffer[..count]);
+                        bytes.extend_from_slice(&chunk[..count]);
                         assert!(bytes.len() <= 4 * 1024 * 1024, "unbounded request");
                         if let Some(end) = bytes.windows(4).position(|part| part == b"\r\n\r\n") {
                             break end + 4;
@@ -89,9 +91,10 @@ impl Replay {
                         .unwrap_or(0);
                     assert!(length <= 4 * 1024 * 1024);
                     while bytes.len() - boundary < length {
-                        let count = socket.read(&mut buffer).await.unwrap();
+                        let BufResult(res, chunk) = socket.read(Vec::with_capacity(4096)).await;
+                        let count = res.unwrap();
                         assert_ne!(count, 0, "request body truncated");
-                        bytes.extend_from_slice(&buffer[..count]);
+                        bytes.extend_from_slice(&chunk[..count]);
                     }
                     Captured {
                         headers,
@@ -117,12 +120,19 @@ impl Replay {
                     }),
                     "unplanned provider authority"
                 );
-                socket.write_all(format!(
-                    "HTTP/1.1 {} Replay\r\nContent-Type: {}\r\nContent-Length: {}\r\n{}Connection: close\r\n\r\n",
-                    reply.status, reply.content_type, reply.body.len(), reply.headers,
-                ).as_bytes()).await.unwrap();
+                socket
+                    .write_all(format!(
+                        "HTTP/1.1 {} Replay\r\nContent-Type: {}\r\nContent-Length: {}\r\n{}Connection: close\r\n\r\n",
+                        reply.status,
+                        reply.content_type,
+                        reply.body.len(),
+                        reply.headers,
+                    ))
+                    .await
+                    .0
+                    .unwrap();
                 for chunk in reply.body.as_bytes().chunks(7) {
-                    socket.write_all(chunk).await.unwrap();
+                    socket.write_all(chunk.to_vec()).await.0.unwrap();
                 }
                 socket.shutdown().await.unwrap();
                 captured.push(observed);
@@ -140,19 +150,19 @@ impl Replay {
         }
     }
 
-    pub fn client(&self) -> reqwest::Client {
-        reqwest::Client::builder()
-            .no_proxy()
-            .proxy(reqwest::Proxy::all(&self.base).unwrap())
-            .redirect(reqwest::redirect::Policy::none())
-            .timeout(Duration::from_secs(15))
+    pub fn client(&self) -> cyper::Client {
+        let _ = compio::rustls::crypto::ring::default_provider().install_default();
+        cyper::Client::builder()
+            .use_rustls_default()
+            .proxy(cyper::proxy::Proxy::all(&self.base).unwrap())
+            .redirect(cyper::redirect::Policy::none())
             .build()
             .unwrap()
     }
 
     pub async fn finish(mut self) -> Vec<Captured> {
         let _ = self.stop.take().unwrap().send(());
-        tokio::time::timeout(Duration::from_secs(15), self.task.take().unwrap())
+        compio::time::timeout(Duration::from_secs(15), self.task.take().unwrap())
             .await
             .unwrap()
             .unwrap()
@@ -161,8 +171,6 @@ impl Replay {
 
 impl Drop for Replay {
     fn drop(&mut self) {
-        if let Some(task) = &self.task {
-            task.abort();
-        }
+        let _ = self.task.take();
     }
 }

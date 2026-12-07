@@ -3,17 +3,16 @@ mod production_owner;
 
 mod support;
 
+use compio::net::TcpListener;
+use futures_channel::oneshot;
+use maitake_sync::WaitQueue;
 use prost::Message;
 use std::{
     collections::{BTreeMap, VecDeque},
     sync::{Arc, Mutex},
     time::Duration,
 };
-use tokio::{
-    net::TcpListener,
-    sync::{Notify, mpsc, oneshot},
-    time::timeout,
-};
+use ycoding_core::exec::timeout;
 use ycoding_core::{
     event_feed::{Feed, Scope},
     meeting::{discovery, store::MeetingDatabase},
@@ -50,10 +49,10 @@ fn disk_configuration_composes_location_helpers() {
 async fn production_flow(host: &production_owner::Host) {
     let model_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let endpoint = format!("http://{}", model_listener.local_addr().unwrap());
-    let (requests, mut received) = mpsc::unbounded_channel();
+    let (requests, received) = async_channel::unbounded();
     let replies = Arc::new(Mutex::new(VecDeque::<(u16, &'static str)>::new()));
     let scripted = replies.clone();
-    let hold = Arc::new(tokio::sync::Mutex::new(None::<oneshot::Receiver<()>>));
+    let hold = Arc::new(maitake_sync::Mutex::new(None::<oneshot::Receiver<()>>));
     let held = hold.clone();
     let current_catalog = Arc::new(Mutex::new(String::new()));
     let catalog_reply = current_catalog.clone();
@@ -111,7 +110,7 @@ async fn production_flow(host: &production_owner::Host) {
                                 ),
                             );
                         }
-                        requests.send(body).unwrap();
+                        requests.try_send(body).unwrap();
                         if let Some(release) = held.lock().await.take() {
                             let _ = release.await;
                         }
@@ -134,8 +133,8 @@ async fn production_flow(host: &production_owner::Host) {
             ),
         );
     let (stop_model, stopped_model) = oneshot::channel::<()>();
-    let model_server = tokio::spawn(async move {
-        axum::serve(model_listener, router)
+    let model_server = ycoding_core::exec::spawn_local(async move {
+        cyper_axum::serve(model_listener, router)
             .with_graceful_shutdown(async {
                 let _ = stopped_model.await;
             })
@@ -435,13 +434,13 @@ async fn production_flow(host: &production_owner::Host) {
         true
     });
     let retention = Feed::attach(&store.clone());
-    let notified = Arc::new(Notify::new());
+    let notified = Arc::new(WaitQueue::new());
     let wake = notified.clone();
     let deleted = retention
         .subscribe(
             Scope::Session(session::Id::new("ses_idle").unwrap()),
             None,
-            move || wake.notify_one(),
+            move || wake.wake(),
         )
         .unwrap();
     let core = Core::production(
@@ -718,7 +717,7 @@ async fn production_flow(host: &production_owner::Host) {
         &canonical.production.as_ref().unwrap().tools
     ));
     if deleted.next().unwrap().is_none() {
-        notified.notified().await;
+        let _ = notified.wait().await;
     }
     assert!(
         core.sessions
@@ -753,7 +752,7 @@ async fn production_flow(host: &production_owner::Host) {
         provider_request::ReportInput::decode(&parse_json(r#"{"group":"model"}"#).unwrap())
             .unwrap();
     timeout(Duration::from_secs(15), async {
-        let mut publication = tokio::time::interval(Duration::from_millis(20));
+        let mut publication = ycoding_core::exec::interval(Duration::from_millis(20));
         loop {
             publication.tick().await;
             let summary = core.sessions.usage(&usage_session).map(|_| ());
@@ -1156,7 +1155,7 @@ async fn production_flow(host: &production_owner::Host) {
     let shell = tools
         .invoke(
             "shell",
-            parse_json(r#"{"command":"printf production-shell"}"#).unwrap(),
+            parse_json(r#"{"command":"printf production-shell","background":false}"#).unwrap(),
             Context::new("ses_production", "god", "msg_tool", "call_shell").unwrap(),
         )
         .await
@@ -1177,7 +1176,7 @@ async fn production_flow(host: &production_owner::Host) {
         .materialize(&other.agents.snapshot().default().unwrap().permissions)
         .invoke(
             "shell",
-            parse_json(r#"{"command":"printf other-shell"}"#).unwrap(),
+            parse_json(r#"{"command":"printf other-shell","background":false}"#).unwrap(),
             Context::new("ses_other_location", "god", "msg_other", "call_other_shell").unwrap(),
         )
         .await
@@ -1359,7 +1358,7 @@ async fn production_flow(host: &production_owner::Host) {
                 {
                     break;
                 }
-                tokio::task::yield_now().await;
+                ycoding_core::exec::yield_now().await;
             }
         })
         .await
@@ -1473,7 +1472,7 @@ async fn production_flow(host: &production_owner::Host) {
     ));
     assert!(
         ycoding_core::ycoding_schema::stringify_json(&received.recv().await.unwrap())
-            .contains("Predict the user's next message")
+            .contains("Predict the next request message")
     );
     for agent in [
         "invalid",
@@ -1793,7 +1792,7 @@ async fn production_flow(host: &production_owner::Host) {
         status: &discovery_status,
         calls: &discovery_calls,
         hold: &hold,
-        received: &mut received,
+        received: &received,
         wire: &mut wire,
     }
     .run()
@@ -1865,8 +1864,8 @@ struct RefreshFlow<'a> {
     catalog: &'a Arc<Mutex<String>>,
     status: &'a Arc<std::sync::atomic::AtomicU16>,
     calls: &'a Arc<std::sync::atomic::AtomicUsize>,
-    hold: &'a Arc<tokio::sync::Mutex<Option<oneshot::Receiver<()>>>>,
-    received: &'a mut mpsc::UnboundedReceiver<JsonValue>,
+    hold: &'a Arc<maitake_sync::Mutex<Option<oneshot::Receiver<()>>>>,
+    received: &'a async_channel::Receiver<JsonValue>,
     wire: &'a mut support::Client,
 }
 
@@ -1896,7 +1895,7 @@ impl RefreshFlow<'_> {
         let generator = original.generate.clone();
         let (release, waiting) = oneshot::channel();
         *self.hold.lock().await = Some(waiting);
-        let held = tokio::spawn(async move {
+        let held = ycoding_core::exec::spawn(async move {
             generator
                 .text(ycoding_core::resources::generate::Input {
                     prompt: "Held old-generation request".into(),
@@ -1937,12 +1936,12 @@ impl RefreshFlow<'_> {
             )
             .unwrap(),
         );
-        let notified = Arc::new(Notify::new());
+        let notified = Arc::new(WaitQueue::new());
         let wake = notified.clone();
         let updates = self
             .core
             .events
-            .subscribe(Scope::Global, None, move || wake.notify_one())
+            .subscribe(Scope::Global, None, move || wake.wake())
             .unwrap();
         std::fs::write(
             &path,
@@ -1993,7 +1992,7 @@ impl RefreshFlow<'_> {
                 {
                     break;
                 }
-                notified.notified().await;
+                let _ = notified.wait().await;
                 while updates.next().unwrap().is_some() {}
             }
         })
@@ -2556,13 +2555,16 @@ struct ShellShutdown(Arc<ycoding_core::platform::shell::Shell>);
 
 impl Drop for ShellShutdown {
     fn drop(&mut self) {
-        let Ok(handle) = tokio::runtime::Handle::try_current() else {
-            return;
-        };
-        tokio::task::block_in_place(|| {
-            handle.block_on(async {
-                let _ = tokio::time::timeout(Duration::from_secs(10), self.0.shutdown()).await;
-            })
-        });
+        let shell = self.0.clone();
+        let _ = std::thread::spawn(move || {
+            let Ok(runtime) = compio::runtime::Runtime::new() else {
+                return;
+            };
+            runtime.block_on(async move {
+                let _ =
+                    ycoding_core::exec::timeout(Duration::from_secs(10), shell.shutdown()).await;
+            });
+        })
+        .join();
     }
 }

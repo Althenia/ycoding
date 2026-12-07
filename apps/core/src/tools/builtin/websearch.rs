@@ -6,6 +6,7 @@ use crate::tools::{
     context::{Context, policy::LeafPolicy},
     registry::{Failure, Tool, ToolFuture},
 };
+use futures_util::FutureExt;
 use std::{collections::BTreeMap, sync::Arc, time::Duration};
 use ycoding_ai::llm::{ToolDefinition, ToolOutput};
 use ycoding_schema::{
@@ -141,7 +142,7 @@ fn payload(payload: &str) -> Result<Option<LosslessString>, Failure> {
 }
 
 pub struct WebSearch {
-    pub client: reqwest::Client,
+    pub client: crate::exec::HttpClient,
     pub config: Config,
     pub configuration: Option<Arc<crate::resources::config::Configuration>>,
     pub policy: Arc<LeafPolicy>,
@@ -153,10 +154,9 @@ pub struct WebSearch {
 impl WebSearch {
     pub fn new(config: Config, policy: Arc<LeafPolicy>, version: String) -> Result<Self, Failure> {
         Ok(Self {
-            client: reqwest::Client::builder()
-                .no_proxy()
-                .build()
-                .map_err(|_| Failure::message("Web search client unavailable"))?,
+            client: crate::exec::HttpClient::new(|| {
+                crate::exec::http_client_builder().no_proxy().build()
+            }),
             config,
             configuration: None,
             policy,
@@ -302,41 +302,54 @@ impl Tool for WebSearch {
                 let mut request = self
                     .client
                     .post(endpoint)
-                    .header("Accept", "application/json, text/event-stream")
-                    .header("Content-Type", "application/json")
-                    .timeout(Duration::from_secs(25))
+                    .and_then(|builder| {
+                        builder.header("Accept", "application/json, text/event-stream")
+                    })
+                    .and_then(|builder| builder.header("Content-Type", "application/json"))
+                    .map_err(|_| Failure::message("Search transport failed"))?
                     .body(ycoding_schema::stringify_json(&body));
                 if provider == Provider::Exa
                     && let Some(key) = &self.config.exa_api_key
                     && !key.is_empty()
                 {
-                    request = request.header("x-api-key", key);
+                    request = request
+                        .header("x-api-key", key)
+                        .map_err(|_| Failure::message("Search transport failed"))?;
                 }
                 if provider == Provider::Parallel {
-                    request = request.header("User-Agent", format!("ycoding/{}", self.version));
+                    request = request
+                        .header("User-Agent", format!("ycoding/{}", self.version))
+                        .map_err(|_| Failure::message("Search transport failed"))?;
                     if let Some(key) = &self.config.parallel_api_key
                         && !key.is_empty()
                     {
-                        request = request.bearer_auth(key);
+                        request = request
+                            .bearer_auth(key)
+                            .map_err(|_| Failure::message("Search transport failed"))?;
                     }
                 }
-                let response = request
-                    .send()
-                    .await
-                    .map_err(|_| Failure::message("Search transport failed"))?
-                    .error_for_status()
-                    .map_err(|_| Failure::message("Search response failed"))?;
-                let bytes = http_body::collect(response, MAX_RESPONSE_BYTES)
-                    .await
-                    .map_err(|_| {
-                        Failure::message("Search response exceeded its limit or failed")
-                    })?;
+                let bytes = crate::exec::timeout(Duration::from_secs(25), async {
+                    let response = request
+                        .send()
+                        .await
+                        .map_err(|_| Failure::message("Search transport failed"))?;
+                    if !response.status().is_success() {
+                        return Err(Failure::message("Search response failed"));
+                    }
+                    http_body::collect(response, MAX_RESPONSE_BYTES)
+                        .await
+                        .map_err(|_| {
+                            Failure::message("Search response exceeded its limit or failed")
+                        })
+                })
+                .await
+                .map_err(|_| Failure::message("Search transport failed"))??;
                 Ok::<_, Failure>(
                     parse_response(&String::from_utf8_lossy(&bytes))?
                         .unwrap_or_else(|| NO_RESULTS.into()),
                 )
             };
-            let text = tokio::select! { result = request => result.map_err(|error| match error { Failure::Cancelled | Failure::Defect(_) => error, _ => Failure::message(format!("Unable to search the web for {}", String::from_utf16_lossy(&query.code_units().collect::<Vec<_>>()))) })?, _ = context.cancellation.cancelled() => return Err(Failure::Cancelled) };
+            let text = futures_util::select! { result = request.fuse() => result.map_err(|error| match error { Failure::Cancelled | Failure::Defect(_) => error, _ => Failure::message(format!("Unable to search the web for {}", String::from_utf16_lossy(&query.code_units().collect::<Vec<_>>()))) })?, _ = context.cancellation.cancelled().fuse() => return Err(Failure::Cancelled), };
             Ok(ToolOutput {
                 structured: ObjectEncoder::new()
                     .field("provider", provider.as_str())

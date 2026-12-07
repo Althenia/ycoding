@@ -1,23 +1,27 @@
 mod code_mode_regexp_fixture;
+use compio::{
+    BufResult,
+    io::{AsyncRead, AsyncWrite, AsyncWriteExt},
+    net::TcpListener,
+};
 use std::sync::{Arc, Mutex};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use ycoding_core::tools::code_mode::{
     Cancellation, ExecutionLimits, Runtime, ToolFailure, ToolHost, openapi,
 };
 use ycoding_schema::{JsonObject, JsonValue, parse_json};
 
-#[tokio::test]
+#[compio::test]
 async fn openapi_generated_tools_serialize_real_http_and_decode_vendor_json() {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let requests = Arc::new(Mutex::new(Vec::new()));
     let observed = requests.clone();
-    let server = tokio::spawn(async move {
+    let server = ycoding_core::exec::spawn(async move {
         let (mut connection, _) = listener.accept().await.unwrap();
         let mut bytes = Vec::new();
         loop {
-            let mut chunk = [0; 4096];
-            let size = connection.read(&mut chunk).await.unwrap();
+            let BufResult(res, chunk) = connection.read(Vec::with_capacity(4096)).await;
+            let size = res.unwrap();
             assert_ne!(size, 0);
             bytes.extend_from_slice(&chunk[..size]);
             if bytes.windows(4).any(|bytes| bytes == b"\r\n\r\n") {
@@ -28,7 +32,7 @@ async fn openapi_generated_tools_serialize_real_http_and_decode_vendor_json() {
             .lock()
             .unwrap()
             .push(String::from_utf8(bytes).unwrap());
-        connection.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/vnd.example+json\r\nContent-Length: 10\r\nConnection: close\r\n\r\n{\"id\":\"a\"}").await.unwrap();
+        connection.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/vnd.example+json\r\nContent-Length: 10\r\nConnection: close\r\n\r\n{\"id\":\"a\"}").await.0.unwrap();
     });
     let document = parse_json(r##"{"openapi":"3.1.0","paths":{"/users/{id}":{"get":{"operationId":"users.get","parameters":[{"name":"id","in":"path","schema":{"type":"string"}},{"name":"include","in":"query","explode":false,"schema":{"type":"array","items":{"type":"string"}}},{"name":"X-Trace","in":"header","schema":{"type":"string"}}],"responses":{"200":{"content":{"application/json":{"schema":{"type":"object","properties":{"id":{"type":"string"}}}}}}}}}}}"##).unwrap();
     let generated = openapi::Host::from_spec(
@@ -38,7 +42,7 @@ async fn openapi_generated_tools_serialize_real_http_and_decode_vendor_json() {
             namespace: Some("api".into()),
             headers: JsonObject::new(),
             auth: None,
-            client: reqwest::Client::new(),
+            client: ycoding_core::exec::HttpClient::default_client(),
         },
     );
     assert!(generated.skipped.is_empty(), "{:?}", generated.skipped);
@@ -75,7 +79,7 @@ fn openapi_skips_unsupported_transports_and_malformed_security_without_guessing(
             namespace: None,
             headers: JsonObject::new(),
             auth: None,
-            client: reqwest::Client::new(),
+            client: ycoding_core::exec::HttpClient::default_client(),
         },
     );
     assert!(generated.host.catalog().is_empty());
@@ -96,15 +100,15 @@ fn openapi_skips_unsupported_transports_and_malformed_security_without_guessing(
 
 const LIMIT: usize = 50 * 1024 * 1024;
 
-async fn serve(response: Vec<u8>) -> (String, tokio::task::JoinHandle<String>) {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+async fn serve(response: Vec<u8>) -> (String, ycoding_core::exec::TaskHandle<String>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
-    let server = tokio::spawn(async move {
+    let server = ycoding_core::exec::spawn(async move {
         let (mut connection, _) = listener.accept().await.unwrap();
         let mut bytes = Vec::new();
         loop {
-            let mut chunk = [0; 4096];
-            let size = connection.read(&mut chunk).await.unwrap();
+            let BufResult(res, chunk) = connection.read(Vec::with_capacity(4096)).await;
+            let size = res.unwrap();
             assert_ne!(size, 0);
             bytes.extend_from_slice(&chunk[..size]);
             let Some(end) = bytes.windows(4).position(|window| window == b"\r\n\r\n") else {
@@ -119,7 +123,7 @@ async fn serve(response: Vec<u8>) -> (String, tokio::task::JoinHandle<String>) {
                 break;
             }
         }
-        let _ = connection.write_all(&response).await;
+        let _ = connection.write_all(response).await;
         let _ = connection.shutdown().await;
         String::from_utf8(bytes).unwrap()
     });
@@ -148,7 +152,7 @@ fn runtime(
             namespace: Some("api".into()),
             headers: JsonObject::new(),
             auth,
-            client: reqwest::Client::new(),
+            client: ycoding_core::exec::HttpClient::default_client(),
         },
     );
     assert!(generated.skipped.is_empty(), "{:?}", generated.skipped);
@@ -174,7 +178,7 @@ async fn message(runtime: &Runtime, call: &str) -> String {
 
 const GET: &str = r#"{"openapi":"3.1.0","paths":{"/test":{"get":{"operationId":"test","responses":{"200":{"description":"ok"}}}}}}"#;
 
-#[tokio::test]
+#[compio::test]
 async fn http_error_statuses_map_to_bounded_tool_failures() {
     let (base, server) = serve(reply(
         "404 Not Found",
@@ -207,7 +211,7 @@ async fn http_error_statuses_map_to_bounded_tool_failures() {
     server.await.unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn responses_over_fifty_mebibytes_are_rejected_declared_or_streamed() {
     let mut declared = reply("200 OK", "application/json", b"");
     declared.splice(
@@ -235,7 +239,7 @@ async fn responses_over_fifty_mebibytes_are_rejected_declared_or_streamed() {
     server.await.unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn malformed_json_and_raw_text_responses_are_distinguished_by_media_type() {
     let (base, server) = serve(reply("200 OK", "application/json", b"{")).await;
     assert_eq!(
@@ -251,7 +255,7 @@ async fn malformed_json_and_raw_text_responses_are_distinguished_by_media_type()
     server.await.unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn json_media_types_are_preserved_and_the_body_is_serialized() {
     let document = r#"{"openapi":"3.1.0","paths":{"/test":{"post":{"operationId":"test","requestBody":{"required":true,"content":{"application/merge-patch+json":{"schema":{"type":"object","properties":{"name":{"type":"string"}}}}}},"responses":{"200":{"description":"ok"}}}}}}"#;
     let (base, server) = serve(reply("200 OK", "application/json", br#"{"ok":true}"#)).await;
@@ -293,7 +297,7 @@ impl openapi::AuthResolver for Bearer {
 
 const SECURED: &str = r#"{"openapi":"3.1.0","security":[{"bearer":[]}],"components":{"securitySchemes":{"bearer":{"type":"http","scheme":"bearer"}}},"paths":{"/test":{"get":{"operationId":"test","responses":{"200":{"description":"ok"}}}}}}"#;
 
-#[tokio::test]
+#[compio::test]
 async fn bearer_credentials_are_resolved_per_operation_and_sent_as_a_header() {
     let (base, server) = serve(reply("200 OK", "application/json", br#"{"ok":true}"#)).await;
     let resolver = Arc::new(Bearer(Mutex::default()));
@@ -339,9 +343,9 @@ impl openapi::AuthResolver for Refusing {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn missing_credentials_and_resolver_failures_fail_before_any_network_request() {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
     for (auth, expected) in [
         (
@@ -363,7 +367,7 @@ async fn missing_credentials_and_resolver_failures_fail_before_any_network_reque
         );
     }
     assert!(
-        tokio::time::timeout(std::time::Duration::from_millis(100), listener.accept())
+        ycoding_core::exec::timeout(std::time::Duration::from_millis(100), listener.accept())
             .await
             .is_err(),
         "authentication failures must not reach the network"

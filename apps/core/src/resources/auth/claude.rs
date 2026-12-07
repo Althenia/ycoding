@@ -1,7 +1,9 @@
 use super::{Client, Error, Status, base64, now, oauth_secret, random_bytes};
-use crate::resources::credential;
+use crate::{exec::TaskHandle, resources::credential};
+use futures_util::FutureExt;
 use icu_normalizer::ComposingNormalizer;
 use ring::digest;
+use see::sync as watch;
 use serde_json::Value;
 use std::{
     collections::BTreeMap,
@@ -15,11 +17,6 @@ use std::{
         atomic::{AtomicBool, Ordering},
     },
     time::Duration,
-};
-use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
-    sync::watch,
-    task::JoinHandle,
 };
 use ycoding_schema::LosslessString;
 use ycoding_store::resources::Secret;
@@ -234,31 +231,48 @@ pub fn keychain_update(service: &str, account: &str, value: &str) -> String {
     )
 }
 async fn security(args: &[&str], input: Option<&[u8]>) -> Result<std::process::Output, Error> {
-    let mut child = tokio::process::Command::new("/usr/bin/security")
-        .args(args)
-        .stdin(if input.is_some() {
-            Stdio::piped()
-        } else {
-            Stdio::null()
-        })
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .kill_on_drop(true)
-        .spawn()
-        .map_err(|_| Error::Rejected)?;
-    if let Some(input) = input {
-        child
-            .stdin
-            .take()
-            .ok_or(Error::Rejected)?
-            .write_all(input)
-            .await
-            .map_err(|_| Error::Rejected)?;
-    }
-    tokio::time::timeout(Duration::from_secs(2), child.wait_with_output())
-        .await
-        .map_err(|_| Error::Rejected)?
-        .map_err(|_| Error::Rejected)
+    let args: Vec<String> = args.iter().map(|arg| (*arg).to_owned()).collect();
+    let input = input.map(|bytes| bytes.to_vec());
+    crate::exec::timeout(
+        Duration::from_secs(2),
+        crate::exec::spawn_local(async move {
+            use compio::io::{AsyncReadExt, AsyncWrite, AsyncWriteExt};
+            let mut command = compio::process::Command::new("/usr/bin/security");
+            command.args(&args);
+            let _ = command.stdin(if input.is_some() {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            });
+            let _ = command.stdout(Stdio::piped());
+            let _ = command.stderr(Stdio::null());
+            let mut child = crate::platform::process::tree::Owned::new(
+                command.spawn().map_err(|_| Error::Rejected)?,
+                false,
+            );
+            if let Some(input) = input {
+                let mut stdin = child.stdin.take().ok_or(Error::Rejected)?;
+                stdin
+                    .write_all(input)
+                    .await
+                    .0
+                    .map_err(|_| Error::Rejected)?;
+                stdin.flush().await.map_err(|_| Error::Rejected)?;
+            }
+            let mut stdout = child.stdout.take().ok_or(Error::Rejected)?;
+            let compio::BufResult(res, stdout) = stdout.read_to_end(Vec::new()).await;
+            res.map_err(|_| Error::Rejected)?;
+            let status = child.wait().await.map_err(|_| Error::Rejected)?;
+            Ok(std::process::Output {
+                status,
+                stdout,
+                stderr: Vec::new(),
+            })
+        }),
+    )
+    .await
+    .map_err(|_| Error::Rejected)?
+    .map_err(|_| Error::Rejected)?
 }
 
 #[derive(Clone)]
@@ -315,11 +329,11 @@ impl Source {
         }
         let credential = stored.secret().domain().map_err(|_| Error::Rejected)?;
         let source = credential_source(&credential).ok_or(Error::Rejected)?;
-        let root = tokio::fs::canonicalize(&self.root)
+        let root = crate::exec::fs::canonicalize(&self.root)
             .await
             .map_err(|_| Error::ClaudeCliProfileUnavailable)?;
         let directory = profile_directory(&root, source)?;
-        let executable = tokio::fs::canonicalize(executable)
+        let executable = crate::exec::fs::canonicalize(executable)
             .await
             .map_err(|_| Error::ClaudeCliMissing)?;
         let receipt = cli::probe(&executable, &directory).await?;
@@ -341,14 +355,19 @@ impl Source {
         if !entry(&file, false).await? {
             return Ok(None);
         }
-        let mut options = tokio::fs::OpenOptions::new();
-        options.read(true);
-        no_follow(&mut options);
-        let mut file = options.open(file).await.map_err(|_| Error::Rejected)?;
-        let mut bytes = Vec::new();
-        file.read_to_end(&mut bytes)
-            .await
-            .map_err(|_| Error::Rejected)?;
+        let bytes = crate::exec::spawn_blocking(move || {
+            use std::io::Read;
+            let mut options = std::fs::OpenOptions::new();
+            options.read(true);
+            no_follow(&mut options);
+            let mut file = options.open(file)?;
+            let mut bytes = Vec::new();
+            file.read_to_end(&mut bytes)?;
+            Ok::<_, std::io::Error>(bytes)
+        })
+        .await
+        .map_err(|_| Error::Rejected)?
+        .map_err(|_| Error::Rejected)?;
         Ok(Some(String::from_utf8_lossy(&bytes).into()))
     }
     pub async fn read(&self, source: &str) -> Result<Option<Credentials>, Error> {
@@ -391,38 +410,42 @@ impl Source {
         if !entry(&file, false).await? {
             return Ok(false);
         }
-        let mut options = tokio::fs::OpenOptions::new();
-        options.write(true);
-        no_follow(&mut options);
-        let Ok(mut file) = options.open(file).await else {
-            return Ok(false);
-        };
-        if file.set_len(0).await.is_err()
-            || file.write_all(parsed.to_string().as_bytes()).await.is_err()
-        {
-            return Ok(false);
-        }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            if file
-                .set_permissions(std::fs::Permissions::from_mode(0o600))
-                .await
-                .is_err()
-            {
-                return Ok(false);
+        let encoded = parsed.to_string().into_bytes();
+        let written = crate::exec::spawn_blocking(move || {
+            use std::io::Write;
+            let mut options = std::fs::OpenOptions::new();
+            options.write(true);
+            no_follow(&mut options);
+            let Ok(mut file) = options.open(file) else {
+                return false;
+            };
+            if file.set_len(0).is_err() || file.write_all(&encoded).is_err() {
+                return false;
             }
-        }
-        Ok(true)
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                if file
+                    .set_permissions(std::fs::Permissions::from_mode(0o600))
+                    .is_err()
+                {
+                    return false;
+                }
+            }
+            true
+        })
+        .await
+        .unwrap_or(false);
+        Ok(written)
     }
     pub async fn list(&self) -> Result<Vec<Account>, Error> {
-        let mut entries = match tokio::fs::read_dir(&self.root).await {
+        let entries = match crate::exec::fs::read_dir_entries(&self.root).await {
             Ok(entries) => entries,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
             Err(_) => return Err(Error::Rejected),
         };
         let mut found = Vec::new();
-        while let Some(entry) = entries.next_entry().await.map_err(|_| Error::Rejected)? {
+        for entry in entries {
             let Some(source) = entry
                 .file_name()
                 .to_str()
@@ -481,7 +504,7 @@ impl Source {
     }
 }
 async fn entry(path: &Path, directory: bool) -> Result<bool, Error> {
-    match tokio::fs::symlink_metadata(path).await {
+    match crate::exec::fs::symlink_metadata(path).await {
         Ok(info) => Ok(!info.is_symlink()
             && if directory {
                 info.is_dir()
@@ -492,11 +515,17 @@ async fn entry(path: &Path, directory: bool) -> Result<bool, Error> {
         Err(_) => Err(Error::Rejected),
     }
 }
-fn no_follow(options: &mut tokio::fs::OpenOptions) {
+fn no_follow(options: &mut std::fs::OpenOptions) {
     #[cfg(target_os = "macos")]
-    options.custom_flags(0x100);
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(0x100);
+    }
     #[cfg(target_os = "linux")]
-    options.custom_flags(0x20000);
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(0x20000);
+    }
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     let _ = options;
 }
@@ -507,7 +536,7 @@ struct State {
     cache: BTreeMap<String, (Credentials, i64)>,
     labels: BTreeMap<String, String>,
     pending: BTreeMap<String, watch::Receiver<Option<Resolution>>>,
-    tasks: Vec<JoinHandle<()>>,
+    tasks: Vec<TaskHandle<()>>,
     discovery_errors: BTreeMap<LosslessString, (i64, String)>,
 }
 // Erase the nested ACP transport types so auto-trait checking on outer service graphs stays shallow.
@@ -739,14 +768,14 @@ impl Store {
                 state.pending.insert(key.clone(), receiver.clone());
                 let store = self.clone();
                 let source = source.to_owned();
-                state.tasks.push(tokio::spawn(async move {
+                state.tasks.push(crate::exec::spawn(async move {
                     let result = store.refresh_current(&source, current, time).await;
                     if let Ok(Some(value)) = &result
                         && let Ok(mut state) = store.0.state.lock()
                     {
                         state.cache.insert(source.clone(), (value.clone(), time));
                     }
-                    sender.send_replace(Some(result.clone()));
+                    let _ = sender.send_replace(Some(result.clone()));
                     if result != Err(Error::UnknownOutcome)
                         && let Ok(mut state) = store.0.state.lock()
                     {
@@ -760,10 +789,12 @@ impl Store {
             if let Some(result) = receiver.borrow_and_update().clone() {
                 return result;
             }
-            receiver
-                .changed()
-                .await
-                .map_err(|_| Error::UnknownOutcome)?;
+            if receiver.changed().await.is_err() {
+                return receiver
+                    .borrow_and_update()
+                    .clone()
+                    .unwrap_or(Err(Error::UnknownOutcome));
+            }
         }
     }
     async fn refresh_current(&self, source: &str, current: Credentials, time: i64) -> Resolution {
@@ -805,7 +836,7 @@ impl Store {
                     ("client_id", "9d1c250a-e61b-44d9-88ed-5944d1962f5e"),
                     ("refresh_token", &current.refresh_token),
                 ],
-            ))
+            )?)
             .await?;
         if !status.is_success() {
             let classified = super::classify_token_error(status, Some(&tokens));
@@ -848,12 +879,12 @@ impl Store {
         if let Some(sdk) = sdk {
             sdk.close().await;
         }
-        let tasks = {
+        let mut tasks = {
             let mut state = self.0.state.lock().map_err(|_| Error::Closed)?;
             state.closed = true;
             std::mem::take(&mut state.tasks)
         };
-        for task in &tasks {
+        for task in &mut tasks {
             task.abort();
         }
         for task in tasks {
@@ -893,12 +924,12 @@ pub struct Enrollment {
     pub url: String,
     submission: Submission,
     receiver: watch::Receiver<Option<Result<CliProfilePreflight, Error>>>,
-    task: Option<JoinHandle<()>>,
+    task: Option<TaskHandle<()>>,
     status: Status,
 }
 #[derive(Clone)]
 pub struct Submission {
-    stdin: Arc<tokio::sync::Mutex<Option<tokio::process::ChildStdin>>>,
+    stdin: Arc<maitake_sync::Mutex<Option<compio::process::ChildStdin>>>,
     submitted: Arc<AtomicBool>,
     receiver: watch::Receiver<Option<Result<CliProfilePreflight, Error>>>,
 }
@@ -920,14 +951,23 @@ impl Submission {
         {
             return Err(Error::Rejected);
         }
-        let mut stdin = self.stdin.lock().await;
-        let stdin = stdin.as_mut().ok_or(Error::Rejected)?;
-        stdin
-            .write_all(format!("{code}\n").as_bytes())
-            .await
-            .map_err(|_| Error::Rejected)?;
-        stdin.flush().await.map_err(|_| Error::Rejected)?;
-        Ok(())
+        let mut stdin = self.stdin.lock().await.take().ok_or(Error::Rejected)?;
+        let data = format!("{code}\n").into_bytes();
+        let write_result = crate::exec::spawn_local(async move {
+            use compio::io::{AsyncWrite, AsyncWriteExt};
+            stdin.write_all(data).await.0?;
+            stdin.flush().await?;
+            Ok::<_, std::io::Error>(stdin)
+        })
+        .await
+        .map_err(|_| Error::Rejected)?;
+        match write_result {
+            Ok(stdin) => {
+                *self.stdin.lock().await = Some(stdin);
+                Ok(())
+            }
+            Err(_) => Err(Error::Rejected),
+        }
     }
 }
 impl fmt::Debug for Enrollment {
@@ -961,29 +1001,29 @@ impl Enrollment {
         let program = executable_on_path(command.first().map_or("claude", String::as_str), env)
             .ok_or(Error::ClaudeCliMissing)?;
         let prefix = command.iter().skip(1).cloned().collect::<Vec<_>>();
-        tokio::fs::create_dir_all(&source.root)
+        crate::exec::fs::create_dir_all(&source.root)
             .await
             .map_err(|_| Error::Rejected)?;
-        let root = tokio::fs::canonicalize(&source.root)
+        let root = crate::exec::fs::canonicalize(&source.root)
             .await
             .map_err(|_| Error::Rejected)?;
         let directory = profile_directory(&root, &id)?;
-        tokio::fs::create_dir(&directory)
+        crate::exec::fs::create_dir(&directory)
             .await
             .map_err(|_| Error::Rejected)?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             for path in [&source.root, &directory] {
-                tokio::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))
+                crate::exec::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))
                     .await
                     .map_err(|_| Error::Rejected)?;
             }
         }
-        let mut login = tokio::process::Command::new(&program);
+        let mut login = compio::process::Command::new(&program);
         #[cfg(unix)]
         login.process_group(0);
-        let child = login
+        login
             .args(&prefix)
             .args(["--setting-sources", "", "auth", "login", "--claudeai"])
             .current_dir(&directory)
@@ -991,52 +1031,86 @@ impl Enrollment {
             .envs(env.iter().filter(|(key, _)| !blocked_env(key)))
             .env_remove("USER")
             .env("CLAUDE_CONFIG_DIR", &directory)
-            .env("CLAUDE_CODE_FULL_SIGN_IN_LINK", "1")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .kill_on_drop(true)
-            .spawn()
-            .map_err(|_| Error::ClaudeCliMissing)?;
+            .env("CLAUDE_CODE_FULL_SIGN_IN_LINK", "1");
+        let _ = login.stdin(Stdio::piped());
+        let _ = login.stdout(Stdio::piped());
+        let _ = login.stderr(Stdio::null());
+        let child = login.spawn().map_err(|_| Error::ClaudeCliMissing)?;
         let mut child = crate::platform::process::tree::Owned::new(child, cfg!(unix));
         let stdin = child.stdin.take();
         let mut stdout = child.stdout.take().ok_or(Error::Rejected)?;
         let (url_sender, mut url_receiver) = watch::channel(None);
         let (sender, receiver) = watch::channel(None);
-        let task = tokio::spawn(async move {
-            let result = tokio::time::timeout(Duration::from_secs(120), async {
-                let output = async {
-                    let mut text = Vec::new();
-                    let mut found = false;
-                    loop {
-                        let mut bytes = [0; 2048];
-                        let count = stdout.read(&mut bytes).await.map_err(|_| Error::Rejected)?;
-                        if count == 0 { break; }
-                        text.extend_from_slice(&bytes[..count]);
-                        if String::from_utf8_lossy(&text).encode_utf16().count() > 16_384 { return Err(Error::Rejected); }
-                        if !found && let Some(url) = authorization_url(&String::from_utf8_lossy(&text)) { url_sender.send_replace(Some(url)); found = true; }
+        let task = crate::exec::spawn(async move {
+            let _ = crate::exec::spawn_local(async move {
+                let result = crate::exec::timeout(Duration::from_secs(120), async {
+                    let output = async {
+                        use compio::{BufResult, io::AsyncRead};
+                        let mut text = Vec::new();
+                        let mut found = false;
+                        loop {
+                            let BufResult(res, bytes) = stdout.read(Vec::with_capacity(2048)).await;
+                            let count = res.map_err(|_| Error::Rejected)?;
+                            if count == 0 {
+                                break;
+                            }
+                            text.extend_from_slice(&bytes[..count]);
+                            if String::from_utf8_lossy(&text).encode_utf16().count() > 16_384 {
+                                return Err(Error::Rejected);
+                            }
+                            if !found
+                                && let Some(url) =
+                                    authorization_url(&String::from_utf8_lossy(&text))
+                            {
+                                let _ = url_sender.send_replace(Some(url));
+                                found = true;
+                            }
+                        }
+                        Ok::<_, Error>(())
+                    };
+                    let mut output = std::pin::pin!(output.fuse());
+                    enum Done {
+                        Output(Result<(), Error>),
+                        Exit(std::io::Result<std::process::ExitStatus>),
                     }
-                    Ok::<_, Error>(())
-                };
-                tokio::pin!(output);
-                let exit = tokio::select! {
-                    result = &mut output => {
-                        if result.is_err() { let _ = child.kill().await; return Err(Error::Rejected); }
-                        child.wait().await
+                    let done = {
+                        let mut wait_fut = std::pin::pin!(child.wait().fuse());
+                        futures_util::select! {
+                            result = output.as_mut() => Done::Output(result),
+                            exit = wait_fut => Done::Exit(exit),
+                        }
+                    };
+                    let exit = match done {
+                        Done::Output(result) => {
+                            if result.is_err() {
+                                kill_owned(&mut child);
+                                let _ = child.wait().await;
+                                return Err(Error::Rejected);
+                            }
+                            child.wait().await
+                        }
+                        Done::Exit(exit) => {
+                            output.await?;
+                            exit
+                        }
+                    };
+                    if !exit.map_err(|_| Error::Rejected)?.success() {
+                        return Err(Error::Rejected);
                     }
-                    exit = child.wait() => { output.await?; exit }
-                };
-                if !exit.map_err(|_| Error::Rejected)?.success() { return Err(Error::Rejected); }
-                cli::probe_command(&program, &prefix, &directory).await
-            }).await;
-            if result.is_err() {
-                let _ = child.kill().await;
-            }
-            let result = result.unwrap_or(Err(Error::ClaudeCliLoginTimedOut));
-            sender.send_replace(Some(result));
+                    cli::probe_command(&program, &prefix, &directory).await
+                })
+                .await;
+                if result.is_err() {
+                    kill_owned(&mut child);
+                    let _ = child.wait().await;
+                }
+                let result = result.unwrap_or(Err(Error::ClaudeCliLoginTimedOut));
+                let _ = sender.send_replace(Some(result));
+            })
+            .await;
         });
         let submission = Submission {
-            stdin: Arc::new(tokio::sync::Mutex::new(stdin)),
+            stdin: Arc::new(maitake_sync::Mutex::new(stdin)),
             submitted: Arc::new(AtomicBool::new(false)),
             receiver: receiver.clone(),
         };
@@ -1055,6 +1129,10 @@ impl Enrollment {
                 return Ok(attempt);
             }
             if url_receiver.changed().await.is_err() {
+                if let Some(url) = url_receiver.borrow_and_update().clone() {
+                    attempt.url = url;
+                    return Ok(attempt);
+                }
                 if let Some(task) = attempt.task.take() {
                     task.await.map_err(|_| Error::Rejected)?;
                 }
@@ -1085,11 +1163,24 @@ impl Enrollment {
                 };
                 return result;
             }
-            self.receiver.changed().await.map_err(|_| Error::Rejected)?;
+            if self.receiver.changed().await.is_err() {
+                let Some(result) = *self.receiver.borrow_and_update() else {
+                    return Err(Error::Rejected);
+                };
+                if let Some(task) = self.task.take() {
+                    task.await.map_err(|_| Error::Rejected)?;
+                }
+                self.status = if result.is_ok() {
+                    Status::Complete
+                } else {
+                    Status::Failed
+                };
+                return result;
+            }
         }
     }
     pub async fn cancel(&mut self) -> Result<(), Error> {
-        if let Some(task) = self.task.take() {
+        if let Some(mut task) = self.task.take() {
             task.abort();
             if task.await.is_err_and(|error| !error.is_cancelled()) {
                 return Err(Error::Rejected);
@@ -1111,10 +1202,20 @@ impl Enrollment {
 }
 impl Drop for Enrollment {
     fn drop(&mut self) {
-        if let Some(task) = &self.task {
+        if let Some(task) = &mut self.task {
             task.abort();
         }
     }
+}
+fn kill_owned(child: &mut crate::platform::process::tree::Owned) {
+    #[cfg(unix)]
+    if let Some(pid) = child.id() {
+        unsafe {
+            libc::kill(-(pid as i32), libc::SIGKILL);
+        }
+    }
+    #[cfg(windows)]
+    let _ = child.start_kill();
 }
 pub(super) fn executable_on_path(name: &str, env: &BTreeMap<String, String>) -> Option<PathBuf> {
     let program = PathBuf::from(name);
@@ -1267,7 +1368,7 @@ mod tests {
     use super::*;
 
     #[cfg(unix)]
-    #[tokio::test]
+    #[compio::test]
     async fn with_cli_environment_defers_sdk_locate_until_resolve_sdk() {
         use std::os::unix::fs::PermissionsExt;
         let root = std::env::temp_dir().join(format!(

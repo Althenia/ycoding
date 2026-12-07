@@ -25,6 +25,7 @@ use crate::{
         goal_answer::{GOAL_VIA, GoalReconsider},
     },
 };
+use futures_util::FutureExt;
 use std::{
     collections::{BTreeMap, BTreeSet},
     ops::Bound,
@@ -53,9 +54,9 @@ const RESTART_LOST: &str =
 
 const AUTO_VIA: &str = "auto-answer";
 
-type ReconciliationStates = BTreeMap<usize, Weak<tokio::sync::Mutex<bool>>>;
+type ReconciliationStates = BTreeMap<usize, Weak<maitake_sync::Mutex<bool>>>;
 
-fn reconciliation_state(client: &ycoding_store::Client) -> Arc<tokio::sync::Mutex<bool>> {
+fn reconciliation_state(client: &ycoding_store::Client) -> Arc<maitake_sync::Mutex<bool>> {
     static STATES: OnceLock<Mutex<ReconciliationStates>> = OnceLock::new();
     let mut states = STATES
         .get_or_init(Mutex::default)
@@ -66,7 +67,7 @@ fn reconciliation_state(client: &ycoding_store::Client) -> Arc<tokio::sync::Mute
     if let Some(state) = states.get(&key).and_then(Weak::upgrade) {
         return state;
     }
-    let state = Arc::new(tokio::sync::Mutex::new(false));
+    let state = Arc::new(maitake_sync::Mutex::new(false));
     states.insert(key, Arc::downgrade(&state));
     let retained = state.clone();
     client.observe_events(move |_| {
@@ -246,7 +247,7 @@ pub struct SwitchModel<'a> {
     pub expected_model: &'a model::Ref,
     pub model: &'a model::Ref,
     pub resolver: &'a super::preflight::ModelSwitch,
-    pub authorize: Option<tokio::sync::Mutex<SwitchAuthorize<'a>>>,
+    pub authorize: Option<maitake_sync::Mutex<SwitchAuthorize<'a>>>,
     pub permitted: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
 }
 
@@ -284,9 +285,9 @@ pub struct Service {
     pub(super) sessions: store::Service,
     pub(super) execution: Arc<dyn Execution>,
     autonomy: autonomy::Service,
-    locks: Arc<Mutex<BTreeMap<LosslessString, Arc<tokio::sync::Mutex<()>>>>>,
+    locks: Arc<Mutex<BTreeMap<LosslessString, Arc<maitake_sync::Mutex<()>>>>>,
     held: Arc<Mutex<BTreeMap<LosslessString, Reservation>>>,
-    reconciled: Arc<tokio::sync::Mutex<bool>>,
+    reconciled: Arc<maitake_sync::Mutex<bool>>,
     reviews: Option<crate::tools::policy::Reviews>,
     reviewer: Arc<std::sync::OnceLock<crate::tools::policy::reviewer::Reviewer>>,
     reviewed_questions: Arc<Mutex<BTreeSet<(LosslessString, LosslessString)>>>,
@@ -731,10 +732,9 @@ impl Service {
         selected: Option<&shared_context::Selection>,
     ) -> Result<Task, Error> {
         let ids = Launch::new(&input.parent_id, &input.source, &input.invocation_id);
-        let _guard = tokio::select! {
-            biased;
-            _ = cancellation.cancelled() => return Err(Error::Cancelled),
-            guard = self.lock(ids.child_id.as_lossless()) => guard,
+        let _guard = futures_util::select_biased! {
+            _ = cancellation.cancelled().fuse() => return Err(Error::Cancelled),
+            guard = self.lock(ids.child_id.as_lossless()).fuse() => guard,
         };
         let parent = self
             .sessions
@@ -2099,7 +2099,7 @@ impl Service {
             return Ok(0);
         }
         let client = self.sessions.client.clone();
-        let rows = tokio::task::spawn_blocking(
+        let rows = crate::exec::spawn_blocking(
             move || -> Result<Vec<ycoding_store::session::Task>, ycoding_store::Error> {
                 let mut rows = client
                     .snapshot()?
@@ -2184,7 +2184,10 @@ impl Service {
             .get::<TaskTable>(&key(child_id.as_lossless()))?)
     }
 
-    pub(super) async fn lock(&self, id: &LosslessString) -> tokio::sync::OwnedMutexGuard<()> {
+    pub(super) async fn lock(
+        &self,
+        id: &LosslessString,
+    ) -> maitake_sync::OwnedMutexGuard<(), maitake_sync::blocking::DefaultMutex> {
         let lock = self
             .locks
             .lock()
@@ -2332,16 +2335,15 @@ impl Service {
             source: input.source.clone(),
             invocation_id: input.invocation_id.clone(),
         };
-        let reservation = tokio::select! {
-            biased;
-            _ = cancellation.cancelled() => return Err(Error::Cancelled),
+        let reservation = futures_util::select_biased! {
+            _ = cancellation.cancelled().fuse() => return Err(Error::Cancelled),
             reservation = super::preflight::reserve(
             &input.guardrails,
             &input.parent_id,
             &input.prepared.agent,
             &input.description,
             &call,
-            ) => reservation?,
+            ).fuse() => reservation?,
         };
         if cancellation.is_cancelled() {
             return Err(Error::Cancelled);

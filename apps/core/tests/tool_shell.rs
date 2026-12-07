@@ -1,6 +1,7 @@
 #![cfg(unix)]
 include!("tool_fixture.rs");
 
+use maitake_sync::WaitQueue;
 use std::{
     ops::Bound,
     path::Path,
@@ -10,7 +11,6 @@ use std::{
     },
     time::Duration,
 };
-use tokio::sync::Notify;
 use ycoding_ai::llm::ToolOutput;
 use ycoding_core::{
     platform::{
@@ -43,7 +43,7 @@ impl Drop for Counted {
 struct Recorder {
     notices: Mutex<Vec<Notice>>,
     leases: Arc<AtomicUsize>,
-    foreground: Mutex<Vec<(Job, Arc<Notify>)>>,
+    foreground: Mutex<Vec<(Job, Arc<WaitQueue>)>>,
     background: Mutex<Vec<Job>>,
 }
 impl Recorder {
@@ -53,7 +53,7 @@ impl Recorder {
     }
 }
 impl Jobs for Recorder {
-    fn foreground(&self, job: &Job, background: Arc<Notify>) -> Lease {
+    fn foreground(&self, job: &Job, background: Arc<WaitQueue>) -> Lease {
         self.foreground
             .lock()
             .unwrap()
@@ -145,7 +145,7 @@ impl Harness {
         Self::new("{\"shell\":\"/bin/sh\"}", AUTO_BACKGROUND).await
     }
     async fn call(&self, input: serde_json::Value) -> Result<ToolOutput, Failure> {
-        tokio::time::timeout(
+        ycoding_core::exec::timeout(
             Duration::from_secs(30),
             self.tool.settle(
                 parse_json(&input.to_string()).unwrap(),
@@ -199,7 +199,7 @@ async fn until<T>(mut probe: impl FnMut() -> Option<T>) -> T {
         if let Some(value) = probe() {
             return value;
         }
-        tokio::time::sleep(Duration::from_millis(10)).await;
+        ycoding_core::exec::sleep(Duration::from_millis(10)).await;
     }
     panic!("condition not reached within 10 seconds")
 }
@@ -246,7 +246,7 @@ fn completed(notices: &[Notice]) -> Option<(Job, String, &'static str, String)> 
     })
 }
 
-#[tokio::test]
+#[compio::test]
 async fn definition_input_bounds_and_registry_visibility() {
     let harness = Harness::plain().await;
     let registry = harness.fixture.registry();
@@ -333,7 +333,7 @@ async fn definition_input_bounds_and_registry_visibility() {
     harness.finish().await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn returns_real_output_exit_and_model_text_from_the_active_location() {
     let harness = Harness::plain().await;
     let output = harness
@@ -373,7 +373,7 @@ async fn returns_real_output_exit_and_model_text_from_the_active_location() {
     harness.finish().await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn resolves_relative_workdir_and_rejects_a_workdir_that_is_not_a_directory() {
     let harness = Harness::plain().await;
     std::fs::create_dir(harness.fixture.root.join("src")).unwrap();
@@ -397,7 +397,7 @@ async fn resolves_relative_workdir_and_rejects_a_workdir_that_is_not_a_directory
     harness.finish().await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn permission_patterns_deny_and_approve_commands_without_executing_denied_ones() {
     let harness = Harness::plain().await;
     let marker = harness.fixture.root.join("marker");
@@ -424,7 +424,7 @@ async fn permission_patterns_deny_and_approve_commands_without_executing_denied_
     harness.finish().await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn external_workdir_asks_external_directory_then_shell_and_denial_never_executes() {
     let harness = Harness::plain().await;
     let outside = ToolFixture::new();
@@ -437,7 +437,7 @@ async fn external_workdir_asks_external_directory_then_shell_and_denial_never_ex
             .to_string(),
     )
     .unwrap();
-    let call = tokio::spawn(async move { tool.settle(input, context).await });
+    let call = ycoding_core::exec::spawn(async move { tool.settle(input, context).await });
     let first =
         permission::Request::decode(&asked(&harness.fixture, "permission.asked", 0).await.data)
             .unwrap();
@@ -494,7 +494,7 @@ async fn external_workdir_asks_external_directory_then_shell_and_denial_never_ex
     harness.finish().await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn external_command_arguments_are_advisory_warnings_not_enforced_approval() {
     let harness = Harness::plain().await;
     let outside = ToolFixture::new();
@@ -523,7 +523,7 @@ async fn external_command_arguments_are_advisory_warnings_not_enforced_approval(
 }
 
 #[cfg(target_os = "macos")]
-#[tokio::test]
+#[compio::test]
 async fn execution_mode_confines_sandboxed_writes_allows_full_access_and_preserves_running_commands()
  {
     use ycoding_core::session::autonomy::{ExecutionMode, Service as AutonomyService};
@@ -608,7 +608,7 @@ async fn execution_mode_confines_sandboxed_writes_allows_full_access_and_preserv
     let _ = std::fs::remove_dir_all(&outside);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn escalate_asks_sandbox_escalation_with_a_posix_prefix_and_runs_unconfined_only_when_approved()
  {
     let outside = std::path::PathBuf::from(std::env::var_os("HOME").unwrap()).join(format!(
@@ -653,7 +653,7 @@ async fn escalate_asks_sandbox_escalation_with_a_posix_prefix_and_runs_unconfine
         &serde_json::json!({"background": false, "command": command, "escalate": true}).to_string(),
     )
     .unwrap();
-    let call = tokio::spawn(async move { tool.settle(input, context).await });
+    let call = ycoding_core::exec::spawn(async move { tool.settle(input, context).await });
     let request =
         permission::Request::decode(&asked(&harness.fixture, "permission.asked", 0).await.data)
             .unwrap();
@@ -696,7 +696,7 @@ async fn escalate_asks_sandbox_escalation_with_a_posix_prefix_and_runs_unconfine
     let _ = std::fs::remove_dir_all(&outside);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn sandbox_denied_failures_tell_the_model_to_escalate() {
     let harness = Harness::plain().await;
     let denied = harness
@@ -720,7 +720,7 @@ async fn sandbox_denied_failures_tell_the_model_to_escalate() {
     harness.finish().await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn guardrail_denies_configured_deny_rules_and_reviews_gate_execution() {
     let harness = Harness::with(
         ToolFixture::new().with_guardrail_rule(guardrail::RuleDecision::Deny, "shell"),
@@ -759,7 +759,7 @@ async fn guardrail_denies_configured_deny_rules_and_reviews_gate_execution() {
         let input =
             parse_json(&serde_json::json!({"background": false, "command": command}).to_string())
                 .unwrap();
-        let call = tokio::spawn(async move { tool.settle(input, context).await });
+        let call = ycoding_core::exec::spawn(async move { tool.settle(input, context).await });
         let request = guardrail::Request::decode(
             &asked(&harness.fixture, "guardrail.asked", index).await.data,
         )
@@ -787,7 +787,7 @@ async fn guardrail_denies_configured_deny_rules_and_reviews_gate_execution() {
     harness.finish().await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn memory_limit_hints_default_override_and_process_tree_termination() {
     let harness = Harness::new(
         "{\"shell\":\"/bin/sh\",\"shell_memory_limit_mb\":512}",
@@ -833,7 +833,7 @@ async fn memory_limit_hints_default_override_and_process_tree_termination() {
     harness.finish().await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn timeout_settles_with_a_useful_message() {
     let harness = Harness::plain().await;
     let output = harness
@@ -854,7 +854,7 @@ async fn timeout_settles_with_a_useful_message() {
     harness.finish().await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn overflow_truncates_the_model_view_and_registry_spills_the_bounded_result() {
     let harness = Harness::plain().await;
     let bytes = MAX_CAPTURE_BYTES + 1024;
@@ -897,7 +897,7 @@ async fn overflow_truncates_the_model_view_and_registry_spills_the_bounded_resul
     harness.finish().await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn reports_bounded_output_progress_while_a_command_runs() {
     let harness = Harness::plain().await;
     let release = harness.fixture.root.join("release");
@@ -932,7 +932,7 @@ async fn reports_bounded_output_progress_while_a_command_runs() {
             }
         })
     }));
-    let output = tokio::time::timeout(
+    let output = ycoding_core::exec::timeout(
         Duration::from_secs(30),
         harness.tool.settle(
             parse_json(&serde_json::json!({"background": false, "command": command}).to_string())
@@ -948,7 +948,7 @@ async fn reports_bounded_output_progress_while_a_command_runs() {
     harness.finish().await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn background_command_returns_the_shell_id_owes_a_notice_and_delivers_completion() {
     let harness = Harness::plain().await;
     let release = harness.fixture.root.join("release");
@@ -1023,7 +1023,7 @@ async fn background_command_returns_the_shell_id_owes_a_notice_and_delivers_comp
     harness.finish().await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn background_timeout_is_delivered_as_a_completed_notice() {
     let harness = Harness::plain().await;
     let output = harness
@@ -1038,7 +1038,7 @@ async fn background_timeout_is_delivered_as_a_completed_notice() {
     harness.finish().await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_session_signal_moves_a_foreground_command_to_the_background() {
     let harness = Harness::plain().await;
     let tool = harness.tool.clone();
@@ -1047,7 +1047,7 @@ async fn a_session_signal_moves_a_foreground_command_to_the_background() {
         &serde_json::json!({"background": false, "command": "sleep 60", "timeout": 0}).to_string(),
     )
     .unwrap();
-    let call = tokio::spawn(async move { tool.settle(input, context).await });
+    let call = ycoding_core::exec::spawn(async move { tool.settle(input, context).await });
     let (job, signal) = until(|| harness.jobs.foreground.lock().unwrap().first().cloned()).await;
     assert_eq!(
         (
@@ -1062,8 +1062,8 @@ async fn a_session_signal_moves_a_foreground_command_to_the_background() {
         )
     );
     assert_eq!(harness.jobs.leases.load(Ordering::SeqCst), 1);
-    signal.notify_one();
-    let output = tokio::time::timeout(Duration::from_secs(30), call)
+    signal.wake();
+    let output = ycoding_core::exec::timeout(Duration::from_secs(30), call)
         .await
         .unwrap()
         .unwrap()
@@ -1085,7 +1085,7 @@ async fn a_session_signal_moves_a_foreground_command_to_the_background() {
     harness.finish().await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn foreground_commands_past_the_deadline_background_once_with_a_steer() {
     for timeout in [None, Some(0)] {
         let harness = Harness::new("{\"shell\":\"/bin/sh\"}", Duration::from_millis(300)).await;
@@ -1130,7 +1130,7 @@ async fn foreground_commands_past_the_deadline_background_once_with_a_steer() {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn explicit_background_has_no_steer_and_a_short_timeout_wins_without_detaching() {
     let harness = Harness::new("{\"shell\":\"/bin/sh\"}", Duration::from_millis(300)).await;
     let output = harness
@@ -1138,7 +1138,7 @@ async fn explicit_background_has_no_steer_and_a_short_timeout_wins_without_detac
         .await
         .unwrap();
     let id = shell_id(&output);
-    tokio::time::sleep(Duration::from_millis(700)).await;
+    ycoding_core::exec::sleep(Duration::from_millis(700)).await;
     assert!(harness.jobs.notices.lock().unwrap().is_empty());
     assert!(
         harness
@@ -1160,7 +1160,7 @@ async fn explicit_background_has_no_steer_and_a_short_timeout_wins_without_detac
     harness.finish().await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_long_explicit_timeout_survives_automatic_backgrounding() {
     let harness = Harness::new("{\"shell\":\"/bin/sh\"}", Duration::from_millis(300)).await;
     let output = harness
@@ -1176,7 +1176,7 @@ async fn a_long_explicit_timeout_survives_automatic_backgrounding() {
     harness.finish().await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_shell_over_the_family_limit_waits_then_reports_the_shell_limit_instead_of_a_rejection() {
     let fixture =
         ToolFixture::new().with_guardrail_limits(ycoding_core::process::guardrails::Limits {
@@ -1193,7 +1193,7 @@ async fn a_shell_over_the_family_limit_waits_then_reports_the_shell_limit_instea
             .to_string(),
     )
     .unwrap();
-    let running = tokio::spawn(async move { tool.settle(input, context).await });
+    let running = ycoding_core::exec::spawn(async move { tool.settle(input, context).await });
     until(|| harness.jobs.foreground.lock().unwrap().first().cloned()).await;
     assert_eq!(
         failure(
@@ -1205,7 +1205,7 @@ async fn a_shell_over_the_family_limit_waits_then_reports_the_shell_limit_instea
     );
     assert_eq!(harness.shell.list().len(), 1);
     std::fs::write(&release, "").unwrap();
-    let output = tokio::time::timeout(Duration::from_secs(30), running)
+    let output = ycoding_core::exec::timeout(Duration::from_secs(30), running)
         .await
         .unwrap()
         .unwrap()
@@ -1224,7 +1224,7 @@ async fn a_shell_over_the_family_limit_waits_then_reports_the_shell_limit_instea
     harness.finish().await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn interrupting_a_foreground_command_removes_it_once_and_cancels_the_deadline() {
     let harness = Harness::new("{\"shell\":\"/bin/sh\"}", Duration::from_millis(300)).await;
     let tool = harness.tool.clone();
@@ -1234,12 +1234,12 @@ async fn interrupting_a_foreground_command_removes_it_once_and_cancels_the_deadl
         &serde_json::json!({"background": false, "command": "sleep 60", "timeout": 0}).to_string(),
     )
     .unwrap();
-    let call = tokio::spawn(async move { tool.settle(input, context).await });
+    let call = ycoding_core::exec::spawn(async move { tool.settle(input, context).await });
     until(|| harness.jobs.foreground.lock().unwrap().first().cloned()).await;
     let file = harness.shell.list()[0].file.to_utf8().unwrap();
     cancellation.cancel();
     assert_eq!(
-        tokio::time::timeout(Duration::from_secs(30), call)
+        ycoding_core::exec::timeout(Duration::from_secs(30), call)
             .await
             .unwrap()
             .unwrap()
@@ -1248,13 +1248,13 @@ async fn interrupting_a_foreground_command_removes_it_once_and_cancels_the_deadl
     );
     assert!(harness.shell.list().is_empty());
     assert!(!Path::new(&file).exists());
-    tokio::time::sleep(Duration::from_millis(600)).await;
+    ycoding_core::exec::sleep(Duration::from_millis(600)).await;
     assert!(harness.jobs.notices.lock().unwrap().is_empty());
     assert_eq!(harness.jobs.leases.load(Ordering::SeqCst), 0);
     harness.finish().await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_linked_managed_worktree_needs_no_external_directory_approval() {
     let harness = Harness::plain().await;
     let git = |arguments: &[&str], directory: &Path| {
@@ -1304,7 +1304,7 @@ async fn a_linked_managed_worktree_needs_no_external_directory_approval() {
         &serde_json::json!({"background": false, "command": "pwd", "workdir": linked.to_str().unwrap()}).to_string(),
     )
     .unwrap();
-    let call = tokio::spawn(async move { tool.settle(input, context).await });
+    let call = ycoding_core::exec::spawn(async move { tool.settle(input, context).await });
     let first =
         permission::Request::decode(&asked(&harness.fixture, "permission.asked", 0).await.data)
             .unwrap();
@@ -1364,7 +1364,7 @@ async fn failed_cleanup_retains_family_slot(background: bool) {
     let tool = harness.tool.clone();
     let context = harness.fixture.context();
     let cancellation = context.cancellation.clone();
-    let mut first = Some(tokio::spawn(async move {
+    let mut first = Some(ycoding_core::exec::spawn(async move {
         tool.settle(
             parse_json(
                 &serde_json::json!({
@@ -1428,7 +1428,7 @@ async fn failed_cleanup_retains_family_slot(background: bool) {
         ycoding_core::tools::context::Context::new("ses_tool", "test", "msg_tool", "call_waiting")
             .unwrap();
     let command = format!("printf admitted > '{}'", marker.display());
-    let mut second = tokio::spawn(async move {
+    let mut second = ycoding_core::exec::spawn(async move {
         tool.settle(
             parse_json(&serde_json::json!({"background": false, "command": command}).to_string())
                 .unwrap(),
@@ -1436,7 +1436,7 @@ async fn failed_cleanup_retains_family_slot(background: bool) {
         )
         .await
     });
-    let blocked = tokio::time::timeout(Duration::from_millis(150), &mut second)
+    let blocked = ycoding_core::exec::timeout(Duration::from_millis(150), &mut second)
         .await
         .is_err();
     let did_not_spawn = !marker.exists() && harness.shell.list().len() == 1;
@@ -1445,7 +1445,7 @@ async fn failed_cleanup_retains_family_slot(background: bool) {
     system.0.store(false, Ordering::Release);
     harness.shell.remove(&info.id).await.unwrap();
     if blocked {
-        tokio::time::timeout(Duration::from_secs(10), second)
+        ycoding_core::exec::timeout(Duration::from_secs(10), second)
             .await
             .unwrap()
             .unwrap()
@@ -1472,12 +1472,12 @@ async fn failed_cleanup_retains_family_slot(background: bool) {
     assert!(ran_after_cleanup);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn cancelled_foreground_cleanup_failure_holds_the_family_slot_until_retry() {
     failed_cleanup_retains_family_slot(false).await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn detached_timeout_cleanup_failure_holds_the_family_slot_until_retry() {
     failed_cleanup_retains_family_slot(true).await;
 }
@@ -1522,7 +1522,7 @@ async fn coordinator_declines(
     assert!(settled.settled);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn coordinator_denials_reach_the_shell_caller_as_feedback_without_running_the_command() {
     let harness = Harness::with(
         ToolFixture::new().with_guardrail_rule(guardrail::RuleDecision::Ask, "shell"),
@@ -1542,7 +1542,7 @@ async fn coordinator_denials_reach_the_shell_caller_as_feedback_without_running_
     let marker = harness.fixture.root.join("coordinator");
     let command = format!("touch '{}'", marker.display());
     let call = harness.call(serde_json::json!({"background": false, "command": command}));
-    let (result, ()) = tokio::join!(call, coordinator_declines(&guardrails, &session));
+    let (result, ()) = futures_util::join!(call, coordinator_declines(&guardrails, &session));
     let message = failure(result);
     assert_ne!(
         message,
@@ -1608,7 +1608,7 @@ fn sandbox_permission_roots_respect_agent_and_child_ceiling_denies() {
 }
 
 #[cfg(target_os = "macos")]
-#[tokio::test]
+#[compio::test]
 async fn sandboxed_child_cannot_write_permission_roots_overlapping_denies() {
     let fixture = ToolFixture::new();
     let external = std::fs::canonicalize(std::env::var_os("HOME").unwrap())
@@ -1674,11 +1674,13 @@ async fn sandboxed_child_cannot_write_permission_roots_overlapping_denies() {
             "call_child",
         )
         .unwrap();
-        let output =
-            tokio::time::timeout(Duration::from_secs(30), harness.tool.settle(input, context))
-                .await
-                .unwrap()
-                .unwrap();
+        let output = ycoding_core::exec::timeout(
+            Duration::from_secs(30),
+            harness.tool.settle(input, context),
+        )
+        .await
+        .unwrap()
+        .unwrap();
         assert_eq!(
             structured(&output)["exit"] == 0,
             success,

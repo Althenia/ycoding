@@ -37,13 +37,13 @@ fn text(value: &ycoding_schema::LosslessString) -> &str {
 
 struct Extension {
     outbox: Mutex<Vec<JsonValue>>,
-    notice: tokio::sync::Notify,
+    notice: maitake_sync::WaitQueue,
 }
 impl Transport for Extension {
     fn send(&self, message: JsonValue) -> bool {
         self.outbox.lock().unwrap().push(message);
-        self.notice.notify_one();
-        self.notice.notify_waiters();
+        self.notice.wake();
+        self.notice.wake_all();
         true
     }
     fn close(&self, _code: u16, _reason: &str) {}
@@ -58,12 +58,12 @@ impl Extension {
             .collect()
     }
     async fn wait_sent(&self, count: usize) {
-        tokio::time::timeout(Duration::from_secs(5), async {
+        ycoding_core::exec::timeout(Duration::from_secs(5), async {
             loop {
                 if self.outbox.lock().unwrap().len() >= count {
                     return;
                 }
-                self.notice.notified().await;
+                let _ = self.notice.wait().await;
             }
         })
         .await
@@ -80,7 +80,7 @@ fn receive(bridge: &Bridge, value: Value) {
 fn setup(timeout: Duration) -> (Arc<Bridge>, Arc<Extension>) {
     let extension = Arc::new(Extension {
         outbox: Mutex::new(Vec::new()),
-        notice: tokio::sync::Notify::new(),
+        notice: maitake_sync::WaitQueue::new(),
     });
     let bridge = Bridge::new(
         decode(json!(1)),
@@ -107,7 +107,7 @@ async fn observe_with(
     elements: Value,
 ) -> browser::Observation {
     let sent = extension.sent().len() + 1;
-    let task = tokio::spawn({
+    let task = ycoding_core::exec::spawn({
         let bridge = bridge.clone();
         let mut raw = json!({"sessionID":"ses_a","tabID":"btab_test","generation":1,"callID":call});
         if let Some(diff) = diff {
@@ -130,7 +130,7 @@ fn action_input(call: &str, revision: u64, action: Value) -> browser::ActionInpu
     )
 }
 
-#[tokio::test]
+#[compio::test]
 async fn u6_observation_carries_control_state_and_withholds_sensitive_values() {
     let (bridge, extension) = setup(Duration::from_secs(1));
     let observation = observe_with(
@@ -165,7 +165,7 @@ async fn u6_observation_carries_control_state_and_withholds_sensitive_values() {
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn u6_diff_observation_returns_changed_elements_and_removed_locators() {
     let (bridge, extension) = setup(Duration::from_secs(1));
     let first = observe_with(
@@ -223,7 +223,7 @@ async fn u6_diff_observation_returns_changed_elements_and_removed_locators() {
     assert_eq!(full.elements.len(), 1);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn u6_locator_actions_resolve_to_refs_and_malformed_locators_never_dispatch() {
     let (bridge, extension) = setup(Duration::from_secs(1));
     observe_with(
@@ -254,7 +254,7 @@ async fn u6_locator_actions_resolve_to_refs_and_malformed_locators_never_dispatc
         Err(Error::Fence("Semantic element reference is stale".into()))
     );
     assert_eq!(extension.sent().len(), 1);
-    let task = tokio::spawn({
+    let task = ycoding_core::exec::spawn({
         let bridge = bridge.clone();
         let input = action_input(
             "fill",
@@ -286,7 +286,7 @@ async fn u6_locator_actions_resolve_to_refs_and_malformed_locators_never_dispatc
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn u6_sensitive_control_results_carry_no_value() {
     let (bridge, extension) = setup(Duration::from_secs(1));
     observe_with(
@@ -298,7 +298,7 @@ async fn u6_sensitive_control_results_carry_no_value() {
         json!([{"ref":"b1","role":"textbox","name":"Code","sensitive":true}]),
     )
     .await;
-    let task = tokio::spawn({
+    let task = ycoding_core::exec::spawn({
         let bridge = bridge.clone();
         let input = action_input("hover", 1, json!({"type":"hover","ref":"b1"}));
         async move { bridge.action(input).await }
@@ -314,11 +314,11 @@ async fn u6_sensitive_control_results_carry_no_value() {
     assert_eq!(control.checked, None);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn u6_wait_uses_its_budget_beyond_the_command_timeout_and_dialog_is_a_mutation() {
     let (bridge, extension) = setup(Duration::from_millis(60));
     observe_with(&bridge, &extension, "observe", None, 1, json!([])).await;
-    let task = tokio::spawn({
+    let task = ycoding_core::exec::spawn({
         let bridge = bridge.clone();
         let input = action_input(
             "wait",
@@ -328,7 +328,7 @@ async fn u6_wait_uses_its_budget_beyond_the_command_timeout_and_dialog_is_a_muta
         async move { bridge.action(input).await }
     });
     extension.wait_sent(2).await;
-    tokio::time::sleep(Duration::from_millis(150)).await;
+    ycoding_core::exec::sleep(Duration::from_millis(150)).await;
     receive(
         &bridge,
         json!({"type":"result","callID":"wait","tabID":"btab_test","generation":1,"documentGeneration":1,"observationRevision":1,"status":"completed","title":"Fixture","url":"https://example.test/form"}),
@@ -344,7 +344,7 @@ async fn u6_wait_uses_its_budget_beyond_the_command_timeout_and_dialog_is_a_muta
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn u6_deliver_marks_only_owned_tabs() {
     let (bridge, extension) = setup(Duration::from_secs(1));
     let profile: browser::CloseInput = decode(
@@ -356,7 +356,7 @@ async fn u6_deliver_marks_only_owned_tabs() {
             "Only agent-created tabs can be marked deliverable".into()
         ))
     );
-    let opening = tokio::spawn({
+    let opening = ycoding_core::exec::spawn({
         let bridge = bridge.clone();
         async move {
             bridge
@@ -396,7 +396,7 @@ async fn u6_deliver_marks_only_owned_tabs() {
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn u6_departed_tabs_report_reason_and_successor() {
     let (bridge, _extension) = setup(Duration::from_secs(1));
     let session = SessionId::new("ses_a").unwrap();
@@ -484,7 +484,7 @@ fn boundary_context(call: &str) -> Context {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn u6_boundary_decodes_diff_and_deliver_and_reports_departed_tabs() {
     let (bridge, extension) = setup(Duration::from_secs(1));
     let policy = AllowPolicy {
@@ -506,7 +506,7 @@ async fn u6_boundary_decodes_diff_and_deliver_and_reports_departed_tabs() {
         }
     ));
     let paired: Arc<dyn boundary::Paired> = Arc::new(bridge.clone());
-    let running = tokio::spawn({
+    let running = ycoding_core::exec::spawn({
         let context = boundary_context("observe");
         async move {
             boundary::execute(
@@ -598,7 +598,7 @@ struct FakeRuntime {
     received: Mutex<Vec<Value>>,
     elements: Mutex<Vec<Value>>,
     delay: Duration,
-    closed: tokio::sync::watch::Sender<bool>,
+    closed: see::sync::Sender<bool>,
 }
 impl FakeRuntime {
     fn snapshot(&self, revision: u64) -> Snapshot {
@@ -629,7 +629,7 @@ impl Runtime for FakeRuntime {
         &'a self,
         action: browser::Action,
         _origins: Vec<String>,
-        _cancel: tokio::sync::watch::Receiver<bool>,
+        _cancel: see::sync::Receiver<bool>,
     ) -> Future<'a, Result<ActionOutput, ExecutorError>> {
         Box::pin(async move {
             self.actions.fetch_add(1, Ordering::Relaxed);
@@ -638,7 +638,7 @@ impl Runtime for FakeRuntime {
                 .unwrap()
                 .push(serde_json::from_str(&stringify_json(&action.encode())).unwrap());
             if !self.delay.is_zero() {
-                tokio::time::sleep(self.delay).await;
+                ycoding_core::exec::sleep(self.delay).await;
             }
             let mut snapshot = self.snapshot(0);
             snapshot.elements.clear();
@@ -665,7 +665,7 @@ impl Runtime for FakeRuntime {
     }
     fn close(&self) -> Future<'_, Result<(), ExecutorError>> {
         Box::pin(async move {
-            self.closed.send_replace(true);
+            let _ = self.closed.send_replace(true);
             Ok(())
         })
     }
@@ -689,7 +689,7 @@ impl Executor for FakeFactory {
     fn launch(
         &self,
         _input: Launch,
-        _cancel: tokio::sync::watch::Receiver<bool>,
+        _cancel: see::sync::Receiver<bool>,
     ) -> Future<'_, Result<Arc<dyn Runtime>, ExecutorError>> {
         Box::pin(async move { Ok(self.0.clone() as Arc<dyn Runtime>) })
     }
@@ -704,7 +704,7 @@ async fn isolated_setup(
         received: Mutex::new(Vec::new()),
         elements: Mutex::new(elements),
         delay,
-        closed: tokio::sync::watch::channel(false).0,
+        closed: see::sync::channel(false).0,
     });
     let service = Service::new(
         Arc::new(FakeFactory(runtime.clone())),
@@ -745,7 +745,7 @@ fn isolated_input(
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn u6_isolated_diff_and_locator_resolution_carry_control_state() {
     let initial = vec![
         json!({"ref":"b1","role":"textbox","name":"Email","locator":"role=textbox[name=\"Email\"]"}),
@@ -808,7 +808,7 @@ async fn u6_isolated_diff_and_locator_resolution_carry_control_state() {
     service.shutdown().await.unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn u6_isolated_wait_budget_extends_the_action_deadline() {
     let (service, runtime, status) = isolated_setup(vec![], Duration::from_millis(300)).await;
     let result = service

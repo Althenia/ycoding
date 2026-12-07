@@ -105,7 +105,7 @@ fn capture(ordinal: usize) -> provider_state::Capture {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn terminal_projection_state_and_continuation_commit_together_or_roll_back() {
     for failure in [None, Some("capture"), Some("continuation")] {
         let store = support::store();
@@ -173,7 +173,7 @@ async fn terminal_projection_state_and_continuation_commit_together_or_roll_back
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn stale_continuation_authority_does_not_revoke_an_otherwise_valid_terminal_step() {
     let store = support::store();
     let service = Service::new(store.client());
@@ -702,7 +702,7 @@ fn generation_speed_adopts_measured_counts_only_when_every_pooled_sample_is_prov
     assert_eq!(latest.estimated, None);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn request_summary_counts_helpers_but_speed_uses_only_steps_and_snapshot_is_coherent() {
     let store = support::store();
     let service = Service::new(store.client());
@@ -835,7 +835,7 @@ async fn request_summary_counts_helpers_but_speed_uses_only_steps_and_snapshot_i
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn overlapping_requests_reserve_distinct_ordinals_before_either_settles() {
     let store = support::store();
     let first_service = Service::new(store.client());
@@ -852,7 +852,7 @@ async fn overlapping_requests_reserve_distinct_ordinals_before_either_settles() 
     assert_ne!(first.id, second.id);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn abandoned_reservations_survive_service_recreation_but_session_removal_cleans_them() {
     let store = support::store();
     let first = Service::new(store.client())

@@ -1020,7 +1020,7 @@ fn variant_precision(root: &Path) -> Value {
     })
 }
 
-#[tokio::main(flavor = "current_thread")]
+#[compio::main]
 async fn main() {
     let args: Vec<String> = env::args().skip(1).filter(|a| a != "--bench").collect();
     let flag = |name: &str| {

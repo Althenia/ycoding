@@ -3,7 +3,7 @@ mod support;
 use prost::{Message, Name};
 use std::time::Duration;
 use support::*;
-use tokio::time::timeout;
+use ycoding_core::exec::timeout;
 use ycoding_core::ycoding_schema::{JsonValue, LosslessString, parse_json, session};
 use ycoding_core::ycoding_store::resources;
 use ycoding_core::ycoding_store::session::{Document, NewEvent};
@@ -19,7 +19,7 @@ fn remove_request(session: &str) -> Vec<u8> {
     .encode_to_vec()
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn session_remove_deletes_the_family_and_reports_unknown_sessions() {
     timeout(Duration::from_secs(60), async {
         let server = start(services(LocalAuth::disabled(), true), standard().unwrap()).await;
@@ -75,7 +75,7 @@ async fn session_remove_deletes_the_family_and_reports_unknown_sessions() {
     .expect("test exceeded its time bound");
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn session_remove_succeeds_beside_more_unrelated_settings_than_one_transaction_reads() {
     timeout(Duration::from_secs(120), async {
         let server = start(services(LocalAuth::disabled(), true), standard().unwrap()).await;

@@ -1,19 +1,20 @@
 use super::BoxFuture;
 use super::owner::{Outcome, Update, parse_update};
 use super::pcm::{AudioSource, decode_base64, encode_base64};
+use crate::exec::TaskHandle;
 use axum::Router;
 use axum::body::{Body, to_bytes};
 use axum::extract::{Request, State};
 use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, header};
 use axum::response::Response;
+use compio::net::TcpListener;
+use futures_util::FutureExt;
+use see::sync as watch;
 use serde_json::{Map, Value, json};
 use std::collections::HashMap;
 use std::fmt;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use tokio::net::TcpListener;
-use tokio::sync::watch;
-use tokio::task::JoinHandle;
 
 const MAX_BODY: usize = 1_048_576;
 const MAX_VIEW_BODY: usize = 16_384;
@@ -161,8 +162,8 @@ pub struct Bridge {
     url: String,
     shared: Arc<Shared>,
     shutdown: watch::Sender<bool>,
-    serving: Mutex<Option<JoinHandle<()>>>,
-    expiry: Mutex<Option<JoinHandle<()>>>,
+    serving: Mutex<Option<TaskHandle<()>>>,
+    expiry: Mutex<Option<TaskHandle<()>>>,
 }
 
 impl Bridge {
@@ -170,10 +171,12 @@ impl Bridge {
         if !credential(&options.control_token) {
             return Err(BridgeError("Invalid controller credential".into()));
         }
-        let listener = TcpListener::bind(("127.0.0.1", options.port))
-            .await
+        let std_listener = std::net::TcpListener::bind(("127.0.0.1", options.port))
             .map_err(|error| BridgeError(format!("Meeting bridge could not listen: {error}")))?;
-        let port = listener
+        std_listener
+            .set_nonblocking(true)
+            .map_err(|error| BridgeError(format!("Meeting bridge could not listen: {error}")))?;
+        let port = std_listener
             .local_addr()
             .map_err(|error| BridgeError(error.to_string()))?
             .port();
@@ -199,14 +202,17 @@ impl Bridge {
         let (shutdown, stopped) = watch::channel(false);
         let app = Router::new().fallback(handle).with_state(shared.clone());
         let mut serving_stopped = stopped.clone();
-        let serving = tokio::spawn(async move {
-            let _ = axum::serve(listener, app)
+        let serving = crate::exec::spawn_local(async move {
+            let Ok(listener) = TcpListener::from_std(std_listener) else {
+                return;
+            };
+            let _ = cyper_axum::serve(listener, app)
                 .with_graceful_shutdown(async move {
                     let _ = serving_stopped.wait_for(|stopped| *stopped).await;
                 })
                 .await;
         });
-        let expiry = tokio::spawn(expire(
+        let expiry = crate::exec::spawn(expire(
             shared.clone(),
             stopped,
             options.capture_timeout,
@@ -237,7 +243,7 @@ impl Bridge {
         disconnect(&self.shared);
         let serving = lock(&self.serving).take();
         if let Some(mut serving) = serving
-            && tokio::time::timeout(CLOSE_GRACE, &mut serving)
+            && crate::exec::timeout(CLOSE_GRACE, &mut serving)
                 .await
                 .is_err()
         {
@@ -263,9 +269,12 @@ async fn expire(
     interval: Duration,
 ) {
     loop {
-        tokio::select! {
-            _ = stopped.wait_for(|stopped| *stopped) => return,
-            _ = tokio::time::sleep(interval) => {
+        let stop = stopped.wait_for(|stopped| *stopped).fuse();
+        let sleep = crate::exec::sleep(interval).fuse();
+        futures_util::pin_mut!(stop, sleep);
+        futures_util::select! {
+            _ = stop => return,
+            _ = sleep => {
                 let stale = lock(&shared.state).active.as_ref().is_some_and(|(_, seen)| seen.elapsed() > timeout);
                 if stale {
                     disconnect(&shared);
@@ -372,10 +381,10 @@ async fn route(shared: &Arc<Shared>, request: Request) -> Reply {
     let body = request.into_body();
     let bytes = match declared {
         Some(declared) if declared > limit => {
-            let _ = tokio::time::timeout(READ_TIMEOUT, to_bytes(body, MAX_DRAIN)).await;
+            let _ = crate::exec::timeout(READ_TIMEOUT, to_bytes(body, MAX_DRAIN)).await;
             return reply(413, json!({ "error": "payload_too_large" }));
         }
-        _ => match tokio::time::timeout(READ_TIMEOUT, to_bytes(body, limit)).await {
+        _ => match crate::exec::timeout(READ_TIMEOUT, to_bytes(body, limit)).await {
             Ok(Ok(bytes)) => bytes,
             Ok(Err(_)) if declared.is_none() => {
                 return reply(413, json!({ "error": "payload_too_large" }));
@@ -393,7 +402,7 @@ async fn route(shared: &Arc<Shared>, request: Request) -> Reply {
         "/control" => control(shared, body).await,
         _ => {
             let shared = shared.clone();
-            tokio::spawn(async move { capture(&shared, body).await })
+            crate::exec::spawn(async move { capture(&shared, body).await })
                 .await
                 .unwrap_or_else(|_| reply(500, json!({ "error": "callback_failed" })))
         }
@@ -589,7 +598,7 @@ async fn run<T: Send + 'static>(
     handlers: Arc<dyn Handlers>,
     call: impl FnOnce(&dyn Handlers) -> BoxFuture<'_, T> + Send + 'static,
 ) -> Option<T> {
-    tokio::spawn(async move { call(handlers.as_ref()).await })
+    crate::exec::spawn(async move { call(handlers.as_ref()).await })
         .await
         .ok()
 }
@@ -598,7 +607,7 @@ async fn run_optional<T: Send + 'static>(
     handlers: Arc<dyn Handlers>,
     call: impl FnOnce(&dyn Handlers) -> Option<BoxFuture<'_, T>> + Send + 'static,
 ) -> Option<Option<T>> {
-    tokio::spawn(async move {
+    crate::exec::spawn(async move {
         match call(handlers.as_ref()) {
             Some(pending) => Some(pending.await),
             None => None,

@@ -23,7 +23,7 @@ impl Service {
     pub async fn reconcile_interrupted(&self, now: i64) -> Result<usize, Error> {
         let client = self.client.clone();
         let candidates =
-            tokio::task::spawn_blocking(move || -> Result<Vec<LosslessString>, Error> {
+            crate::exec::spawn_blocking(move || -> Result<Vec<LosslessString>, Error> {
                 const PAGE: usize = 128;
                 let snapshot = client.snapshot()?;
                 let mut cursor: Option<Vec<u8>> = None;
@@ -302,7 +302,7 @@ mod tests {
     use std::{sync::mpsc, time::Duration};
     use ycoding_schema::{parse_json, session_message};
 
-    #[tokio::test]
+    #[compio::test]
     async fn clean_store_submits_zero_write_transactions() {
         let store = crate::test_support::store();
         let service = Service::new(store.client());
@@ -353,7 +353,7 @@ mod tests {
         entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
 
         let reconciled =
-            tokio::time::timeout(Duration::from_secs(2), service.reconcile_interrupted(10))
+            crate::exec::timeout(Duration::from_secs(2), service.reconcile_interrupted(10))
                 .await
                 .expect("clean reconcile_interrupted must not submit write transactions")
                 .unwrap();
@@ -363,7 +363,7 @@ mod tests {
         hold.await.unwrap();
     }
 
-    #[tokio::test]
+    #[compio::test]
     async fn interrupted_sessions_are_settled_and_recheck_submits_zero_writes() {
         let store = crate::test_support::store();
         let service = Service::new(store.client());
@@ -434,7 +434,7 @@ mod tests {
             .unwrap();
         entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
 
-        let rerun = tokio::time::timeout(Duration::from_secs(2), service.reconcile_interrupted(21))
+        let rerun = crate::exec::timeout(Duration::from_secs(2), service.reconcile_interrupted(21))
             .await
             .expect("second reconcile_interrupted must not submit write transactions")
             .unwrap();

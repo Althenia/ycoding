@@ -27,12 +27,15 @@ struct Relay {
 impl Relay {
     async fn start() -> (Arc<Self>, String) {
         let relay = Arc::new(Self::default());
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let listener = compio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let origin = format!("http://{}", listener.local_addr().unwrap());
         let router = Router::new()
             .route("/api/devices/enroll", post(enroll))
             .with_state(relay.clone());
-        tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        ycoding_core::exec::spawn_local(async move {
+            cyper_axum::serve(listener, router).await.unwrap()
+        })
+        .detach();
         (relay, origin)
     }
 }
@@ -166,7 +169,7 @@ fn object(text: &str) -> Vec<String> {
     keys
 }
 
-#[tokio::test]
+#[compio::test]
 async fn local_enrollment_persists_and_remote_get_reports_the_redacted_device() {
     logs();
     let (relay, origin) = Relay::start().await;
@@ -283,7 +286,7 @@ async fn local_enrollment_persists_and_remote_get_reports_the_redacted_device() 
     }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn enrollment_failures_settle_with_declared_codes_and_stay_local_only() {
     logs();
     let (relay, origin) = Relay::start().await;
@@ -362,7 +365,7 @@ async fn enrollment_failures_settle_with_declared_codes_and_stay_local_only() {
 }
 
 #[cfg(unix)]
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn persistence_failure_after_relay_enrollment_returns_the_partial_device() {
     logs();
     let (_relay, origin) = Relay::start().await;

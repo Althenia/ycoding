@@ -1,7 +1,7 @@
 impl Harness {
     pub async fn event(&self, kind: &str) -> ycoding_schema::JsonValue {
-        tokio::time::timeout(std::time::Duration::from_secs(5), async {
-            let mut events = self._events.lock().await;
+        ycoding_core::exec::timeout(std::time::Duration::from_secs(5), async {
+            let events = self._events.lock().await;
             loop {
                 let event = events
                     .recv()

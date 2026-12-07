@@ -1,6 +1,11 @@
 use super::skills_read::{self, Input, Reader};
 use crate::resources::{auth, config, credential};
 use crate::tools::policy::permissions::Permissions;
+use compio::{
+    io::{AsyncRead, AsyncWriteExt},
+    net::TcpListener,
+};
+use maitake_sync::WaitQueue;
 use std::{
     collections::BTreeMap,
     path::PathBuf,
@@ -9,11 +14,6 @@ use std::{
         atomic::{AtomicBool, Ordering},
     },
     time::Duration,
-};
-use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
-    net::TcpListener,
-    sync::Notify,
 };
 use ycoding_schema::{JsonValue, LosslessString, parse_json, permission};
 
@@ -33,7 +33,7 @@ struct Fixture {
     credentials: credential::Service,
     registry: auth::integration::Registry,
     registration: auth::integration::Registration,
-    requests: Arc<Mutex<Vec<reqwest::Request>>>,
+    requests: Arc<Mutex<Vec<cyper::Request>>>,
     first: credential::Info,
     second: credential::Info,
     session: ycoding_schema::session::Id,
@@ -158,9 +158,9 @@ impl Fixture {
         self.policy.rules.lock().unwrap()[0].effect = permission::Effect(effect.into());
     }
 
-    fn asking(&self) -> (Permissions, Arc<Notify>) {
+    fn asking(&self) -> (Permissions, Arc<WaitQueue>) {
         self.rule("ask");
-        let asked = Arc::new(Notify::new());
+        let asked = Arc::new(WaitQueue::new());
         let publisher = self.policy.publisher();
         let notify = asked.clone();
         let permissions = Permissions::new(
@@ -170,7 +170,7 @@ impl Fixture {
                 let is_asked = event.type_ == "permission.asked";
                 publisher(event)?;
                 if is_asked {
-                    notify.notify_one();
+                    notify.wake();
                 }
                 Ok(())
             }),
@@ -198,21 +198,24 @@ fn secret(access: &str, account: &str) -> ycoding_store::resources::Secret {
     .unwrap()
 }
 
-fn response(status: u16, body: Vec<u8>) -> reqwest::Response {
-    reqwest::Response::from(
-        axum::http::Response::builder()
-            .status(status)
-            .header("content-type", "application/json")
-            .body(body)
-            .unwrap(),
-    )
+fn response(status: u16, body: Vec<u8>) -> skills_read::ExchangeResponse {
+    let mut headers = http::HeaderMap::new();
+    headers.insert(
+        http::header::CONTENT_TYPE,
+        http::HeaderValue::from_static("application/json"),
+    );
+    skills_read::ExchangeResponse::Mock {
+        status: http::StatusCode::from_u16(status).unwrap(),
+        headers,
+        body: Some(compio::bytes::Bytes::from(body)),
+    }
 }
 
 fn strings(values: &[&str]) -> Vec<LosslessString> {
     values.iter().map(|value| (*value).into()).collect()
 }
 
-#[tokio::test]
+#[compio::test]
 async fn proof_uses_fixed_gets_identity_headers_encoded_id_and_no_private_values() {
     let fixture = Fixture::new().await;
     let proof = fixture
@@ -251,7 +254,7 @@ async fn proof_uses_fixed_gets_identity_headers_encoded_id_and_no_private_values
             "https://chatgpt.com/backend-api/hazelnuts/skill%20fixture%2F1?include_permissions=true"
         );
         for request in requests.iter() {
-            assert_eq!(request.method(), reqwest::Method::GET);
+            assert_eq!(request.method(), http::Method::GET);
             assert_eq!(
                 request.headers()["authorization"],
                 "Bearer synthetic-access-a"
@@ -263,13 +266,13 @@ async fn proof_uses_fixed_gets_identity_headers_encoded_id_and_no_private_values
             for (name, value) in ycoding_ai::openai_codex::headers() {
                 assert_eq!(request.headers()[name], value);
             }
-            assert_eq!(request.timeout(), Some(&Duration::from_secs(30)));
+            assert_eq!(skills_read::TIMEOUT, Duration::from_secs(30));
         }
     }
     fixture.finish().await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn empty_list_and_precise_pagination_metadata_never_fetch_detail_or_cursor() {
     for (body, expected, keys) in [
         (r#"{"hazelnuts":[]}"#, false, vec![]),
@@ -310,7 +313,7 @@ async fn empty_list_and_precise_pagination_metadata_never_fetch_detail_or_cursor
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn explicit_id_must_be_listed_and_default_uses_the_first_returned_id() {
     let fixture = Fixture::new().await;
     let mut input = fixture.input();
@@ -336,7 +339,7 @@ async fn explicit_id_must_be_listed_and_default_uses_the_first_returned_id() {
     fixture.finish().await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn invalid_detail_ids_and_malformed_or_mismatched_payloads_are_sanitized() {
     for id in ["uploads", "draft", ".", ".."] {
         let fixture = Fixture::new().await;
@@ -380,7 +383,7 @@ async fn invalid_detail_ids_and_malformed_or_mismatched_payloads_are_sanitized()
     fixture.finish().await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn configuration_profile_and_oauth_failures_prevent_all_dispatch() {
     for settings in [
         r#"{}"#,
@@ -425,7 +428,7 @@ async fn configuration_profile_and_oauth_failures_prevent_all_dispatch() {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn inactive_query_profile_without_configured_profile_is_rejected_before_dispatch() {
     let fixture = Fixture::new().await;
     fixture.settings(r#"{"enabled":true}"#);
@@ -447,7 +450,7 @@ async fn inactive_query_profile_without_configured_profile_is_rejected_before_di
     fixture.finish().await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn configured_profile_wins_but_active_profile_and_generation_changes_fail_closed() {
     let fixture = Fixture::new().await;
     fixture
@@ -512,7 +515,7 @@ async fn configured_profile_wins_but_active_profile_and_generation_changes_fail_
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn every_get_uses_real_session_agent_resource_and_metadata_permission() {
     let fixture = Fixture::new().await;
     let (permissions, asked) = fixture.asking();
@@ -534,10 +537,11 @@ async fn every_get_uses_real_session_agent_resource_and_metadata_permission() {
     )
     .unwrap();
     let input = fixture.input();
-    let reading = tokio::spawn(async move { reader.read(input).await });
+    let reading = crate::exec::spawn(async move { reader.read(input).await });
     for dispatched in 0..2 {
-        tokio::time::timeout(Duration::from_secs(5), asked.notified())
+        crate::exec::timeout(Duration::from_secs(5), asked.wait())
             .await
+            .unwrap()
             .unwrap();
         assert_eq!(fixture.calls(), dispatched);
         let pending = permissions.list();
@@ -569,7 +573,7 @@ async fn every_get_uses_real_session_agent_resource_and_metadata_permission() {
     fixture.finish().await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn changed_identity_or_configuration_and_cancellation_while_permission_waits_never_dispatch()
 {
     for change in ["disabled", "generation", "account", "credential", "cancel"] {
@@ -587,9 +591,10 @@ async fn changed_identity_or_configuration_and_cancellation_while_permission_wai
         )
         .unwrap();
         let input = fixture.input();
-        let reading = tokio::spawn(async move { reader.read(input).await });
-        tokio::time::timeout(Duration::from_secs(5), asked.notified())
+        let mut reading = crate::exec::spawn(async move { reader.read(input).await });
+        crate::exec::timeout(Duration::from_secs(5), asked.wait())
             .await
+            .unwrap()
             .unwrap();
         assert_eq!(permissions.list().len(), 1);
         match change {
@@ -657,7 +662,7 @@ async fn changed_identity_or_configuration_and_cancellation_while_permission_wai
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn permission_denial_prevents_dispatch_and_detail_preserves_its_read_error_kind() {
     let fixture = Fixture::new().await;
     fixture.rule("deny");
@@ -682,7 +687,7 @@ async fn permission_denial_prevents_dispatch_and_detail_preserves_its_read_error
     fixture.finish().await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn upstream_redirects_and_401_403_are_not_retried_or_exposed() {
     for status in [302, 401, 403] {
         let fixture = Fixture::new().await;
@@ -699,7 +704,7 @@ async fn upstream_redirects_and_401_403_are_not_retried_or_exposed() {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn body_limit_is_four_mib_and_checks_declared_and_streamed_sizes() {
     for (size, declared, allowed) in [
         (4 * 1024 * 1024, None, true),
@@ -737,10 +742,10 @@ impl Drop for Cancelled {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn cancellation_drops_a_blocked_exchange_without_retry_or_pending_permission() {
     let fixture = Fixture::new().await;
-    let entered = Arc::new(Notify::new());
+    let entered = Arc::new(WaitQueue::new());
     let cancelled = Arc::new(AtomicBool::new(false));
     let (notify, dropped, requests) =
         (entered.clone(), cancelled.clone(), fixture.requests.clone());
@@ -749,13 +754,13 @@ async fn cancellation_drops_a_blocked_exchange_without_retry_or_pending_permissi
         let (notify, dropped) = (notify.clone(), dropped.clone());
         Box::pin(async move {
             let _cancelled = Cancelled(dropped);
-            notify.notify_one();
+            notify.wake();
             std::future::pending().await
         })
     }));
     let input = fixture.input();
-    let reading = tokio::spawn(async move { reader.read(input).await });
-    entered.notified().await;
+    let mut reading = crate::exec::spawn(async move { reader.read(input).await });
+    entered.wait().await.unwrap();
     reading.abort();
     assert!(reading.await.unwrap_err().is_cancelled());
     assert!(cancelled.load(Ordering::Acquire));
@@ -764,59 +769,59 @@ async fn cancellation_drops_a_blocked_exchange_without_retry_or_pending_permissi
     fixture.finish().await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn body_completion_rechecks_configuration_and_body_cancellation_closes_the_stream() {
     for cancel in [false, true] {
         let fixture = Fixture::new().await;
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
-        let headers = Arc::new(Notify::new());
-        let release = Arc::new(Notify::new());
+        let headers = Arc::new(WaitQueue::new());
+        let release = Arc::new(WaitQueue::new());
         let released = release.clone();
-        let upstream = tokio::spawn(async move {
+        let upstream = crate::exec::spawn_local(async move {
             let (mut socket, _) = listener.accept().await.unwrap();
-            let mut request = vec![0; 4096];
-            let _ = socket.read(&mut request).await.unwrap();
+            let _ = socket.read(Vec::with_capacity(4096)).await.0.unwrap();
             socket
                 .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 16\r\nConnection: close\r\n\r\n")
                 .await
+                .0
                 .unwrap();
             if cancel {
-                let mut byte = [0; 1];
-                assert_eq!(socket.read(&mut byte).await.unwrap(), 0);
+                assert_eq!(socket.read(Vec::with_capacity(1)).await.0.unwrap(), 0);
             } else {
-                released.notified().await;
-                socket.write_all(br#"{"hazelnuts":[]}"#).await.unwrap();
+                released.wait().await.unwrap();
+                socket.write_all(br#"{"hazelnuts":[]}"#).await.0.unwrap();
             }
         });
         let (notify, requests) = (headers.clone(), fixture.requests.clone());
-        let http = reqwest::Client::new();
+        let http = crate::exec::HttpClient::default_client();
         let reader = fixture.reader(Arc::new(move |request| {
             requests.lock().unwrap().push(request);
             let (http, notify) = (http.clone(), notify.clone());
             Box::pin(async move {
                 let response = http
                     .get(format!("http://{address}/synthetic"))
+                    .map_err(|_| ())?
                     .send()
                     .await
                     .map_err(|_| ())?;
-                notify.notify_one();
-                Ok(response)
+                notify.wake();
+                Ok(skills_read::ExchangeResponse::Live(response))
             })
         }));
         let input = fixture.input();
-        let reading = tokio::spawn(async move { reader.read(input).await });
-        headers.notified().await;
+        let mut reading = crate::exec::spawn(async move { reader.read(input).await });
+        headers.wait().await.unwrap();
         if cancel {
             reading.abort();
             assert!(reading.await.unwrap_err().is_cancelled());
         } else {
             fixture.settings(r#"{"enabled":false}"#);
-            release.notify_one();
+            release.wake();
             let error = reading.await.unwrap().unwrap_err();
             assert_eq!(error.kind(), "account_skills_read");
         }
-        tokio::time::timeout(Duration::from_secs(5), upstream)
+        crate::exec::timeout(Duration::from_secs(5), upstream)
             .await
             .unwrap()
             .unwrap();

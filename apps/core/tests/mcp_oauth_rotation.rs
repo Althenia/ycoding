@@ -1,3 +1,10 @@
+use async_lock::Barrier;
+use compio::{
+    BufResult,
+    io::{AsyncRead, AsyncWrite, AsyncWriteExt},
+    net::{TcpListener, TcpStream},
+};
+use futures_util::FutureExt;
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -6,12 +13,7 @@ use std::{
     sync::{Arc, Mutex},
     time::Duration,
 };
-use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
-    net::TcpListener,
-    sync::Barrier,
-    task::{JoinHandle, JoinSet},
-};
+use ycoding_core::exec::{JoinSet, TaskHandle};
 use ycoding_core::resources::{
     credential,
     mcp::{
@@ -44,7 +46,7 @@ struct State {
 struct Server {
     url: String,
     state: Arc<Mutex<State>>,
-    task: JoinHandle<()>,
+    task: TaskHandle<()>,
 }
 impl Server {
     async fn new(rotate: bool, access: &[&str], refresh: &[&str]) -> Self {
@@ -63,16 +65,26 @@ impl Server {
             token_failure: None,
         }));
         let observed = state.clone();
-        let task = tokio::spawn(async move {
+        let task = ycoding_core::exec::spawn(async move {
             let mut connections = JoinSet::new();
             loop {
-                tokio::select! {
-                    incoming = listener.accept() => {
-                        let (stream, _) = incoming.unwrap();
-                        connections.spawn(serve(stream, observed.clone(), base.clone()));
-                    },
-                    complete = connections.join_next(), if !connections.is_empty() => { complete.unwrap().unwrap(); },
-                }
+                let incoming = if connections.is_empty() {
+                    listener.accept().await
+                } else {
+                    let next = futures_util::select! {
+                        incoming = listener.accept().fuse() => Some(incoming),
+                        complete = connections.join_next().fuse() => {
+                            complete.unwrap().unwrap();
+                            None
+                        }
+                    };
+                    let Some(incoming) = next else {
+                        continue;
+                    };
+                    incoming
+                };
+                let (stream, _) = incoming.unwrap();
+                connections.spawn(serve(stream, observed.clone(), base.clone()));
             }
         });
         Self { url, state, task }
@@ -99,17 +111,17 @@ impl Server {
     fn revoke_access(&self) {
         self.state.lock().unwrap().access.clear();
     }
-    async fn close(self) {
+    async fn close(mut self) {
         self.task.abort();
         assert!(self.task.await.unwrap_err().is_cancelled());
     }
 }
 
-async fn serve(mut stream: tokio::net::TcpStream, state: Arc<Mutex<State>>, base: String) {
+async fn serve(mut stream: TcpStream, state: Arc<Mutex<State>>, base: String) {
     let mut request = Vec::new();
-    let mut buffer = [0; 4096];
     let end = loop {
-        let len = stream.read(&mut buffer).await.unwrap();
+        let BufResult(res, buffer) = stream.read(Vec::with_capacity(4096)).await;
+        let len = res.unwrap();
         if len == 0 {
             return;
         }
@@ -129,7 +141,8 @@ async fn serve(mut stream: tokio::net::TcpStream, state: Arc<Mutex<State>>, base
         })
         .unwrap_or(0);
     while request.len() < end + len {
-        let len = stream.read(&mut buffer).await.unwrap();
+        let BufResult(res, buffer) = stream.read(Vec::with_capacity(4096)).await;
+        let len = res.unwrap();
         assert_ne!(len, 0);
         request.extend_from_slice(&buffer[..len]);
     }
@@ -174,6 +187,7 @@ async fn serve(mut stream: tokio::net::TcpStream, state: Arc<Mutex<State>>, base
                     stream
                         .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 1024\r\nConnection: close\r\n\r\n{\"access_token\":")
                         .await
+                        .0
                         .unwrap();
                 }
                 stream.shutdown().await.unwrap();
@@ -260,14 +274,12 @@ async fn serve(mut stream: tokio::net::TcpStream, state: Arc<Mutex<State>>, base
         String::new()
     };
     stream
-        .write_all(
-            format!(
-                "HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n{challenge}Connection: close\r\n\r\n{payload}",
-                payload.len()
-            )
-            .as_bytes(),
-        )
+        .write_all(format!(
+            "HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n{challenge}Connection: close\r\n\r\n{payload}",
+            payload.len()
+        ))
         .await
+        .0
         .unwrap();
 }
 
@@ -380,12 +392,12 @@ async fn echo(connection: &Connection) -> Vec<String> {
 }
 
 async fn bounded<T>(future: impl Future<Output = T>) -> T {
-    tokio::time::timeout(Duration::from_secs(30), future)
+    ycoding_core::exec::timeout(Duration::from_secs(30), future)
         .await
         .expect("MCP OAuth rotation scenario exceeded 30 seconds")
 }
 
-#[tokio::test]
+#[compio::test]
 async fn rejected_access_token_refreshes_and_keeps_refresh_token_a_non_rotating_server_did_not_return()
  {
     bounded(async {
@@ -411,7 +423,7 @@ async fn rejected_access_token_refreshes_and_keeps_refresh_token_a_non_rotating_
     .await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn each_rotated_refresh_token_is_persisted_and_refreshed_again_mid_session() {
     bounded(async {
         let server = Server::new(true, &[], &["refresh-0"]).await;
@@ -439,7 +451,7 @@ async fn each_rotated_refresh_token_is_persisted_and_refreshed_again_mid_session
     .await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn connection_holding_a_superseded_token_adopts_another_connections_rotation() {
     bounded(async {
         let server = Server::new(true, &["access-0"], &["refresh-0"]).await;
@@ -471,7 +483,7 @@ async fn connection_holding_a_superseded_token_adopts_another_connections_rotati
     .await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn concurrent_requests_on_one_connection_rejected_together_share_one_exchange() {
     bounded(async {
         let server = Server::new(true, &["access-0"], &["refresh-0"]).await;
@@ -488,7 +500,7 @@ async fn concurrent_requests_on_one_connection_rejected_together_share_one_excha
         .await;
         let connection = connect(&server, &credentials).await.unwrap();
         server.revoke_access();
-        let (first, second) = tokio::join!(echo(&connection), echo(&connection));
+        let (first, second) = futures_util::join!(echo(&connection), echo(&connection));
         assert_eq!(first, ["served with access-1"]);
         assert_eq!(second, ["served with access-1"]);
         assert_eq!(server.refresh_requests(), ["refresh-0"]);
@@ -500,7 +512,7 @@ async fn concurrent_requests_on_one_connection_rejected_together_share_one_excha
     .await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn concurrent_requests_on_different_connections_share_one_exchange_of_a_single_use_token() {
     bounded(async {
         let server = Server::new(true, &["access-0"], &["refresh-0"]).await;
@@ -519,7 +531,7 @@ async fn concurrent_requests_on_different_connections_share_one_exchange_of_a_si
         let second = connect(&server, &credentials).await.unwrap();
         server.revoke_access();
         server.state.lock().unwrap().discovery = Some(Arc::new(Barrier::new(2)));
-        let (one, two) = tokio::join!(echo(&first), echo(&second));
+        let (one, two) = futures_util::join!(echo(&first), echo(&second));
         assert_eq!(one, ["served with access-1"]);
         assert_eq!(two, ["served with access-1"]);
         assert_eq!(server.refresh_requests(), ["refresh-0"]);
@@ -532,7 +544,7 @@ async fn concurrent_requests_on_different_connections_share_one_exchange_of_a_si
     .await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn refresh_with_a_token_this_process_already_exchanged_reuses_that_exchange() {
     bounded(async {
         let server = Server::new(true, &["access-0"], &["refresh-0"]).await;
@@ -559,7 +571,7 @@ async fn refresh_with_a_token_this_process_already_exchanged_reuses_that_exchang
     .await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn failed_refresh_transport_and_body_reads_are_evicted_before_the_next_exchange() {
     bounded(async {
         for failure in ["transport", "body"] {
@@ -593,7 +605,7 @@ async fn failed_refresh_transport_and_body_reads_are_evicted_before_the_next_exc
             let unchanged = stored(&credentials, stale.id()).unwrap();
             assert_eq!(unchanged.access, "expired");
             assert_eq!(unchanged.refresh, "refresh-0");
-            let (first, second) = tokio::join!(
+            let (first, second) = futures_util::join!(
                 oauth::refresh(&credentials, &stale, &config),
                 oauth::refresh(&credentials, &stale, &config)
             );
@@ -615,7 +627,7 @@ async fn failed_refresh_transport_and_body_reads_are_evicted_before_the_next_exc
     .await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn presenting_the_rotated_token_ends_the_reuse_and_a_later_stale_refresh_adopts_the_stored_replacement()
  {
     bounded(async {
@@ -648,7 +660,7 @@ async fn presenting_the_rotated_token_ends_the_reuse_and_a_later_stale_refresh_a
     .await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn refresh_rejected_because_another_process_rotated_first_retries_with_the_stored_rotation() {
     bounded(async {
         let server = Server::new(true, &[], &["refresh-0"]).await;
@@ -699,7 +711,7 @@ async fn refresh_rejected_because_another_process_rotated_first_retries_with_the
     .await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn rejected_refresh_of_the_latest_stored_token_removes_it_and_reports_needs_auth() {
     bounded(async {
         let server = Server::new(true, &[], &[]).await;
@@ -724,7 +736,7 @@ async fn rejected_refresh_of_the_latest_stored_token_removes_it_and_reports_need
     .await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn connects_with_the_active_profile_when_the_integration_stores_several() {
     bounded(async {
         let server = Server::new(true, &["access-work"], &[]).await;

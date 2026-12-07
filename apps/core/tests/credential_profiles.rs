@@ -36,7 +36,7 @@ fn oauth(access: &str, expires: i64) -> resources::Secret {
     .unwrap()
 }
 
-#[tokio::test]
+#[compio::test]
 async fn named_profiles_store_update_activate_remove_and_redact() {
     let store = store();
     let service = Service::new(store.client());
@@ -120,7 +120,7 @@ async fn named_profiles_store_update_activate_remove_and_redact() {
     service.shutdown().await.unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn explicit_binding_isolates_accounts_and_requires_reselection_after_replacement() {
     let store = store();
     let service = Service::new(store.client());
@@ -183,7 +183,7 @@ async fn explicit_binding_isolates_accounts_and_requires_reselection_after_repla
     service.shutdown().await.unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn refresh_preserves_binding_fences_stale_accounts_and_adopts_only_fresh_rotations() {
     let store = store();
     let service = Service::new(store.client());
@@ -232,7 +232,7 @@ async fn refresh_preserves_binding_fences_stale_accounts_and_adopts_only_fresh_r
     service.shutdown().await.unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn concurrent_refresh_is_shared_and_unknown_outcome_cannot_replay() {
     let store = store();
     let service = Service::new(store.client());
@@ -240,11 +240,11 @@ async fn concurrent_refresh_is_shared_and_unknown_outcome_cannot_replay() {
         .create("a".into(), "openai".into(), None, oauth("old", 0), 1)
         .await
         .unwrap();
-    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
-    let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+    let (entered_tx, entered_rx) = futures_channel::oneshot::channel();
+    let (release_tx, release_rx) = futures_channel::oneshot::channel();
     let first_service = service.clone();
     let first_old = old.clone();
-    let first = tokio::spawn(async move {
+    let first = ycoding_core::exec::spawn(async move {
         first_service
             .refresh(first_old, 2, async move {
                 entered_tx.send(()).unwrap();
@@ -258,7 +258,7 @@ async fn concurrent_refresh_is_shared_and_unknown_outcome_cannot_replay() {
     let release = async {
         release_tx.send(()).unwrap();
     };
-    let (second, ()) = tokio::join!(second, release);
+    let (second, ()) = futures_util::join!(second, release);
     assert_eq!(first.await.unwrap(), Err(Error::UnknownOutcome));
     assert_eq!(second, Err(Error::UnknownOutcome));
     assert_eq!(
@@ -271,7 +271,7 @@ async fn concurrent_refresh_is_shared_and_unknown_outcome_cannot_replay() {
     service.shutdown().await.unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn refresh_adopts_other_process_rotation_after_rejection_but_not_expiry_or_replacement() {
     for (expires, replacement, adopt) in [
         (600_000, false, true),
@@ -318,7 +318,7 @@ async fn refresh_adopts_other_process_rotation_after_rejection_but_not_expiry_or
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn blocked_refresh_does_not_block_other_profiles_and_cannot_overwrite_replacement() {
     let store = store();
     let service = Service::new(store.client());
@@ -342,11 +342,11 @@ async fn blocked_refresh_does_not_block_other_profiles_and_cannot_overwrite_repl
         )
         .await
         .unwrap();
-    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
-    let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+    let (entered_tx, entered_rx) = futures_channel::oneshot::channel();
+    let (release_tx, release_rx) = futures_channel::oneshot::channel();
     let first_service = service.clone();
     let old = work.clone();
-    let first = tokio::spawn(async move {
+    let first = ycoding_core::exec::spawn(async move {
         first_service
             .refresh(old, 3, async move {
                 entered_tx.send(()).unwrap();
@@ -388,7 +388,7 @@ async fn blocked_refresh_does_not_block_other_profiles_and_cannot_overwrite_repl
     service.shutdown().await.unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn duplicate_profile_names_fail_binding_and_cross_provider_selection_is_rejected() {
     let store = store();
     let service = Service::new(store.client());
@@ -444,7 +444,7 @@ async fn duplicate_profile_names_fail_binding_and_cross_provider_selection_is_re
     service.shutdown().await.unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn missing_or_empty_integration_rows_are_not_resolved_as_connections() {
     let store = store();
     let service = Service::new(store.client());
@@ -461,7 +461,7 @@ async fn missing_or_empty_integration_rows_are_not_resolved_as_connections() {
     service.shutdown().await.unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn cancelled_refresh_waiter_does_not_cancel_shared_token_exchange() {
     let store = store();
     let service = Service::new(store.client());
@@ -469,11 +469,11 @@ async fn cancelled_refresh_waiter_does_not_cancel_shared_token_exchange() {
         .create("a".into(), "test".into(), None, oauth("old", 0), 1)
         .await
         .unwrap();
-    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
-    let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+    let (entered_tx, entered_rx) = futures_channel::oneshot::channel();
+    let (release_tx, release_rx) = futures_channel::oneshot::channel();
     let caller_service = service.clone();
     let expected = old.clone();
-    let caller = tokio::spawn(async move {
+    let mut caller = ycoding_core::exec::spawn(async move {
         caller_service
             .refresh(expected, 2, async move {
                 entered_tx.send(()).unwrap();
@@ -491,7 +491,7 @@ async fn cancelled_refresh_waiter_does_not_cancel_shared_token_exchange() {
     let release = async {
         release_tx.send(()).unwrap();
     };
-    let (result, ()) = tokio::join!(observer, release);
+    let (result, ()) = futures_util::join!(observer, release);
     assert_eq!(result.unwrap().unwrap().generation(), 1);
     service.shutdown().await.unwrap();
     assert_eq!(
@@ -503,7 +503,7 @@ async fn cancelled_refresh_waiter_does_not_cancel_shared_token_exchange() {
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn service_shutdown_cancels_and_joins_inflight_refresh_without_replay() {
     let store = store();
     let service = Service::new(store.client());
@@ -511,11 +511,11 @@ async fn service_shutdown_cancels_and_joins_inflight_refresh_without_replay() {
         .create("a".into(), "test".into(), None, oauth("old", 0), 1)
         .await
         .unwrap();
-    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
-    let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+    let (entered_tx, entered_rx) = futures_channel::oneshot::channel();
+    let (release_tx, release_rx) = futures_channel::oneshot::channel();
     let caller_service = service.clone();
     let expected = old.clone();
-    let caller = tokio::spawn(async move {
+    let caller = ycoding_core::exec::spawn(async move {
         caller_service
             .refresh(expected, 2, async move {
                 entered_tx.send(()).unwrap();
@@ -526,7 +526,7 @@ async fn service_shutdown_cancels_and_joins_inflight_refresh_without_replay() {
     });
     entered_rx.await.unwrap();
     let shutdown =
-        tokio::time::timeout(std::time::Duration::from_secs(2), service.shutdown()).await;
+        ycoding_core::exec::timeout(std::time::Duration::from_secs(2), service.shutdown()).await;
     let _ = release_tx.send(());
     let result = caller.await.unwrap();
     assert!(

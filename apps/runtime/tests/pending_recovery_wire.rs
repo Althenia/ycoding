@@ -13,7 +13,7 @@ use ycoding_core::{
 };
 use ycoding_protocol::v5;
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn guardrail_retry_republishes_and_cancel_settles_through_the_wire() {
     insert_session("ses_recovery_a", "/loc/recovery", None).await;
     insert_session("ses_recovery_b", "/loc/recovery", None).await;
@@ -107,7 +107,7 @@ async fn guardrail_retry_republishes_and_cancel_settles_through_the_wire() {
     server.shutdown().await.unwrap();
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn pending_controls_preserve_typed_not_found_and_non_user_errors() {
     insert_session("ses_pending_wire_a", "/loc/pending-wire", None).await;
     insert_session("ses_pending_wire_b", "/loc/pending-wire", None).await;
@@ -203,7 +203,7 @@ async fn pending_controls_preserve_typed_not_found_and_non_user_errors() {
     server.shutdown().await.unwrap();
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn sent_message_delete_checks_ownership_and_consumption_and_publishes_removal() {
     let session_id = "ses_delete_wire";
     let foreign_id = "ses_delete_wire_foreign";
@@ -375,7 +375,7 @@ async fn sent_message_delete_checks_ownership_and_consumption_and_publishes_remo
         units(&stale.message),
         "This message is no longer available."
     );
-    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+    ycoding_core::exec::timeout(std::time::Duration::from_secs(10), async {
         loop {
             let mut log_seen = false;
             let mut public_seen = false;

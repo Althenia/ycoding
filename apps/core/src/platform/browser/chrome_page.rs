@@ -8,12 +8,15 @@ use super::{
     chrome_target::{RefTarget, Shared, request_allowed, safe_url},
     isolated::{ActionOutput, ExecutorError, Phase, Snapshot},
 };
+use futures_util::FutureExt;
+use see::sync as watch;
 use serde_json::{Value, json};
 use std::{
     collections::{HashMap, HashSet},
+    pin::pin,
     sync::atomic::{AtomicBool, Ordering},
+    time::Instant,
 };
-use tokio::sync::watch;
 use ycoding_schema::{
     DomainDecode, DomainEncode, JsonValue, LosslessString, ObjectEncoder, browser, parse_json,
     stringify_json,
@@ -74,7 +77,7 @@ impl Shared {
             dispatched: AtomicBool::new(false),
         };
         for origin in &origins {
-            tokio::try_join!(
+            futures_util::try_join!(
                 self.deny_permission("clipboard-read", origin, &cancel),
                 self.deny_permission("clipboard-write", origin, &cancel),
             )?;
@@ -82,10 +85,14 @@ impl Shared {
         let popups = self.safety.popups();
         let downloads = self.safety.downloads();
         let peripheral = attempt.perform(&action).await?;
-        tokio::select! {
-            () = tokio::time::sleep(self.settle) => {}
-            () = cancelled(cancel.clone()) => {
-                return Err(attempt.reject("Isolated browser operation was canceled"));
+        {
+            let mut delay = pin!(crate::exec::sleep(self.settle).fuse());
+            let mut cancel_fut = pin!(cancelled(cancel.clone()).fuse());
+            futures_util::select! {
+                () = delay => {}
+                () = cancel_fut => {
+                    return Err(attempt.reject("Isolated browser operation was canceled"));
+                }
             }
         }
         self.contained().await;
@@ -969,8 +976,8 @@ impl Attempt<'_> {
                     .ok_or_else(|| self.reject("Locator is malformed"))
             })
             .transpose()?;
-        let started = std::time::Instant::now();
-        let deadline = tokio::time::Instant::now()
+        let started = Instant::now();
+        let deadline = started
             + std::time::Duration::from_millis(
                 action.timeout_ms.map_or(5000, |value| value.get()) as u64
             );
@@ -981,10 +988,16 @@ impl Attempt<'_> {
             if *self.cancel.borrow() {
                 return Err(self.reject("Isolated browser operation was canceled"));
             }
-            if tokio::time::Instant::now() >= deadline {
+            if Instant::now() >= deadline {
                 return Err(self.reject("Timed out waiting for the page"));
             }
-            tokio::select! { () = tokio::time::sleep_until(deadline.min(tokio::time::Instant::now()+std::time::Duration::from_millis(50))) => {}, () = cancelled(self.cancel.clone()) => return Err(self.reject("Isolated browser operation was canceled")) }
+            let next_tick = deadline.min(Instant::now() + std::time::Duration::from_millis(50));
+            let mut delay = pin!(crate::exec::sleep_until(next_tick).fuse());
+            let mut cancel_fut = pin!(cancelled(self.cancel.clone()).fuse());
+            futures_util::select! {
+                () = delay => {}
+                () = cancel_fut => return Err(self.reject("Isolated browser operation was canceled")),
+            }
         }
     }
 
@@ -1624,7 +1637,7 @@ impl Attempt<'_> {
                 .await
                 .map_err(|failure| self.reject(&failure.message))?;
             self.click_target(&target, &described).await?;
-            let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(500);
+            let deadline = Instant::now() + std::time::Duration::from_millis(500);
             loop {
                 selected = self.ax_node(&target).await.ok().is_some_and(|option| {
                     super::chrome_semantics::ax_bool(&option, "selected") == Some(true)
@@ -1654,12 +1667,15 @@ impl Attempt<'_> {
                             });
                     }
                 }
-                if selected || tokio::time::Instant::now() >= deadline {
+                if selected || Instant::now() >= deadline {
                     break;
                 }
-                tokio::select! {
-                    () = tokio::time::sleep(std::time::Duration::from_millis(50)) => {}
-                    () = cancelled(self.cancel.clone()) => return Err(self.reject("Isolated browser operation was canceled")),
+                let mut delay =
+                    pin!(crate::exec::sleep(std::time::Duration::from_millis(50)).fuse());
+                let mut cancel_fut = pin!(cancelled(self.cancel.clone()).fuse());
+                futures_util::select! {
+                    () = delay => {}
+                    () = cancel_fut => return Err(self.reject("Isolated browser operation was canceled")),
                 }
             }
         }
@@ -1801,7 +1817,7 @@ fn normalized(value: &str) -> String {
 }
 
 async fn cancelled(mut cancel: watch::Receiver<bool>) {
-    if cancel.wait_for(|cancelled| *cancelled).await.is_err() {
+    if cancel.wait_for(|cancelled| *cancelled).await.is_err() && !*cancel.borrow_and_update() {
         std::future::pending::<()>().await;
     }
 }

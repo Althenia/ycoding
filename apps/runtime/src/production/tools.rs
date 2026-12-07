@@ -35,7 +35,7 @@ pub(super) struct Handles<'a> {
     pub interaction: &'a Arc<ycoding_core::platform::interaction::Authority>,
     pub isolated: &'a Arc<ycoding_core::platform::browser::isolated::Service>,
     pub computer: &'a Arc<ycoding_core::platform::computer::service::Service>,
-    pub skills: Arc<tokio::sync::Mutex<skill::Service>>,
+    pub skills: Arc<maitake_sync::Mutex<skill::Service>>,
     pub mcp: &'a Arc<mcp::Service>,
 }
 pub(super) fn compose(
@@ -92,7 +92,7 @@ pub(super) fn compose(
         configuration: configuration.clone(),
         paths: paths.clone(),
         policy: policy.clone(),
-        tool: tokio::sync::OnceCell::new(),
+        tool: async_lock::OnceCell::new(),
     });
     let mut entries: Vec<(String, Arc<dyn Tool>)> = vec![
         (
@@ -250,7 +250,7 @@ struct Shell {
     configuration: Arc<config::Configuration>,
     paths: Arc<Paths>,
     policy: Arc<LeafPolicy>,
-    tool: tokio::sync::OnceCell<ShellTool>,
+    tool: async_lock::OnceCell<ShellTool>,
 }
 
 struct AcquiredSearch {
@@ -364,7 +364,7 @@ pub(super) fn guardrails(configuration: &config::Configuration) -> CustomLayers 
 }
 #[cfg(test)]
 mod interaction_tests {
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[compio::test]
     async fn production_registers_the_interaction_tool() {
         let fixture = super::super::tests::fixture("{}", "{}");
         let locations = fixture.locations();

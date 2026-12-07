@@ -13,7 +13,7 @@ use ycoding_core::ycoding_store::{resources::Request, session::Document};
 use ycoding_protocol::v5;
 use ycoding_runtime::{Environment, LocalAuth, Subscriptions, standard};
 
-#[tokio::test(flavor = "current_thread")]
+#[compio::test]
 async fn held_usage_producers_and_reads_leave_the_executor_and_canonical_store_available() {
     world()
         .store
@@ -63,7 +63,7 @@ async fn held_usage_producers_and_reads_leave_the_executor_and_canonical_store_a
         .await
         .unwrap();
     let gate = Arc::new(Mutex::new(
-        None::<(tokio::sync::oneshot::Sender<()>, mpsc::Receiver<()>)>,
+        None::<(futures_channel::oneshot::Sender<()>, mpsc::Receiver<()>)>,
     ));
     let pending = gate.clone();
     let views = ycoding_core::usage_view::Service::new(
@@ -94,13 +94,13 @@ async fn held_usage_producers_and_reads_leave_the_executor_and_canonical_store_a
         "session.usage",
         "session.usageReport",
     ] {
-        let (entered, started) = tokio::sync::oneshot::channel();
+        let (entered, started) = futures_channel::oneshot::channel();
         let (release, held) = mpsc::channel();
         *gate.lock().unwrap() = Some((entered, held));
         views.invalidate();
         let producer = views.clone();
         let producer = std::thread::spawn(move || producer.publish());
-        tokio::time::timeout(Duration::from_secs(5), started)
+        ycoding_core::exec::timeout(Duration::from_secs(5), started)
             .await
             .unwrap()
             .unwrap();
@@ -140,7 +140,7 @@ async fn held_usage_producers_and_reads_leave_the_executor_and_canonical_store_a
             },
             payload,
         };
-        let response = tokio::time::timeout(
+        let response = ycoding_core::exec::timeout(
             Duration::from_secs(2),
             dispatcher.invoke(environment.clone(), "usage-test".into(), request.clone()),
         )
@@ -296,7 +296,7 @@ async fn held_usage_producers_and_reads_leave_the_executor_and_canonical_store_a
         progress.send(()).unwrap();
         watchdog.join().unwrap()
     };
-    let (report, available) = tokio::join!(report, available);
+    let (report, available) = futures_util::join!(report, available);
     assert!(matches!(
         native.join().unwrap(),
         Err(analytics::Error::Cancelled)

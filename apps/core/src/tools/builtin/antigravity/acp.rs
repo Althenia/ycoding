@@ -276,15 +276,14 @@ fn acp_error(cause: acp::Error) -> Error {
 mod real_metadata_test {
     use super::*;
     use agent_client_protocol::{schema::ProtocolVersion, v1::schema};
-    use tokio_util::compat::{TokioAsyncReadCompatExt, TokioAsyncWriteCompatExt};
 
-    #[tokio::test]
+    #[compio::test]
     #[ignore = "requires the signed-in official Antigravity CLI"]
     async fn real_neon_low_metadata_capacity() {
         let executable = super::super::executable(&std::env::var_os("PATH").unwrap())
             .expect("official CLI unavailable");
         let spawn = spawn(&executable, None).expect("sandbox unavailable");
-        let mut command = tokio::process::Command::new(&spawn.executable);
+        let mut command = compio::process::Command::new(&spawn.executable);
         command
             .args(&spawn.args)
             .current_dir(&spawn.cwd)
@@ -294,13 +293,13 @@ mod real_metadata_test {
             .await
             .expect("CLI launch failed");
         let transport = agent_client_protocol::ByteStreams::new(
-            input.compat_write(),
-            acp::client::LimitedRead::new(output).compat(),
+            acp::client::PipeWriter::new(input),
+            acp::client::LimitedRead::new(acp::client::PipeReader::new(output)),
         );
         let mut client = acp::client::Client::open(transport)
             .await
             .expect("ACP connection failed");
-        let result = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        let result = crate::exec::timeout(std::time::Duration::from_secs(30), async {
             let initialization = client
                 .initialize(schema::InitializeRequest::new(ProtocolVersion::V1))
                 .await

@@ -1,12 +1,12 @@
 mod support;
 
-use futures_util::{SinkExt, StreamExt};
-use std::{sync::Arc, time::Duration};
-use tokio::net::TcpStream;
-use tokio_tungstenite::{
-    MaybeTlsStream, WebSocketStream, connect_async,
+use compio::net::TcpStream;
+use compio_ws::{
+    WebSocketStream, connect_async,
     tungstenite::{self, Message, client::IntoClientRequest},
 };
+use futures_util::StreamExt;
+use std::{sync::Arc, time::Duration};
 use ycoding_core::{
     platform::browser::{admission::Admission, protocol, service},
     resources::credential,
@@ -20,7 +20,7 @@ use ycoding_runtime::{LocalAuth, Server, standard};
 
 const OWNER: &str = "ses_get";
 const EXTENSION: &str = "abcdefghijklmnopabcdefghijklmnop";
-type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
+type Socket = WebSocketStream<TcpStream>;
 
 struct Harness {
     _store: Store,
@@ -61,7 +61,7 @@ impl Harness {
                 .headers_mut()
                 .insert("origin", origin.parse().unwrap());
         }
-        match tokio::time::timeout(support::WAIT, connect_async(request))
+        match ycoding_core::exec::timeout(support::WAIT, connect_async(request))
             .await
             .unwrap()
         {
@@ -107,7 +107,7 @@ fn owner() -> SessionId {
 }
 
 async fn next(socket: &mut Socket) -> Message {
-    tokio::time::timeout(support::WAIT, socket.next())
+    ycoding_core::exec::timeout(support::WAIT, socket.next())
         .await
         .unwrap()
         .unwrap()
@@ -123,7 +123,7 @@ async fn closed(socket: &mut Socket, expected: u16) {
     }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn extension_upgrade_requires_an_exact_chrome_origin() {
     let harness = Harness::start().await;
     for origin in [
@@ -138,7 +138,7 @@ async fn extension_upgrade_requires_an_exact_chrome_origin() {
     harness.browser.shutdown();
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn extension_pairing_authenticates_without_the_local_api_password_and_shutdown_detaches() {
     let harness = Harness::start().await;
     let mut socket = harness.pair().await;
@@ -158,9 +158,9 @@ async fn extension_pairing_authenticates_without_the_local_api_password_and_shut
     assert_eq!(tabs.len(), 1);
     assert_eq!(tabs[0].page.path, "/form".into());
     assert!(!protocol::encode_server(&tabs[0].encode()).contains("private=synthetic"));
-    let shutdown = tokio::spawn(harness.server.shutdown());
+    let shutdown = ycoding_core::exec::spawn(harness.server.shutdown());
     closed(&mut socket, 1012).await;
-    tokio::time::timeout(Duration::from_secs(5), shutdown)
+    ycoding_core::exec::timeout(Duration::from_secs(5), shutdown)
         .await
         .unwrap()
         .unwrap()
@@ -172,7 +172,7 @@ async fn extension_pairing_authenticates_without_the_local_api_password_and_shut
     harness.browser.shutdown();
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn extension_handshake_and_later_frames_are_validated() {
     let harness = Harness::start().await;
     let origin = format!("chrome-extension://{EXTENSION}");

@@ -5,7 +5,7 @@ use ycoding_core::resources::{
 use ycoding_schema::{JsonObject, integration};
 use ycoding_store::{Catalog, Metadata, Options, Store, resources};
 
-#[tokio::test]
+#[compio::test]
 async fn retired_authorization_rejects_new_attempts_and_preserves_saved_credentials() {
     let store = Store::disposable(
         Options::core(),

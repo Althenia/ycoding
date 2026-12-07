@@ -400,7 +400,7 @@ impl Context {
         let approved = state.clone();
         let delivered = delivered.to_vec();
         let gathered =
-            tokio::task::spawn_blocking(move || gather(&memory, &approved, &query, &delivered))
+            crate::exec::spawn_blocking(move || gather(&memory, &approved, &query, &delivered))
                 .await;
         let Ok(Some((items, candidates))) = gathered else {
             return Appended::none();

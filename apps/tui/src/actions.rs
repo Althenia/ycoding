@@ -6,10 +6,10 @@ use crate::{
     terminal::{self, Editor, Frame, Key},
     wire,
 };
+use compio::time::timeout;
 use crossterm::style::{Color, ContentStyle};
 use serde_json::{Value, json};
 use std::time::{Duration, Instant};
-use tokio::time::timeout;
 use ycoding_client::{Client, Error, Scope};
 
 const OVERLAY: Color = Color::Rgb {

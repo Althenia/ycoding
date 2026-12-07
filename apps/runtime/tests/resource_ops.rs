@@ -214,7 +214,7 @@ fn fs_read(path: &str, directory: Option<&str>) -> Vec<u8> {
     .encode_to_vec()
 }
 
-#[tokio::test]
+#[compio::test]
 async fn cold_storage_and_metadata_reads_preserve_scope_and_location_query_validation() {
     use ycoding_runtime::{
         Environment, Settled, Subscriptions,
@@ -577,7 +577,7 @@ fn asset(outcome: Outcome) -> (v5::AssetMetadataResult, Vec<u8>) {
     ((*metadata).clone(), bytes.to_vec())
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn fs_read_serves_location_files_and_rejects_escapes_directories_and_scope_mismatch() {
     let fixture = Fixture::new().await;
     fs::write(
@@ -665,7 +665,7 @@ async fn fs_read_serves_location_files_and_rejects_escapes_directories_and_scope
     fixture.shutdown().await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn location_get_reports_location_project_and_backend_roots_only_on_that_read() {
     let fixture = Fixture::new().await;
     let (server, mut client) = fixture.open().await;
@@ -717,7 +717,7 @@ async fn location_get_reports_location_project_and_backend_roots_only_on_that_re
     fixture.shutdown().await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn session_attachment_read_serves_only_that_sessions_verified_managed_bytes() {
     let fixture = Fixture::new().await;
     let store = attachment_store::Store::new(fixture.roots.data.clone()).unwrap();
@@ -829,7 +829,7 @@ async fn session_attachment_read_serves_only_that_sessions_verified_managed_byte
     fixture.shutdown().await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn debug_location_evict_drops_the_cache_key_while_held_leases_stay_usable() {
     let fixture = Fixture::new().await;
     let (server, mut client) = fixture.open().await;
@@ -945,7 +945,7 @@ fn directory_rows(directory: &str) -> Vec<project::Directory> {
 
 const OPENED_REMOTE: &str = "git@github.com:resource-ops/opened.git";
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn location_get_opens_and_records_a_never_seen_directory_once_with_its_filesystem_identity() {
     let fixture = Fixture::create(false, Some(OPENED_REMOTE)).await;
     let id = ycoding_core::platform::project_identity::remote_id(OPENED_REMOTE).unwrap();
@@ -992,7 +992,7 @@ async fn location_get_opens_and_records_a_never_seen_directory_once_with_its_fil
     fixture.shutdown().await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn session_create_in_a_never_seen_directory_records_its_resolved_project_and_opened_directory()
  {
     let origin = "https://github.com/resource-ops/created.git";
@@ -1031,7 +1031,7 @@ async fn session_create_in_a_never_seen_directory_records_its_resolved_project_a
     fixture.shutdown().await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn recorded_projects_keep_their_ids_and_matching_rows_take_the_filesystem_directory() {
     let imported = Fixture::create(false, Some("")).await;
     let imported_id = format!("prj_imported_{}", imported.owner);

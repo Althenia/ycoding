@@ -1,8 +1,8 @@
+use maitake_sync::WaitQueue;
 use std::sync::{
     Arc,
     atomic::{AtomicUsize, Ordering},
 };
-use tokio::sync::Notify;
 use ycoding_core::resources::model::quota::{Cache, Error, normalize_openrouter};
 use ycoding_schema::{DomainEncode, parse_json, provider};
 
@@ -10,7 +10,7 @@ fn snapshot() -> ycoding_schema::provider_usage::Snapshot {
     normalize_openrouter(provider::Id("openrouter".into()), "OpenRouter", 100, &parse_json(r#"{"data":{"usage_daily":0,"limit":null,"limit_remaining":null,"is_free_tier":false}}"#).unwrap(), None).unwrap()
 }
 
-#[tokio::test]
+#[compio::test]
 async fn quota_cold_retry_backoff_retains_error_without_inventing_values_and_zero_does_not_hold() {
     let cache = Cache::new();
     let calls = Arc::new(AtomicUsize::new(0));
@@ -99,18 +99,18 @@ fn quota_absent_is_not_zero_and_payload_is_not_exposed() {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn coalesces_refresh_and_preserves_stale_values_without_masking_initial_error() {
     let cache = Cache::new();
-    let entered = Arc::new(Notify::new());
-    let release = Arc::new(Notify::new());
+    let entered = Arc::new(WaitQueue::new());
+    let release = Arc::new(WaitQueue::new());
     let calls = Arc::new(AtomicUsize::new(0));
     let first = {
         let cache = cache.clone();
         let entered = entered.clone();
         let release = release.clone();
         let calls = calls.clone();
-        tokio::spawn(async move {
+        ycoding_core::exec::spawn(async move {
             cache
                 .get(
                     "fixture".into(),
@@ -120,15 +120,15 @@ async fn coalesces_refresh_and_preserves_stale_values_without_masking_initial_er
                     false,
                     move || async move {
                         calls.fetch_add(1, Ordering::SeqCst);
-                        entered.notify_one();
-                        release.notified().await;
+                        entered.wake();
+                        let _ = release.wait().await;
                         Ok(snapshot())
                     },
                 )
                 .await
         })
     };
-    entered.notified().await;
+    let _ = entered.wait().await;
     let mut second = Box::pin({
         let cache = cache.clone();
         let calls = calls.clone();
@@ -141,8 +141,11 @@ async fn coalesces_refresh_and_preserves_stale_values_without_masking_initial_er
                 .await
         }
     });
-    tokio::select! { biased; _ = &mut second => panic!("refresh must join pending load"), _ = std::future::ready(()) => {} }
-    release.notify_one();
+    {
+        use futures_util::FutureExt;
+        futures_util::select_biased! { _ = (&mut second).fuse() => panic!("refresh must join pending load"), _ = std::future::ready(()).fuse() => {} }
+    }
+    release.wake();
     assert_eq!(first.await.unwrap().unwrap().status, "available".into());
     assert_eq!(second.await.unwrap().status, "available".into());
     assert_eq!(calls.load(Ordering::SeqCst), 1);
@@ -175,7 +178,7 @@ fn daily(snapshot: Option<ycoding_schema::provider_usage::Snapshot>) -> Option<f
     snapshot.and_then(|snapshot| snapshot.windows[0].used)
 }
 
-#[tokio::test]
+#[compio::test]
 async fn peek_is_read_only_across_expiry_and_pending_refresh_and_never_serves_an_unloaded_generation()
  {
     let cache = Cache::new();
@@ -189,31 +192,31 @@ async fn peek_is_read_only_across_expiry_and_pending_refresh_and_never_serves_an
     assert_eq!(daily(cache.peek("account", 1).unwrap()), Some(25.0));
     assert_eq!(daily(cache.peek("account", 0).unwrap()), Some(25.0));
     assert_eq!(cache.peek("account", 2).unwrap(), None);
-    let entered = Arc::new(Notify::new());
-    let release = Arc::new(Notify::new());
+    let entered = Arc::new(WaitQueue::new());
+    let release = Arc::new(WaitQueue::new());
     let refresh = {
         let cache = cache.clone();
         let entered = entered.clone();
         let release = release.clone();
-        tokio::spawn(async move {
+        ycoding_core::exec::spawn(async move {
             cache
                 .get("account".into(), 1, 100_000, 10, true, move || async move {
-                    entered.notify_one();
-                    release.notified().await;
+                    entered.wake();
+                    let _ = release.wait().await;
                     Ok(used(40))
                 })
                 .await
         })
     };
-    entered.notified().await;
+    let _ = entered.wait().await;
     assert_eq!(daily(cache.peek("account", 1).unwrap()), Some(25.0));
-    release.notify_one();
+    release.wake();
     assert_eq!(daily(Some(refresh.await.unwrap().unwrap())), Some(40.0));
     assert_eq!(daily(cache.peek("account", 1).unwrap()), Some(40.0));
     cache.shutdown().await.unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn generation_rotations_reuse_one_entry_and_the_cache_evicts_only_the_least_recent_account() {
     let cache = Cache::new();
     for index in 0..256u32 {

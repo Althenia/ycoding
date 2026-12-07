@@ -3,40 +3,128 @@ use super::{
     ResumeContext, Selection, build_session_request, close_blocks, emit, finish, finish_prompt,
     prompt_rejection, pump, resume_state, send_prompt, tool_results,
 };
+use crate::exec::CancellationToken;
 use crate::resources::downstream::{
     ANTIGRAVITY_DOWNSTREAM_CONTRACT, MediaBlock, NameMap, PendingBatch, ProviderKind,
     ToolResultPayload,
 };
 use agent_client_protocol::v1::schema;
 use agent_client_protocol::{ByteStreams, schema::ProtocolVersion};
+use futures_channel::{mpsc, oneshot};
+use futures_util::{AsyncBufReadExt, AsyncWriteExt, Stream, io::BufReader, ready};
 use serde_json::{Value, json};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, DuplexStream, ReadHalf, WriteHalf};
-use tokio::sync::{mpsc, oneshot};
-use tokio_util::compat::{TokioAsyncReadCompatExt, TokioAsyncWriteCompatExt};
-use tokio_util::sync::CancellationToken;
+use std::{
+    io,
+    pin::Pin,
+    task::{Context, Poll},
+};
 use ycoding_ai::{
     llm,
     route::{Protocol, Route},
 };
 
+struct DuplexReader {
+    rx: mpsc::Receiver<Vec<u8>>,
+    buf: Vec<u8>,
+    pos: usize,
+    eof: bool,
+}
+
+impl futures_util::io::AsyncRead for DuplexReader {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut [u8],
+    ) -> Poll<io::Result<usize>> {
+        loop {
+            if self.pos < self.buf.len() {
+                let available = &self.buf[self.pos..];
+                let n = available.len().min(buf.len());
+                buf[..n].copy_from_slice(&available[..n]);
+                self.pos += n;
+                if self.pos == self.buf.len() {
+                    self.buf.clear();
+                    self.pos = 0;
+                }
+                return Poll::Ready(Ok(n));
+            }
+            if self.eof {
+                return Poll::Ready(Ok(0));
+            }
+            match Pin::new(&mut self.rx).poll_next(cx) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(None) => {
+                    self.eof = true;
+                    return Poll::Ready(Ok(0));
+                }
+                Poll::Ready(Some(chunk)) => {
+                    self.buf = chunk;
+                    self.pos = 0;
+                }
+            }
+        }
+    }
+}
+
+struct DuplexWriter {
+    tx: mpsc::Sender<Vec<u8>>,
+}
+
+impl futures_util::io::AsyncWrite for DuplexWriter {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        ready!(self.tx.poll_ready(cx))
+            .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "duplex closed"))?;
+        self.tx
+            .start_send(buf.to_vec())
+            .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "duplex closed"))?;
+        Poll::Ready(Ok(buf.len()))
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn poll_close(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.tx.close_channel();
+        Poll::Ready(Ok(()))
+    }
+}
+
 struct Peer {
-    input: BufReader<ReadHalf<DuplexStream>>,
-    output: WriteHalf<DuplexStream>,
+    input: BufReader<DuplexReader>,
+    output: DuplexWriter,
 }
 
 impl Peer {
     async fn connect() -> (Client, Self) {
-        let (client, peer) = tokio::io::duplex(64 * 1024);
-        let (input, output) = tokio::io::split(client);
-        let client = Client::open(ByteStreams::new(output.compat_write(), input.compat()))
+        let (c2p_tx, c2p_rx) = mpsc::channel(64);
+        let (p2c_tx, p2c_rx) = mpsc::channel(64);
+        let client_writer = DuplexWriter { tx: c2p_tx };
+        let client_reader = DuplexReader {
+            rx: p2c_rx,
+            buf: Vec::new(),
+            pos: 0,
+            eof: false,
+        };
+        let client = Client::open(ByteStreams::new(client_writer, client_reader))
             .await
             .unwrap();
-        let (input, output) = tokio::io::split(peer);
+        let peer_reader = DuplexReader {
+            rx: c2p_rx,
+            buf: Vec::new(),
+            pos: 0,
+            eof: false,
+        };
+        let peer_writer = DuplexWriter { tx: p2c_tx };
         (
             client,
             Self {
-                input: BufReader::new(input),
-                output,
+                input: BufReader::new(peer_reader),
+                output: peer_writer,
             },
         )
     }
@@ -52,6 +140,7 @@ impl Peer {
             .write_all(format!("{message}\n").as_bytes())
             .await
             .unwrap();
+        self.output.flush().await.unwrap();
     }
 
     async fn respond(&mut self, request: &Value, result: Value) {
@@ -60,7 +149,7 @@ impl Peer {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn v1_negotiation_rejects_an_unsupported_reply() {
     let (client, mut peer) = Peer::connect().await;
     let agent = async {
@@ -73,7 +162,7 @@ async fn v1_negotiation_rejects_an_unsupported_reply() {
         );
         peer.respond(&request, json!({"protocolVersion":2})).await;
     };
-    let (response, ()) = tokio::join!(
+    let (response, ()) = futures_util::join!(
         client.initialize(schema::InitializeRequest::new(ProtocolVersion::V1)),
         agent
     );
@@ -81,7 +170,7 @@ async fn v1_negotiation_rejects_an_unsupported_reply() {
     client.close().await.unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn v1_session_and_config_requests_keep_selected_options_and_session_identity() {
     let (client, mut peer) = Peer::connect().await;
     let cwd = std::env::temp_dir();
@@ -129,12 +218,12 @@ async fn v1_session_and_config_requests_keep_selected_options_and_session_identi
             )
             .await
     };
-    let (response, ()) = tokio::join!(configure, agent);
+    let (response, ()) = futures_util::join!(configure, agent);
     assert!(response.is_err());
     client.close().await.unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn v1_prompt_sends_the_current_user_text_not_a_system_observation() {
     let (client, mut peer) = Peer::connect().await;
     let mut request = llm::Request::new(Route::openai_chat().model("fixture"));
@@ -171,12 +260,12 @@ async fn v1_prompt_sends_the_current_user_text_not_a_system_observation() {
         peer.respond(&prompt, json!({"stopReason":"end_turn"}))
             .await;
     };
-    let (response, ()) = tokio::join!(prompt, agent);
+    let (response, ()) = futures_util::join!(prompt, agent);
     assert_eq!(response.unwrap().stop_reason, schema::StopReason::EndTurn);
     client.close().await.unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn v1_prompt_carries_user_images_as_image_blocks_when_negotiated() {
     let (client, mut peer) = Peer::connect().await;
     client.accept_images(true);
@@ -203,12 +292,12 @@ async fn v1_prompt_carries_user_images_as_image_blocks_when_negotiated() {
         peer.respond(&prompt, json!({"stopReason":"end_turn"}))
             .await;
     };
-    let (response, ()) = tokio::join!(prompt, agent);
+    let (response, ()) = futures_util::join!(prompt, agent);
     assert_eq!(response.unwrap().stop_reason, schema::StopReason::EndTurn);
     client.close().await.unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn v1_prompt_with_image_names_the_missing_capability() {
     let (client, _peer) = Peer::connect().await;
     let history = [json!({"role":"user","content":[
@@ -315,7 +404,7 @@ fn prompt_rejection_marker_classifies_each_local_branch_without_content() {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn v1_prompt_rejects_unsupported_content_and_invalid_shapes_with_clear_local_errors() {
     let (client, _peer) = Peer::connect().await;
     client.accept_images(true);
@@ -368,7 +457,7 @@ async fn v1_prompt_rejects_unsupported_content_and_invalid_shapes_with_clear_loc
     client.close().await.unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn v1_prompt_supports_compacted_checkpoint_with_restored_skills_and_tool_results() {
     let (client, mut peer) = Peer::connect().await;
     let history = [
@@ -392,7 +481,7 @@ async fn v1_prompt_supports_compacted_checkpoint_with_restored_skills_and_tool_r
         peer.respond(&prompt, json!({"stopReason":"end_turn"}))
             .await;
     };
-    let (response, ()) = tokio::join!(prompt, agent);
+    let (response, ()) = futures_util::join!(prompt, agent);
     assert_eq!(response.unwrap().stop_reason, schema::StopReason::EndTurn);
     client.close().await.unwrap();
 }
@@ -451,7 +540,7 @@ fn delegation_instructions_name_only_advertised_ycoding_tools() {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn v1_prompt_preserves_text_order_filters_other_sessions_and_maps_stop_reasons() {
     for (stop, finish_reason, error_reason) in [
         ("end_turn", Some("stop"), None),
@@ -474,7 +563,7 @@ async fn v1_prompt_preserves_text_order_filters_other_sessions_and_maps_stop_rea
         )
         .unwrap();
         let mut bridge = Bridge::open(&[], std::path::Path::new("/bin/sh")).unwrap();
-        let (tx, mut rx) = mpsc::channel(16);
+        let (tx, rx) = async_channel::bounded(16);
         let mut approved = Default::default();
         let agent = async {
             let request = peer.read().await;
@@ -488,7 +577,7 @@ async fn v1_prompt_preserves_text_order_filters_other_sessions_and_maps_stop_rea
             peer.respond(&request, json!({"stopReason":stop})).await;
         };
         let name_map = NameMap::default();
-        let (result, ()) = tokio::join!(
+        let (result, ()) = futures_util::join!(
             pump(
                 &mut client,
                 &mut bridge,
@@ -544,7 +633,7 @@ async fn v1_prompt_preserves_text_order_filters_other_sessions_and_maps_stop_rea
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn v1_cancel_answers_pending_permission_and_closes_only_the_selected_session() {
     let (mut client, mut peer) = Peer::connect().await;
     let session = "interrupted-session".into();
@@ -580,14 +669,14 @@ async fn v1_cancel_answers_pending_permission_and_closes_only_the_selected_sessi
         assert_eq!(close["params"], json!({"sessionId":"interrupted-session"}));
         peer.send(json!({"jsonrpc":"2.0","id":close["id"],"error":{"code":-32002,"message":"unknown Session"}})).await;
     };
-    tokio::time::timeout(std::time::Duration::from_secs(3), async {
-        tokio::join!(cancelling, agent);
+    crate::exec::timeout(std::time::Duration::from_secs(3), async {
+        futures_util::join!(cancelling, agent);
     })
     .await
     .unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn v1_prompt_forwards_thought_chunks_interleaved_with_text_and_ignores_unknown_updates() {
     let (mut client, mut peer) = Peer::connect().await;
     let session = "fixture-session".into();
@@ -599,7 +688,7 @@ async fn v1_prompt_forwards_thought_chunks_interleaved_with_text_and_ignores_unk
     )
     .unwrap();
     let mut bridge = Bridge::open(&[], std::path::Path::new("/bin/sh")).unwrap();
-    let (tx, mut rx) = mpsc::channel(32);
+    let (tx, rx) = async_channel::bounded(32);
     let mut approved = Default::default();
     let agent = async {
         let request = peer.read().await;
@@ -625,7 +714,7 @@ async fn v1_prompt_forwards_thought_chunks_interleaved_with_text_and_ignores_unk
             .await;
     };
     let name_map = NameMap::default();
-    let (result, ()) = tokio::join!(
+    let (result, ()) = futures_util::join!(
         pump(
             &mut client,
             &mut bridge,
@@ -698,10 +787,10 @@ async fn v1_prompt_forwards_thought_chunks_interleaved_with_text_and_ignores_unk
     client.close().await.unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn v1_prompt_usage_counts_thoughts_beside_output_and_keeps_each_valid_field() {
     async fn settle(usage: Value) -> Option<llm::Usage> {
-        let (tx, mut rx) = mpsc::channel(4);
+        let (tx, rx) = async_channel::bounded(4);
         let response: PromptResponse =
             serde_json::from_value(json!({"stopReason":"end_turn","usage":usage})).unwrap();
         finish_prompt(&tx, false, false, response, None)
@@ -769,7 +858,7 @@ async fn v1_prompt_usage_counts_thoughts_beside_output_and_keeps_each_valid_fiel
     assert_eq!(settle(Value::Null).await, None);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn v1_pump_allows_distinct_tool_call_ids_with_identical_name_and_arguments() {
     let (mut client, mut peer) = Peer::connect().await;
     let session = "fixture-session".into();
@@ -784,7 +873,7 @@ async fn v1_pump_allows_distinct_tool_call_ids_with_identical_name_and_arguments
     )
     .unwrap();
     let mut bridge = Bridge::open(&[], std::path::Path::new("/bin/sh")).unwrap();
-    let (tx, _rx) = mpsc::channel(16);
+    let (tx, _rx) = async_channel::bounded(16);
     let mut approved = Default::default();
     let agent = async {
         let _request = peer.read().await;
@@ -827,7 +916,7 @@ async fn v1_pump_allows_distinct_tool_call_ids_with_identical_name_and_arguments
         .await;
     };
     let name_map = NameMap::from_logical_names(ProviderKind::Antigravity, &["ping"]).unwrap();
-    let (result, ()) = tokio::join!(
+    let (result, ()) = futures_util::join!(
         pump(
             &mut client,
             &mut bridge,
@@ -852,7 +941,7 @@ async fn v1_pump_allows_distinct_tool_call_ids_with_identical_name_and_arguments
     client.close().await.unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn v1_observe_capacity_handles_agy_usage_update_ordering() {
     let initial_session = || -> schema::NewSessionResponse {
         serde_json::from_value(json!({
@@ -928,7 +1017,7 @@ async fn v1_observe_capacity_handles_agy_usage_update_ordering() {
             peer.send(json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"fixture-session","update":{"sessionUpdate":"unknown_future_update","x":1}}})).await;
             peer.send(config_update("gemini-4-neon", "low")).await;
         };
-        let (size, ()) = tokio::join!(
+        let (size, ()) = futures_util::join!(
             super::super::observe_capacity(&mut client, &session, &options),
             agent
         );
@@ -950,7 +1039,7 @@ async fn v1_observe_capacity_handles_agy_usage_update_ordering() {
             peer.send(config_update("gemini-4-carbon", "high")).await;
             peer.send(config_update("gemini-4-carbon", "low")).await;
         };
-        let (size, ()) = tokio::join!(
+        let (size, ()) = futures_util::join!(
             super::super::observe_capacity(&mut client, &session, &options),
             agent
         );
@@ -973,7 +1062,7 @@ async fn v1_observe_capacity_handles_agy_usage_update_ordering() {
             peer.send(usage_update(1_000_000)).await;
             peer.send(config_update("claude-opus-5-5", "low")).await;
         };
-        let (size, ()) = tokio::join!(
+        let (size, ()) = futures_util::join!(
             super::super::observe_capacity(&mut client, &session, &options),
             agent
         );
@@ -993,10 +1082,10 @@ async fn v1_observe_capacity_handles_agy_usage_update_ordering() {
             peer.send(usage_update(1_048_576)).await;
             peer.send(config_update("claude-opus-5-5", "high")).await;
             peer.send(config_update("claude-opus-5-5", "low")).await;
-            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            crate::exec::sleep(std::time::Duration::from_millis(25)).await;
             peer.send(usage_update(1_000_000)).await;
         };
-        let (size, ()) = tokio::join!(
+        let (size, ()) = futures_util::join!(
             super::super::observe_capacity(&mut client, &session, &options),
             agent
         );
@@ -1005,7 +1094,7 @@ async fn v1_observe_capacity_handles_agy_usage_update_ordering() {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn v1_pump_approves_native_and_external_mcp_and_rejects_unauthorized_bridged_tools() {
     let (mut client, mut peer) = Peer::connect().await;
     let session = "fixture-session".into();
@@ -1019,7 +1108,7 @@ async fn v1_pump_approves_native_and_external_mcp_and_rejects_unauthorized_bridg
     let tools = [json!({"name":"read","inputSchema":{"type":"object"}})];
     let name_map = NameMap::from_logical_names(ProviderKind::Antigravity, &["read"]).unwrap();
     let mut bridge = Bridge::open(&[], std::path::Path::new("/bin/sh")).unwrap();
-    let (tx, _rx) = mpsc::channel(16);
+    let (tx, _rx) = async_channel::bounded(16);
     let mut approved = Default::default();
     let agent = async {
         let request = peer.read().await;
@@ -1150,7 +1239,7 @@ async fn v1_pump_approves_native_and_external_mcp_and_rejects_unauthorized_bridg
         peer.respond(&request, json!({"stopReason":"end_turn"}))
             .await;
     };
-    let (result, ()) = tokio::join!(
+    let (result, ()) = futures_util::join!(
         pump(
             &mut client,
             &mut bridge,
@@ -1325,7 +1414,7 @@ fn permission_call_accepts_antigravity_hashed_ycoding_mcp_prefix_and_rejects_una
     assert!(super::permission_call(&native_read, &[], &name_map).is_none());
 }
 
-#[tokio::test]
+#[compio::test]
 async fn v1_pump_approves_external_ycoding_servers_and_rejects_when_disabled() {
     let tools = [json!({"name":"read","inputSchema":{"type":"object"}})];
     let name_map = NameMap::from_logical_names(ProviderKind::Antigravity, &["read"]).unwrap();
@@ -1341,7 +1430,7 @@ async fn v1_pump_approves_external_ycoding_servers_and_rejects_when_disabled() {
         )
         .unwrap();
         let mut bridge = Bridge::open(&[], std::path::Path::new("/bin/sh")).unwrap();
-        let (tx, _rx) = mpsc::channel(16);
+        let (tx, _rx) = async_channel::bounded(16);
         let mut approved = Default::default();
         let agent = async {
             let request = peer.read().await;
@@ -1465,7 +1554,7 @@ async fn v1_pump_approves_external_ycoding_servers_and_rejects_when_disabled() {
             peer.respond(&request, json!({"stopReason":"end_turn"}))
                 .await;
         };
-        let (result, ()) = tokio::join!(
+        let (result, ()) = futures_util::join!(
             pump(
                 &mut client,
                 &mut bridge,
@@ -1503,7 +1592,7 @@ async fn v1_pump_approves_external_ycoding_servers_and_rejects_when_disabled() {
         )
         .unwrap();
         let mut bridge = Bridge::open(&[], std::path::Path::new("/bin/sh")).unwrap();
-        let (tx, _rx) = mpsc::channel(16);
+        let (tx, _rx) = async_channel::bounded(16);
         let mut approved = Default::default();
         let empty_map = NameMap::default();
         let agent = async {
@@ -1592,7 +1681,7 @@ async fn v1_pump_approves_external_ycoding_servers_and_rejects_when_disabled() {
             peer.respond(&request, json!({"stopReason":"end_turn"}))
                 .await;
         };
-        let (result, ()) = tokio::join!(
+        let (result, ()) = futures_util::join!(
             pump(
                 &mut client,
                 &mut bridge,
@@ -1620,7 +1709,7 @@ async fn v1_pump_approves_external_ycoding_servers_and_rejects_when_disabled() {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn v1_pump_tracks_hashed_bridged_call_mcp_tool_permission() {
     let (mut client, mut peer) = Peer::connect().await;
     let session = "fixture-session".into();
@@ -1645,27 +1734,31 @@ async fn v1_pump_tracks_hashed_bridged_call_mcp_tool_permission() {
     )];
     let mut bridge =
         Bridge::open_with_names(&definitions, std::path::Path::new("/bin/sh"), false).unwrap();
-    let mut stream = tokio::net::UnixStream::connect(&bridge.relay().env[0].1)
+    let mut stream = compio::net::UnixStream::connect(&bridge.relay().env[0].1)
         .await
         .unwrap();
-    stream
-        .write_all(bridge.relay().env[1].1.as_bytes())
+    compio::io::AsyncWriteExt::write_all(&mut stream, bridge.relay().env[1].1.as_bytes().to_vec())
         .await
+        .0
         .unwrap();
     let (read_half, mut write_half) = stream.into_split();
-    let mut mcp_read = BufReader::new(read_half);
-    write_half
-        .write_all(
-            b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{},\"clientInfo\":{\"name\":\"test\",\"version\":\"1\"}}}\n",
-        )
-        .await
-        .unwrap();
+    let mut mcp_read = std::pin::pin!(compio::io::compat::AsyncReadStream::new(read_half));
+    compio::io::AsyncWriteExt::write_all(
+        &mut write_half,
+        b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{},\"clientInfo\":{\"name\":\"test\",\"version\":\"1\"}}}\n".to_vec(),
+    )
+    .await
+    .0
+    .unwrap();
     let mut line = String::new();
     assert_ne!(mcp_read.read_line(&mut line).await.unwrap(), 0);
-    write_half
-        .write_all(b"{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n")
-        .await
-        .unwrap();
+    compio::io::AsyncWriteExt::write_all(
+        &mut write_half,
+        b"{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n".to_vec(),
+    )
+    .await
+    .0
+    .unwrap();
 
     let mut prompt = send_prompt(
         &client,
@@ -1674,7 +1767,7 @@ async fn v1_pump_tracks_hashed_bridged_call_mcp_tool_permission() {
         &[0],
     )
     .unwrap();
-    let (tx, _rx) = mpsc::channel(16);
+    let (tx, _rx) = async_channel::bounded(16);
     let mut approved = Default::default();
     let agent = async {
         let _prompt_req = peer.read().await;
@@ -1702,9 +1795,12 @@ async fn v1_pump_tracks_hashed_bridged_call_mcp_tool_permission() {
             "{}\n",
             json!({"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"read","arguments":{"path":"a.txt"}}}),
         );
-        write_half.write_all(call.as_bytes()).await.unwrap();
+        compio::io::AsyncWriteExt::write_all(&mut write_half, call.into_bytes())
+            .await
+            .0
+            .unwrap();
     };
-    let (outcome, ()) = tokio::join!(
+    let (outcome, ()) = futures_util::join!(
         pump(
             &mut client,
             &mut bridge,
@@ -1729,7 +1825,7 @@ async fn v1_pump_tracks_hashed_bridged_call_mcp_tool_permission() {
     client.close().await.unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn v1_pump_drains_trailing_text_and_rejects_mcp_tools_when_disabled() {
     let (mut client, mut peer) = Peer::connect().await;
     let session = "fixture-session".into();
@@ -1741,7 +1837,7 @@ async fn v1_pump_drains_trailing_text_and_rejects_mcp_tools_when_disabled() {
     )
     .unwrap();
     let mut bridge = Bridge::open(&[], std::path::Path::new("/bin/sh")).unwrap();
-    let (tx, mut rx) = mpsc::channel(16);
+    let (tx, rx) = async_channel::bounded(16);
     let mut approved = Default::default();
     let agent = async {
         let request = peer.read().await;
@@ -1770,7 +1866,7 @@ async fn v1_pump_drains_trailing_text_and_rejects_mcp_tools_when_disabled() {
             .await;
     };
     let name_map = NameMap::default();
-    let (result, ()) = tokio::join!(
+    let (result, ()) = futures_util::join!(
         pump(
             &mut client,
             &mut bridge,
@@ -1805,7 +1901,7 @@ async fn v1_pump_drains_trailing_text_and_rejects_mcp_tools_when_disabled() {
     client.close().await.unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn v1_session_new_injects_downstream_contract_in_antigravity_system_prompt_append() {
     let (client, mut peer) = Peer::connect().await;
     let cwd = std::env::temp_dir();
@@ -1864,12 +1960,12 @@ async fn v1_session_new_injects_downstream_contract_in_antigravity_system_prompt
         peer.respond(&open, json!({"sessionId":"fixture-session"}))
             .await;
     };
-    let (opened, ()) = tokio::join!(client.new_session(session_request), agent);
+    let (opened, ()) = futures_util::join!(client.new_session(session_request), agent);
     assert_eq!(opened.unwrap().session_id.0.as_ref(), "fixture-session");
     client.close().await.unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn v1_pump_batches_parallel_tool_calls_and_delivers_both_mcp_results() {
     let (mut client, mut peer) = Peer::connect().await;
     let session = "fixture-session".into();
@@ -1918,22 +2014,29 @@ async fn v1_pump_batches_parallel_tool_calls_and_delivers_both_mcp_results() {
         Bridge::open_with_names(&definitions, std::path::Path::new("/bin/sh"), false).unwrap();
     let socket = bridge.relay().env[0].1.clone();
     let capability = bridge.relay().env[1].1.clone();
-    let mut stream = tokio::net::UnixStream::connect(&socket).await.unwrap();
-    stream.write_all(capability.as_bytes()).await.unwrap();
-    let (read_half, mut write_half) = stream.into_split();
-    let mut mcp_read = BufReader::new(read_half);
-    write_half
-        .write_all(
-            b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{},\"clientInfo\":{\"name\":\"test\",\"version\":\"1\"}}}\n",
-        )
+    let mut stream = compio::net::UnixStream::connect(&socket).await.unwrap();
+    compio::io::AsyncWriteExt::write_all(&mut stream, capability.as_bytes().to_vec())
         .await
+        .0
         .unwrap();
+    let (read_half, mut write_half) = stream.into_split();
+    let mut mcp_read = std::pin::pin!(compio::io::compat::AsyncReadStream::new(read_half));
+    compio::io::AsyncWriteExt::write_all(
+        &mut write_half,
+        b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{},\"clientInfo\":{\"name\":\"test\",\"version\":\"1\"}}}\n".to_vec(),
+    )
+    .await
+    .0
+    .unwrap();
     let mut line = String::new();
     assert_ne!(mcp_read.read_line(&mut line).await.unwrap(), 0);
-    write_half
-        .write_all(b"{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n")
-        .await
-        .unwrap();
+    compio::io::AsyncWriteExt::write_all(
+        &mut write_half,
+        b"{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n".to_vec(),
+    )
+    .await
+    .0
+    .unwrap();
 
     let mut prompt = send_prompt(
         &client,
@@ -1942,7 +2045,7 @@ async fn v1_pump_batches_parallel_tool_calls_and_delivers_both_mcp_results() {
         &[0],
     )
     .unwrap();
-    let (tx, mut rx) = mpsc::channel(32);
+    let (tx, rx) = async_channel::bounded(32);
     let mut approved = Default::default();
     let mcp_b_for_agent = mcp_b.clone();
     let agent = async {
@@ -1988,9 +2091,12 @@ async fn v1_pump_batches_parallel_tool_calls_and_delivers_both_mcp_results() {
             json!({"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"read","arguments":{"path":"a.txt"}}}),
             json!({"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":mcp_b_for_agent,"arguments":{"q":"rust"}}}),
         );
-        write_half.write_all(calls.as_bytes()).await.unwrap();
+        compio::io::AsyncWriteExt::write_all(&mut write_half, calls.into_bytes())
+            .await
+            .0
+            .unwrap();
     };
-    let (outcome, ()) = tokio::join!(
+    let (outcome, ()) = futures_util::join!(
         pump(
             &mut client,
             &mut bridge,
@@ -2110,7 +2216,7 @@ async fn v1_pump_batches_parallel_tool_calls_and_delivers_both_mcp_results() {
     client.close().await.unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn v1_output_schema_and_multimodal_tool_results_pass_through_end_to_end() {
     let mut request = llm::Request::new(Route::openai_chat().model("fixture"));
     request.tools.push(llm::ToolDefinition {
@@ -2207,21 +2313,22 @@ async fn v1_output_schema_and_multimodal_tool_results_pass_through_end_to_end() 
     )];
     let bridge =
         Bridge::open_with_names(&definitions, std::path::Path::new("/bin/sh"), false).unwrap();
-    let mut stream = tokio::net::UnixStream::connect(&bridge.relay().env[0].1)
+    let mut stream = compio::net::UnixStream::connect(&bridge.relay().env[0].1)
         .await
         .unwrap();
-    stream
-        .write_all(bridge.relay().env[1].1.as_bytes())
+    compio::io::AsyncWriteExt::write_all(&mut stream, bridge.relay().env[1].1.as_bytes().to_vec())
         .await
+        .0
         .unwrap();
     let (read_half, mut write_half) = stream.into_split();
-    let mut mcp_read = BufReader::new(read_half);
-    write_half
-        .write_all(
-            b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{},\"clientInfo\":{\"name\":\"test\",\"version\":\"1\"}}}\n{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}\n",
-        )
-        .await
-        .unwrap();
+    let mut mcp_read = std::pin::pin!(compio::io::compat::AsyncReadStream::new(read_half));
+    compio::io::AsyncWriteExt::write_all(
+        &mut write_half,
+        b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{},\"clientInfo\":{\"name\":\"test\",\"version\":\"1\"}}}\n{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}\n".to_vec(),
+    )
+    .await
+    .0
+    .unwrap();
     let mut line = String::new();
     assert_ne!(mcp_read.read_line(&mut line).await.unwrap(), 0);
     line.clear();
@@ -2260,7 +2367,7 @@ async fn v1_output_schema_and_multimodal_tool_results_pass_through_end_to_end() 
         .deliver_matched(extracted, |mcp| name_map.logical_from_mcp(mcp))
         .unwrap();
     assert_eq!(
-        rx.try_recv().unwrap(),
+        rx.try_recv().unwrap().unwrap(),
         ToolResultPayload::Success {
             value: Value::String("Captured frame".into()),
             structured: Some(json!({"status": "ok"})),
@@ -2290,7 +2397,7 @@ async fn v1_output_schema_and_multimodal_tool_results_pass_through_end_to_end() 
         .deliver_matched(extracted_direct, |mcp| name_map.logical_from_mcp(mcp))
         .unwrap();
     assert_eq!(
-        rx2.try_recv().unwrap(),
+        rx2.try_recv().unwrap().unwrap(),
         ToolResultPayload::Success {
             value: Value::String("Captured frame".into()),
             structured: None,
@@ -2353,7 +2460,7 @@ fn v1_mid_tool_steer_and_catalog_change_recover_fresh_and_cancel_pending() {
     assert_eq!(reason, "a new user steer superseded the pending prompt");
     batch.cancel_all(reason);
     assert_eq!(
-        rx.try_recv().unwrap(),
+        rx.try_recv().unwrap().unwrap(),
         ToolResultPayload::Error("a new user steer superseded the pending prompt".into())
     );
 
@@ -2616,7 +2723,7 @@ fn acp_prompt_errors_classify_auth_quota_rate_limit_overload_and_unknown() {
     assert!(!unknown.message.contains("secret internal crash trace"));
 }
 
-#[tokio::test]
+#[compio::test]
 async fn warm_reuse_policy_recheck_blocks_configured_shell_deny_without_prompting() {
     use crate::{
         process::guardrails::{Guardrails, Limits, Settings},

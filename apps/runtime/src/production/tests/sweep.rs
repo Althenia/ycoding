@@ -23,7 +23,7 @@ fn session_cleanup_only_defers_unavailable_or_timed_out_derived_analytics() {
 }
 
 #[cfg(unix)]
-#[tokio::test]
+#[compio::test]
 async fn housekeeping_retries_abandoned_stages_and_preserves_live_paths() {
     use std::fs::{self, File, OpenOptions};
     use std::os::unix::fs::{PermissionsExt, symlink};
@@ -65,7 +65,7 @@ async fn housekeeping_retries_abandoned_stages_and_preserves_live_paths() {
     symlink(&outside, cache.join("stage-42-5")).unwrap();
     let unexpected = stage(&imports, "stage-42-6", old);
     fs::set_permissions(&unexpected, fs::Permissions::from_mode(0o666)).unwrap();
-    let (sleeps, mut receiver) = mpsc::unbounded_channel();
+    let (sleeps, receiver) = async_channel::unbounded();
     let clock = Arc::new(Clock {
         now: AtomicI64::new(now),
         sleeps,
@@ -79,7 +79,7 @@ async fn housekeeping_retries_abandoned_stages_and_preserves_live_paths() {
         Arc::new(Vec::new),
     );
     let mut timers = vec![];
-    let tick = hourly(&mut receiver, &mut timers).await;
+    let tick = hourly(&receiver, &mut timers).await;
     assert!(
         !abandoned.exists() && !interrupted.exists(),
         "startup retained abandoned stages"
@@ -102,7 +102,7 @@ async fn housekeeping_retries_abandoned_stages_and_preserves_live_paths() {
     symlink(f.directory(), &cache).unwrap();
     clock.now.store(now + 3_600_000, Ordering::SeqCst);
     tick.release.send(()).unwrap();
-    let _next = hourly(&mut receiver, &mut timers).await;
+    let _next = hourly(&receiver, &mut timers).await;
     assert!(!held.exists() && !unexpected.exists());
     assert!(outside.exists() && f.directory().join("saved-cache/stage-42-3").exists());
     assert_eq!(
@@ -165,7 +165,7 @@ use ycoding_core::ycoding_store::{
     tuple_key,
 };
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn first_location_boot_refreshes_copies_once_and_reload_does_not_repeat_it() {
     let f = fixture("{}", "{}");
     let missing = f
@@ -187,19 +187,19 @@ async fn first_location_boot_refreshes_copies_once_and_reload_does_not_repeat_it
         .unwrap()
         .await
         .unwrap();
-    let notify = Arc::new(tokio::sync::Notify::new());
+    let notify = Arc::new(maitake_sync::WaitQueue::new());
     let wake = notify.clone();
     let updates = f
         .feed
         .subscribe_types(
             ycoding_core::event_feed::Scope::Global,
             &["project.directories.updated"],
-            move || wake.notify_one(),
+            move || wake.wake(),
         )
         .unwrap();
     let locations = f.locations();
     let held = f.services(&locations);
-    tokio::time::timeout(Duration::from_secs(5), async {
+    ycoding_core::exec::timeout(Duration::from_secs(5), async {
         loop {
             if f.store
                 .client()
@@ -216,7 +216,7 @@ async fn first_location_boot_refreshes_copies_once_and_reload_does_not_repeat_it
             {
                 break;
             }
-            notify.notified().await;
+            let _ = notify.wait().await;
         }
     })
     .await
@@ -247,7 +247,7 @@ async fn first_location_boot_refreshes_copies_once_and_reload_does_not_repeat_it
     assert_eq!(std::iter::from_fn(|| updates.next().unwrap()).count(), 1);
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn repository_observer_publishes_files_and_head_and_joins_on_eviction() {
     let f = fixture("{}", "{}");
     assert!(
@@ -259,14 +259,14 @@ async fn repository_observer_publishes_files_and_head_and_joins_on_eviction() {
             .success()
     );
     std::fs::write(f.directory().join(".git/ycoding"), "prj_one").unwrap();
-    let notify = Arc::new(tokio::sync::Notify::new());
+    let notify = Arc::new(maitake_sync::WaitQueue::new());
     let wake = notify.clone();
     let changes = f
         .feed
         .subscribe_types(
             ycoding_core::event_feed::Scope::Global,
             &["filesystem.changed", "vcs.branch.updated"],
-            move || wake.notify_one(),
+            move || wake.wake(),
         )
         .unwrap();
     let locations = f.locations();
@@ -275,9 +275,9 @@ async fn repository_observer_publishes_files_and_head_and_joins_on_eviction() {
     std::fs::write(f.directory().join(".git/HEAD"), "ref: refs/heads/next\n").unwrap();
     let mut filesystem = false;
     let mut branch = false;
-    tokio::time::timeout(Duration::from_secs(5), async {
+    ycoding_core::exec::timeout(Duration::from_secs(5), async {
         while !(filesystem && branch) {
-            notify.notified().await;
+            let _ = notify.wait().await;
             while let Some(item) = changes.next().unwrap() {
                 let ycoding_core::event_feed::Payload::Ephemeral(event) = &item.payload else {
                     panic!()
@@ -326,7 +326,7 @@ fn home_location_without_a_repository_has_no_ordinary_filesystem_observer_to_joi
     locations.close().unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn production_startup_and_hourly_sweep_prune_local_only() {
     let f = fixture("{}", "{}");
     let now = crate::ids::now_millis();
@@ -445,7 +445,7 @@ async fn production_startup_and_hourly_sweep_prune_local_only() {
         .unwrap()
         .await
         .unwrap();
-    let (sleeps, mut receiver) = mpsc::unbounded_channel();
+    let (sleeps, receiver) = async_channel::unbounded();
     let clock = Arc::new(Clock {
         now: AtomicI64::new(now),
         sleeps,
@@ -469,7 +469,7 @@ async fn production_startup_and_hourly_sweep_prune_local_only() {
             .is_some()
     };
     let mut held = Vec::new();
-    let first = hourly(&mut receiver, &mut held).await;
+    let first = hourly(&receiver, &mut held).await;
     assert!(
         !present("msg_local_1"),
         "startup must prune the eligible local checkpoint"
@@ -485,7 +485,7 @@ async fn production_startup_and_hourly_sweep_prune_local_only() {
     assert!(present("msg_active_1"));
     clock.now.store(now + 3_600_000, Ordering::SeqCst);
     first.release.send(()).unwrap();
-    let _second = hourly(&mut receiver, &mut held).await;
+    let _second = hourly(&receiver, &mut held).await;
     assert!(
         !present("msg_active_1"),
         "the hourly sweep retries a formerly executing Session"
@@ -505,7 +505,7 @@ async fn production_startup_and_hourly_sweep_prune_local_only() {
     assert!(maintenance.task.lock().unwrap().is_none());
 }
 
-#[tokio::test]
+#[compio::test]
 async fn terminal_after_startup_prunes_without_an_hourly_tick() {
     use ycoding_core::ycoding_store::{
         KeyPart,
@@ -524,7 +524,7 @@ async fn terminal_after_startup_prunes_without_an_hourly_tick() {
         .unwrap()
         .await
         .unwrap();
-    let (sleeps, mut timers) = mpsc::unbounded_channel();
+    let (sleeps, timers) = async_channel::unbounded();
     let clock = Arc::new(Clock {
         now: AtomicI64::new(now),
         sleeps,
@@ -538,7 +538,7 @@ async fn terminal_after_startup_prunes_without_an_hourly_tick() {
         Arc::new(Vec::new),
     );
     let mut held = Vec::new();
-    let _hour = hourly(&mut timers, &mut held).await;
+    let _hour = hourly(&timers, &mut held).await;
     for (id, kind, fields) in [
         ("evt_start", "session.execution.started.1", ""),
         ("evt_note", "session.synthetic.1", r#", "text":"Finished""#),
@@ -564,7 +564,7 @@ async fn terminal_after_startup_prunes_without_an_hourly_tick() {
             .is_some()
     };
     assert!(exists());
-    let deadline = tokio::time::timeout(Duration::from_secs(3), async {
+    let deadline = ycoding_core::exec::timeout(Duration::from_secs(3), async {
         loop {
             let tick = timers.recv().await.unwrap();
             if tick.milliseconds == 59_999 {
@@ -577,9 +577,9 @@ async fn terminal_after_startup_prunes_without_an_hourly_tick() {
     .expect("one timer for the settling Session");
     clock.now.store(now + 59_999, Ordering::SeqCst);
     deadline.release.send(()).unwrap();
-    tokio::time::timeout(Duration::from_secs(3), async {
+    ycoding_core::exec::timeout(Duration::from_secs(3), async {
         while exists() {
-            tokio::task::yield_now().await;
+            ycoding_core::exec::yield_now().await;
         }
     })
     .await

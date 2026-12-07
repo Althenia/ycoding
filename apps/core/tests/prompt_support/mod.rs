@@ -176,7 +176,7 @@ pub async fn world() -> PromptWorld {
         }),
         configuration,
         registry: registry.clone(),
-        skills: Arc::new(tokio::sync::Mutex::new(skill::Service::new(
+        skills: Arc::new(maitake_sync::Mutex::new(skill::Service::new(
             &std::env::temp_dir(),
         ))),
         mcp: Arc::downgrade(&mcp),

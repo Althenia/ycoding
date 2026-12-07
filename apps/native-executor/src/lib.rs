@@ -37,11 +37,11 @@ impl Fault {
     }
 }
 
-pub trait Runtime: Send + Sync {
+pub trait Runtime {
     fn call(
         &self,
         operation: &'static str,
         scope: Scope,
         body: Value,
-    ) -> impl Future<Output = Result<Value, Fault>> + Send;
+    ) -> impl Future<Output = Result<Value, Fault>>;
 }

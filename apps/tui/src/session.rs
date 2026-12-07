@@ -8,6 +8,13 @@ use crate::{
     transcript::{Event, PAGE, Transcript},
     view, wire,
 };
+use compio::time::{Interval, interval, sleep, timeout};
+use futures_util::{
+    FutureExt as _, StreamExt as _,
+    future::{AbortHandle, Aborted, abortable},
+    select, select_biased,
+    stream::FuturesUnordered,
+};
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
@@ -17,18 +24,59 @@ use std::{
     sync::Arc,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
-use tokio::{
-    task::{AbortHandle, JoinSet},
-    time::{Interval, MissedTickBehavior, interval, sleep, timeout},
-};
 use ycoding_client::{Client, Error, Location, Scope};
+
+struct JoinSet<T> {
+    tasks: FuturesUnordered<compio::runtime::JoinHandle<Result<T, Aborted>>>,
+}
+
+impl<T: 'static> JoinSet<T> {
+    fn new() -> Self {
+        Self {
+            tasks: FuturesUnordered::new(),
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.tasks.is_empty()
+    }
+
+    fn spawn<F>(&mut self, future: F) -> AbortHandle
+    where
+        F: Future<Output = T> + 'static,
+    {
+        let (future, handle) = abortable(future);
+        self.tasks.push(compio::runtime::spawn(future));
+        handle
+    }
+
+    fn spawn_blocking<F>(&mut self, f: F) -> AbortHandle
+    where
+        F: FnOnce() -> T + Send + 'static,
+        T: Send,
+    {
+        self.spawn(async move {
+            compio::runtime::spawn_blocking(f)
+                .await
+                .expect("blocking task failed")
+        })
+    }
+
+    async fn join_next(&mut self) -> Option<Result<T, compio::runtime::JoinError>> {
+        match self.tasks.next().await? {
+            Ok(Ok(value)) => Some(Ok(value)),
+            Ok(Err(_)) => Some(Err(compio::runtime::JoinError::Cancelled)),
+            Err(error) => Some(Err(error)),
+        }
+    }
+}
 
 const RECONNECT: Duration = Duration::from_secs(1);
 const UPLOAD_RECONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 const EVENT_LIMIT: usize = 1024;
 const APPROVAL_CATEGORIES: [&str; 3] = ["permissions", "guardrails", "answers"];
 
-type AttentionInitial = tokio::sync::watch::Receiver<Option<Result<Value, String>>>;
+type AttentionInitial = see::sync::Receiver<Option<Result<Value, String>>>;
 
 struct PointerPress {
     start: (usize, usize),
@@ -130,7 +178,7 @@ pub(crate) struct App {
     pub slash: Option<usize>,
     pub(crate) completion: Option<crate::completion::State>,
     completion_serial: u64,
-    completion_job: Option<tokio::task::AbortHandle>,
+    completion_job: Option<AbortHandle>,
     pub diagnostics: Option<Value>,
     diagnostics_revision: u64,
     antigravity_context_live: bool,
@@ -912,7 +960,7 @@ async fn chrome(client: &Client, location: &Location) -> Chrome {
             .ok()
         }
     };
-    let (branch, agents, catalog, default, commands, skills) = tokio::join!(
+    let (branch, agents, catalog, default, commands, skills) = futures_util::join!(
         list("vcs.branch"),
         list("agent.list"),
         crate::model::refresh_provider_catalog(client, location),
@@ -949,7 +997,8 @@ async fn accounting(client: &Client, session_gen: u64, id: String, revision: u64
             .map(|mut value| value["data"].take())
         }
     };
-    let (diagnostics, usage) = tokio::join!(read("session.diagnostics"), read("session.usage"));
+    let (diagnostics, usage) =
+        futures_util::join!(read("session.diagnostics"), read("session.usage"));
     Reply::Accounting(
         session_gen,
         id,
@@ -6912,7 +6961,6 @@ pub(crate) async fn run(
     app.reconnect_overlay_at = Some(Instant::now() + Duration::from_secs(5));
     app.actions.models = Some(crate::cycle::load());
     let mut ticks = interval(terminal::FRAME_INTERVAL);
-    ticks.set_missed_tick_behavior(MissedTickBehavior::Skip);
     let mut connected_once = false;
     loop {
         let Some(client) =
@@ -7034,11 +7082,12 @@ async fn while_waiting<F: Future>(
     app: &mut App,
     future: F,
 ) -> io::Result<Option<F::Output>> {
-    tokio::pin!(future);
+    let future = future.fuse();
+    let mut future = std::pin::pin!(future);
     loop {
-        tokio::select! {
-            output=&mut future=>return Ok(Some(output)),
-            event=terminal.event(ticks)=>{
+        select! {
+            output = future.as_mut() => return Ok(Some(output)),
+            event = terminal.event(ticks).fuse() => {
                 let event=event?;
                 app.expire_upload_reconnect(Instant::now());
                 if event.tick && (app.settings.attention()["enabled"] == false || app.settings.attention()["sound"] == false) {app.attention_player.apply(crate::attention::Effect::Stop);}
@@ -7343,7 +7392,7 @@ async fn snapshot(client: &Client, id: &str, before: Option<&str>) -> io::Result
 }
 
 async fn session_controls(client: &Client, id: &str) -> io::Result<SessionControls> {
-    let (mut pending, running) = tokio::try_join!(
+    let (mut pending, running) = futures_util::try_join!(
         wire::read(
             client,
             "session.pending.list",
@@ -7648,7 +7697,7 @@ fn admit(
 
 fn launch_submission(
     app: &mut App,
-    jobs: &mut tokio::task::JoinSet<Reply>,
+    jobs: &mut JoinSet<Reply>,
     client: &Client,
     session_gen: u64,
     session: String,
@@ -7971,7 +8020,7 @@ async fn load_frontend_manifest(
     let path = descriptor["entrypoint"]["path"].as_str()?.to_owned();
     let digest = descriptor["entrypoint"]["digest"].as_str()?.to_owned();
     let cache = cache.to_owned();
-    tokio::task::spawn_blocking(move || {
+    compio::runtime::spawn_blocking(move || {
         crate::frontend_extensions::Manifest::load(&cache, &root, &path, &digest).ok()
     })
     .await
@@ -8288,9 +8337,8 @@ async fn connected(
     );
     let mut next_refresh = Instant::now() + Duration::from_secs(10);
     let mut next_editor = Instant::now();
-    let (editor_tx, mut editor_rx) = tokio::sync::mpsc::channel(32);
-    let (editor_directory, directory_rx) =
-        tokio::sync::watch::channel(app.location.directory.clone());
+    let (editor_tx, editor_rx) = async_channel::bounded(32);
+    let (editor_directory, directory_rx) = see::sync::channel(app.location.directory.clone());
     {
         jobs.spawn(async move {
             ycoding_client::editor_socket::run(directory_rx, editor_tx).await;
@@ -8300,7 +8348,6 @@ async fn connected(
     let requests = crate::services::startup(app);
     service_jobs(&mut jobs, client, &app.location, requests);
     let mut remote_poll = interval(Duration::from_secs(2));
-    remote_poll.set_missed_tick_behavior(MissedTickBehavior::Skip);
     remote_poll.tick().await;
     {
         let client = client.clone();
@@ -8324,7 +8371,7 @@ async fn connected(
         if app
             .attention_initial
             .get(&key)
-            .is_some_and(|receiver| receiver.borrow().is_none() && receiver.has_changed().is_err())
+            .is_some_and(|receiver| receiver.has_changed().is_err() && receiver.borrow().is_none())
         {
             attention.refresh_initial();
         }
@@ -8377,7 +8424,7 @@ async fn connected(
             .deliver_quotas(app.settings.attention(), app.terminal_focused, |effect| {
                 app.attention_player.apply(effect)
             });
-        editor_directory.send_if_modified(|directory| {
+        let _ = editor_directory.send_if_modified(|directory| {
             if *directory == app.location.directory {
                 return false;
             }
@@ -8391,7 +8438,7 @@ async fn connected(
             for generation in attention.initial_checks() {
                 let id = owner.clone();
                 let client = client.clone();
-                let (send, receive) = tokio::sync::watch::channel(None);
+                let (send, receive) = see::sync::channel(None);
                 app.attention_initial
                     .retain(|(session, _), _| session != owner);
                 app.attention_initial
@@ -8437,13 +8484,19 @@ async fn connected(
                 let epoch = app.epoch.clone();
                 jobs.spawn(async move {
                 let result = async {
-                    while initial.borrow().is_none() {
-                        initial.changed().await.map_err(|_| io::Error::other("initial autonomy unavailable"))?;
+                    while initial.borrow_and_update().is_none() {
+                        if initial.changed().await.is_err() {
+                            break;
+                        }
                     }
-                    let initial = initial.borrow().clone().expect("initial autonomy ready").map_err(io::Error::other)?;
+                    let initial = initial
+                        .borrow_and_update()
+                        .clone()
+                        .ok_or_else(|| io::Error::other("initial autonomy unavailable"))?
+                        .map_err(io::Error::other)?;
                     client.call("session.wait", Scope::Session(id.clone()), wire::encode(json!({"params":{"sessionID":id}}))).await.map_err(|error| io::Error::other(format!("session.wait failed: {error}")))?;
                     let params = json!({"params":{"sessionID":id}});
-                    let (session, final_state, subagents) = tokio::try_join!(
+                    let (session, final_state, subagents) = futures_util::try_join!(
                         wire::read(&client,"session.get",Scope::Session(id.clone()),params.clone()),
                         wire::read(&client,"session.autonomy.get",Scope::Session(id.clone()),params),
                         wire::read(&client,"session.subagent.list",Scope::Session(id.clone()),crate::composer::tasks_request(&id,None)),
@@ -8463,7 +8516,7 @@ async fn connected(
                 let epoch = app.epoch.clone();
                 let client = client.clone();
                 jobs.spawn(async move {
-                    tokio::time::sleep(Duration::from_millis(500)).await;
+                    compio::time::sleep(Duration::from_millis(500)).await;
                     if event["data"]["form"]["sessionID"] == "global" {
                         let Some(directory) = event["location"]["directory"].as_str() else {
                             return Reply::Attention(
@@ -8823,8 +8876,13 @@ async fn connected(
         }
         let mut transition: Option<Transition> = None;
         let mut paint_after: Option<(usize, usize)> = None;
-        tokio::select! {
-            Some(event)=editor_rx.recv()=>{
+        select_biased! {
+            event = async {
+                match editor_rx.recv().await {
+                    Ok(event) => event,
+                    Err(_) => std::future::pending().await,
+                }
+            }.fuse() => {
                 if event["directory"].as_str() != Some(app.location.directory.as_str()) { continue; }
                 if event["method"]=="editor.connected" {app.editor_connected=true;}
                 if event["method"]=="editor.disconnected" {
@@ -8838,7 +8896,7 @@ async fn connected(
                     app.update_editor_selection(Some(selection));
                 }
             }
-            event=feed.next()=>{
+            event = feed.next().fuse() => {
                 match event {
                     Feed::Lost(reason) => return Ok(Flow::Lost(reason)),
                     Feed::IndexResubscribed => {
@@ -8985,7 +9043,7 @@ async fn connected(
                         if reads.route {
                             let client = client.clone();
                             jobs.spawn(async move {
-                                tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+                                compio::time::sleep(std::time::Duration::from_millis(150)).await;
                                 Reply::Projects(crate::projects::load(&client).await)
                             });
                         }
@@ -9018,7 +9076,7 @@ async fn connected(
                             if reads.route {
                                 let client = client.clone();
                                 jobs.spawn(async move {
-                                    tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+                                    compio::time::sleep(std::time::Duration::from_millis(150)).await;
                                     Reply::Projects(crate::projects::load(&client).await)
                                 });
                             }
@@ -9102,14 +9160,20 @@ async fn connected(
                     }
                 }
             }
-            _=remote_poll.tick()=>{
+            _ = remote_poll.tick().fuse() => {
                 let requests = app.services.remote.refresh();
                 service_jobs(&mut jobs, client, &app.location, requests);
             }
-            result=jobs.join_next(), if !jobs.is_empty()=>{
+            result = async {
+                if jobs.is_empty() {
+                    std::future::pending().await
+                } else {
+                    jobs.join_next().await
+                }
+            }.fuse() => {
                 let result = match result {
                     Some(Ok(result)) => result,
-                    Some(Err(error)) if error.is_cancelled() => continue,
+                    Some(Err(compio::runtime::JoinError::Cancelled)) => continue,
                     _ => return Ok(Flow::Lost("background job failed")),
                 };
                 match result {
@@ -9635,7 +9699,7 @@ async fn connected(
                 }
                 paint_pending = Some(terminal.size()?);
             }
-            event=terminal.event(ticks)=>{
+            event = terminal.event(ticks).fuse() => {
                 let event=event?;
                 let dimensions=terminal.size()?;
                 if event.tick {
@@ -9760,8 +9824,8 @@ async fn connected(
                         Action::Clipboard=>{
                             let serial=app.clipboard_serial;let epoch=app.epoch.clone();let id=app.id.clone();
                             jobs.spawn(async move {
-                                let result=tokio::task::spawn_blocking(||crate::clipboard::read_with(crate::clipboard::read))
-                                    .await.map_err(io::Error::other).and_then(|result|result);
+                                let result = compio::runtime::spawn_blocking(|| crate::clipboard::read_with(crate::clipboard::read))
+                                    .await.map_err(io::Error::from).and_then(|result|result);
                                 Reply::Clipboard(serial,epoch,id,result)
                             });
                         }
@@ -10542,7 +10606,7 @@ mod tests {
         assert_eq!(receipt.prompt.files[0].bytes, IMAGE);
     }
 
-    #[tokio::test]
+    #[compio::test]
     #[cfg(unix)]
     async fn staged_prompt_recovers_after_upload_disconnect() {
         use ycoding_client::Domain;
@@ -10815,7 +10879,7 @@ mod tests {
         assert!(!app.can_retry_send());
     }
 
-    #[tokio::test]
+    #[compio::test]
     #[cfg(unix)]
     async fn image_upload_failure_renders_the_receipt_and_retries_beside_a_new_draft() {
         use ycoding_client::Domain;
@@ -14769,7 +14833,7 @@ mod tests {
     }
 
     #[cfg(target_os = "macos")]
-    #[tokio::test]
+    #[compio::test]
     async fn clipboard_file_and_image_reach_session_upload_and_prompt() {
         use std::{cell::RefCell, rc::Rc};
         use ycoding_client::Domain;

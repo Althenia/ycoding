@@ -2,7 +2,7 @@ use std::{
     sync::{Arc, Mutex},
     time::Duration,
 };
-use tokio::{sync::mpsc, time::timeout};
+use ycoding_core::exec::timeout;
 use ycoding_core::session::{
     execution::{Execution, Locations, Runner},
     pending::Request,
@@ -28,7 +28,7 @@ impl Locations for TestLocations {
 }
 
 struct TestRunner {
-    drains: mpsc::UnboundedSender<(session::Id, bool)>,
+    drains: async_channel::Sender<(session::Id, bool)>,
     store: Service,
     promote_only: Arc<Mutex<bool>>,
 }
@@ -40,7 +40,7 @@ impl Runner for TestRunner {
         let promote_only = *self.promote_only.lock().unwrap();
         Box::pin(async move {
             drains
-                .send((request.session_id.clone(), request.force))
+                .try_send((request.session_id.clone(), request.force))
                 .unwrap();
             store.promote_steers(&request.session_id, 40).await?;
             if !promote_only {
@@ -94,11 +94,11 @@ fn prompt_request(session_id: &session::Id, id: &str, text: &str, created: i64) 
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn two_phase_prompt_wake_promoted_retry_and_wake_error_propagation() {
     let store = support::store();
     let service = Service::new(store.client());
-    let (drains, mut receiver) = mpsc::unbounded_channel();
+    let (drains, receiver) = async_channel::unbounded();
     let promote_only = Arc::new(Mutex::new(false));
     let runner = Arc::new(TestRunner {
         drains,

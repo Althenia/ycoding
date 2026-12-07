@@ -82,7 +82,7 @@ fn family(depth: usize) -> Store {
     store
 }
 
-#[tokio::test]
+#[compio::test]
 async fn autonomy_changes_reach_managed_descendants_without_session_family_edges() {
     let store = family(3);
     store
@@ -105,10 +105,11 @@ async fn autonomy_changes_reach_managed_descendants_without_session_family_edges
     assign(&service, "ses_root", Auto, Manual, Auto).await;
     let mut notified = std::collections::BTreeSet::new();
     for _ in 0..3 {
-        let changed = tokio::time::timeout(std::time::Duration::from_secs(5), changes.next())
-            .await
-            .unwrap()
-            .unwrap();
+        let changed =
+            ycoding_core::exec::timeout(std::time::Duration::from_secs(5), changes.next())
+                .await
+                .unwrap()
+                .unwrap();
         assert!(notified.insert(changed.as_lossless().clone()));
     }
     assert_eq!(
@@ -141,7 +142,7 @@ fn source(value: &Option<ycoding_schema::LosslessString>) -> Option<&str> {
     value.as_ref().and_then(|value| value.as_str())
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_new_session_resolves_every_category_to_manual_without_inheritance() {
     let store = family(3);
     let service = Service::new(store.client());
@@ -179,7 +180,7 @@ async fn a_new_session_resolves_every_category_to_manual_without_inheritance() {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn permissions_resolve_auto_over_manual_with_the_local_session_winning_ties() {
     let store = family(3);
     let service = Service::new(store.client());
@@ -219,7 +220,7 @@ async fn permissions_resolve_auto_over_manual_with_the_local_session_winning_tie
     assert_eq!(source(&grand.inherited.permissions), Some("ses_child"));
 }
 
-#[tokio::test]
+#[compio::test]
 async fn guardrails_always_follow_the_root_family_choice() {
     let store = family(3);
     let service = Service::new(store.client());
@@ -248,7 +249,7 @@ async fn guardrails_always_follow_the_root_family_choice() {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn answers_take_local_or_ancestor_auto() {
     let store = family(3);
     let service = Service::new(store.client());
@@ -282,7 +283,7 @@ async fn answers_take_local_or_ancestor_auto() {
     assert_eq!(source(&grand.inherited.answers), Some("ses_root"));
 }
 
-#[tokio::test]
+#[compio::test]
 async fn categories_resolve_independently_of_each_other() {
     let store = family(2);
     let service = Service::new(store.client());
@@ -298,7 +299,7 @@ async fn categories_resolve_independently_of_each_other() {
     assert!(child.can_auto_answer());
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_partial_write_changes_only_the_selected_categories_in_one_revision() {
     let store = support::store();
     let service = Service::new(store.client());
@@ -350,7 +351,7 @@ async fn a_partial_write_changes_only_the_selected_categories_in_one_revision() 
     assert_eq!(service.get(&id("ses_two")).unwrap(), State::default());
 }
 
-#[tokio::test]
+#[compio::test]
 async fn an_empty_change_is_unrepresentable_and_an_unknown_session_is_not_found() {
     assert_eq!(DecisionChange::new(None, None, None), None);
     let store = support::store();
@@ -370,7 +371,7 @@ async fn an_empty_change_is_unrepresentable_and_an_unknown_session_is_not_found(
     ));
 }
 
-#[tokio::test]
+#[compio::test]
 async fn decision_writes_keep_the_goal_and_the_goal_writes_keep_the_decisions() {
     let store = support::store();
     let service = Service::new(store.client());
@@ -394,7 +395,7 @@ async fn decision_writes_keep_the_goal_and_the_goal_writes_keep_the_decisions() 
     assert!(!effective.can_auto_permission() && effective.can_auto_guardrail());
 }
 
-#[tokio::test]
+#[compio::test]
 async fn persisted_yolo_categories_decode_as_auto_and_writes_never_contain_yolo() {
     let store = support::store();
     store
@@ -440,7 +441,7 @@ async fn persisted_yolo_categories_decode_as_auto_and_writes_never_contain_yolo(
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn approve_for_me_round_trips_and_follows_auto_over_approve_for_me_over_manual_precedence() {
     use ycoding_core::session::autonomy::DecisionMode::ApproveForMe;
 

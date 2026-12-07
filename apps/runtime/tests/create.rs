@@ -5,7 +5,7 @@ use support::{wire::*, *};
 use ycoding_protocol::v5;
 
 async fn bounded<F: std::future::Future>(future: F) -> F::Output {
-    tokio::time::timeout(Duration::from_secs(60), future)
+    ycoding_core::exec::timeout(Duration::from_secs(60), future)
         .await
         .expect("test exceeded its time bound")
 }
@@ -66,7 +66,7 @@ fn opened(directory: &str) -> bool {
         .any(|entry| entry.directory.as_lossless().as_str() == Some(directory))
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn sessions_are_created_in_a_recorded_location_with_agent_model_and_a_stable_identity() {
     bounded(async {
         let root = scratch("recorded");
@@ -202,7 +202,7 @@ async fn sessions_are_created_in_a_recorded_location_with_agent_model_and_a_stab
     .await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn explicit_root_folders_that_are_files_or_relative_are_refused_before_anything_is_recorded()
 {
     bounded(async {

@@ -8,7 +8,7 @@ pub(super) struct Owner {
     pub integrations: auth::integration::Registry,
     pub generations: AtomicUsize,
     registration: Mutex<auth::integration::Registration>,
-    observer: tokio::sync::Mutex<Option<super::observer::Owner>>,
+    observer: maitake_sync::Mutex<Option<super::observer::Owner>>,
 }
 
 impl Owner {
@@ -209,7 +209,7 @@ impl Factory {
             integrations,
             generations: AtomicUsize::new(0),
             registration: Mutex::new(registration),
-            observer: tokio::sync::Mutex::new(None),
+            observer: maitake_sync::Mutex::new(None),
         }))
     }
 }

@@ -37,18 +37,19 @@ pub async fn send_control(url: &str, token: &str, input: &Value) -> Result<Value
         return Err(ClientError("Invalid control payload".into()));
     }
     let unknown = || ClientError("Bridge request failed or timed out; outcome unknown".into());
-    let response = reqwest::Client::builder()
+    let client = crate::exec::http_client_builder()
         .no_proxy()
-        .redirect(reqwest::redirect::Policy::none())
-        .timeout(Duration::from_secs(10))
+        .redirect(cyper::redirect::Policy::none())
         .build()
-        .map_err(|_| unknown())?
+        .map_err(|_| unknown())?;
+    let request = client
         .post(format!("http://127.0.0.1:{port}/control"))
-        .header("authorization", format!("Bearer {token}"))
-        .header("content-type", "application/json")
-        .body(body)
-        .send()
+        .and_then(|req| req.header("authorization", format!("Bearer {token}")))
+        .and_then(|req| req.header("content-type", "application/json"))
+        .map_err(|_| unknown())?;
+    let response = crate::exec::timeout(Duration::from_secs(10), request.body(body).send())
         .await
+        .map_err(|_| unknown())?
         .map_err(|_| unknown())?;
     if !response.status().is_success() {
         return Err(ClientError(format!(

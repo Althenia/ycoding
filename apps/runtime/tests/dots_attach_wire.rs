@@ -3,7 +3,7 @@ mod support;
 use prost::{Message, Name};
 use std::time::Duration;
 use support::{wire::*, *};
-use tokio::time::timeout;
+use ycoding_core::exec::timeout;
 use ycoding_protocol::v5;
 
 fn attach(replace_others: bool) -> Vec<u8> {
@@ -40,7 +40,7 @@ fn invalid(payload: v5::TypedPayload) -> v5::InvalidRequestError {
     v5::InvalidRequestError::decode(payload.payload.as_slice()).unwrap()
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn a_raw_false_replace_flag_reaches_the_service_boundary_and_is_unavailable_without_native_dots()
  {
     timeout(Duration::from_secs(60), async {
@@ -67,7 +67,7 @@ async fn a_raw_false_replace_flag_reaches_the_service_boundary_and_is_unavailabl
     .unwrap();
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn attach_with_literal_true_reaches_the_service_boundary_and_is_unavailable_without_native_dots()
  {
     timeout(Duration::from_secs(60), async {
@@ -84,7 +84,7 @@ async fn attach_with_literal_true_reaches_the_service_boundary_and_is_unavailabl
     .unwrap();
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn a_valid_expected_target_reaches_the_service_boundary() {
     timeout(Duration::from_secs(60), async {
         let (_server, mut client) = open().await;
@@ -103,7 +103,7 @@ async fn a_valid_expected_target_reaches_the_service_boundary() {
     .unwrap();
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn a_malformed_expected_target_is_refused_before_any_native_service() {
     timeout(Duration::from_secs(60), async {
         let (_server, mut client) = open().await;
@@ -132,7 +132,7 @@ async fn a_malformed_expected_target_is_refused_before_any_native_service() {
     .unwrap();
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn an_expected_target_with_lone_surrogate_identities_reaches_the_service_boundary() {
     timeout(Duration::from_secs(60), async {
         let (_server, mut client) = open().await;

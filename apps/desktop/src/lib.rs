@@ -36,6 +36,7 @@ mod reasoning_markdown;
 #[cfg(any(target_os = "macos", test))]
 mod reasoning_syntax;
 pub mod resources;
+pub mod runtime;
 #[cfg(test)]
 mod session_rail_tests;
 pub mod session_tools;

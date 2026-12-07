@@ -70,7 +70,7 @@ impl Drop for Fixture {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn empty_form_is_accepted_without_invoking_the_host_form_handler() {
     let fixture = Fixture::new();
     let calls = Arc::new(AtomicUsize::new(0));
@@ -88,7 +88,7 @@ async fn empty_form_is_accepted_without_invoking_the_host_form_handler() {
     connection.close().await.unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn url_acknowledgement_does_not_return_internal_host_content() {
     let fixture = Fixture::new();
     let calls = Arc::new(AtomicUsize::new(0));

@@ -15,7 +15,7 @@ const BOUND: i32 = 1;
 const STANDALONE: i32 = 2;
 
 async fn bounded<F: std::future::Future>(future: F) -> F::Output {
-    tokio::time::timeout(Duration::from_secs(60), future)
+    ycoding_core::exec::timeout(Duration::from_secs(60), future)
         .await
         .expect("test exceeded its time bound")
 }
@@ -140,7 +140,7 @@ async fn created_event_scope(client: &mut Client, id: &str) -> i32 {
     created.data.scope
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn bound_sessions_report_their_scope_on_create_get_list_fork_and_the_created_event() {
     bounded(async {
         insert_session("ses_scope_seed", directory(), None).await;
@@ -182,7 +182,7 @@ async fn bound_sessions_report_their_scope_on_create_get_list_fork_and_the_creat
     .await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn standalone_and_conflicting_child_placements_are_rejected_without_creating_a_session() {
     bounded(async {
         insert_session("ses_scope_parent", directory(), None).await;
@@ -242,7 +242,7 @@ async fn standalone_and_conflicting_child_placements_are_rejected_without_creati
     .await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn a_reused_session_id_is_returned_for_the_same_placement_and_conflicts_otherwise() {
     bounded(async {
         insert_session("ses_scope_reuse_parent", directory(), None).await;
@@ -307,7 +307,7 @@ async fn a_reused_session_id_is_returned_for_the_same_placement_and_conflicts_ot
     .await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn standalone_sessions_report_their_scope_and_refuse_children_and_forks() {
     bounded(async {
         insert_session("ses_scope_seed_alone", directory(), None).await;
@@ -371,7 +371,7 @@ async fn standalone_sessions_report_their_scope_and_refuse_children_and_forks() 
     .await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn session_fork_request_samples_are_recorded_with_their_operation() {
     bounded(async {
         let (server, mut client) = open().await;
@@ -437,7 +437,7 @@ fn directory() -> &'static str {
     DIRECTORY.get_or_init(|| path_text(&scratch("bound")).to_owned())
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn bound_placement_in_the_standalone_root_is_unavailable_and_unresolvable_paths_fail_closed()
 {
     bounded(async {
@@ -498,7 +498,7 @@ async fn bound_placement_in_the_standalone_root_is_unavailable_and_unresolvable_
     .await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn a_reused_session_id_matches_its_placement_by_physical_directory() {
     bounded(async {
         let real = scratch("reuse-real");

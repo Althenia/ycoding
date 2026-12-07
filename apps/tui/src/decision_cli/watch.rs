@@ -1,11 +1,21 @@
 use super::{
     Result, command::Options, error, family, native, select_decisions, shell_command, text,
 };
-use futures_util::{FutureExt, future::try_join_all};
+use compio::time::timeout;
+use futures_util::{FutureExt, future::try_join_all, select};
 use serde_json::{Value, json};
-use std::{collections::BTreeSet, time::Duration};
-use tokio::time::{Instant, timeout_at};
+use std::{
+    collections::BTreeSet,
+    time::{Duration, Instant},
+};
 use ycoding_client::Client;
+
+async fn timeout_at<F: std::future::Future>(
+    deadline: Instant,
+    future: F,
+) -> std::result::Result<F::Output, compio::time::Elapsed> {
+    timeout(deadline.saturating_duration_since(Instant::now()), future).await
+}
 
 const ACTIVE_TASKS: &[&str] = &[
     "starting",
@@ -214,9 +224,9 @@ impl Watch<'_> {
                 }
                 let wake = timeout_at(wait_until, async {
                     if let Some(family) = &mut self.family {
-                        tokio::select! {
-                            event = native::next(&mut events) => Wake::Stream(event),
-                            event = family.readers.next() => Wake::Family(Box::new(event)),
+                        select! {
+                            event = native::next(&mut events).fuse() => Wake::Stream(event),
+                            event = family.readers.next().fuse() => Wake::Family(Box::new(event)),
                         }
                     } else {
                         Wake::Stream(native::next(&mut events).await)
@@ -763,7 +773,7 @@ impl Watch<'_> {
         family_ended: bool,
     ) -> Result<Assessment> {
         let id = self.id();
-        let (active, outstanding, todos, pending, decisions, scope) = tokio::try_join!(
+        let (active, outstanding, todos, pending, decisions, scope) = futures_util::try_join!(
             native::machine(client, "session.active", json!({})),
             native::machine(client, "session.outstanding", json!({"query":{}})),
             native::session(client, "session.todo.list", id),

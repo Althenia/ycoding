@@ -67,7 +67,7 @@ pub fn installation_id() -> String {
 
 pub struct Store {
     path: PathBuf,
-    lock: tokio::sync::Mutex<()>,
+    lock: maitake_sync::Mutex<()>,
 }
 
 fn encode(state: &State) -> String {
@@ -148,7 +148,7 @@ impl Store {
     pub fn new(path: PathBuf) -> Self {
         Self {
             path,
-            lock: tokio::sync::Mutex::new(()),
+            lock: maitake_sync::Mutex::new(()),
         }
     }
 

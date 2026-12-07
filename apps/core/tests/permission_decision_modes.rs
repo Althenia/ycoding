@@ -1,7 +1,6 @@
 include!("policy_fixture.rs");
 
 use std::{sync::Arc, time::Duration};
-use tokio::sync::mpsc;
 use ycoding_core::tools::policy::{Event, Publisher, permissions::Permissions};
 use ycoding_schema::{DomainDecode, permission, project_id::ProjectId};
 
@@ -54,9 +53,9 @@ async fn settle(explicit: bool, permissions: &str) -> Run {
         false,
         None,
     );
-    let (sender, mut receiver) = mpsc::unbounded_channel::<Event>();
+    let (sender, receiver) = async_channel::unbounded::<Event>();
     let publish: Publisher = Arc::new(move |event| {
-        let _ = sender.send(event);
+        let _ = sender.try_send(event);
         Ok(())
     });
     let service = Permissions::new(
@@ -64,14 +63,14 @@ async fn settle(explicit: bool, permissions: &str) -> Run {
         ProjectId::new("project").unwrap(),
         publish,
     );
-    let waiting = tokio::spawn({
+    let mut waiting = ycoding_core::exec::spawn({
         let service = service.clone();
         let request = request(&root, explicit);
         async move { service.assert(request, None).await }
     });
     let mut emitted = Vec::new();
     if permissions == "auto" {
-        let outcome = tokio::time::timeout(BOUND, waiting)
+        let outcome = ycoding_core::exec::timeout(BOUND, waiting)
             .await
             .expect("an auto ask settles without a human")
             .unwrap();
@@ -102,8 +101,8 @@ async fn settle(explicit: bool, permissions: &str) -> Run {
                 .collect(),
         };
     }
-    let asked = tokio::time::timeout(BOUND, async {
-        while let Some(event) = receiver.recv().await {
+    let asked = ycoding_core::exec::timeout(BOUND, async {
+        while let Ok(event) = receiver.recv().await {
             emitted.push(event.type_.to_string());
             if event.type_ == "permission.asked" {
                 return permission::Request::decode(&event.data).unwrap();
@@ -125,7 +124,7 @@ async fn settle(explicit: bool, permissions: &str) -> Run {
     run
 }
 
-#[tokio::test]
+#[compio::test]
 async fn manual_permissions_wait_for_a_human() {
     for explicit in [false, true] {
         let run = settle(explicit, "manual").await;
@@ -136,7 +135,7 @@ async fn manual_permissions_wait_for_a_human() {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn auto_permissions_approve_ordinary_and_explicit_decision_asks_once() {
     for explicit in [false, true] {
         let run = settle(explicit, "auto").await;

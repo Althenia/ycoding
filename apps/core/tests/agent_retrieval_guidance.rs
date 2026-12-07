@@ -172,7 +172,7 @@ fn memory_and_grep_tool_definitions_guide_focused_queries_and_empty_results() {
     fixture.cleanup();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn retrieval_scenarios_reject_noise_handle_empty_and_stale_and_preserve_prompt_cache_prefix()
 {
     let fixture = ToolFixture::new();

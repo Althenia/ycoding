@@ -2,6 +2,7 @@ use crate::platform::process::{
     Command, KillOptions,
     tree::{Group, Owned},
 };
+use compio::runtime::fd::PollFd;
 use std::{
     fs::File,
     io::{self, Read, Write},
@@ -9,9 +10,10 @@ use std::{
     process::Stdio,
     sync::Arc,
 };
-use tokio::io::unix::AsyncFd;
 
-pub struct Terminal(AsyncFd<File>);
+pub struct Terminal(File);
+pub(crate) struct Reader(PollFd<File>);
+pub(crate) struct Writer(PollFd<File>);
 pub struct Native {
     pub pid: u32,
     pub terminal: Arc<Terminal>,
@@ -52,8 +54,8 @@ pub async fn spawn(command: Command, cols: u16, rows: u16) -> io::Result<Native>
     if unsafe { libc::fcntl(master.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK) } == -1 {
         return Err(io::Error::last_os_error());
     }
-    let terminal = Arc::new(Terminal(AsyncFd::new(master)?));
-    let mut cmd = tokio::process::Command::new(&command.program);
+    let terminal = Arc::new(Terminal(master));
+    let mut cmd = compio::process::Command::new(&command.program);
     if !command.extend_env {
         cmd.env_clear();
     }
@@ -61,9 +63,9 @@ pub async fn spawn(command: Command, cols: u16, rows: u16) -> io::Result<Native>
     if let Some(cwd) = command.cwd {
         cmd.current_dir(cwd);
     }
-    cmd.stdin(Stdio::from(slave.try_clone()?))
-        .stdout(Stdio::from(slave.try_clone()?))
-        .stderr(Stdio::from(slave));
+    let _ = cmd.stdin(Stdio::from(slave.try_clone()?));
+    let _ = cmd.stdout(Stdio::from(slave.try_clone()?));
+    let _ = cmd.stderr(Stdio::from(slave));
     unsafe {
         cmd.pre_exec(|| {
             if libc::setsid() == -1 {
@@ -88,44 +90,11 @@ pub async fn spawn(command: Command, cols: u16, rows: u16) -> io::Result<Native>
     })
 }
 impl Terminal {
-    pub async fn read(&self, bytes: &mut [u8]) -> io::Result<usize> {
-        loop {
-            let mut ready = self.0.readable().await?;
-            match ready.try_io(|file| {
-                let mut file = file.get_ref();
-                file.read(bytes)
-            }) {
-                Ok(Err(error)) if error.raw_os_error() == Some(libc::EIO) => return Ok(0),
-                Ok(result) => return result,
-                Err(_) => continue,
-            }
-        }
+    pub(crate) fn reader(&self) -> io::Result<Reader> {
+        Ok(Reader(PollFd::new(self.0.try_clone()?)?))
     }
-    pub async fn write(&self, mut bytes: &[u8]) -> io::Result<()> {
-        while !bytes.is_empty() {
-            let mut ready = self.0.writable().await?;
-            // Closed readiness is sticky; retrying a backpressured PTY would spin forever.
-            if ready.ready().is_write_closed() {
-                return Err(io::Error::new(
-                    io::ErrorKind::BrokenPipe,
-                    "PTY input is closed",
-                ));
-            }
-            match ready.try_io(|file| {
-                let mut file = file.get_ref();
-                file.write(bytes)
-            }) {
-                Ok(result) => {
-                    let count = result?;
-                    if count == 0 {
-                        return Err(io::ErrorKind::WriteZero.into());
-                    }
-                    bytes = &bytes[count..];
-                }
-                Err(_) => continue,
-            }
-        }
-        Ok(())
+    pub(crate) fn writer(&self) -> io::Result<Writer> {
+        Ok(Writer(PollFd::new(self.0.try_clone()?)?))
     }
     pub fn resize(&self, cols: u16, rows: u16) -> io::Result<()> {
         let size = libc::winsize {
@@ -134,9 +103,50 @@ impl Terminal {
             ws_xpixel: 0,
             ws_ypixel: 0,
         };
-        if unsafe { libc::ioctl(self.0.get_ref().as_raw_fd(), libc::TIOCSWINSZ as _, &size) } == -1
-        {
+        if unsafe { libc::ioctl(self.0.as_raw_fd(), libc::TIOCSWINSZ as _, &size) } == -1 {
             return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+}
+impl Reader {
+    pub async fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
+        loop {
+            match (&*self.0).read(bytes) {
+                Err(error) if error.raw_os_error() == Some(libc::EIO) => return Ok(0),
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    self.0.read_ready().await?;
+                }
+                result => return result,
+            }
+        }
+    }
+}
+impl Writer {
+    pub async fn write(&mut self, mut bytes: &[u8]) -> io::Result<()> {
+        while !bytes.is_empty() {
+            match (&*self.0).write(bytes) {
+                Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+                Ok(count) => bytes = &bytes[count..],
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    self.0.write_ready().await?;
+                    // Closed readiness is sticky; retrying a backpressured PTY would spin forever.
+                    let mut pfd = libc::pollfd {
+                        fd: self.0.as_raw_fd(),
+                        events: libc::POLLOUT,
+                        revents: 0,
+                    };
+                    if unsafe { libc::poll(&mut pfd, 1, 0) } > 0
+                        && (pfd.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL)) != 0
+                    {
+                        return Err(io::Error::new(
+                            io::ErrorKind::BrokenPipe,
+                            "PTY input is closed",
+                        ));
+                    }
+                }
+                Err(error) => return Err(error),
+            }
         }
         Ok(())
     }

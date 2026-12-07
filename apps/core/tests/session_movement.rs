@@ -57,7 +57,7 @@ fn has_instruction_state(store: &Store, session: &str) -> bool {
         .is_some()
 }
 
-#[tokio::test]
+#[compio::test]
 async fn move_projects_the_new_location_project_and_subpath_and_resets_the_instruction_epoch() {
     let store = support::store();
     let service = Service::new(store.client());
@@ -133,7 +133,7 @@ async fn move_projects_the_new_location_project_and_subpath_and_resets_the_instr
     assert!(has_instruction_state(&store, "ses_two"));
 }
 
-#[tokio::test]
+#[compio::test]
 async fn move_without_project_or_subpath_keeps_them_and_clears_the_workspace() {
     let store = support::store();
     let service = Service::new(store.client());
@@ -171,7 +171,7 @@ async fn move_without_project_or_subpath_keeps_them_and_clears_the_workspace() {
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn move_rejects_a_missing_session_without_publishing() {
     let store = support::store();
     let service = Service::new(store.client());

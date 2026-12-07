@@ -1,7 +1,7 @@
 mod support;
 use prost::{Message, Name};
+use see::sync as watch;
 use std::sync::Arc;
-use tokio::sync::watch;
 use ycoding_core::{
     platform::{
         computer::Future,
@@ -88,7 +88,7 @@ async fn invoke(
         _ => panic!("inline payload"),
     }
 }
-#[tokio::test]
+#[compio::test]
 async fn session_operations_require_consent_and_exact_generation_without_network() {
     let authority = Authority::new(Options::default());
     let native = authority.register("chrome", Arc::new(Chrome)).unwrap();
@@ -203,7 +203,7 @@ async fn session_operations_require_consent_and_exact_generation_without_network
     assert_eq!(authority.status("ses_get")["state"], "stopped");
     authority.shutdown().await.unwrap();
 }
-#[tokio::test]
+#[compio::test]
 async fn unsupported_host_and_session_scope_mismatch_refuse_before_platform_calls() {
     let environment = Arc::new(Environment {
         services: support::services(LocalAuth::disabled(), true),

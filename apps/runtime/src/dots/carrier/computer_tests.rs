@@ -19,8 +19,8 @@ use ycoding_core::{
 
 type Hook = Arc<dyn Fn() -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync>;
 type Gate = (
-    tokio::sync::oneshot::Sender<()>,
-    tokio::sync::oneshot::Receiver<()>,
+    futures_channel::oneshot::Sender<()>,
+    futures_channel::oneshot::Receiver<()>,
 );
 
 struct Upstream {
@@ -194,7 +194,7 @@ fn input(replace_others: bool, expected_target: Option<ComputerTarget>) -> Compu
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn observation_reports_name_and_target_without_any_attach_request() {
     let fixture = HostFixture::new().await;
     write_executor(&fixture, "completed");
@@ -244,7 +244,7 @@ async fn observation_reports_name_and_target_without_any_attach_request() {
     assert_eq!(upstream.posts(), 0);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn attach_without_an_expected_target_posts_once_and_reports_the_attached_computer() {
     let fixture = HostFixture::new().await;
     write_executor(&fixture, "completed");
@@ -258,7 +258,7 @@ async fn attach_without_an_expected_target_posts_once_and_reports_the_attached_c
     assert_eq!(upstream.posts(), 1);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn attach_with_the_observed_target_posts_once() {
     let fixture = HostFixture::new().await;
     write_executor(&fixture, "completed");
@@ -271,7 +271,7 @@ async fn attach_with_the_observed_target_posts_once() {
     assert_eq!(upstream.posts(), 1);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn every_mismatching_target_field_fails_before_any_attach_request() {
     let fixture = HostFixture::new().await;
     write_executor(&fixture, "completed");
@@ -304,7 +304,7 @@ async fn every_mismatching_target_field_fails_before_any_attach_request() {
     assert_eq!(upstream.posts(), 0);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_root_thread_change_after_the_expected_target_was_read_fails_before_any_attach_request() {
     let fixture = HostFixture::new().await;
     write_executor(&fixture, "completed");
@@ -317,7 +317,7 @@ async fn a_root_thread_change_after_the_expected_target_was_read_fails_before_an
     assert_eq!(upstream.posts(), 0);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn failed_and_uncertain_attach_responses_are_never_a_confirmed_attach() {
     for (code, problem) in [
         (403, ComputerProblem::Rejected),
@@ -335,25 +335,25 @@ async fn failed_and_uncertain_attach_responses_are_never_a_confirmed_attach() {
     }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn concurrent_identical_attaches_share_one_request() {
     let fixture = HostFixture::new().await;
     write_executor(&fixture, "completed");
     let upstream = Upstream::new();
-    let (entered, observed) = tokio::sync::oneshot::channel();
-    let (release, held) = tokio::sync::oneshot::channel();
+    let (entered, observed) = futures_channel::oneshot::channel();
+    let (release, held) = futures_channel::oneshot::channel();
     *upstream.gate.lock().unwrap() = Some((entered, held));
     let control = control(&fixture, &upstream);
-    let first = tokio::spawn({
+    let first = ycoding_core::exec::spawn({
         let control = control.clone();
         async move { control.attach(input(true, None)).await }
     });
     observed.await.unwrap();
-    let second = tokio::spawn({
+    let second = ycoding_core::exec::spawn({
         let control = control.clone();
         async move { control.attach(input(true, None)).await }
     });
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    ycoding_core::exec::sleep(Duration::from_millis(200)).await;
     release.send(()).unwrap();
     let (first, second) = (first.await.unwrap(), second.await.unwrap());
     assert_eq!(first, second);
@@ -361,7 +361,7 @@ async fn concurrent_identical_attaches_share_one_request() {
     assert_eq!(upstream.posts(), 1);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn missing_or_incomplete_enrollment_is_reported_before_any_request() {
     let fixture = HostFixture::new().await;
     let upstream = Upstream::new();
@@ -379,7 +379,7 @@ async fn missing_or_incomplete_enrollment_is_reported_before_any_request() {
     assert_eq!(upstream.posts(), 0);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn an_unlisted_or_admin_disabled_computer_never_reaches_the_attach_request() {
     let fixture = HostFixture::new().await;
     write_executor(&fixture, "completed");
@@ -397,7 +397,7 @@ async fn an_unlisted_or_admin_disabled_computer_never_reaches_the_attach_request
     assert_eq!(upstream.posts(), 0);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn revoking_access_during_observation_fails_closed_without_an_attach_request() {
     let fixture = HostFixture::new().await;
     write_executor(&fixture, "completed");
@@ -417,7 +417,7 @@ async fn revoking_access_during_observation_fails_closed_without_an_attach_reque
     assert_eq!(upstream.posts(), 0);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_lone_surrogate_thread_is_a_valid_target_and_travels_as_a_replacement_character_in_queries()
  {
     let fixture = HostFixture::new().await;
@@ -438,7 +438,7 @@ async fn a_lone_surrogate_thread_is_a_valid_target_and_travels_as_a_replacement_
     assert_eq!(upstream.posts(), 1);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_lone_surrogate_dot_or_environment_fails_as_a_connection_problem_before_any_attach_request()
  {
     let fixture = HostFixture::new().await;
@@ -465,7 +465,7 @@ async fn a_lone_surrogate_dot_or_environment_fails_as_a_connection_problem_befor
     assert_eq!(upstream.posts(), 0);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_non_replacing_attach_posts_connect_once_and_keeps_the_attached_peer() {
     let fixture = HostFixture::new().await;
     write_executor(&fixture, "completed");
@@ -483,7 +483,7 @@ async fn a_non_replacing_attach_posts_connect_once_and_keeps_the_attached_peer()
     assert!(*upstream.peer_attached.lock().unwrap());
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_replacing_attach_posts_connect_and_replace_and_detaches_the_peer() {
     let fixture = HostFixture::new().await;
     write_executor(&fixture, "completed");
@@ -501,7 +501,7 @@ async fn a_replacing_attach_posts_connect_and_replace_and_detaches_the_peer() {
     assert!(!*upstream.peer_attached.lock().unwrap());
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_refused_non_replacing_attach_posts_once_and_never_falls_back_to_replacement() {
     let fixture = HostFixture::new().await;
     write_executor(&fixture, "completed");
@@ -520,25 +520,25 @@ async fn a_refused_non_replacing_attach_posts_once_and_never_falls_back_to_repla
     assert!(*upstream.peer_attached.lock().unwrap());
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn replacing_and_non_replacing_attaches_with_the_same_target_post_separately() {
     let fixture = HostFixture::new().await;
     write_executor(&fixture, "completed");
     let upstream = Upstream::new();
-    let (entered, observed) = tokio::sync::oneshot::channel();
-    let (release, held) = tokio::sync::oneshot::channel();
+    let (entered, observed) = futures_channel::oneshot::channel();
+    let (release, held) = futures_channel::oneshot::channel();
     *upstream.gate.lock().unwrap() = Some((entered, held));
     let control = control(&fixture, &upstream);
-    let first = tokio::spawn({
+    let first = ycoding_core::exec::spawn({
         let control = control.clone();
         async move { control.attach(input(false, None)).await }
     });
     observed.await.unwrap();
-    let second = tokio::spawn({
+    let second = ycoding_core::exec::spawn({
         let control = control.clone();
         async move { control.attach(input(true, None)).await }
     });
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    ycoding_core::exec::sleep(Duration::from_millis(200)).await;
     release.send(()).unwrap();
     let (first, second) = (first.await.unwrap(), second.await.unwrap());
     assert_eq!(first.state, ComputerState::Attached);

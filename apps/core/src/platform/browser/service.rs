@@ -3,6 +3,7 @@ use super::{
     bridge::{Bridge, Error, SessionCheck, Transport},
     protocol::{ClientMessage, Kind, VERSION, extension_id_from_origin},
 };
+use crate::exec::TaskHandle;
 use crate::resources::credential;
 use ring::{
     digest,
@@ -12,7 +13,6 @@ use std::{
     sync::{Arc, Mutex, Weak},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
-use tokio::task::JoinHandle;
 use ycoding_schema::{
     DomainDecode, DomainEncode, JsonPath, JsonValue, LosslessString, ObjectDecoder, ObjectEncoder,
     browser, session_id::SessionId,
@@ -48,11 +48,11 @@ struct Pairing {
     expires: u64,
     attempts: u8,
     server: LosslessString,
-    timer: Option<JoinHandle<()>>,
+    timer: Option<TaskHandle<()>>,
 }
 impl Drop for Pairing {
     fn drop(&mut self) {
-        if let Some(timer) = self.timer.take() {
+        if let Some(mut timer) = self.timer.take() {
             timer.abort();
         }
     }
@@ -82,7 +82,7 @@ pub struct Service {
     sessions: SessionCheck,
     options: Options,
     state: Mutex<State>,
-    mutation: tokio::sync::Mutex<()>,
+    mutation: maitake_sync::Mutex<()>,
 }
 pub struct Attachment {
     service: Weak<Service>,
@@ -106,7 +106,7 @@ impl Service {
                 generation: 1,
                 closed: false,
             }),
-            mutation: tokio::sync::Mutex::new(()),
+            mutation: maitake_sync::Mutex::new(()),
         })
     }
     fn require_session(&self, session: &SessionId) -> Result<(), Error> {
@@ -337,8 +337,8 @@ impl Service {
             Some(session),
         );
         let weak = Arc::downgrade(self);
-        let timer = tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(expires.saturating_sub(now()))).await;
+        let timer = crate::exec::spawn(async move {
+            crate::exec::sleep(Duration::from_millis(expires.saturating_sub(now()))).await;
             if let Some(service) = weak.upgrade() {
                 let mut state = service.state.lock().unwrap_or_else(|e| e.into_inner());
                 if state

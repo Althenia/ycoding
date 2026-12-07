@@ -160,7 +160,7 @@ async fn current_owner() -> (Option<i64>, Option<LosslessString>) {
     )
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_question_timeout_resumes_the_task_like_an_answer_without_a_notification() {
     let harness = harness();
     let child = running_child(&harness, "ses_two").await;
@@ -224,7 +224,7 @@ async fn a_question_timeout_resumes_the_task_like_an_answer_without_a_notificati
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_resumed_task_clears_the_attempt_claims_ownership_and_notifies_the_parent_once() {
     let harness = harness();
     let child = running_child(&harness, "ses_two").await;
@@ -286,7 +286,7 @@ async fn a_resumed_task_clears_the_attempt_claims_ownership_and_notifies_the_par
     assert!(delivered[0].contains("recovery step"), "{}", delivered[0]);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn resumption_requires_a_running_task() {
     for waiting in [true, false] {
         let harness = harness();

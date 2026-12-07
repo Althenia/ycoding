@@ -11,13 +11,13 @@ use crate::session::{
     autonomy::ExecutionMode,
     review::{self, FingerprintInput, GrantKind},
 };
+use futures_channel::oneshot;
 use std::{
     collections::{BTreeMap, BTreeSet},
     ops::Bound,
     sync::{Arc, Mutex, OnceLock},
     time::{SystemTime, UNIX_EPOCH},
 };
-use tokio::sync::oneshot;
 use ycoding_schema::{
     DomainDecode, DomainEncode, JsonPath, JsonValue, LosslessString, ObjectDecoder, ObjectEncoder,
     guardrail, permission, permission_saved, project_id::ProjectId, session_id::SessionId,
@@ -350,9 +350,11 @@ impl Permissions {
             let Some(reviewer) = self.0.reviewer.get().cloned() else {
                 return Ok(());
             };
-            let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            if compio::runtime::Runtime::try_current().is_none()
+                && crate::exec::CorePool::global().is_none()
+            {
                 return Ok(());
-            };
+            }
             let items = {
                 let mut pending = self
                     .0
@@ -372,7 +374,7 @@ impl Permissions {
                 let service = self.clone();
                 let reviewer = reviewer.clone();
                 let session = session.clone();
-                handle.spawn(async move {
+                crate::exec::spawn(async move {
                     let Some(_claim) = Claim::acquire(&service.0.reconsidering, id.clone()) else {
                         return;
                     };
@@ -517,7 +519,8 @@ impl Permissions {
                             );
                         }
                     }
-                });
+                })
+                .detach();
             }
             return Ok(());
         }
@@ -947,7 +950,7 @@ impl Permissions {
                 let service = self.clone();
                 let req = request.clone();
                 let ag = agent.clone();
-                tokio::spawn(async move {
+                crate::exec::spawn(async move {
                     let invocation_key = format!(
                         "perm:{}",
                         req.id.as_lossless().to_utf8().unwrap_or_default()
@@ -960,7 +963,7 @@ impl Permissions {
                         &invocation_key,
                     )
                     .await;
-                    if cancel_task.is_cancelled() || sender.is_closed() {
+                    if cancel_task.is_cancelled() || sender.is_canceled() {
                         return;
                     }
                     let fresh_authority = match service.configured(&req, ag.as_ref()) {
@@ -1083,7 +1086,7 @@ impl Permissions {
                                 .pending
                                 .lock()
                                 .unwrap_or_else(|error| error.into_inner());
-                            if cancel_task.is_cancelled() || sender.is_closed() {
+                            if cancel_task.is_cancelled() || sender.is_canceled() {
                                 return;
                             }
                             let req_id = escalated_req.id.clone();
@@ -1109,7 +1112,8 @@ impl Permissions {
                             }
                         }
                     }
-                });
+                })
+                .detach();
                 let cancel_service = self.clone();
                 let cancel_id = id.clone();
                 return Ok(Admission {
@@ -1151,10 +1155,11 @@ impl Permissions {
                 .as_ref()
                 .and_then(|value| value.reason)
                 .map_or(session_review::Reason::Disabled, review_reason);
-            tokio::spawn(async move {
+            crate::exec::spawn(async move {
                 let outcome = defer(&publish, &reviews, &request, digest, reason, false).await;
                 let _ = sender.send(outcome);
-            });
+            })
+            .detach();
             return Ok(Admission {
                 id,
                 effect,

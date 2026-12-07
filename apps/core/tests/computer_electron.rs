@@ -1,3 +1,4 @@
+use compio_ws::tungstenite;
 use serde_json::{Value, json};
 use std::{
     io::{Read, Write},
@@ -7,7 +8,6 @@ use std::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
     },
 };
-use tokio_tungstenite::tungstenite;
 use ycoding_core::platform::computer::{
     electron::{self, Bridge, BridgeResult, Operation, Rect, Runtime, Window},
     types::{Action, Target},
@@ -167,7 +167,7 @@ impl Drop for Server {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn pid_owned_renderer_capture_and_pixel_action_use_exact_window_and_never_signal_fuse_off() {
     let server = Server::new();
     let runtime = Arc::new(Host {
@@ -229,7 +229,7 @@ async fn pid_owned_renderer_capture_and_pixel_action_use_exact_window_and_never_
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn dispatch_failure_is_unknown_and_cannot_fall_back_to_native_or_replay() {
     let server = Server::new();
     server.fail.store(true, Ordering::Release);
@@ -264,7 +264,7 @@ async fn dispatch_failure_is_unknown_and_cannot_fall_back_to_native_or_replay() 
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn fuse_off_removed_and_absent_without_owned_endpoint_never_signal() {
     for flags in ["0000000", "000r000", ""] {
         let mut fuse = b"dL7pKGdnNz796PbbjQWNKmHXBZaB9tsX".to_vec();

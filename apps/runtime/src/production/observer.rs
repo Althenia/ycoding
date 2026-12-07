@@ -1,7 +1,7 @@
 use super::{Factory, unavailable};
 use crate::{dispatch::Failure, locations::ServiceSet};
+use see::sync as watch;
 use std::{path::Path, sync::Arc};
-use tokio::sync::watch;
 use ycoding_core::{
     event_feed::Data,
     platform::{filesystem::watcher::LocationWatcher, git},
@@ -10,7 +10,7 @@ use ycoding_core::{
 
 pub(super) struct Owner {
     stop: watch::Sender<bool>,
-    task: tokio::task::JoinHandle<Result<(), Failure>>,
+    task: ycoding_core::exec::TaskHandle<Result<(), Failure>>,
 }
 
 impl Owner {
@@ -70,29 +70,50 @@ impl Owner {
         let git = factory.git.clone();
         let directory = directory.to_path_buf();
         let mut branch = git::vcs::branch(&git, &directory).current;
-        let (stop, mut stopped) = watch::channel(false);
-        let task = tokio::spawn(async move {
+        let (stop, stopped) = watch::channel(false);
+        let task = ycoding_core::exec::spawn(async move {
             loop {
-                tokio::select! {
-                    _ = stopped.changed() => return Ok(()),
-                    update = watcher.recv() => {
-                        let update = update.map_err(|_| unavailable("Location filesystem observation"))?;
-                        if Path::new(update.file.as_str().unwrap_or("")).file_name().is_none_or(|name| name != "HEAD") { continue; }
-                        let git = Arc::clone(&git);
-                        let directory = directory.clone();
-                        let current = tokio::task::spawn_blocking(move || git::vcs::branch(&git, &directory).current).await.map_err(|_| unavailable("Location HEAD observation"))?;
-                        if current == branch { continue; }
-                        branch = current;
-                        feed.emit(Data::VcsBranchUpdated(Box::new(vcs_event::BranchUpdatedData { branch: branch.as_deref().map(Into::into) })), Some(reference.clone())).map_err(|_| unavailable("Location branch publication"))?;
-                    }
+                let update = match futures_util::future::select(
+                    std::pin::pin!(stopped.changed()),
+                    std::pin::pin!(watcher.recv()),
+                )
+                .await
+                {
+                    futures_util::future::Either::Left(_) => return Ok(()),
+                    futures_util::future::Either::Right((update, _)) => update,
+                };
+                let update = update.map_err(|_| unavailable("Location filesystem observation"))?;
+                if Path::new(update.file.as_str().unwrap_or(""))
+                    .file_name()
+                    .is_none_or(|name| name != "HEAD")
+                {
+                    continue;
                 }
+                let git = Arc::clone(&git);
+                let directory = directory.clone();
+                let current = ycoding_core::exec::spawn_blocking(move || {
+                    git::vcs::branch(&git, &directory).current
+                })
+                .await
+                .map_err(|_| unavailable("Location HEAD observation"))?;
+                if current == branch {
+                    continue;
+                }
+                branch = current;
+                feed.emit(
+                    Data::VcsBranchUpdated(Box::new(vcs_event::BranchUpdatedData {
+                        branch: branch.as_deref().map(Into::into),
+                    })),
+                    Some(reference.clone()),
+                )
+                .map_err(|_| unavailable("Location branch publication"))?;
             }
         });
         Ok(Some(Self { stop, task }))
     }
 
     pub async fn close(self) -> Result<(), Failure> {
-        self.stop.send_replace(true);
+        let _ = self.stop.send_replace(true);
         self.task
             .await
             .map_err(|_| unavailable("Location observer worker"))?

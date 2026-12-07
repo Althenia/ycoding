@@ -175,7 +175,7 @@ fn disabled_guardrails_skip_rules_and_invalid_files_but_keep_capacity_caps() {
     running.reservation.unwrap().release();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn pending_guardrail_recovery_preserves_retry_and_closes_without_a_rejection() {
     let fixture = Fixture::default();
     let root = fixture.session("ses_root", None, 0, false, None);
@@ -231,7 +231,7 @@ async fn pending_guardrail_recovery_preserves_retry_and_closes_without_a_rejecti
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn always_approves_the_reviewed_rule_ids_for_the_root_family_across_restarts() {
     let fixture = Fixture::default();
     let root = fixture.session("ses_root", None, 0, false, None);
@@ -302,7 +302,7 @@ async fn always_approves_the_reviewed_rule_ids_for_the_root_family_across_restar
     ));
 }
 
-#[tokio::test]
+#[compio::test]
 async fn once_and_reject_store_no_reusable_approval() {
     let fixture = Fixture::default();
     let root = fixture.session("ses_root", None, 0, false, None);
@@ -339,7 +339,7 @@ async fn once_and_reject_store_no_reusable_approval() {
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn review_and_shell_reservations_are_family_scoped_and_release_once() {
     let fixture = Fixture::default();
     let root = fixture.session("ses_root", None, 0, false, None);
@@ -399,12 +399,12 @@ fn limited(fixture: &Fixture, shells: u64, wait: std::time::Duration) -> Guardra
     Guardrails::new(fixture.authority(), config, fixture.publisher())
 }
 async fn pending<F: std::future::Future + Unpin>(future: &mut F) -> bool {
-    tokio::time::timeout(std::time::Duration::from_millis(100), future)
+    ycoding_core::exec::timeout(std::time::Duration::from_millis(100), future)
         .await
         .is_err()
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_shell_over_the_family_limit_waits_for_a_running_shell_and_then_runs() {
     let fixture = Fixture::default();
     let root = fixture.session("ses_root", None, 0, false, None);
@@ -431,7 +431,7 @@ async fn a_shell_over_the_family_limit_waits_for_a_running_shell_and_then_runs()
     assert!(service.for_session(&root).unwrap().is_empty());
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_waiting_shell_fails_after_the_configured_wait_with_the_limit_holders_and_setting() {
     let fixture = Fixture::default();
     let root = fixture.session("ses_root", None, 0, false, None);
@@ -485,7 +485,7 @@ async fn a_waiting_shell_fails_after_the_configured_wait_with_the_limit_holders_
     assert_eq!(shells(&service, &root), 0);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn dropping_a_waiting_shell_leaves_the_running_count_unchanged_and_the_slot_reusable() {
     let fixture = Fixture::default();
     let root = fixture.session("ses_root", None, 0, false, None);
@@ -512,7 +512,7 @@ async fn dropping_a_waiting_shell_leaves_the_running_count_unchanged_and_the_slo
     assert_eq!(shells(&service, &root), 0);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_slot_granted_before_the_wait_is_polled_is_handed_over_and_never_leaked() {
     let fixture = Fixture::default();
     let root = fixture.session("ses_root", None, 0, false, None);
@@ -550,7 +550,7 @@ async fn a_slot_granted_before_the_wait_is_polled_is_handed_over_and_never_leake
     assert_eq!(shells(&service, &root), 0);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn released_shell_slots_go_to_waiting_shells_in_arrival_order() {
     let fixture = Fixture::default();
     let root = fixture.session("ses_root", None, 0, false, None);
@@ -599,7 +599,7 @@ fn an_immediate_subagent_limit_names_the_limit_and_its_setting() {
     running.reservation.unwrap().release();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn an_approved_shell_review_waits_for_a_slot_and_cancelling_it_leaves_no_waiter() {
     let fixture = Fixture::default();
     let root = fixture.session("ses_root", None, 0, false, None);
@@ -643,7 +643,7 @@ async fn an_approved_shell_review_waits_for_a_slot_and_cancelling_it_leaves_no_w
     assert_eq!(shells(&service, &root), 0);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn ordinary_reviews_carry_no_model_escalation_decision_attribution_or_status_history() {
     let fixture = Fixture::default();
     let root = fixture.session("ses_root", None, 0, false, None);
@@ -712,7 +712,7 @@ fn set_execution(
         .unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn guardrail_always_tags_execution_mode_and_enforces_sandbox_to_full_access_carry_rule() {
     use ycoding_core::session::autonomy::ExecutionMode;
 
@@ -805,7 +805,7 @@ fn legacy_guardrail_approved_without_execution_defaults_to_sandboxed() {
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn guardrails_auto_approves_ask_reviews_regardless_of_defer_while_deny_always_blocks() {
     let fixture = Fixture::default();
     let root = fixture.session_with(

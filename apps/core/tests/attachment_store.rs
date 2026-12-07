@@ -165,7 +165,7 @@ fn resource_level_migration_retains_metadata_and_rejects_noncanonical_payloads()
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn migration_updates_real_event_pending_message_rows_and_records_completion_last() {
     use std::ops::Bound;
     use ycoding_core::resources::attachment_store::migration::{NAME, migrate};

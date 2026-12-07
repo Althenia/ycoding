@@ -1,9 +1,8 @@
-use std::sync::Arc;
-use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
+use compio::{
+    io::{AsyncRead, AsyncWriteExt},
     net::TcpListener,
-    sync::mpsc,
 };
+use std::sync::Arc;
 use ycoding_ai::route::Executor;
 use ycoding_core::{
     resources::{
@@ -31,27 +30,26 @@ struct World {
     store: ycoding_store::Store,
     sessions: Service,
     title: title::Service,
-    requests: mpsc::UnboundedReceiver<JsonValue>,
-    server: tokio::task::JoinHandle<()>,
+    requests: async_channel::Receiver<JsonValue>,
+    server: ycoding_core::exec::TaskHandle<()>,
 }
 
 async fn scripted(
     replies: Vec<(u16, String)>,
 ) -> (
     String,
-    mpsc::UnboundedReceiver<JsonValue>,
-    tokio::task::JoinHandle<()>,
+    async_channel::Receiver<JsonValue>,
+    ycoding_core::exec::TaskHandle<()>,
 ) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = format!("http://{}", listener.local_addr().unwrap());
-    let (send, receive) = mpsc::unbounded_channel();
-    let task = tokio::spawn(async move {
+    let (send, receive) = async_channel::unbounded();
+    let task = ycoding_core::exec::spawn_local(async move {
         for (status, reply) in replies {
             let (mut stream, _) = listener.accept().await.unwrap();
             let mut request = Vec::new();
-            let mut buffer = [0u8; 4096];
             let boundary = loop {
-                let read = stream.read(&mut buffer).await.unwrap();
+                let (read, buffer) = stream.read(Vec::with_capacity(4096)).await.unwrap();
                 assert!(read > 0);
                 request.extend_from_slice(&buffer[..read]);
                 if let Some(boundary) = request.windows(4).position(|bytes| bytes == b"\r\n\r\n") {
@@ -68,14 +66,14 @@ async fn scripted(
                 })
                 .unwrap();
             while request.len() - boundary < length {
-                let read = stream.read(&mut buffer).await.unwrap();
+                let (read, buffer) = stream.read(Vec::with_capacity(4096)).await.unwrap();
                 assert!(read > 0);
                 request.extend_from_slice(&buffer[..read]);
             }
             let body =
                 parse_json(std::str::from_utf8(&request[boundary..boundary + length]).unwrap())
                     .unwrap();
-            send.send(body).unwrap();
+            send.try_send(body).unwrap();
             let kind = if status == 200 {
                 "text/event-stream"
             } else {
@@ -85,7 +83,7 @@ async fn scripted(
                 "HTTP/1.1 {status} Response\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
                 reply.len()
             );
-            stream.write_all(response.as_bytes()).await.unwrap();
+            stream.write_all(response.into_bytes()).await.0.unwrap();
         }
     });
     (address, receive, task)
@@ -219,7 +217,7 @@ impl World {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn title_requests_record_latency_only_with_telemetry_consent() {
     for consented in [false, true] {
         let mut world = world(text("Build fix")).await;
@@ -268,7 +266,7 @@ async fn title_requests_record_latency_only_with_telemetry_consent() {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn an_obvious_refusal_first_line_is_replaced_by_the_first_prompt_title() {
     for refusal in [
         "I can't help with that request.",
@@ -286,21 +284,21 @@ async fn an_obvious_refusal_first_line_is_replaced_by_the_first_prompt_title() {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_content_filter_finish_is_replaced_by_the_first_prompt_title_even_with_text() {
     let mut world = world(stream("Filtered Title", "content_filter")).await;
     assert_eq!(world.generate().await, PROMPT);
     world.finish().await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_provider_failure_is_replaced_by_the_first_prompt_title() {
     let mut world = world(rejected()).await;
     assert_eq!(world.generate().await, PROMPT);
     world.finish().await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn non_refusing_output_keeps_the_first_nonempty_line_as_the_title() {
     for (reply, expected) in [
         ("  Generated Title\nIgnored line", "Generated Title"),
@@ -327,7 +325,7 @@ fn system_text(body: &JsonValue) -> String {
         .join("\n")
 }
 
-#[tokio::test]
+#[compio::test]
 async fn the_title_request_sends_the_shared_line_once_in_its_effective_system() {
     let roots = ycoding_core::resources::config::Roots::development(&std::env::temp_dir().join(
         format!("ycoding-session_title-prompts-{}", std::process::id()),

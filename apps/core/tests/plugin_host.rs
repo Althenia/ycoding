@@ -45,7 +45,7 @@ send(field(1, generation) + field(16, number(1, 1) + field(2, b"")))
 sys.stdin.buffer.read()
 "#;
 
-#[tokio::test]
+#[compio::test]
 async fn generic_children_cannot_claim_plugin_calls_and_are_closed() {
     let fixture = ToolFixture::new();
     let registry = fixture.registry();
@@ -80,7 +80,7 @@ async fn generic_children_cannot_claim_plugin_calls_and_are_closed() {
     )
     .await
     .unwrap();
-    tokio::time::timeout(Duration::from_secs(60), extension.closed())
+    ycoding_core::exec::timeout(Duration::from_secs(60), extension.closed())
         .await
         .unwrap();
     assert!(

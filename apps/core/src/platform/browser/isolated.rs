@@ -2,15 +2,15 @@ use super::{
     admission::{Admission, Mode},
     bridge::{Error, SessionCheck, safe_page},
 };
-use crate::platform::computer::Future;
+use crate::{exec::TaskHandle, platform::computer::Future};
+use futures_channel::oneshot;
+use futures_util::FutureExt;
+use see::sync as watch;
 use std::{
     collections::HashMap,
+    pin::pin,
     sync::{Arc, Mutex, Weak},
     time::Duration,
-};
-use tokio::{
-    sync::{oneshot, watch},
-    task::JoinHandle,
 };
 use ycoding_schema::{
     DomainDecode, DomainEncode, JsonValue, LosslessString, browser, isolated_browser,
@@ -128,11 +128,11 @@ struct Instance {
     session: SessionId,
     state: Mutex<InstanceState>,
     cancelled: watch::Sender<bool>,
-    close: tokio::sync::Mutex<Option<Result<(), ExecutorError>>>,
+    close: maitake_sync::Mutex<Option<Result<(), ExecutorError>>>,
 }
 struct State {
     instances: HashMap<SessionId, Arc<Instance>>,
-    tasks: Vec<JoinHandle<()>>,
+    tasks: Vec<TaskHandle<()>>,
     closed: bool,
 }
 pub struct Service {
@@ -281,7 +281,7 @@ impl Service {
             id: id.clone(),
             session: session.clone(),
             cancelled: watch::channel(false).0,
-            close: tokio::sync::Mutex::new(None),
+            close: maitake_sync::Mutex::new(None),
             state: Mutex::new(InstanceState {
                 tab: browser::Tab {
                     id: tab_id.clone(),
@@ -326,7 +326,7 @@ impl Service {
             }
             state.instances.insert(session.clone(), instance.clone());
             let instance = instance.clone();
-            state.tasks.push(tokio::spawn(async move {
+            state.tasks.push(crate::exec::spawn(async move {
                 let launched = executor
                     .launch(
                         Launch {
@@ -353,7 +353,7 @@ impl Service {
                                     "Isolated browser startup was stopped".into(),
                                 )))
                         } else {
-                            let observed = tokio::time::timeout(timeout, runtime.observe())
+                            let observed = crate::exec::timeout(timeout, runtime.observe())
                                 .await
                                 .map_err(|_| {
                                     Error::Unavailable(
@@ -409,7 +409,7 @@ impl Service {
                             .is_some_and(|current| Arc::ptr_eq(current, &instance))
                         {
                             let instance = instance.clone();
-                            state.tasks.push(tokio::spawn(async move {
+                            state.tasks.push(crate::exec::spawn(async move {
                                 watch_runtime(instance).await;
                             }));
                         }
@@ -441,7 +441,7 @@ impl Service {
                 self.admission.release(&name, Mode::Isolated);
             }
         }
-        instance.cancelled.send_replace(true);
+        let _ = instance.cancelled.send_replace(true);
     }
     pub async fn observe(
         &self,
@@ -478,7 +478,7 @@ impl Service {
                 .clone()
                 .ok_or_else(|| Error::Unavailable("Isolated Chrome is unavailable".into()))?
         };
-        let observed = tokio::time::timeout(self.options.operation_timeout, runtime.observe())
+        let observed = crate::exec::timeout(self.options.operation_timeout, runtime.observe())
             .await
             .map_err(|_| Error::Unavailable("Isolated browser observation timed out".into()))?
             .map_err(executor_error)?;
@@ -629,12 +629,15 @@ impl Service {
             + Duration::from_millis(super::operation::wait_budget_ms(&input.action));
         let export_directory = self.options.export_directory.clone();
         let task_instance = instance.clone();
-        self.state.lock().unwrap_or_else(|e|e.into_inner()).tasks.push(tokio::spawn(async move {
-            let mut cancelled=signal.clone();
-            let output=tokio::select! {
-                biased;
-                _=cancelled.wait_for(|cancelled|*cancelled)=>Err(ExecutorError {message:"Isolated browser action was canceled".into(),phase:if mutation {Phase::Postdispatch}else{Phase::Predispatch}}),
-                result=tokio::time::timeout(timeout,runtime.action(resolved_action,origins,signal))=>result.unwrap_or_else(|_|Err(ExecutorError {message:"Isolated browser action timed out".into(),phase:if mutation {Phase::Postdispatch}else{Phase::Predispatch}})),
+        self.state.lock().unwrap_or_else(|e|e.into_inner()).tasks.push(crate::exec::spawn(async move {
+            let mut cancelled = signal.clone();
+            let output = {
+                let mut wait_cancel = pin!(cancelled.wait_for(|cancelled| *cancelled).fuse());
+                let mut run_action = pin!(crate::exec::timeout(timeout, runtime.action(resolved_action, origins, signal)).fuse());
+                futures_util::select_biased! {
+                    _ = wait_cancel => Err(ExecutorError {message:"Isolated browser action was canceled".into(),phase:if mutation {Phase::Postdispatch}else{Phase::Predispatch}}),
+                    result = run_action => result.unwrap_or_else(|_|Err(ExecutorError {message:"Isolated browser action timed out".into(),phase:if mutation {Phase::Postdispatch}else{Phase::Predispatch}})),
+                }
             };
             let mut uncertain=matches!(&output,Err(error) if error.phase==Phase::Postdispatch && mutation);
             {
@@ -987,7 +990,7 @@ fn cancel_pending(instance: &Instance, state: &mut InstanceState, message: &str,
     if let Some(pending) = &state.pending {
         let call = pending.call.clone();
         let mutation = pending.mutation;
-        pending.cancel.send_replace(true);
+        let _ = pending.cancel.send_replace(true);
         if mutation && pause {
             pause_uncertain(
                 state,
@@ -1039,7 +1042,37 @@ async fn watch_runtime(instance: Arc<Instance>) {
         return;
     };
     let mut cancelled = instance.cancelled.subscribe();
-    tokio::select! {()=runtime.closed()=>{{let mut state=instance.state.lock().unwrap_or_else(|e|e.into_inner());state.state=isolated_browser::State::Unavailable;state.reason=Some("Isolated Chrome disconnected".into());state.tab.status=browser::TabStatus::Unavailable;state.tab.pause_reason=Some(browser::PauseReason::Disconnected);state.elements.clear();cancel_pending(&instance,&mut state,"Isolated Chrome disconnected while the action was settling",false);}if let Err(error)=close_runtime(&instance).await{instance.state.lock().unwrap_or_else(|e|e.into_inner()).reason=Some(bounded(error.message.into(),1024));}},()=async {let _=cancelled.wait_for(|cancelled|*cancelled).await;}=>{}}
+    let disconnected = {
+        let mut closed = pin!(runtime.closed().fuse());
+        let mut wait_cancel = pin!(cancelled.wait_for(|cancelled| *cancelled).fuse());
+        futures_util::select! {
+            () = closed => true,
+            _ = wait_cancel => false,
+        }
+    };
+    if disconnected {
+        {
+            let mut state = instance.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.state = isolated_browser::State::Unavailable;
+            state.reason = Some("Isolated Chrome disconnected".into());
+            state.tab.status = browser::TabStatus::Unavailable;
+            state.tab.pause_reason = Some(browser::PauseReason::Disconnected);
+            state.elements.clear();
+            cancel_pending(
+                &instance,
+                &mut state,
+                "Isolated Chrome disconnected while the action was settling",
+                false,
+            );
+        }
+        if let Err(error) = close_runtime(&instance).await {
+            instance
+                .state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .reason = Some(bounded(error.message.into(), 1024));
+        }
+    }
 }
 impl super::boundary::Isolated for Arc<Service> {
     fn action_identity(

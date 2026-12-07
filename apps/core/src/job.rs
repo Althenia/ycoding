@@ -1,3 +1,6 @@
+use crate::exec::TaskHandle;
+use futures_util::FutureExt;
+use see::sync as watch;
 use serde_json::{Map, Value};
 use std::{
     collections::{BTreeSet, HashMap},
@@ -6,7 +9,6 @@ use std::{
     sync::{Arc, Mutex, MutexGuard, Weak},
     time::Duration,
 };
-use tokio::{sync::watch, task::JoinHandle};
 use ycoding_schema::session;
 
 pub type Run = Pin<Box<dyn Future<Output = Result<String, String>> + Send>>;
@@ -80,7 +82,7 @@ struct Active {
     info: Info,
     done: watch::Sender<Option<Info>>,
     backgrounded: watch::Sender<Option<Signal>>,
-    task: Option<JoinHandle<()>>,
+    task: Option<TaskHandle<()>>,
     blocking: HashMap<session::Id, usize>,
     is_backgrounded: bool,
     notice_pending: bool,
@@ -168,7 +170,7 @@ impl Jobs {
             error: None,
             metadata: input.metadata,
         };
-        let task = tokio::spawn({
+        let task = crate::exec::spawn({
             let finisher = Finisher {
                 inner: Arc::downgrade(&self.0),
                 id: id.clone(),
@@ -224,7 +226,7 @@ impl Jobs {
         match timeout {
             None => settled(watched(done).await),
             Some(duration) if duration.is_zero() => timed_out(),
-            Some(duration) => match tokio::time::timeout(duration, watched(done)).await {
+            Some(duration) => match crate::exec::timeout(duration, watched(done)).await {
                 Ok(info) => settled(info),
                 Err(_) => timed_out(),
             },
@@ -280,11 +282,15 @@ impl Jobs {
             let Some(after) = input.background_after else {
                 return std::future::pending::<BlockResult>().await;
             };
-            tokio::time::sleep(after).await;
+            crate::exec::sleep(after).await;
             self.0.background(&input.id, BackgroundReason::Deadline);
             std::future::pending::<BlockResult>().await
         };
-        Some(tokio::select! {
+        let finished = finished.fuse();
+        let signalled = signalled.fuse();
+        let deadline = deadline.fuse();
+        futures_util::pin_mut!(finished, signalled, deadline);
+        Some(futures_util::select! {
             result = finished => result,
             result = signalled => result,
             result = deadline => result,
@@ -329,10 +335,10 @@ impl Jobs {
             job.blocking.clear();
             job.info.status = Status::Cancelled;
             job.info.completed_at = Some(crate::platform::now() as u64);
-            job.done.send_replace(Some(job.info.clone()));
+            let _ = job.done.send_replace(Some(job.info.clone()));
             (job.info.clone(), job.task.take())
         };
-        if let Some(task) = task {
+        if let Some(mut task) = task {
             task.abort();
             let _ = task.await;
         }
@@ -346,7 +352,7 @@ impl Jobs {
             job.info.status = Status::Cancelled;
             job.info.completed_at = Some(crate::platform::now() as u64);
             job.task = None;
-            job.done.send_replace(Some(job.info.clone()));
+            let _ = job.done.send_replace(Some(job.info.clone()));
         }
         Some(job.info.clone())
     }
@@ -355,14 +361,14 @@ impl Jobs {
         self.0.abort_all();
     }
     pub async fn shutdown(&self) -> std::io::Result<()> {
-        let tasks = self
+        let mut tasks = self
             .0
             .lock()
             .jobs
             .values_mut()
             .filter_map(|job| job.task.take())
             .collect::<Vec<_>>();
-        for task in &tasks {
+        for task in &mut tasks {
             task.abort();
         }
         for task in tasks {
@@ -399,7 +405,7 @@ impl Inner {
 
     fn abort_all(&self) {
         for job in self.lock().jobs.values_mut() {
-            if let Some(task) = job.task.take() {
+            if let Some(mut task) = job.task.take() {
                 task.abort();
             }
         }
@@ -426,7 +432,7 @@ impl Inner {
             }
         }
         job.task = None;
-        job.done.send_replace(Some(job.info.clone()));
+        let _ = job.done.send_replace(Some(job.info.clone()));
     }
 }
 
@@ -442,7 +448,7 @@ impl Active {
         self.notice_pending = self.info.kind == "shell";
         self.reason = Some(reason);
         self.blocking.clear();
-        self.backgrounded.send_replace(Some(Signal {
+        let _ = self.backgrounded.send_replace(Some(Signal {
             info: self.info.clone(),
             reason,
         }));
@@ -512,9 +518,12 @@ impl Drop for Release {
 }
 
 async fn watched<T: Clone>(mut receiver: watch::Receiver<Option<T>>) -> Option<T> {
-    receiver
+    let waited = receiver
         .wait_for(Option::is_some)
         .await
-        .ok()
-        .and_then(|value| (*value).clone())
+        .map(|v| (*v).clone());
+    match waited {
+        Ok(value) => value,
+        Err(_) => (*receiver.borrow_and_update()).clone(),
+    }
 }

@@ -229,7 +229,7 @@ fn oversized_png() -> Vec<u8> {
     image
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn local_prompt_reports_one_safe_info_outcome_per_request() {
     use std::{io, sync::Mutex};
 
@@ -347,7 +347,7 @@ async fn local_prompt_reports_one_safe_info_outcome_per_request() {
     }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn local_staged_png_is_admitted_and_scoped_to_its_connection_and_session() {
     let fixture = Fixture::new().await;
     let environment = fixture.environment(true);
@@ -464,7 +464,7 @@ async fn local_staged_png_is_admitted_and_scoped_to_its_connection_and_session()
     fixture.close().await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn local_socket_admits_an_oversized_png_with_text() {
     let fixture = Fixture::new().await;
     let environment = fixture.environment(true);
@@ -515,7 +515,7 @@ async fn local_socket_admits_an_oversized_png_with_text() {
     server.shutdown().await.unwrap();
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn native_client_stages_multiple_files_and_admits_large_text_once() {
     use ycoding_client::{Client, Domain, Endpoint, Scope};
     use ycoding_protocol::{domain_json, limits};
@@ -718,7 +718,7 @@ async fn native_client_stages_multiple_files_and_admits_large_text_once() {
     fixture.close().await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn local_prompts_materialize_files_ranges_directories_data_urls_and_managed_uris_once() {
     let fixture = Fixture::new().await;
     let environment = fixture.environment(true);
@@ -839,7 +839,7 @@ async fn local_prompts_materialize_files_ranges_directories_data_urls_and_manage
     fixture.close().await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn local_prompt_attachment_failures_are_typed_file_errors_that_admit_nothing() {
     let fixture = Fixture::new().await;
     let environment = fixture.environment(true);
@@ -908,7 +908,7 @@ async fn local_prompt_attachment_failures_are_typed_file_errors_that_admit_nothi
     fixture.close().await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn remote_prompts_attach_location_files_catalog_references_and_their_own_uploads_only() {
     let mut fixture = Fixture::new().await;
     let outside = fixture.path.with_extension("referenced.txt");

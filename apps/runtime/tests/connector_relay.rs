@@ -77,7 +77,7 @@ fn emit(feed: &Feed, owner: &str, index: i64) {
     .unwrap();
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn real_workerd_enrollment_snapshot_events_and_release_are_driven_by_the_rust_connector() {
     tracing_subscriber::fmt()
         .with_max_level(tracing::Level::DEBUG)
@@ -170,7 +170,7 @@ async fn real_workerd_enrollment_snapshot_events_and_release_are_driven_by_the_r
     .unwrap();
     control.set(true).await.unwrap();
     let mut status = control.observe();
-    tokio::time::timeout(
+    ycoding_core::exec::timeout(
         std::time::Duration::from_secs(30),
         status.wait_for(|(_, status)| status.state == State::On),
     )

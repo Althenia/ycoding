@@ -154,7 +154,7 @@ fn lease(owner: &str, now: i64, expires_at: i64) -> Lease {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn admission_projects_one_pending_message_and_is_idempotent_by_identity_and_trigger() {
     let (store, service, message, seq) = prepared().await;
     let job = service
@@ -207,7 +207,7 @@ async fn admission_projects_one_pending_message_and_is_idempotent_by_identity_an
     assert_eq!(event_types(&store), vec!["session.compaction.admitted.2"]);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn an_incompatible_admission_supersedes_the_pending_job_and_a_compatible_one_extends_it() {
     let (store, service, message, seq) = prepared().await;
     let first = service
@@ -295,7 +295,7 @@ async fn an_incompatible_admission_supersedes_the_pending_job_and_a_compatible_o
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_claim_runs_the_job_once_and_only_an_expired_lease_is_reclaimed() {
     let (store, service, message, seq) = prepared().await;
     let job = service
@@ -422,7 +422,7 @@ fn settlement(
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn settlement_requires_the_lease_revision_boundary_and_a_durable_manifest() {
     let (store, service, message, seq) = prepared().await;
     service
@@ -623,7 +623,7 @@ fn has_state_blob(store: &ycoding_store::Store, digest: &str) -> bool {
         .is_some()
 }
 
-#[tokio::test]
+#[compio::test]
 async fn activation_rebases_provider_state_links_through_the_boundary_and_keeps_later_ones() {
     let (store, service, message, seq) = prepared().await;
     state_link(&store, "msg_input", &"a".repeat(64));
@@ -653,7 +653,7 @@ async fn activation_rebases_provider_state_links_through_the_boundary_and_keeps_
     assert!(has_state_blob(&store, &"b".repeat(64)));
 }
 
-#[tokio::test]
+#[compio::test]
 async fn failures_follow_the_status_and_owner_rules_and_deterministic_ones_are_remembered() {
     let (_store, service, message, seq) = prepared().await;
     let job = service
@@ -777,7 +777,7 @@ async fn remembered(service: &Service, input: AdmitInput) -> bool {
         .unwrap()
 }
 
-#[tokio::test]
+#[compio::test]
 async fn w48_r2_a_remembered_deterministic_failure_matches_only_its_boundary_revision_policy_and_target()
  {
     let (_store, service, message, seq) = prepared().await;
@@ -817,7 +817,7 @@ async fn w48_r2_a_remembered_deterministic_failure_matches_only_its_boundary_rev
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn w48_r2_provider_protected_state_and_migration_failures_are_never_remembered() {
     let (_store, service, message, seq) = prepared().await;
     for (index, code) in [
@@ -839,7 +839,7 @@ async fn w48_r2_provider_protected_state_and_migration_failures_are_never_rememb
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn compaction_end_accepts_a_summary_boundary_earlier_than_manifest_boundary_and_keeps_tail_state_links()
  {
     let (store, service, _message, seq) = prepared().await;
@@ -925,7 +925,7 @@ async fn compaction_end_accepts_a_summary_boundary_earlier_than_manifest_boundar
     assert!(has_state_blob(&store, &"b".repeat(64)));
 }
 
-#[tokio::test]
+#[compio::test]
 async fn advisory_deterministic_failure_does_not_poison_mandatory_compaction() {
     let (_store, service, message, seq) = prepared().await;
     let job = service

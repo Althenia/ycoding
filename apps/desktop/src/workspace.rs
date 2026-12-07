@@ -706,7 +706,7 @@ impl Workspace {
             }
             Some(roots)
         };
-        tokio::join!(running, waiting)
+        futures_util::join!(running, waiting)
     }
 
     fn verify_cursor(
@@ -1166,7 +1166,7 @@ impl Workspace {
                 ("last", Domain::Bool(last)),
                 ("data", Domain::Bytes(bytes.to_vec())),
             ]);
-            let result = tokio::time::timeout(
+            let result = crate::runtime::timeout(
                 std::time::Duration::from_secs(15),
                 self.call_payload(
                     lease,
@@ -1828,7 +1828,7 @@ impl Workspace {
         lease: &Lease,
         query: Value,
     ) -> Result<AtRevision<Projects>, WorkspaceError> {
-        let (settings, listed, inventory) = tokio::try_join!(
+        let (settings, listed, inventory) = futures_util::try_join!(
             self.read(lease, "coordination.settings", machine(), json!({})),
             self.read(lease, "coordination.list", machine(), json!({})),
             self.inventory(lease, query),
@@ -1882,7 +1882,7 @@ impl Workspace {
         if let Some(cursor) = cursor {
             query["cursor"] = json!(cursor);
         }
-        let (record, response) = tokio::try_join!(
+        let (record, response) = futures_util::try_join!(
             self.session_at(lease, id),
             self.read(
                 lease,
@@ -2003,8 +2003,10 @@ impl Workspace {
         let (directory, workspace_id, current, running) = match source {
             Source::Session(id) => {
                 validate_session(id)?;
-                let (session, running) =
-                    tokio::try_join!(self.session_at(lease, id), self.running_at(lease, id))?;
+                let (session, running) = futures_util::try_join!(
+                    self.session_at(lease, id),
+                    self.running_at(lease, id)
+                )?;
                 (
                     session.item.directory,
                     session.workspace_id,
@@ -2031,7 +2033,7 @@ impl Workspace {
         };
         validate_directory(&directory).map_err(|_| INVALID_DATA)?;
         let (scope, query) = location_request(&directory, workspace_id.as_deref());
-        let (list, default) = tokio::try_join!(
+        let (list, default) = futures_util::try_join!(
             self.read(lease, "model.list", scope.clone(), json!({"query":query})),
             self.read(lease, "model.default", scope, json!({"query":query})),
         )?;
@@ -2108,7 +2110,7 @@ impl Workspace {
         let lease = self.lease(Some(revision), false)?;
         let (directory, workspace) = self.source_at(&lease, &source).await?;
         let (scope, query) = location_request(&directory, workspace.as_deref());
-        let (commands, skills, agents) = tokio::join!(
+        let (commands, skills, agents) = futures_util::join!(
             self.read(
                 &lease,
                 "command.list",
@@ -3188,7 +3190,7 @@ mod image_tests {
         }
     }
 
-    #[tokio::test]
+    #[compio::test]
     async fn large_prompt_text_is_staged_before_admission() {
         let client = Arc::new(ImageClient {
             large: true,
@@ -3208,7 +3210,7 @@ mod image_tests {
         assert_eq!(client.prompts.load(Ordering::Relaxed), 1);
     }
 
-    #[tokio::test]
+    #[compio::test]
     async fn large_side_chat_text_is_staged_before_admission() {
         let client = Arc::new(ImageClient {
             large: true,
@@ -3224,7 +3226,7 @@ mod image_tests {
         assert_eq!(client.prompts.load(Ordering::Relaxed), 1);
     }
 
-    #[tokio::test]
+    #[compio::test]
     async fn oversized_side_chat_text_is_rejected_without_upload() {
         let client = Arc::new(ImageClient::default());
         let workspace = Workspace::default();
@@ -3240,7 +3242,7 @@ mod image_tests {
         assert_eq!(client.prompts.load(Ordering::Relaxed), 0);
     }
 
-    #[tokio::test]
+    #[compio::test]
     async fn image_receipt_resumes_from_prepared_pending_input() {
         let client = Arc::new(ImageClient::default());
         let workspace = Workspace::default();
@@ -3289,7 +3291,7 @@ mod image_tests {
         assert_eq!(client.prompts.load(Ordering::Relaxed), 2);
     }
 
-    #[tokio::test]
+    #[compio::test]
     async fn image_pending_without_managed_files_rejects_wake() {
         let client = Arc::new(ImageClient {
             missing_managed: true,
@@ -3325,7 +3327,7 @@ mod image_tests {
         assert_eq!(client.prompts.load(Ordering::Relaxed), 1);
     }
 
-    #[tokio::test]
+    #[compio::test]
     async fn image_lost_wake_reply_retries_without_reupload() {
         let client = Arc::new(ImageClient {
             lose_wake_reply: true,
@@ -3370,7 +3372,7 @@ mod image_tests {
         assert_eq!(client.prompts.load(Ordering::Relaxed), 3);
     }
 
-    #[tokio::test]
+    #[compio::test]
     async fn image_consumed_after_lost_wake_reply_reconciles_pruned_input() {
         let client = Arc::new(ImageClient {
             lose_wake_reply: true,

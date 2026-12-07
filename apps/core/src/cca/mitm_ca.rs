@@ -5,6 +5,10 @@ use aws_lc_rs::{
     rsa::{KeyPair, KeySize},
     signature::{KeyPair as _, RSA_PKCS1_SHA256},
 };
+use compio::{
+    buf::{BufResult, IoBuf, IoBufMut},
+    io::{AsyncRead, AsyncWrite, util::Splittable},
+};
 use foreign_types::ForeignTypeRef;
 use rustls::{
     ServerConfig,
@@ -20,7 +24,6 @@ use std::{
     task::{Context, Poll},
     time::{Duration, SystemTime},
 };
-use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use x509_cert::{
     Certificate,
     attr::AttributeTypeAndValue,
@@ -361,51 +364,60 @@ async fn write_artifact(
     prefix: &str,
     contents: &str,
 ) -> Result<PathBuf, MitmError> {
-    let target = directory.join(format!("{prefix}-{}.pem", sha256_hex(contents.as_bytes())));
-    match tokio::fs::read(&target).await {
-        Ok(existing) if existing == contents.as_bytes() => return Ok(target),
-        Ok(_) => {
-            return Err(MitmError(
-                "managed MITM CA artifact exists with different contents".into(),
-            ));
-        }
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-        Err(error) => return Err(failure("managed MITM CA artifact", error)),
-    }
-    let temporary = directory.join(format!("{prefix}.tmp.{}", super::encoding::random_hex(12)));
-    let mut options = tokio::fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    options.mode(0o644);
-    let mut file = options
-        .open(&temporary)
-        .await
-        .map_err(|error| failure("managed MITM CA artifact", error))?;
-    let result = async {
-        use tokio::io::AsyncWriteExt;
-        file.write_all(contents.as_bytes()).await?;
-        file.sync_all().await?;
-        match tokio::fs::hard_link(&temporary, &target).await {
-            Ok(()) => Ok(()),
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-                if tokio::fs::read(&target).await? == contents.as_bytes() {
-                    Ok(())
-                } else {
-                    Err(io::Error::new(
-                        io::ErrorKind::AlreadyExists,
-                        "managed MITM CA artifact exists with different contents",
-                    ))
-                }
+    let directory = directory.to_path_buf();
+    let prefix = prefix.to_owned();
+    let contents = contents.to_owned();
+    crate::exec::spawn_blocking(move || {
+        use std::io::Write;
+
+        let target = directory.join(format!("{prefix}-{}.pem", sha256_hex(contents.as_bytes())));
+        match std::fs::read(&target) {
+            Ok(existing) if existing == contents.as_bytes() => return Ok(target),
+            Ok(_) => {
+                return Err(MitmError(
+                    "managed MITM CA artifact exists with different contents".into(),
+                ));
             }
-            Err(error) => Err(error),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(failure("managed MITM CA artifact", error)),
         }
-    }
-    .await;
-    drop(file);
-    let removed = tokio::fs::remove_file(&temporary).await;
-    result.map_err(|error| failure("managed MITM CA artifact", error))?;
-    removed.map_err(|error| failure("managed MITM CA temporary artifact", error))?;
-    Ok(target)
+        let temporary = directory.join(format!("{prefix}.tmp.{}", super::encoding::random_hex(12)));
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o644);
+        }
+        let mut file = options
+            .open(&temporary)
+            .map_err(|error| failure("managed MITM CA artifact", error))?;
+        let result = (|| -> io::Result<()> {
+            file.write_all(contents.as_bytes())?;
+            file.sync_all()?;
+            match std::fs::hard_link(&temporary, &target) {
+                Ok(()) => Ok(()),
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                    if std::fs::read(&target)? == contents.as_bytes() {
+                        Ok(())
+                    } else {
+                        Err(io::Error::new(
+                            io::ErrorKind::AlreadyExists,
+                            "managed MITM CA artifact exists with different contents",
+                        ))
+                    }
+                }
+                Err(error) => Err(error),
+            }
+        })();
+        drop(file);
+        let removed = std::fs::remove_file(&temporary);
+        result.map_err(|error| failure("managed MITM CA artifact", error))?;
+        removed.map_err(|error| failure("managed MITM CA temporary artifact", error))?;
+        Ok(target)
+    })
+    .await
+    .map_err(|error| failure("managed MITM CA artifact", error))?
 }
 
 impl MitmAuthority {
@@ -449,14 +461,20 @@ impl MitmAuthority {
         upstream_pem: &[String],
     ) -> Result<ChildTrustBundle, MitmError> {
         let bundle = self.child_bundle_pem(upstream_pem)?;
-        let mut builder = tokio::fs::DirBuilder::new();
-        builder.recursive(true);
-        #[cfg(unix)]
-        builder.mode(0o700);
-        builder
-            .create(directory)
-            .await
-            .map_err(|error| failure("managed MITM CA directory", error))?;
+        let dir = directory.to_path_buf();
+        crate::exec::spawn_blocking(move || {
+            let mut builder = std::fs::DirBuilder::new();
+            builder.recursive(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                builder.mode(0o700);
+            }
+            builder.create(&dir)
+        })
+        .await
+        .map_err(|error| failure("managed MITM CA directory", error))?
+        .map_err(|error| failure("managed MITM CA directory", error))?;
         let certificate_path = write_artifact(directory, "ca", &self.ca_pem).await?;
         let bundle_path = write_artifact(directory, "ca-bundle", &bundle).await?;
         Ok(ChildTrustBundle {
@@ -513,36 +531,135 @@ pub fn upstream_server_name(host: &str) -> Result<ServerName<'static>, MitmError
     ServerName::try_from(host.to_owned()).map_err(|error| failure("server name", error))
 }
 
+struct UpstreamCertVerifier {
+    store: openssl::x509::store::X509Store,
+    provider: Arc<rustls::crypto::CryptoProvider>,
+}
+
+impl std::fmt::Debug for UpstreamCertVerifier {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.debug_struct("UpstreamCertVerifier").finish()
+    }
+}
+
+impl rustls::client::danger::ServerCertVerifier for UpstreamCertVerifier {
+    fn verify_server_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        intermediates: &[CertificateDer<'_>],
+        server_name: &ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: rustls::pki_types::UnixTime,
+    ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+        let leaf = openssl::x509::X509::from_der(end_entity.as_ref()).map_err(|_| {
+            rustls::Error::InvalidCertificate(rustls::CertificateError::BadEncoding)
+        })?;
+        let mut chain = openssl::stack::Stack::new().map_err(|error| {
+            rustls::Error::InvalidCertificate(rustls::CertificateError::Other(rustls::OtherError(
+                Arc::new(failure("x509 chain", error)),
+            )))
+        })?;
+        for intermediate in intermediates {
+            let cert = openssl::x509::X509::from_der(intermediate.as_ref()).map_err(|_| {
+                rustls::Error::InvalidCertificate(rustls::CertificateError::BadEncoding)
+            })?;
+            chain.push(cert).map_err(|error| {
+                rustls::Error::InvalidCertificate(rustls::CertificateError::Other(
+                    rustls::OtherError(Arc::new(failure("x509 chain", error))),
+                ))
+            })?;
+        }
+        let mut context = openssl::x509::X509StoreContext::new().map_err(|error| {
+            rustls::Error::InvalidCertificate(rustls::CertificateError::Other(rustls::OtherError(
+                Arc::new(failure("x509 store context", error)),
+            )))
+        })?;
+        let verify_result = context
+            .init(&self.store, &leaf, &chain, |ctx| {
+                if ctx.verify_cert()? {
+                    Ok(Ok(()))
+                } else {
+                    Ok(Err(ctx.error()))
+                }
+            })
+            .map_err(|error| {
+                rustls::Error::InvalidCertificate(rustls::CertificateError::Other(
+                    rustls::OtherError(Arc::new(failure("certificate verification", error))),
+                ))
+            })?;
+        if let Err(err) = verify_result {
+            return Err(rustls::Error::InvalidCertificate(
+                rustls::CertificateError::Other(rustls::OtherError(Arc::new(failure(
+                    "certificate verification",
+                    err.error_string(),
+                )))),
+            ));
+        }
+        let host = match server_name {
+            ServerName::DnsName(name) => name.as_ref().to_owned(),
+            ServerName::IpAddress(ip) => IpAddr::from(*ip).to_string(),
+            _ => {
+                return Err(rustls::Error::InvalidCertificate(
+                    rustls::CertificateError::NotValidForName,
+                ));
+            }
+        };
+        check_server_identity(&host, &leaf).map_err(|_| {
+            rustls::Error::InvalidCertificate(rustls::CertificateError::NotValidForName)
+        })?;
+        Ok(rustls::client::danger::ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls12_signature(
+            message,
+            cert,
+            dss,
+            &self.provider.signature_verification_algorithms,
+        )
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls13_signature(
+            message,
+            cert,
+            dss,
+            &self.provider.signature_verification_algorithms,
+        )
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        self.provider
+            .signature_verification_algorithms
+            .supported_schemes()
+    }
+}
+
 #[derive(Clone)]
 pub struct UpstreamTlsConnector {
-    connector: openssl::ssl::SslConnector,
+    connector: compio_tls::TlsConnector,
+    min_version: rustls::ProtocolVersion,
+    max_version: rustls::ProtocolVersion,
 }
 
 pub fn upstream_openssl_connector(
     ordered_pem: &[String],
 ) -> Result<Arc<UpstreamTlsConnector>, MitmError> {
-    let mut builder = openssl::ssl::SslConnector::builder(openssl::ssl::SslMethod::tls_client())
-        .map_err(|error| failure("ssl connector builder", error))?;
-
-    builder
-        .set_min_proto_version(Some(openssl::ssl::SslVersion::TLS1_2))
-        .map_err(|error| failure("ssl min proto version", error))?;
-    builder
-        .set_max_proto_version(Some(openssl::ssl::SslVersion::TLS1_3))
-        .map_err(|error| failure("ssl max proto version", error))?;
-    builder
-        .set_ciphersuites(NODE_DEFAULT_TLS13_CIPHERSUITES)
-        .map_err(|error| failure("ssl ciphersuites", error))?;
-    builder
-        .set_cipher_list(NODE_DEFAULT_CIPHER_LIST)
-        .map_err(|error| failure("ssl cipher list", error))?;
-    builder.set_verify(openssl::ssl::SslVerifyMode::PEER);
-    builder
-        .set_alpn_protos(b"\x08http/1.1")
-        .map_err(|error| failure("alpn protocols", error))?;
-
     let mut store_builder = openssl::x509::store::X509StoreBuilder::new()
         .map_err(|error| failure("x509 store builder", error))?;
+    store_builder
+        .set_purpose(openssl::x509::X509PurposeId::SSL_SERVER)
+        .map_err(|error| failure("x509 store purpose", error))?;
 
     for (index, pem) in ordered_pem.iter().enumerate() {
         let der_blocks = decode_certificate_pem_blocks(pem);
@@ -562,120 +679,49 @@ pub fn upstream_openssl_connector(
     }
 
     let store = store_builder.build();
-    builder.set_cert_store(store);
+    let provider = crypto_provider();
+    let verifier = Arc::new(UpstreamCertVerifier {
+        store,
+        provider: provider.clone(),
+    });
+    let mut config = rustls::ClientConfig::builder_with_provider(provider)
+        .with_protocol_versions(&[&rustls::version::TLS12, &rustls::version::TLS13])
+        .map_err(|error| failure("tls versions", error))?
+        .dangerous()
+        .with_custom_certificate_verifier(verifier)
+        .with_no_client_auth();
+    config.alpn_protocols = vec![b"http/1.1".to_vec()];
 
     Ok(Arc::new(UpstreamTlsConnector {
-        connector: builder.build(),
+        connector: compio_tls::TlsConnector::from(Arc::new(config)),
+        min_version: rustls::ProtocolVersion::TLSv1_2,
+        max_version: rustls::ProtocolVersion::TLSv1_3,
     }))
 }
 
 impl UpstreamTlsConnector {
-    pub fn min_proto_version(&self) -> Option<openssl::ssl::SslVersion> {
-        let v = unsafe {
-            openssl_sys::SSL_CTX_get_min_proto_version(self.connector.context().as_ptr())
-        };
-        match v {
-            openssl_sys::TLS1_2_VERSION => Some(openssl::ssl::SslVersion::TLS1_2),
-            openssl_sys::TLS1_3_VERSION => Some(openssl::ssl::SslVersion::TLS1_3),
-            _ => None,
-        }
+    pub fn min_proto_version(&self) -> Option<rustls::ProtocolVersion> {
+        Some(self.min_version)
     }
 
-    pub fn max_proto_version(&self) -> Option<openssl::ssl::SslVersion> {
-        let v = unsafe {
-            openssl_sys::SSL_CTX_get_max_proto_version(self.connector.context().as_ptr())
-        };
-        match v {
-            openssl_sys::TLS1_2_VERSION => Some(openssl::ssl::SslVersion::TLS1_2),
-            openssl_sys::TLS1_3_VERSION => Some(openssl::ssl::SslVersion::TLS1_3),
-            _ => None,
-        }
+    pub fn max_proto_version(&self) -> Option<rustls::ProtocolVersion> {
+        Some(self.max_version)
     }
 
     pub async fn connect<S>(
         &self,
         host: &str,
         stream: S,
-    ) -> Result<tokio_openssl::SslStream<S>, MitmError>
+    ) -> Result<compio_tls::TlsStream<S>, MitmError>
     where
-        S: AsyncRead + AsyncWrite + Unpin,
+        S: Splittable + 'static,
+        S::ReadHalf: AsyncRead + Unpin,
+        S::WriteHalf: AsyncWrite + Unpin,
     {
-        let ssl = self
-            .connector
-            .configure()
-            .map_err(|error| failure("ssl configuration", error))?;
-        let mut ssl = ssl
-            .into_ssl(host)
-            .map_err(|error| failure("ssl creation", error))?;
-
-        let param = ssl.param_mut();
-        param.set_hostflags(openssl::x509::verify::X509CheckFlags::empty());
-        match host.parse::<IpAddr>() {
-            Ok(ip) => {
-                param
-                    .set_ip(ip)
-                    .map_err(|error| failure("verify ip param", error))?;
-            }
-            Err(_) => {
-                param
-                    .set_host(host)
-                    .map_err(|error| failure("verify host param", error))?;
-            }
-        }
-
-        if host.parse::<IpAddr>().is_err() {
-            ssl.set_hostname(host)
-                .map_err(|error| failure("sni hostname", error))?;
-        }
-
-        let identity_host = host.to_owned();
-        ssl.set_verify_callback(
-            openssl::ssl::SslVerifyMode::PEER,
-            move |verified, context| {
-                if verified {
-                    return true;
-                }
-                if context.error_depth() != 0
-                    || context.error().as_raw() != openssl_sys::X509_V_ERR_HOSTNAME_MISMATCH
-                {
-                    return false;
-                }
-                let Some(cert) = context.current_cert() else {
-                    return false;
-                };
-                if check_server_identity(&identity_host, &cert.to_owned()).is_err() {
-                    return false;
-                }
-                context.set_error(openssl::x509::X509VerifyResult::OK);
-                true
-            },
-        );
-
-        let mut stream = tokio_openssl::SslStream::new(ssl, stream)
-            .map_err(|error| failure("ssl stream", error))?;
-
-        Pin::new(&mut stream)
-            .connect()
+        self.connector
+            .connect(host, stream)
             .await
-            .map_err(|error| failure("tls handshake", error))?;
-
-        let verify_result = stream.ssl().verify_result();
-        if verify_result != openssl::x509::X509VerifyResult::OK {
-            return Err(failure(
-                "certificate verification",
-                verify_result.error_string(),
-            ));
-        }
-
-        let peer_cert = stream
-            .ssl()
-            .peer_certificate()
-            .ok_or_else(|| failure("server identity", "no peer certificate presented"))?;
-
-        check_server_identity(host, &peer_cert)
-            .map_err(|reason| failure("server identity", reason))?;
-
-        Ok(stream)
+            .map_err(|error| failure("tls handshake", error))
     }
 }
 
@@ -832,23 +878,66 @@ impl<S> PrefixedStream<S> {
         }
     }
 }
-impl<S: AsyncRead + Unpin> AsyncRead for PrefixedStream<S> {
+impl<S: AsyncRead> AsyncRead for PrefixedStream<S> {
+    async fn read<B: IoBufMut>(&mut self, mut buf: B) -> BufResult<usize, B> {
+        if self.offset < self.prefix.len() {
+            let available = &self.prefix[self.offset..];
+            let dst = buf.as_uninit();
+            let count = available.len().min(dst.len());
+            for (slot, byte) in dst.iter_mut().zip(available.iter()).take(count) {
+                slot.write(*byte);
+            }
+            unsafe { buf.advance_to(count) };
+            self.offset += count;
+            return BufResult(Ok(count), buf);
+        }
+        self.inner.read(buf).await
+    }
+}
+impl<S: AsyncWrite> AsyncWrite for PrefixedStream<S> {
+    async fn write<T: IoBuf>(&mut self, buf: T) -> BufResult<usize, T> {
+        self.inner.write(buf).await
+    }
+    async fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush().await
+    }
+    async fn shutdown(&mut self) -> io::Result<()> {
+        self.inner.shutdown().await
+    }
+}
+impl<S: Splittable> Splittable for PrefixedStream<S> {
+    type ReadHalf = PrefixedStream<S::ReadHalf>;
+    type WriteHalf = S::WriteHalf;
+
+    fn split(self) -> (Self::ReadHalf, Self::WriteHalf) {
+        let (read_half, write_half) = self.inner.split();
+        (
+            PrefixedStream {
+                prefix: self.prefix,
+                offset: self.offset,
+                inner: read_half,
+            },
+            write_half,
+        )
+    }
+}
+impl<S: futures_util::AsyncRead + Unpin> futures_util::AsyncRead for PrefixedStream<S> {
     fn poll_read(
         mut self: Pin<&mut Self>,
         context: &mut Context<'_>,
-        buffer: &mut ReadBuf<'_>,
-    ) -> Poll<io::Result<()>> {
+        buffer: &mut [u8],
+    ) -> Poll<io::Result<usize>> {
         if self.offset < self.prefix.len() {
             let available = &self.prefix[self.offset..];
-            let count = available.len().min(buffer.remaining());
-            buffer.put_slice(&available[..count]);
+            let count = available.len().min(buffer.len());
+            buffer[..count].copy_from_slice(&available[..count]);
             self.offset += count;
-            return Poll::Ready(Ok(()));
+            return Poll::Ready(Ok(count));
         }
         Pin::new(&mut self.inner).poll_read(context, buffer)
     }
 }
-impl<S: AsyncWrite + Unpin> AsyncWrite for PrefixedStream<S> {
+impl<S: futures_util::AsyncWrite + Unpin> futures_util::AsyncWrite for PrefixedStream<S> {
     fn poll_write(
         mut self: Pin<&mut Self>,
         context: &mut Context<'_>,
@@ -859,8 +948,8 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for PrefixedStream<S> {
     fn poll_flush(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<io::Result<()>> {
         Pin::new(&mut self.inner).poll_flush(context)
     }
-    fn poll_shutdown(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.inner).poll_shutdown(context)
+    fn poll_close(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_close(context)
     }
 }
 

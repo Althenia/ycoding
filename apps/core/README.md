@@ -426,7 +426,7 @@ provenance and durable user admission. Synthetic calls `Execution::prompt` for
 durable synthetic admission. Admission keeps the first same-kind input ID and
 honors `resume: false`; all host calls retain the captured parent-call policy.
 Meeting does not use this endpoint.
-See [the channel contract](../../../specs/process-extension-v5.md) for schemas,
+See [Process extensions](../../docs/repository-resources.md#process-extensions) and [`extension.proto`](../../protocol/ycoding/extension/v6/extension.proto) for schemas,
 bounds, configuration, failure categories, and lifecycle rules.
 
 From the repository root, run real-child and wire checks with:
@@ -448,7 +448,7 @@ server status and prompt snapshots remain nonblocking. Lifecycle operations
 serialize per server, and obsolete connection callbacks cannot replace live
 catalogs. Call `shutdown().await` to join owned work and finish transport cleanup.
 
-The client uses pinned `rmcp` 3.5.1, advertises `ycoding` and the supplied version,
+The client uses the in-repo MCP protocol and session implementation (`apps/core/src/resources/mcp/{protocol.rs, session.rs, http.rs, stdio.rs, transport.rs, client.rs, oauth.rs}`), advertises `ycoding` and the supplied version,
 and supplies the Location as its workspace root. Local stdio and remote
 Streamable HTTP connections first offer `2026-07-28` through `server/discover`.
 Modern connections omit initialization and carry protocol-version, client-info,
@@ -620,15 +620,14 @@ single-use token from different processes are not coordinated.
 Challenge-provided metadata URLs and scopes drive discovery. Refreshed tokens
 are replayed even when their access-token value is unchanged. Auth-gated requests
 without credentials perform discovery and registration without opening a browser
-or exchanging a code. The HTTP adapter delegates JSON/SSE/session handling to
-rmcp and uses its public `BoxedSseResponse` alias without additional dependencies.
+or exchanging a code. The HTTP adapter handles JSON, SSE, and session headers
+directly in-repo (`http.rs`, `session.rs`) over `cyper` without external MCP client dependencies.
 Refresh updates the same row, preserves an omitted refresh token, and stores a rotated one. Credential
 storage uses the existing Rust service; this module creates no separate token
 file and does not log token responses.
 
-The OAuth protocol operations use existing Reqwest, Ring, and URL dependencies.
-The `rmcp` authorization manager is not used for those operations; Core preserves
-the complete validated dynamic registration, including its client secret.
+The OAuth protocol operations use `cyper`, `ring`, and `url` directly (`oauth.rs`),
+preserving the complete validated dynamic registration, including its client secret.
 Metadata accepts opaque issuer strings and validates required fields, optional
 arrays, URLs, and booleans for OAuth/OIDC and protected-resource documents.
 Registration validates the SDK client-information/metadata fields, removes empty
@@ -2623,7 +2622,7 @@ admitted while the family is at `Limits.shells`, directly or after an approved
 review, waits first come first served for a released slot for
 `Limits.shell_wait` (default 60 s, configured as `guardrails.shell_wait_seconds`);
 `assert` returns an `Allow` admission with only a `wait`, and the wait timer
-requires a Tokio runtime. A released slot passes directly to the oldest live
+requires a `compio` runtime. A released slot passes directly to the oldest live
 waiter; dropping the wait abandons the queue position, and a slot granted to a
 dropped wait is released. Expiry fails with `Error::CapExceeded` carrying the
 running holders (`Input.holder`, the tool call ID from `LeafPolicy`) and the
@@ -2989,7 +2988,7 @@ with Bun-pinned vectors for
 UTC, America/New_York, and Asia/Bangkok. Local conversion uses Chrono and the OS
 timezone database, not a bundled IANA database. UTC date arithmetic retains the
 JavaScript time-clip boundary; local dates outside Chrono's representable calendar
-range are unavailable. The subprocess owner uses Tokio's forced termination rather
+range are unavailable. The subprocess owner uses `compio::process` forced termination rather
 than Node's SIGTERM/500ms close behavior. Runtime composition owns integration/policy
 changes and forwarding watch revisions into the event runtime.
 

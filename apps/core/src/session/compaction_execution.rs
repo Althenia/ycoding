@@ -5,6 +5,7 @@ use super::{
     runner::Clock,
     store::Service,
 };
+use futures_util::FutureExt;
 use std::{future::Future, ops::Bound, pin::Pin};
 use ycoding_schema::{
     DomainDecode, DomainEncode, JsonValue, LosslessString, parse_json, schema::NonNegativeInt,
@@ -109,9 +110,9 @@ async fn execute(
             }
         }
     };
-    let outcome = tokio::select! {
-        outcome = work => outcome,
-        error = heartbeat => Outcome::Store(error),
+    let outcome = futures_util::select! {
+        outcome = work.fuse() => outcome,
+        error = heartbeat.fuse() => Outcome::Store(error),
     };
     match outcome {
         Outcome::Ended => Ok(()),

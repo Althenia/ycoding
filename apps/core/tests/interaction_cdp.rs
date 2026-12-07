@@ -1,8 +1,11 @@
+use compio::io::{AsyncReadExt, AsyncWriteExt};
 use serde_json::{Value, json};
 use std::{sync::Arc, time::Duration};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use ycoding_core::platform::{browser::cdp::Client, interaction::isolated::Page};
-async fn request(server: &mut tokio::io::DuplexStream) -> Option<Value> {
+use ycoding_core::platform::{
+    browser::cdp::{Client, DuplexStream, duplex},
+    interaction::isolated::Page,
+};
+async fn request(server: &mut DuplexStream) -> Option<Value> {
     let mut bytes = vec![];
     loop {
         let byte = server.read_u8().await.ok()?;
@@ -13,12 +16,12 @@ async fn request(server: &mut tokio::io::DuplexStream) -> Option<Value> {
     }
     serde_json::from_slice(&bytes).ok()
 }
-#[tokio::test]
+#[compio::test]
 async fn script_and_code_commands_stay_on_the_approved_top_frame_without_focus() {
-    let (wire, mut server) = tokio::io::duplex(262144);
-    let (read, write) = tokio::io::split(wire);
+    let (wire, mut server) = duplex(262144);
+    let (read, write) = wire.into_split();
     let client = Arc::new(Client::connect(read, write, Duration::from_secs(1)));
-    let peer = tokio::spawn(async move {
+    let peer = ycoding_core::exec::spawn(async move {
         let mut navigated = false;
         let mut scripts = 0;
         let mut worlds = 0;
@@ -98,16 +101,17 @@ async fn script_and_code_commands_stay_on_the_approved_top_frame_without_focus()
                 _ => json!({}),
             };
             server
-                .write_all(format!("{}\0", json!({"id":command["id"],"result":result})).as_bytes())
+                .write_all(format!("{}\0", json!({"id":command["id"],"result":result})))
                 .await
+                .0
                 .unwrap();
             if method == "Page.navigate" {
-                server.write_all(format!("{}\0",json!({"sessionId":"approved-session","method":"Page.lifecycleEvent","params":{"name":"DOMContentLoaded","loaderId":"document"}})).as_bytes()).await.unwrap();
+                server.write_all(format!("{}\0",json!({"sessionId":"approved-session","method":"Page.lifecycleEvent","params":{"name":"DOMContentLoaded","loaderId":"document"}}))).await.0.unwrap();
             }
         }
         (scripts, worlds)
     });
-    let (_signal, signal) = tokio::sync::watch::channel(false);
+    let (_signal, signal) = see::sync::channel(false);
     let page = Page::attach(client.clone(), "https://example.test/", signal.clone())
         .await
         .unwrap();

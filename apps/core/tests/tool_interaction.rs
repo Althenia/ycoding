@@ -1,10 +1,10 @@
 include!("tool_fixture.rs");
+use see::sync as watch;
 use serde_json::{Value, json};
 use std::sync::{
     Arc,
     atomic::{AtomicU64, Ordering},
 };
-use tokio::sync::watch;
 use ycoding_core::{
     platform::{
         computer::Future,
@@ -63,7 +63,7 @@ fn interaction_advertises_computer_for_routine_macos_control() {
     assert!(schema.contains("macos"));
 }
 
-#[tokio::test]
+#[compio::test]
 async fn tool_consent_permissions_pauses_and_fences_match_the_public_contract() {
     let fixture = ToolFixture::new();
     let authority = Authority::new(Options::default());
@@ -147,7 +147,7 @@ async fn tool_consent_permissions_pauses_and_fences_match_the_public_contract() 
     authority.shutdown().await.unwrap();
     fixture.cleanup();
 }
-#[tokio::test]
+#[compio::test]
 async fn tool_rejects_unknown_operations_and_never_exposes_preview_pixels() {
     let fixture = ToolFixture::new();
     let authority = Authority::new(Options::default());

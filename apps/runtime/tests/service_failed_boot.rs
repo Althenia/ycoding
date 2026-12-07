@@ -169,7 +169,7 @@ impl FailedService {
     }
 
     async fn wait_for_failed(&mut self) {
-        tokio::time::timeout(Duration::from_secs(30), async {
+        ycoding_core::exec::timeout(Duration::from_secs(30), async {
             loop {
                 let (status, body, headers) =
                     request(&self.url, "/api/health", Some(PASSWORD), None);
@@ -180,7 +180,7 @@ impl FailedService {
                     }
                     503 => {
                         self.assert_response(503, (status, body, headers));
-                        tokio::time::sleep(Duration::from_secs(1)).await;
+                        ycoding_core::exec::sleep(Duration::from_secs(1)).await;
                     }
                     _ => panic!("expected starting503 or failed500, received {status}: {body}"),
                 }
@@ -290,6 +290,33 @@ fn request(
     )
 }
 
+fn spawn_http_server(
+    router: axum::Router,
+) -> (
+    SocketAddr,
+    futures_channel::oneshot::Sender<()>,
+    std::thread::JoinHandle<()>,
+) {
+    let std_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = std_listener.local_addr().unwrap();
+    std_listener.set_nonblocking(true).unwrap();
+    let (stop, stopped) = futures_channel::oneshot::channel::<()>();
+    let handle = std::thread::spawn(move || {
+        compio::runtime::Runtime::new()
+            .unwrap()
+            .block_on(async move {
+                let listener = compio::net::TcpListener::from_std(std_listener).unwrap();
+                cyper_axum::serve(listener, router)
+                    .with_graceful_shutdown(async move {
+                        let _ = stopped.await;
+                    })
+                    .await
+                    .unwrap();
+            });
+    });
+    (address, stop, handle)
+}
+
 fn base64(input: &[u8]) -> String {
     const ABC: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     input
@@ -310,11 +337,11 @@ fn base64(input: &[u8]) -> String {
 }
 
 async fn assert_port_released(url: &str) {
-    let listener = tokio::net::TcpListener::bind(address(url)).await.unwrap();
+    let listener = compio::net::TcpListener::bind(address(url)).await.unwrap();
     assert_eq!(listener.local_addr().unwrap(), address(url));
 }
 
-#[tokio::test]
+#[compio::test]
 async fn failed_store_boot_retains_native_owner_until_authenticated_exact_instance_stop() {
     let mut service = FailedService::start(BootFailure::Store);
     service.wait_for_failed().await;
@@ -388,7 +415,7 @@ async fn failed_store_boot_retains_native_owner_until_authenticated_exact_instan
     assert!(service.directory.0.join("invalid-store").is_dir());
 }
 
-#[tokio::test]
+#[compio::test]
 async fn an_unowned_form_checkpoint_leaves_a_failed_manageable_service() {
     let mut service = FailedService::start(BootFailure::UnownedForm);
     service.wait_for_failed().await;
@@ -414,7 +441,7 @@ async fn an_unowned_form_checkpoint_leaves_a_failed_manageable_service() {
     assert_port_released(&service.url).await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn failed_composition_registration_deletion_stops_owner_and_releases_listener() {
     for (failure, expected_cause) in [
         (
@@ -449,7 +476,7 @@ async fn failed_composition_registration_deletion_stops_owner_and_releases_liste
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn foreign_registration_replacement_retires_failed_owner_without_removing_replacement() {
     for signal in [None, Some("-TERM")] {
         if signal.is_some() && !cfg!(unix) {
@@ -476,7 +503,7 @@ async fn foreign_registration_replacement_retires_failed_owner_without_removing_
     }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn foreign_failed_health_with_wrong_epoch_cannot_claim_stale_registration() {
     use axum::{http::StatusCode, response::IntoResponse};
     use std::sync::{
@@ -485,17 +512,7 @@ async fn foreign_failed_health_with_wrong_epoch_cannot_claim_stale_registration(
     };
 
     let directory = Directory::new();
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
-    let url = format!("http://{address}");
-    configure_service(&directory, address.port());
-    let registration = directory.registration("local");
-    std::fs::create_dir_all(registration.parent().unwrap()).unwrap();
     let pid = std::process::id();
-    let original = format!(
-        r#"{{"id":"stale-registration-epoch","version":"{VERSION}","pid":{pid},"url":"{url}","password":"{PASSWORD}"}}"#
-    );
-    std::fs::write(&registration, &original).unwrap();
     let body = format!(
         r#"{{"healthy":true,"version":"{VERSION}","pid":{pid},"sourceEpoch":"foreign-live-epoch"}}"#
     );
@@ -520,15 +537,15 @@ async fn foreign_failed_health_with_wrong_epoch_cannot_claim_stale_registration(
             }
         }),
     );
-    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
-    let foreign = tokio::spawn(async move {
-        axum::serve(listener, router)
-            .with_graceful_shutdown(async move {
-                let _ = stopped.await;
-            })
-            .await
-            .unwrap();
-    });
+    let (address, stop, foreign) = spawn_http_server(router);
+    let url = format!("http://{address}");
+    configure_service(&directory, address.port());
+    let registration = directory.registration("local");
+    std::fs::create_dir_all(registration.parent().unwrap()).unwrap();
+    let original = format!(
+        r#"{{"id":"stale-registration-epoch","version":"{VERSION}","pid":{pid},"url":"{url}","password":"{PASSWORD}"}}"#
+    );
+    std::fs::write(&registration, &original).unwrap();
     let startup_error = directory.0.join("startup-error.txt");
     let mut contender_command = command(&directory, &startup_error);
     let invalid = directory.0.join("invalid-store");
@@ -542,7 +559,7 @@ async fn foreign_failed_health_with_wrong_epoch_cannot_claim_stale_registration(
     let still_bound = TcpListener::bind(address).unwrap_err().kind();
     let (foreign_status, foreign_body, _) = request(&url, "/api/health", Some(PASSWORD), None);
     stop.send(()).unwrap();
-    foreign.await.unwrap();
+    foreign.join().unwrap();
 
     assert!(
         native_authenticated,
@@ -561,7 +578,7 @@ async fn foreign_failed_health_with_wrong_epoch_cannot_claim_stale_registration(
 }
 
 #[cfg(unix)]
-#[tokio::test]
+#[compio::test]
 async fn starting_native_owner_admits_contender_while_real_catalog_read_is_gated() {
     let directory = Directory::new();
     let available = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -638,7 +655,7 @@ async fn starting_native_owner_admits_contender_while_real_catalog_read_is_gated
 }
 
 #[cfg(unix)]
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn enabled_remote_waits_for_ready_and_failed_or_stopped_boot_never_opens_it() {
     use axum::{
         Router,
@@ -661,7 +678,7 @@ async fn enabled_remote_waits_for_ready_and_failed_or_stopped_boot_never_opens_i
         let local_url = format!("http://127.0.0.1:{port}");
         let calls = Arc::new(AtomicUsize::new(0));
         let early = Arc::new(AtomicBool::new(false));
-        let socket = Arc::new(tokio::sync::Notify::new());
+        let socket = Arc::new(maitake_sync::WaitQueue::new());
         let observed_calls = calls.clone();
         let observed_early = early.clone();
         let observed_url = local_url.clone();
@@ -708,22 +725,13 @@ async fn enabled_remote_waits_for_ready_and_failed_or_stopped_boot_never_opens_i
                     if request(&url, "/api/health", Some(PASSWORD), None).0 != 200 {
                         early.store(true, Ordering::Release);
                     }
-                    socket.notify_one();
+                    socket.wake();
                     StatusCode::SERVICE_UNAVAILABLE
                 }
             }),
         );
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let relay_url = format!("http://{}", listener.local_addr().unwrap());
-        let (stop_relay, stopped_relay) = tokio::sync::oneshot::channel::<()>();
-        let relay = tokio::spawn(async move {
-            axum::serve(listener, router)
-                .with_graceful_shutdown(async move {
-                    let _ = stopped_relay.await;
-                })
-                .await
-                .unwrap();
-        });
+        let (relay_address, stop_relay, relay) = spawn_http_server(router);
+        let relay_url = format!("http://{relay_address}");
         let state = directory
             .0
             .join("state")
@@ -795,8 +803,9 @@ async fn enabled_remote_waits_for_ready_and_failed_or_stopped_boot_never_opens_i
         match outcome {
             "ready" => {
                 assert!(service.runtime.ready().starts_with("server listening on "));
-                tokio::time::timeout(Duration::from_secs(30), socket.notified())
+                ycoding_core::exec::timeout(Duration::from_secs(30), socket.wait())
                     .await
+                    .unwrap()
                     .unwrap();
                 assert!(calls.load(Ordering::Acquire) >= 2);
                 assert!(!early.load(Ordering::Acquire));
@@ -833,7 +842,7 @@ async fn enabled_remote_waits_for_ready_and_failed_or_stopped_boot_never_opens_i
             assert_eq!(calls.load(Ordering::Acquire), 0);
         }
         stop_relay.send(()).unwrap();
-        relay.await.unwrap();
+        relay.join().unwrap();
         assert_port_released(&service.url).await;
     }
 }
@@ -881,17 +890,15 @@ fn remote_connector_lock_rejects_links_and_directories_without_mutating_them() {
 }
 
 #[cfg(unix)]
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn remote_connector_has_one_owner_across_local_server_channels() {
     use axum::{Router, extract::Path, http::StatusCode, routing::post};
     use std::sync::Arc;
     use ycoding_core::remote::{Device, Enrollment};
 
     let directory = Directory::new();
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let relay_url = format!("http://{}", listener.local_addr().unwrap());
-    let (attempts, mut attempted) = tokio::sync::mpsc::unbounded_channel();
-    let released = Arc::new(tokio::sync::Notify::new());
+    let (attempts, attempted) = async_channel::unbounded();
+    let released = Arc::new(maitake_sync::WaitQueue::new());
     let release_auth = released.clone();
     let auth = post(move |Path(operation): Path<String>| {
         let attempts = attempts.clone();
@@ -900,23 +907,14 @@ async fn remote_connector_has_one_owner_across_local_server_channels() {
             if operation == "enroll" {
                 return (StatusCode::OK, r#"{"deviceID":"device-owner"}"#.to_owned());
             }
-            attempts.send(operation).unwrap();
-            released.notified().await;
+            attempts.try_send(operation).unwrap();
+            let _ = released.wait().await;
             (StatusCode::SERVICE_UNAVAILABLE, String::new())
         }
     });
-    let (stop_relay, stopped_relay) = tokio::sync::oneshot::channel::<()>();
-    let relay = tokio::spawn(async move {
-        axum::serve(
-            listener,
-            Router::new().route("/api/devices/{operation}", auth),
-        )
-        .with_graceful_shutdown(async move {
-            let _ = stopped_relay.await;
-        })
-        .await
-        .unwrap();
-    });
+    let (relay_address, stop_relay, relay) =
+        spawn_http_server(Router::new().route("/api/devices/{operation}", auth));
+    let relay_url = format!("http://{relay_address}");
     let state = directory.0.join("state/ycoding");
     Device::new(&state)
         .unwrap()
@@ -939,7 +937,7 @@ async fn remote_connector_has_one_owner_across_local_server_channels() {
     let mut local = Runtime::spawn(local, &["--stdio", "--port", "0"]);
     let local_ready = local.ready();
     assert!(local_ready.starts_with("{\"url\":"), "{local_ready}");
-    assert_eq!(attempted.recv().await.as_deref(), Some("challenge"));
+    assert_eq!(attempted.recv().await.as_deref(), Ok("challenge"));
 
     let mut dev = directory.command(VERSION, "dev");
     dev.env("YCODING_DISABLE_CHANNEL_DB", "false");
@@ -947,17 +945,17 @@ async fn remote_connector_has_one_owner_across_local_server_channels() {
     let dev_ready = dev.ready();
     assert!(dev_ready.starts_with("{\"url\":"), "{dev_ready}");
     assert!(
-        tokio::time::timeout(Duration::from_millis(300), attempted.recv())
+        ycoding_core::exec::timeout(Duration::from_millis(300), attempted.recv())
             .await
             .is_err(),
         "a second local server attempted to authenticate the same remote device"
     );
 
-    release_auth.notify_waiters();
+    release_auth.wake_all();
     dev.child.stdin.take();
     local.child.stdin.take();
     let _ = dev.wait();
     let _ = local.wait();
     let _ = stop_relay.send(());
-    relay.await.unwrap();
+    relay.join().unwrap();
 }

@@ -3,6 +3,7 @@ mod configured_failure;
 mod plugin_preparation;
 mod sweep;
 mod wiring;
+use futures_channel::oneshot;
 use std::{
     collections::BTreeMap,
     future::Future,
@@ -10,7 +11,6 @@ use std::{
     pin::Pin,
     sync::atomic::{AtomicI64, AtomicU64, Ordering},
 };
-use tokio::sync::{mpsc, oneshot};
 use ycoding_core::{
     process::guardrails::Input,
     resources::{memory::Scope, model::Error},
@@ -35,7 +35,7 @@ const MODELS: &str = r#"{"openai":{"id":"openai","name":"OpenAI","api":"http://1
 
 static FIXTURE: AtomicU64 = AtomicU64::new(0);
 
-#[tokio::test]
+#[compio::test]
 async fn harness_versions_use_the_xdg_repository_path() {
     use std::fs;
     use ycoding_core::{
@@ -161,7 +161,7 @@ async fn harness_versions_use_the_xdg_repository_path() {
     assert_eq!(unscoped.current().await.unwrap(), unscoped_version);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn repository_resource_layers_keep_configured_and_noncolliding_resources() {
     let fixture = fixture(r#"{"harness":{"enabled":false}}"#, "{}");
     let roots = &fixture.factory.options.roots;
@@ -505,7 +505,7 @@ fn fixture_with(
             client: client.clone(),
             events: feed.clone(),
             credentials,
-            executor: Arc::new(Executor::new(Executor::http_client().unwrap())),
+            executor: Arc::new(Executor::default_http()),
             git,
             publisher: Arc::new(move |event| {
                 publisher.publish(crate::services::ephemeral(&event)?);
@@ -919,7 +919,7 @@ fn configured_catalog_variant_costs_and_explicit_key_override_environment() {
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn credentials_are_shared_profiles_are_strict_and_pricing_stays_unreported_when_unknown() {
     let f = fixture("{}", "{}");
     let locations = f.locations();
@@ -1277,7 +1277,7 @@ fn rejected_documents_surface_diagnostics_and_declared_packages_load_without_exe
     assert_eq!(started(&journal).len(), 1);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn native_memory_guardrail_limits_forms_questions_and_saved_permissions_are_composed() {
     let f = fixture(
         r#"{"guardrails":{"enabled":false,"max_concurrent_shells":2,"max_concurrent_subagents":3,"max_pending_reviews":4,"shell_wait_seconds":5},"memory":{"enabled":false,"max_concept_bytes":128,"max_bundle_bytes":1024,"max_concepts":8}}"#,
@@ -1402,7 +1402,7 @@ fn custom_guardrails_deny_and_unreadable_rules_stay_fail_closed() {
     assert!(layers.iter().any(|layer| !layer.invalid_files.is_empty()));
 }
 
-#[tokio::test]
+#[compio::test]
 async fn filesystem_tools_share_location_paths_policy_and_synthetic_instruction_history() {
     let f = fixture("{}", "{}");
     let locations = f.locations();
@@ -1543,7 +1543,7 @@ async fn filesystem_tools_share_location_paths_policy_and_synthetic_instruction_
     assert!(memory.error.is_none());
 }
 
-#[tokio::test]
+#[compio::test]
 async fn configured_tool_output_limits_use_managed_location_output_storage() {
     let f = fixture(r#"{"tool_output":{"max_bytes":128,"max_lines":10}}"#, "{}");
     std::fs::write(
@@ -1576,7 +1576,7 @@ async fn configured_tool_output_limits_use_managed_location_output_storage() {
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn configured_tool_denials_prevent_filesystem_and_network_effects() {
     let f = fixture(
         "{}",
@@ -1613,7 +1613,7 @@ async fn configured_tool_denials_prevent_filesystem_and_network_effects() {
     assert!(!f.directory().join("must-not-exist").exists());
 }
 
-#[tokio::test]
+#[compio::test]
 async fn snapshot_configuration_controls_real_git_capture() {
     let f = fixture("{}", r#"{"snapshots":false}"#);
     f.factory
@@ -1748,7 +1748,8 @@ fn helper_model_priority_keeps_explicit_unavailable_selections_closed() {
     }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[cfg(unix)]
+#[compio::test]
 async fn unclaimed_model_packages_fail_without_launching_the_frontend() {
     use std::os::unix::fs::PermissionsExt;
 
@@ -1793,10 +1794,7 @@ async fn unclaimed_model_packages_fail_without_launching_the_frontend() {
 
 #[test]
 fn bootstrap_rejects_invalid_roots_and_unavailable_catalog_without_installing_execution() {
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap();
+    let runtime = compio::runtime::Runtime::new().unwrap();
     let f = fixture("{}", "{}");
     let joined = owner::ProductionOwner::scope(&runtime, |owner| {
         runtime.block_on(async {
@@ -1862,7 +1860,7 @@ fn bootstrap_rejects_invalid_roots_and_unavailable_catalog_without_installing_ex
     joined.cleanup.result().unwrap();
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn requested_location_quota_publishes_while_a_usage_report_is_held() {
     use ycoding_core::ycoding_store::{Error as StoreError, analytics::Query};
 
@@ -1870,12 +1868,12 @@ async fn requested_location_quota_publishes_while_a_usage_report_is_held() {
     let locations = f.locations();
     let services = f.services(&locations);
     let globals = &f.factory.globals;
-    let handle = tokio::time::timeout(Duration::from_secs(15), async {
+    let handle = ycoding_core::exec::timeout(Duration::from_secs(15), async {
         loop {
             if let Ok(handle) = f.store.analytics() {
                 break handle;
             }
-            tokio::time::sleep(Duration::from_millis(10)).await;
+            ycoding_core::exec::sleep(Duration::from_millis(10)).await;
         }
     })
     .await
@@ -1887,12 +1885,12 @@ async fn requested_location_quota_publishes_while_a_usage_report_is_held() {
             max_rows: 1,
         }])
         .unwrap();
-    let accounting = tokio::time::timeout(Duration::from_secs(15), async {
+    let accounting = ycoding_core::exec::timeout(Duration::from_secs(15), async {
         loop {
             if let Some(value) = globals.usage_views.read_prepared(&[]).unwrap() {
                 break value;
             }
-            tokio::time::sleep(Duration::from_millis(10)).await;
+            ycoding_core::exec::sleep(Duration::from_millis(10)).await;
         }
     })
     .await
@@ -1910,7 +1908,7 @@ async fn requested_location_quota_publishes_while_a_usage_report_is_held() {
             .unwrap()
             .is_none()
     );
-    tokio::time::timeout(Duration::from_secs(15), entered)
+    ycoding_core::exec::timeout(Duration::from_secs(15), entered)
         .await
         .expect("report producer must start")
         .unwrap();
@@ -1919,7 +1917,7 @@ async fn requested_location_quota_publishes_while_a_usage_report_is_held() {
         workspace_id: services.info.workspace_id.clone(),
     };
     let generation = services.production.as_ref().unwrap().generation;
-    let prepared = tokio::time::timeout(Duration::from_secs(3), async {
+    let prepared = ycoding_core::exec::timeout(Duration::from_secs(3), async {
         loop {
             if let Some(quota) = globals
                 .claude
@@ -1929,7 +1927,7 @@ async fn requested_location_quota_publishes_while_a_usage_report_is_held() {
             {
                 break quota;
             }
-            tokio::time::sleep(Duration::from_millis(10)).await;
+            ycoding_core::exec::sleep(Duration::from_millis(10)).await;
         }
     })
     .await;
@@ -1944,7 +1942,7 @@ async fn requested_location_quota_publishes_while_a_usage_report_is_held() {
     globals.composition.close().unwrap();
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn analytics_outage_does_not_block_startup_admission_or_canonical_reads() {
     let root = std::env::temp_dir().join(format!(
         "composition-analytics-{}-{}",
@@ -2258,7 +2256,7 @@ async fn analytics_outage_does_not_block_startup_admission_or_canonical_reads() 
         client: client.clone(),
         events: feed,
         credentials: credentials.clone(),
-        executor: Arc::new(Executor::new(Executor::http_client().unwrap())),
+        executor: Arc::new(Executor::default_http()),
         git: Arc::new(git::Service::new(16 * 1024 * 1024)),
         publisher: Arc::new(move |event| {
             publisher.publish(crate::services::ephemeral(&event)?);
@@ -2341,7 +2339,7 @@ struct Sleep {
 }
 struct Clock {
     now: AtomicI64,
-    sleeps: mpsc::UnboundedSender<Sleep>,
+    sleeps: async_channel::Sender<Sleep>,
 }
 impl runner::Clock for Clock {
     fn now(&self) -> i64 {
@@ -2350,7 +2348,7 @@ impl runner::Clock for Clock {
     fn sleep(&self, milliseconds: u64) -> Pin<Box<dyn Future<Output = ()> + Send>> {
         let (release, wait) = oneshot::channel();
         self.sleeps
-            .send(Sleep {
+            .try_send(Sleep {
                 milliseconds,
                 release,
             })
@@ -2360,9 +2358,9 @@ impl runner::Clock for Clock {
         })
     }
 }
-async fn hourly(receiver: &mut mpsc::UnboundedReceiver<Sleep>, held: &mut Vec<Sleep>) -> Sleep {
+async fn hourly(receiver: &async_channel::Receiver<Sleep>, held: &mut Vec<Sleep>) -> Sleep {
     loop {
-        let sleep = tokio::time::timeout(Duration::from_secs(10), receiver.recv())
+        let sleep = ycoding_core::exec::timeout(Duration::from_secs(10), receiver.recv())
             .await
             .unwrap()
             .unwrap();
@@ -2374,7 +2372,7 @@ async fn hourly(receiver: &mut mpsc::UnboundedReceiver<Sleep>, held: &mut Vec<Sl
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn retention_runs_at_boot_waits_an_hour_after_settlement_reloads_global_and_respects_active_families()
  {
     let f = fixture(
@@ -2421,7 +2419,7 @@ async fn retention_runs_at_boot_waits_an_hour_after_settlement_reloads_global_an
         .unwrap()
         .await
         .unwrap();
-    let (sleeps, mut receiver) = mpsc::unbounded_channel();
+    let (sleeps, receiver) = async_channel::unbounded();
     let clock = Arc::new(Clock {
         now: AtomicI64::new(now),
         sleeps,
@@ -2437,7 +2435,7 @@ async fn retention_runs_at_boot_waits_an_hour_after_settlement_reloads_global_an
         Arc::new(move || runtime_active.lock().unwrap().clone()),
     );
     let mut held = Vec::new();
-    let first = hourly(&mut receiver, &mut held).await;
+    let first = hourly(&receiver, &mut held).await;
     assert!(
         f.sessions()
             .get(&session::Id::new("ses_idle").unwrap())
@@ -2467,7 +2465,7 @@ async fn retention_runs_at_boot_waits_an_hour_after_settlement_reloads_global_an
     );
     clock.now.store(now + 3_600_000, Ordering::SeqCst);
     first.release.send(()).unwrap();
-    let second = hourly(&mut receiver, &mut held).await;
+    let second = hourly(&receiver, &mut held).await;
     assert!(
         f.sessions()
             .get(&session::Id::new("ses_active").unwrap())
@@ -2542,7 +2540,7 @@ fn retention_settings_fail_startup_when_the_first_load_fails() {
     ));
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn telemetry_housekeeping_prunes_expired_latency_samples_at_start_and_joins_on_stop() {
     use ycoding_core::{
         ycoding_schema::telemetry,
@@ -2581,9 +2579,9 @@ async fn telemetry_housekeeping_prunes_expired_latency_samples_at_start_and_join
     )
     .unwrap();
     Arc::get_mut(&mut f.factory).unwrap().globals = globals.clone();
-    tokio::time::timeout(Duration::from_secs(60), async {
+    ycoding_core::exec::timeout(Duration::from_secs(60), async {
         while client.analytics().is_err() {
-            tokio::time::sleep(Duration::from_millis(50)).await;
+            ycoding_core::exec::sleep(Duration::from_millis(50)).await;
         }
     })
     .await
@@ -2653,7 +2651,7 @@ async fn telemetry_housekeeping_prunes_expired_latency_samples_at_start_and_join
     assert_eq!(remaining(), vec![2]);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn cleanup_startup_on_a_closed_canonical_store_fails_and_installs_no_owner() {
     let f = fixture("{}", "{}");
     let factory = f.factory.clone();
@@ -2666,7 +2664,7 @@ async fn cleanup_startup_on_a_closed_canonical_store_fails_and_installs_no_owner
     assert!(maintenance.cleanups.lock().unwrap().is_none());
 }
 
-#[tokio::test]
+#[compio::test]
 async fn telemetry_housekeeping_initial_prune_failure_fails_startup_without_a_task() {
     let f = fixture("{}", "{}");
     let factory = f.factory.clone();
@@ -2682,7 +2680,7 @@ async fn telemetry_housekeeping_initial_prune_failure_fails_startup_without_a_ta
     assert!(maintenance.telemetry.lock().unwrap().is_none());
 }
 
-#[tokio::test]
+#[compio::test]
 async fn retention_configuration_failure_preserves_data_and_recovers_on_the_next_hour() {
     let mut f = fixture(r#"{"session_retention":{"days":2}}"#, "{}");
     let source = f.roots.config.join("extra.json");
@@ -2701,7 +2699,7 @@ async fn retention_configuration_failure_preserves_data_and_recovers_on_the_next
         .unwrap();
     std::fs::rename(&source, source.with_extension("saved")).unwrap();
     std::fs::create_dir(&source).unwrap();
-    let (sleeps, mut receiver) = mpsc::unbounded_channel();
+    let (sleeps, receiver) = async_channel::unbounded();
     let clock = Arc::new(Clock {
         now: AtomicI64::new(now),
         sleeps,
@@ -2715,7 +2713,7 @@ async fn retention_configuration_failure_preserves_data_and_recovers_on_the_next
         Arc::new(Vec::new),
     );
     let mut held = Vec::new();
-    let first = hourly(&mut receiver, &mut held).await;
+    let first = hourly(&receiver, &mut held).await;
     assert!(
         f.sessions()
             .get(&session::Id::new("ses_idle").unwrap())
@@ -2725,7 +2723,7 @@ async fn retention_configuration_failure_preserves_data_and_recovers_on_the_next
     std::fs::rename(&source, source.with_extension("unreadable")).unwrap();
     std::fs::rename(source.with_extension("saved"), &source).unwrap();
     first.release.send(()).unwrap();
-    let _second = hourly(&mut receiver, &mut held).await;
+    let _second = hourly(&receiver, &mut held).await;
     assert!(
         f.sessions()
             .get(&session::Id::new("ses_idle").unwrap())
@@ -2962,7 +2960,7 @@ fn configured_mcp_tools_register_through_the_location_watcher() {
     let _ = std::fs::remove_file(state.with_extension("log"));
 }
 
-#[tokio::test]
+#[compio::test]
 async fn durable_session_deletion_releases_the_shared_browser_admission() {
     let f = fixture("{}", "{}");
     let id = ycoding_core::ycoding_schema::session_id::SessionId::new("ses_one").unwrap();
@@ -2975,9 +2973,9 @@ async fn durable_session_deletion_releases_the_shared_browser_admission() {
         .remove(&session::Id::new("ses_one").unwrap())
         .await
         .unwrap();
-    tokio::time::timeout(Duration::from_secs(5), async {
+    ycoding_core::exec::timeout(Duration::from_secs(5), async {
         while f.factory.globals.admission.current("ses_one").is_some() {
-            tokio::task::yield_now().await;
+            ycoding_core::exec::yield_now().await;
         }
     })
     .await
@@ -2987,16 +2985,16 @@ async fn durable_session_deletion_releases_the_shared_browser_admission() {
 
 type NativeCall = (
     ycoding_core::platform::computer::types::Request,
-    tokio::sync::watch::Receiver<bool>,
+    see::sync::Receiver<bool>,
     oneshot::Sender<ycoding_core::platform::computer::types::Success>,
 );
 
-struct NativeBoundary(mpsc::UnboundedSender<NativeCall>);
+struct NativeBoundary(async_channel::Sender<NativeCall>);
 impl ycoding_core::platform::computer::service::Invoke for NativeBoundary {
     fn invoke<'a>(
         &'a self,
         request: ycoding_core::platform::computer::types::Request,
-        signal: tokio::sync::watch::Receiver<bool>,
+        signal: see::sync::Receiver<bool>,
     ) -> ycoding_core::platform::computer::Future<
         'a,
         Result<
@@ -3006,13 +3004,13 @@ impl ycoding_core::platform::computer::service::Invoke for NativeBoundary {
     > {
         Box::pin(async move {
             let (send, receive) = oneshot::channel();
-            self.0.send((request, signal, send)).unwrap();
+            self.0.try_send((request, signal, send)).unwrap();
             Ok(receive.await.unwrap())
         })
     }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn ownership_end_cancels_held_generation_requests_and_native_work_without_late_effects() {
     use ycoding_core::platform::computer::{
         service::Coordinator,
@@ -3024,7 +3022,7 @@ async fn ownership_end_cancels_held_generation_requests_and_native_work_without_
             r#"{"guardrails":{"decide_reviews":false}}"#,
             r#"{"agents":{"god":{"permissions":[{"action":"pending","resource":"*","effect":"ask"}]},"other":{"description":"Other agent"}}}"#,
         );
-        let (native, mut calls) = mpsc::unbounded_channel();
+        let (native, calls) = async_channel::unbounded();
         let feed = f.feed.clone();
         Arc::get_mut(&mut Arc::get_mut(&mut f.factory).unwrap().globals)
             .unwrap()
@@ -3089,12 +3087,12 @@ async fn ownership_end_cancels_held_generation_requests_and_native_work_without_
             target.clone(),
         )
         .unwrap();
-        let executing = tokio::spawn({
+        let executing = ycoding_core::exec::spawn({
             let computer = computer.clone();
             async move { computer.execute(native_request).await }
         });
         let (native_request, mut cancelled, late) =
-            tokio::time::timeout(Duration::from_secs(5), calls.recv())
+            ycoding_core::exec::timeout(Duration::from_secs(5), calls.recv())
                 .await
                 .unwrap()
                 .unwrap();
@@ -3156,13 +3154,14 @@ async fn ownership_end_cancels_held_generation_requests_and_native_work_without_
             }
             _ => unreachable!(),
         }
-        tokio::time::timeout(
+        let waited = ycoding_core::exec::timeout(
             Duration::from_secs(5),
             cancelled.wait_for(|cancelled| *cancelled),
         )
         .await
         .unwrap()
-        .unwrap();
+        .is_ok();
+        assert!(waited || *cancelled.borrow_and_update());
         if cause == "archive" {
             assert!(
                 f.sessions()
@@ -3200,7 +3199,7 @@ async fn ownership_end_cancels_held_generation_requests_and_native_work_without_
             locations.release_controls(&id).await.unwrap();
         }
         assert!(
-            tokio::time::timeout(Duration::from_secs(5), permission)
+            ycoding_core::exec::timeout(Duration::from_secs(5), permission)
                 .await
                 .expect(cause)
                 .unwrap()
@@ -3208,7 +3207,7 @@ async fn ownership_end_cancels_held_generation_requests_and_native_work_without_
             "{cause}"
         );
         assert!(
-            tokio::time::timeout(Duration::from_secs(5), answer)
+            ycoding_core::exec::timeout(Duration::from_secs(5), answer)
                 .await
                 .unwrap()
                 .unwrap()
@@ -3216,7 +3215,7 @@ async fn ownership_end_cancels_held_generation_requests_and_native_work_without_
             "{cause}"
         );
         assert_eq!(
-            tokio::time::timeout(Duration::from_secs(5), formed)
+            ycoding_core::exec::timeout(Duration::from_secs(5), formed)
                 .await
                 .unwrap()
                 .unwrap(),
@@ -3224,7 +3223,7 @@ async fn ownership_end_cancels_held_generation_requests_and_native_work_without_
             "{cause}"
         );
         assert!(
-            tokio::time::timeout(Duration::from_secs(5), reviewed)
+            ycoding_core::exec::timeout(Duration::from_secs(5), reviewed)
                 .await
                 .unwrap()
                 .unwrap()
@@ -3289,7 +3288,7 @@ async fn ownership_end_cancels_held_generation_requests_and_native_work_without_
             executing.await.unwrap().is_err(),
             "a cancelled native success cannot revive the claim"
         );
-        let other = tokio::spawn({
+        let other = ycoding_core::exec::spawn({
             let computer = computer.clone();
             async move { computer.execute(other).await }
         });
@@ -3307,15 +3306,15 @@ async fn ownership_end_cancels_held_generation_requests_and_native_work_without_
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn control_lifecycle_keeps_processing_after_release_failure_and_reports_it_on_close() {
     let f = fixture("{}", "{}");
-    let (send, mut received) = mpsc::unbounded_channel();
+    let (send, received) = async_channel::unbounded();
     let owner = controls::Owner::start(
         f.feed.clone(),
         Arc::new(|_| {}),
         Arc::new(move |session, lifecycle| {
-            send.send((session, lifecycle)).unwrap();
+            send.try_send((session, lifecycle)).unwrap();
             Box::pin(async move {
                 if matches!(
                     lifecycle,
@@ -3356,10 +3355,11 @@ async fn control_lifecycle_keeps_processing_after_release_failure_and_reports_it
         .await
         .unwrap();
     for kind in ["Moved", "Archived", "Deleted"] {
-        let (session, lifecycle) = tokio::time::timeout(Duration::from_secs(5), received.recv())
-            .await
-            .unwrap()
-            .unwrap();
+        let (session, lifecycle) =
+            ycoding_core::exec::timeout(Duration::from_secs(5), received.recv())
+                .await
+                .unwrap()
+                .unwrap();
         assert_eq!(session.as_lossless().as_str(), Some("ses_one"));
         assert_eq!(format!("{lifecycle:?}"), kind);
     }
@@ -3377,7 +3377,7 @@ fn description(services: &LocationServices) -> Option<String> {
         .and_then(|description| description.to_utf8().ok())
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn legacy_plugin_edits_do_not_wake_the_location_configuration_watcher() {
     let f = fixture("{}", "{}");
     let project_config = f.directory().join(".ycoding");
@@ -3394,7 +3394,7 @@ async fn legacy_plugin_edits_do_not_wake_the_location_configuration_watcher() {
     let locations = f.locations();
     let held = f.services(&locations);
     let generation = held.production.as_ref().unwrap().generation;
-    let notify = Arc::new(tokio::sync::Notify::new());
+    let notify = Arc::new(maitake_sync::WaitQueue::new());
     let changed = f
         .feed
         .subscribe_types(
@@ -3402,14 +3402,14 @@ async fn legacy_plugin_edits_do_not_wake_the_location_configuration_watcher() {
             &["config.updated"],
             {
                 let notify = notify.clone();
-                move || notify.notify_one()
+                move || notify.wake()
             },
         )
         .unwrap();
     for path in legacy {
         std::fs::write(path, "throw new Error('retired plugin')\n").unwrap();
     }
-    let unexpected = tokio::time::timeout(Duration::from_secs(2), notify.notified()).await;
+    let unexpected = ycoding_core::exec::timeout(Duration::from_secs(2), notify.wait()).await;
     assert!(
         unexpected.is_err(),
         "legacy files triggered a configuration rebuild"
@@ -3429,8 +3429,9 @@ async fn legacy_plugin_edits_do_not_wake_the_location_configuration_watcher() {
         r#"{"agents":{"god":{"description":"native configuration"}}}"#,
     )
     .unwrap();
-    tokio::time::timeout(Duration::from_secs(10), notify.notified())
+    ycoding_core::exec::timeout(Duration::from_secs(10), notify.wait())
         .await
+        .unwrap()
         .unwrap();
     assert!(changed.next().unwrap().is_some());
     let current = f.services(&locations);
@@ -3460,10 +3461,10 @@ fn next_generation(f: &Fixture, locations: &Locations, after: u64) -> Arc<Locati
     }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn durable_and_explicit_control_releases_share_one_serial_owner_and_flush_boundary() {
     let f = fixture("{}", "{}");
-    let (entered, mut calls) = mpsc::unbounded_channel();
+    let (entered, calls) = async_channel::unbounded();
     let (resume, blocked) = oneshot::channel();
     let blocked = Arc::new(Mutex::new(Some(blocked)));
     let owner = Arc::new(
@@ -3474,7 +3475,7 @@ async fn durable_and_explicit_control_releases_share_one_serial_owner_and_flush_
                 let entered = entered.clone();
                 let blocked = blocked.lock().unwrap().take();
                 Box::pin(async move {
-                    entered.send(session).unwrap();
+                    entered.try_send(session).unwrap();
                     if let Some(blocked) = blocked {
                         blocked.await.unwrap();
                     }
@@ -3490,12 +3491,12 @@ async fn durable_and_explicit_control_releases_share_one_serial_owner_and_flush_
         .await
         .unwrap();
     assert_eq!(
-        tokio::time::timeout(Duration::from_secs(5), calls.recv())
+        ycoding_core::exec::timeout(Duration::from_secs(5), calls.recv())
             .await
             .unwrap(),
-        Some(id.clone())
+        Ok(id.clone())
     );
-    let second = tokio::spawn({
+    let second = ycoding_core::exec::spawn({
         let owner = owner.clone();
         let id = id.clone();
         async move {
@@ -3556,7 +3557,7 @@ fn configuration_changes_replace_the_location_generation_and_failures_keep_the_c
     locations.close().unwrap();
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn reload_preserves_location_process_and_ticket_owners() {
     let f = fixture("{}", "{}");
     let locations = f.locations();
@@ -3577,7 +3578,7 @@ async fn reload_preserves_location_process_and_ticket_owners() {
         )
         .unwrap();
     attachment.activate();
-    tokio::time::timeout(Duration::from_secs(5), async {
+    ycoding_core::exec::timeout(Duration::from_secs(5), async {
         let mut text = String::from_utf8_lossy(&attachment.replay.data).into_owned();
         while !text.contains("READY") {
             let ycoding_core::platform::pty::Delivery::Chunk(chunk) =
@@ -3674,7 +3675,7 @@ async fn reload_preserves_location_process_and_ticket_owners() {
         )
         .await
         .unwrap();
-    tokio::time::timeout(Duration::from_secs(5), async {
+    ycoding_core::exec::timeout(Duration::from_secs(5), async {
         let mut text = String::new();
         while !text.contains("PTY:after-reload") {
             let ycoding_core::platform::pty::Delivery::Chunk(chunk) =
@@ -3719,7 +3720,7 @@ fn auto_answer_question(id: &str) -> question::Request {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn only_the_answers_category_answers_questions() {
     let f = fixture("{}", "{}");
     autonomy::Service::new(f.store.client())
@@ -3765,7 +3766,7 @@ async fn only_the_answers_category_answers_questions() {
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn guardrail_settings_compose_with_released_defaults() {
     let defaults = fixture("{}", "{}");
     let directory: LosslessString = defaults.directory().to_str().unwrap().into();
@@ -3792,7 +3793,7 @@ fn fake_keep_awake() -> ycoding_core::platform::keep_awake::Service {
     )
 }
 
-#[tokio::test]
+#[compio::test]
 async fn startup_restores_keep_awake_holds_for_sleeping_roots_before_serving() {
     let awake_fixture = fixture("{}", "{}");
     let client = awake_fixture.store.client();
@@ -3826,7 +3827,7 @@ async fn startup_restores_keep_awake_holds_for_sleeping_roots_before_serving() {
     awake.close().await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn fixture_composition_registers_the_project_tool_and_fails_closed_until_the_runtime_is_bound()
  {
     let f = fixture("{}", "{}");
@@ -3856,10 +3857,7 @@ async fn fixture_composition_registers_the_project_tool_and_fails_closed_until_t
 
 #[test]
 fn startup_preserves_project_member_whose_location_is_missing() {
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap();
+    let runtime = compio::runtime::Runtime::new().unwrap();
     let f = fixture("{}", "{}");
     let directory = f.factory.options.directory.join("removed-worktree");
     assert!(!directory.exists());
@@ -3925,7 +3923,7 @@ fn startup_preserves_project_member_whose_location_is_missing() {
     result.cleanup.result().unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn repro_location_compose_with_removed_guardrail_and_provider_keys() {
     let config = r#"{
         "default_agent": "God",

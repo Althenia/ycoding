@@ -119,6 +119,9 @@ const USAGE_VIEWS: &[&str] = &[
     "consumer_cursor",
     "workspace_view",
     "workspace_view_source",
+    "external_invocation",
+    "session_admission_receipt",
+    "session_attachment_retirement",
 ];
 
 pub fn predecessor_tables(target: &[TableDeclaration]) -> Vec<TableDeclaration> {

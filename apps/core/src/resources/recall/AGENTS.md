@@ -32,7 +32,7 @@ Not here: eligibility, permissions, budgets, injection and receipts (`apps/core/
 - The model is `BAAI/bge-small-en-v1.5` at the revision pinned in `provision.rs`, 384 dimensions, loaded offline. Only the explicit install path downloads it, and every file is checked against its pinned size and SHA-256 before the `.verified` marker is written. Never add a code path that fetches a model during recall.
 - Missing or unloaded embeddings degrade to lexical results and report `Semantic::Unavailable`; they are never an error for the caller.
 - Results are deterministic: ties break by canonical ID, and an inactive document ranks after active ones.
-- Dependencies: `tantivy`, `fastembed`, `icu_*`, `ring`, `reqwest` (provisioning only). No import of `crate::session`, `crate::tools` or `ycoding-store`.
+- Dependencies: `tantivy`, `fastembed`, `icu_*`, `ring`, `cyper` (provisioning only). No import of `crate::session`, `crate::tools` or `ycoding-store`.
 - On macOS, `apps/core/build.rs` links `clang_rt.osx` so the ONNX runtime links; do not remove it ([Cue & Recall § Build requirement](../../../../../docs/cue-retrieval.md#build-requirement-on-macos)).
 
 ## Changing it

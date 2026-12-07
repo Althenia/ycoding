@@ -559,7 +559,7 @@ pub(crate) async fn backend(
             .await
             .map(|(_, rules)| rules)
     };
-    let (keep_awake, telemetry, saved_permissions) = tokio::join!(
+    let (keep_awake, telemetry, saved_permissions) = futures_util::join!(
         workspace.read(&lease, "keepAwake.get", machine(), json!({})),
         workspace.read(&lease, "telemetry.consent.get", machine(), json!({})),
         permissions
@@ -568,7 +568,7 @@ pub(crate) async fn backend(
     let telemetry = telemetry.and_then(|reply| consent(field(&reply, "data")?));
     let samples = if matches!(telemetry, Ok(Some(true))) {
         read(
-            tokio::time::timeout(
+            crate::runtime::timeout(
                 TELEMETRY_READ_TIMEOUT,
                 workspace.read(
                     &lease,

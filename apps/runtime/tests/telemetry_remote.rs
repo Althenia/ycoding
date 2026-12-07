@@ -7,7 +7,7 @@ use telemetry_support::{batch, consent, query};
 use ycoding_protocol::v5;
 use ycoding_runtime::{LocalAuth, standard};
 
-#[tokio::test]
+#[compio::test]
 async fn bridged_keep_awake_get_and_disable_preserve_the_local_status_body() {
     use ycoding_runtime::{
         Environment, Settled, Subscriptions,
@@ -92,7 +92,7 @@ async fn bridged_keep_awake_get_and_disable_preserve_the_local_status_body() {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn remote_client_append_requires_consent_and_preserves_bounded_web_samples() {
     use ycoding_runtime::{
         Environment, Settled, Subscriptions,

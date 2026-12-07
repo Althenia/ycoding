@@ -19,6 +19,7 @@ Not here: the inbound MCP endpoint and Task MCP (`apps/runtime`, [Task MCP](../.
 | `configuration.rs` | Decode `mcp.servers` entries and timeouts into `Definitions` |
 | `service.rs` | `Service`, slots, status, catalog refresh, event publication |
 | `client.rs` | `Connection`, `SUPPORTED_VERSIONS`, `MODERN_VERSION`, tool results, elicitation hooks |
+| `protocol.rs`, `session.rs` | In-repo JSON-RPC 2.0 and MCP wire types, client session, request correlation, and subscription streams |
 | `transport.rs`, `http.rs`, `stdio.rs` | Version negotiation; Streamable HTTP with bearer refresh; child-process stdio |
 | `oauth.rs`, `callback.rs`, `validation.rs` | OAuth flow and token storage; the loopback listener; redirect and URL validation |
 | `output_schema.rs` | Tool output validation with a bounded regular-expression budget |
@@ -36,7 +37,7 @@ Not here: the inbound MCP endpoint and Task MCP (`apps/runtime`, [Task MCP](../.
 - Output-schema validation is replaced atomically on each successful catalog read; calls in flight keep the validator they captured.
 - Child processes go through `crate::platform::process` and must be owned and stopped with their `Connection`. Errors, events and logs carry no tokens, headers or environment values; app payloads are redacted with `crate::process::guardrails::redact_value` in `app.rs`.
 - Server instructions are untrusted text: each server's text is capped at `MAX_SERVER_BYTES`, ordering is deterministic, and it is rendered through `instructions.rs` only.
-- Dependencies: `rmcp`, `reqwest`, `../credential`, `../auth::{integration,page}`, `../config`, `crate::event_feed`, `crate::platform::process`.
+- Dependencies: `cyper`, `../credential`, `../auth::{integration,page}`, `../config`, `crate::event_feed`, `crate::platform::process`.
 
 ## Changing it
 

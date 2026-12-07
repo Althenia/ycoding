@@ -7,6 +7,7 @@ use crate::{
         registry::Failure,
     },
 };
+use futures_util::FutureExt;
 use ycoding_schema::{JsonObject, LosslessString, agent, permission, session};
 
 pub struct DirectLeaf {
@@ -148,9 +149,9 @@ impl LeafPolicy {
             escalation: None,
             coordination_escalation: None,
         };
-        let result = tokio::select! {
-            result = self.permissions.assert_with_review(request, Some(identity.agent.clone()), consume_review) => Ok(result),
-            _ = identity.cancellation.cancelled() => Err(Failure::Cancelled),
+        let result = futures_util::select! {
+            result = self.permissions.assert_with_review(request, Some(identity.agent.clone()), consume_review).fuse() => Ok(result),
+            _ = identity.cancellation.cancelled().fuse() => Err(Failure::Cancelled),
         }?;
         if let Some(current) = identity.current
             && current().await.is_err()
@@ -243,9 +244,9 @@ impl LeafPolicy {
             Err(error) => return Ok(Err(error)),
         };
         if let Some(wait) = admission.wait {
-            let result = tokio::select! {
-                result = wait => result.map_err(|_| Failure::Cancelled),
-                _ = identity.cancellation.cancelled() => Err(Failure::Cancelled),
+            let result = futures_util::select! {
+                result = wait.fuse() => result.map_err(|_| Failure::Cancelled),
+                _ = identity.cancellation.cancelled().fuse() => Err(Failure::Cancelled),
             }?;
             if let Some(current) = identity.current
                 && current().await.is_err()

@@ -6,6 +6,7 @@ use crate::{
         registry::{Failure, Tool, ToolFuture},
     },
 };
+use futures_util::FutureExt;
 use std::{
     collections::HashSet,
     fs,
@@ -271,10 +272,9 @@ impl Search {
         pattern: &str,
         search: impl Future<Output = io::Result<T>>,
     ) -> Result<T, Failure> {
-        tokio::select! {
-            biased;
-            () = context.cancellation.cancelled() => Err(Failure::Cancelled),
-            result = search => result.map_err(|error| self.failure(pattern, Failure::message(error.to_string()))),
+        futures_util::select_biased! {
+            () = context.cancellation.cancelled().fuse() => Err(Failure::Cancelled),
+            result = search.fuse() => result.map_err(|error| self.failure(pattern, Failure::message(error.to_string()))),
         }
     }
 

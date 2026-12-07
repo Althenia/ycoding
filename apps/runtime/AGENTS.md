@@ -15,10 +15,10 @@ It does not own Session behavior, tools, permissions, guardrails, recall or pers
 
 | Path | Responsibility |
 | --- | --- |
-| `src/launch.rs`, `src/bin/ycoding-runtime.rs` | Flags, channel and store selection, registration, signals, shutdown order |
+| `src/launch.rs`, `src/bin/ycoding-runtime.rs` | Flags, channel and store selection, `compio` runtime and `CorePool` startup, registration, signals, shutdown order |
 | `src/bin/ycoding-chrome-host.rs` | The Chrome Native Messaging host: answers `service.address` from `chrome-service.json` and nothing else |
-| `src/production.rs`, `src/production/` | Production composition: startup reconciliation, owner scopes, global services, tools |
-| `src/server.rs` | Router, health, WebSocket upgrade, WebTransport accept, stop |
+| `src/production.rs`, `src/production/` | Production composition: startup reconciliation, owner scopes, global services, tools, and `view_consumers.rs` (CQRS `workspace_view` and `usage_cells` consumers plus `usage_fact` retirement) |
+| `src/server.rs` | `cyper-axum` router serving `axum` routes, health, WebSocket upgrade, WebTransport accept, stop |
 | `src/connection.rs`, `src/connection/event_streams.rs`, `src/tracks.rs` | One v5 `Connection` per socket; `session.log`, `event.subscribe` and `index.subscribe` feeds; per-concern MoQ track publishers (`index`, `session/<id>/live`, `session/<id>/log/<subID>`, `bulk/<transferID>`) when `Mapping::Tracks` is negotiated |
 | `src/dispatch.rs`, `src/handlers.rs` | `Dispatcher` with role and type checks; `standard()` registers every handler |
 | `src/session_*.rs`, `src/permission.rs`, `src/question.rs`, `src/pty.rs`, `src/shell.rs` and similar | One module per operation group |
@@ -39,7 +39,7 @@ It does not own Session behavior, tools, permissions, guardrails, recall or pers
 - Each route has an explicit authentication rule: the local `Authorization` header (plus the CORS `Origin` check on the WebSocket upgrade), a one-use ticket for PTY sockets, and the extension origin and pairing handshake for the browser socket (`browser_stream.rs`). A new route needs its own rule and a line in the route list in Architecture.
 - Startup settles interrupted history before serving and never resumes or replays work; `recover_restart` runs only in managed service mode ([failure and recovery](../../docs/architecture.md#failure-and-recovery)).
 - Shutdown stops the connector, Meeting runtimes and Session execution before Core and the store close. Keep that order when adding an owner.
-- `Locations` exposes non-blocking async acquisition (`location_async`, `session_async`, `info_async`) and `Invocation` exposes `location_async`, `location_key_async`, and `location_info_async`: warm cache hits return without a thread hop, while cold boots deduplicate per Location key via an async `tokio::sync::Mutex` and run synchronous initialization in `tokio::task::spawn_blocking` so Tokio worker threads never block on cold boots. Async RPC handlers and `Dispatcher` authorization use these async paths.
+- `Locations` exposes non-blocking async acquisition (`location_async`, `session_async`, `info_async`) and `Invocation` exposes `location_async`, `location_key_async`, and `location_info_async`: warm cache hits return without a thread hop, while cold boots deduplicate per Location key via an async `maitake_sync::Mutex` and run synchronous initialization in `ycoding_core::exec::spawn_blocking` (`compio::runtime::spawn_blocking`) so `compio` core threads never block on cold boots. Async RPC handlers and `Dispatcher` authorization use these async paths.
 - Pending in-memory request list handlers (`form.request.list`, `permission.request.list`, `question.request.list`, `session.form.list`, `session.permission.list`, `session.question.list`, `session.guardrail.request.list`) read loaded `policy_sets` / `form_sets` (`location_info_async`, `session_policy_sets`, `form_sets_for_location`, `session_form_sets`) without forcing a cold Location boot.
 - `Factory::compose` (`production.rs`) logs `location composition failed` with a safe `stage` label (never credentials, payloads, or Session content) on any Location boot error so runtime failures are diagnosable from logs. Remove dead and unused code in the same change and keep `ycoding-runtime` clean under `cargo rustc --locked -p ycoding-runtime --lib -- -D dead_code -D unused`.
 - `event.subscribe` uses a strict feed queue: an overflowing stream ends alone and the client resynchronizes. Do not make it lossy or unbounded.

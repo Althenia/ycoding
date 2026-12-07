@@ -1,9 +1,9 @@
 use crate::dispatch::{Failure, Invocation};
+use maitake_sync::WaitQueue;
 use std::{
     collections::BTreeSet,
     sync::{Arc, Mutex, Weak},
 };
-use tokio::sync::Notify;
 use ycoding_protocol::v5;
 
 static CONTROL: Mutex<Option<Weak<Control>>> = Mutex::new(None);
@@ -11,7 +11,7 @@ static CONTROL: Mutex<Option<Weak<Control>>> = Mutex::new(None);
 pub(crate) struct Control {
     managed: bool,
     identity: String,
-    stop: Arc<Notify>,
+    stop: Arc<WaitQueue>,
     pending: Mutex<BTreeSet<(String, String)>>,
 }
 
@@ -19,7 +19,7 @@ impl Control {
     pub(crate) fn install(
         managed: bool,
         identity: &crate::Identity,
-        stop: Arc<Notify>,
+        stop: Arc<WaitQueue>,
     ) -> std::io::Result<Arc<Self>> {
         let mut current = CONTROL
             .lock()
@@ -43,7 +43,7 @@ pub(crate) fn request_stop(identity: &str, target: &str) -> bool {
     else {
         return false;
     };
-    control.stop.notify_one();
+    control.stop.wake();
     true
 }
 
@@ -83,7 +83,7 @@ impl ConnectionStop {
                 pending.remove(&(self.connection.clone(), request.into()))
             });
             if accepted {
-                control.stop.notify_one();
+                control.stop.wake();
             }
         }
     }
@@ -98,7 +98,7 @@ impl Drop for ConnectionStop {
                 before != pending.len()
             });
             if accepted {
-                control.stop.notify_one();
+                control.stop.wake();
             }
         }
     }
@@ -130,24 +130,24 @@ pub async fn stop(
 mod tests {
     use super::{ConnectionStop, Control, request_stop};
     use futures_util::FutureExt;
+    use maitake_sync::WaitQueue;
     use std::sync::Arc;
-    use tokio::sync::Notify;
 
-    #[tokio::test]
+    #[compio::test]
     async fn exact_managed_identity_and_deferred_wire_settlement() {
         let identity = crate::Identity {
             version: "test".into(),
             pid: 1,
             source_epoch: "owner".into(),
         };
-        let notify = Arc::new(Notify::new());
+        let notify = Arc::new(WaitQueue::new());
         let unmanaged = Control::install(false, &identity, notify.clone()).unwrap();
         assert!(!request_stop("owner", "owner"));
         drop(unmanaged);
         let managed = Control::install(true, &identity, notify.clone()).unwrap();
         assert!(!request_stop("owner", "stale"));
         assert!(!request_stop("foreign", "foreign"));
-        assert!(notify.notified().now_or_never().is_none());
+        assert!(notify.wait().now_or_never().is_none());
         let connection = ConnectionStop::new("owner", "connection");
         managed
             .pending
@@ -155,17 +155,17 @@ mod tests {
             .unwrap()
             .insert(("connection".into(), "request".into()));
         connection.sent("wrong");
-        assert!(notify.notified().now_or_never().is_none());
+        assert!(notify.wait().now_or_never().is_none());
         connection.sent("request");
-        assert!(notify.notified().now_or_never().is_some());
+        assert!(notify.wait().now_or_never().is_some());
         managed
             .pending
             .lock()
             .unwrap()
             .insert(("connection".into(), "disconnected".into()));
         drop(connection);
-        assert!(notify.notified().now_or_never().is_some());
+        assert!(notify.wait().now_or_never().is_some());
         assert!(request_stop("owner", "owner"));
-        assert!(notify.notified().now_or_never().is_some());
+        assert!(notify.wait().now_or_never().is_some());
     }
 }

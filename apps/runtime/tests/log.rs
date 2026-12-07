@@ -3,7 +3,7 @@ mod support;
 use prost::{Message, Name};
 use std::time::Duration;
 use support::*;
-use tokio::time::timeout;
+use ycoding_core::exec::timeout;
 use ycoding_protocol::v5;
 use ycoding_runtime::{LocalAuth, standard};
 
@@ -64,7 +64,7 @@ fn admitted_id(item: &v5::SessionLogItem) -> &str {
     }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn log_replays_admissions_then_a_synced_watermark_and_discards_replay_below_it() {
     bounded(async {
         let server = start(services(LocalAuth::disabled(), true), standard().unwrap()).await;
@@ -124,7 +124,7 @@ async fn log_replays_admissions_then_a_synced_watermark_and_discards_replay_belo
     .await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn log_follow_streams_live_admissions_until_unsubscribe() {
     bounded(async {
         let server = start(services(LocalAuth::disabled(), true), standard().unwrap()).await;

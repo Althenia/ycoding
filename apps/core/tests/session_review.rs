@@ -635,7 +635,7 @@ fn fingerprints_and_prompt_identities_match_the_frozen_digests() {
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn open_items_list_across_the_family_with_derived_attribution() {
     let f = fixture();
     task(&f.store, CHILD, ROOT, "running", None);
@@ -692,7 +692,7 @@ async fn open_items_list_across_the_family_with_derived_attribution() {
     ));
 }
 
-#[tokio::test]
+#[compio::test]
 async fn open_rejects_a_payload_that_does_not_match_its_kind_without_recording() {
     let f = fixture();
     let error = f
@@ -708,7 +708,7 @@ async fn open_rejects_a_payload_that_does_not_match_its_kind_without_recording()
     ));
 }
 
-#[tokio::test]
+#[compio::test]
 async fn the_family_cap_counts_every_member_and_exempts_sleep_entry_conversions() {
     let f = fixture();
     let mut capped = form(ROOT);
@@ -727,14 +727,14 @@ async fn the_family_cap_counts_every_member_and_exempts_sleep_entry_conversions(
     f.reviews.open(other).await.unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn concurrent_opens_cannot_exceed_the_family_cap() {
     let f = fixture();
     let mut first = form(ROOT);
     first.limit = 1;
     let mut second = form(CHILD);
     second.limit = 1;
-    let (left, right) = tokio::join!(f.reviews.open(first), f.reviews.open(second));
+    let (left, right) = futures_util::join!(f.reviews.open(first), f.reviews.open(second));
     assert_eq!(
         [left.is_ok(), right.is_ok()]
             .into_iter()
@@ -749,7 +749,7 @@ async fn concurrent_opens_cannot_exceed_the_family_cap() {
     assert_eq!(f.reviews.list(&id(ROOT)).unwrap().len(), 1);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn auto_deferred_answers_validate_and_withdraw_once_without_human_or_grant_events() {
     for (payload, answer) in [
         (FORM, r#"{"plan":"Proceed"}"#),
@@ -842,7 +842,7 @@ async fn auto_deferred_answers_validate_and_withdraw_once_without_human_or_grant
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn deferred_auto_answers_reject_authority_revocation_followed_by_restoration() {
     let f = fixture();
     task(&f.store, CHILD, ROOT, "running", None);
@@ -879,7 +879,7 @@ async fn deferred_auto_answers_reject_authority_revocation_followed_by_restorati
     assert!(f.delivery.woken.lock().unwrap().is_empty());
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_form_decision_is_admitted_once_as_a_review_steer_without_waking_the_family() {
     let f = fixture();
     let autonomy = autonomy::Service::new(f.store.client());
@@ -936,7 +936,7 @@ async fn a_form_decision_is_admitted_once_as_a_review_steer_without_waking_the_f
     assert_eq!(events(&f.store, CHILD, "session.input.admitted.1").len(), 1);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn decisions_validate_kind_answers_and_live_form_rules_before_settlement() {
     let f = fixture();
     let bounded = f
@@ -1055,7 +1055,7 @@ async fn decisions_validate_kind_answers_and_live_form_rules_before_settlement()
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn decisions_resolve_only_within_the_owning_family_and_unarchived_owners() {
     let f = fixture();
     let item = f.reviews.open(form(CHILD)).await.unwrap();
@@ -1103,11 +1103,11 @@ async fn decisions_resolve_only_within_the_owning_family_and_unarchived_owners()
         .unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn concurrent_decisions_settle_one_item_exactly_once() {
     let f = fixture();
     let item = f.reviews.open(form(ROOT)).await.unwrap();
-    let (left, right) = tokio::join!(
+    let (left, right) = futures_util::join!(
         f.reviews.decide(decision(
             ROOT,
             &item,
@@ -1134,7 +1134,7 @@ async fn concurrent_decisions_settle_one_item_exactly_once() {
     assert_eq!(events(&f.store, ROOT, "session.input.admitted.1").len(), 1);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn guardrail_decisions_grant_once_and_record_family_rule_ids_with_execution_mode() {
     let f = fixture();
     let grant = digest('a');
@@ -1217,7 +1217,7 @@ async fn guardrail_decisions_grant_once_and_record_family_rule_ids_with_executio
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn permission_always_records_root_family_event_without_writing_project_table() {
     let f = fixture();
     let saved = f
@@ -1279,7 +1279,7 @@ async fn permission_always_records_root_family_event_without_writing_project_tab
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn grants_are_exact_session_bound_and_consumed_once() {
     let f = fixture();
     let grant = digest('f');
@@ -1326,7 +1326,7 @@ async fn grants_are_exact_session_bound_and_consumed_once() {
             .unwrap()
     );
     let session_id = id(ROOT);
-    let (left, right) = tokio::join!(
+    let (left, right) = futures_util::join!(
         f.reviews
             .consume(&session_id, GrantKind::Permission, &grant, 30),
         f.reviews
@@ -1363,7 +1363,7 @@ async fn grants_are_exact_session_bound_and_consumed_once() {
     assert_eq!(state(&undecided), Some((false, false)));
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_task_close_withdraws_only_that_sessions_open_items_and_projects_notices() {
     let f = fixture();
     let kept = f.reviews.open(form(ROOT)).await.unwrap();
@@ -1412,7 +1412,7 @@ async fn a_task_close_withdraws_only_that_sessions_open_items_and_projects_notic
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn withdrawal_selection_after_a_boundary_is_fenced_against_concurrent_review_changes() {
     let f = fixture();
     for (message, created) in [("msg_first", 2), ("msg_second", 3)] {
@@ -1499,7 +1499,7 @@ async fn withdrawal_selection_after_a_boundary_is_fenced_against_concurrent_revi
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn withdraw_after_removes_only_later_origins_including_unconsumed_grants() {
     let f = fixture();
     for (message, created) in [("msg_first", 2), ("msg_second", 3)] {
@@ -1675,17 +1675,17 @@ async fn revert_withdraws(implicit: bool) {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn an_explicit_revert_commit_withdraws_reverted_reviews_and_grants_atomically() {
     revert_withdraws(false).await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn prompt_admission_reverts_withdraw_reverted_reviews_and_grants_atomically() {
     revert_withdraws(true).await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_staged_revert_commits_before_a_decision_on_a_reverted_item() {
     let f = fixture();
     f.sessions
@@ -1730,7 +1730,7 @@ async fn a_staged_revert_commits_before_a_decision_on_a_reverted_item() {
     assert!(events(&f.store, ROOT, "session.review.decided.1").is_empty());
 }
 
-#[tokio::test]
+#[compio::test]
 async fn child_question_decisions_are_human_only_and_commit_through_the_delivery_claim() {
     let f = fixture();
     task(&f.store, CHILD, ROOT, "waiting", Some("qst_review"));
@@ -1811,7 +1811,7 @@ async fn child_question_decisions_are_human_only_and_commit_through_the_delivery
     assert_eq!(f.delivery.answers.lock().unwrap().len(), 1);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_dismissed_child_question_answers_with_the_dismissal_and_no_data() {
     let f = fixture();
     task(&f.store, CHILD, ROOT, "waiting", Some("qst_review"));
@@ -1845,7 +1845,7 @@ async fn a_dismissed_child_question_answers_with_the_dismissal_and_no_data() {
     assert!(answers[0].data.is_none());
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_claim_rejects_commit_after_a_concurrent_review_change() {
     let f = fixture();
     task(&f.store, CHILD, ROOT, "waiting", Some("qst_review"));
@@ -1875,7 +1875,7 @@ async fn a_claim_rejects_commit_after_a_concurrent_review_change() {
     assert!(f.delivery.answers.lock().unwrap().is_empty());
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_stopped_restart_recovery_accepts_exactly_one_later_continue() {
     let f = fixture();
     task(&f.store, CHILD, ROOT, "waiting", Some("qst_recovery"));
@@ -1955,7 +1955,7 @@ async fn a_stopped_restart_recovery_accepts_exactly_one_later_continue() {
     assert!(pending(&f.store, &item.deferral.item_id).is_none());
 }
 
-#[tokio::test]
+#[compio::test]
 async fn reconciliation_delivers_a_persisted_decision_once() {
     let f = fixture();
     let item = f.reviews.open(form(ROOT)).await.unwrap();
@@ -2030,7 +2030,7 @@ async fn reconciliation_delivers_a_persisted_decision_once() {
     assert_eq!(f.delivery.answers.lock().unwrap().len(), 1);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_grant_survives_restart_and_is_consumed_once() {
     let directory = temporary("restart");
     let path = directory.join("core.redb");
@@ -2088,7 +2088,7 @@ async fn a_grant_survives_restart_and_is_consumed_once() {
     std::fs::remove_dir_all(directory).unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn review_mutations_stay_within_the_transaction_budget_over_long_family_history() {
     let f = fixture();
     let total = 34_000usize;

@@ -6,7 +6,7 @@ use crate::{
     openai_responses::OpenAIResponses,
     route::{Protocol, Route, StreamParser},
 };
-use reqwest::header::{HeaderMap, HeaderValue};
+use http::header::{HeaderMap, HeaderValue};
 use std::{
     collections::VecDeque,
     sync::{Arc, Mutex, OnceLock},

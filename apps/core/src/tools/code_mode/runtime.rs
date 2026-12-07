@@ -1,8 +1,9 @@
+use futures_util::FutureExt;
+use maitake_sync::WaitQueue;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use tokio::sync::Notify;
 use ycoding_schema::{JsonValue, LosslessString};
 
 use super::{Diagnostic, DiagnosticKind, Position, Program};
@@ -15,13 +16,13 @@ pub struct Cancellation(Arc<CancellationState>);
 #[derive(Default)]
 struct CancellationState {
     cancelled: AtomicBool,
-    notification: Notify,
+    notification: WaitQueue,
 }
 
 impl Cancellation {
     pub fn cancel(&self) {
         self.0.cancelled.store(true, Ordering::Release);
-        self.0.notification.notify_waiters();
+        self.0.notification.wake_all();
     }
 
     pub fn is_cancelled(&self) -> bool {
@@ -30,13 +31,12 @@ impl Cancellation {
 
     pub async fn cancelled(&self) {
         loop {
-            let notification = self.0.notification.notified();
-            tokio::pin!(notification);
-            notification.as_mut().enable();
+            let mut notification = std::pin::pin!(self.0.notification.wait());
+            let _ = notification.as_mut().subscribe();
             if self.is_cancelled() {
                 return;
             }
-            notification.await;
+            let _ = notification.await;
         }
     }
 }
@@ -293,11 +293,18 @@ impl Runtime {
             unreachable!("An execution task always creates a promise")
         };
         let result = async {
-            tokio::select! {result=vm.drive(id)=>result,_=cancellation.cancelled()=>Err(vm.interrupted(&vm.origin))}
+            let outcome = futures_util::select! {
+                result = vm.drive(id).fuse() => Some(result),
+                _ = cancellation.cancelled().fuse() => None,
+            };
+            match outcome {
+                Some(result) => result,
+                None => Err(vm.interrupted(&vm.origin)),
+            }
         };
         let result = if let Some(timeout) = self.limits.timeout_ms {
-            match tokio::time::timeout_at(
-                tokio::time::Instant::from_std(started + std::time::Duration::from_millis(timeout)),
+            match crate::exec::timeout_at(
+                started + std::time::Duration::from_millis(timeout),
                 result,
             )
             .await
@@ -325,12 +332,9 @@ impl Runtime {
             .map_err(|fault| vec![fault.diagnostic()]);
         let cleanup = vm.cleanup();
         let cleanup_timeout = if let Some(timeout) = self.limits.timeout_ms {
-            tokio::time::timeout_at(
-                tokio::time::Instant::from_std(started + std::time::Duration::from_millis(timeout)),
-                cleanup,
-            )
-            .await
-            .is_err()
+            crate::exec::timeout_at(started + std::time::Duration::from_millis(timeout), cleanup)
+                .await
+                .is_err()
         } else {
             cleanup.await;
             false

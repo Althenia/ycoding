@@ -12,7 +12,7 @@ use std::{
 };
 use support::{CATALOG, Client, machine, record, rejected, session_scope, success, text, units};
 use telemetry_support::{batch, consent, query};
-use tokio::time::timeout;
+use ycoding_core::exec::timeout;
 use ycoding_core::process::guardrails::{Limits, Settings};
 use ycoding_core::resources::{agent, model::quota};
 use ycoding_core::session::{
@@ -235,7 +235,7 @@ async fn serve() -> (ycoding_runtime::Server, Client) {
         budgets: Budgets::default(),
         core: Some(flow().core.clone()),
     };
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let listener = compio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let server = serve_with(listener, services, standard().unwrap())
         .await
         .unwrap();
@@ -254,8 +254,8 @@ impl Analytics {
         let (stop, stopped) = mpsc::channel();
         let client = flow().store.clone();
         let private = directory.to_owned();
-        let runtime = tokio::runtime::Handle::current();
         let thread = std::thread::spawn(move || {
+            let runtime = compio::runtime::Runtime::new().unwrap();
             let engine = analytics::reports::start(client.clone(), &private).unwrap();
             flow().prepare_usage();
             runtime.block_on(flow().publish());
@@ -852,7 +852,7 @@ impl DeliveryObserver {
     }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[compio::test]
 async fn test_067_canonical_operations_and_report_reads_through_duckdb_outage_overflow_hold_and_restore()
  {
     timeout(Duration::from_secs(600), async {
@@ -949,7 +949,7 @@ async fn test_067_canonical_operations_and_report_reads_through_duckdb_outage_ov
         let held = {
             let handle = handle.clone();
             let hold = hold.clone();
-            tokio::task::spawn_blocking(move || {
+            ycoding_core::exec::spawn_blocking(move || {
                 handle.report_cancellable(
                     vec![analytics::Query {
                         sql: HEAVY,
@@ -961,17 +961,17 @@ async fn test_067_canonical_operations_and_report_reads_through_duckdb_outage_ov
             })
         };
         let signal = hold.clone();
-        tokio::task::spawn_blocking(move || signal.wait_querying())
+        ycoding_core::exec::spawn_blocking(move || signal.wait_querying())
             .await
             .unwrap()
             .unwrap();
         let mut usage_client = Client::open(server.address(), &[]).await.unwrap();
         let mut telemetry_client = Client::open(server.address(), &[]).await.unwrap();
         let mut revoke_client = Client::open(server.address(), &[]).await.unwrap();
-        let (deleted, deletion) = tokio::sync::oneshot::channel();
+        let (deleted, deletion) = futures_channel::oneshot::channel();
         let control = async {
             while consent_enabled() {
-                tokio::task::yield_now().await;
+                ycoding_core::exec::yield_now().await;
             }
             let mut after = usage.clone();
             delete_usage(&mut after, &["prq_flow_1", "prq_flow_4"]).await;
@@ -980,7 +980,7 @@ async fn test_067_canonical_operations_and_report_reads_through_duckdb_outage_ov
             after
         };
         let observer = DeliveryObserver::start();
-        let (listed, read, revoked, after) = tokio::join!(
+        let (listed, read, revoked, after) = futures_util::join!(
             telemetry_items(&mut telemetry_client),
             async {
                 deletion.await.unwrap();
@@ -1119,7 +1119,7 @@ async fn admit_history(
     );
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 #[ignore = "subprocess-only fixture driven by the restart parent test"]
 async fn report_flow_history_child() {
     timeout(Duration::from_secs(120), async {

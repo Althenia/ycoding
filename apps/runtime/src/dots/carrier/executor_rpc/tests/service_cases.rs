@@ -19,15 +19,17 @@ use std::{
     },
     time::Duration,
 };
-use tokio::{sync::mpsc, task::JoinHandle};
-use ycoding_core::ycoding_schema::{JsonValue, stringify_json};
+use ycoding_core::{
+    exec::{self, TaskHandle},
+    ycoding_schema::{JsonValue, stringify_json},
+};
 
 type Notes = Arc<Mutex<Vec<(String, JsonValue)>>>;
 
 struct World {
     registry: Arc<Sessions>,
     clock: TestClock,
-    armed: mpsc::UnboundedReceiver<u64>,
+    armed: async_channel::Receiver<u64>,
     backend: Arc<Backend>,
     closes: Arc<AtomicUsize>,
 }
@@ -160,7 +162,7 @@ fn backend_notifier(world: &World) -> Notifier {
         .notifier
 }
 
-#[tokio::test]
+#[compio::test]
 async fn an_attached_connection_reaches_the_backend() {
     let world = world(Backend::new());
     let (handler, _) = attach(&world).await;
@@ -176,7 +178,7 @@ async fn an_attached_connection_reaches_the_backend() {
     assert!(environment_info_of(&handler)().await.is_ok());
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_resumed_session_sends_its_notifications_to_the_new_connection_only() {
     let world = world(Backend::new());
     let (first, first_notes) = attach(&world).await;
@@ -207,7 +209,7 @@ async fn a_resumed_session_sends_its_notifications_to_the_new_connection_only() 
     assert_eq!(world.closed(), 0);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn resume_errors_keep_their_codes_and_echo_the_requested_id() {
     let world = world(Backend::new());
     let (_attached, _) = attach(&world).await;
@@ -236,7 +238,7 @@ async fn resume_errors_keep_their_codes_and_echo_the_requested_id() {
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_detached_connection_gets_no_further_service() {
     let world = world(Backend::new());
     let (handler, notes) = attach(&world).await;
@@ -267,7 +269,7 @@ async fn a_detached_connection_gets_no_further_service() {
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_stale_detach_does_not_release_a_resumed_session() {
     let world = world(Backend::new());
     let (first, _) = attach(&world).await;
@@ -275,30 +277,30 @@ async fn a_stale_detach_does_not_release_a_resumed_session() {
     let (second, _) = resume(&world, Text::from(SESSION_ID)).await.unwrap();
     first.detach();
     world.clock.advance_to(DETACHED_TTL_MS * 2);
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    exec::sleep(Duration::from_millis(100)).await;
     second.start_process(exec(), context()).await.unwrap();
     assert_eq!(world.closed(), 0);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn retiring_a_session_aborts_the_backend_signal_and_closes_the_backend() {
-    let mut world = world(Backend::new());
+    let world = world(Backend::new());
     let (handler, _) = attach(&world).await;
     let signal = locked(&world.backend.init_context).clone().unwrap().signal;
     assert!(!signal.is_aborted());
     handler.detach();
     assert_eq!(
-        tokio::time::timeout(Duration::from_secs(5), world.armed.recv())
+        exec::timeout(Duration::from_secs(5), world.armed.recv())
             .await
             .unwrap(),
-        Some(DETACHED_TTL_MS)
+        Ok(DETACHED_TTL_MS)
     );
     world.clock.advance_to(DETACHED_TTL_MS);
     eventually(|| world.closed() == 1).await;
     assert!(signal.is_aborted());
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_backend_initialize_failure_is_reported_and_releases_the_backend() {
     let backend = Backend::new();
     *locked(&backend.fail_initialize) = Some(HandlerError::Rpc(RpcError::new(-32603, "boom")));
@@ -312,7 +314,7 @@ async fn a_backend_initialize_failure_is_reported_and_releases_the_backend() {
     assert_eq!(world.closed(), 1);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn an_unopenable_backend_is_a_rejection_and_registers_nothing() {
     let world = world(Backend::new());
     let factory: SessionFactory = Arc::new(|| Err(HandlerError::Internal));
@@ -325,7 +327,7 @@ async fn an_unopenable_backend_is_a_rejection_and_registers_nothing() {
     assert_eq!(world.closed(), 0);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn shutdown_closes_every_backend_and_refuses_new_sessions() {
     let world = world(Backend::new());
     let (_attached, _) = attach(&world).await;
@@ -342,7 +344,7 @@ async fn shutdown_closes_every_backend_and_refuses_new_sessions() {
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn optional_methods_are_unsupported_when_the_backend_lacks_them() {
     let request = EnvironmentConfigReadParams {
         cwd: "file:///w".into(),
@@ -384,7 +386,7 @@ async fn optional_methods_are_unsupported_when_the_backend_lacks_them() {
     assert!(handler.open_rpc_connection().unwrap().is_none());
 }
 
-#[tokio::test]
+#[compio::test]
 async fn the_original_client_name_reaches_the_backend() {
     let world = world(Backend::new());
     let handler = world.handler();
@@ -402,7 +404,7 @@ async fn the_original_client_name_reaches_the_backend() {
     assert_eq!(locked(&world.backend.client_names).clone(), vec![name]);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_core_error_with_an_unpaired_unit_reaches_the_initialize_response_unchanged() {
     let backend = Backend::new();
     *locked(&backend.fail_initialize) = Some(HandlerError::Executor {
@@ -422,7 +424,7 @@ async fn a_core_error_with_an_unpaired_unit_reaches_the_initialize_response_unch
     assert_eq!(world.closed(), 1);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn an_opener_error_with_an_unpaired_unit_reaches_the_initialize_response_unchanged() {
     let world = world(Backend::new());
     let factory: SessionFactory = Arc::new(|| {
@@ -446,7 +448,7 @@ async fn an_opener_error_with_an_unpaired_unit_reaches_the_initialize_response_u
     assert_eq!(world.closed(), 0);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn ascii_initialize_errors_and_fixed_codes_are_unchanged_over_rpc() {
     let backend = Backend::new();
     *locked(&backend.fail_initialize) = Some(HandlerError::Rpc(RpcError::new(-32603, "boom")));
@@ -474,8 +476,8 @@ async fn ascii_initialize_errors_and_fixed_codes_are_unchanged_over_rpc() {
 }
 
 struct ChannelTransport {
-    inbound: tokio::sync::Mutex<mpsc::UnboundedReceiver<Vec<u8>>>,
-    outbound: mpsc::UnboundedSender<Vec<u8>>,
+    inbound: maitake_sync::Mutex<async_channel::Receiver<Vec<u8>>>,
+    outbound: async_channel::Sender<Vec<u8>>,
     closed: Signal,
 }
 
@@ -483,13 +485,13 @@ impl RpcChannel for ChannelTransport {
     fn send<'a>(&'a self, message: &'a [u8]) -> Boxed<'a, Result<(), ChannelClosed>> {
         Box::pin(async move {
             self.outbound
-                .send(message.to_vec())
+                .try_send(message.to_vec())
                 .map_err(|_| ChannelClosed)
         })
     }
 
     fn next(&self) -> Boxed<'_, Option<Vec<u8>>> {
-        Box::pin(async move { self.inbound.lock().await.recv().await })
+        Box::pin(async move { self.inbound.lock().await.recv().await.ok() })
     }
 
     fn closed(&self) -> Signal {
@@ -498,20 +500,20 @@ impl RpcChannel for ChannelTransport {
 }
 
 struct TransportPeer {
-    to_executor: Option<mpsc::UnboundedSender<Vec<u8>>>,
-    from_executor: mpsc::UnboundedReceiver<Vec<u8>>,
+    to_executor: Option<async_channel::Sender<Vec<u8>>>,
+    from_executor: async_channel::Receiver<Vec<u8>>,
     channel_abort: Abort,
 }
 
 impl TransportPeer {
     fn send(&self, frame: &str) {
         if let Some(sender) = &self.to_executor {
-            let _ = sender.send(frame.as_bytes().to_vec());
+            let _ = sender.try_send(frame.as_bytes().to_vec());
         }
     }
 
     async fn recv(&mut self) -> JsonValue {
-        let bytes = tokio::time::timeout(Duration::from_secs(5), self.from_executor.recv())
+        let bytes = exec::timeout(Duration::from_secs(5), self.from_executor.recv())
             .await
             .expect("executor answered in time")
             .expect("executor channel open");
@@ -519,16 +521,15 @@ impl TransportPeer {
     }
 
     async fn recv_none(&mut self) {
-        let outcome =
-            tokio::time::timeout(Duration::from_millis(150), self.from_executor.recv()).await;
+        let outcome = exec::timeout(Duration::from_millis(150), self.from_executor.recv()).await;
         assert!(outcome.is_err(), "unexpected frame: {outcome:?}");
     }
 
     async fn assert_closed_without_frames(&mut self) {
-        let frame = tokio::time::timeout(Duration::from_secs(5), self.from_executor.recv())
+        let frame = exec::timeout(Duration::from_secs(5), self.from_executor.recv())
             .await
             .expect("closed transport settled");
-        assert_eq!(frame, None);
+        assert!(frame.is_err());
     }
 
     fn end_input(&mut self) {
@@ -544,19 +545,19 @@ fn serve_supervised(
     world: &World,
 ) -> (
     TransportPeer,
-    JoinHandle<Result<RunResult, ChannelRpcError>>,
+    TaskHandle<Result<RunResult, ChannelRpcError>>,
 ) {
-    let (to_executor, inbound) = mpsc::unbounded_channel();
-    let (outbound, from_executor) = mpsc::unbounded_channel();
+    let (to_executor, inbound) = async_channel::unbounded();
+    let (outbound, from_executor) = async_channel::unbounded();
     let channel_abort = Abort::new();
     let channel = ChannelTransport {
-        inbound: tokio::sync::Mutex::new(inbound),
+        inbound: maitake_sync::Mutex::new(inbound),
         outbound,
         closed: channel_abort.signal(),
     };
     let handler = world.handler();
     let info = environment_info_of(&handler);
-    let run = tokio::spawn(async move {
+    let run = exec::spawn(async move {
         let outcome = run_channel_rpc(RunInput {
             channel,
             environment_info: info,
@@ -579,15 +580,15 @@ fn serve_supervised(
 }
 
 async fn finished(
-    run: JoinHandle<Result<RunResult, ChannelRpcError>>,
+    run: ycoding_core::exec::TaskHandle<Result<RunResult, ChannelRpcError>>,
 ) -> Result<RunResult, ChannelRpcError> {
-    tokio::time::timeout(Duration::from_secs(5), run)
+    exec::timeout(Duration::from_secs(5), run)
         .await
         .expect("runner finished in time")
         .expect("runner did not panic")
 }
 
-#[tokio::test]
+#[compio::test]
 async fn resumed_session_routes_fresh_reverse_call_to_new_same_owner_transport_without_replaying_interrupted_call()
  {
     let owner = world(Backend::new());
@@ -603,7 +604,7 @@ async fn resumed_session_routes_fresh_reverse_call_to_new_same_owner_transport_w
         .expect("backend initialized");
     assert!(!init_ctx.signal.is_aborted());
 
-    let interrupted = tokio::spawn(init_ctx.caller.call(
+    let interrupted = exec::spawn(init_ctx.caller.call(
         "network/policyRequest",
         parse(r#"{"host":"one.example"}"#),
         CallOptions::default(),
@@ -620,7 +621,7 @@ async fn resumed_session_routes_fresh_reverse_call_to_new_same_owner_transport_w
     );
 
     first_peer.close_channel();
-    let interrupted_outcome = tokio::time::timeout(Duration::from_secs(5), interrupted)
+    let interrupted_outcome = exec::timeout(Duration::from_secs(5), interrupted)
         .await
         .expect("interrupted call settled")
         .expect("interrupted task did not panic");
@@ -652,7 +653,7 @@ async fn resumed_session_routes_fresh_reverse_call_to_new_same_owner_transport_w
     second_peer.send(&notification("initialized"));
     second_peer.recv_none().await;
 
-    let fresh = tokio::spawn(init_ctx.caller.call(
+    let fresh = exec::spawn(init_ctx.caller.call(
         "network/policyRequest",
         parse(r#"{"host":"two.example"}"#),
         CallOptions::default(),
@@ -672,7 +673,7 @@ async fn resumed_session_routes_fresh_reverse_call_to_new_same_owner_transport_w
     second_peer.send(&format!(
         r#"{{"id":{second_id},"result":{{"decision":"allow","transport":2}}}}"#
     ));
-    let fresh_result = tokio::time::timeout(Duration::from_secs(5), fresh)
+    let fresh_result = exec::timeout(Duration::from_secs(5), fresh)
         .await
         .expect("fresh call settled")
         .expect("fresh task did not panic")

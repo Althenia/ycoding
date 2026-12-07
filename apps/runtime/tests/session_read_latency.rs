@@ -7,8 +7,8 @@ mod connector_support {
 use prost::{Message, Name};
 use std::{sync::Arc, time::Duration};
 use support::{machine, operation, start, units};
-use tokio::time::timeout;
 use ycoding_client::{Client, Domain, Endpoint, Scope, from_json, to_json};
+use ycoding_core::exec::timeout;
 use ycoding_core::{
     ycoding_schema::{JsonValue, LosslessString, ObjectEncoder, parse_json},
     ycoding_store::session::{NewEvent, append},
@@ -138,7 +138,7 @@ async fn invoke_remote<Q: Message, R: Message + Name + Default>(
     decode_strict(&payload.payload).unwrap()
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn a_burst_beyond_the_pending_request_budget_queues_instead_of_failing() {
     timeout(Duration::from_secs(60), async {
         let fixture = remote_derived_support::Fixture::new().await;
@@ -154,7 +154,7 @@ async fn a_burst_beyond_the_pending_request_budget_queues_instead_of_failing() {
         let calls = (0..BURST)
             .map(|_| {
                 let client = client.clone();
-                tokio::spawn(async move {
+                ycoding_core::exec::spawn(async move {
                     client
                         .call("health.get", Scope::Machine, domain_json("{}"))
                         .await
@@ -181,7 +181,7 @@ async fn a_burst_beyond_the_pending_request_budget_queues_instead_of_failing() {
     .unwrap();
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn local_startup_and_session_switch_reads_resolve_under_concurrent_burst_and_keep_identity() {
     timeout(Duration::from_secs(60), async {
         let fixture = remote_derived_support::Fixture::new().await;
@@ -201,7 +201,7 @@ async fn local_startup_and_session_switch_reads_resolve_under_concurrent_burst_a
         let startup_bg = (0..40)
             .map(|index| {
                 let client = client.clone();
-                tokio::spawn(async move {
+                ycoding_core::exec::spawn(async move {
                     match index % 4 {
                         0 => {
                             client
@@ -232,7 +232,7 @@ async fn local_startup_and_session_switch_reads_resolve_under_concurrent_burst_a
             })
             .collect::<Vec<_>>();
 
-        let (get_alpha, snap_alpha) = tokio::join!(
+        let (get_alpha, snap_alpha) = futures_util::join!(
             client.call(
                 "session.get",
                 Scope::Session(alpha.clone()),
@@ -271,7 +271,7 @@ async fn local_startup_and_session_switch_reads_resolve_under_concurrent_burst_a
         let switch_bg = (0..40)
             .map(|_| {
                 let client = client.clone();
-                tokio::spawn(async move {
+                ycoding_core::exec::spawn(async move {
                     client
                         .call(
                             "session.list",
@@ -283,7 +283,7 @@ async fn local_startup_and_session_switch_reads_resolve_under_concurrent_burst_a
             })
             .collect::<Vec<_>>();
 
-        let (get_beta, snap_beta) = tokio::join!(
+        let (get_beta, snap_beta) = futures_util::join!(
             client.call(
                 "session.get",
                 Scope::Session(beta.clone()),
@@ -327,7 +327,7 @@ async fn local_startup_and_session_switch_reads_resolve_under_concurrent_burst_a
     .unwrap();
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn local_and_remote_report_authoritative_running_promptly_over_index_and_status_reads() {
     timeout(Duration::from_secs(60), async {
         let fixture = remote_derived_support::Fixture::new().await;
@@ -498,7 +498,7 @@ async fn local_and_remote_report_authoritative_running_promptly_over_index_and_s
     .unwrap();
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn local_client_reconnect_recovery_reestablishes_session_snapshot_and_index_without_stale_running()
  {
     timeout(Duration::from_secs(60), async {
@@ -570,7 +570,7 @@ async fn local_client_reconnect_recovery_reestablishes_session_snapshot_and_inde
         let recovered = Client::connect(endpoint()).await.unwrap();
         let _reconnected_index = recovered.subscribe_index().await.unwrap();
         let _reconnected_live = recovered.subscribe_session(&session_id).await.unwrap();
-        let (get_after, snap_after, active_after, outstanding_after) = tokio::join!(
+        let (get_after, snap_after, active_after, outstanding_after) = futures_util::join!(
             recovered.call(
                 "session.get",
                 Scope::Session(session_id.clone()),

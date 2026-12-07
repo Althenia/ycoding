@@ -1,8 +1,9 @@
 use super::*;
-use tokio::sync::{mpsc, oneshot};
+use async_channel as mpsc;
+use futures_channel::oneshot;
 use ycoding_schema::parse_json;
 
-#[tokio::test]
+#[compio::test]
 async fn reconnect_discards_an_outstanding_list_and_failed_reports_retry() {
     let configuration = Configuration::Enabled {
         access_revision: 1,
@@ -17,22 +18,22 @@ async fn reconnect_discards_an_outstanding_list_and_failed_reports_retry() {
         roots: Vec::new(),
     };
     let (placements, input) = watch::channel(Some(placement("first")));
-    let (tx, mut requests) = mpsc::unbounded_channel();
+    let (tx, requests) = mpsc::unbounded();
     let config = configuration.clone();
-    let task = tokio::spawn(async move {
+    let mut task = crate::exec::spawn(async move {
         follow(input, &config, |method, params| {
             let (reply, answer) = oneshot::channel();
-            tx.send((method, params, reply)).unwrap();
+            tx.try_send((method, params, reply)).unwrap();
             async move { answer.await.unwrap() }
         })
         .await
     });
     let page = parse_json(r#"{"data":[{"id":"a","threadSource":"aeon","environments":[{"environmentId":"second"}]},{"id":"b","threadSource":"cloud_threads.create","environments":[{"environmentId":"second"}]}],"nextCursor":null}"#).unwrap();
-    tokio::time::timeout(Duration::from_secs(12), async {
+    crate::exec::timeout(Duration::from_secs(12), async {
         let (method, _, mut first) = requests.recv().await.unwrap();
         assert_eq!(method, "thread/list");
-        placements.send_replace(Some(placement("second")));
-        first.closed().await;
+        let _ = placements.send_replace(Some(placement("second")));
+        first.cancellation().await;
         let (method, _, list) = requests.recv().await.unwrap();
         assert_eq!(method, "thread/list");
         list.send(Some(page.clone())).unwrap();
@@ -52,8 +53,8 @@ async fn reconnect_discards_an_outstanding_list_and_failed_reports_retry() {
         let (method, params, mut retry) = requests.recv().await.unwrap();
         assert_eq!(method, "thread/environmentReady");
         assert_eq!(string(&params, "threadId"), Some("b"));
-        placements.send_replace(None);
-        retry.closed().await;
+        let _ = placements.send_replace(None);
+        retry.cancellation().await;
         assert!(requests.try_recv().is_err());
     })
     .await

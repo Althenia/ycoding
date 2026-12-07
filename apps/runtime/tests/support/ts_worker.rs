@@ -1,4 +1,9 @@
 use super::*;
+use compio::{
+    BufResult,
+    io::AsyncRead,
+    process::{Child, Command},
+};
 use prost::Message;
 use std::{
     path::PathBuf,
@@ -6,13 +11,8 @@ use std::{
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
-use tokio::{
-    io::{AsyncBufReadExt, BufReader},
-    process::{Child, Command},
-    sync::mpsc,
-    time::{sleep, timeout},
-};
 use ycoding_core::event_feed::{Data, Ephemeral};
+use ycoding_core::exec::{sleep, spawn_local, timeout};
 use ycoding_core::ycoding_schema::parse_json;
 use ycoding_protocol::v5;
 
@@ -52,9 +52,50 @@ pub async fn subscribers_settle_at(expected: usize) {
 
 pub struct Worker {
     pub child: Child,
-    lines: mpsc::UnboundedReceiver<String>,
+    lines: async_channel::Receiver<String>,
     pub stderr: Arc<Mutex<Vec<String>>>,
     pub seen: Vec<String>,
+}
+
+async fn pump_lines<R: AsyncRead>(mut reader: R, mut on_line: impl FnMut(String) -> bool) {
+    let mut pending = Vec::new();
+    let mut buf = Vec::with_capacity(4096);
+    loop {
+        buf.clear();
+        let BufResult(res, next) = reader.read(buf).await;
+        buf = next;
+        let Ok(read) = res else {
+            break;
+        };
+        if read == 0 {
+            if !pending.is_empty() {
+                let mut line = String::from_utf8_lossy(&pending).into_owned();
+                if line.ends_with('\r') {
+                    line.pop();
+                }
+                let _ = on_line(line);
+            }
+            break;
+        }
+        pending.extend_from_slice(&buf[..read]);
+        while let Some(pos) = pending.iter().position(|&b| b == b'\n') {
+            let mut slice = pending.drain(..=pos).collect::<Vec<_>>();
+            slice.pop();
+            if slice.last() == Some(&b'\r') {
+                slice.pop();
+            }
+            let line = String::from_utf8_lossy(&slice).into_owned();
+            if !on_line(line) {
+                return;
+            }
+        }
+    }
+}
+
+impl Drop for Worker {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+    }
 }
 
 impl Worker {
@@ -64,36 +105,33 @@ impl Worker {
             .nth(2)
             .unwrap()
             .to_path_buf();
-        let mut child = Command::new("bun")
+        let mut command = Command::new("bun");
+        command
             .arg("run")
             .arg(root.join("apps/runtime/tests/support").join(script))
             .args(args)
-            .current_dir(&root)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true)
-            .spawn()
-            .unwrap();
-        let (sender, lines) = mpsc::unbounded_channel();
+            .current_dir(&root);
+        command.stdin(Stdio::null()).unwrap();
+        command.stdout(Stdio::piped()).unwrap();
+        command.stderr(Stdio::piped()).unwrap();
+        let mut child = command.spawn().unwrap();
+        let (sender, lines) = async_channel::unbounded();
         let stdout = child.stdout.take().unwrap();
-        tokio::spawn(async move {
-            let mut reader = BufReader::new(stdout).lines();
-            while let Ok(Some(line)) = reader.next_line().await {
-                if sender.send(line).is_err() {
-                    break;
-                }
-            }
-        });
+        spawn_local(async move {
+            pump_lines(stdout, |line| sender.try_send(line).is_ok()).await;
+        })
+        .detach();
         let stderr = Arc::new(Mutex::new(Vec::new()));
         let sink = stderr.clone();
         let pipe = child.stderr.take().unwrap();
-        tokio::spawn(async move {
-            let mut reader = BufReader::new(pipe).lines();
-            while let Ok(Some(line)) = reader.next_line().await {
+        spawn_local(async move {
+            pump_lines(pipe, |line| {
                 sink.lock().unwrap().push(line);
-            }
-        });
+                true
+            })
+            .await;
+        })
+        .detach();
         Self {
             child,
             lines,
@@ -107,7 +145,7 @@ impl Worker {
         loop {
             let left = deadline.saturating_duration_since(Instant::now());
             let next = timeout(left, self.lines.recv()).await;
-            let Ok(Some(value)) = next else {
+            let Ok(Ok(value)) = next else {
                 panic!(
                     "child phase {name} not reached; saw {:#?}; stderr {:#?}",
                     self.seen,

@@ -30,7 +30,7 @@ const BETTER: &str = "the probe reply verifies before editing";
 const OBSERVATION: &str = "the probe reply runs the focused test first while the baseline did not";
 
 async fn bounded<T>(future: impl Future<Output = T>) -> T {
-    tokio::time::timeout(Duration::from_secs(20), future)
+    ycoding_core::exec::timeout(Duration::from_secs(20), future)
         .await
         .expect("the scenario exceeded 20 seconds")
 }
@@ -92,7 +92,7 @@ fn assert_five_stages(events: &[(String, JsonValue)]) {
     );
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn goal_run_emits_the_five_harness_stages_and_adopts_a_kept_edit() {
     bounded(async {
         let fake = Fake::new();
@@ -116,7 +116,7 @@ async fn goal_run_emits_the_five_harness_stages_and_adopts_a_kept_edit() {
     .await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn supervisor_run_emits_the_five_harness_stages_and_adopts_a_kept_edit() {
     bounded(async {
         let fake = Fake::new();
@@ -129,7 +129,7 @@ async fn supervisor_run_emits_the_five_harness_stages_and_adopts_a_kept_edit() {
     .await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn probes_are_dry_no_tool_runs_and_nothing_is_written_outside_the_store() {
     bounded(async {
         let executions = Arc::new(AtomicUsize::new(0));
@@ -220,7 +220,7 @@ async fn probes_are_dry_no_tool_runs_and_nothing_is_written_outside_the_store() 
     .await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn proposal_receipts_distinguish_empty_unavailable_and_invalid_replies() {
     bounded(async {
         for (reply, reason, outcome) in [
@@ -304,7 +304,7 @@ async fn first_session(cue: &str, lesson: &str, edit: (&str, &str, &str)) -> Obs
     }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn a_settled_observation_is_stored_as_okf_with_a_durable_id_and_recalled_in_a_second_session()
 {
     bounded(async {
@@ -345,7 +345,7 @@ async fn a_settled_observation_is_stored_as_okf_with_a_durable_id_and_recalled_i
     .await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn evidence_backed_lessons_reach_later_sessions_across_all_components() {
     bounded(async {
         let mut failures = Vec::new();
@@ -425,7 +425,7 @@ async fn refused(verdict: Verdict, probes: &[Option<&str>]) {
     }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn adoption_is_refused_without_contrast_evidence() {
     bounded(async {
         refused(
@@ -450,7 +450,7 @@ async fn adoption_is_refused_without_contrast_evidence() {
     .await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn a_fabricated_citation_is_stored_as_assumed_and_never_recalled_as_evidence() {
     bounded(async {
         let fake = Fake::new();

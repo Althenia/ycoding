@@ -6,7 +6,7 @@ mod api;
 mod attachment;
 #[cfg(unix)]
 mod attention;
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(target_os = "linux", all(unix, test)))]
 mod audio_linux;
 #[cfg(unix)]
 mod authorize;
@@ -258,37 +258,31 @@ fn main() -> ExitCode {
 
 #[cfg(unix)]
 fn run(options: launch::Arguments) -> io::Result<()> {
-    use tokio::signal::unix::{SignalKind, signal};
+    use futures_util::{FutureExt as _, select, select_biased};
 
     terminal::Terminal::require_tty()?;
-    tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()?
-        .block_on(async {
-            let mut terminate = signal(SignalKind::terminate())?;
-            let mut interrupt = signal(SignalKind::interrupt())?;
-            let mut hangup = signal(SignalKind::hangup())?;
-            let shutdown = async {
-                tokio::select! {
-                    _ = terminate.recv() => {},
-                    _ = interrupt.recv() => {},
-                    _ = hangup.recv() => {},
-                }
-            };
-            tokio::pin!(shutdown);
-            let Some((mut target, location, selection)) =
-                launch::Target::prepare(options, shutdown.as_mut()).await?
-            else {
-                return Ok(());
-            };
-            let result = tokio::select! {
-                biased;
-                _ = &mut shutdown => Ok(()),
-                result = session::run(&mut target, location, selection) => result,
-            };
-            let closed = target.close().await;
-            result.and(closed)
-        })
+    compio::runtime::Runtime::new()?.block_on(async {
+        let shutdown = async {
+            select! {
+                _ = compio::signal::unix::signal(libc::SIGTERM).fuse() => {},
+                _ = compio::signal::unix::signal(libc::SIGINT).fuse() => {},
+                _ = compio::signal::unix::signal(libc::SIGHUP).fuse() => {},
+            }
+        }
+        .fuse();
+        let mut shutdown = std::pin::pin!(shutdown);
+        let Some((mut target, location, selection)) =
+            launch::Target::prepare(options, shutdown.as_mut()).await?
+        else {
+            return Ok(());
+        };
+        let result = select_biased! {
+            _ = shutdown => Ok(()),
+            result = session::run(&mut target, location, selection).fuse() => result,
+        };
+        let closed = target.close().await;
+        result.and(closed)
+    })
 }
 
 #[cfg(not(unix))]

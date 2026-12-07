@@ -1,11 +1,12 @@
-use reqwest::{Method, Response};
+use cyper::Response;
+use http::Method;
+use maitake_sync::WaitQueue;
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tokio::sync::Notify;
 use ycoding_core::meeting::BoxFuture;
 use ycoding_core::meeting::bridge::{
     Asset, Bridge, CallbackFailed, CaptureMessage, Handlers, Options, ViewAssets,
@@ -30,7 +31,7 @@ struct Recorder {
     controls: Mutex<Vec<Value>>,
     captures: Mutex<Vec<CaptureMessage>>,
     disconnects: AtomicUsize,
-    disconnected: Notify,
+    disconnected: WaitQueue,
     on_capture: CaptureHandler,
     control_response: Value,
     view: Option<Value>,
@@ -46,7 +47,7 @@ impl Recorder {
             controls: Mutex::new(Vec::new()),
             captures: Mutex::new(Vec::new()),
             disconnects: AtomicUsize::new(0),
-            disconnected: Notify::new(),
+            disconnected: WaitQueue::new(),
             on_capture: Box::new(|_, _| Box::pin(async { Ok(json!({ "ok": true })) })),
             control_response: json!({ "ok": true }),
             view: None,
@@ -79,7 +80,7 @@ impl Handlers for Recorder {
 
     fn disconnect(&self) {
         self.disconnects.fetch_add(1, Ordering::SeqCst);
-        self.disconnected.notify_one();
+        self.disconnected.wake();
     }
 
     fn view(&self) -> Option<BoxFuture<'_, Result<Value, CallbackFailed>>> {
@@ -113,7 +114,7 @@ impl Handlers for Recorder {
 }
 
 async fn timed<T>(future: impl Future<Output = T>) -> T {
-    tokio::time::timeout(Duration::from_secs(20), future)
+    ycoding_core::exec::timeout(Duration::from_secs(20), future)
         .await
         .expect("test exceeded its hard timeout")
 }
@@ -154,7 +155,7 @@ fn assets() -> ViewAssets {
 struct Fixture {
     bridge: Bridge,
     recorder: Arc<Recorder>,
-    http: reqwest::Client,
+    http: cyper::Client,
     key: String,
 }
 
@@ -182,7 +183,10 @@ impl Fixture {
         Self {
             bridge,
             recorder,
-            http: reqwest::Client::builder().no_proxy().build().unwrap(),
+            http: ycoding_core::exec::http_client_builder()
+                .no_proxy()
+                .build()
+                .unwrap(),
             key,
         }
     }
@@ -200,19 +204,24 @@ impl Fixture {
         origin: Option<&str>,
         extra: &[(&str, &str)],
     ) -> Response {
-        let mut request = self.http.request(method, format!("{}{route}", self.url()));
+        let mut request = self
+            .http
+            .request(method, format!("{}{route}", self.url()))
+            .unwrap();
         if let Some(token) = token {
-            request = request.header("authorization", format!("Bearer {token}"));
+            request = request
+                .header("authorization", format!("Bearer {token}"))
+                .unwrap();
         }
         if let Some(origin) = origin {
-            request = request.header("origin", origin);
+            request = request.header("origin", origin).unwrap();
         }
         for (name, value) in extra {
-            request = request.header(*name, *value);
+            request = request.header(*name, *value).unwrap();
         }
         if let Some(body) = body {
             if !extra.iter().any(|(name, _)| *name == "content-type") {
-                request = request.header("content-type", "application/json");
+                request = request.header("content-type", "application/json").unwrap();
             }
             request = request.body(body);
         }
@@ -265,7 +274,7 @@ fn start_message(capture: &str) -> Value {
     json!({ "type": "start", "captureID": capture, "microphone": false, "consent": true })
 }
 
-#[tokio::test]
+#[compio::test]
 async fn default_bridge_serves_the_embedded_live_page_without_host_asset_configuration() {
     timed(async {
         let f = Fixture::configured(Recorder::new(), |options| {
@@ -283,7 +292,7 @@ async fn default_bridge_serves_the_embedded_live_page_without_host_asset_configu
     .await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn static_page_and_exact_assets_are_key_free_no_store_and_protected_by_loopback_host() {
     timed(async {
         let f = Fixture::start(Recorder::new()).await;
@@ -378,7 +387,7 @@ async fn static_page_and_exact_assets_are_key_free_no_store_and_protected_by_loo
     .await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn page_capture_authenticates_the_view_key_and_separates_controller_authority() {
     timed(async {
         let f = Fixture::start(Recorder::new()).await;
@@ -479,7 +488,7 @@ async fn page_capture_authenticates_the_view_key_and_separates_controller_author
     .await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn close_disconnects_the_active_page_capture_exactly_once_and_is_idempotent() {
     timed(async {
         let f = Fixture::start(Recorder::new()).await;
@@ -495,6 +504,7 @@ async fn close_disconnects_the_active_page_capture_exactly_once_and_is_idempoten
         assert!(
             f.http
                 .get(format!("{}/view", f.url()))
+                .unwrap()
                 .send()
                 .await
                 .is_err()
@@ -503,7 +513,7 @@ async fn close_disconnects_the_active_page_capture_exactly_once_and_is_idempoten
     .await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn rejects_rebinding_hosts_queries_browser_control_bad_content_types_oversized_bodies_and_preflight()
  {
     timed(async {
@@ -632,7 +642,7 @@ async fn rejects_rebinding_hosts_queries_browser_control_bad_content_types_overs
     .await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn validates_capture_pcm_and_every_union_field_before_delivery() {
     timed(async {
         let f = Fixture::start(Recorder::new()).await;
@@ -694,7 +704,7 @@ async fn validates_capture_pcm_and_every_union_field_before_delivery() {
     .await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn pressure_and_duplicate_idempotency_stay_with_the_backend_and_failures_expose_no_details() {
     timed(async {
         let mut recorder = Recorder::new();
@@ -739,12 +749,12 @@ async fn pressure_and_duplicate_idempotency_stay_with_the_backend_and_failures_e
     .await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn control_client_preserves_safe_parent_errors_and_heartbeat_is_independent_of_a_blocked_audio_ack()
  {
     timed(async {
-        let entered = Arc::new(Notify::new());
-        let release = Arc::new(Notify::new());
+        let entered = Arc::new(WaitQueue::new());
+        let release = Arc::new(WaitQueue::new());
         let mut recorder = Recorder::new();
         recorder.control_response = json!({ "error": "Select an available model in the TUI" });
         recorder.on_capture = {
@@ -756,8 +766,8 @@ async fn control_client_preserves_safe_parent_errors_and_heartbeat_is_independen
                     && first_audio.swap(false, Ordering::SeqCst);
                 Box::pin(async move {
                     if blocks {
-                        entered.notify_one();
-                        release.notified().await;
+                        entered.wake();
+                        let _ = release.wait().await;
                     }
                     Ok(if matches!(message, CaptureMessage::Heartbeat { .. }) {
                         json!({ "stop": true })
@@ -774,7 +784,7 @@ async fn control_client_preserves_safe_parent_errors_and_heartbeat_is_independen
                 .unwrap(),
             json!({ "error": "Select an available model in the TUI" })
         );
-        let blocked = tokio::spawn({
+        let blocked = ycoding_core::exec::spawn({
             let (http, url, key) = (f.http.clone(), f.url().to_owned(), f.key.clone());
             async move {
                 let body = with(
@@ -784,9 +794,13 @@ async fn control_client_preserves_safe_parent_errors_and_heartbeat_is_independen
                 )
                 .to_string();
                 http.post(format!("{url}/view/capture"))
-                    .header("origin", &url)
+                    .unwrap()
+                    .header("origin", url.as_str())
+                    .unwrap()
                     .header("authorization", format!("Bearer {key}"))
+                    .unwrap()
                     .header("content-type", "application/json")
+                    .unwrap()
                     .body(body)
                     .send()
                     .await
@@ -794,7 +808,7 @@ async fn control_client_preserves_safe_parent_errors_and_heartbeat_is_independen
                     .status()
             }
         });
-        entered.notified().await;
+        let _ = entered.wait().await;
         let heartbeat = f
             .view_post(
                 "/view/capture",
@@ -807,14 +821,14 @@ async fn control_client_preserves_safe_parent_errors_and_heartbeat_is_independen
             .view_post("/view/capture", &with(&audio(), "sequence", json!(1)))
             .await;
         assert_eq!(overlapping.status(), 429);
-        release.notify_one();
+        release.wake();
         assert_eq!(blocked.await.unwrap(), 200);
         f.bridge.close().await;
     })
     .await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn control_client_validates_the_endpoint_credential_and_reports_rejections() {
     timed(async {
         let f = Fixture::start(Recorder::new()).await;
@@ -885,7 +899,7 @@ async fn control_client_validates_the_endpoint_credential_and_reports_rejections
     .await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn live_view_key_is_independent_native_only_to_obtain_and_exposes_only_allow_listed_state() {
     timed(async {
         let mut recorder = Recorder::new();
@@ -934,7 +948,7 @@ async fn live_view_key_is_independent_native_only_to_obtain_and_exposes_only_all
     .await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn live_view_availability_busy_and_answer_errors_stay_visible_without_exception_details() {
     timed(async {
         let unavailable = Fixture::start(Recorder::new()).await;
@@ -996,7 +1010,7 @@ async fn live_view_availability_busy_and_answer_errors_stay_visible_without_exce
     .await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn page_heartbeat_keeps_capture_alive_then_expiry_disconnects_once_when_the_page_disappears()
 {
     timed(async {
@@ -1012,22 +1026,22 @@ async fn page_heartbeat_keeps_capture_alive_then_expiry_disconnects_once_when_th
             200
         );
         for _ in 0..8 {
-            tokio::time::sleep(Duration::from_millis(150)).await;
+            ycoding_core::exec::sleep(Duration::from_millis(150)).await;
             assert_eq!(
                 f.view_post("/view/capture", &heartbeat()).await.status(),
                 200
             );
         }
         assert_eq!(f.recorder.disconnects.load(Ordering::SeqCst), 0);
-        f.recorder.disconnected.notified().await;
-        tokio::time::sleep(Duration::from_millis(300)).await;
+        let _ = f.recorder.disconnected.wait().await;
+        ycoding_core::exec::sleep(Duration::from_millis(300)).await;
         f.bridge.close().await;
         assert_eq!(f.recorder.disconnects.load(Ordering::SeqCst), 1);
     })
     .await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_stop_reply_from_the_backend_retires_the_capture_so_close_does_not_disconnect() {
     timed(async {
         let mut recorder = Recorder::new();
@@ -1085,7 +1099,7 @@ fn owner_recorder() -> Recorder {
     recorder
 }
 
-#[tokio::test]
+#[compio::test]
 async fn native_control_issues_a_separate_owner_link_that_no_page_credential_can_obtain() {
     timed(async {
         let f = Fixture::start(owner_recorder()).await;
@@ -1136,7 +1150,7 @@ async fn native_control_issues_a_separate_owner_link_that_no_page_credential_can
     .await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn owner_settings_accept_only_the_owner_key_and_page_routes_reject_it() {
     timed(async {
         let f = Fixture::start(owner_recorder()).await;
@@ -1282,7 +1296,7 @@ async fn owner_settings_accept_only_the_owner_key_and_page_routes_reject_it() {
     .await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn owner_update_strictly_parses_bounded_settings_before_reaching_the_runtime() {
     timed(async {
         let f = Fixture::start(owner_recorder()).await;
@@ -1413,7 +1427,7 @@ async fn owner_update_strictly_parses_bounded_settings_before_reaching_the_runti
     .await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn owner_outcomes_map_to_explicit_statuses_without_details() {
     timed(async {
         let unavailable = Fixture::start(Recorder::new()).await;

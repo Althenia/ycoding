@@ -119,7 +119,7 @@ fn visible(
     )
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn project_is_visible_only_to_exact_master_and_supervisor_roles() {
     let world = world().await;
     let agent = agent::empty("build".into());
@@ -146,7 +146,7 @@ async fn project_is_visible_only_to_exact_master_and_supervisor_roles() {
     );
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn scoping_preserves_agent_permissions_ceilings_and_subagent_restrictions() {
     let world = world().await;
     let mut agent = agent::empty("build".into());
@@ -175,7 +175,7 @@ async fn scoping_preserves_agent_permissions_ceilings_and_subagent_restrictions(
     );
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn scope_is_resolved_from_current_coordination_state() {
     let world = world().await;
     let agent = agent::empty("build".into());
@@ -197,11 +197,11 @@ async fn scope_is_resolved_from_current_coordination_state() {
     assert!(visible(&world, "ses_master", &agent, &[]).0);
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn an_unbound_project_runtime_fails_closed_without_a_permission_prompt() {
     let world = world().await;
     assert!(world.runtime.get().is_none());
-    let settled = tokio::time::timeout(
+    let settled = ycoding_core::exec::timeout(
         Duration::from_secs(5),
         world.registry.materialize(&[]).invoke(
             project::NAME,
@@ -217,7 +217,7 @@ async fn an_unbound_project_runtime_fails_closed_without_a_permission_prompt() {
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn project_create_direct_provider_advertises_the_model_object() {
     use ycoding_ai::{auth::Credential, llm::Request, openai_codex};
     use ycoding_schema::JsonValue;
@@ -345,7 +345,7 @@ fn provider_tool_call(
         .unwrap()
 }
 
-#[tokio::test]
+#[compio::test]
 async fn project_create_preserves_each_model_in_direct_and_nested_placements() {
     use serde_json::{Value, json};
     use ycoding_ai::{auth::Credential, llm::Request, openai_codex};
@@ -582,7 +582,7 @@ async fn coordination_voice(world: &World, session: &str) -> Option<String> {
     }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn coordination_instructions_follow_each_sessions_project_role() {
     let world = world().await;
     let master = coordination_voice(&world, "ses_master").await.unwrap();
@@ -605,7 +605,7 @@ async fn coordination_instructions_follow_each_sessions_project_role() {
     assert!(coordination_voice(&world, "ses_absent").await.is_none());
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn rendered_system_prompts_require_explicit_steer_only_for_coordinators() {
     let world = world().await;
     let agent = agent::empty("build".into());
@@ -649,7 +649,7 @@ async fn rendered_system_prompts_require_explicit_steer_only_for_coordinators() 
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn project_executor_effective_prompt_can_delegate_only_within_its_assignment() {
     let world = world().await;
     let text = prompt_support::effective_prompt(&world.prompts, "ses_member", "god").await;
@@ -661,7 +661,7 @@ async fn project_executor_effective_prompt_can_delegate_only_within_its_assignme
     println!("<<<executor-member>>>\n{text}\n<<<end:executor-member>>>");
 }
 
-#[tokio::test]
+#[compio::test]
 async fn master_subagent_effective_prompt_remains_read_only_and_cannot_delegate() {
     let world = world().await;
     let text = prompt_support::effective_prompt(&world.prompts, "ses_scout", "zeus").await;

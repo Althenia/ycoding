@@ -88,12 +88,12 @@ fn analyzer(input: &Services) -> ycoding_core::session::image_analyzer::Service 
     )
 }
 
-#[tokio::test]
+#[compio::test]
 async fn first_admitted_root_prompt_automatically_renames_without_extra_model_work() {
     let store = support::store();
     let service = Service::new(store.client());
     admit(&service).await;
-    let (endpoint, mut requests, server) = server(vec![TEXT]).await;
+    let (endpoint, requests, server) = server(vec![TEXT]).await;
     let input = services(
         &store,
         &endpoint,
@@ -108,7 +108,7 @@ async fn first_admitted_root_prompt_automatically_renames_without_extra_model_wo
     coordinator.run(&id).await.unwrap();
     coordinator.shutdown().await.unwrap();
     server.await.unwrap();
-    assert!(requests.recv().await.is_some());
+    assert!(requests.recv().await.is_ok());
     assert_eq!(provider_requests(&store).len(), 1);
     assert_eq!(
         service.get(&id).unwrap().unwrap().title.as_str(),
@@ -160,7 +160,7 @@ async fn rename(service: &Service, title: &str) {
         .unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn first_prompt_title_skips_off_children_and_explicit_renames_and_survives_owner_replacement()
 {
     use ycoding_core::tools::policy::helper::TitleMode;
@@ -182,7 +182,7 @@ async fn first_prompt_title_skips_off_children_and_explicit_renames_and_survives
             rename(&service, "Chosen title").await;
         }
         admit(&service).await;
-        let (endpoint, mut requests, server) = server(vec![TEXT, TEXT]).await;
+        let (endpoint, requests, server) = server(vec![TEXT, TEXT]).await;
         let make = || {
             let mut input = services(
                 &store,
@@ -227,8 +227,8 @@ async fn first_prompt_title_skips_off_children_and_explicit_renames_and_survives
         reopened.run(&id).await.unwrap();
         reopened.shutdown().await.unwrap();
         server.await.unwrap();
-        assert!(requests.recv().await.is_some());
-        assert!(requests.recv().await.is_some());
+        assert!(requests.recv().await.is_ok());
+        assert!(requests.recv().await.is_ok());
         assert_eq!(provider_requests(&store).len(), 2);
         assert_eq!(
             service.get(&id).unwrap().unwrap().title.as_str(),
@@ -237,15 +237,15 @@ async fn first_prompt_title_skips_off_children_and_explicit_renames_and_survives
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn model_title_uses_selected_helper_account_and_ordinary_ledger_once_even_after_failure() {
     use ycoding_core::tools::policy::helper::{ModelSelection, Role, TitleMode};
     for failed in [false, true] {
         let store = support::store();
         let service = Service::new(store.client());
         admit(&service).await;
-        let (chat_endpoint, mut chats, chat_server) = server(vec![TEXT, TEXT]).await;
-        let (title_endpoint, mut titles, title_server) =
+        let (chat_endpoint, chats, chat_server) = server(vec![TEXT, TEXT]).await;
+        let (title_endpoint, titles, title_server) =
             server_status(vec![if failed { (400, "{}") } else { (200, TEXT) }]).await;
         let mut input = services(
             &store,
@@ -313,8 +313,8 @@ async fn model_title_uses_selected_helper_account_and_ordinary_ledger_once_even_
         coordinator.shutdown().await.unwrap();
         chat_server.await.unwrap();
         title_server.await.unwrap();
-        assert!(chats.recv().await.is_some());
-        assert!(chats.recv().await.is_some());
+        assert!(chats.recv().await.is_ok());
+        assert!(chats.recv().await.is_ok());
         let request = wire(titles.recv().await.unwrap());
         assert_eq!(request["model"], "title-helper");
         assert_eq!(request["_testAuthorization"], "Bearer title-fixture");
@@ -367,7 +367,7 @@ async fn model_title_uses_selected_helper_account_and_ordinary_ledger_once_even_
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn in_flight_title_respects_same_value_explicit_rename_and_cancellation_without_replay() {
     use ycoding_core::{
         session::run_coordinator::InterruptReason,
@@ -377,8 +377,8 @@ async fn in_flight_title_respects_same_value_explicit_rename_and_cancellation_wi
         let store = support::store();
         let service = Service::new(store.client());
         admit(&service).await;
-        let (endpoint, mut chats, chat_server) = server(vec![TEXT, TEXT]).await;
-        let ended = Arc::new(tokio::sync::Notify::new());
+        let (endpoint, chats, chat_server) = server(vec![TEXT, TEXT]).await;
+        let ended = Arc::new(maitake_sync::WaitQueue::new());
         let feed = ycoding_core::event_feed::Feed::attach(&store.client());
         let _events = feed
             .subscribe_types(
@@ -386,12 +386,12 @@ async fn in_flight_title_respects_same_value_explicit_rename_and_cancellation_wi
                 &["session.step.ended.1"],
                 {
                     let ended = ended.clone();
-                    move || ended.notify_one()
+                    move || ended.wake()
                 },
             )
             .unwrap();
-        let started = Arc::new(tokio::sync::Notify::new());
-        let release = Arc::new(tokio::sync::Notify::new());
+        let started = Arc::new(maitake_sync::WaitQueue::new());
+        let release = Arc::new(maitake_sync::WaitQueue::new());
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let title_endpoint = format!("http://{}", listener.local_addr().unwrap());
         let app = axum::Router::new().fallback(axum::routing::post({
@@ -401,15 +401,15 @@ async fn in_flight_title_respects_same_value_explicit_rename_and_cancellation_wi
                 let started = started.clone();
                 let release = release.clone();
                 async move {
-                    started.notify_one();
-                    release.notified().await;
+                    started.wake();
+                    let _ = release.wait().await;
                     ([("content-type", "text/event-stream")], TEXT)
                 }
             }
         }));
-        let (stop, done) = tokio::sync::oneshot::channel();
-        let title_server = tokio::spawn(async {
-            axum::serve(listener, app)
+        let (stop, done) = futures_channel::oneshot::channel();
+        let title_server = ycoding_core::exec::spawn_local(async {
+            cyper_axum::serve(listener, app)
                 .with_graceful_shutdown(async {
                     let _ = done.await;
                 })
@@ -448,20 +448,20 @@ async fn in_flight_title_respects_same_value_explicit_rename_and_cancellation_wi
         };
         let id = session::Id::new("ses_one").unwrap();
         let coordinator = Coordinator::new(Arc::new(make()));
-        let running = tokio::spawn({
+        let running = ycoding_core::exec::spawn({
             let coordinator = coordinator.clone();
             let id = id.clone();
             async move { coordinator.run(&id).await }
         });
-        tokio::time::timeout(std::time::Duration::from_secs(5), started.notified())
+        let _ = ycoding_core::exec::timeout(std::time::Duration::from_secs(5), started.wait())
             .await
             .unwrap();
-        assert!(chats.recv().await.is_some());
-        tokio::time::timeout(std::time::Duration::from_secs(5), ended.notified())
+        assert!(chats.recv().await.is_ok());
+        let _ = ycoding_core::exec::timeout(std::time::Duration::from_secs(5), ended.wait())
             .await
             .unwrap();
         if cancelled {
-            tokio::time::timeout(
+            ycoding_core::exec::timeout(
                 std::time::Duration::from_secs(5),
                 coordinator.interrupt(&id, InterruptReason::User),
             )
@@ -471,7 +471,7 @@ async fn in_flight_title_respects_same_value_explicit_rename_and_cancellation_wi
         } else {
             rename(&service, "Test").await;
         }
-        release.notify_one();
+        release.wake();
         let outcome = running.await.unwrap();
         assert!(outcome.is_ok() || cancelled, "{outcome:?}");
         coordinator.shutdown().await.unwrap();
@@ -489,7 +489,7 @@ async fn in_flight_title_respects_same_value_explicit_rename_and_cancellation_wi
         let reopened = Coordinator::new(Arc::new(make()));
         reopened.run(&id).await.unwrap();
         reopened.shutdown().await.unwrap();
-        assert!(chats.recv().await.is_some());
+        assert!(chats.recv().await.is_ok());
         assert_eq!(
             provider_requests(&store)
                 .iter()
@@ -507,13 +507,13 @@ async fn in_flight_title_respects_same_value_explicit_rename_and_cancellation_wi
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn reference_catalog_reaches_the_actual_first_request() {
     use ycoding_core::resources::{mcp, reference, skill};
     let store = support::store();
     let service = Service::new(store.client());
     admit(&service).await;
-    let (endpoint, mut requests, server) = server(vec![TEXT]).await;
+    let (endpoint, requests, server) = server(vec![TEXT]).await;
     let input = services(
         &store,
         &endpoint,
@@ -540,7 +540,7 @@ async fn reference_catalog_reaches_the_actual_first_request() {
         system_prompt_paths: None,
         configuration: input.configuration.clone().unwrap(),
         registry: input.tools.clone(),
-        skills: Arc::new(tokio::sync::Mutex::new(skill::Service::new(
+        skills: Arc::new(maitake_sync::Mutex::new(skill::Service::new(
             &std::env::temp_dir(),
         ))),
         mcp: Arc::downgrade(&mcp),
@@ -587,14 +587,14 @@ async fn reference_catalog_reaches_the_actual_first_request() {
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn reference_add_change_remove_and_unchanged_generation_reach_requests_and_one_instruction_epoch()
  {
     use ycoding_core::resources::{mcp, reference, skill};
     let store = support::store();
     let service = Service::new(store.client());
     let id = session::Id::new("ses_one").unwrap();
-    let (endpoint, mut requests, server) = server(vec![TEXT; 6]).await;
+    let (endpoint, requests, server) = server(vec![TEXT; 6]).await;
     let mcp = Arc::new(
         mcp::Service::new(
             &[],
@@ -674,7 +674,7 @@ async fn reference_add_change_remove_and_unchanged_generation_reach_requests_and
             system_prompt_paths: None,
             configuration: input.configuration.clone().unwrap(),
             registry: input.tools.clone(),
-            skills: Arc::new(tokio::sync::Mutex::new(skill::Service::new(
+            skills: Arc::new(maitake_sync::Mutex::new(skill::Service::new(
                 &std::env::temp_dir(),
             ))),
             mcp: Arc::downgrade(&mcp),
@@ -729,7 +729,7 @@ async fn reference_add_change_remove_and_unchanged_generation_reach_requests_and
     mcp.shutdown().await.unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn hidden_undescribed_denied_and_capability_inaccessible_references_never_enter_request_or_epoch()
  {
     use ycoding_core::resources::{mcp, reference, skill, tool_output_store};
@@ -744,7 +744,7 @@ async fn hidden_undescribed_denied_and_capability_inaccessible_references_never_
         let store = support::store();
         let service = Service::new(store.client());
         admit(&service).await;
-        let (endpoint, mut requests, server) = server(vec![TEXT]).await;
+        let (endpoint, requests, server) = server(vec![TEXT]).await;
         let mut input = services(
             &store,
             &endpoint,
@@ -847,7 +847,7 @@ async fn hidden_undescribed_denied_and_capability_inaccessible_references_never_
         let context = ycoding_core::session::instruction_assembly::Context {
             system_prompt_paths: None,
             configuration: input.configuration.clone().unwrap(), registry: input.tools.clone(),
-            skills: Arc::new(tokio::sync::Mutex::new(skill::Service::new(&std::env::temp_dir()))), mcp: Arc::downgrade(&mcp), coordination: ycoding_core::coordination::Service::new(store.client(), input.events.clone()),
+            skills: Arc::new(maitake_sync::Mutex::new(skill::Service::new(&std::env::temp_dir()))), mcp: Arc::downgrade(&mcp), coordination: ycoding_core::coordination::Service::new(store.client(), input.events.clone()),
             references: ycoding_core::resources::domain_state::DomainState::new(reference::Service::from_infos(vec![ycoding_schema::reference::Info::decode(&parse_json(&format!(r#"{{"name":"secret-reference","path":"/secret","hidden":{},{}"source":{{"type":"local","path":"/secret"}}}}"#, case == "hidden", if case == "undescribed" { "" } else { "\"description\":\"secret-description\"," })).unwrap()).unwrap()])),
         };
         let coordinator = Coordinator::new(Arc::new(Local::new(input).with_instructions(context)));
@@ -871,9 +871,9 @@ async fn hidden_undescribed_denied_and_capability_inaccessible_references_never_
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn responses_replays_recall_at_its_original_position_until_access_is_denied() {
-    let mut f = RecallRounds::new(vec![RESPONSES_TOOL, RESPONSES, RESPONSES]).await;
+    let f = RecallRounds::new(vec![RESPONSES_TOOL, RESPONSES, RESPONSES]).await;
     let mut input = services(
         &f.store,
         &f.endpoint,
@@ -916,7 +916,7 @@ async fn responses_replays_recall_at_its_original_position_until_access_is_denie
     f.finish(coordinator).await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn privacy_and_continuation_configuration_reaches_direct_responses() {
     for (state, mode, stored, continued, compacted) in [
         ("stateless", "on", false, false, false),
@@ -929,7 +929,7 @@ async fn privacy_and_continuation_configuration_reaches_direct_responses() {
         initial_context(&store);
         let service = Service::new(store.client());
         admit(&service).await;
-        let (endpoint, mut requests, server) = server(vec![
+        let (endpoint, requests, server) = server(vec![
             if compacted {
                 with_compaction_item()
             } else {
@@ -979,7 +979,7 @@ async fn privacy_and_continuation_configuration_reaches_direct_responses() {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn cache_modes_and_retention_are_gated_on_the_selected_route_and_api_model() {
     for (provider, package, model, mode, retention, options, legacy) in [
         (
@@ -1050,7 +1050,7 @@ async fn cache_modes_and_retention_are_gated_on_the_selected_route_and_api_model
         initial_context(&store);
         let service = Service::new(store.client());
         admit(&service).await;
-        let (endpoint, mut requests, server) = server(vec![RESPONSES]).await;
+        let (endpoint, requests, server) = server(vec![RESPONSES]).await;
         let coordinator = Coordinator::new(Arc::new(Local::new(services(
             &store,
             &endpoint,
@@ -1088,7 +1088,7 @@ async fn cache_modes_and_retention_are_gated_on_the_selected_route_and_api_model
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn anthropic_ttl_obeys_policy_capability_and_root_or_child_pacing() {
     for (package, model, ttl, child, expected) in [
         ("@ai-sdk/anthropic", "claude-sonnet-4-5", "5m", false, false),
@@ -1161,7 +1161,7 @@ async fn anthropic_ttl_obeys_policy_capability_and_root_or_child_pacing() {
         }
         let service = Service::new(store.client());
         admit(&service).await;
-        let (endpoint, mut requests, server) = server(vec![ONE_HOUR]).await;
+        let (endpoint, requests, server) = server(vec![ONE_HOUR]).await;
         let coordinator = Coordinator::new(Arc::new(Local::new(services(
             &store,
             &endpoint,
@@ -1224,7 +1224,7 @@ async fn attach(service: &Service, attachments: &attachment_store::Store) {
         .unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn image_capability_and_unavailable_analyzer_lower_to_model_visible_fallbacks() {
     for (vision, config, reason) in [
         (false, "{}", Some("image analyzer not configured")),
@@ -1236,7 +1236,7 @@ async fn image_capability_and_unavailable_analyzer_lower_to_model_visible_fallba
         (true, "{}", None),
     ] {
         let store = support::store();
-        let (endpoint, mut requests, server) = server(vec![TEXT]).await;
+        let (endpoint, requests, server) = server(vec![TEXT]).await;
         let input = services(
             &store,
             &endpoint,
@@ -1265,10 +1265,10 @@ async fn image_capability_and_unavailable_analyzer_lower_to_model_visible_fallba
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn configured_analyzer_runs_before_the_session_request_and_reuses_successful_analysis() {
     let store = support::store();
-    let (endpoint, mut requests, server) = server(vec![ANALYSIS, TEXT, TEXT]).await;
+    let (endpoint, requests, server) = server(vec![ANALYSIS, TEXT, TEXT]).await;
     let mut input = services(
         &store,
         &endpoint,
@@ -1307,7 +1307,7 @@ async fn configured_analyzer_runs_before_the_session_request_and_reuses_successf
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn analyzer_failures_and_limits_are_visible_without_image_media_in_the_session_request() {
     for (settings, rejected) in [(r#""max_bytes":1"#, false), (r#""max_bytes":20"#, true)] {
         let store = support::store();
@@ -1319,7 +1319,7 @@ async fn analyzer_failures_and_limits_are_visible_without_image_media_in_the_ses
         } else {
             vec![(200, TEXT)]
         };
-        let (endpoint, mut requests, server) = server_status(replies).await;
+        let (endpoint, requests, server) = server_status(replies).await;
         let mut input = services(
             &store,
             &endpoint,
@@ -1352,13 +1352,13 @@ async fn analyzer_failures_and_limits_are_visible_without_image_media_in_the_ses
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn tool_result_images_are_analyzed_or_described_before_the_next_step() {
     for (vision, analyze) in [(false, false), (true, false), (false, true)] {
         let store = support::store();
         let service = Service::new(store.client());
         admit(&service).await;
-        let (endpoint, mut requests, server) = server(if analyze {
+        let (endpoint, requests, server) = server(if analyze {
             vec![TOOL, ANALYSIS, TEXT]
         } else {
             vec![TOOL, TEXT]
@@ -1531,14 +1531,14 @@ async fn extension(
     )
 }
 
-#[tokio::test]
+#[compio::test]
 async fn real_process_session_context_hooks_reach_the_wire_in_registration_order() {
     let fixture = ToolFixture::new();
     fixture.authority.session("ses_one", None, 1, false, None);
     let store = support::store();
     let service = Service::new(store.client());
     admit(&service).await;
-    let (endpoint, mut requests, server) = server(vec![TEXT]).await;
+    let (endpoint, requests, server) = server(vec![TEXT]).await;
     let mut input = services(
         &store,
         &endpoint,
@@ -1579,14 +1579,14 @@ async fn real_process_session_context_hooks_reach_the_wire_in_registration_order
     assert!(body.contains("\"model\":\"text-model\""));
 }
 
-#[tokio::test]
+#[compio::test]
 async fn failed_context_hook_is_visible_and_does_not_block_following_hooks() {
     let fixture = ToolFixture::new();
     fixture.authority.session("ses_one", None, 1, false, None);
     let store = support::store();
     let service = Service::new(store.client());
     admit(&service).await;
-    let (endpoint, mut requests, server) = server(vec![TEXT]).await;
+    let (endpoint, requests, server) = server(vec![TEXT]).await;
     let mut input = services(
         &store,
         &endpoint,
@@ -1618,14 +1618,14 @@ async fn failed_context_hook_is_visible_and_does_not_block_following_hooks() {
     assert!(body.contains("system-A"));
 }
 
-#[tokio::test]
+#[compio::test]
 async fn hooked_definitions_preserve_the_advertised_handlers_and_canonicalize_schema_order() {
     let fixture = ToolFixture::new();
     fixture.authority.session("ses_one", None, 1, false, None);
     let store = support::store();
     let service = Service::new(store.client());
     admit(&service).await;
-    let (endpoint, mut requests, server) = server(vec![
+    let (endpoint, requests, server) = server(vec![
         Box::leak(
             TOOL.replace("\\\"echo\\\"", "\\\"demo_echo\\\"")
                 .replace("\"name\":\"echo\"", "\"name\":\"demo_echo\"")
@@ -1680,7 +1680,7 @@ async fn hooked_definitions_preserve_the_advertised_handlers_and_canonicalize_sc
     assert!(second.contains("child output") || second.contains("yyyy"));
 }
 
-#[tokio::test]
+#[compio::test]
 async fn context_hooks_cannot_resurrect_denied_step_limited_or_recovery_tools() {
     for constraint in ["permission", "step-limit", "recovery", "omit", "restore"] {
         let fixture = ToolFixture::new();
@@ -1688,7 +1688,7 @@ async fn context_hooks_cannot_resurrect_denied_step_limited_or_recovery_tools() 
         let store = support::store();
         let service = Service::new(store.client());
         admit(&service).await;
-        let (endpoint, mut requests, server) = server(if constraint == "recovery" {
+        let (endpoint, requests, server) = server(if constraint == "recovery" {
             vec![EMPTY, TEXT]
         } else {
             vec![TEXT]

@@ -7,12 +7,12 @@ use crate::coordination::decisions::{
 };
 use crate::coordination::{Error as CoordError, runtime::DecisionOutcome};
 use crate::session::review;
+use futures_channel::oneshot;
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::{Arc, Mutex, OnceLock},
     time::Instant,
 };
-use tokio::sync::oneshot;
 pub(crate) use validation::{active, active as field_active, field_key};
 pub use validation::{automatic_answer, validate_answer, validate_field, validate_fields};
 use ycoding_schema::{
@@ -492,7 +492,7 @@ impl Forms {
             let service = self.clone();
             let form_id = form.id.clone();
             let form_for_task = form;
-            tokio::spawn(async move {
+            crate::exec::spawn(async move {
                 let invocation_key = format!(
                     "form:{}",
                     id_text(&form_for_task.id).to_utf8().unwrap_or_default()
@@ -623,7 +623,8 @@ impl Forms {
                         }
                     }
                 }
-            });
+            })
+            .detach();
             let cancel_service = self.clone();
             return Ok(Wait::new(receiver, move || {
                 cancellation.cancel();

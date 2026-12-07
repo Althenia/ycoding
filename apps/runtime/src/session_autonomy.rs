@@ -140,7 +140,7 @@ async fn submit(
     let (_, services) = core.locations.session_async(&id).await?;
     let worker = core.clone();
     let stopped = core.goal_workers.stopped.clone();
-    let (reply, receipt) = tokio::sync::oneshot::channel();
+    let (reply, receipt) = futures_channel::oneshot::channel();
     core.goal_workers.spawn(async move {
         let result = accept(
             &worker,
@@ -244,7 +244,7 @@ fn failure(error: Error) -> Failure {
 /// command connection closes. Shutdown cancels and joins them before the store.
 #[derive(Default)]
 pub(crate) struct Workers {
-    tasks: std::sync::Mutex<tokio::task::JoinSet<()>>,
+    tasks: std::sync::Mutex<ycoding_core::exec::JoinSet<()>>,
     stopped: Cancellation,
 }
 
@@ -369,10 +369,16 @@ async fn run_goal(
             }
         }
     };
-    let result = tokio::select! {
-        result = outcome => result,
-        _ = stopped.cancelled() => Err(RequestFailure::Interrupted),
-        _ = superseded => Err(RequestFailure::Superseded),
+    let result = {
+        use futures_util::FutureExt as _;
+        let mut outcome = std::pin::pin!(outcome.fuse());
+        let mut stop = std::pin::pin!(stopped.cancelled().fuse());
+        let mut superseded = std::pin::pin!(superseded.fuse());
+        futures_util::select! {
+            result = outcome => result,
+            _ = stop => Err(RequestFailure::Interrupted),
+            _ = superseded => Err(RequestFailure::Superseded),
+        }
     };
     cancellation.cancel();
     if let Err(code) = result

@@ -17,7 +17,7 @@ pub async fn branch(
         q.and_then(|q| q.workspace.as_ref()),
     )
     .await?;
-    let result = tokio::task::spawn_blocking(move || {
+    let result = ycoding_core::exec::spawn_blocking(move || {
         vcs::branch(&services.git, services.filesystem.directory())
     })
     .await
@@ -42,7 +42,7 @@ pub async fn status(
         q.and_then(|q| q.workspace.as_ref()),
     )
     .await?;
-    let result = tokio::task::spawn_blocking(move || {
+    let result = ycoding_core::exec::spawn_blocking(move || {
         vcs::status(&services.git, services.filesystem.directory())
     })
     .await
@@ -80,7 +80,7 @@ pub async fn diff(
     .await?;
     let mode = v5::VcsMode::try_from(request.query.mode)
         .map_err(|_| Failure::Invalid("Invalid diff mode".into()))?;
-    let result = tokio::task::spawn_blocking(move || {
+    let result = ycoding_core::exec::spawn_blocking(move || {
         vcs::diff(
             &services.git,
             services.filesystem.directory(),

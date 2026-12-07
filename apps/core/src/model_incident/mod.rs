@@ -23,7 +23,7 @@ const RECENT_DEFAULT: i64 = 20;
 pub enum Error {
     InvalidInput(&'static str),
     Store(ycoding_store::Error),
-    Worker(tokio::task::JoinError),
+    Worker(crate::exec::TaskError),
 }
 impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -230,7 +230,7 @@ impl Service {
         &self,
         work: impl FnOnce() -> Result<T, ycoding_store::Error> + Send + 'static,
     ) -> Result<T, Error> {
-        Ok(tokio::task::spawn_blocking(work)
+        Ok(crate::exec::spawn_blocking(work)
             .await
             .map_err(Error::Worker)??)
     }

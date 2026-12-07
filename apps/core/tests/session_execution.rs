@@ -1,5 +1,5 @@
+use maitake_sync::Semaphore;
 use std::sync::{Arc, Mutex};
-use tokio::sync::{Semaphore, mpsc};
 use ycoding_core::session::{
     execution::{Execution, Locations, PrepareInputFuture, Runner, Terminal, terminal},
     pending::Request,
@@ -31,7 +31,7 @@ impl Locations for LocationMap {
     }
 }
 struct Gate {
-    started: mpsc::UnboundedSender<(session::Id, bool)>,
+    started: async_channel::Sender<(session::Id, bool)>,
     permits: Arc<Semaphore>,
     store: Service,
     prepared: Arc<Mutex<usize>>,
@@ -63,21 +63,21 @@ impl Runner for Gate {
         let store = self.store.clone();
         Box::pin(async move {
             started
-                .send((request.session_id.clone(), request.force))
+                .try_send((request.session_id.clone(), request.force))
                 .unwrap();
-            permits.acquire().await.unwrap().forget();
+            permits.acquire(1).await.unwrap().forget();
             store.promote_steers(&request.session_id, 40).await?;
             Ok(())
         })
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn process_global_execution_routes_session_placement_only_at_drain_and_advisory_wakes_require_inbox_work()
  {
     let store = support::store();
     let service = Service::new(store.client());
-    let (started, mut receiver) = mpsc::unbounded_channel();
+    let (started, receiver) = async_channel::unbounded();
     let runner = Arc::new(Gate {
         started,
         permits: Arc::new(Semaphore::new(0)),

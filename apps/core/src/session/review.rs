@@ -1240,7 +1240,7 @@ impl Service {
     pub async fn reconcile(&self, now: i64) -> Result<usize, Error> {
         let client = self.sessions.client.clone();
         let sessions =
-            tokio::task::spawn_blocking(move || -> Result<Vec<LosslessString>, StoreError> {
+            crate::exec::spawn_blocking(move || -> Result<Vec<LosslessString>, StoreError> {
                 let snapshot = client.snapshot()?;
                 let mut after: Option<Vec<u8>> = None;
                 let mut decided = Vec::new();

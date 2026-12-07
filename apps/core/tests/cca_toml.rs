@@ -126,7 +126,7 @@ async fn parse_error(text: &str) -> String {
         .to_owned()
 }
 
-#[tokio::test]
+#[compio::test]
 async fn tables_arrays_of_tables_key_quoting_and_insertion_order() {
     let source = [
         "model = \"synthetic\"",
@@ -157,7 +157,7 @@ async fn tables_arrays_of_tables_key_quoting_and_insertion_order() {
     assert_eq!(render(&source, &[&["absent"]]).await, None);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn string_representations_follow_the_literal_multiline_and_escape_rules() {
     let source = r##"quoted = 'has "double" quotes'
 back = "a\\b"
@@ -203,7 +203,7 @@ s_esc = "a\eb\x41"
     assert_eq!(render(source, &selected).await, Some(expected));
 }
 
-#[tokio::test]
+#[compio::test]
 async fn numbers_datetimes_arrays_inline_tables_and_quoted_keys() {
     let source = r##"zeta = 1
 alpha = 2.0
@@ -331,7 +331,7 @@ m_inline_empty = [{}]
     assert_eq!(render(source, &selected).await, Some(expected));
 }
 
-#[tokio::test]
+#[compio::test]
 async fn header_only_tables_empty_tables_multiline_inline_tables_and_projection_into_arrays() {
     let source = "m_dotted = { a.b = 1, c = [] }\ninl = {\n  a = 1,\n  b = 2,\n}\n[empty_table]\n[[aot]]\n[aot.sub]\nk = 1\n[[aot]]\nv = 2\n[[aot.inner]]\nq = 1\n[tab]\n[tab.empty_child]\n[tab.val_child]\nx = 1\n[outer]\nv = 1\n[outer.mid.inner]\nw = 2\n";
     assert_eq!(
@@ -362,7 +362,7 @@ async fn header_only_tables_empty_tables_multiline_inline_tables_and_projection_
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn multiline_commented_trailing_comma_inline_tables_render_as_canonical_sections() {
     assert_eq!(
         render("v = {\n a = 1, # c\n b = 2,\n}\n", &[&["v"]])
@@ -372,7 +372,7 @@ async fn multiline_commented_trailing_comma_inline_tables_render_as_canonical_se
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn implicit_parent_declared_later_keeps_its_original_position() {
     assert_eq!(
         render("[a.x]\nv = 1\n[b]\nv = 2\n[a]\nv = 3\n", &[&["a"], &["b"]])
@@ -382,7 +382,7 @@ async fn implicit_parent_declared_later_keeps_its_original_position() {
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn array_of_tables_descent_and_dotted_key_state() {
     assert_eq!(
         render("[[a]]\nx = 1\n[a.b]\ny = 2\n[[a]]\nx = 3\n", &[&["a"]])
@@ -398,7 +398,7 @@ async fn array_of_tables_descent_and_dotted_key_state() {
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn integer_domain_radix_forms_and_overflow_cursor_positions() {
     assert_eq!(
         render("x = 9223372036854775807\n", &[&["x"]])
@@ -441,7 +441,7 @@ async fn integer_domain_radix_forms_and_overflow_cursor_positions() {
     assert_eq!(parse_error("x = +0x1\n").await, "1:7: invalid number");
 }
 
-#[tokio::test]
+#[compio::test]
 async fn floats_keep_signed_nan_signed_zero_infinities_and_reject_overflow() {
     assert_eq!(
         render(
@@ -462,7 +462,7 @@ async fn floats_keep_signed_nan_signed_zero_infinities_and_reject_overflow() {
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn finite_floats_use_the_javascript_number_string_digits_expanded_without_exponents() {
     let source = "a = 1e21\nb = 1e-7\nc = 5e-324\nd = 1.7976931348623157e308\ne = 9007199254740993.0\nf = 0.30000000000000004\ng = 123456789012345680000.0\nh = 1e-6\ni = 2.2250738585072014e-308\nj = -1e21\nk = 1967805326562213.2\n";
     let expected = [
@@ -488,7 +488,7 @@ async fn finite_floats_use_the_javascript_number_string_digits_expanded_without_
     assert_eq!(render(source, &selected).await, Some(expected));
 }
 
-#[tokio::test]
+#[compio::test]
 async fn datetime_precision_offsets_and_calendar_bounds() {
     for (source, expected) in [
         ("x = 07:32\n", "x = 07:32:00\n"),
@@ -538,7 +538,7 @@ async fn datetime_precision_offsets_and_calendar_bounds() {
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn first_error_in_source_order_wins_with_line_and_column() {
     assert_eq!(parse_error("bad = = 1\n").await, "1:7: invalid value");
     assert_eq!(
@@ -576,7 +576,7 @@ async fn first_error_in_source_order_wins_with_line_and_column() {
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn coordinates_count_utf16_units_and_reset_only_on_line_feed() {
     assert_eq!(
         parse_error("\"\u{1F600}\" = 1 x\n").await,
@@ -590,12 +590,12 @@ async fn coordinates_count_utf16_units_and_reset_only_on_line_feed() {
     assert_eq!(parse_error("a =").await, "1:4: expected a value");
 }
 
-#[tokio::test]
+#[compio::test]
 async fn byte_order_mark_is_not_skipped() {
     assert_eq!(parse_error("\u{FEFF}x = 1\n").await, "1:1: invalid key");
 }
 
-#[tokio::test]
+#[compio::test]
 async fn string_grammar_errors() {
     assert_eq!(
         parse_error("x = \"\\q\"\n").await,
@@ -639,7 +639,7 @@ async fn string_grammar_errors() {
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn multiline_strings_normalize_line_endings_and_continuations() {
     assert_eq!(
         render("a = \"\"\"\nline1\r\nline2\"\"\"\nb = \"\"\"one \\\n   two\"\"\"\nc = '''\nraw\\n'''\n", &[&["a"], &["b"], &["c"]]).await.as_deref(),
@@ -647,7 +647,7 @@ async fn multiline_strings_normalize_line_endings_and_continuations() {
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn unpaired_surrogate_selectors_match_no_key_but_keep_the_parent_table() {
     let base = Scratch::new();
     put(
@@ -684,7 +684,7 @@ async fn unpaired_surrogate_selectors_match_no_key_but_keep_the_parent_table() {
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn half_astral_code_unit_in_an_error_detail_reaches_the_error_message_losslessly() {
     let base = Scratch::new();
     let file = base.join("home").join(".codex").join("config.toml");
@@ -703,7 +703,7 @@ async fn half_astral_code_unit_in_an_error_detail_reaches_the_error_message_loss
     assert!(error.message.as_str().is_none());
 }
 
-#[tokio::test]
+#[compio::test]
 async fn deeply_nested_documents_are_accepted_without_a_cutoff() {
     let depth = 100_000;
     let source = format!("x = {}{}\n", "[".repeat(depth), "]".repeat(depth));

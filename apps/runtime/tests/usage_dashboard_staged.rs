@@ -19,8 +19,11 @@ use ycoding_protocol::{
 };
 use ycoding_runtime::{Environment, LocalAuth, Settled, Staging, Subscriptions, standard};
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+static WORLD_USAGE: async_lock::Mutex<()> = async_lock::Mutex::new(());
+
+#[compio::test]
 async fn web_dashboard_local_and_utc_reports_prepare_from_synthetic_usage() {
+    let _world = WORLD_USAGE.lock().await;
     fn domain(value: &ycoding_core::ycoding_schema::JsonValue) -> Domain {
         use ycoding_core::ycoding_schema::JsonValue;
         match value {
@@ -212,7 +215,7 @@ async fn web_dashboard_local_and_utc_reports_prepare_from_synthetic_usage() {
     }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn missing_stage_returns_preparing_without_provider_resolution_or_pricing_even_on_refresh() {
     let store = Store::disposable(
         Options::core(),
@@ -266,7 +269,7 @@ async fn missing_stage_returns_preparing_without_provider_resolution_or_pricing_
             65_536,
         )
         .unwrap();
-        let result = tokio::time::timeout(
+        let result = ycoding_core::exec::timeout(
             std::time::Duration::from_secs(5),
             dispatcher.invoke(
                 environment.clone(),
@@ -309,8 +312,9 @@ async fn missing_stage_returns_preparing_without_provider_resolution_or_pricing_
     }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn dashboard_waits_for_matching_accounting_while_quota_only_reads_remain_available() {
+    let _world = WORLD_USAGE.lock().await;
     use ycoding_core::{
         resources::{credential, model::quota},
         session::store::Service,

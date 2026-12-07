@@ -1,40 +1,38 @@
 #[cfg(unix)]
 mod skills;
 
-use crate::resources::downstream::ToolResultPayload;
+use crate::{exec::CancellationToken, resources::downstream::ToolResultPayload};
 #[cfg(unix)]
-use rmcp::{
-    RoleServer, ServerHandler, ServiceExt,
-    model::{
-        CacheScope, CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock,
-        CustomRequest, CustomResult, DiscoverResult, ErrorCode, ErrorData, ExtensionCapabilities,
-        Implementation, ListResourceTemplatesResult, ListResourcesResult, ListToolsResult,
-        PaginatedRequestParams, ProgressNotificationParam, ProtocolVersion,
-        ReadResourceRequestParams, ReadResourceResponse, ReadResourceResult, ResourceContents,
-        ServerCapabilities, ServerConfig, Tool,
+use crate::{
+    exec::{JoinSet, MissedTickBehavior, TaskHandle, interval, spawn, spawn_local, timeout},
+    resources::mcp::protocol::{
+        CacheScope, CallToolResult, ContentBlock, DiscoverResult, ErrorCode, ErrorData,
+        Implementation, JsonRpcMessage, JsonRpcRequest, KNOWN_SERVER_VERSIONS, META_SERVER_INFO,
+        RequestId, Tool, has_initialize, is_modern, missing_required_request_meta,
     },
-    service::{Peer, RequestContext},
 };
 #[cfg(unix)]
+use compio::{
+    BufResult,
+    buf::IoBufMut,
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
+    net::{UnixListener, UnixStream},
+};
+use futures_channel::oneshot;
+#[cfg(unix)]
+use futures_util::FutureExt;
+#[cfg(unix)]
+use see::sync as watch;
+#[cfg(unix)]
 use std::{
-    collections::{BTreeMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     os::unix::fs::DirBuilderExt,
-    pin::Pin,
     sync::{Arc, Mutex, RwLock},
-    task::{Context, Poll},
     time::Duration,
 };
 use std::{
     io,
     path::{Path, PathBuf},
-};
-use tokio::sync::{mpsc, oneshot};
-#[cfg(unix)]
-use tokio::{
-    io::{AsyncRead, AsyncReadExt, ReadBuf},
-    net::UnixListener,
-    sync::watch,
-    task::JoinHandle,
 };
 use ycoding_ai::llm::ToolDefinition;
 
@@ -49,7 +47,7 @@ pub struct Proposal {
     pub native_tool_use_id: Option<String>,
     pub name: String,
     pub arguments: serde_json::Value,
-    pub cancelled: tokio_util::sync::CancellationToken,
+    pub cancelled: CancellationToken,
     pub(crate) reply: oneshot::Sender<ToolResultPayload>,
 }
 
@@ -75,15 +73,15 @@ impl Proposal {
 
 pub struct Bridge {
     relay: Relay,
-    proposals: mpsc::Receiver<Proposal>,
+    proposals: async_channel::Receiver<Proposal>,
     #[cfg(unix)]
     catalog: Arc<RwLock<Arc<Catalog>>>,
     #[cfg(unix)]
-    peers: Arc<Mutex<BTreeMap<u64, Peer<RoleServer>>>>,
+    peers: Arc<Mutex<BTreeMap<u64, ServerPeer>>>,
     #[cfg(unix)]
     style: skills::ProviderStyle,
     #[cfg(unix)]
-    task: JoinHandle<()>,
+    task: TaskHandle<()>,
     #[cfg(unix)]
     directory: PathBuf,
 }
@@ -137,7 +135,7 @@ impl Catalog {
                 definition,
             ));
             if claude_hints {
-                let mut meta = rmcp::model::MetaObject::new();
+                let mut meta = serde_json::Map::new();
                 meta.insert("anthropic/alwaysLoad".into(), serde_json::Value::Bool(true));
                 meta.insert(
                     "anthropic/maxResultSizeChars".into(),
@@ -211,10 +209,53 @@ impl Catalog {
 
 #[cfg(unix)]
 #[derive(Clone)]
+struct ServerPeer {
+    outbound: async_channel::Sender<JsonRpcMessage>,
+}
+
+#[cfg(unix)]
+impl ServerPeer {
+    async fn send_message(&self, message: JsonRpcMessage) -> io::Result<()> {
+        self.outbound
+            .send(message)
+            .await
+            .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "MCP peer closed"))
+    }
+
+    async fn notify_tool_list_changed(&self) -> io::Result<()> {
+        self.send_message(JsonRpcMessage::notification(
+            "notifications/tools/list_changed",
+            None,
+        ))
+        .await
+    }
+
+    async fn notify_resource_list_changed(&self) -> io::Result<()> {
+        self.send_message(JsonRpcMessage::notification(
+            "notifications/resources/list_changed",
+            None,
+        ))
+        .await
+    }
+
+    async fn notify_progress(&self, token: serde_json::Value, progress: f64) -> io::Result<()> {
+        self.send_message(JsonRpcMessage::notification(
+            "notifications/progress",
+            Some(serde_json::json!({
+                "progressToken": token,
+                "progress": progress,
+            })),
+        ))
+        .await
+    }
+}
+
+#[cfg(unix)]
+#[derive(Clone)]
 struct Handler {
     catalog: Arc<RwLock<Arc<Catalog>>>,
-    peers: Arc<Mutex<BTreeMap<u64, Peer<RoleServer>>>>,
-    proposals: mpsc::Sender<Proposal>,
+    peers: Arc<Mutex<BTreeMap<u64, ServerPeer>>>,
+    proposals: async_channel::Sender<Proposal>,
     active: Arc<Mutex<HashSet<String>>>,
     native: Arc<Mutex<BTreeMap<String, NativeCall>>>,
 }
@@ -239,7 +280,7 @@ struct NativeCall {
 #[cfg(unix)]
 struct PeerRegistration {
     id: u64,
-    peers: Arc<Mutex<BTreeMap<u64, Peer<RoleServer>>>>,
+    peers: Arc<Mutex<BTreeMap<u64, ServerPeer>>>,
 }
 
 #[cfg(unix)]
@@ -253,7 +294,7 @@ impl Drop for PeerRegistration {
 }
 
 #[cfg(unix)]
-struct AbortOnDrop(JoinHandle<()>);
+struct AbortOnDrop(TaskHandle<()>);
 
 #[cfg(unix)]
 impl Drop for AbortOnDrop {
@@ -269,37 +310,73 @@ struct LimitedRead<R> {
 }
 
 #[cfg(unix)]
-impl<R: AsyncRead + Unpin> AsyncRead for LimitedRead<R> {
-    fn poll_read(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &mut ReadBuf<'_>,
-    ) -> Poll<io::Result<()>> {
-        let start = buf.filled().len();
-        match Pin::new(&mut self.reader).poll_read(cx, buf) {
-            Poll::Ready(Ok(())) => {
-                let mut exceeded = false;
-                for byte in &buf.filled()[start..] {
+impl<R: AsyncRead> AsyncRead for LimitedRead<R> {
+    async fn read<B: IoBufMut>(&mut self, buf: B) -> BufResult<usize, B> {
+        let BufResult(res, buf) = self.reader.read(buf).await;
+        match res {
+            Ok(n) => {
+                for byte in &buf.as_init()[..n] {
                     if *byte == b'\n' {
                         self.line_bytes = 0;
                     } else {
                         self.line_bytes += 1;
                     }
                     if self.line_bytes > 8 * 1024 * 1024 {
-                        exceeded = true;
-                        break;
+                        return BufResult(
+                            Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                "MCP message exceeds limit",
+                            )),
+                            buf,
+                        );
                     }
                 }
-                if exceeded {
-                    buf.set_filled(start);
-                    return Poll::Ready(Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "MCP message exceeds limit",
-                    )));
-                }
-                Poll::Ready(Ok(()))
+                BufResult(Ok(n), buf)
             }
-            other => other,
+            Err(error) => BufResult(Err(error), buf),
+        }
+    }
+}
+
+#[cfg(unix)]
+struct LineReader<R> {
+    reader: R,
+    buf: Vec<u8>,
+}
+
+#[cfg(unix)]
+impl<R: AsyncRead> LineReader<R> {
+    fn new(reader: R) -> Self {
+        Self {
+            reader,
+            buf: Vec::new(),
+        }
+    }
+
+    async fn read_line(&mut self, out: &mut String) -> io::Result<usize> {
+        loop {
+            if let Some(end) = self.buf.iter().position(|byte| *byte == b'\n') {
+                let line: Vec<u8> = self.buf.drain(..=end).collect();
+                let text = String::from_utf8(line)
+                    .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+                let len = text.len();
+                out.push_str(&text);
+                return Ok(len);
+            }
+            let BufResult(res, chunk) = self.reader.read(Vec::with_capacity(8192)).await;
+            let n = res?;
+            if n == 0 {
+                if self.buf.is_empty() {
+                    return Ok(0);
+                }
+                let line = std::mem::take(&mut self.buf);
+                let text = String::from_utf8(line)
+                    .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+                let len = text.len();
+                out.push_str(&text);
+                return Ok(len);
+            }
+            self.buf.extend_from_slice(&chunk[..n]);
         }
     }
 }
@@ -326,15 +403,18 @@ fn server_implementation() -> Implementation {
 }
 
 #[cfg(unix)]
-fn reject_cursor(params: Option<&PaginatedRequestParams>) -> Result<(), ErrorData> {
-    if params.and_then(|params| params.cursor.as_deref()).is_some() {
+fn reject_cursor(params: Option<&serde_json::Value>) -> Result<(), ErrorData> {
+    if params
+        .and_then(|params| params.get("cursor"))
+        .is_some_and(|cursor| !cursor.is_null())
+    {
         return Err(ErrorData::invalid_params("Invalid pagination cursor", None));
     }
     Ok(())
 }
 
 #[cfg(unix)]
-fn custom_result(mut payload: serde_json::Map<String, serde_json::Value>) -> CustomResult {
+fn custom_result(mut payload: serde_json::Map<String, serde_json::Value>) -> serde_json::Value {
     payload.insert(
         "resultType".into(),
         serde_json::Value::String("complete".into()),
@@ -344,7 +424,7 @@ fn custom_result(mut payload: serde_json::Map<String, serde_json::Value>) -> Cus
         "cacheScope".into(),
         serde_json::Value::String("private".into()),
     );
-    CustomResult::new(serde_json::Value::Object(payload))
+    serde_json::Value::Object(payload)
 }
 
 #[cfg(unix)]
@@ -356,6 +436,9 @@ fn validate_optional_cursor_params(params: Option<&serde_json::Value>) -> Result
         .as_object()
         .ok_or_else(|| ErrorData::invalid_params("Request params must be an object", None))?;
     for (key, value) in object {
+        if key == "_meta" {
+            continue;
+        }
         if key != "cursor" || !value.is_null() {
             return Err(ErrorData::invalid_params(
                 "Invalid request parameters",
@@ -376,7 +459,7 @@ fn required_uri_param(
         .ok_or_else(|| ErrorData::invalid_params("Request params must be an object", None))?;
     for (key, value) in object {
         match key.as_str() {
-            "uri" => {}
+            "_meta" | "uri" => {}
             "cursor" if allow_cursor && value.is_null() => {}
             _ => {
                 return Err(ErrorData::invalid_params(
@@ -394,102 +477,192 @@ fn required_uri_param(
 }
 
 #[cfg(unix)]
-impl ServerHandler for Handler {
-    fn get_info(&self) -> ServerConfig {
-        let mut extensions = ExtensionCapabilities::new();
-        let mut skills_ext = serde_json::Map::new();
-        skills_ext.insert("directoryRead".into(), serde_json::Value::Bool(true));
-        extensions.insert(
-            ycoding_schema::mcp_skill::EXTENSION_ID.to_owned(),
-            skills_ext,
+fn attach_modern_cache_fields(
+    payload: &mut serde_json::Map<String, serde_json::Value>,
+    modern: bool,
+) {
+    if modern {
+        payload.insert("resultType".into(), serde_json::json!("complete"));
+        payload.insert("ttlMs".into(), serde_json::json!(0));
+        payload.insert("cacheScope".into(), serde_json::json!("private"));
+    }
+}
+
+#[cfg(unix)]
+impl Handler {
+    fn capabilities_value(&self) -> serde_json::Value {
+        serde_json::json!({
+            "tools": { "listChanged": true },
+            "resources": { "listChanged": true },
+            "extensions": {
+                ycoding_schema::mcp_skill::EXTENSION_ID: {
+                    "directoryRead": true
+                }
+            }
+        })
+    }
+
+    fn discover_result(&self) -> DiscoverResult {
+        let mut meta = serde_json::Map::new();
+        meta.insert(
+            META_SERVER_INFO.into(),
+            serde_json::to_value(server_implementation()).expect("serverInfo serialization"),
         );
-        let capabilities = ServerCapabilities::builder()
-            .enable_tools()
-            .enable_tool_list_changed()
-            .enable_resources()
-            .enable_resources_list_changed()
-            .enable_extensions_with(extensions)
-            .build();
-        let config = ServerConfig::new(capabilities)
-            .with_protocol_version(ProtocolVersion::V_2026_07_28)
-            .with_server_info(server_implementation());
-        let catalog = self.catalog();
-        match catalog.skills.instructions() {
-            Some(instructions) => config.with_instructions(instructions),
-            None => config,
+        DiscoverResult {
+            result_type: "complete".into(),
+            supported_versions: KNOWN_SERVER_VERSIONS
+                .iter()
+                .map(|version| (*version).to_owned())
+                .collect(),
+            capabilities: self.capabilities_value(),
+            instructions: self.catalog().skills.instructions().map(str::to_owned),
+            ttl_ms: 0,
+            cache_scope: CacheScope::Private,
+            meta: Some(meta),
         }
     }
 
-    async fn discover(&self, _: RequestContext<RoleServer>) -> Result<DiscoverResult, ErrorData> {
-        Ok(DiscoverResult::from_server_info(
-            self.supported_protocol_versions().into_owned(),
-            self.get_info(),
-        )
-        .with_ttl_ms(0)
-        .with_cache_scope(CacheScope::Private))
-    }
-
-    async fn list_tools(
-        &self,
-        params: Option<PaginatedRequestParams>,
-        _: RequestContext<RoleServer>,
-    ) -> Result<ListToolsResult, ErrorData> {
-        reject_cursor(params.as_ref())?;
-        let catalog = self.catalog();
-        Ok(ListToolsResult::with_all_items(
-            catalog.tools.values().cloned().collect(),
-        ))
-    }
-
-    async fn list_resources(
-        &self,
-        params: Option<PaginatedRequestParams>,
-        _: RequestContext<RoleServer>,
-    ) -> Result<ListResourcesResult, ErrorData> {
-        reject_cursor(params.as_ref())?;
-        let catalog = self.catalog();
-        Ok(ListResourcesResult::with_all_items(
-            catalog.skills.list_resources(),
-        ))
-    }
-
-    async fn list_resource_templates(
-        &self,
-        params: Option<PaginatedRequestParams>,
-        _: RequestContext<RoleServer>,
-    ) -> Result<ListResourceTemplatesResult, ErrorData> {
-        reject_cursor(params.as_ref())?;
-        Ok(ListResourceTemplatesResult::with_all_items(Vec::new()))
-    }
-
-    async fn read_resource(
-        &self,
-        request: ReadResourceRequestParams,
-        _: RequestContext<RoleServer>,
-    ) -> Result<ReadResourceResponse, ErrorData> {
-        let catalog = self.catalog();
-        let Some(file) = catalog.skills.read_resource(&request.uri) else {
-            return Err(ErrorData::resource_not_found(
-                "Unknown resource",
-                Some(serde_json::json!({ "uri": request.uri })),
-            ));
+    fn initialize_result(&self, requested_version: &str) -> serde_json::Value {
+        let negotiated = if has_initialize(requested_version)
+            && KNOWN_SERVER_VERSIONS.contains(&requested_version)
+        {
+            requested_version
+        } else {
+            KNOWN_SERVER_VERSIONS
+                .iter()
+                .copied()
+                .filter(|version| has_initialize(version))
+                .max()
+                .unwrap_or("2025-11-25")
         };
-        Ok(ReadResourceResult::new(vec![
-            ResourceContents::text(file.content.clone(), file.uri.clone())
-                .with_mime_type(file.mime_type),
-        ])
-        .into())
+        let mut payload = serde_json::Map::new();
+        payload.insert("protocolVersion".into(), serde_json::json!(negotiated));
+        payload.insert("capabilities".into(), self.capabilities_value());
+        payload.insert(
+            "serverInfo".into(),
+            serde_json::to_value(server_implementation()).expect("serverInfo serialization"),
+        );
+        if let Some(instructions) = self.catalog().skills.instructions() {
+            payload.insert("instructions".into(), serde_json::json!(instructions));
+        }
+        serde_json::Value::Object(payload)
     }
 
-    async fn on_custom_request(
+    async fn handle_request(
         &self,
-        request: CustomRequest,
-        _: RequestContext<RoleServer>,
-    ) -> Result<CustomResult, ErrorData> {
-        let catalog = self.catalog();
-        match request.method.as_str() {
+        request: JsonRpcRequest,
+        ct: CancellationToken,
+        peer: ServerPeer,
+        negotiated_version: Option<&str>,
+        request_metadata_required: bool,
+    ) -> Result<serde_json::Value, ErrorData> {
+        let requested_version = request.protocol_version_meta().map(str::to_owned);
+        let uses_inline = request.method != "initialize";
+        if uses_inline
+            && let Some(version) = requested_version.as_deref()
+            && !KNOWN_SERVER_VERSIONS.contains(&version)
+        {
+            return Err(ErrorData::unsupported_protocol_version(
+                version,
+                &KNOWN_SERVER_VERSIONS,
+            ));
+        }
+        let requires_meta = uses_inline
+            && (request.method == "server/discover"
+                || request_metadata_required
+                || requested_version.as_deref().is_some_and(is_modern));
+        if requires_meta {
+            let missing = missing_required_request_meta(request.meta());
+            if !missing.is_empty() {
+                return Err(ErrorData::invalid_params(
+                    format!(
+                        "request _meta is missing or has malformed required fields: {}",
+                        missing.join(", ")
+                    ),
+                    None,
+                ));
+            }
+        }
+        let effective_version = requested_version.as_deref().or(negotiated_version);
+        let modern = effective_version.is_some_and(is_modern);
+        let result = match request.method.as_str() {
+            "ping" => {
+                if modern {
+                    Err(ErrorData::new(ErrorCode::METHOD_NOT_FOUND, "ping", None))
+                } else {
+                    Ok(serde_json::json!({}))
+                }
+            }
+            "server/discover" => serde_json::to_value(self.discover_result()).map_err(|_| {
+                ErrorData::internal_error("Failed to serialize discover result", None)
+            }),
+            "tools/list" => {
+                reject_cursor(request.params.as_ref())?;
+                let catalog = self.catalog();
+                let tools = catalog.tools.values().cloned().collect::<Vec<_>>();
+                let mut payload = serde_json::Map::new();
+                payload.insert(
+                    "tools".into(),
+                    serde_json::to_value(tools).map_err(|_| {
+                        ErrorData::internal_error("Failed to serialize tools", None)
+                    })?,
+                );
+                attach_modern_cache_fields(&mut payload, modern);
+                Ok(serde_json::Value::Object(payload))
+            }
+            "resources/list" => {
+                reject_cursor(request.params.as_ref())?;
+                let catalog = self.catalog();
+                let resources = catalog.skills.list_resources();
+                let mut payload = serde_json::Map::new();
+                payload.insert(
+                    "resources".into(),
+                    serde_json::to_value(resources).map_err(|_| {
+                        ErrorData::internal_error("Failed to serialize resources", None)
+                    })?,
+                );
+                attach_modern_cache_fields(&mut payload, modern);
+                Ok(serde_json::Value::Object(payload))
+            }
+            "resources/templates/list" => {
+                reject_cursor(request.params.as_ref())?;
+                let mut payload = serde_json::Map::new();
+                payload.insert("resourceTemplates".into(), serde_json::json!([]));
+                attach_modern_cache_fields(&mut payload, modern);
+                Ok(serde_json::Value::Object(payload))
+            }
+            "resources/read" => {
+                let uri = request
+                    .params
+                    .as_ref()
+                    .and_then(|params| params.get("uri"))
+                    .and_then(serde_json::Value::as_str)
+                    .ok_or_else(|| {
+                        ErrorData::invalid_params("Missing required uri parameter", None)
+                    })?;
+                let catalog = self.catalog();
+                if let Some(file) = catalog.skills.read_resource(uri) {
+                    let mut payload = serde_json::Map::new();
+                    payload.insert(
+                        "contents".into(),
+                        serde_json::json!([{
+                            "uri": file.uri,
+                            "mimeType": file.mime_type,
+                            "text": file.content,
+                        }]),
+                    );
+                    attach_modern_cache_fields(&mut payload, modern);
+                    Ok(serde_json::Value::Object(payload))
+                } else {
+                    Err(ErrorData::resource_not_found(
+                        "Unknown resource",
+                        Some(serde_json::json!({ "uri": uri })),
+                    ))
+                }
+            }
             ycoding_schema::mcp_skill::LIST_METHOD => {
                 validate_optional_cursor_params(request.params.as_ref())?;
+                let catalog = self.catalog();
                 let mut payload = serde_json::Map::new();
                 payload.insert(
                     "skills".into(),
@@ -499,6 +672,7 @@ impl ServerHandler for Handler {
             }
             ycoding_schema::mcp_skill::GET_METHOD => {
                 let uri = required_uri_param(request.params.as_ref(), false)?;
+                let catalog = self.catalog();
                 let skill = catalog.skills.get_skill(uri).ok_or_else(|| {
                     ErrorData::invalid_params(
                         "Unknown skill",
@@ -511,6 +685,7 @@ impl ServerHandler for Handler {
             }
             ycoding_schema::mcp_skill::DIRECTORY_READ_METHOD => {
                 let uri = required_uri_param(request.params.as_ref(), true)?;
+                let catalog = self.catalog();
                 let resources = catalog.skills.read_directory(uri).ok_or_else(|| {
                     ErrorData::invalid_params(
                         "Unknown resource directory",
@@ -521,31 +696,69 @@ impl ServerHandler for Handler {
                 payload.insert("resources".into(), serde_json::Value::Array(resources));
                 Ok(custom_result(payload))
             }
+            "tools/call" => {
+                let mut call_result = self.handle_call_tool(&request, ct, peer).await?;
+                if !modern {
+                    call_result.result_type = None;
+                }
+                serde_json::to_value(call_result).map_err(|_| {
+                    ErrorData::internal_error("Failed to serialize tool call result", None)
+                })
+            }
             _ => Err(ErrorData::new(
                 ErrorCode::METHOD_NOT_FOUND,
                 request.method,
                 None,
             )),
-        }
+        };
+        result.map_err(|mut error| {
+            if modern && error.code == ErrorCode::RESOURCE_NOT_FOUND {
+                error.code = ErrorCode::INVALID_PARAMS;
+            }
+            error
+        })
     }
 
-    async fn call_tool(
+    async fn handle_call_tool(
         &self,
-        request: CallToolRequestParams,
-        context: RequestContext<RoleServer>,
-    ) -> Result<CallToolResponse, ErrorData> {
+        request: &JsonRpcRequest,
+        ct: CancellationToken,
+        peer: ServerPeer,
+    ) -> Result<CallToolResult, ErrorData> {
+        let params = request
+            .params
+            .as_ref()
+            .and_then(serde_json::Value::as_object)
+            .ok_or_else(|| ErrorData::invalid_params("Request params must be an object", None))?;
+        let name = params
+            .get("name")
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(|| ErrorData::invalid_params("Missing tool name", None))?
+            .to_owned();
         let catalog = self.catalog();
-        if !catalog.tools.contains_key(request.name.as_ref()) {
+        if !catalog.tools.contains_key(&name) {
             return Err(ErrorData::invalid_params("Unknown tool", None));
         }
-        let arguments = serde_json::Value::Object(request.arguments.unwrap_or_default());
-        if !catalog.validators[request.name.as_ref()].is_valid(&arguments) {
+        let arguments = match params.get("arguments") {
+            None | Some(serde_json::Value::Null) => {
+                serde_json::Value::Object(serde_json::Map::new())
+            }
+            Some(value @ serde_json::Value::Object(_)) => value.clone(),
+            Some(_) => {
+                return Err(ErrorData::invalid_params(
+                    "Tool arguments must be an object",
+                    None,
+                ));
+            }
+        };
+        if !catalog.validators[&name].is_valid(&arguments) {
             return Err(ErrorData::invalid_params(
                 "Tool arguments do not match the schema",
                 None,
             ));
         }
-        let native_tool_use_id = match context.meta.0.0.get("claudecode/toolUseId") {
+        let meta = request.meta();
+        let native_tool_use_id = match meta.and_then(|meta| meta.get("claudecode/toolUseId")) {
             None => None,
             Some(serde_json::Value::String(id))
                 if !id.is_empty() && id.len() <= 256 && !id.chars().any(char::is_control) =>
@@ -559,7 +772,7 @@ impl ServerHandler for Handler {
                 ));
             }
         };
-        let id = serde_json::to_string(&context.id)
+        let id = serde_json::to_string(&request.id)
             .map_err(|_| ErrorData::internal_error("Invalid request ID", None))?;
         {
             let mut active = self
@@ -577,7 +790,6 @@ impl ServerHandler for Handler {
             id: id.clone(),
             active: self.active.clone(),
         };
-        let name = request.name.into_owned();
         let mut result = {
             let mut native = self
                 .native
@@ -600,7 +812,7 @@ impl ServerHandler for Handler {
                     ));
                 }
                 let (reply, incoming) = oneshot::channel();
-                let cancellation = context.ct.clone();
+                let cancellation = ct.clone();
                 self.proposals
                     .try_send(Proposal {
                         id,
@@ -613,13 +825,15 @@ impl ServerHandler for Handler {
                     .map_err(|_| ErrorData::internal_error("Tool dispatcher unavailable", None))?;
                 let (outgoing, result) = watch::channel(None);
                 let dispatcher = self.proposals.clone();
-                tokio::spawn(async move {
-                    tokio::select! {
-                        biased;
-                        value = incoming => if let Ok(value) = value { outgoing.send_replace(Some(value)); },
-                        _ = dispatcher.closed() => cancellation.cancel(),
+                spawn(async move {
+                    let mut incoming_fut = std::pin::pin!(incoming.fuse());
+                    let mut closed_fut = std::pin::pin!(dispatcher.closed().fuse());
+                    futures_util::select_biased! {
+                        value = incoming_fut => if let Ok(value) = value { let _ = outgoing.send_replace(Some(value)); },
+                        _ = closed_fut => cancellation.cancel(),
                     }
-                });
+                })
+                .detach();
                 if let Some(native_id) = native_tool_use_id {
                     native.insert(
                         native_id,
@@ -633,79 +847,413 @@ impl ServerHandler for Handler {
                 result
             }
         };
-        let _keepalive = context.meta.get_progress_token().map(|token| {
-            let peer = context.peer.clone();
-            let cancelled = context.ct.clone();
-            AbortOnDrop(tokio::spawn(async move {
-                let mut interval = tokio::time::interval(Duration::from_secs(15));
-                interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-                interval.tick().await;
-                let mut step = 0.0_f64;
-                loop {
-                    tokio::select! {
-                        _ = cancelled.cancelled() => break,
-                        _ = interval.tick() => {
-                            step += 1.0;
-                            if peer
-                                .notify_progress(ProgressNotificationParam::new(token.clone(), step))
-                                .await
-                                .is_err()
-                            {
-                                break;
+        let _keepalive = meta
+            .and_then(|meta| meta.get("progressToken"))
+            .cloned()
+            .map(|token| {
+                let peer = peer.clone();
+                let cancelled = ct.clone();
+                AbortOnDrop(spawn(async move {
+                    let mut interval = interval(Duration::from_secs(15));
+                    interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
+                    interval.tick().await;
+                    let mut step = 0.0_f64;
+                    loop {
+                        let ticked = {
+                            let mut cancel_fut = std::pin::pin!(cancelled.cancelled().fuse());
+                            let mut tick_fut = std::pin::pin!(interval.tick().fuse());
+                            futures_util::select! {
+                                _ = cancel_fut => false,
+                                _ = tick_fut => true,
                             }
+                        };
+                        if !ticked {
+                            break;
+                        }
+                        step += 1.0;
+                        if peer.notify_progress(token.clone(), step).await.is_err() {
+                            break;
+                        }
+                    }
+                }))
+            });
+        let changed = {
+            let mut cancel_fut = std::pin::pin!(ct.cancelled().fuse());
+            let mut result_fut = std::pin::pin!(
+                async {
+                    loop {
+                        if let Some(value) = result.borrow_and_update().clone() {
+                            return Some(value);
+                        }
+                        if result.changed().await.is_err() {
+                            return result.borrow_and_update().clone();
                         }
                     }
                 }
-            }))
-        });
-        tokio::select! {
-            _ = context.ct.cancelled() => Err(ErrorData::internal_error("Tool call cancelled", None)),
-            changed = result.wait_for(|value| value.is_some()) => match changed.ok().and_then(|value| value.clone()) {
-                Some(ToolResultPayload::Success {
-                    value,
-                    structured,
-                    media,
-                }) => {
-                    let mut content: Vec<ContentBlock> = media
-                        .into_iter()
-                        .map(|block| ContentBlock::image(block.data, block.mime_type))
-                        .collect();
-                    let human_text = value
-                        .as_str()
-                        .map(str::to_owned)
-                        .unwrap_or_else(|| value.to_string());
-                    if let Some(validator) = catalog.output_validators.get(&name) {
-                        let candidate =
-                            structured.or_else(|| value.is_object().then(|| value.clone()));
-                        let Some(structured_value) = candidate
-                            .filter(|candidate| candidate.is_object() && validator.is_valid(candidate))
-                        else {
-                            return Ok(CallToolResult::error(vec![ContentBlock::text(
-                                "Tool result does not match its output schema",
-                            )])
-                            .into());
-                        };
-                        let text = if !human_text.is_empty() && !value.is_object() {
-                            human_text
-                        } else {
-                            structured_value.to_string()
-                        };
-                        content.insert(0, ContentBlock::text(text));
-                        let mut response = CallToolResult::success(content);
-                        response.structured_content = Some(structured_value);
-                        Ok(response.into())
+                .fuse()
+            );
+            futures_util::select! {
+                _ = cancel_fut => return Err(ErrorData::internal_error("Tool call cancelled", None)),
+                changed = result_fut => changed,
+            }
+        };
+        match changed {
+            Some(ToolResultPayload::Success {
+                value,
+                structured,
+                media,
+            }) => {
+                let mut content: Vec<ContentBlock> = media
+                    .into_iter()
+                    .map(|block| ContentBlock::image(block.data, block.mime_type))
+                    .collect();
+                let human_text = value
+                    .as_str()
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| value.to_string());
+                if let Some(validator) = catalog.output_validators.get(&name) {
+                    let candidate = structured.or_else(|| value.is_object().then(|| value.clone()));
+                    let Some(structured_value) = candidate
+                        .filter(|candidate| candidate.is_object() && validator.is_valid(candidate))
+                    else {
+                        return Ok(CallToolResult::error(vec![ContentBlock::text(
+                            "Tool result does not match its output schema",
+                        )]));
+                    };
+                    let text = if !human_text.is_empty() && !value.is_object() {
+                        human_text
                     } else {
-                        if !human_text.is_empty() || content.is_empty() {
-                            content.insert(0, ContentBlock::text(human_text));
-                        }
-                        Ok(CallToolResult::success(content).into())
+                        structured_value.to_string()
+                    };
+                    content.insert(0, ContentBlock::text(text));
+                    let mut response = CallToolResult::success(content);
+                    response.structured_content = Some(structured_value);
+                    Ok(response)
+                } else {
+                    if !human_text.is_empty() || content.is_empty() {
+                        content.insert(0, ContentBlock::text(human_text));
                     }
+                    Ok(CallToolResult::success(content))
                 }
-                Some(ToolResultPayload::Error(message)) => Ok(CallToolResult::error(vec![ContentBlock::text(message)]).into()),
-                None => Err(ErrorData::internal_error("Tool call cancelled", None)),
+            }
+            Some(ToolResultPayload::Error(message)) => {
+                Ok(CallToolResult::error(vec![ContentBlock::text(message)]))
+            }
+            None => Err(ErrorData::internal_error("Tool call cancelled", None)),
+        }
+    }
+}
+
+#[cfg(unix)]
+async fn read_server_message(
+    reader: &mut LineReader<LimitedRead<UnixStream>>,
+) -> Option<JsonRpcMessage> {
+    let mut line = String::new();
+    loop {
+        line.clear();
+        match reader.read_line(&mut line).await {
+            Ok(0) | Err(_) => return None,
+            Ok(_) => {
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                if let Ok(message) = serde_json::from_str::<JsonRpcMessage>(trimmed) {
+                    return Some(message);
+                }
             }
         }
     }
+}
+
+#[cfg(unix)]
+async fn serve_connection(
+    handler: Handler,
+    read: LimitedRead<UnixStream>,
+    mut write: UnixStream,
+    peer_id: u64,
+) {
+    let (outbound_tx, outbound_rx) = async_channel::bounded::<JsonRpcMessage>(256);
+    let peer = ServerPeer {
+        outbound: outbound_tx.clone(),
+    };
+    let writer_task = spawn_local(async move {
+        while let Ok(message) = outbound_rx.recv().await {
+            let Ok(mut bytes) = serde_json::to_vec(&message) else {
+                continue;
+            };
+            bytes.push(b'\n');
+            if write.write_all(bytes).await.0.is_err() || write.flush().await.is_err() {
+                break;
+            }
+        }
+        let _ = write.shutdown().await;
+    });
+
+    let mut reader = LineReader::new(read);
+    let mut negotiated_version: Option<String> = None;
+    let mut request_metadata_required = false;
+    let mut first_request: Option<JsonRpcRequest> = None;
+
+    loop {
+        let Some(message) = read_server_message(&mut reader).await else {
+            drop(peer);
+            drop(outbound_tx);
+            let _ = writer_task.await;
+            return;
+        };
+        match message {
+            JsonRpcMessage::Request(req) if req.method == "ping" => {
+                if peer
+                    .send_message(JsonRpcMessage::response(req.id, serde_json::json!({})))
+                    .await
+                    .is_err()
+                {
+                    outbound_tx.close();
+                    drop(peer);
+                    drop(outbound_tx);
+                    let _ = writer_task.await;
+                    return;
+                }
+            }
+            JsonRpcMessage::Request(req) if req.method == "initialize" => {
+                let requested = req
+                    .params
+                    .as_ref()
+                    .and_then(|params| params.get("protocolVersion"))
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("");
+                let result = handler.initialize_result(requested);
+                negotiated_version = result
+                    .get("protocolVersion")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_owned);
+                if peer
+                    .send_message(JsonRpcMessage::response(req.id, result))
+                    .await
+                    .is_err()
+                {
+                    outbound_tx.close();
+                    drop(peer);
+                    drop(outbound_tx);
+                    let _ = writer_task.await;
+                    return;
+                }
+                break;
+            }
+            JsonRpcMessage::Request(req) => {
+                let missing = missing_required_request_meta(req.meta());
+                let requested = match req.protocol_version_meta() {
+                    Some(version) if missing.is_empty() => version.to_owned(),
+                    _ => {
+                        let _ = peer
+                            .send_message(JsonRpcMessage::error(
+                                ErrorData::invalid_params(
+                                    format!(
+                                        "request _meta is missing or has malformed required fields: {}",
+                                        missing.join(", ")
+                                    ),
+                                    None,
+                                ),
+                                Some(req.id),
+                            ))
+                            .await;
+                        continue;
+                    }
+                };
+                if req.method == "server/discover" {
+                    let reply = if !KNOWN_SERVER_VERSIONS.contains(&requested.as_str()) {
+                        JsonRpcMessage::error(
+                            ErrorData::unsupported_protocol_version(
+                                &requested,
+                                &KNOWN_SERVER_VERSIONS,
+                            ),
+                            Some(req.id),
+                        )
+                    } else {
+                        match serde_json::to_value(handler.discover_result()) {
+                            Ok(value) => JsonRpcMessage::response(req.id, value),
+                            Err(_) => JsonRpcMessage::error(
+                                ErrorData::internal_error(
+                                    "Failed to serialize discover result",
+                                    None,
+                                ),
+                                Some(req.id),
+                            ),
+                        }
+                    };
+                    if peer.send_message(reply).await.is_err() {
+                        outbound_tx.close();
+                        drop(peer);
+                        drop(outbound_tx);
+                        let _ = writer_task.await;
+                        return;
+                    }
+                    continue;
+                }
+                if !KNOWN_SERVER_VERSIONS.contains(&requested.as_str()) {
+                    let _ = peer
+                        .send_message(JsonRpcMessage::error(
+                            ErrorData::unsupported_protocol_version(
+                                &requested,
+                                &KNOWN_SERVER_VERSIONS,
+                            ),
+                            Some(req.id),
+                        ))
+                        .await;
+                    continue;
+                }
+                request_metadata_required = true;
+                first_request = Some(req);
+                break;
+            }
+            _ => {
+                drop(peer);
+                drop(outbound_tx);
+                let _ = writer_task.await;
+                return;
+            }
+        }
+    }
+
+    handler
+        .peers
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .insert(peer_id, peer.clone());
+    let _registration = PeerRegistration {
+        id: peer_id,
+        peers: handler.peers.clone(),
+    };
+
+    let in_flight: Arc<Mutex<HashMap<RequestId, CancellationToken>>> =
+        Arc::new(Mutex::new(HashMap::new()));
+    let mut tasks = JoinSet::new();
+
+    let spawn_request =
+        |req: JsonRpcRequest,
+         tasks: &mut JoinSet<()>,
+         in_flight: &Arc<Mutex<HashMap<RequestId, CancellationToken>>>| {
+            let id = req.id.clone();
+            let ct = CancellationToken::new();
+            in_flight
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .insert(id.clone(), ct.clone());
+            let handler = handler.clone();
+            let peer = peer.clone();
+            let negotiated = negotiated_version.clone();
+            let in_flight = in_flight.clone();
+            tasks.spawn(async move {
+                let reply = match handler
+                    .handle_request(
+                        req,
+                        ct,
+                        peer.clone(),
+                        negotiated.as_deref(),
+                        request_metadata_required,
+                    )
+                    .await
+                {
+                    Ok(result) => JsonRpcMessage::response(id.clone(), result),
+                    Err(error) => JsonRpcMessage::error(error, Some(id.clone())),
+                };
+                in_flight
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .remove(&id);
+                let _ = peer.send_message(reply).await;
+            });
+        };
+
+    if let Some(req) = first_request.take() {
+        spawn_request(req, &mut tasks, &in_flight);
+    }
+
+    let (incoming_tx, incoming_rx) = async_channel::bounded::<JsonRpcMessage>(64);
+    let _reader_task = spawn_local(async move {
+        while let Some(message) = read_server_message(&mut reader).await {
+            if incoming_tx.send(message).await.is_err() {
+                break;
+            }
+        }
+    });
+
+    enum ConnEvent {
+        Message(Option<JsonRpcMessage>),
+        TaskDone,
+    }
+
+    loop {
+        let event = {
+            let mut msg_fut = std::pin::pin!(incoming_rx.recv().fuse());
+            let mut task_fut = std::pin::pin!(
+                async {
+                    if tasks.is_empty() {
+                        std::future::pending().await
+                    } else {
+                        tasks.join_next().await
+                    }
+                }
+                .fuse()
+            );
+            futures_util::select! {
+                message = msg_fut => ConnEvent::Message(message.ok()),
+                _ = task_fut => ConnEvent::TaskDone,
+            }
+        };
+        match event {
+            ConnEvent::TaskDone => {}
+            ConnEvent::Message(message) => {
+                let Some(message) = message else {
+                    break;
+                };
+                match message {
+                    JsonRpcMessage::Request(req) => spawn_request(req, &mut tasks, &in_flight),
+                    JsonRpcMessage::Notification(notif)
+                        if notif.method == "notifications/cancelled" =>
+                    {
+                        if let Some(cancelled_id) = notif
+                            .params
+                            .as_ref()
+                            .and_then(|params| params.get("requestId"))
+                            .and_then(|value| {
+                                serde_json::from_value::<RequestId>(value.clone()).ok()
+                            })
+                        {
+                            let token = {
+                                let mut map =
+                                    in_flight.lock().unwrap_or_else(|error| error.into_inner());
+                                map.remove(&cancelled_id).or_else(|| {
+                                    cancelled_id
+                                        .numeric_string_value()
+                                        .and_then(|n| map.remove(&RequestId::Number(n)))
+                                })
+                            };
+                            if let Some(token) = token {
+                                token.cancel();
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    for (_, token) in in_flight
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .drain()
+    {
+        token.cancel();
+    }
+    tasks.abort_all();
+    drop(_registration);
+    outbound_tx.close();
+    drop(peer);
+    drop(outbound_tx);
+    let _ = writer_task.await;
 }
 
 impl Bridge {
@@ -782,7 +1330,7 @@ impl Bridge {
             }
             *guard = next;
         }
-        let peers: Vec<Peer<RoleServer>> = self
+        let peers: Vec<ServerPeer> = self
             .peers
             .lock()
             .unwrap_or_else(|error| error.into_inner())
@@ -831,14 +1379,14 @@ impl Bridge {
         let directory = base_dir.join(format!("yc-mcp-{directory_id}"));
         std::fs::DirBuilder::new().mode(0o700).create(&directory)?;
         let socket = directory.join("bridge.sock");
-        let listener = match UnixListener::bind(&socket) {
+        let std_listener = match std::os::unix::net::UnixListener::bind(&socket) {
             Ok(listener) => listener,
             Err(error) => {
                 let _ = std::fs::remove_dir(&directory);
                 return Err(error);
             }
         };
-        let (sender, proposals) = mpsc::channel(64);
+        let (sender, proposals) = async_channel::bounded(64);
         let peers = Arc::new(Mutex::new(BTreeMap::new()));
         let handler = Handler {
             catalog: catalog.clone(),
@@ -848,42 +1396,37 @@ impl Bridge {
             native: Arc::new(Mutex::new(BTreeMap::new())),
         };
         let secret = capability.clone();
-        let task = tokio::spawn(async move {
-            let mut next_peer_id = 0u64;
-            while let Ok((mut stream, _)) = listener.accept().await {
-                let mut supplied = [0u8; 64];
-                if !matches!(
-                    tokio::time::timeout(Duration::from_secs(5), stream.read_exact(&mut supplied))
-                        .await,
-                    Ok(Ok(_))
-                ) || supplied
-                    .iter()
-                    .zip(secret.as_bytes())
-                    .fold(0u8, |difference, (a, b)| difference | (a ^ b))
-                    != 0
-                {
-                    continue;
-                }
-                let (read, write) = stream.into_split();
-                let read = LimitedRead {
-                    reader: read,
-                    line_bytes: 0,
+        let task = spawn(async move {
+            let _ = spawn_local(async move {
+                let Ok(listener) = UnixListener::from_std(std_listener) else {
+                    return;
                 };
-                if let Ok(service) = handler.clone().serve((read, write)).await {
+                let mut next_peer_id = 0u64;
+                while let Ok((mut stream, _)) = listener.accept().await {
+                    let Ok(BufResult(Ok(()), supplied)) =
+                        timeout(Duration::from_secs(5), stream.read_exact([0u8; 64])).await
+                    else {
+                        continue;
+                    };
+                    if supplied
+                        .iter()
+                        .zip(secret.as_bytes())
+                        .fold(0u8, |difference, (a, b)| difference | (a ^ b))
+                        != 0
+                    {
+                        continue;
+                    }
+                    let (read, write) = stream.into_split();
+                    let read = LimitedRead {
+                        reader: read,
+                        line_bytes: 0,
+                    };
                     let peer_id = next_peer_id;
                     next_peer_id = next_peer_id.wrapping_add(1);
-                    handler
-                        .peers
-                        .lock()
-                        .unwrap_or_else(|error| error.into_inner())
-                        .insert(peer_id, service.peer().clone());
-                    let _registration = PeerRegistration {
-                        id: peer_id,
-                        peers: handler.peers.clone(),
-                    };
-                    let _ = service.waiting().await;
+                    serve_connection(handler.clone(), read, write, peer_id).await;
                 }
-            }
+            })
+            .await;
         });
         Ok(Self {
             relay: Relay {
@@ -956,7 +1499,7 @@ impl Bridge {
         &self.relay
     }
     pub async fn next(&mut self) -> Option<Proposal> {
-        while let Some(proposal) = self.proposals.recv().await {
+        while let Ok(proposal) = self.proposals.recv().await {
             if !proposal.cancelled.is_cancelled() {
                 return Some(proposal);
             }
@@ -989,7 +1532,6 @@ mod tests {
     use crate::resources::downstream::{
         ANTIGRAVITY_DOWNSTREAM_CONTRACT, DOWNSTREAM_CONTRACT, MediaBlock,
     };
-    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     use ycoding_ai::llm::ToolDefinition;
     use ycoding_schema::parse_json;
 
@@ -1005,7 +1547,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[compio::test]
     async fn bridge_rejects_duplicate_declarations() {
         assert!(
             Bridge::open(
@@ -1016,31 +1558,34 @@ mod tests {
         );
     }
 
-    #[tokio::test]
+    #[compio::test]
     async fn bridge_rejects_oversized_messages() {
         let bytes = vec![b'x'; 8 * 1024 * 1024 + 1];
         let mut input = LimitedRead {
             reader: bytes.as_slice(),
             line_bytes: 0,
         };
-        let mut output = Vec::new();
         assert_eq!(
-            input.read_to_end(&mut output).await.unwrap_err().kind(),
+            input.read_to_end(Vec::new()).await.0.unwrap_err().kind(),
             io::ErrorKind::InvalidData
         );
     }
 
-    #[tokio::test]
+    #[compio::test]
     async fn relay_reconnects_to_the_same_bridge_after_stdio_eof() {
         let bridge = Bridge::open(&[tool("read")], Path::new("/synthetic/runtime")).unwrap();
         let socket = &bridge.relay.env[0].1;
         let capability = &bridge.relay.env[1].1;
         for _ in 0..2 {
-            let mut stream = tokio::net::UnixStream::connect(socket).await.unwrap();
-            stream.write_all(capability.as_bytes()).await.unwrap();
+            let mut stream = UnixStream::connect(socket).await.unwrap();
+            stream
+                .write_all(capability.as_bytes().to_vec())
+                .await
+                .0
+                .unwrap();
             let (read, mut write) = stream.into_split();
-            let mut read = BufReader::new(read);
-            write.write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{},\"clientInfo\":{\"name\":\"test\",\"version\":\"1\"}}}\n").await.unwrap();
+            let mut read = LineReader::new(read);
+            write.write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{},\"clientInfo\":{\"name\":\"test\",\"version\":\"1\"}}}\n".as_slice()).await.0.unwrap();
             let mut line = String::new();
             assert_ne!(
                 read.read_line(&mut line).await.unwrap(),
@@ -1059,7 +1604,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[compio::test]
     async fn bridge_authenticates_lists_and_correlates_calls() {
         let mut plain = tool("plain");
         plain.output_schema = None;
@@ -1067,19 +1612,23 @@ mod tests {
             Bridge::open(&[tool("read"), plain], Path::new("/synthetic/runtime")).unwrap();
         let socket = &bridge.relay.env[0].1;
         let capability = &bridge.relay.env[1].1;
-        let mut rejected = tokio::net::UnixStream::connect(socket).await.unwrap();
-        rejected.write_all(&[b'0'; 64]).await.unwrap();
-        let mut stream = tokio::net::UnixStream::connect(socket).await.unwrap();
-        stream.write_all(capability.as_bytes()).await.unwrap();
+        let mut rejected = UnixStream::connect(socket).await.unwrap();
+        rejected.write_all([b'0'; 64]).await.0.unwrap();
+        let mut stream = UnixStream::connect(socket).await.unwrap();
+        stream
+            .write_all(capability.as_bytes().to_vec())
+            .await
+            .0
+            .unwrap();
         let (read, mut write) = stream.into_split();
-        let mut read = BufReader::new(read);
+        let mut read = LineReader::new(read);
         let mut line = String::new();
-        write.write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{},\"clientInfo\":{\"name\":\"test\",\"version\":\"1\"}}}\n").await.unwrap();
+        write.write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{},\"clientInfo\":{\"name\":\"test\",\"version\":\"1\"}}}\n".as_slice()).await.0.unwrap();
         read.read_line(&mut line).await.unwrap();
         let response: serde_json::Value = serde_json::from_str(&line).unwrap();
         assert_eq!(response["id"], 1);
         assert!(response.get("result").is_some());
-        write.write_all(b"{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}\n").await.unwrap();
+        write.write_all(b"{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}\n".as_slice()).await.0.unwrap();
         line.clear();
         read.read_line(&mut line).await.unwrap();
         let response: serde_json::Value = serde_json::from_str(&line).unwrap();
@@ -1090,7 +1639,7 @@ mod tests {
                 .iter()
                 .any(|tool| tool["name"] == "read")
         );
-        write.write_all(b"{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"read\",\"arguments\":{\"value\":\"synthetic\"},\"_meta\":{\"claudecode/toolUseId\":\"toolu_test\"}}}\n").await.unwrap();
+        write.write_all(b"{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"read\",\"arguments\":{\"value\":\"synthetic\"},\"_meta\":{\"claudecode/toolUseId\":\"toolu_test\"}}}\n".as_slice()).await.0.unwrap();
         let proposal = bridge.next().await.unwrap();
         assert_eq!(proposal.name, "read");
         assert_eq!(proposal.native_tool_use_id.as_deref(), Some("toolu_test"));
@@ -1114,7 +1663,7 @@ mod tests {
             .unwrap(),
             serde_json::json!({"ok": true})
         );
-        write.write_all(b"{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"read\",\"arguments\":{\"value\":\"synthetic\"},\"_meta\":{\"claudecode/toolUseId\":\"toolu_test\"}}}\n{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"read\",\"arguments\":{\"value\":\"different\"},\"_meta\":{\"claudecode/toolUseId\":\"toolu_test\"}}}\n").await.unwrap();
+        write.write_all(b"{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"read\",\"arguments\":{\"value\":\"synthetic\"},\"_meta\":{\"claudecode/toolUseId\":\"toolu_test\"}}}\n{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"read\",\"arguments\":{\"value\":\"different\"},\"_meta\":{\"claudecode/toolUseId\":\"toolu_test\"}}}\n".as_slice()).await.0.unwrap();
         for _ in 0..2 {
             line.clear();
             read.read_line(&mut line).await.unwrap();
@@ -1129,7 +1678,7 @@ mod tests {
             }
         }
         assert!(bridge.proposals.try_recv().is_err());
-        write.write_all(b"{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"tools/call\",\"params\":{\"name\":\"plain\",\"arguments\":{\"value\":\"plain\"}}}\n").await.unwrap();
+        write.write_all(b"{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"tools/call\",\"params\":{\"name\":\"plain\",\"arguments\":{\"value\":\"plain\"}}}\n".as_slice()).await.0.unwrap();
         bridge
             .next()
             .await
@@ -1142,7 +1691,7 @@ mod tests {
         let response: serde_json::Value = serde_json::from_str(&line).unwrap();
         assert_eq!(response["result"]["content"][0]["text"], "plain result");
         assert!(response["result"].get("structuredContent").is_none());
-        write.write_all(b"{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{\"name\":\"read\",\"arguments\":{}}}\n{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"tools/call\",\"params\":{\"name\":\"unknown\",\"arguments\":{}}}\n").await.unwrap();
+        write.write_all(b"{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{\"name\":\"read\",\"arguments\":{}}}\n{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"tools/call\",\"params\":{\"name\":\"unknown\",\"arguments\":{}}}\n".as_slice()).await.0.unwrap();
         for _ in 0..2 {
             line.clear();
             read.read_line(&mut line).await.unwrap();
@@ -1151,7 +1700,7 @@ mod tests {
             assert!(response.get("error").is_some());
         }
         assert!(bridge.proposals.try_recv().is_err());
-        write.write_all(b"{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"tools/call\",\"params\":{\"name\":\"read\",\"arguments\":{\"value\":\"bad-output\"}}}\n").await.unwrap();
+        write.write_all(b"{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"tools/call\",\"params\":{\"name\":\"read\",\"arguments\":{\"value\":\"bad-output\"}}}\n".as_slice()).await.0.unwrap();
         let invalid = bridge.next().await.unwrap();
         invalid
             .reply
@@ -1163,17 +1712,17 @@ mod tests {
         assert_eq!(response["id"], 9);
         assert_eq!(response["result"]["isError"], true);
         assert!(response["result"].get("structuredContent").is_none());
-        write.write_all(b"{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"tools/call\",\"params\":{\"name\":\"read\",\"arguments\":{\"value\":\"pending\"},\"_meta\":{\"claudecode/toolUseId\":\"toolu_cancelled\"}}}\n").await.unwrap();
+        write.write_all(b"{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"tools/call\",\"params\":{\"name\":\"read\",\"arguments\":{\"value\":\"pending\"},\"_meta\":{\"claudecode/toolUseId\":\"toolu_cancelled\"}}}\n".as_slice()).await.0.unwrap();
         let pending = bridge.next().await.unwrap();
-        write.write_all(b"{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\",\"params\":{\"requestId\":6,\"reason\":\"test\"}}\n").await.unwrap();
-        tokio::time::timeout(Duration::from_secs(2), pending.cancelled.cancelled())
+        write.write_all(b"{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\",\"params\":{\"requestId\":6,\"reason\":\"test\"}}\n".as_slice()).await.0.unwrap();
+        timeout(Duration::from_secs(2), pending.cancelled.cancelled())
             .await
             .unwrap();
         pending
             .reply
             .send(ToolResultPayload::value(serde_json::json!({"ok": true})))
             .unwrap();
-        write.write_all(b"{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"tools/call\",\"params\":{\"name\":\"read\",\"arguments\":{\"value\":\"pending\"},\"_meta\":{\"claudecode/toolUseId\":\"toolu_cancelled\"}}}\n").await.unwrap();
+        write.write_all(b"{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"tools/call\",\"params\":{\"name\":\"read\",\"arguments\":{\"value\":\"pending\"},\"_meta\":{\"claudecode/toolUseId\":\"toolu_cancelled\"}}}\n".as_slice()).await.0.unwrap();
         loop {
             line.clear();
             read.read_line(&mut line).await.unwrap();
@@ -1188,10 +1737,10 @@ mod tests {
             assert_eq!(response["id"], 6);
         }
         assert!(bridge.proposals.try_recv().is_err());
-        write.write_all(b"{\"jsonrpc\":\"2.0\",\"id\":12,\"method\":\"tools/call\",\"params\":{\"name\":\"read\",\"arguments\":{\"value\":\"shutdown\"}}}\n").await.unwrap();
+        write.write_all(b"{\"jsonrpc\":\"2.0\",\"id\":12,\"method\":\"tools/call\",\"params\":{\"name\":\"read\",\"arguments\":{\"value\":\"shutdown\"}}}\n".as_slice()).await.0.unwrap();
         let mut pending = bridge.next().await.unwrap();
         drop(bridge);
-        tokio::time::timeout(Duration::from_secs(2), pending.reply.closed())
+        timeout(Duration::from_secs(2), pending.reply.cancellation())
             .await
             .unwrap();
     }
@@ -1205,20 +1754,21 @@ mod tests {
     }
 
     async fn rpc(
-        read: &mut BufReader<tokio::net::unix::OwnedReadHalf>,
-        write: &mut tokio::net::unix::OwnedWriteHalf,
+        read: &mut LineReader<UnixStream>,
+        write: &mut UnixStream,
         request: serde_json::Value,
     ) -> serde_json::Value {
         write
-            .write_all(format!("{request}\n").as_bytes())
+            .write_all(format!("{request}\n").into_bytes())
             .await
+            .0
             .unwrap();
         let mut line = String::new();
         assert_ne!(read.read_line(&mut line).await.unwrap(), 0);
         serde_json::from_str(&line).unwrap()
     }
 
-    #[tokio::test]
+    #[compio::test]
     async fn bridge_supports_mcp_2026_07_28_discover_and_stateless_lifecycle() {
         let mut no_args = tool("status");
         no_args.input_schema =
@@ -1232,10 +1782,14 @@ mod tests {
         .unwrap();
         let socket = &bridge.relay.env[0].1;
         let capability = &bridge.relay.env[1].1;
-        let mut stream = tokio::net::UnixStream::connect(socket).await.unwrap();
-        stream.write_all(capability.as_bytes()).await.unwrap();
+        let mut stream = UnixStream::connect(socket).await.unwrap();
+        stream
+            .write_all(capability.as_bytes().to_vec())
+            .await
+            .0
+            .unwrap();
         let (read, mut write) = stream.into_split();
-        let mut read = BufReader::new(read);
+        let mut read = LineReader::new(read);
 
         let discover = rpc(
             &mut read,
@@ -1255,8 +1809,14 @@ mod tests {
         )
         .await;
         assert_eq!(discover["id"], "ycoding-server-discover");
-        serde_json::from_value::<rmcp::model::ServerJsonRpcMessage>(discover.clone()).unwrap();
-        serde_json::from_value::<rmcp::model::DiscoverResult>(discover["result"].clone()).unwrap();
+        serde_json::from_value::<crate::resources::mcp::protocol::ServerJsonRpcMessage>(
+            discover.clone(),
+        )
+        .unwrap();
+        serde_json::from_value::<crate::resources::mcp::protocol::DiscoverResult>(
+            discover["result"].clone(),
+        )
+        .unwrap();
         let result = &discover["result"];
         assert_eq!(result["resultType"], "complete");
         assert_eq!(result["ttlMs"], 0);
@@ -1359,9 +1919,10 @@ mod tests {
                         "params": {"name": "status", "_meta": modern_meta()}
                     })
                 )
-                .as_bytes(),
+                .into_bytes(),
             )
             .await
+            .0
             .unwrap();
         let proposal = bridge.next().await.unwrap();
         assert_eq!(proposal.name, "status");
@@ -1378,7 +1939,7 @@ mod tests {
         assert_eq!(called["result"]["content"][0]["text"], "healthy");
     }
 
-    #[tokio::test]
+    #[compio::test]
     async fn bridge_exposes_sep_2640_skills_and_verifies_integrity_and_frontmatter() {
         let mut execute = tool("execute");
         execute.description = "Run JavaScript code mode over YCoding tools.".into();
@@ -1391,10 +1952,14 @@ mod tests {
         .unwrap();
         let socket = &bridge.relay.env[0].1;
         let capability = &bridge.relay.env[1].1;
-        let mut stream = tokio::net::UnixStream::connect(socket).await.unwrap();
-        stream.write_all(capability.as_bytes()).await.unwrap();
+        let mut stream = UnixStream::connect(socket).await.unwrap();
+        stream
+            .write_all(capability.as_bytes().to_vec())
+            .await
+            .0
+            .unwrap();
         let (read, mut write) = stream.into_split();
-        let mut read = BufReader::new(read);
+        let mut read = LineReader::new(read);
 
         let listed = rpc(
             &mut read,
@@ -1617,15 +2182,19 @@ mod tests {
         assert_eq!(missing_resource["error"]["code"], -32602);
     }
 
-    #[tokio::test]
+    #[compio::test]
     async fn bridge_with_no_tools_publishes_empty_skill_catalog() {
         let bridge = Bridge::open(&[], Path::new("/synthetic/runtime")).unwrap();
         let socket = &bridge.relay.env[0].1;
         let capability = &bridge.relay.env[1].1;
-        let mut stream = tokio::net::UnixStream::connect(socket).await.unwrap();
-        stream.write_all(capability.as_bytes()).await.unwrap();
+        let mut stream = UnixStream::connect(socket).await.unwrap();
+        stream
+            .write_all(capability.as_bytes().to_vec())
+            .await
+            .0
+            .unwrap();
         let (read, mut write) = stream.into_split();
-        let mut read = BufReader::new(read);
+        let mut read = LineReader::new(read);
 
         let listed = rpc(
             &mut read,
@@ -1668,7 +2237,7 @@ mod tests {
         assert_eq!(fetched["error"]["code"], -32602);
     }
 
-    #[tokio::test]
+    #[compio::test]
     async fn claude_bridge_skill_maps_aliased_mcp_names_to_ycoding_tools() {
         let mut first = tool("tool_0");
         first.description = "read: Read a file from the workspace.".into();
@@ -1681,10 +2250,14 @@ mod tests {
         .unwrap();
         let socket = &bridge.relay.env[0].1;
         let capability = &bridge.relay.env[1].1;
-        let mut stream = tokio::net::UnixStream::connect(socket).await.unwrap();
-        stream.write_all(capability.as_bytes()).await.unwrap();
+        let mut stream = UnixStream::connect(socket).await.unwrap();
+        stream
+            .write_all(capability.as_bytes().to_vec())
+            .await
+            .0
+            .unwrap();
         let (read, mut write) = stream.into_split();
-        let mut read = BufReader::new(read);
+        let mut read = LineReader::new(read);
 
         let init = rpc(
             &mut read,
@@ -1749,11 +2322,9 @@ mod tests {
         );
     }
 
-    async fn read_json_line(
-        read: &mut BufReader<tokio::net::unix::OwnedReadHalf>,
-    ) -> serde_json::Value {
+    async fn read_json_line(read: &mut LineReader<UnixStream>) -> serde_json::Value {
         let mut line = String::new();
-        let bytes = tokio::time::timeout(Duration::from_secs(2), read.read_line(&mut line))
+        let bytes = timeout(Duration::from_secs(2), read.read_line(&mut line))
             .await
             .expect("timed out waiting for MCP message")
             .unwrap();
@@ -1762,7 +2333,7 @@ mod tests {
     }
 
     async fn wait_for_peer_count(bridge: &Bridge, expected: usize) {
-        tokio::time::timeout(Duration::from_secs(2), async {
+        timeout(Duration::from_secs(2), async {
             loop {
                 if bridge
                     .peers
@@ -1773,14 +2344,14 @@ mod tests {
                 {
                     break;
                 }
-                tokio::task::yield_now().await;
+                crate::exec::yield_now().await;
             }
         })
         .await
         .expect("timed out waiting for MCP peer registration");
     }
 
-    #[tokio::test]
+    #[compio::test]
     async fn bridge_update_tools_refreshes_catalog_and_notifies_peers() {
         let bridge = Bridge::open_with_names(
             &[("read".to_owned(), tool("read"))],
@@ -1790,10 +2361,14 @@ mod tests {
         .unwrap();
         let socket = &bridge.relay.env[0].1;
         let capability = &bridge.relay.env[1].1;
-        let mut stream = tokio::net::UnixStream::connect(socket).await.unwrap();
-        stream.write_all(capability.as_bytes()).await.unwrap();
+        let mut stream = UnixStream::connect(socket).await.unwrap();
+        stream
+            .write_all(capability.as_bytes().to_vec())
+            .await
+            .0
+            .unwrap();
         let (read, mut write) = stream.into_split();
-        let mut read = BufReader::new(read);
+        let mut read = LineReader::new(read);
 
         let init = rpc(
             &mut read,
@@ -1817,8 +2392,11 @@ mod tests {
         );
 
         write
-            .write_all(b"{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n")
+            .write_all(
+                b"{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n".as_slice(),
+            )
             .await
+            .0
             .unwrap();
         let initial = rpc(
             &mut read,
@@ -1923,15 +2501,19 @@ mod tests {
         assert_eq!(empty_skills["result"]["skills"], serde_json::json!([]));
     }
 
-    #[tokio::test]
+    #[compio::test]
     async fn bridge_output_schema_returns_structured_content_and_json_text() {
         let mut bridge = Bridge::open(&[tool("read")], Path::new("/synthetic/runtime")).unwrap();
         let socket = &bridge.relay.env[0].1;
         let capability = &bridge.relay.env[1].1;
-        let mut stream = tokio::net::UnixStream::connect(socket).await.unwrap();
-        stream.write_all(capability.as_bytes()).await.unwrap();
+        let mut stream = UnixStream::connect(socket).await.unwrap();
+        stream
+            .write_all(capability.as_bytes().to_vec())
+            .await
+            .0
+            .unwrap();
         let (read, mut write) = stream.into_split();
-        let mut read = BufReader::new(read);
+        let mut read = LineReader::new(read);
 
         write
             .write_all(
@@ -1948,9 +2530,10 @@ mod tests {
                         }
                     })
                 )
-                .as_bytes(),
+                .into_bytes(),
             )
             .await
+            .0
             .unwrap();
         let proposal = bridge.next().await.unwrap();
         proposal
@@ -1974,7 +2557,7 @@ mod tests {
         );
     }
 
-    #[tokio::test]
+    #[compio::test]
     async fn bridge_multimodal_tool_result_emits_image_and_text_blocks() {
         let mut plain = tool("browser");
         plain.output_schema = None;
@@ -1983,10 +2566,14 @@ mod tests {
             Bridge::open(&[plain, structured], Path::new("/synthetic/runtime")).unwrap();
         let socket = &bridge.relay.env[0].1;
         let capability = &bridge.relay.env[1].1;
-        let mut stream = tokio::net::UnixStream::connect(socket).await.unwrap();
-        stream.write_all(capability.as_bytes()).await.unwrap();
+        let mut stream = UnixStream::connect(socket).await.unwrap();
+        stream
+            .write_all(capability.as_bytes().to_vec())
+            .await
+            .0
+            .unwrap();
         let (read, mut write) = stream.into_split();
-        let mut read = BufReader::new(read);
+        let mut read = LineReader::new(read);
 
         write
             .write_all(
@@ -2003,9 +2590,10 @@ mod tests {
                         }
                     })
                 )
-                .as_bytes(),
+                .into_bytes(),
             )
             .await
+            .0
             .unwrap();
         let proposal = bridge.next().await.unwrap();
         proposal
@@ -2042,9 +2630,10 @@ mod tests {
                         }
                     })
                 )
-                .as_bytes(),
+                .into_bytes(),
             )
             .await
+            .0
             .unwrap();
         let proposal = bridge.next().await.unwrap();
         proposal
@@ -2079,9 +2668,10 @@ mod tests {
                         }
                     })
                 )
-                .as_bytes(),
+                .into_bytes(),
             )
             .await
+            .0
             .unwrap();
         let proposal = bridge.next().await.unwrap();
         proposal
@@ -2112,7 +2702,7 @@ mod tests {
         assert_eq!(content[1]["mimeType"], "image/png");
     }
 
-    #[tokio::test]
+    #[compio::test]
     async fn bridge_tool_annotations_reflect_read_and_shell_semantics() {
         for claude_hints in [false, true] {
             let bridge = Bridge::open_with_names(
@@ -2126,10 +2716,14 @@ mod tests {
             .unwrap();
             let socket = &bridge.relay.env[0].1;
             let capability = &bridge.relay.env[1].1;
-            let mut stream = tokio::net::UnixStream::connect(socket).await.unwrap();
-            stream.write_all(capability.as_bytes()).await.unwrap();
+            let mut stream = UnixStream::connect(socket).await.unwrap();
+            stream
+                .write_all(capability.as_bytes().to_vec())
+                .await
+                .0
+                .unwrap();
             let (read, mut write) = stream.into_split();
-            let mut read = BufReader::new(read);
+            let mut read = LineReader::new(read);
 
             let listed = rpc(
                 &mut read,
@@ -2173,17 +2767,21 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[compio::test]
     async fn bridge_settles_parallel_concurrent_tool_calls_simultaneously() {
         let mut plain = tool("read");
         plain.output_schema = None;
         let mut bridge = Bridge::open(&[plain], Path::new("/synthetic/runtime")).unwrap();
         let socket = &bridge.relay.env[0].1;
         let capability = &bridge.relay.env[1].1;
-        let mut stream = tokio::net::UnixStream::connect(socket).await.unwrap();
-        stream.write_all(capability.as_bytes()).await.unwrap();
+        let mut stream = UnixStream::connect(socket).await.unwrap();
+        stream
+            .write_all(capability.as_bytes().to_vec())
+            .await
+            .0
+            .unwrap();
         let (read, mut write) = stream.into_split();
-        let mut read = BufReader::new(read);
+        let mut read = LineReader::new(read);
 
         let _ = rpc(
             &mut read,
@@ -2201,8 +2799,11 @@ mod tests {
         )
         .await;
         write
-            .write_all(b"{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n")
+            .write_all(
+                b"{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n".as_slice(),
+            )
             .await
+            .0
             .unwrap();
 
         let total = 40usize;
@@ -2221,11 +2822,11 @@ mod tests {
                 })
             ));
         }
-        write.write_all(batch.as_bytes()).await.unwrap();
+        write.write_all(batch.into_bytes()).await.0.unwrap();
 
         let mut pending = Vec::with_capacity(total);
         for _ in 0..total {
-            let proposal = tokio::time::timeout(Duration::from_secs(2), bridge.next())
+            let proposal = timeout(Duration::from_secs(2), bridge.next())
                 .await
                 .expect("timed out waiting for parallel proposal")
                 .unwrap();

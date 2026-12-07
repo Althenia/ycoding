@@ -4,6 +4,8 @@ use crate::{
     session::autonomy::{FailureCause, Service},
     tools::code_mode::Cancellation,
 };
+use futures_util::FutureExt;
+use maitake_sync::WaitQueue;
 use std::{
     collections::BTreeSet,
     future::Future,
@@ -12,7 +14,6 @@ use std::{
         atomic::{AtomicI64, Ordering},
     },
 };
-use tokio::sync::Notify;
 use ycoding_schema::{DomainEncode, JsonValue, LosslessString, session};
 use ycoding_store::{Client, session::TaskTable};
 
@@ -81,28 +82,28 @@ impl Stall {
 pub(super) struct Activity {
     clock: Arc<dyn Clock>,
     last: AtomicI64,
-    progress: Notify,
+    progress: WaitQueue,
 }
 impl Activity {
     pub fn new(clock: Arc<dyn Clock>) -> Arc<Self> {
         Arc::new(Self {
             last: AtomicI64::new(clock.now()),
             clock,
-            progress: Notify::new(),
+            progress: WaitQueue::new(),
         })
     }
     pub fn touch(&self) {
         self.last.store(self.clock.now(), Ordering::Release);
-        self.progress.notify_waiters();
+        self.progress.wake_all();
     }
     pub async fn watch<T>(
         &self,
         future: impl Future<Output = T>,
         millis: u64,
         mut waiting: impl FnMut() -> Result<bool, Error>,
-        wake: Option<&Notify>,
+        wake: Option<&WaitQueue>,
     ) -> Result<Option<T>, Error> {
-        tokio::pin!(future);
+        let mut future = std::pin::pin!(future.fuse());
         loop {
             let elapsed = self
                 .clock
@@ -113,12 +114,10 @@ impl Activity {
                 if let Some(wake) = wake {
                     let mut suspended = false;
                     loop {
-                        let notified = wake.notified();
-                        tokio::pin!(notified);
-                        notified.as_mut().enable();
-                        let progressed = self.progress.notified();
-                        tokio::pin!(progressed);
-                        progressed.as_mut().enable();
+                        let mut notified = std::pin::pin!(wake.wait());
+                        let _ = notified.as_mut().subscribe();
+                        let mut progressed = std::pin::pin!(self.progress.wait());
+                        let _ = progressed.as_mut().subscribe();
                         if !waiting()? {
                             if !suspended {
                                 return Ok(None);
@@ -145,11 +144,10 @@ impl Activity {
                             self.last.store(self.clock.now(), Ordering::Release);
                             suspended = true;
                         }
-                        tokio::select! {
-                            biased;
-                            result = &mut future => return Ok(Some(result)),
-                            () = &mut notified => {},
-                            () = &mut progressed => {},
+                        futures_util::select_biased! {
+                            result = future => return Ok(Some(result)),
+                            _ = notified.as_mut().fuse() => {},
+                            _ = progressed.as_mut().fuse() => {},
                         }
                     }
                 } else {
@@ -160,10 +158,9 @@ impl Activity {
                 }
                 continue;
             }
-            tokio::select! {
-                biased;
-                result = &mut future => return Ok(Some(result)),
-                () = self.clock.sleep(millis - elapsed) => {},
+            futures_util::select_biased! {
+                result = future => return Ok(Some(result)),
+                () = self.clock.sleep(millis - elapsed).fuse() => {},
             }
         }
     }
@@ -171,7 +168,7 @@ impl Activity {
 
 pub(super) struct Requests {
     subscriber: event_feed::Subscriber,
-    pub wake: Arc<Notify>,
+    pub wake: Arc<WaitQueue>,
     open: BTreeSet<LosslessString>,
     client: Client,
     session: session::Id,
@@ -183,7 +180,7 @@ impl Requests {
         client: Client,
         session: session::Id,
     ) -> Result<Arc<Mutex<Self>>, Error> {
-        let wake = Arc::new(Notify::new());
+        let wake = Arc::new(WaitQueue::new());
         let notify = wake.clone();
         let subscriber = events
             .subscribe_types(
@@ -210,7 +207,7 @@ impl Requests {
                     "session.task.updated.1",
                     "session.deleted.2",
                 ],
-                move || notify.notify_waiters(),
+                move || notify.wake_all(),
             )
             .map_err(|_| error("goal.state", "Unable to observe goal waits"))?;
         Ok(Arc::new(Mutex::new(Self {
@@ -305,8 +302,8 @@ mod tests {
     use ycoding_schema::parse_json;
 
     struct TestClock {
-        time: tokio::sync::watch::Sender<i64>,
-        sleeps: tokio::sync::mpsc::UnboundedSender<i64>,
+        time: see::sync::Sender<i64>,
+        sleeps: async_channel::Sender<i64>,
     }
 
     impl Clock for TestClock {
@@ -316,7 +313,7 @@ mod tests {
 
         fn sleep(&self, millis: u64) -> std::pin::Pin<Box<dyn Future<Output = ()> + Send>> {
             let deadline = self.now() + millis as i64;
-            self.sleeps.send(deadline).unwrap();
+            self.sleeps.try_send(deadline).unwrap();
             let mut time = self.time.subscribe();
             Box::pin(async move {
                 time.wait_for(|now| *now >= deadline).await.unwrap();
@@ -324,7 +321,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[compio::test]
     async fn decision_settlement_preserves_timeout_phase_and_progress() {
         for (settled, progress, expected) in
             [(299, None, 300), (301, None, 400), (301, Some(250), 350)]
@@ -350,15 +347,15 @@ mod tests {
                 None,
             )
             .unwrap();
-            let (time, _) = tokio::sync::watch::channel(0);
-            let (sleeps, mut scheduled) = tokio::sync::mpsc::unbounded_channel();
+            let (time, _) = see::sync::channel(0);
+            let (sleeps, scheduled) = async_channel::unbounded();
             let clock = Arc::new(TestClock { time, sleeps });
             let activity = Activity::new(clock.clone());
             let wake = requests.lock().unwrap().wake.clone();
-            let (entered, mut entries) = tokio::sync::mpsc::unbounded_channel();
+            let (entered, entries) = async_channel::unbounded();
             let run = {
                 let activity = activity.clone();
-                tokio::spawn(async move {
+                crate::exec::spawn(async move {
                     activity
                         .watch(
                             std::future::pending::<()>(),
@@ -366,7 +363,7 @@ mod tests {
                             || {
                                 let waiting = requests.lock().unwrap().waiting()?;
                                 if waiting {
-                                    let _ = entered.send(());
+                                    let _ = entered.try_send(());
                                 }
                                 Ok(waiting)
                             },
@@ -376,26 +373,26 @@ mod tests {
                 })
             };
             assert_eq!(
-                tokio::time::timeout(Duration::from_secs(5), scheduled.recv())
+                crate::exec::timeout(Duration::from_secs(5), scheduled.recv())
                     .await
                     .unwrap(),
-                Some(100)
+                Ok(100)
             );
-            clock.time.send_replace(100);
-            tokio::time::timeout(Duration::from_secs(5), entries.recv())
+            let _ = clock.time.send_replace(100);
+            crate::exec::timeout(Duration::from_secs(5), entries.recv())
                 .await
                 .unwrap()
                 .unwrap();
             if let Some(progress) = progress {
-                clock.time.send_replace(progress);
+                let _ = clock.time.send_replace(progress);
                 activity.touch();
-                tokio::time::timeout(Duration::from_secs(5), entries.recv())
+                crate::exec::timeout(Duration::from_secs(5), entries.recv())
                     .await
                     .unwrap()
                     .unwrap();
                 assert!(scheduled.try_recv().is_err());
             }
-            clock.time.send_replace(settled);
+            let _ = clock.time.send_replace(settled);
             feed.emit(
                 event_feed::Data::decode(
                     "permission.replied",
@@ -407,14 +404,14 @@ mod tests {
             )
             .unwrap();
             assert_eq!(
-                tokio::time::timeout(Duration::from_secs(5), scheduled.recv())
+                crate::exec::timeout(Duration::from_secs(5), scheduled.recv())
                     .await
                     .unwrap(),
-                Some(expected)
+                Ok(expected)
             );
-            clock.time.send_replace(expected);
+            let _ = clock.time.send_replace(expected);
             assert!(
-                tokio::time::timeout(Duration::from_secs(5), run)
+                crate::exec::timeout(Duration::from_secs(5), run)
                     .await
                     .unwrap()
                     .unwrap()
@@ -424,7 +421,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[compio::test]
     async fn decision_wait_does_not_block_the_watched_future() {
         let store = ycoding_store::Store::disposable(
             ycoding_store::Options::core(),
@@ -447,14 +444,14 @@ mod tests {
             None,
         )
         .unwrap();
-        let (time, _) = tokio::sync::watch::channel(0);
-        let (sleeps, mut scheduled) = tokio::sync::mpsc::unbounded_channel();
+        let (time, _) = see::sync::channel(0);
+        let (sleeps, scheduled) = async_channel::unbounded();
         let clock = Arc::new(TestClock { time, sleeps });
         let activity = Activity::new(clock.clone());
         let wake = requests.lock().unwrap().wake.clone();
-        let (entered, mut entries) = tokio::sync::mpsc::unbounded_channel();
-        let (complete, future) = tokio::sync::oneshot::channel();
-        let run = tokio::spawn(async move {
+        let (entered, entries) = async_channel::unbounded();
+        let (complete, future) = futures_channel::oneshot::channel();
+        let run = crate::exec::spawn(async move {
             activity
                 .watch(
                     future,
@@ -462,7 +459,7 @@ mod tests {
                     || {
                         let waiting = requests.lock().unwrap().waiting()?;
                         if waiting {
-                            let _ = entered.send(());
+                            let _ = entered.try_send(());
                         }
                         Ok(waiting)
                     },
@@ -471,19 +468,19 @@ mod tests {
                 .await
         });
         assert_eq!(
-            tokio::time::timeout(Duration::from_secs(5), scheduled.recv())
+            crate::exec::timeout(Duration::from_secs(5), scheduled.recv())
                 .await
                 .unwrap(),
-            Some(100)
+            Ok(100)
         );
-        clock.time.send_replace(100);
-        tokio::time::timeout(Duration::from_secs(5), entries.recv())
+        let _ = clock.time.send_replace(100);
+        crate::exec::timeout(Duration::from_secs(5), entries.recv())
             .await
             .unwrap()
             .unwrap();
         complete.send(42).unwrap();
         assert_eq!(
-            tokio::time::timeout(Duration::from_secs(5), run)
+            crate::exec::timeout(Duration::from_secs(5), run)
                 .await
                 .unwrap()
                 .unwrap()
@@ -494,19 +491,19 @@ mod tests {
         );
     }
 
-    #[tokio::test]
+    #[compio::test]
     async fn progress_rechecks_a_changed_wait_state() {
-        let (time, _) = tokio::sync::watch::channel(0);
-        let (sleeps, mut scheduled) = tokio::sync::mpsc::unbounded_channel();
+        let (time, _) = see::sync::channel(0);
+        let (sleeps, scheduled) = async_channel::unbounded();
         let clock = Arc::new(TestClock { time, sleeps });
         let activity = Activity::new(clock.clone());
         let waiting = Arc::new(std::sync::atomic::AtomicBool::new(true));
-        let (entered, mut entries) = tokio::sync::mpsc::unbounded_channel();
+        let (entered, entries) = async_channel::unbounded();
         let run = {
             let activity = activity.clone();
             let waiting = waiting.clone();
-            tokio::spawn(async move {
-                let wake = Notify::new();
+            crate::exec::spawn(async move {
+                let wake = WaitQueue::new();
                 activity
                     .watch(
                         std::future::pending::<()>(),
@@ -514,7 +511,7 @@ mod tests {
                         || {
                             let open = waiting.load(Ordering::Acquire);
                             if open {
-                                let _ = entered.send(());
+                                let _ = entered.try_send(());
                             }
                             Ok(open)
                         },
@@ -524,28 +521,28 @@ mod tests {
             })
         };
         assert_eq!(
-            tokio::time::timeout(Duration::from_secs(5), scheduled.recv())
+            crate::exec::timeout(Duration::from_secs(5), scheduled.recv())
                 .await
                 .unwrap(),
-            Some(100)
+            Ok(100)
         );
-        clock.time.send_replace(100);
-        tokio::time::timeout(Duration::from_secs(5), entries.recv())
+        let _ = clock.time.send_replace(100);
+        crate::exec::timeout(Duration::from_secs(5), entries.recv())
             .await
             .unwrap()
             .unwrap();
         waiting.store(false, Ordering::Release);
-        clock.time.send_replace(250);
+        let _ = clock.time.send_replace(250);
         activity.touch();
         assert_eq!(
-            tokio::time::timeout(Duration::from_secs(5), scheduled.recv())
+            crate::exec::timeout(Duration::from_secs(5), scheduled.recv())
                 .await
                 .unwrap(),
-            Some(350)
+            Ok(350)
         );
-        clock.time.send_replace(350);
+        let _ = clock.time.send_replace(350);
         assert!(
-            tokio::time::timeout(Duration::from_secs(5), run)
+            crate::exec::timeout(Duration::from_secs(5), run)
                 .await
                 .unwrap()
                 .unwrap()
@@ -554,7 +551,7 @@ mod tests {
         );
     }
 
-    #[tokio::test]
+    #[compio::test]
     async fn parallel_watchers_resume_only_after_all_decisions_settle() {
         let store = ycoding_store::Store::disposable(
             ycoding_store::Options::core(),
@@ -579,17 +576,17 @@ mod tests {
             )
             .unwrap();
         }
-        let (time, _) = tokio::sync::watch::channel(0);
-        let (sleeps, mut scheduled) = tokio::sync::mpsc::unbounded_channel();
+        let (time, _) = see::sync::channel(0);
+        let (sleeps, scheduled) = async_channel::unbounded();
         let clock = Arc::new(TestClock { time, sleeps });
-        let (entered, mut entries) = tokio::sync::mpsc::unbounded_channel();
+        let (entered, entries) = async_channel::unbounded();
         let mut runs = Vec::new();
         for _ in 0..2 {
             let requests = requests.clone();
             let wake = requests.lock().unwrap().wake.clone();
             let activity = Activity::new(clock.clone());
             let entered = entered.clone();
-            runs.push(tokio::spawn(async move {
+            runs.push(crate::exec::spawn(async move {
                 activity
                     .watch(
                         std::future::pending::<()>(),
@@ -597,7 +594,7 @@ mod tests {
                         || {
                             let waiting = requests.lock().unwrap().waiting()?;
                             if waiting {
-                                let _ = entered.send(());
+                                let _ = entered.try_send(());
                             }
                             Ok(waiting)
                         },
@@ -607,23 +604,23 @@ mod tests {
             }));
         }
         assert_eq!(
-            tokio::time::timeout(Duration::from_secs(5), scheduled.recv())
+            crate::exec::timeout(Duration::from_secs(5), scheduled.recv())
                 .await
                 .unwrap(),
-            Some(100)
+            Ok(100)
         );
         assert_eq!(
-            tokio::time::timeout(Duration::from_secs(5), scheduled.recv())
+            crate::exec::timeout(Duration::from_secs(5), scheduled.recv())
                 .await
                 .unwrap(),
-            Some(100)
+            Ok(100)
         );
-        clock.time.send_replace(100);
-        tokio::time::timeout(Duration::from_secs(5), entries.recv())
+        let _ = clock.time.send_replace(100);
+        crate::exec::timeout(Duration::from_secs(5), entries.recv())
             .await
             .unwrap()
             .unwrap();
-        tokio::time::timeout(Duration::from_secs(5), entries.recv())
+        crate::exec::timeout(Duration::from_secs(5), entries.recv())
             .await
             .unwrap()
             .unwrap();
@@ -637,11 +634,11 @@ mod tests {
             None,
         )
         .unwrap();
-        tokio::time::timeout(Duration::from_secs(5), entries.recv())
+        crate::exec::timeout(Duration::from_secs(5), entries.recv())
             .await
             .unwrap()
             .unwrap();
-        tokio::time::timeout(Duration::from_secs(5), entries.recv())
+        crate::exec::timeout(Duration::from_secs(5), entries.recv())
             .await
             .unwrap()
             .unwrap();
@@ -658,16 +655,16 @@ mod tests {
         .unwrap();
         for _ in 0..2 {
             assert_eq!(
-                tokio::time::timeout(Duration::from_secs(5), scheduled.recv())
+                crate::exec::timeout(Duration::from_secs(5), scheduled.recv())
                     .await
                     .unwrap(),
-                Some(200)
+                Ok(200)
             );
         }
-        clock.time.send_replace(200);
+        let _ = clock.time.send_replace(200);
         for run in runs {
             assert!(
-                tokio::time::timeout(Duration::from_secs(5), run)
+                crate::exec::timeout(Duration::from_secs(5), run)
                     .await
                     .unwrap()
                     .unwrap()
@@ -677,7 +674,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[compio::test]
     async fn decision_wait_stays_idle_and_observes_settlement() {
         let store = ycoding_store::Store::disposable(
             ycoding_store::Options::core(),
@@ -701,12 +698,12 @@ mod tests {
         )
         .unwrap();
         let checks = Arc::new(AtomicUsize::new(0));
-        let (closed, mut observed) = tokio::sync::mpsc::unbounded_channel();
+        let (closed, observed) = async_channel::unbounded();
         let activity = Activity::new(Arc::new(super::super::WallClock));
         let run = {
             let checks = checks.clone();
             let wake = requests.lock().unwrap().wake.clone();
-            tokio::spawn(async move {
+            crate::exec::spawn(async move {
                 activity
                     .watch(
                         std::future::pending::<()>(),
@@ -715,7 +712,7 @@ mod tests {
                             checks.fetch_add(1, Ordering::Relaxed);
                             let waiting = requests.lock().unwrap().waiting()?;
                             if !waiting {
-                                let _ = closed.send(());
+                                let _ = closed.try_send(());
                             }
                             Ok(waiting)
                         },
@@ -724,7 +721,7 @@ mod tests {
                     .await
             })
         };
-        tokio::time::sleep(Duration::from_millis(500)).await;
+        crate::exec::sleep(Duration::from_millis(500)).await;
         let idle_checks = checks.load(Ordering::Relaxed);
         let started = std::time::Instant::now();
         feed.emit(
@@ -737,7 +734,7 @@ mod tests {
             None,
         )
         .unwrap();
-        tokio::time::timeout(Duration::from_secs(1), observed.recv())
+        crate::exec::timeout(Duration::from_secs(1), observed.recv())
             .await
             .unwrap()
             .unwrap();

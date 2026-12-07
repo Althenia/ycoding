@@ -5,6 +5,8 @@ use super::{
     signal::Signal,
     value::{JsonObject, LosslessString, Value, ascii_lower as lower_units, concat, join, os_text},
 };
+use futures_util::{FutureExt, StreamExt};
+use see::sync as watch;
 use std::{
     collections::BTreeSet,
     sync::{
@@ -13,7 +15,6 @@ use std::{
     },
     time::Duration,
 };
-use tokio::sync::watch;
 use url::Url;
 
 pub const NETWORK_ACTION: &str = "webfetch";
@@ -363,11 +364,11 @@ struct Flight {
     stream_id: Option<LosslessString>,
     interruption: Mutex<Option<Interruption>>,
     interrupted: Signal,
-    grants: tokio::sync::Mutex<Vec<Grant>>,
+    grants: maitake_sync::Mutex<Vec<Grant>>,
     finished: watch::Sender<bool>,
-    settled: tokio::sync::Mutex<Option<bool>>,
+    settled: maitake_sync::Mutex<Option<bool>>,
     stream_state: AtomicU8,
-    background: Mutex<Vec<tokio::task::JoinHandle<()>>>,
+    background: Mutex<Vec<crate::exec::TaskHandle<()>>>,
 }
 impl Flight {
     fn interrupt(&self, kind: Interruption) {
@@ -389,9 +390,12 @@ impl Flight {
             .unwrap_or_else(|error| error.into_inner())
     }
     async fn race<T>(&self, work: impl std::future::Future<Output = T>) -> Option<T> {
-        tokio::select! {
+        let work = work.fuse();
+        let interrupted = self.interrupted.cancelled().fuse();
+        futures_util::pin_mut!(work, interrupted);
+        futures_util::select! {
             outcome = work => Some(outcome),
-            _ = self.interrupted.cancelled() => None,
+            _ = interrupted => None,
         }
     }
 }
@@ -402,7 +406,7 @@ struct Inner {
     access: ExecutorAccess,
     authorize: AuthorizeFn,
     env: EnvironmentValue,
-    client: reqwest::Client,
+    client: crate::exec::HttpClient,
     flights: Mutex<Vec<Arc<Flight>>>,
     stream_ids: Mutex<BTreeSet<LosslessString>>,
     closed: std::sync::atomic::AtomicBool,
@@ -415,7 +419,7 @@ pub struct HttpHandler(Arc<Inner>);
 pub struct HttpBodyStream {
     handler: HttpHandler,
     flight: Arc<Flight>,
-    response: Arc<tokio::sync::Mutex<Option<reqwest::Response>>>,
+    response: Arc<maitake_sync::Mutex<Option<cyper::Response>>>,
     request_id: LosslessString,
     emit: Emit,
     running: Arc<Mutex<Option<watch::Receiver<bool>>>>,
@@ -448,12 +452,13 @@ impl HttpHandler {
         env: Option<EnvironmentValue>,
         access: ExecutorAccess,
     ) -> Result<Self, ExecutorError> {
-        let client = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .no_proxy()
-            .http1_only()
-            .build()
-            .map_err(|_| internal_error("http client unavailable"))?;
+        let client = crate::exec::HttpClient::new(|| {
+            crate::exec::http_client_builder()
+                .use_rustls_default()
+                .redirect(cyper::redirect::Policy::none())
+                .no_proxy()
+                .build()
+        });
         Ok(Self(Arc::new(Inner {
             access,
             authorize,
@@ -475,7 +480,7 @@ impl HttpHandler {
         if let Some(released) = *settled {
             return released;
         }
-        for task in flight
+        for mut task in flight
             .background
             .lock()
             .unwrap_or_else(|error| error.into_inner())
@@ -516,9 +521,9 @@ impl HttpHandler {
             stream_id: stream_id.clone(),
             interruption: Mutex::new(None),
             interrupted: Signal::default(),
-            grants: tokio::sync::Mutex::new(vec![]),
+            grants: maitake_sync::Mutex::new(vec![]),
             finished,
-            settled: tokio::sync::Mutex::new(None),
+            settled: maitake_sync::Mutex::new(None),
             stream_state: AtomicU8::new(STREAM_NONE),
             background: Mutex::new(vec![]),
         });
@@ -528,7 +533,7 @@ impl HttpHandler {
             .background
             .lock()
             .unwrap_or_else(|error| error.into_inner())
-            .push(tokio::spawn(async move {
+            .push(crate::exec::spawn(async move {
                 external.cancelled().await;
                 watched.interrupt(Interruption::Cancel);
             }));
@@ -597,19 +602,24 @@ impl HttpHandler {
         &self,
         flight: &Arc<Flight>,
         request: &Prepared,
-    ) -> Result<reqwest::Response, ExecutorError> {
-        let method = reqwest::Method::from_bytes(request.method.as_bytes())
+    ) -> Result<cyper::Response, ExecutorError> {
+        let method = http::Method::from_bytes(request.method.as_bytes())
             .map_err(|_| invalid_params("http/request method is invalid: invalid HTTP method"))?;
-        let mut builder = self.0.client.request(method, request.url.clone());
+        let mut builder = self
+            .0
+            .client
+            .request(method, request.url.clone())
+            .map_err(|_| self.interrupted_error(flight, &request.url))?
+            .version(http::Version::HTTP_11);
         for (name, value, _) in &request.headers {
-            builder = builder.header(name.as_str(), value.as_str());
+            builder = builder
+                .header(name.as_str(), value.as_str())
+                .map_err(|_| self.interrupted_error(flight, &request.url))?;
         }
         if let Some(body) = &request.body {
             builder = builder.body(body.clone());
         }
-        let built = builder
-            .build()
-            .map_err(|_| self.interrupted_error(flight, &request.url))?;
+        let built = builder.build();
         match flight.race(self.0.client.execute(built)).await {
             Some(Ok(response)) => Ok(response),
             _ => Err(self.interrupted_error(flight, &request.url)),
@@ -621,7 +631,7 @@ impl HttpHandler {
         flight: &Arc<Flight>,
         prepared: Prepared,
         params: &HttpRequestParams,
-    ) -> Result<reqwest::Response, ExecutorError> {
+    ) -> Result<cyper::Response, ExecutorError> {
         let mut current = prepared;
         let mut visited: Vec<Url> = vec![];
         loop {
@@ -634,8 +644,8 @@ impl HttpHandler {
                     .background
                     .lock()
                     .unwrap_or_else(|error| error.into_inner())
-                    .push(tokio::spawn(async move {
-                        tokio::time::sleep(Duration::from_millis(timeout_ms)).await;
+                    .push(crate::exec::spawn(async move {
+                        crate::exec::sleep(Duration::from_millis(timeout_ms)).await;
                         watched.interrupt(Interruption::Timeout);
                     }));
             }
@@ -658,7 +668,7 @@ impl HttpHandler {
             }
             let next = response
                 .headers()
-                .get(reqwest::header::LOCATION)
+                .get(http::header::LOCATION)
                 .and_then(|value| value.to_str().ok())
                 .and_then(|location| current.url.join(location).ok());
             let Some(mut next) = next else {
@@ -704,7 +714,7 @@ impl HttpHandler {
         }
     }
 
-    fn response_head(response: &reqwest::Response) -> (u16, Vec<HttpHeader>) {
+    fn response_head(response: &cyper::Response) -> (u16, Vec<HttpHeader>) {
         let mut groups: Vec<(String, Vec<String>)> = vec![];
         for (name, value) in response.headers() {
             let name = ascii_lower(name.as_str());
@@ -787,7 +797,7 @@ impl HttpHandler {
                 stream: Some(HttpBodyStream {
                     handler: self.clone(),
                     flight,
-                    response: Arc::new(tokio::sync::Mutex::new(Some(response))),
+                    response: Arc::new(maitake_sync::Mutex::new(Some(response))),
                     request_id: params.request_id,
                     emit: ctx.emit,
                     running: Arc::new(Mutex::new(None)),
@@ -796,9 +806,9 @@ impl HttpHandler {
         }
         let mut body = vec![];
         let failure = loop {
-            match flight.race(response.chunk()).await {
-                Some(Ok(Some(chunk))) => body.extend_from_slice(&chunk),
-                Some(Ok(None)) => break None,
+            match flight.race(response.next()).await {
+                Some(Some(Ok(chunk))) => body.extend_from_slice(&chunk),
+                Some(None) => break None,
                 _ => {
                     break Some(
                         if flight.interruption() == Some(Interruption::Cancel) || self.is_closed() {
@@ -845,7 +855,7 @@ impl HttpHandler {
         }
         for flight in live {
             let mut receiver = flight.finished.subscribe();
-            while !*receiver.borrow() {
+            while !*receiver.borrow_and_update() {
                 if receiver.changed().await.is_err() {
                     break;
                 }
@@ -869,8 +879,8 @@ impl HttpBodyStream {
             async move { emit(delta).await.is_ok() }
         };
         loop {
-            match self.flight.race(response.chunk()).await {
-                Some(Ok(Some(chunk))) => {
+            match self.flight.race(response.next()).await {
+                Some(Some(Ok(chunk))) => {
                     for part in chunk.chunks(MAX_BODY_DELTA_BYTES) {
                         let delta = BodyDelta {
                             request_id: self.request_id.clone(),
@@ -885,7 +895,7 @@ impl HttpBodyStream {
                         seq += 1;
                     }
                 }
-                Some(Ok(None)) => break,
+                Some(None) => break,
                 _ => {
                     if self.flight.interruption() != Some(Interruption::Cancel) {
                         emit(BodyDelta {
@@ -931,16 +941,17 @@ impl HttpBodyStream {
                     emit: self.emit.clone(),
                     running: self.running.clone(),
                 };
-                tokio::spawn(async move {
+                crate::exec::spawn(async move {
                     stream.pump().await;
                     stream.handler.settle(&stream.flight).await;
                     let _ = done.send_replace(true);
-                });
+                })
+                .detach();
             }
             running.clone().expect("stream running receiver set")
         };
         let mut receiver = receiver;
-        while !*receiver.borrow() {
+        while !*receiver.borrow_and_update() {
             if receiver.changed().await.is_err() {
                 break;
             }
@@ -956,7 +967,7 @@ impl HttpBodyStream {
             .clone();
         match started {
             Some(mut receiver) => {
-                while !*receiver.borrow() {
+                while !*receiver.borrow_and_update() {
                     if receiver.changed().await.is_err() {
                         break;
                     }

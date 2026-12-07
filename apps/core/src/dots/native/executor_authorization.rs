@@ -273,7 +273,7 @@ impl Authorize for DeferredAuthorization {
             let mut trace: DecisionTrace = vec![];
             let mut pending: Vec<PendingDecision> = vec![];
             let outcome =
-                tokio::time::timeout(this.timeout, this.decide(&input, &mut trace, &mut pending))
+                crate::exec::timeout(this.timeout, this.decide(&input, &mut trace, &mut pending))
                     .await;
             let held = match outcome {
                 Ok(Ok(held)) => held,

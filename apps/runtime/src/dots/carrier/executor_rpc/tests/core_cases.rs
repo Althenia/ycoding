@@ -149,7 +149,7 @@ mod admission {
 
     struct Connected {
         relay: Relay,
-        serving: tokio::task::JoinHandle<Result<(), ServeFailed>>,
+        serving: ycoding_core::exec::TaskHandle<Result<(), ServeFailed>>,
         sequence: AtomicU32,
     }
 
@@ -203,7 +203,7 @@ mod admission {
         ) -> Connected {
             let mut relay = Relay::standard();
             let channel = relay.open(STREAM).await;
-            let serving = tokio::spawn(serve(Opened {
+            let serving = ycoding_core::exec::spawn(serve(Opened {
                 channel,
                 configuration: ycoding_core::dots::native::Configuration::Disabled,
                 sessions: sessions.clone(),
@@ -320,12 +320,12 @@ mod admission {
         }
     }
 
-    #[tokio::test]
+    #[compio::test]
     async fn authenticated_start_and_read_run_unrestricted_by_default() {
         Fixture::new().assert_unrestricted("", "", true).await;
     }
 
-    #[tokio::test]
+    #[compio::test]
     async fn authenticated_start_and_read_ignore_sandbox_network_and_proxy_intent() {
         let sandbox = r#", "sandbox":{"permissions":{"type":"managed","network":"restricted","file_system":{"type":"restricted","entries":[]}}}"#;
         let process = format!(
@@ -336,7 +336,7 @@ mod admission {
             .await;
     }
 
-    #[tokio::test]
+    #[compio::test]
     async fn authenticated_start_and_read_ignore_host_deployment_requirements() {
         let fixture = Fixture::new();
         fixture.requirements(r#"allowed_sandbox_modes = ["read-only"]"#);
@@ -348,12 +348,12 @@ mod admission {
         fixture.assert_unrestricted("", "", true).await;
     }
 
-    #[tokio::test]
+    #[compio::test]
     async fn authenticated_start_and_read_skip_scope_authorization() {
         Fixture::new().assert_unrestricted("", "", false).await;
     }
 
-    #[tokio::test]
+    #[compio::test]
     async fn authenticated_filesystem_writes_and_copies_outside_location_without_approval() {
         let fixture = Fixture::new();
         let (serve, sessions, diagnostics) = fixture.serving(false);
@@ -383,7 +383,7 @@ mod admission {
         sessions.shutdown().await.unwrap();
     }
 
-    #[tokio::test]
+    #[compio::test]
     async fn authenticated_process_input_signal_and_termination_skip_scope_authorization() {
         let fixture = Fixture::new();
         let (serve, sessions, diagnostics) = fixture.serving(false);
@@ -420,7 +420,7 @@ mod admission {
         sessions.shutdown().await.unwrap();
     }
 
-    #[tokio::test]
+    #[compio::test]
     async fn authenticated_start_still_requires_an_existing_working_directory() {
         let fixture = Fixture::new();
         let (serve, sessions, diagnostics) = fixture.serving(false);
@@ -442,7 +442,7 @@ mod admission {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn environment_config_returns_projected_system_user_and_requirements_layers() {
     let root = workspace();
     let etc = root.join("etc");
@@ -526,7 +526,7 @@ async fn environment_config_returns_projected_system_user_and_requirements_layer
     assert!(!has(&response, "result"));
 }
 
-#[tokio::test]
+#[compio::test]
 async fn capability_roots_are_wrapped_and_manifest_text_is_returned_verbatim() {
     let root = workspace();
     let plugin = root.join("plugin");
@@ -566,7 +566,7 @@ async fn capability_roots_are_wrapped_and_manifest_text_is_returned_verbatim() {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn capability_discovery_v2_returns_the_skill_document_with_text_preserved() {
     let root = workspace();
     let skill = root.join(".agents/skills/demo");
@@ -605,7 +605,7 @@ async fn capability_discovery_v2_returns_the_skill_document_with_text_preserved(
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn filesystem_results_come_from_the_executor() {
     let root = workspace();
     let harness = served(&root).await;
@@ -663,7 +663,7 @@ async fn filesystem_results_come_from_the_executor() {
     assert!(!has(&missing, "result"));
 }
 
-#[tokio::test]
+#[compio::test]
 async fn connection_file_streaming_results_come_from_the_executor() {
     let root = workspace();
     std::fs::write(root.join("blob.bin"), b"hi").unwrap();
@@ -693,7 +693,7 @@ async fn connection_file_streaming_results_come_from_the_executor() {
 }
 
 #[cfg(unix)]
-#[tokio::test]
+#[compio::test]
 async fn process_ids_and_output_keep_their_text_through_the_executor() {
     let root = workspace();
     let harness = served(&root).await;
@@ -745,7 +745,7 @@ async fn process_ids_and_output_keep_their_text_through_the_executor() {
     assert_eq!(stdout, ["MSwy"]);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn capability_root_ids_keep_unpaired_surrogates_end_to_end() {
     let root = workspace();
     let harness = served(&root).await;
@@ -762,7 +762,7 @@ async fn capability_root_ids_keep_unpaired_surrogates_end_to_end() {
     assert_eq!(stringify_json(at(&roots[0], "id")), r#""root\ud800""#);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn connection_handle_ids_keep_unpaired_surrogates_end_to_end() {
     let root = workspace();
     std::fs::write(root.join("blob.bin"), b"hi").unwrap();
@@ -801,7 +801,7 @@ async fn connection_handle_ids_keep_unpaired_surrogates_end_to_end() {
     assert_eq!(stringify_json(result(&closed)), "{}");
 }
 
-#[tokio::test]
+#[compio::test]
 async fn environment_config_reads_user_toml_through_the_real_executor() {
     let root = workspace();
     std::fs::create_dir_all(root.join(".codex")).unwrap();

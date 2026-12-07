@@ -18,7 +18,7 @@ pub async fn services(
         .ok_or_else(|| target::error(10, "Location catalog services are not composed"))?;
     let services =
         resolver(location).map_err(|_| target::error(10, "Location catalog unavailable"))?;
-    tokio::time::timeout(std::time::Duration::from_secs(5), (services.ready)())
+    ycoding_core::exec::timeout(std::time::Duration::from_secs(5), (services.ready)())
         .await
         .map_err(|_| target::error(10, "Catalog initialization timed out"))?
         .map_err(|_| target::error(10, "Catalog initialization failed"))?;

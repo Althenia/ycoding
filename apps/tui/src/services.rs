@@ -9,6 +9,7 @@ use crate::{
     terminal::{self, Editor, Key},
     wire,
 };
+use compio::time::timeout;
 use crossterm::style::ContentStyle;
 use qrcodegen::{QrCode, QrCodeEcc, QrSegment, Version};
 use serde_json::{Value, json};
@@ -16,7 +17,6 @@ use std::{
     ops::Range,
     time::{Duration, Instant},
 };
-use tokio::time::timeout;
 use ycoding_client::{Client, Location, Scope};
 use ycoding_schema::{
     DomainDecode, JsonPath, LosslessString, ObjectDecoder, ObjectEncoder, isolated_browser,
@@ -2178,7 +2178,7 @@ pub(crate) async fn perform(client: &Client, location: &Location, request: Reque
         }
         Request::IsolatedBrowserCancelCheck(origin, delayed) => {
             if delayed {
-                tokio::time::sleep(Duration::from_millis(250)).await;
+                compio::time::sleep(Duration::from_millis(250)).await;
             }
             let result = isolated_browser_status(client, &origin.session).await;
             isolated_browser_cancel_result(origin, result)
@@ -3860,7 +3860,7 @@ mod tests {
         assert!(matches!(key(&mut app, Key::Enter, SIZE), Next::None));
     }
 
-    #[tokio::test]
+    #[compio::test]
     async fn dots_mutations_send_one_machine_request_and_refresh_after_settlement() {
         for (op, name, input, limit, result) in [
             (

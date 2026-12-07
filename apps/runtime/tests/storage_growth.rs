@@ -169,7 +169,7 @@ fn transcript(store: &Store, id: &str) -> Vec<session::Message> {
 
 // Use actual projector, event feed, journal consumers and backup machinery.
 // A reader retains the initial snapshot while the writers advance.
-#[tokio::test]
+#[compio::test]
 async fn repeated_streamed_turns_and_checkpoints() {
     for hold_snapshot in [false, true] {
         workload(hold_snapshot).await;

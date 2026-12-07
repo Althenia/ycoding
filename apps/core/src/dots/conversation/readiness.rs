@@ -1,10 +1,11 @@
 use super::{Configuration, JsonValue, ObjectEncoder, cursor, field, list, string};
+use futures_util::FutureExt;
+use see::sync as watch;
 use std::{
     collections::BTreeSet,
     future::{Future, pending},
     time::Duration,
 };
-use tokio::sync::watch;
 
 #[cfg(test)]
 #[path = "readiness_tests.rs"]
@@ -30,9 +31,12 @@ pub(super) async fn follow<F, R>(
             .borrow_and_update()
             .clone()
             .filter(|p| &p.configuration == configuration);
-        tokio::select! {
-            biased;
-            change = placements.changed() => if change.is_err() { pending::<()>().await; },
+        enum Step {
+            Changed(bool),
+            Done,
+        }
+        let step = futures_util::select_biased! {
+            change = placements.changed().fuse() => Step::Changed(change.is_err()),
             _ = async {
                 let Some(active) = active else { return pending::<()>().await };
                 let mut accepted = BTreeSet::new();
@@ -40,9 +44,20 @@ pub(super) async fn follow<F, R>(
                 loop {
                     let clean = scan(&active, &mut accepted, &request).await;
                     let delay = if clean { backoff=5; 30 } else { let delay=backoff; backoff=(backoff*2).min(60); delay };
-                    tokio::time::sleep(Duration::from_secs(delay)).await;
+                    crate::exec::sleep(Duration::from_secs(delay)).await;
                 }
-            } => return,
+            }.fuse() => Step::Done,
+        };
+        match step {
+            Step::Changed(closed) => {
+                if closed {
+                    if placements.borrow_and_update().has_changed() {
+                        continue;
+                    }
+                    pending::<()>().await;
+                }
+            }
+            Step::Done => return,
         }
     }
 }
@@ -119,7 +134,7 @@ where
                 };
                 let mut clean = true;
                 for batch in pending.chunks(4) {
-                    let (a, b, c, d) = tokio::join!(
+                    let (a, b, c, d) = futures_util::join!(
                         report(batch.first()),
                         report(batch.get(1)),
                         report(batch.get(2)),

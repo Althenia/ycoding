@@ -311,7 +311,7 @@ async fn call(cx: &Context, tool: &str, arguments: &str) -> (Response, JsonValue
     (response, result)
 }
 
-#[tokio::test]
+#[compio::test]
 async fn direct_tools_use_modern_stateless_wire_and_wire_id_cancellation() {
     let direct = DirectFixture {
         calls: AtomicUsize::new(0),
@@ -387,7 +387,7 @@ async fn direct_tools_use_modern_stateless_wire_and_wire_id_cancellation() {
     assert_eq!(direct.cancellations.load(Ordering::Relaxed), 1);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn direct_tools_recheck_authority_after_discovery_and_cancellation() {
     let discovery = FenceFixture {
         authorizations: AtomicUsize::new(0),
@@ -555,7 +555,7 @@ fn bound_operations_and_exclusions_partition_the_relay_allowlist() {
     }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn tools_list_publishes_closed_input_schemas_for_every_tool() {
     let fixture = Fixture::new().await;
     let cx = context(&fixture, standard().unwrap(), &fixture.path);
@@ -646,7 +646,7 @@ async fn tools_list_publishes_closed_input_schemas_for_every_tool() {
     fixture.close().await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn session_scoped_tools_dispatch_through_the_remote_operation_set() {
     let fixture = Fixture::new().await;
     let cx = context(&fixture, standard().unwrap(), &fixture.path);
@@ -718,7 +718,7 @@ async fn session_scoped_tools_dispatch_through_the_remote_operation_set() {
     fixture.close().await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn arguments_are_validated_against_the_v5_domain_before_dispatch() {
     let fixture = Fixture::new().await;
     let cx = context(&fixture, standard().unwrap(), &fixture.path);
@@ -878,7 +878,7 @@ async fn arguments_are_validated_against_the_v5_domain_before_dispatch() {
     fixture.close().await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn goal_tools_forward_the_generation_and_refuse_a_stale_stop() {
     let fixture = Fixture::new().await;
     let cx = context(&fixture, standard().unwrap(), &fixture.path);
@@ -903,7 +903,7 @@ async fn goal_tools_forward_the_generation_and_refuse_a_stale_stop() {
     fixture.close().await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn session_log_collects_the_bounded_history_to_its_synced_end() {
     let fixture = Fixture::new().await;
     let cx = context(&fixture, standard().unwrap(), &fixture.path);
@@ -975,7 +975,7 @@ fn base64(bytes: &[u8]) -> String {
         .collect()
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn attachments_return_base64_within_the_result_bound_and_fail_beyond_it() {
     let fixture = Fixture::new().await;
     let arguments = format!(
@@ -1008,7 +1008,7 @@ async fn attachments_return_base64_within_the_result_bound_and_fail_beyond_it() 
     fixture.close().await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn a_mutation_whose_local_dispatch_aborts_reports_an_unknown_outcome() {
     let fixture = Fixture::new().await;
     let mut dispatcher = Dispatcher::new(OPERATIONS.clone());
@@ -1038,7 +1038,7 @@ async fn a_mutation_whose_local_dispatch_aborts_reports_an_unknown_outcome() {
     fixture.close().await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn an_unauthenticated_peer_dispatches_nothing() {
     let fixture = Fixture::new().await;
     let mut cx = context(&fixture, standard().unwrap(), &fixture.path);
@@ -1077,7 +1077,7 @@ fn directory_arguments(id: &str, directory: &str) -> String {
     )
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn directory_creation_accepts_only_existing_strict_descendants_of_home() {
     let fixture = Fixture::new().await;
     let home = fixture.path.join("home");
@@ -1168,7 +1168,7 @@ async fn directory_creation_accepts_only_existing_strict_descendants_of_home() {
     fixture.close().await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn directory_creation_carries_an_optional_title_and_refuses_unusable_ones() {
     let fixture = Fixture::new().await;
     let home = fixture.path.join("home");
@@ -1301,7 +1301,7 @@ fn readable(value: &v5::LosslessString) -> String {
     String::from_utf16_lossy(&ycoding_protocol::decode_lossless(value, 1 << 16).unwrap())
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn trusted_context_prompt_schema_hides_the_relay_supplied_context() {
     let fixture = Fixture::new().await;
     let cx = context(&fixture, standard().unwrap(), &fixture.path);
@@ -1344,7 +1344,7 @@ async fn trusted_context_prompt_schema_hides_the_relay_supplied_context() {
     fixture.close().await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn a_valid_outer_context_dispatches_a_context_free_prompt_once_and_no_provenance_is_forwarded()
  {
     let fixture = Fixture::new().await;
@@ -1369,7 +1369,7 @@ async fn a_valid_outer_context_dispatches_a_context_free_prompt_once_and_no_prov
     fixture.close().await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn trusted_context_refuses_a_caller_supplied_remote_source() {
     let fixture = Fixture::new().await;
     let forgeries = [
@@ -1402,7 +1402,7 @@ async fn trusted_context_refuses_a_caller_supplied_remote_source() {
     fixture.close().await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn a_stale_or_foreign_outer_context_neither_decorates_nor_changes_a_context_free_prompt() {
     let fixture = Fixture::new().await;
     for (epoch, device) in [("epoch-stale", "device-a"), ("epoch-fixture", "device-b")] {
@@ -1422,7 +1422,7 @@ async fn a_stale_or_foreign_outer_context_neither_decorates_nor_changes_a_contex
     fixture.close().await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn trusted_context_on_a_cancelled_connection_dispatches_nothing() {
     let fixture = Fixture::new().await;
     let seen = Seen::default();
@@ -1529,7 +1529,7 @@ async fn remote_prompt(
         .await
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn a_remote_frame_cannot_supply_a_relay_context_and_dispatches_nothing() {
     let fixture = Fixture::new().await;
     let seen = Seen::default();
@@ -1558,7 +1558,7 @@ async fn a_remote_frame_cannot_supply_a_relay_context_and_dispatches_nothing() {
     fixture.close().await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn a_remote_frame_without_a_relay_context_reaches_the_handler() {
     let fixture = Fixture::new().await;
     let seen = Seen::default();
@@ -1571,7 +1571,7 @@ async fn a_remote_frame_without_a_relay_context_reaches_the_handler() {
     fixture.close().await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn trusted_context_is_absent_when_the_relay_supplied_none() {
     let fixture = Fixture::new().await;
     let seen = Seen::default();
@@ -1582,7 +1582,7 @@ async fn trusted_context_is_absent_when_the_relay_supplied_none() {
     fixture.close().await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn remote_session_creation_keeps_the_advertised_workspace_rule() {
     let fixture = Fixture::new().await;
     let cx = context(&fixture, standard().unwrap(), &fixture.path);
@@ -1646,10 +1646,7 @@ fn handle_rejects_a_deeply_nested_body_without_dispatch_in_an_isolated_process()
             "handle_rejects_a_deeply_nested_body_without_dispatch_in_an_isolated_process",
         );
     }
-    tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(2)
-        .enable_all()
-        .build()
+    compio::runtime::Runtime::new()
         .unwrap()
         .block_on(async {
             let fixture = Fixture::new().await;
@@ -1697,7 +1694,7 @@ fn handle_rejects_a_deeply_nested_body_without_dispatch_in_an_isolated_process()
     println!("nesting-child-complete");
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn nesting_bound_accepts_256_levels_and_rejects_257_before_dispatch() {
     assert_eq!(mcp::NESTING_DEPTH, 256);
     let fixture = Fixture::new().await;
@@ -1796,7 +1793,7 @@ fn answered_name(state: &v5::FormState) -> Option<String> {
     })
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn native_forms_list_reply_once_and_stay_owned_by_their_session() {
     let fixture = Fixture::new().await;
     let cx = context(&fixture, standard().unwrap(), &fixture.path);

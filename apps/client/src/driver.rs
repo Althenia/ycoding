@@ -2,7 +2,12 @@ use crate::{
     Domain, Error, Events, Scope,
     wire::{self, Request, StreamPlan},
 };
+use compio::time::{sleep_until, timeout};
+use futures_channel::oneshot;
+use futures_util::{FutureExt, pin_mut, select, select_biased};
+use maitake_sync::{Semaphore, WaitQueue, semaphore::OwnedPermit};
 use prost::{Message as _, Name as _};
+use see::sync as watch;
 use std::{
     collections::{BTreeSet, HashMap, VecDeque},
     future::pending,
@@ -11,11 +16,7 @@ use std::{
         Arc, Mutex, MutexGuard, PoisonError,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
-    time::Duration,
-};
-use tokio::{
-    sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch},
-    time::{Instant, sleep_until, timeout},
+    time::{Duration, Instant},
 };
 use ycoding_moq::{
     Carrier, Incoming, Mapping, PublishDoneCode, PublishDoneStatus, REQUEST_ERROR_DOES_NOT_EXIST,
@@ -37,8 +38,8 @@ const DELTA_BUDGET_BYTES: usize = 256 * 1024;
 
 #[derive(Clone)]
 pub(crate) struct Owner {
-    commands: mpsc::Sender<DriverCommand>,
-    pub(crate) wake: Arc<Notify>,
+    commands: async_channel::Sender<DriverCommand>,
+    pub(crate) wake: Arc<WaitQueue>,
     stop: Arc<Stop>,
     retired: watch::Receiver<bool>,
     tracks: bool,
@@ -49,7 +50,7 @@ pub(crate) struct Owner {
 struct Stop {
     requested: Mutex<bool>,
     reason: Mutex<String>,
-    notify: Notify,
+    notify: WaitQueue,
     same_contract: AtomicBool,
 }
 
@@ -61,19 +62,15 @@ impl Stop {
     }
 
     async fn wait(&self) {
-        let notified = self.notify.notified();
-        let requested = *self.lock();
-        if !requested {
-            notified.await;
-        }
+        let _ = self.notify.wait_for(|| *self.lock()).await;
     }
 }
 
-struct WakeOnDrop<'a>(&'a Notify);
+struct WakeOnDrop<'a>(&'a WaitQueue);
 
 impl Drop for WakeOnDrop<'_> {
     fn drop(&mut self) {
-        self.0.notify_one();
+        self.0.wake();
     }
 }
 
@@ -111,13 +108,22 @@ impl Owner {
             }
             *requested = true;
         }
-        self.stop.notify.notify_waiters();
+        self.stop.notify.wake_all();
         let mut retired = self.retired.clone();
-        retired
-            .wait_for(|retired| *retired)
-            .await
-            .map_err(|_| Error::Transport("protocol owner stopped without a retirement receipt"))?;
-        Ok(())
+        loop {
+            if *retired.borrow_and_update() {
+                return Ok(());
+            }
+            if retired.changed().await.is_err() {
+                return if *retired.borrow() {
+                    Ok(())
+                } else {
+                    Err(Error::Transport(
+                        "protocol owner stopped without a retirement receipt",
+                    ))
+                };
+            }
+        }
     }
 
     pub(crate) async fn submit<T>(
@@ -130,7 +136,6 @@ impl Owner {
             return Err(Error::Unsent);
         }
         let _wake = WakeOnDrop(&self.wake);
-        let mut answer = answer;
         let sent = Arc::new(AtomicBool::new(false));
         self.commands
             .send(DriverCommand::Request(Command {
@@ -140,7 +145,7 @@ impl Owner {
             }))
             .await
             .map_err(|_| Error::Unsent)?;
-        (&mut answer)
+        answer
             .await
             .unwrap_or_else(|_| Err(send_disposition(&sent)))
     }
@@ -170,8 +175,8 @@ pub(crate) enum TrackKind {
 }
 
 pub(crate) struct TrackSubscription {
-    pub(crate) receive: mpsc::Receiver<Batch>,
-    pub(crate) deltas: Option<mpsc::Receiver<Batch>>,
+    pub(crate) receive: async_channel::Receiver<Batch>,
+    pub(crate) deltas: Option<async_channel::Receiver<Batch>>,
     pub(crate) terminal: oneshot::Receiver<Result<(), Error>>,
 }
 
@@ -195,7 +200,7 @@ pub(crate) enum Reply {
     Stream {
         ready: oneshot::Sender<Result<Option<Domain>, Error>>,
         end: oneshot::Sender<Result<(), Error>>,
-        batches: mpsc::Sender<Batch>,
+        batches: async_channel::Sender<Batch>,
     },
     Cleanup,
 }
@@ -215,8 +220,8 @@ impl Reply {
 
     fn abandoned(&self, sent: &AtomicBool) -> bool {
         match self {
-            Self::Call(reply) => reply.is_closed(),
-            Self::Stream { ready, .. } => ready.is_closed() && !sent.load(Ordering::Acquire),
+            Self::Call(reply) => reply.is_canceled(),
+            Self::Stream { ready, .. } => ready.is_canceled() && !sent.load(Ordering::Acquire),
             Self::Cleanup => false,
         }
     }
@@ -230,12 +235,12 @@ struct Pending {
 
 pub(crate) struct Batch {
     pub(crate) events: Events,
-    _budget: OwnedSemaphorePermit,
+    _budget: OwnedPermit,
 }
 
 struct Delivery {
     end: oneshot::Sender<Result<(), Error>>,
-    batches: mpsc::Sender<Batch>,
+    batches: async_channel::Sender<Batch>,
 }
 
 struct BudgetPool {
@@ -295,7 +300,7 @@ impl BudgetPool {
                 let free = entry.semaphore.available_permits();
                 let take = excess.min(free).min(needed);
                 if take > 0
-                    && let Ok(permit) = entry.semaphore.try_acquire_many(take as u32)
+                    && let Ok(permit) = entry.semaphore.try_acquire(take)
                 {
                     permit.forget();
                     entry.bytes -= take;
@@ -330,9 +335,9 @@ impl BudgetPool {
 }
 
 impl BudgetSlice {
-    fn try_acquire(&self, frame_bytes: usize) -> Option<OwnedSemaphorePermit> {
+    fn try_acquire(&self, frame_bytes: usize) -> Option<OwnedPermit> {
         let bytes = frame_bytes.max(1);
-        if let Ok(permit) = self.semaphore.clone().try_acquire_many_owned(bytes as u32) {
+        if let Ok(permit) = self.semaphore.try_acquire_owned(bytes) {
             return Some(permit);
         }
         if bytes > limits::SERVER_FRAME_BYTES as usize {
@@ -345,10 +350,7 @@ impl BudgetSlice {
             .unwrap_or_else(PoisonError::into_inner);
         let slice_bytes = state.slices.get(&self.id)?.bytes;
         if bytes > slice_bytes && slice_bytes > 0 {
-            self.semaphore
-                .clone()
-                .try_acquire_many_owned(slice_bytes as u32)
-                .ok()
+            self.semaphore.try_acquire_owned(slice_bytes).ok()
         } else {
             None
         }
@@ -402,8 +404,8 @@ struct Driver {
 pub(crate) async fn open(carrier: Carrier, source_epoch: Arc<str>) -> Result<Owner, Error> {
     let tracks = carrier.mapping() == Mapping::Tracks;
     let (ready, established) = oneshot::channel();
-    let (commands, receive) = mpsc::channel(limits::PENDING_REQUESTS as usize);
-    let wake = Arc::new(Notify::new());
+    let (commands, receive) = async_channel::bounded(limits::PENDING_REQUESTS as usize);
+    let wake = Arc::new(WaitQueue::new());
     let stop = Arc::new(Stop::default());
     let (retire, retired) = watch::channel(false);
     let owner = Owner {
@@ -414,15 +416,14 @@ pub(crate) async fn open(carrier: Carrier, source_epoch: Arc<str>) -> Result<Own
         tracks,
         next_log: Arc::new(AtomicU64::new(1)),
     };
-    let runtime =
-        tokio::runtime::Handle::try_current().map_err(|_| Error::Transport("no Tokio runtime"))?;
-    std::thread::Builder::new()
-        .name("ycoding-v5-client".into())
-        .spawn(move || {
-            runtime.block_on(run(carrier, source_epoch, receive, wake, ready, stop));
-            let _ = retire.send_replace(true);
-        })
-        .map_err(|_| Error::Transport("could not start the protocol owner"))?;
+    if compio::runtime::Runtime::try_current().is_none() {
+        return Err(Error::Transport("no compio runtime"));
+    }
+    compio::runtime::spawn(async move {
+        run(carrier, source_epoch, receive, wake, ready, stop).await;
+        let _ = retire.send_replace(true);
+    })
+    .detach();
     established
         .await
         .map_err(|_| Error::Transport("protocol owner closed during handshake"))??;
@@ -432,8 +433,8 @@ pub(crate) async fn open(carrier: Carrier, source_epoch: Arc<str>) -> Result<Own
 async fn run(
     mut carrier: Carrier,
     source_epoch: Arc<str>,
-    mut commands: mpsc::Receiver<DriverCommand>,
-    wake: Arc<Notify>,
+    commands: async_channel::Receiver<DriverCommand>,
+    wake: Arc<WaitQueue>,
     ready: oneshot::Sender<Result<(), Error>>,
     stop: Arc<Stop>,
 ) {
@@ -483,10 +484,14 @@ async fn run(
         close: None,
         stop: stop.clone(),
     };
-    let result = tokio::select! {
-        biased;
-        _ = stop.wait() => Ok(()),
-        result = driver.drive(&mut carrier, &mut commands, &wake, &stop) => result,
+    let result = {
+        let stop_wait = stop.wait().fuse();
+        let drive = driver.drive(&mut carrier, &commands, &wake, &stop).fuse();
+        pin_mut!(stop_wait, drive);
+        select_biased! {
+            _ = stop_wait => Ok(()),
+            result = drive => result,
+        }
     };
     commands.close();
     let failed = result.is_err();
@@ -510,8 +515,8 @@ impl Driver {
     async fn drive(
         &mut self,
         carrier: &mut Carrier,
-        commands: &mut mpsc::Receiver<DriverCommand>,
-        wake: &Notify,
+        commands: &async_channel::Receiver<DriverCommand>,
+        wake: &WaitQueue,
         stop: &Stop,
     ) -> Result<(), Error> {
         self.connection.start(0).map_err(Error::Protocol)?;
@@ -543,28 +548,50 @@ impl Driver {
                         .map(|at| at.saturating_add(limits::DELIVERY_TIMEOUT_MS)),
                 )
                 .min();
-            tokio::select! {
-                command = commands.recv() => match command {
-                    Some(DriverCommand::Request(command)) => self.admit(command),
-                    Some(DriverCommand::SubscribeTrack { track, kind, reply }) => {
-                        self.subscribe_track(carrier, track, kind, reply);
+            enum Event {
+                Command(Result<DriverCommand, async_channel::RecvError>),
+                Incoming(Incoming),
+                Wake,
+                Timer,
+            }
+            let event = {
+                let command = commands.recv().fuse();
+                let incoming = carrier.recv().fuse();
+                let woken = wake.wait().fuse();
+                let deadline = async {
+                    if let Some(at) = timer {
+                        sleep_until(self.start + Duration::from_millis(at)).await;
+                    } else {
+                        pending::<()>().await;
                     }
-                    None => return Ok(()),
-                },
-                incoming = carrier.recv() => match incoming {
-                    Incoming::Frame(bytes) => self.receive(&bytes)?,
-                    Incoming::Oversized(length) => {
-                        let _ = self.connection.admit_incoming(length);
-                        return Err(Error::Protocol(ProtocolError::Limit));
-                    }
-                    Incoming::Failed => return Err(Error::Protocol(ProtocolError::Malformed)),
-                    Incoming::Closed { .. } => return Err(Error::Transport("MoQ session closed")),
-                },
-                _ = wake.notified() => {},
-                _ = async {
-                    if let Some(at) = timer { sleep_until(self.start + Duration::from_millis(at)).await; }
-                    else { pending::<()>().await; }
-                } => {},
+                }
+                .fuse();
+                pin_mut!(command, incoming, woken, deadline);
+                select! {
+                    command = command => Event::Command(command),
+                    incoming = incoming => Event::Incoming(incoming),
+                    _ = woken => Event::Wake,
+                    _ = deadline => Event::Timer,
+                }
+            };
+            match event {
+                Event::Command(Ok(DriverCommand::Request(command))) => self.admit(command),
+                Event::Command(Ok(DriverCommand::SubscribeTrack { track, kind, reply })) => {
+                    self.subscribe_track(carrier, track, kind, reply);
+                }
+                Event::Command(Err(_)) => return Ok(()),
+                Event::Incoming(Incoming::Frame(bytes)) => self.receive(&bytes)?,
+                Event::Incoming(Incoming::Oversized(length)) => {
+                    let _ = self.connection.admit_incoming(length);
+                    return Err(Error::Protocol(ProtocolError::Limit));
+                }
+                Event::Incoming(Incoming::Failed) => {
+                    return Err(Error::Protocol(ProtocolError::Malformed));
+                }
+                Event::Incoming(Incoming::Closed { .. }) => {
+                    return Err(Error::Transport("MoQ session closed"));
+                }
+                Event::Wake | Event::Timer => {}
             }
         }
     }
@@ -632,10 +659,10 @@ impl Driver {
         kind: TrackKind,
         reply: oneshot::Sender<Result<TrackSubscription, Error>>,
     ) {
-        if reply.is_closed() {
+        if reply.is_canceled() {
             return;
         }
-        self.tracks.retain(|_, entry| !entry.cancel.is_closed());
+        self.tracks.retain(|_, entry| !entry.cancel.is_canceled());
         let Some(connection_epoch) = self.connection_epoch.clone() else {
             let _ = reply.send(Err(Error::Protocol(ProtocolError::Epoch)));
             return;
@@ -659,10 +686,10 @@ impl Driver {
                 return;
             }
         };
-        let (durable_tx, receive) = mpsc::channel(limits::EVENT_BATCH_COUNT as usize);
+        let (durable_tx, receive) = async_channel::bounded(limits::EVENT_BATCH_COUNT as usize);
         let (delta_tx, deltas) = match kind {
             TrackKind::Session => {
-                let (tx, rx) = mpsc::channel(limits::EVENT_BATCH_COUNT as usize);
+                let (tx, rx) = async_channel::bounded(limits::EVENT_BATCH_COUNT as usize);
                 (Some(tx), Some(rx))
             }
             TrackKind::Index | TrackKind::Log(_) => (None, None),
@@ -687,7 +714,7 @@ impl Driver {
                 cancel: cancel_tx,
             },
         );
-        tokio::spawn(run_track(TrackTask {
+        compio::runtime::spawn(run_track(TrackTask {
             receiver,
             kind,
             durable_tx,
@@ -697,11 +724,12 @@ impl Driver {
             durable_budget: budget,
             source_epoch: self.source_epoch.clone(),
             connection_epoch,
-        }));
+        }))
+        .detach();
     }
 
     fn cancel_abandoned(&mut self) -> Result<(), Error> {
-        self.tracks.retain(|_, entry| !entry.cancel.is_closed());
+        self.tracks.retain(|_, entry| !entry.cancel.is_canceled());
         self.backlog
             .retain(|command| !command.reply.abandoned(&command.sent));
         let abandoned = self
@@ -1178,8 +1206,8 @@ impl Driver {
             events,
             _budget: budget,
         }) {
-            Ok(()) | Err(mpsc::error::TrySendError::Closed(_)) => Ok(()),
-            Err(mpsc::error::TrySendError::Full(_)) => {
+            Ok(()) | Err(async_channel::TrySendError::Closed(_)) => Ok(()),
+            Err(async_channel::TrySendError::Full(_)) => {
                 self.invalidate(&id, Error::ResyncRequired("event buffer is full"))
             }
         }
@@ -1237,8 +1265,8 @@ impl Driver {
 struct TrackTask {
     receiver: TrackReceiver,
     kind: TrackKind,
-    durable_tx: mpsc::Sender<Batch>,
-    delta_tx: Option<mpsc::Sender<Batch>>,
+    durable_tx: async_channel::Sender<Batch>,
+    delta_tx: Option<async_channel::Sender<Batch>>,
     end: oneshot::Sender<Result<(), Error>>,
     cancel: oneshot::Receiver<Error>,
     durable_budget: BudgetSlice,
@@ -1259,16 +1287,21 @@ async fn run_track(mut task: TrackTask) {
         }
     };
     loop {
-        let event = tokio::select! {
-            biased;
-            _ = task.durable_tx.closed() => return,
-            reason = &mut task.cancel => {
-                if let Ok(error) = reason {
-                    finish(Err(error));
+        let event = {
+            let closed = task.durable_tx.closed().fuse();
+            let cancel = (&mut task.cancel).fuse();
+            let recv = task.receiver.recv().fuse();
+            pin_mut!(closed, cancel, recv);
+            select_biased! {
+                _ = closed => return,
+                reason = cancel => {
+                    if let Ok(error) = reason {
+                        finish(Err(error));
+                    }
+                    return;
                 }
-                return;
+                event = recv => event,
             }
-            event = task.receiver.recv() => event,
         };
         let Some(event) = event else {
             finish(Err(Error::StreamInterrupted));
@@ -1310,10 +1343,7 @@ async fn run_track(mut task: TrackTask) {
                             else {
                                 continue;
                             };
-                            let Ok(permit) = delta_budget
-                                .clone()
-                                .try_acquire_many_owned(frame_bytes as u32)
-                            else {
+                            let Ok(permit) = delta_budget.try_acquire_owned(frame_bytes) else {
                                 continue;
                             };
                             let Ok(events) = wire::decode_track_batch(batch, &task.source_epoch)
@@ -1327,8 +1357,8 @@ async fn run_track(mut task: TrackTask) {
                                 events,
                                 _budget: permit,
                             }) {
-                                Ok(()) | Err(mpsc::error::TrySendError::Full(_)) => {}
-                                Err(mpsc::error::TrySendError::Closed(_)) => return,
+                                Ok(()) | Err(async_channel::TrySendError::Full(_)) => {}
+                                Err(async_channel::TrySendError::Closed(_)) => return,
                             }
                         } else {
                             let Some(permit) = task.durable_budget.try_acquire(frame_bytes) else {
@@ -1362,8 +1392,8 @@ async fn run_track(mut task: TrackTask) {
                                 _budget: permit,
                             }) {
                                 Ok(()) => {}
-                                Err(mpsc::error::TrySendError::Closed(_)) => return,
-                                Err(mpsc::error::TrySendError::Full(_)) => {
+                                Err(async_channel::TrySendError::Closed(_)) => return,
+                                Err(async_channel::TrySendError::Full(_)) => {
                                     finish(Err(Error::ResyncRequired("event buffer is full")));
                                     return;
                                 }
@@ -1416,8 +1446,8 @@ async fn run_track(mut task: TrackTask) {
             }
             TrackEvent::Failed => {
                 let error = match task.cancel.try_recv() {
-                    Ok(error) => error,
-                    Err(_) => Error::ResyncRequired("track failed"),
+                    Ok(Some(error)) => error,
+                    Ok(None) | Err(_) => Error::ResyncRequired("track failed"),
                 };
                 finish(Err(error));
                 return;
@@ -1492,8 +1522,7 @@ mod budget_tests {
         }
         let hold = first
             .semaphore
-            .clone()
-            .try_acquire_many_owned((SESSION_BUDGET_BYTES - MIN_STREAM_BUDGET_BYTES / 2) as u32)
+            .try_acquire_owned(SESSION_BUDGET_BYTES - MIN_STREAM_BUDGET_BYTES / 2)
             .unwrap();
         assert!(pool.allocate(SESSION_BUDGET_BYTES).is_none());
         let state = pool.state.lock().unwrap();

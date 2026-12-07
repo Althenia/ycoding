@@ -65,7 +65,7 @@ fn event(session: &SessionId, kind: &str, id: &str, time: i64, fields: &str) -> 
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn escalation_is_a_canonical_chronological_system_message_in_the_reviewed_session() {
     for (fields, text) in [
         (
@@ -168,7 +168,7 @@ async fn escalation_is_a_canonical_chronological_system_message_in_the_reviewed_
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn escalation_notice_text_matches_the_shared_typescript_corpus() {
     let JsonValue::Array(cases) = parse_json(include_str!(
         "fixtures/guardrails/guardrail-escalation-text.json"
@@ -231,7 +231,7 @@ async fn escalation_notice_text_matches_the_shared_typescript_corpus() {
     assert_eq!(projected, expected);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn non_message_provenance_stays_on_the_root_log_and_rehydrates_reviewed_session_status() {
     let harness = Harness::new();
     let root = harness.fixture.session("ses_root", None, 0, false, None);
@@ -327,7 +327,7 @@ async fn non_message_provenance_stays_on_the_root_log_and_rehydrates_reviewed_se
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_matching_human_grant_admits_once_without_replaying_the_action() {
     let harness = Harness::new();
     let root = harness.fixture.session_with(
@@ -355,7 +355,7 @@ async fn a_matching_human_grant_admits_once_without_replaying_the_action() {
     };
     let admission = service.assert(input.clone()).unwrap();
     assert!(matches!(
-        tokio::time::timeout(Duration::from_secs(5), admission.wait.unwrap())
+        ycoding_core::exec::timeout(Duration::from_secs(5), admission.wait.unwrap())
             .await
             .unwrap()
             .unwrap(),
@@ -394,7 +394,7 @@ async fn a_matching_human_grant_admits_once_without_replaying_the_action() {
     service
         .reply(&root, &request.id, guardrail::Reply::Once)
         .unwrap();
-    tokio::time::timeout(Duration::from_secs(5), admission.wait.unwrap())
+    ycoding_core::exec::timeout(Duration::from_secs(5), admission.wait.unwrap())
         .await
         .unwrap()
         .unwrap()

@@ -37,7 +37,7 @@ The YCoding workspace is Rust crates under `apps/`, with TypeScript only in `app
 
 ## Style
 
-YCoding changes solve the verified requirement or root cause with the smallest complete change, inline single-use logic, and extract a helper only when it is reused or names a real concept.[^agents] YCoding Rust code keeps `cargo fmt` clean and Clippy free of warnings, and handles cancellation, ordering and shared mutable state explicitly.[^agents]
+YCoding changes solve the verified requirement or root cause with the smallest complete change, inline single-use logic, and extract a helper only when it is reused or names a real concept.[^agents] YCoding Rust code runs on thread-per-core `compio` with runtime-neutral sync primitives and zero direct dependencies on `tokio*`, `reqwest`, `rmcp`, `qmux`, `web-transport-moq`, `web-transport-trait`, or `moq-noq` (`python3 script/rust-workspace-check.py` enforces this boundary), keeps `cargo fmt` clean and Clippy free of warnings, and handles cancellation, ordering and shared mutable state explicitly.[^agents]
 
 YCoding TypeScript code uses Bun APIs where they fit, avoids `any`, `try`/`catch`, `else` and reassignment, relies on inference, prefers `flatMap`, `filter` and `map` with type guards, and uses dot access instead of destructuring.[^agents] YCoding TypeScript code never aliases or star-imports and imports a module's own exported namespace by name.[^agents]
 

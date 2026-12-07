@@ -6,15 +6,15 @@ use super::rendezvous::{
 };
 use super::test_support::{self, TestClock, TestDial, TestSocket};
 use super::{Clock, Connect, ConnectError, Socket};
+use compio_ws::tungstenite::Message;
 use futures_util::{SinkExt, StreamExt};
+use see::sync as watch;
 use std::{
     future::Future,
     pin::Pin,
     sync::{Arc, Mutex},
     time::Duration,
 };
-use tokio::sync::{mpsc, watch};
-use tokio_tungstenite::tungstenite::Message;
 
 struct Rejecting;
 impl Acceptor for Rejecting {
@@ -64,22 +64,22 @@ fn recording(dial: TestDial, requests: Arc<Mutex<Vec<(String, String)>>>) -> Con
 struct Running {
     peer: TestSocket,
     clock: TestClock,
-    armed: mpsc::UnboundedReceiver<u64>,
+    armed: async_channel::Receiver<u64>,
     stop: watch::Sender<bool>,
-    task: tokio::task::JoinHandle<Outcome>,
+    task: ycoding_core::exec::TaskHandle<Outcome>,
     ended: watch::Receiver<bool>,
     requests: Arc<Mutex<Vec<(String, String)>>>,
 }
 
 async fn start() -> Running {
-    let (dial, mut peers) = test_support::dial();
+    let (dial, peers) = test_support::dial();
     let (clock, armed) = test_support::clock();
     let requests = Arc::new(Mutex::new(Vec::new()));
     let connect = recording(dial, requests.clone());
     let (stop, mut cancel) = watch::channel(false);
     let shared: Arc<dyn Clock> = Arc::new(clock.clone());
     let (ended_signal, ended) = watch::channel(false);
-    let task = tokio::spawn(async move {
+    let task = ycoding_core::exec::spawn(async move {
         serve(
             &connect,
             &shared,
@@ -91,7 +91,7 @@ async fn start() -> Running {
         )
         .await
     });
-    let peer = tokio::time::timeout(Duration::from_secs(5), peers.recv())
+    let peer = ycoding_core::exec::timeout(Duration::from_secs(5), peers.recv())
         .await
         .unwrap()
         .unwrap();
@@ -106,23 +106,21 @@ async fn start() -> Running {
     }
 }
 
-async fn next(
-    running: &mut Running,
-) -> Option<Result<Message, tokio_tungstenite::tungstenite::Error>> {
-    tokio::time::timeout(Duration::from_secs(5), running.peer.next())
+async fn next(running: &mut Running) -> Option<Result<Message, compio_ws::tungstenite::Error>> {
+    ycoding_core::exec::timeout(Duration::from_secs(5), running.peer.next())
         .await
         .unwrap()
 }
 
 async fn armed(running: &mut Running) -> u64 {
-    tokio::time::timeout(Duration::from_secs(5), running.armed.recv())
+    ycoding_core::exec::timeout(Duration::from_secs(5), running.armed.recv())
         .await
         .unwrap()
         .unwrap()
 }
 
 async fn finished(running: Running) -> Outcome {
-    tokio::time::timeout(Duration::from_secs(5), running.task)
+    ycoding_core::exec::timeout(Duration::from_secs(5), running.task)
         .await
         .unwrap()
         .unwrap()
@@ -139,7 +137,7 @@ fn socket_limits_match_the_executor_transport_contract() {
     assert_eq!(config.max_frame_size, Some(256 * 1024));
 }
 
-#[tokio::test]
+#[compio::test]
 async fn the_dial_carries_a_request_id_and_binary_frames_reach_the_relay_carrier() {
     let mut running = start().await;
     assert_eq!(
@@ -177,7 +175,7 @@ async fn the_dial_carries_a_request_id_and_binary_frames_reach_the_relay_carrier
             }
         ))
     );
-    running.stop.send_replace(true);
+    let _ = running.stop.send_replace(true);
     assert_eq!(
         finished(running).await,
         Outcome {
@@ -187,7 +185,7 @@ async fn the_dial_carries_a_request_id_and_binary_frames_reach_the_relay_carrier
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_silent_peer_is_dropped_when_the_pong_deadline_passes() {
     let mut running = start().await;
     assert_eq!(armed(&mut running).await, KEEPALIVE_INTERVAL_MS);
@@ -210,7 +208,7 @@ async fn a_silent_peer_is_dropped_when_the_pong_deadline_passes() {
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_pong_clears_the_deadline_and_a_deferred_tick_pings_immediately() {
     let mut running = start().await;
     running.clock.advance_to(30_000);
@@ -229,7 +227,7 @@ async fn a_pong_clears_the_deadline_and_a_deferred_tick_pings_immediately() {
         Some(Ok(Message::Ping(_)))
     ));
     running.clock.advance_to(90_000);
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    ycoding_core::exec::sleep(Duration::from_millis(100)).await;
     running
         .peer
         .send(Message::Pong(Default::default()))
@@ -239,7 +237,7 @@ async fn a_pong_clears_the_deadline_and_a_deferred_tick_pings_immediately() {
         next(&mut running).await,
         Some(Ok(Message::Ping(_)))
     ));
-    running.stop.send_replace(true);
+    let _ = running.stop.send_replace(true);
     assert_eq!(
         finished(running).await,
         Outcome {
@@ -249,12 +247,12 @@ async fn a_pong_clears_the_deadline_and_a_deferred_tick_pings_immediately() {
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_peer_close_ends_the_connection_with_its_lifetime() {
     let mut running = start().await;
     running.clock.advance_to(5_000);
-    tokio::time::sleep(Duration::from_millis(50)).await;
-    running.peer.close(None).await.unwrap();
+    ycoding_core::exec::sleep(Duration::from_millis(50)).await;
+    running.peer.close().await.unwrap();
     assert_eq!(
         finished(running).await,
         Outcome {
@@ -266,16 +264,18 @@ async fn a_peer_close_ends_the_connection_with_its_lifetime() {
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn the_ended_signal_flips_when_the_connection_ends_by_peer_close_or_cancellation() {
     let mut running = start().await;
     assert!(!*running.ended.borrow());
-    running.peer.close(None).await.unwrap();
+    running.peer.close().await.unwrap();
     let mut ended = running.ended.clone();
-    tokio::time::timeout(Duration::from_secs(5), ended.wait_for(|ended| *ended))
-        .await
-        .unwrap()
-        .unwrap();
+    let waited =
+        ycoding_core::exec::timeout(Duration::from_secs(5), ended.wait_for(|ended| *ended))
+            .await
+            .unwrap()
+            .is_ok();
+    assert!(waited || *ended.borrow_and_update());
     assert!(matches!(
         finished(running).await,
         Outcome {
@@ -285,11 +285,13 @@ async fn the_ended_signal_flips_when_the_connection_ends_by_peer_close_or_cancel
     ));
     let running = start().await;
     let mut ended = running.ended.clone();
-    running.stop.send_replace(true);
-    tokio::time::timeout(Duration::from_secs(5), ended.wait_for(|ended| *ended))
-        .await
-        .unwrap()
-        .unwrap();
+    let _ = running.stop.send_replace(true);
+    let waited =
+        ycoding_core::exec::timeout(Duration::from_secs(5), ended.wait_for(|ended| *ended))
+            .await
+            .unwrap()
+            .is_ok();
+    assert!(waited || *ended.borrow_and_update());
     assert_eq!(
         finished(running).await,
         Outcome {
@@ -299,10 +301,10 @@ async fn the_ended_signal_flips_when_the_connection_ends_by_peer_close_or_cancel
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn cancellation_closes_the_socket() {
     let mut running = start().await;
-    running.stop.send_replace(true);
+    let _ = running.stop.send_replace(true);
     let closed = next(&mut running).await;
     assert!(closed.is_none() || matches!(closed, Some(Ok(Message::Close(_))) | Some(Err(_))));
     assert_eq!(
@@ -314,9 +316,9 @@ async fn cancellation_closes_the_socket() {
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn dial_failures_report_their_status_and_a_stalled_dial_times_out() {
-    let (clock, mut armed) = test_support::clock();
+    let (clock, armed) = test_support::clock();
     let shared: Arc<dyn Clock> = Arc::new(clock.clone());
     let (_stop, mut cancel) = watch::channel(false);
     let refused: Connect =
@@ -341,7 +343,7 @@ async fn dial_failures_report_their_status_and_a_stalled_dial_times_out() {
         Arc::new(|_| Box::pin(std::future::pending::<Result<Socket, ConnectError>>()));
     let task = {
         let shared = shared.clone();
-        tokio::spawn(async move {
+        ycoding_core::exec::spawn(async move {
             let (_stop, mut cancel) = watch::channel(false);
             serve(
                 &stalled,
@@ -355,10 +357,10 @@ async fn dial_failures_report_their_status_and_a_stalled_dial_times_out() {
             .await
         })
     };
-    assert_eq!(armed.recv().await, Some(CONNECT_TIMEOUT_MS));
+    assert_eq!(armed.recv().await, Ok(CONNECT_TIMEOUT_MS));
     clock.advance_to(CONNECT_TIMEOUT_MS);
     assert_eq!(
-        tokio::time::timeout(Duration::from_secs(5), task)
+        ycoding_core::exec::timeout(Duration::from_secs(5), task)
             .await
             .unwrap()
             .unwrap(),
@@ -369,14 +371,14 @@ async fn dial_failures_report_their_status_and_a_stalled_dial_times_out() {
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn cancellation_during_the_dial_stops_without_a_socket() {
     let (clock, _armed) = test_support::clock();
     let shared: Arc<dyn Clock> = Arc::new(clock);
     let (stop, mut cancel) = watch::channel(false);
     let stalled: Connect =
         Arc::new(|_| Box::pin(std::future::pending::<Result<Socket, ConnectError>>()));
-    let task = tokio::spawn(async move {
+    let task = ycoding_core::exec::spawn(async move {
         serve(
             &stalled,
             &shared,
@@ -388,10 +390,10 @@ async fn cancellation_during_the_dial_stops_without_a_socket() {
         )
         .await
     });
-    tokio::time::sleep(Duration::from_millis(50)).await;
-    stop.send_replace(true);
+    ycoding_core::exec::sleep(Duration::from_millis(50)).await;
+    let _ = stop.send_replace(true);
     assert_eq!(
-        tokio::time::timeout(Duration::from_secs(5), task)
+        ycoding_core::exec::timeout(Duration::from_secs(5), task)
             .await
             .unwrap()
             .unwrap(),

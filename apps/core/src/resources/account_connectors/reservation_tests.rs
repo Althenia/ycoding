@@ -8,7 +8,7 @@ use std::sync::{
     atomic::{AtomicUsize, Ordering},
 };
 
-#[tokio::test]
+#[compio::test]
 async fn prepare_transfers_and_finalize_reuses_only_the_exact_completed_receipt() {
     let f = Fixture::new().await;
     let process = f.open("one").await;
@@ -60,7 +60,7 @@ async fn prepare_transfers_and_finalize_reuses_only_the_exact_completed_receipt(
     f.finish().await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn unsupported_prepare_fields_batch_size_paths_and_source_size_dispatch_nothing() {
     let f = Fixture::new().await;
     let process = f.open("one").await;
@@ -132,7 +132,7 @@ async fn unsupported_prepare_fields_batch_size_paths_and_source_size_dispatch_no
     f.finish().await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn reservations_are_private_even_for_duplicate_process_labels() {
     let f = Fixture::new().await;
     let first = f.open("same").await;
@@ -157,7 +157,7 @@ async fn reservations_are_private_even_for_duplicate_process_labels() {
     f.finish().await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn every_changed_echo_field_and_unsupported_finalization_consume_the_owned_reservation() {
     for (field, value) in [
         ("file_id", Value::String("file-other".into())),
@@ -206,7 +206,7 @@ async fn every_changed_echo_field_and_unsupported_finalization_consume_the_owned
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn changed_source_or_managed_snapshot_never_dispatches_finalization() {
     for managed in [false, true] {
         let f = Fixture::new().await;
@@ -250,7 +250,7 @@ async fn changed_source_or_managed_snapshot_never_dispatches_finalization() {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn denied_reads_and_upload_authorization_have_no_transport_fallback() {
     let f = Fixture::new().await;
     f.denied.store(true, Ordering::Release);
@@ -290,7 +290,7 @@ async fn denied_reads_and_upload_authorization_have_no_transport_fallback() {
     f.finish().await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn known_initial_403_releases_and_remains_retryable_without_refreshing_or_replaying_it() {
     let f = Fixture::new().await;
     f.status.store(403, Ordering::Release);
@@ -314,7 +314,7 @@ async fn known_initial_403_releases_and_remains_retryable_without_refreshing_or_
     f.finish().await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn dispatched_transfer_failure_and_incomplete_receipt_are_never_replayed() {
     for phase in [
         "transfer",
@@ -363,7 +363,7 @@ async fn dispatched_transfer_failure_and_incomplete_receipt_are_never_replayed()
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn closing_or_aborting_inflight_transfer_drains_and_releases_once() {
     for abort in [false, true] {
         let f = Fixture::new().await;
@@ -371,12 +371,12 @@ async fn closing_or_aborting_inflight_transfer_drains_and_releases_once() {
         let process = f.open("one").await;
         let called = process.clone();
         let arguments = f.prepare();
-        let attempt = tokio::spawn(async move {
+        let mut attempt = crate::exec::spawn(async move {
             called
                 .call("ycoding_library.prepare_uploads", arguments)
                 .await
         });
-        f.entered.notified().await;
+        f.entered.wait().await.unwrap();
         assert!(
             process
                 .call("ycoding_library.prepare_uploads", f.prepare())
@@ -398,7 +398,7 @@ async fn closing_or_aborting_inflight_transfer_drains_and_releases_once() {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn expired_idle_reservations_release_without_a_later_tool_call() {
     let f = Fixture::new().await;
     let process = f
@@ -417,7 +417,7 @@ async fn expired_idle_reservations_release_without_a_later_tool_call() {
     f.finish().await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn scheduled_idle_expiry_releases_the_held_grant_without_a_later_call() {
     let f = Fixture::new().await;
     let process = f
@@ -430,12 +430,10 @@ async fn scheduled_idle_expiry_releases_the_held_grant_without_a_later_call() {
         .await
         .unwrap();
     assert_eq!(f.releases.load(Ordering::Acquire), 0);
-    tokio::time::timeout(
-        std::time::Duration::from_secs(10),
-        f.release_entered.notified(),
-    )
-    .await
-    .unwrap();
+    crate::exec::timeout(std::time::Duration::from_secs(10), f.release_entered.wait())
+        .await
+        .unwrap()
+        .unwrap();
     process.close().await.unwrap();
     assert_eq!(f.releases.load(Ordering::Acquire), 1);
     assert_eq!(f.routes().len(), 2);
@@ -443,20 +441,22 @@ async fn scheduled_idle_expiry_releases_the_held_grant_without_a_later_call() {
     f.finish().await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn dropped_close_waiter_can_repoll_the_same_owned_authorization_drain() {
     let f = Fixture::new().await;
-    let (release, gate) = tokio::sync::oneshot::channel();
+    let (release, gate) = futures_channel::oneshot::channel();
     *f.authorization_gate.lock().unwrap() = Some(gate);
     let process = f.open("one").await;
     let called = process.clone();
     let input = f.prepare();
     let attempt =
-        tokio::spawn(async move { called.call("ycoding_library.prepare_uploads", input).await });
-    f.authorization_entered.notified().await;
-    let (started, cancelled) = tokio::sync::oneshot::channel();
+        crate::exec::spawn(
+            async move { called.call("ycoding_library.prepare_uploads", input).await },
+        );
+    f.authorization_entered.wait().await.unwrap();
+    let (started, cancelled) = futures_channel::oneshot::channel();
     let closing = process.clone();
-    let waiter = tokio::spawn(async move {
+    let mut waiter = crate::exec::spawn(async move {
         let outcome = closing.close();
         started.send(()).unwrap();
         outcome.await
@@ -476,7 +476,7 @@ async fn dropped_close_waiter_can_repoll_the_same_owned_authorization_drain() {
     f.finish().await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn authorization_cleanup_failure_is_retained_by_repeated_close() {
     let f = Fixture::new().await;
     let process = f.open("one").await;
@@ -492,7 +492,7 @@ async fn authorization_cleanup_failure_is_retained_by_repeated_close() {
     f.finish().await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn exact_twenty_mib_source_is_transferred_without_expanding_the_limit() {
     let f = Fixture::new().await;
     *f.source.lock().unwrap() = vec![b'x'; attachment_store::MAX_BYTES];

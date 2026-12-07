@@ -4,23 +4,24 @@ use crate::dots::{
     enrollment::cca_headers,
     native::{Configuration, Host, Subscription},
 };
+use crate::exec::TaskHandle;
+use async_broadcast as broadcast;
+use async_channel as mpsc;
+use compio_ws::tungstenite::{
+    Message,
+    client::IntoClientRequest,
+    http::{HeaderValue, Request},
+};
+use futures_channel::oneshot;
+use futures_util::FutureExt;
 use ring::rand::{SecureRandom, SystemRandom};
+use see::sync as watch;
 use std::{
     collections::{BTreeMap, VecDeque},
     future::Future,
     pin::Pin,
     sync::{Arc, Mutex},
-    time::Duration,
-};
-use tokio::{
-    sync::{broadcast, mpsc, oneshot, watch},
-    task::JoinHandle,
-    time::Instant,
-};
-use tokio_tungstenite::tungstenite::{
-    Message,
-    client::IntoClientRequest,
-    http::{HeaderValue, Request},
+    time::{Duration, Instant},
 };
 use ycoding_schema::{JsonValue, ObjectEncoder, parse_json, stringify_json};
 
@@ -77,7 +78,7 @@ impl Dispatch {
 struct Cancellation(Arc<Dispatch>);
 impl Cancellation {
     async fn wait(self, answer: oneshot::Receiver<Reply>) -> Reply {
-        match tokio::time::timeout_at(self.0.deadline, answer).await {
+        match crate::exec::timeout_at(self.0.deadline, answer).await {
             Ok(Ok(reply)) => reply,
             _ => self.0.expire(),
         }
@@ -229,8 +230,9 @@ pub(super) struct Durable {
     commands: mpsc::Sender<Command>,
     shared: Arc<Mutex<Shared>>,
     turn_idle: broadcast::Sender<String>,
+    _turn_idle_inactive: broadcast::InactiveReceiver<String>,
     stop: watch::Sender<bool>,
-    task: Mutex<Option<JoinHandle<()>>>,
+    task: Mutex<Option<TaskHandle<()>>>,
     _subscription: Mutex<Subscription>,
 }
 
@@ -263,15 +265,17 @@ impl Durable {
         connect: Connect,
         placement: watch::Receiver<Option<super::Placement>>,
     ) -> Self {
-        let (commands, receiver) = mpsc::channel(256);
+        let (commands, receiver) = mpsc::bounded(256);
         let (stop, stopped) = watch::channel(false);
         let (changed, changes) = watch::channel(());
-        let (turn_idle, _) = broadcast::channel(128);
+        let (mut turn_idle, turn_idle_rx) = broadcast::broadcast(128);
+        turn_idle.set_overflow(true);
+        let _turn_idle_inactive = turn_idle_rx.deactivate();
         let subscription = host.subscribe_configuration(Arc::new(move || {
-            changed.send_replace(());
+            changed.send_modify(|_| {});
         }));
         let shared = Arc::new(Mutex::new(Shared::default()));
-        let task = tokio::spawn(run(
+        let task = crate::exec::spawn(run(
             host,
             owner,
             connect,
@@ -290,6 +294,7 @@ impl Durable {
             commands,
             shared,
             turn_idle,
+            _turn_idle_inactive,
             stop,
             task: Mutex::new(Some(task)),
             _subscription: Mutex::new(subscription),
@@ -306,7 +311,7 @@ impl Durable {
     }
 
     pub fn subscribe_turn_idle(&self) -> broadcast::Receiver<String> {
-        self.turn_idle.subscribe()
+        self.turn_idle.new_receiver()
     }
 
     pub async fn request(
@@ -454,7 +459,7 @@ impl Durable {
     }
 
     pub async fn close(&self) -> Result<(), Error> {
-        self.stop.send_replace(true);
+        let _ = self.stop.send_replace(true);
         let task = self
             .task
             .lock()
@@ -468,8 +473,8 @@ impl Durable {
 }
 impl Drop for Durable {
     fn drop(&mut self) {
-        self.stop.send_replace(true);
-        if let Some(task) = self
+        let _ = self.stop.send_replace(true);
+        if let Some(mut task) = self
             .task
             .get_mut()
             .unwrap_or_else(|error| error.into_inner())
@@ -491,7 +496,7 @@ async fn write(socket: &mut Wire, value: &JsonValue) -> bool {
 }
 async fn write_message(socket: &mut Wire, message: Message) -> bool {
     matches!(
-        tokio::time::timeout(Duration::from_secs(15), async {
+        crate::exec::timeout(Duration::from_secs(15), async {
             socket.ready().await?;
             socket.start_send(message)?;
             socket.flush().await
@@ -519,7 +524,7 @@ async fn write_call(
         .dispatch
         .deadline
         .min(Instant::now() + Duration::from_secs(15));
-    let result = tokio::time::timeout_at(deadline, async {
+    let result = crate::exec::timeout_at(deadline, async {
         socket.ready().await?;
         if *stopped.borrow()
             || !owner()
@@ -608,7 +613,7 @@ async fn dial(
     ] {
         headers.insert(name, HeaderValue::from_str(&value).map_err(|_| None)?);
     }
-    let mut socket = match tokio::time::timeout(Duration::from_secs(15), connect(request)).await {
+    let mut socket = match crate::exec::timeout(Duration::from_secs(15), connect(request)).await {
         Ok(Ok(socket)) => socket,
         Ok(Err(ConnectError { status: Some(401) })) => return Err(Some(credential.access_token)),
         _ => return Err(None),
@@ -629,7 +634,7 @@ async fn dial(
     {
         return Err(None);
     }
-    let initialized = tokio::time::timeout(Duration::from_secs(30), async {
+    let initialized = crate::exec::timeout(Duration::from_secs(30), async {
         while let Some(message) = socket.next().await {
             let Ok(message) = message else {
                 return false;
@@ -669,7 +674,7 @@ async fn run(
     host: Host,
     owner_fence: Arc<dyn Fn() -> bool + Send + Sync>,
     connect: Connect,
-    mut commands: mpsc::Receiver<Command>,
+    commands: mpsc::Receiver<Command>,
     shared: Arc<Mutex<Shared>>,
     mut signals: Signals,
 ) {
@@ -681,7 +686,8 @@ async fn run(
         if *signals.stopped.borrow() || !owner_fence() {
             break;
         }
-        access.borrow_and_update();
+        let _ = access.borrow_and_update();
+        signals.changes.mark_unchanged();
         let configuration = host.configuration().ok();
         if configuration != owner {
             watched.clear();
@@ -697,14 +703,24 @@ async fn run(
             // Global Off has a durable revision and its own change notification.
             // Keep retrying unavailable credentials and failed reads on their backoff.
             loop {
-                tokio::select! {
-                    _ = signals.stopped.changed() => break 'running,
-                    _ = signals.retired.changed() => break 'running,
-                    _ = access.changed() => continue 'running,
-                    command = commands.recv() => match command {
-                        Some(command) => offline(command, owner.as_ref(), &mut watched),
-                        None => break 'running,
-                    },
+                enum DisabledEvent {
+                    Stop,
+                    Access,
+                    Command(Result<Command, mpsc::RecvError>),
+                }
+                let event = futures_util::select! {
+                    _ = signals.stopped.changed().fuse() => DisabledEvent::Stop,
+                    _ = signals.retired.changed().fuse() => DisabledEvent::Stop,
+                    _ = access.changed().fuse() => DisabledEvent::Access,
+                    command = commands.recv().fuse() => DisabledEvent::Command(command),
+                };
+                match event {
+                    DisabledEvent::Stop => break 'running,
+                    DisabledEvent::Access => continue 'running,
+                    DisabledEvent::Command(Ok(command)) => {
+                        offline(command, owner.as_ref(), &mut watched)
+                    }
+                    DisabledEvent::Command(Err(_)) => break 'running,
                 }
             }
         }
@@ -724,12 +740,24 @@ async fn run(
                     value => value,
                 }
             };
-            let dialed = tokio::select! {
-                biased;
-                _ = signals.stopped.changed() => break,
-                _ = signals.retired.changed() => break,
-                _ = signals.changes.changed() => continue,
-                value = attempt => value,
+            enum DialEvent {
+                Stop,
+                Changed,
+                Dialed(Result<Wire, Option<String>>),
+            }
+            let event = futures_util::select_biased! {
+                _ = signals.stopped.changed().fuse() => DialEvent::Stop,
+                _ = signals.retired.changed().fuse() => DialEvent::Stop,
+                _ = signals.changes.changed().fuse() => DialEvent::Changed,
+                value = attempt.fuse() => DialEvent::Dialed(value),
+            };
+            let dialed = match event {
+                DialEvent::Stop => break,
+                DialEvent::Changed => {
+                    signals.changes.mark_unchanged();
+                    continue;
+                }
+                DialEvent::Dialed(value) => value,
             };
             match dialed {
                 Ok(mut socket) => {
@@ -738,7 +766,7 @@ async fn run(
                         .lock()
                         .unwrap_or_else(|error| error.into_inner())
                         .configuration = Some(configuration.clone());
-                    let _ = signals.turn_idle.send(String::new());
+                    let _ = signals.turn_idle.try_broadcast(String::new());
                     let sender = signals.sender.clone();
                     let config = &configuration;
                     let sender = &sender;
@@ -760,26 +788,38 @@ async fn run(
                             configuration: &configuration,
                         },
                         &mut socket,
-                        &mut commands,
+                        &commands,
                         &shared,
                         &mut watched,
                         &mut signals,
                     );
-                    tokio::select! {
-                        biased;
-                        _ = readiness => {},
-                        _ = connection => {},
+                    futures_util::select_biased! {
+                        _ = readiness.fuse() => {},
+                        _ = connection.fuse() => {},
                     }
                 }
                 Err(Some(_)) => loop {
-                    tokio::select! {
-                        _ = signals.stopped.changed() => break 'running,
-                        _ = signals.retired.changed() => break 'running,
-                        _ = signals.changes.changed() => continue 'running,
-                        command = commands.recv() => match command {
-                            Some(command) => offline(command, owner.as_ref(), &mut watched),
-                            None => break 'running,
-                        },
+                    enum RejectedEvent {
+                        Stop,
+                        Changed,
+                        Command(Result<Command, mpsc::RecvError>),
+                    }
+                    let event = futures_util::select! {
+                        _ = signals.stopped.changed().fuse() => RejectedEvent::Stop,
+                        _ = signals.retired.changed().fuse() => RejectedEvent::Stop,
+                        _ = signals.changes.changed().fuse() => RejectedEvent::Changed,
+                        command = commands.recv().fuse() => RejectedEvent::Command(command),
+                    };
+                    match event {
+                        RejectedEvent::Stop => break 'running,
+                        RejectedEvent::Changed => {
+                            signals.changes.mark_unchanged();
+                            continue 'running;
+                        }
+                        RejectedEvent::Command(Ok(command)) => {
+                            offline(command, owner.as_ref(), &mut watched)
+                        }
+                        RejectedEvent::Command(Err(_)) => break 'running,
                     }
                 },
                 Err(None) => {}
@@ -802,18 +842,33 @@ async fn run(
             break;
         }
         let jitter = u64::from_le_bytes(bytes) % delay;
-        let backoff = tokio::time::sleep(Duration::from_millis(delay + jitter));
-        tokio::pin!(backoff);
+        let mut backoff =
+            std::pin::pin!(crate::exec::sleep(Duration::from_millis(delay + jitter)).fuse());
         loop {
-            tokio::select! {
-                _ = signals.stopped.changed() => break 'running,
-                _ = signals.retired.changed() => break 'running,
-                _ = signals.changes.changed() => break,
-                _ = &mut backoff => break,
-                command = commands.recv() => match command {
-                    Some(command) => offline(command, owner.as_ref(), &mut watched),
-                    None => break 'running,
-                },
+            enum BackoffEvent {
+                Stop,
+                Changed,
+                Elapsed,
+                Command(Result<Command, mpsc::RecvError>),
+            }
+            let event = futures_util::select! {
+                _ = signals.stopped.changed().fuse() => BackoffEvent::Stop,
+                _ = signals.retired.changed().fuse() => BackoffEvent::Stop,
+                _ = signals.changes.changed().fuse() => BackoffEvent::Changed,
+                _ = backoff => BackoffEvent::Elapsed,
+                command = commands.recv().fuse() => BackoffEvent::Command(command),
+            };
+            match event {
+                BackoffEvent::Stop => break 'running,
+                BackoffEvent::Changed => {
+                    signals.changes.mark_unchanged();
+                    break;
+                }
+                BackoffEvent::Elapsed => break,
+                BackoffEvent::Command(Ok(command)) => {
+                    offline(command, owner.as_ref(), &mut watched)
+                }
+                BackoffEvent::Command(Err(_)) => break 'running,
             }
         }
         delay = (delay * 2).min(10000);
@@ -877,7 +932,7 @@ struct OwnerFence<'a> {
 async fn connected(
     fence: OwnerFence<'_>,
     socket: &mut Wire,
-    commands: &mut mpsc::Receiver<Command>,
+    commands: &mpsc::Receiver<Command>,
     shared: &Mutex<Shared>,
     watched: &mut VecDeque<String>,
     signals: &mut Signals,
@@ -953,101 +1008,296 @@ async fn connected(
             .unwrap_or(ping_at)
             .min(ping_at)
             .min(pong_at + Duration::from_secs(60));
-        tokio::select! {
-            _ = stopped.changed() => break,
-            _ = retired.changed() => break,
-            _ = changes.changed() => break,
-            _ = tokio::time::sleep_until(deadline) => {
-                if !owner() || host.configuration().ok().as_ref() != Some(configuration) { break; }
+        enum ConnectedEvent {
+            Stop,
+            Changed,
+            Tick,
+            Command(Result<Command, mpsc::RecvError>),
+            Message(Option<Result<Message, SocketError>>),
+        }
+        let event = futures_util::select! {
+            _ = stopped.changed().fuse() => ConnectedEvent::Stop,
+            _ = retired.changed().fuse() => ConnectedEvent::Stop,
+            _ = changes.changed().fuse() => ConnectedEvent::Changed,
+            _ = crate::exec::sleep_until(deadline).fuse() => ConnectedEvent::Tick,
+            command = commands.recv().fuse() => ConnectedEvent::Command(command),
+            message = socket.next().fuse() => ConnectedEvent::Message(message),
+        };
+        match event {
+            ConnectedEvent::Stop => break,
+            ConnectedEvent::Changed => {
+                changes.mark_unchanged();
+                break;
+            }
+            ConnectedEvent::Tick => {
+                if !owner() || host.configuration().ok().as_ref() != Some(configuration) {
+                    break;
+                }
                 let now = Instant::now();
-                let expired = calls.iter().filter(|(_, call)| call.deadline <= now).map(|(id, _)| id.clone()).collect::<Vec<_>>();
-                for id in expired { if let Some(call) = calls.remove(&id) { for answer in call.answers { let _ = answer.send(Reply::Unknown); } } }
-                if now >= pong_at + Duration::from_secs(60) { break; }
+                let expired = calls
+                    .iter()
+                    .filter(|(_, call)| call.deadline <= now)
+                    .map(|(id, _)| id.clone())
+                    .collect::<Vec<_>>();
+                for id in expired {
+                    if let Some(call) = calls.remove(&id) {
+                        for answer in call.answers {
+                            let _ = answer.send(Reply::Unknown);
+                        }
+                    }
+                }
+                if now >= pong_at + Duration::from_secs(60) {
+                    break;
+                }
                 if now >= ping_at {
-                    if !write_message(socket, Message::Ping(Default::default())).await { break; }
+                    if !write_message(socket, Message::Ping(Default::default())).await {
+                        break;
+                    }
                     ping_at = now + Duration::from_secs(10);
                 }
             }
-            command = commands.recv() => {
-                let Some(command) = command else { break; };
+            ConnectedEvent::Command(command) => {
+                let Ok(command) = command else {
+                    break;
+                };
                 match command {
-                    Command::Request { configuration: expected, method, params, deadline, reply, subscription, force } => {
-                        if deadline <= Instant::now() || !owner() || &expected != configuration || host.configuration().ok().as_ref() != Some(configuration) { let _ = reply.send(Reply::NotSent); continue; }
+                    Command::Request {
+                        configuration: expected,
+                        method,
+                        params,
+                        deadline,
+                        reply,
+                        subscription,
+                        force,
+                    } => {
+                        if deadline <= Instant::now()
+                            || !owner()
+                            || &expected != configuration
+                            || host.configuration().ok().as_ref() != Some(configuration)
+                        {
+                            let _ = reply.send(Reply::NotSent);
+                            continue;
+                        }
                         if let Some(thread) = &subscription {
                             watched.retain(|id| id != thread);
                             watched.push_back(thread.clone());
-                            if watched.len() > 32 { watched.pop_front(); }
-                            if force { subscribed.remove(thread); }
-                            if let Some(cached) = subscribed.get(thread) { let _ = reply.send(Reply::Result(cached.clone())); continue; }
-                            if let Some(call) = calls.values_mut().find(|call| call.subscription.as_ref() == Some(thread)) {
-                                if call.answers.len() < 256 && reply.join() { call.answers.push(reply); } else { let _ = reply.send(Reply::NotSent); }
+                            if watched.len() > 32 {
+                                watched.pop_front();
+                            }
+                            if force {
+                                subscribed.remove(thread);
+                            }
+                            if let Some(cached) = subscribed.get(thread) {
+                                let _ = reply.send(Reply::Result(cached.clone()));
+                                continue;
+                            }
+                            if let Some(call) = calls
+                                .values_mut()
+                                .find(|call| call.subscription.as_ref() == Some(thread))
+                            {
+                                if call.answers.len() < 256 && reply.join() {
+                                    call.answers.push(reply);
+                                } else {
+                                    let _ = reply.send(Reply::NotSent);
+                                }
                                 continue;
                             }
                         }
-                        if calls.len() >= 256 { let _ = reply.send(Reply::NotSent); continue; }
-                        let Ok(id) = request_id() else { let _ = reply.send(Reply::NotSent); continue; };
+                        if calls.len() >= 256 {
+                            let _ = reply.send(Reply::NotSent);
+                            continue;
+                        }
+                        let Ok(id) = request_id() else {
+                            let _ = reply.send(Reply::NotSent);
+                            continue;
+                        };
                         let id = format!("{method}:{id}");
-                        let written = write_call(socket, &ObjectEncoder::new().field("id", id.as_str()).field("method", method).field("params", &params).finish(), &reply, host, owner, configuration, stopped).await;
+                        let written = write_call(
+                            socket,
+                            &ObjectEncoder::new()
+                                .field("id", id.as_str())
+                                .field("method", method)
+                                .field("params", &params)
+                                .finish(),
+                            &reply,
+                            host,
+                            owner,
+                            configuration,
+                            stopped,
+                        )
+                        .await;
                         match written {
-                            Write::Sent => { calls.insert(id, Call { answers: vec![reply], deadline, subscription }); }
-                            Write::Expired => { let _ = reply.send(Reply::NotSent); }
-                            Write::Failed => { let _ = reply.send(Reply::Unknown); break; }
+                            Write::Sent => {
+                                calls.insert(
+                                    id,
+                                    Call {
+                                        answers: vec![reply],
+                                        deadline,
+                                        subscription,
+                                    },
+                                );
+                            }
+                            Write::Expired => {
+                                let _ = reply.send(Reply::NotSent);
+                            }
+                            Write::Failed => {
+                                let _ = reply.send(Reply::Unknown);
+                                break;
+                            }
                         }
                     }
-                    Command::Answer { configuration: expected, thread, id, result, reply } => {
-                        if !owner() || &expected != configuration || host.configuration().ok().as_ref() != Some(configuration) { let _ = reply.send(Reply::Stale); continue; }
+                    Command::Answer {
+                        configuration: expected,
+                        thread,
+                        id,
+                        result,
+                        reply,
+                    } => {
+                        if !owner()
+                            || &expected != configuration
+                            || host.configuration().ok().as_ref() != Some(configuration)
+                        {
+                            let _ = reply.send(Reply::Stale);
+                            continue;
+                        }
                         let entry = {
                             let shared = shared.lock().unwrap_or_else(|error| error.into_inner());
-                            shared.requests.get(&id).filter(|entry| string(&entry.params, "threadId") == Some(thread.as_str())).cloned()
+                            shared
+                                .requests
+                                .get(&id)
+                                .filter(|entry| {
+                                    string(&entry.params, "threadId") == Some(thread.as_str())
+                                })
+                                .cloned()
                         };
-                        let Some(entry) = entry else { let _ = reply.send(Reply::Stale); continue; };
-                        let written = write_call(socket, &ObjectEncoder::new().field("id", &entry.raw_id).field("result", &result).finish(), &reply, host, owner, configuration, stopped).await;
-                        if reply.submitted() { shared.lock().unwrap_or_else(|error| error.into_inner()).requests.remove(&id); }
+                        let Some(entry) = entry else {
+                            let _ = reply.send(Reply::Stale);
+                            continue;
+                        };
+                        let written = write_call(
+                            socket,
+                            &ObjectEncoder::new()
+                                .field("id", &entry.raw_id)
+                                .field("result", &result)
+                                .finish(),
+                            &reply,
+                            host,
+                            owner,
+                            configuration,
+                            stopped,
+                        )
+                        .await;
+                        if reply.submitted() {
+                            shared
+                                .lock()
+                                .unwrap_or_else(|error| error.into_inner())
+                                .requests
+                                .remove(&id);
+                        }
                         match written {
-                            Write::Sent => { let _ = reply.send(Reply::Result(JsonValue::Null)); }
-                            Write::Expired => { let _ = reply.send(Reply::NotSent); }
-                            Write::Failed => { let _ = reply.send(Reply::Unknown); break; }
+                            Write::Sent => {
+                                let _ = reply.send(Reply::Result(JsonValue::Null));
+                            }
+                            Write::Expired => {
+                                let _ = reply.send(Reply::NotSent);
+                            }
+                            Write::Failed => {
+                                let _ = reply.send(Reply::Unknown);
+                                break;
+                            }
                         }
                     }
                 }
             }
-            message = socket.next() => {
-                if !owner() || host.configuration().ok().as_ref() != Some(configuration) { break; }
-                let Some(Ok(message)) = message else { break; };
-                if matches!(&message, Message::Pong(_)) { pong_at = Instant::now(); continue; }
-                if matches!(&message, Message::Close(_)) { break; }
-                let Ok(text) = message.to_text() else { continue; };
-                let Ok(value) = parse_json(text) else { continue; };
+            ConnectedEvent::Message(message) => {
+                if !owner() || host.configuration().ok().as_ref() != Some(configuration) {
+                    break;
+                }
+                let Some(Ok(message)) = message else {
+                    break;
+                };
+                if matches!(&message, Message::Pong(_)) {
+                    pong_at = Instant::now();
+                    continue;
+                }
+                if matches!(&message, Message::Close(_)) {
+                    break;
+                }
+                let Ok(text) = message.to_text() else {
+                    continue;
+                };
+                let Ok(value) = parse_json(text) else {
+                    continue;
+                };
                 if let Some(method) = string(&value, "method") {
                     let params = field(&value, "params");
                     let raw_id = field(&value, "id");
                     if matches!(raw_id, JsonValue::Null) {
-                        if method == "thread/archived" && let Some(thread) = string(params, "threadId") { subscribed.remove(thread); }
-                        if method == "serverRequest/resolved" && let Some(id) = server_id(field(params, "requestId")) { shared.lock().unwrap_or_else(|error| error.into_inner()).requests.remove(&id); }
+                        if method == "thread/archived"
+                            && let Some(thread) = string(params, "threadId")
+                        {
+                            subscribed.remove(thread);
+                        }
+                        if method == "serverRequest/resolved"
+                            && let Some(id) = server_id(field(params, "requestId"))
+                        {
+                            shared
+                                .lock()
+                                .unwrap_or_else(|error| error.into_inner())
+                                .requests
+                                .remove(&id);
+                        }
                         if method == "turn/completed"
                             && let Some(thread) = string(params, "threadId")
                         {
-                            let _ = turn_idle.send(thread.to_owned());
+                            let _ = turn_idle.try_broadcast(thread.to_owned());
                         }
                         if method == "thread/status/changed"
                             && string(field(params, "status"), "type") == Some("idle")
                             && let Some(thread) = string(params, "threadId")
                         {
-                            let _ = turn_idle.send(thread.to_owned());
+                            let _ = turn_idle.try_broadcast(thread.to_owned());
                         }
                         continue;
                     }
-                    if !["item/commandExecution/requestApproval", "item/fileChange/requestApproval", "item/permissions/requestApproval", "item/tool/requestUserInput"].contains(&method) { continue; }
-                    if !string(params, "threadId").is_some_and(|thread| watched.iter().any(|id| id == thread)) { continue; }
-                    let Some(id) = server_id(raw_id) else { continue; };
+                    if ![
+                        "item/commandExecution/requestApproval",
+                        "item/fileChange/requestApproval",
+                        "item/permissions/requestApproval",
+                        "item/tool/requestUserInput",
+                    ]
+                    .contains(&method)
+                    {
+                        continue;
+                    }
+                    if !string(params, "threadId")
+                        .is_some_and(|thread| watched.iter().any(|id| id == thread))
+                    {
+                        continue;
+                    }
+                    let Some(id) = server_id(raw_id) else {
+                        continue;
+                    };
                     let mut shared = shared.lock().unwrap_or_else(|error| error.into_inner());
                     if shared.requests.len() < 256 && !shared.requests.contains_key(&id) {
-                        shared.requests.insert(id.clone(), Pending { id, raw_id: raw_id.clone(), method: method.into(), params: params.clone() });
+                        shared.requests.insert(
+                            id.clone(),
+                            Pending {
+                                id,
+                                raw_id: raw_id.clone(),
+                                method: method.into(),
+                                params: params.clone(),
+                            },
+                        );
                     }
                     continue;
                 }
-                let Some(id) = string(&value, "id") else { continue; };
-                let Some(call) = calls.remove(id) else { continue; };
+                let Some(id) = string(&value, "id") else {
+                    continue;
+                };
+                let Some(call) = calls.remove(id) else {
+                    continue;
+                };
                 let error = field(&value, "error");
                 let reply = if matches!(error, JsonValue::Null) {
                     let result = field(&value, "result");
@@ -1057,13 +1307,21 @@ async fn connected(
                     Reply::Result(result.clone())
                 } else {
                     Reply::Rejected(UpstreamRejection {
-                        code: match field(error, "code") { JsonValue::Number(code) => Some(*code), _ => None },
-                        message: string(error, "message").map(|text| text.chars().take(1000).collect()),
-                        error_code: string(field(error, "data"), "code").map(|text| text.chars().take(128).collect()),
-                        error_type: string(field(error, "data"), "errorType").map(|text| text.chars().take(128).collect()),
+                        code: match field(error, "code") {
+                            JsonValue::Number(code) => Some(*code),
+                            _ => None,
+                        },
+                        message: string(error, "message")
+                            .map(|text| text.chars().take(1000).collect()),
+                        error_code: string(field(error, "data"), "code")
+                            .map(|text| text.chars().take(128).collect()),
+                        error_type: string(field(error, "data"), "errorType")
+                            .map(|text| text.chars().take(128).collect()),
                     })
                 };
-                for answer in call.answers { let _ = answer.send(reply.clone()); }
+                for answer in call.answers {
+                    let _ = answer.send(reply.clone());
+                }
             }
         }
     }

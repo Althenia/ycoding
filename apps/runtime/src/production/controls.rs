@@ -1,7 +1,9 @@
 use super::unavailable;
 use crate::dispatch::{Boxed, Failure};
+use futures_channel::oneshot;
+use maitake_sync::WaitQueue;
+use see::sync as watch;
 use std::sync::Arc;
-use tokio::sync::{Notify, mpsc, oneshot, watch};
 use ycoding_core::{
     event_feed, platform::browser::service::Lifecycle, ycoding_schema::session_id::SessionId,
 };
@@ -13,8 +15,8 @@ type CatalogChanged =
 
 pub(super) struct Owner {
     stop: watch::Sender<bool>,
-    requests: mpsc::Sender<Request>,
-    task: Option<tokio::task::JoinHandle<Result<(), Failure>>>,
+    requests: async_channel::Sender<Request>,
+    task: Option<ycoding_core::exec::TaskHandle<Result<(), Failure>>>,
 }
 
 struct Request {
@@ -22,44 +24,68 @@ struct Request {
     reply: oneshot::Sender<Result<(), Failure>>,
 }
 
+const CONTROL_EVENTS: &[&str] = &[
+    "session.moved.1",
+    "session.deleted.2",
+    "session.archived.2",
+    "session.agent.selected.1",
+    "catalog.updated",
+];
+
 impl Owner {
     pub fn start(
         feed: event_feed::Feed,
         catalog: CatalogChanged,
         release: Release,
     ) -> Result<Self, Failure> {
-        let notify = Arc::new(Notify::new());
-        let notified = notify.clone();
-        let subscriber = feed
-            .subscribe_types(
-                event_feed::Scope::Global,
-                &[
-                    "session.moved.1",
-                    "session.deleted.2",
-                    "session.archived.2",
-                    "session.agent.selected.1",
-                    "catalog.updated",
-                ],
-                move || notified.notify_one(),
-            )
-            .map_err(|_| unavailable("control lifecycle subscription"))?;
-        let (stop, mut stopped) = watch::channel(false);
-        let (requests, mut incoming) = mpsc::channel::<Request>(16);
-        let task = tokio::spawn(async move {
+        let notify = Arc::new(WaitQueue::new());
+        let subscribe = {
+            let feed = feed.clone();
+            let notify = notify.clone();
+            move || {
+                let notified = notify.clone();
+                feed.subscribe_types(event_feed::Scope::Global, CONTROL_EVENTS, move || {
+                    notified.wake()
+                })
+            }
+        };
+        let mut subscriber =
+            subscribe().map_err(|_| unavailable("control lifecycle subscription"))?;
+        let (stop, stopped) = watch::channel(false);
+        let (requests, incoming) = async_channel::bounded::<Request>(16);
+        let task = ycoding_core::exec::spawn(async move {
+            use futures_util::FutureExt as _;
             let mut failure = None;
             loop {
-                let request = tokio::select! {
-                    _ = stopped.changed() => None,
-                    _ = notify.notified() => None,
-                    request = incoming.recv() => request,
+                let request = {
+                    let mut stop = std::pin::pin!(stopped.changed().fuse());
+                    let mut woke = std::pin::pin!(notify.wait().fuse());
+                    let mut req = std::pin::pin!(incoming.recv().fuse());
+                    futures_util::select! {
+                        _ = stop => None,
+                        _ = woke => None,
+                        request = req => request.ok(),
+                    }
                 };
                 loop {
                     let item = match subscriber.next() {
                         Ok(Some(item)) => item,
                         Ok(None) => break,
-                        Err(_) => {
-                            tracing::error!("Control lifecycle subscription overflowed");
-                            return Err(unavailable("control lifecycle subscription overflow"));
+                        Err(overflow) => {
+                            tracing::warn!(
+                                capacity = overflow.capacity,
+                                "Control lifecycle subscription overflowed; resubscribing"
+                            );
+                            match subscribe() {
+                                Ok(next) => {
+                                    subscriber = next;
+                                    break;
+                                }
+                                Err(_) => {
+                                    tracing::error!("Control lifecycle resubscription failed");
+                                    return Err(unavailable("control lifecycle subscription"));
+                                }
+                            }
                         }
                     };
                     if let event_feed::Payload::Ephemeral(event) = &item.payload {
@@ -141,7 +167,7 @@ impl Owner {
     }
 
     pub async fn close(mut self) -> Result<(), Failure> {
-        self.stop.send_replace(true);
+        let _ = self.stop.send_replace(true);
         match self.task.take() {
             Some(task) => task
                 .await
@@ -153,6 +179,6 @@ impl Owner {
 
 impl Drop for Owner {
     fn drop(&mut self) {
-        self.stop.send_replace(true);
+        let _ = self.stop.send_replace(true);
     }
 }

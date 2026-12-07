@@ -1,7 +1,7 @@
 mod support;
 
+use see::sync as watch;
 use std::sync::{Arc, Mutex};
-use tokio::sync::watch;
 use ycoding_core::{
     platform::{
         browser::{admission::Admission, isolated},
@@ -85,7 +85,7 @@ async fn invoke(
         limits::BULK_MESSAGE_BYTES as usize,
     )
     .unwrap();
-    let settled = tokio::time::timeout(
+    let settled = ycoding_core::exec::timeout(
         support::WAIT,
         dispatcher.invoke(
             environment,
@@ -136,7 +136,7 @@ fn environment() -> Arc<Environment> {
         uploads: Default::default(),
     })
 }
-#[tokio::test]
+#[compio::test]
 async fn twenty_actions_cross_both_runtime_decode_arms_before_backend_lookup() {
     use prost::Name;
     let dispatcher = standard().unwrap();
@@ -249,7 +249,7 @@ impl isolated::Runtime for Native {
     }
     fn close(&self) -> Future<'_, Result<(), isolated::ExecutorError>> {
         Box::pin(async move {
-            self.closed.send_replace(true);
+            let _ = self.closed.send_replace(true);
             Ok(())
         })
     }
@@ -260,7 +260,7 @@ impl isolated::Runtime for Native {
         })
     }
 }
-#[tokio::test]
+#[compio::test]
 async fn runtime_isolated_projection_preserves_frames_text_and_optional_outputs() {
     let native = Arc::new(Native {
         inputs: Mutex::new(Vec::new()),

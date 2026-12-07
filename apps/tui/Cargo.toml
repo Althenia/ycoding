@@ -11,9 +11,11 @@ name = "ycoding-tui"
 path = "src/main.rs"
 
 [dependencies]
+async-channel.workspace = true
 crossterm = { version = "=0.28.1", default-features = false, features = ["event-stream", "bracketed-paste"] }
 arboard = { version = "=3.6.1", default-features = false, features = ["image-data", "wayland-data-control"] }
 clap = { version = "=4.6.7", features = ["derive"] }
+compio.workspace = true
 futures-util.workspace = true
 icu_segmenter.workspace = true
 nucleo-matcher = "=0.3.1"
@@ -23,9 +25,9 @@ qrcodegen.workspace = true
 ratatui = { version = "=0.30.2", default-features = false, features = ["std"] }
 ratatui-crossterm = { version = "=0.1.2", default-features = false, features = ["crossterm_0_28"] }
 ring.workspace = true
+see.workspace = true
 serde_json.workspace = true
 syntect = { version = "=5.3.0", default-features = false, features = ["default-fancy"] }
-tokio.workspace = true
 tree-sitter.workspace = true
 tree-sitter-rust.workspace = true
 tui-textarea-2 = { version = "=0.14.0", default-features = false, features = ["crossterm_0_28"] }
@@ -48,7 +50,9 @@ libc.workspace = true
 symphonia.workspace = true
 
 [dev-dependencies]
+futures-channel.workspace = true
 insta = "=1.46.1"
+maitake-sync.workspace = true
 prost.workspace = true
 symphonia.workspace = true
 ycoding-moq = { path = "../moq" }

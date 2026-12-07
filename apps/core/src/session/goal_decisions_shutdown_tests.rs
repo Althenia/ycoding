@@ -1,12 +1,12 @@
 use super::*;
+use futures_channel::oneshot;
 use std::task::{Context, Poll, Waker};
-use tokio::sync::oneshot;
 
 fn work() -> [Arc<Mutex<Work>>; 2] {
     std::array::from_fn(|_| Arc::new(Mutex::new(Work::default())))
 }
 
-fn started(work: [Arc<Mutex<Work>>; 2], tasks: Vec<(Worker, JoinHandle<()>)>) -> Started {
+fn started(work: [Arc<Mutex<Work>>; 2], tasks: Vec<(Worker, TaskHandle<()>)>) -> Started {
     Started::new(watch::channel(false).0, work, tasks)
 }
 
@@ -18,7 +18,7 @@ fn pending(future: Pin<&mut impl Future>) {
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn shutdown_stops_admission_joins_nested_work_and_repeats_success() {
     let work = work();
     let (release, wait) = oneshot::channel();
@@ -38,7 +38,7 @@ async fn shutdown_stops_admission_joins_nested_work_and_repeats_success() {
     assert_eq!(owner.shutdown().await, Ok(()));
 }
 
-#[tokio::test]
+#[compio::test]
 async fn shutdown_retains_outer_and_nested_failures_and_finishes_later_work() {
     let work = work();
     assert!(locked_work(&work[0]).spawn(async { panic!("synthetic private panic") }));
@@ -48,7 +48,7 @@ async fn shutdown_retains_outer_and_nested_failures_and_finishes_later_work() {
         work,
         vec![(
             Worker::Events,
-            tokio::spawn(async { panic!("synthetic outer panic") }),
+            crate::exec::spawn(async { panic!("synthetic outer panic") }),
         )],
     );
     let error = owner.shutdown().await.unwrap_err();
@@ -72,12 +72,12 @@ async fn shutdown_retains_outer_and_nested_failures_and_finishes_later_work() {
     assert_eq!(owner.shutdown().await, Err(error));
 }
 
-#[tokio::test]
+#[compio::test]
 async fn unexpected_outer_and_nested_cancellation_are_not_success() {
     let work = work();
     locked_work(&work[1]).spawn(std::future::pending());
     locked_work(&work[1]).tasks.abort_all();
-    let task = tokio::spawn(std::future::pending());
+    let mut task = crate::exec::spawn(std::future::pending());
     task.abort();
     let owner = started(work, vec![(Worker::Reconciliation, task)]);
     let error = owner.shutdown().await.unwrap_err();
@@ -98,18 +98,18 @@ async fn unexpected_outer_and_nested_cancellation_are_not_success() {
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn cancelled_shutdown_resumes_the_same_outer_and_nested_tasks() {
     let work = work();
     let (release, wait) = oneshot::channel();
-    let outer = tokio::spawn(async move { wait.await.unwrap() });
+    let outer = crate::exec::spawn(async move { wait.await.unwrap() });
     locked_work(&work[0]).spawn(async { panic!("synthetic nested panic") });
     let owner = started(work, vec![(Worker::Events, outer)]);
     let mut drain = Box::pin(owner.shutdown());
     pending(drain.as_mut());
     drop(drain);
     release.send(()).unwrap();
-    let (first, second) = tokio::join!(owner.shutdown(), owner.shutdown());
+    let (first, second) = futures_util::join!(owner.shutdown(), owner.shutdown());
     assert_eq!(first, second);
     assert_eq!(
         first.unwrap_err().failures(),
@@ -121,7 +121,7 @@ async fn cancelled_shutdown_resumes_the_same_outer_and_nested_tasks() {
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn reaped_failures_survive_shutdown_in_admission_order() {
     let work = work();
     let (release, wait) = oneshot::channel();
@@ -155,18 +155,18 @@ async fn reaped_failures_survive_shutdown_in_admission_order() {
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn intentional_stop_joins_outer_workers_without_cancellation_failure() {
     let work = work();
     let (stop, mut stopped) = watch::channel(false);
-    let outer = tokio::spawn(async move {
+    let outer = crate::exec::spawn(async move {
         stopped.wait_for(|stopped| *stopped).await.unwrap();
     });
     let owner = Started::new(stop, work, vec![(Worker::Events, outer)]);
     assert_eq!(owner.shutdown().await, Ok(()));
 }
 
-#[tokio::test]
+#[compio::test]
 async fn drop_is_abort_only_for_outer_and_nested_work() {
     let work = work();
     locked_work(&work[0]).spawn(std::future::pending());
@@ -178,7 +178,7 @@ async fn drop_is_abort_only_for_outer_and_nested_work() {
             self.0.take().unwrap().send(()).unwrap();
         }
     }
-    let outer = tokio::spawn(async move {
+    let outer = crate::exec::spawn(async move {
         let _signal = Signal(Some(done));
         entered.send(()).unwrap();
         std::future::pending::<()>().await;

@@ -7,12 +7,12 @@ use crate::session::{
     family, key,
     prompt_cache::{canonical_json, sha256},
 };
+use async_channel as mpsc;
 use std::{
     collections::{BTreeMap, BTreeSet},
     ops::Bound,
     sync::{Arc, Mutex, OnceLock, Weak},
 };
-use tokio::sync::mpsc;
 use ycoding_schema::{JsonObject, JsonValue, session};
 use ycoding_store::{
     Client, KeyPart, database_format,
@@ -69,20 +69,20 @@ pub struct Applied {
     pub applied: bool,
 }
 
-pub struct Changes(mpsc::UnboundedReceiver<session::Id>);
+pub struct Changes(mpsc::Receiver<session::Id>);
 
 impl Changes {
     pub async fn next(&mut self) -> Option<session::Id> {
-        self.0.recv().await
+        self.0.recv().await.ok()
     }
 }
 
 #[derive(Default)]
-struct Hub(Mutex<Vec<mpsc::UnboundedSender<session::Id>>>);
+struct Hub(Mutex<Vec<mpsc::Sender<session::Id>>>);
 
 impl Hub {
     fn subscribe(&self) -> Changes {
-        let (sender, receiver) = mpsc::unbounded_channel();
+        let (sender, receiver) = mpsc::unbounded();
         self.0
             .lock()
             .unwrap_or_else(|error| error.into_inner())
@@ -94,7 +94,7 @@ impl Hub {
         self.0
             .lock()
             .unwrap_or_else(|error| error.into_inner())
-            .retain(|subscriber| subscriber.send(id.clone()).is_ok());
+            .retain(|subscriber| subscriber.try_send(id.clone()).is_ok());
     }
 }
 

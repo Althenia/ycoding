@@ -2,14 +2,16 @@ use std::future::{Future, pending};
 use std::sync::Arc;
 use std::time::Duration;
 
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
-use tokio::task::JoinHandle;
+use futures_channel::oneshot;
+use futures_util::FutureExt as _;
+use maitake_sync::{Semaphore, semaphore::OwnedPermit};
 
 use crate::backend::{Backend, BackendError, OwnedProcess};
 use crate::client::{
     Acquisition, Cancellation, Client, ClientError, ClientEvent, ClientFactory, Endpoint, Health,
 };
 use crate::preferences::Mode;
+use crate::runtime::{self, TaskHandle};
 
 pub use crate::preferences::{Selection, SharedOrigin};
 
@@ -98,8 +100,8 @@ enum Command {
 }
 
 pub struct Lifecycle {
-    commands: mpsc::Sender<Command>,
-    worker: JoinHandle<Result<(), LifecycleError>>,
+    commands: async_channel::Sender<Command>,
+    worker: TaskHandle<Result<(), LifecycleError>>,
 }
 
 impl Lifecycle {
@@ -114,7 +116,7 @@ impl Lifecycle {
     pub(crate) fn buffered(
         backend: Arc<dyn Backend>,
         factory: Arc<dyn ClientFactory>,
-        publish: impl Fn(Notice, Option<OwnedSemaphorePermit>) + Send + 'static,
+        publish: impl Fn(Notice, Option<OwnedPermit>) + Send + 'static,
     ) -> Self {
         Self::start(
             backend,
@@ -128,10 +130,10 @@ impl Lifecycle {
         backend: Arc<dyn Backend>,
         factory: Arc<dyn ClientFactory>,
         password: impl Fn() -> Option<String> + Send + 'static,
-        publish: impl Fn(Notice, Option<OwnedSemaphorePermit>) + Send + 'static,
+        publish: impl Fn(Notice, Option<OwnedPermit>) + Send + 'static,
     ) -> Self {
-        let (commands, receiver) = mpsc::channel(16);
-        let worker = tokio::spawn(async move {
+        let (commands, receiver) = async_channel::bounded(16);
+        let worker = runtime::spawn(async move {
             Owner {
                 backend,
                 factory,
@@ -183,7 +185,7 @@ struct Owner<A, P> {
     password: A,
     publish: P,
     event_slots: Arc<Semaphore>,
-    commands: mpsc::Receiver<Command>,
+    commands: async_channel::Receiver<Command>,
     revision: Revision,
 }
 
@@ -192,9 +194,9 @@ struct Attempt {
     process: Option<Box<dyn OwnedProcess>>,
     private: Option<Arc<Endpoint>>,
     lifetime: Cancellation,
-    acquiring: Option<JoinHandle<Result<Acquisition, ClientError>>>,
+    acquiring: Option<TaskHandle<Result<Acquisition, ClientError>>>,
     client: Option<Arc<dyn Client>>,
-    closing: Option<JoinHandle<Result<(), LifecycleError>>>,
+    closing: Option<TaskHandle<Result<(), LifecycleError>>>,
     native_uncertain: bool,
 }
 
@@ -213,7 +215,7 @@ impl Attempt {
         if acquiring.is_none() && client.is_none() {
             return Ok(());
         }
-        let mut closing = tokio::spawn(async move {
+        let mut closing = runtime::spawn(async move {
             let client = if let Some(acquiring) = acquiring {
                 match acquiring.await {
                     Ok(Ok(acquired)) => Some(acquired.client),
@@ -233,7 +235,7 @@ impl Attempt {
             }
             Ok(())
         });
-        match tokio::time::timeout(NATIVE_RETIREMENT, &mut closing).await {
+        match runtime::timeout(NATIVE_RETIREMENT, &mut closing).await {
             Ok(result) => result.map_err(|_| LifecycleError::NativeRetirement)?,
             Err(_) => {
                 self.closing = Some(closing);
@@ -258,7 +260,7 @@ impl Attempt {
         }
         self.private = None;
         let mut process = self.process.take();
-        let (native, child) = tokio::join!(self.close_native(), async {
+        let (native, child) = futures_util::join!(self.close_native(), async {
             match process.as_mut() {
                 Some(process) => process.retire().await,
                 None => Ok(()),
@@ -302,13 +304,13 @@ where
 impl<A, P> Owner<A, P>
 where
     A: Fn() -> Option<String>,
-    P: Fn(Notice, Option<OwnedSemaphorePermit>),
+    P: Fn(Notice, Option<OwnedPermit>),
 {
     async fn run(mut self) -> Result<(), LifecycleError> {
         self.state(State::Idle);
         let mut blocked = None;
         let mut confirmed_failure = None;
-        let mut next = self.commands.recv().await;
+        let mut next = self.commands.recv().await.ok();
         while let Some(command) = next {
             if self.commands.is_closed() {
                 break;
@@ -318,7 +320,7 @@ where
                     Command::Connect(_, reply) | Command::Disconnect(reply) => reply,
                 };
                 let _ = reply.send(Err(*error));
-                next = self.commands.recv().await;
+                next = self.commands.recv().await.ok();
                 continue;
             }
             match command {
@@ -327,7 +329,7 @@ where
                         self.state(State::Idle);
                     }
                     let _ = reply.send(confirmed_failure.map_or(Ok(()), Err));
-                    next = self.commands.recv().await;
+                    next = self.commands.recv().await.ok();
                 }
                 Command::Connect(selection, reply) => {
                     let mode = selection.mode();
@@ -406,7 +408,7 @@ where
                         }
                         next = match end {
                             End::Command(command) => command,
-                            _ => self.commands.recv().await,
+                            _ => self.commands.recv().await.ok(),
                         };
                         break;
                     }
@@ -432,12 +434,8 @@ where
     ) -> End {
         if let Some(step) = reconnecting {
             let delay = Duration::from_millis(RECONNECT_DELAYS_MS[step]);
-            if let Err(end) = during(
-                &mut self.commands,
-                &mut attempt.process,
-                tokio::time::sleep(delay),
-            )
-            .await
+            if let Err(end) =
+                during(&self.commands, &mut attempt.process, runtime::sleep(delay)).await
             {
                 return end;
             }
@@ -445,7 +443,7 @@ where
         let health = match self.open(selection, attempt).await {
             Ok(health) => health,
             Err(End::Failure(error)) => {
-                let end = current(&mut self.commands, attempt)
+                let end = current(&self.commands, attempt)
                     .err()
                     .unwrap_or(End::Failure(error));
                 return match end {
@@ -459,7 +457,7 @@ where
             }
             Err(end) => return end,
         };
-        if let Err(end) = current(&mut self.commands, attempt) {
+        if let Err(end) = current(&self.commands, attempt) {
             return end;
         }
         let Some(revision) = self.revision.checked_add(1) else {
@@ -485,13 +483,12 @@ where
             let _ = reply.send(Ok(()));
         }
         loop {
-            let (event, permit) = match during(&mut self.commands, &mut attempt.process, async {
+            let (event, permit) = match during(&self.commands, &mut attempt.process, async {
                 // Holding a renderer slot across delivery keeps a slow UI behind the
                 // native driver's bounded subscription. Lifecycle commands stay live.
                 let permit = self
                     .event_slots
-                    .clone()
-                    .acquire_owned()
+                    .acquire_owned(1)
                     .await
                     .expect("event slots stay open");
                 (client.next_event(attempt.lifetime.clone()).await, permit)
@@ -501,7 +498,7 @@ where
                 Ok(event) => event,
                 Err(end) => return end,
             };
-            if let Err(end) = current(&mut self.commands, attempt) {
+            if let Err(end) = current(&self.commands, attempt) {
                 return end;
             }
             let event = match event {
@@ -520,7 +517,7 @@ where
     }
 
     async fn open(&mut self, selection: &Selection, attempt: &mut Attempt) -> Result<Health, End> {
-        current(&mut self.commands, attempt)?;
+        current(&self.commands, attempt)?;
         let lifetime = attempt.lifetime.clone();
         let mut starting_managed = false;
         let mut recovery = None;
@@ -529,19 +526,16 @@ where
                 if let Some(endpoint) = &attempt.private {
                     endpoint.clone()
                 } else {
-                    let runtime = during(
-                        &mut self.commands,
-                        &mut attempt.process,
-                        self.backend.prepare(),
-                    )
-                    .await??;
-                    current(&mut self.commands, attempt)?;
+                    let runtime =
+                        during(&self.commands, &mut attempt.process, self.backend.prepare())
+                            .await??;
+                    current(&self.commands, attempt)?;
                     let spawned = self.backend.spawn(&runtime)?;
                     attempt.process = Some(spawned.process);
                     let endpoint = during(
-                        &mut self.commands,
+                        &self.commands,
                         &mut attempt.process,
-                        tokio::time::timeout(STARTUP, spawned.readiness),
+                        runtime::timeout(STARTUP, spawned.readiness),
                     )
                     .await?
                     .map_err(|_| LifecycleError::Timeout)??;
@@ -558,17 +552,13 @@ where
                 password: (self.password)(),
             }),
             Selection::Shared(None) => {
-                let runtime = during(
-                    &mut self.commands,
-                    &mut attempt.process,
-                    self.backend.prepare(),
-                )
-                .await??;
-                current(&mut self.commands, attempt)?;
+                let runtime =
+                    during(&self.commands, &mut attempt.process, self.backend.prepare()).await??;
+                current(&self.commands, attempt)?;
                 let discovered = during(
-                    &mut self.commands,
+                    &self.commands,
                     &mut attempt.process,
-                    tokio::time::timeout(
+                    runtime::timeout(
                         HEALTH,
                         self.factory.discover_managed(&runtime, lifetime.clone()),
                     ),
@@ -579,11 +569,11 @@ where
                 if discovered.present {
                     recovery = Some(runtime);
                 } else {
-                    current(&mut self.commands, attempt)?;
+                    current(&self.commands, attempt)?;
                     during(
-                        &mut self.commands,
+                        &self.commands,
                         &mut attempt.process,
-                        tokio::time::timeout(
+                        runtime::timeout(
                             STARTUP,
                             self.factory.ensure_managed(
                                 &runtime,
@@ -609,17 +599,17 @@ where
                 } else {
                     HEALTH
                 };
-            current(&mut self.commands, attempt)?;
+            current(&self.commands, attempt)?;
             let factory = self.factory.clone();
             let acquire_lifetime = lifetime.clone();
             let target = endpoint.clone();
-            let acquisition = attempt.acquiring.insert(tokio::spawn(async move {
+            let acquisition = attempt.acquiring.insert(runtime::spawn(async move {
                 factory.acquire(&target, acquire_lifetime).await
             }));
             let acquired = during(
-                &mut self.commands,
+                &self.commands,
                 &mut attempt.process,
-                tokio::time::timeout(acquire_timeout, acquisition),
+                runtime::timeout(acquire_timeout, acquisition),
             )
             .await?
             .map_err(|_| {
@@ -648,11 +638,11 @@ where
                     else {
                         return Err(error.into());
                     };
-                    current(&mut self.commands, attempt)?;
+                    current(&self.commands, attempt)?;
                     during(
-                        &mut self.commands,
+                        &self.commands,
                         &mut attempt.process,
-                        tokio::time::timeout(
+                        runtime::timeout(
                             STARTUP,
                             self.factory
                                 .ensure_managed(&runtime, registration, lifetime.clone()),
@@ -665,7 +655,7 @@ where
             }
         };
         attempt.client = Some(client.clone());
-        current(&mut self.commands, attempt)?;
+        current(&self.commands, attempt)?;
         if health.pid == 0 || !valid_epoch(&health.version) || !valid_epoch(&health.source_epoch) {
             return Err(LifecycleError::Health.into());
         }
@@ -682,9 +672,9 @@ where
             return Err(ClientError::Incompatible.into());
         }
         let first = during(
-            &mut self.commands,
+            &self.commands,
             &mut attempt.process,
-            tokio::time::timeout(FIRST_EVENT, client.next_event(lifetime)),
+            runtime::timeout(FIRST_EVENT, client.next_event(lifetime)),
         )
         .await?
         .map_err(|_| LifecycleError::FirstEvent)??;
@@ -712,7 +702,7 @@ fn valid_epoch(value: &str) -> bool {
     !value.is_empty() && value.len() <= 128 && value.bytes().all(|byte| byte.is_ascii_graphic())
 }
 
-fn current(commands: &mut mpsc::Receiver<Command>, attempt: &mut Attempt) -> Result<(), End> {
+fn current(commands: &async_channel::Receiver<Command>, attempt: &mut Attempt) -> Result<(), End> {
     if commands.is_closed() {
         return Err(End::Command(None));
     }
@@ -726,16 +716,25 @@ fn current(commands: &mut mpsc::Receiver<Command>, attempt: &mut Attempt) -> Res
 }
 
 async fn during<T>(
-    commands: &mut mpsc::Receiver<Command>,
+    commands: &async_channel::Receiver<Command>,
     process: &mut Option<Box<dyn OwnedProcess>>,
     operation: impl Future<Output = T>,
 ) -> Result<T, End> {
-    tokio::select! {
-        biased;
-        command = commands.recv() => Err(End::Command(command)),
-        _ = async {
-            if let Some(process) = process { process.lost().await } else { pending().await }
-        } => Err(BackendError::Stopped.into()),
+    let mut command = std::pin::pin!(commands.recv().fuse());
+    let mut lost = std::pin::pin!(
+        async {
+            if let Some(process) = process {
+                process.lost().await
+            } else {
+                pending().await
+            }
+        }
+        .fuse()
+    );
+    let mut operation = std::pin::pin!(operation.fuse());
+    futures_util::select_biased! {
+        command = command => Err(End::Command(command.ok())),
+        _ = lost => Err(BackendError::Stopped.into()),
         result = operation => Ok(result),
     }
 }
@@ -824,10 +823,11 @@ mod startup_tests {
         ) -> ClientFuture<'a, Result<Acquisition, ClientError>> {
             let delay = self.delay;
             Box::pin(async move {
-                tokio::select! {
-                    biased;
-                    _ = cancellation.cancelled() => Err(ClientError::Cancelled),
-                    _ = tokio::time::sleep(delay) => Ok(Acquisition {
+                let mut cancelled = std::pin::pin!(cancellation.cancelled().fuse());
+                let mut timer = std::pin::pin!(runtime::sleep(delay).fuse());
+                futures_util::select_biased! {
+                    _ = cancelled => Err(ClientError::Cancelled),
+                    _ = timer => Ok(Acquisition {
                         health: Health {
                             version: VERSION.into(),
                             pid: 77,
@@ -867,24 +867,24 @@ mod startup_tests {
         }
     }
 
-    #[tokio::test]
+    #[compio::test]
     async fn present_managed_registration_uses_startup_timeout_while_booting() {
         let factory = Arc::new(DelayedAcquireFactory {
             delay: HEALTH + Duration::from_millis(400),
             ensured: AtomicUsize::new(0),
         });
-        let (publish, mut observe) = mpsc::unbounded_channel();
+        let (publish, observe) = async_channel::unbounded();
         let lifecycle = Lifecycle::start(
             Arc::new(StubBackend),
             factory.clone(),
             || None,
             move |notice, _| {
-                let _ = publish.send(notice);
+                let _ = publish.try_send(notice);
             },
         );
         assert_eq!(lifecycle.connect(Selection::default()).await, Ok(()));
         let ready = loop {
-            match tokio::time::timeout(Duration::from_secs(2), observe.recv())
+            match runtime::timeout(Duration::from_secs(2), observe.recv())
                 .await
                 .unwrap()
                 .unwrap()

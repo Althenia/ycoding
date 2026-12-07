@@ -751,7 +751,7 @@ async fn call(
     scope: Scope,
     request: Value,
 ) -> Result<Value, String> {
-    let result = tokio::time::timeout(
+    let result = compio::time::timeout(
         Duration::from_secs(10),
         client.call(operation, scope, wire::encode(request)),
     )

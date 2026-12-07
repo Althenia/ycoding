@@ -26,7 +26,7 @@ fn id() -> session::Id {
     session::Id::new("ses_one").unwrap()
 }
 
-#[tokio::test]
+#[compio::test]
 async fn builtins_direct_event_driven_execution_and_preserve_git_identity() {
     use ycoding_core::instructions::{Observation, builtins};
     let sources = builtins::load(
@@ -65,7 +65,7 @@ async fn builtins_direct_event_driven_execution_and_preserve_git_identity() {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn overlapping_initial_observations_remain_quiet_until_instructions_change() {
     use ycoding_core::instructions;
     let store = support::store();
@@ -122,7 +122,7 @@ async fn overlapping_initial_observations_remain_quiet_until_instructions_change
     assert!(service.transcript(&ids[2]).unwrap().is_empty());
 }
 
-#[tokio::test]
+#[compio::test]
 async fn disabled_guidance_publishes_removed_and_reenables_by_same_key() {
     use ycoding_core::instructions;
     let store = support::store();
@@ -179,7 +179,7 @@ async fn disabled_guidance_publishes_removed_and_reenables_by_same_key() {
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn hash_only_instruction_events_fold_initial_changed_and_removed_values() {
     let store = support::store();
     let service = Service::new(store.client());
@@ -243,7 +243,7 @@ async fn hash_only_instruction_events_fold_initial_changed_and_removed_values() 
     assert_eq!(window.watermark, Some(2));
 }
 
-#[tokio::test]
+#[compio::test]
 async fn derived_notices_survive_missing_or_stale_cache_without_repair_on_reads() {
     let store = support::store();
     let service = Service::new(store.client());
@@ -292,7 +292,7 @@ async fn derived_notices_survive_missing_or_stale_cache_without_repair_on_reads(
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn backward_windows_keep_notices_with_their_projected_message_span() {
     let store = support::store();
     let service = Service::new(store.client());
@@ -356,7 +356,7 @@ async fn backward_windows_keep_notices_with_their_projected_message_span() {
     assert_ne!(middle.messages, oldest.messages);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn notices_sit_at_their_update_position_in_the_transcript_and_in_backward_windows() {
     let store = support::store();
     let service = Service::new(store.client());
@@ -466,7 +466,7 @@ async fn notices_sit_at_their_update_position_in_the_transcript_and_in_backward_
     assert!(older.before.is_none());
 }
 
-#[tokio::test]
+#[compio::test]
 async fn forked_session_does_not_leak_pre_compaction_parent_instruction_updates_before_checkpoint()
 {
     use ycoding_core::{
@@ -741,7 +741,7 @@ async fn forked_session_does_not_leak_pre_compaction_parent_instruction_updates_
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn forked_session_preserves_copied_skill_origin_metadata() {
     use ycoding_core::session::skill;
     use ycoding_schema::{LosslessString, session_message, stringify_json};

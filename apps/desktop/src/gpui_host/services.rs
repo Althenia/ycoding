@@ -848,7 +848,7 @@ fn provider_registry_panel(
     query: &str,
     selected: Option<&str>,
     custom_open: bool,
-    sender: &UnboundedSender<Action>,
+    sender: &Sender<Action>,
 ) -> Div {
     let mut registry = column()
         .w(gpui::relative(0.33))
@@ -877,7 +877,7 @@ fn provider_registry_panel(
                 CUSTOM_PROVIDER_LABEL.into(),
                 Some(custom_open),
                 Rc::new(move || {
-                    let _ = sender.send(Action::ServiceForm(Form::CustomProviders));
+                    let _ = sender.try_send(Action::ServiceForm(Form::CustomProviders));
                 }),
             )
             .w_full()
@@ -909,7 +909,7 @@ fn provider_layout(registry: Div, detail: Div) -> Div {
 fn provider_row(
     row: &management::ProviderEntry<'_>,
     selected: Option<&str>,
-    sender: &UnboundedSender<Action>,
+    sender: &Sender<Action>,
 ) -> gpui::Stateful<Div> {
     let body = column()
         .child(
@@ -926,7 +926,7 @@ fn provider_row(
         view::safe_text(&format!("{} {id}", row.name)),
         Some(selected == Some(row.id)),
         Rc::new(move || {
-            let _ = sender.send(Action::ServiceForm(Form::Provider(id.clone())));
+            let _ = sender.try_send(Action::ServiceForm(Form::Provider(id.clone())));
         }),
     )
     .w_full()
@@ -942,7 +942,7 @@ mod tests {
         system: ui::SystemView,
         search: String,
         selected: Option<String>,
-        sender: UnboundedSender<Action>,
+        sender: Sender<Action>,
     }
 
     impl Render for ProviderFixture {
@@ -982,7 +982,7 @@ mod tests {
                 ("name".into(), DisplayValue::Text(name.into())),
             ]))
         };
-        let (sender, mut actions) = mpsc::unbounded_channel();
+        let (sender, actions) = async_channel::unbounded();
         let (fixture, cx) = cx.add_window_view(move |_, _| ProviderFixture {
             system: ui::SystemView {
                 source: ui::ModelSource::Directory(None),

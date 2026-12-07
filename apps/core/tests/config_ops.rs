@@ -76,6 +76,14 @@ fn local() -> ycoding_core::ycoding_schema::mcp::ServerConfig {
     ycoding_core::ycoding_schema::mcp::ServerConfig::decode(&parse_json(r#"{"type":"local","command":["fixture","--flag"],"environment":{"FIXTURE_KEY":"synthetic-secret"},"cwd":"./tools","disabled":true,"codemode":false,"timeout":{"startup":42}}"#).unwrap()).unwrap()
 }
 
+fn fixture_provider(catalog: &Catalog) -> &ycoding_core::resources::catalog::ProviderRecord {
+    catalog
+        .providers
+        .iter()
+        .find(|record| record.provider.id == provider::Id("fixture".into()))
+        .expect("fixture provider record")
+}
+
 #[test]
 fn backend_file_selection_follows_both_ts_precedence_lists() {
     for scope in [Scope::Global, Scope::Project] {
@@ -90,6 +98,7 @@ fn backend_file_selection_follows_both_ts_precedence_lists() {
         {
             let fixture = Fixture::new();
             let prefix = if scope == Scope::Global {
+                let _ = fs::remove_file(fixture.options.roots.config.join("ycoding.jsonc"));
                 "config/ycoding"
             } else {
                 "project"
@@ -176,7 +185,7 @@ fn provider_edit_preserves_jsonc_models_comments_formatting_and_false_fields() {
     let catalog = Catalog::from_config(vec![], &config).unwrap();
     let configured = catalog.provider(&provider::Id("fixture".into())).unwrap();
     assert_eq!(configured.package.as_str(), Some(input.package()));
-    let model = &catalog.providers[0].models[0];
+    let model = &fixture_provider(&catalog).models[0];
     assert_eq!(model.name.as_str(), Some("Existing"));
     assert_eq!(model.model_id.as_str(), Some("code-api"));
     assert!(!model.capabilities.tools);
@@ -185,7 +194,7 @@ fn provider_edit_preserves_jsonc_models_comments_formatting_and_false_fields() {
     assert_eq!(fs::read_to_string(path).unwrap(), output);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn mcp_secret_placement_reloads_real_disabled_local_and_remote_definitions() {
     let fixture = Fixture::new();
     let path = fixture.write(
@@ -401,7 +410,7 @@ fn concurrent_writers_preserve_every_named_definition() {
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn ts_endpoint_packages_reload_and_register_native_routes_without_dynamic_loading() {
     let fixture = Fixture::new();
     fixture.write("project/ycoding.jsonc", r#"{
@@ -591,16 +600,13 @@ fn native_aliases_share_configuration_implementation_ownership() {
             .unwrap();
         configuration.reload().unwrap();
         let catalog = Catalog::from_config(vec![], &configuration).unwrap();
+        let record = fixture_provider(&catalog);
         assert_eq!(
-            catalog.providers[0].provider.package.as_str(),
+            record.provider.package.as_str(),
             Some("aisdk:@ai-sdk/openai-compatible")
         );
         assert_eq!(
-            catalog.providers[0].models[0]
-                .package
-                .as_ref()
-                .unwrap()
-                .as_str(),
+            record.models[0].package.as_ref().unwrap().as_str(),
             Some("@ai-sdk/anthropic")
         );
     }
@@ -646,7 +652,7 @@ fn scoped_writes_reload_under_ordered_global_project_and_source_overlays() {
     assert!(written.starts_with("{\n  \"providers\": {\n    \"fixture\": {\n"));
     config.reload().unwrap();
     let catalog = Catalog::from_config(vec![], &config).unwrap();
-    let model = &catalog.providers[0].models[0];
+    let model = &fixture_provider(&catalog).models[0];
     assert_eq!(model.name.as_str(), Some("Source"));
     assert_eq!(
         model.family.as_ref().unwrap().as_str(),

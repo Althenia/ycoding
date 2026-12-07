@@ -36,7 +36,7 @@ fn by_id<'a>(documents: &'a [Document], id: &str) -> &'a Document {
     documents.iter().find(|d| d.id == id).unwrap()
 }
 
-#[tokio::test]
+#[compio::test]
 async fn directory_skills_become_documents_with_fields_hash_and_activation_signal() {
     let base = base("fields");
     let skills = base.join("skills");
@@ -96,7 +96,7 @@ async fn directory_skills_become_documents_with_fields_hash_and_activation_signa
     fs::remove_dir_all(base).unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn scope_follows_location_and_unscoped_sources_are_workspace() {
     let base = base("scope");
     let project = base.join("repo");
@@ -128,7 +128,7 @@ async fn scope_follows_location_and_unscoped_sources_are_workspace() {
     fs::remove_dir_all(base).unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn embedded_skills_hash_their_content_and_carry_no_cue_fields() {
     let base = base("embedded");
     let mut service = Service::new(&base.join("cache"));

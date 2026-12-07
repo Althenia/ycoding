@@ -9,6 +9,7 @@ use super::{
     types::*,
     wire_base, wire_env, wire_fs, wire_http,
 };
+use futures_channel::oneshot;
 use std::{
     collections::HashMap,
     sync::{
@@ -17,8 +18,10 @@ use std::{
     },
     time::Duration,
 };
-use tokio::{sync::oneshot, task::AbortHandle};
-use ycoding_core::ycoding_schema::{JsonValue, LosslessString};
+use ycoding_core::{
+    exec::{self, TaskHandle},
+    ycoding_schema::{JsonValue, LosslessString},
+};
 
 pub const CALL_TIMEOUT: Duration = Duration::from_millis(30_000);
 const METHOD_NAME_UNITS: usize = 256;
@@ -87,7 +90,7 @@ struct Inner {
     send_frame: Option<FrameSink>,
     controller: Arc<Abort>,
     signal: Signal,
-    forwarder: Mutex<Option<AbortHandle>>,
+    forwarder: Mutex<Option<TaskHandle<()>>>,
     state: Mutex<State>,
     ordinary: Sequencer,
     control: Sequencer,
@@ -97,7 +100,7 @@ struct Inner {
 
 impl Drop for Inner {
     fn drop(&mut self) {
-        if let Some(forwarder) = locked(&self.forwarder).take() {
+        if let Some(mut forwarder) = locked(&self.forwarder).take() {
             forwarder.abort();
         }
     }
@@ -152,15 +155,17 @@ fn method_not_supported(id: &RequestId, method: &LosslessString) -> Vec<u8> {
 }
 
 fn spawn_stream_start(stream: Box<dyn HttpBodyStream>) {
-    tokio::spawn(async move {
+    exec::spawn(async move {
         let _ = stream.start().await;
-    });
+    })
+    .detach();
 }
 
 fn spawn_stream_cancel(stream: Box<dyn HttpBodyStream>) {
-    tokio::spawn(async move {
+    exec::spawn(async move {
         let _ = stream.cancel().await;
-    });
+    })
+    .detach();
 }
 
 impl RpcSession {
@@ -173,11 +178,11 @@ impl RpcSession {
                 controller.abort();
             } else {
                 let target = controller.clone();
-                let task = tokio::spawn(async move {
+                let task = exec::spawn(async move {
                     external.aborted().await;
                     target.abort();
                 });
-                forwarder = Some(task.abort_handle());
+                forwarder = Some(task);
             }
         }
         Self {
@@ -255,11 +260,12 @@ impl RpcSession {
         locked(&self.inner.pending).insert(id, sender);
         let sending = send_frame(request_frame(id, &method, params));
         let session = self.clone();
-        tokio::spawn(async move {
+        exec::spawn(async move {
             if sending.await.is_err() {
                 session.take_pending(id);
             }
-        });
+        })
+        .detach();
         let timeout = options.timeout.unwrap_or(CALL_TIMEOUT);
         let cancelled = async {
             match &options.signal {
@@ -267,13 +273,17 @@ impl RpcSession {
                 None => std::future::pending::<()>().await,
             }
         };
-        tokio::select! {
-            settled = &mut receiver => settled.unwrap_or(Err(CallError::Closed)),
-            _ = tokio::time::sleep(timeout) => {
+        use futures_util::FutureExt;
+        let mut recv = std::pin::pin!((&mut receiver).fuse());
+        let mut timer = std::pin::pin!(exec::sleep(timeout).fuse());
+        let mut cancel = std::pin::pin!(cancelled.fuse());
+        futures_util::select! {
+            settled = recv => settled.unwrap_or(Err(CallError::Closed)),
+            _ = timer => {
                 self.take_pending(id);
                 Err(CallError::TimedOut { method })
             }
-            _ = cancelled => {
+            _ = cancel => {
                 self.take_pending(id);
                 Err(CallError::Cancelled { method })
             }
@@ -386,12 +396,12 @@ impl RpcSession {
         for sender in pending {
             let _ = sender.send(Err(CallError::Closed));
         }
-        tokio::join!(self.inner.ordinary.idle(), self.inner.control.idle());
+        futures_util::join!(self.inner.ordinary.idle(), self.inner.control.idle());
         let connection = locked(&self.inner.state).connection.take();
         if let Some(connection) = connection {
             connection.close().await;
         }
-        if let Some(forwarder) = locked(&self.inner.forwarder).take() {
+        if let Some(mut forwarder) = locked(&self.inner.forwarder).take() {
             forwarder.abort();
         }
     }

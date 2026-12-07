@@ -41,7 +41,7 @@ fn state(store: &ycoding_store::Store, session: &str) -> Option<TodoState> {
         .unwrap()
 }
 
-#[tokio::test]
+#[compio::test]
 async fn an_update_replaces_the_list_in_input_order_and_bumps_the_state_revision() {
     let store = support::store();
     let sessions = Service::new(store.client());
@@ -73,7 +73,7 @@ async fn an_update_replaces_the_list_in_input_order_and_bumps_the_state_revision
     assert_eq!(state(&store, "ses_one").unwrap().revision, 2);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn the_state_digest_is_the_sha256_of_the_ordered_rows_as_javascript_serializes_them() {
     let store = support::store();
     let sessions = Service::new(store.client());
@@ -97,7 +97,7 @@ async fn the_state_digest_is_the_sha256_of_the_ordered_rows_as_javascript_serial
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn an_empty_update_clears_the_rows_and_still_records_a_new_revision() {
     let store = support::store();
     let sessions = Service::new(store.client());
@@ -114,7 +114,7 @@ async fn an_empty_update_clears_the_rows_and_still_records_a_new_revision() {
     assert_eq!(cleared.digest.to_utf8().unwrap(), sha256("[]"));
 }
 
-#[tokio::test]
+#[compio::test]
 async fn an_update_leaves_other_sessions_untouched() {
     let store = support::store();
     let sessions = Service::new(store.client());
@@ -133,7 +133,7 @@ async fn an_update_leaves_other_sessions_untouched() {
     assert_eq!(state(&store, "ses_two").unwrap().revision, 1);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn an_update_for_an_unknown_session_fails_without_writing_anything() {
     let store = support::store();
     let sessions = Service::new(store.client());

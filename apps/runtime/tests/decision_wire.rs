@@ -2,8 +2,8 @@ mod support;
 
 use std::time::Duration;
 use support::{wire::*, *};
-use tokio::time::timeout;
 use v5::form_field::Kind as FieldKind;
+use ycoding_core::exec::timeout;
 use ycoding_core::{
     process::guardrails::Input,
     session::review::{FingerprintInput, OpenInput, fingerprint},
@@ -122,7 +122,7 @@ fn review_input(session: &str, request: &str) -> OpenInput {
     }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn live_requests_follow_location_load_order_then_kind_then_creation_order() {
     timeout(Duration::from_secs(60), async {
         insert_session("ses_dl_z", "/loc/dl-z", None).await;
@@ -198,7 +198,7 @@ async fn live_requests_follow_location_load_order_then_kind_then_creation_order(
     .unwrap();
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn a_retired_generation_still_lists_its_live_requests_beside_the_current_one() {
     timeout(Duration::from_secs(60), async {
         insert_session("ses_dl_retired", "/loc/dl-retired", None).await;
@@ -235,7 +235,7 @@ async fn a_retired_generation_still_lists_its_live_requests_beside_the_current_o
     .unwrap();
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn a_cold_session_in_an_unbuildable_location_lists_its_durable_review_and_archived_ones_stay_hidden()
  {
     timeout(Duration::from_secs(60), async {
@@ -351,7 +351,7 @@ fn guardrail_input(session: &str, command: &str) -> Input {
     }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn every_live_kind_carries_its_exact_decide_commands_templates_and_hints() {
     timeout(Duration::from_secs(60), async {
         insert_session("ses_dl_kinds", "/loc/dl-kinds", None).await;
@@ -537,7 +537,7 @@ async fn every_live_kind_carries_its_exact_decide_commands_templates_and_hints()
     .unwrap();
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn session_titles_and_directories_stay_lossless_in_decision_items() {
     timeout(Duration::from_secs(60), async {
         let title =
@@ -573,7 +573,7 @@ async fn session_titles_and_directories_stay_lossless_in_decision_items() {
     .unwrap();
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn durable_reviews_sort_by_item_id_in_utf16_units_not_by_session_or_code_point() {
     timeout(Duration::from_secs(60), async {
         let astral_session = "ses_dl_ux_\u{10000}";
@@ -622,7 +622,7 @@ async fn durable_reviews_sort_by_item_id_in_utf16_units_not_by_session_or_code_p
     .unwrap();
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn a_retired_set_keeps_listing_its_pending_requests_after_its_location_is_evicted() {
     timeout(Duration::from_secs(60), async {
         insert_session("ses_dl_evicted", "/loc/dl-evicted", None).await;
@@ -658,7 +658,7 @@ async fn a_retired_set_keeps_listing_its_pending_requests_after_its_location_is_
     .unwrap();
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn one_item_larger_than_a_mebibyte_is_listed_within_the_bulk_message_ceiling() {
     timeout(Duration::from_secs(60), async {
         insert_session("ses_dl_large", "/loc/dl-large", None).await;

@@ -417,7 +417,7 @@ async fn read(core: &Core, id: &session::Id) -> Result<Vec<Input>, Failure> {
     let mut output = Vec::new();
     let mut after = None;
     loop {
-        tokio::task::yield_now().await;
+        ycoding_core::exec::yield_now().await;
         tracing::debug!(session = %convert::readable(id.as_lossless()), "captured input page read");
         let page = core
             .sessions

@@ -98,7 +98,7 @@ impl Service {
             let name = saved_name.to_owned();
             let version = saved_version.to_owned();
             let digest = saved_digest.to_owned();
-            let result = tokio::task::spawn_blocking(move || {
+            let result = crate::exec::spawn_blocking(move || {
                 verify(&directory, &archive, &name, &version, Some(&digest))
             })
             .await
@@ -144,7 +144,7 @@ impl Service {
         }
         let verified_name = name.clone();
         let verified_version = version.to_owned();
-        tokio::task::spawn_blocking(move || {
+        crate::exec::spawn_blocking(move || {
             distribution(&bytes, &verified_name, &verified_version)
         })
         .await
@@ -168,7 +168,7 @@ impl Service {
         )
         .await?;
         let version = version.to_owned();
-        let descriptor = tokio::task::spawn_blocking(move || {
+        let descriptor = crate::exec::spawn_blocking(move || {
             verify(&directory, &archive, &name, &version, None)
         })
         .await
@@ -209,8 +209,8 @@ impl Service {
     }
 }
 
-type PackageLocks = Mutex<BTreeMap<PathBuf, Weak<tokio::sync::Mutex<()>>>>;
-fn package_lock(path: &Path) -> Result<Arc<tokio::sync::Mutex<()>>, Error> {
+type PackageLocks = Mutex<BTreeMap<PathBuf, Weak<maitake_sync::Mutex<()>>>>;
+fn package_lock(path: &Path) -> Result<Arc<maitake_sync::Mutex<()>>, Error> {
     static LOCKS: OnceLock<PackageLocks> = OnceLock::new();
     let mut locks = LOCKS
         .get_or_init(Default::default)
@@ -220,7 +220,7 @@ fn package_lock(path: &Path) -> Result<Arc<tokio::sync::Mutex<()>>, Error> {
     if let Some(lock) = locks.get(path).and_then(Weak::upgrade) {
         return Ok(lock);
     }
-    let lock = Arc::new(tokio::sync::Mutex::new(()));
+    let lock = Arc::new(maitake_sync::Mutex::new(()));
     locks.insert(path.into(), Arc::downgrade(&lock));
     Ok(lock)
 }
@@ -664,13 +664,13 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[compio::test]
     async fn installs_scoped_fixture_with_dependencies_no_scripts_and_reuses_verified_cache() {
         let fixture = Fixture::new(
             r#"{"./tui":{"browser":"./missing.js","import":"./tui.js","default":"./missing.js"}}"#,
         );
         let service = fixture.service(true);
-        let (first, concurrent) = tokio::join!(
+        let (first, concurrent) = futures_util::join!(
             service.resolve("@fixture/presentation@^1.0.0"),
             service.resolve("@fixture/presentation@^1.0.0")
         );
@@ -721,7 +721,7 @@ mod tests {
         );
     }
 
-    #[tokio::test]
+    #[compio::test]
     async fn rejects_untrusted_packages_bad_selectors_missing_entrypoints_and_archive_integrity() {
         let fixture = Fixture::new(r#"{"./tui":"./absent.js"}"#);
         let denied = fixture.service(false);

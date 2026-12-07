@@ -75,16 +75,16 @@ fn write_phase(dir: &Path, name: &str) {
 
 async fn wait_phase(dir: &Path, name: &str) {
     let path = dir.join(name);
-    tokio::time::timeout(PHASE_WAIT, async {
+    ycoding_core::exec::timeout(PHASE_WAIT, async {
         while !path.exists() {
-            tokio::time::sleep(Duration::from_millis(50)).await;
+            ycoding_core::exec::sleep(Duration::from_millis(50)).await;
         }
     })
     .await
     .unwrap_or_else(|_| panic!("host phase {name} not reached"));
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[compio::test]
 #[ignore = "requires the binary-flow --group=quota workerd fixture via YCODING_TEST_QUOTA_* environment"]
 async fn quota_connector_delivers_through_workerd() {
     let origin = required("YCODING_TEST_QUOTA_RELAY_ORIGIN");
@@ -117,7 +117,7 @@ async fn quota_connector_delivers_through_workerd() {
         Arc::new(dispatcher),
     )
     .unwrap();
-    tokio::time::timeout(
+    ycoding_core::exec::timeout(
         WAIT,
         control
             .observe()

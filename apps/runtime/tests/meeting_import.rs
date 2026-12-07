@@ -139,9 +139,9 @@ impl Fixture {
     }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn beta_first_start_opens_an_empty_native_store_and_ignores_the_ts_meeting_store() {
-    tokio::time::timeout(Duration::from_secs(60), async {
+    ycoding_core::exec::timeout(Duration::from_secs(60), async {
         for wal in [false, true] {
             let fixture = Fixture::new();
             fixture.materialize(wal);
@@ -172,7 +172,7 @@ async fn beta_first_start_opens_an_empty_native_store_and_ignores_the_ts_meeting
     .expect("beta Meeting startup exceeded 60 seconds");
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn a_stable_source_created_after_first_start_is_never_imported() {
     let fixture = Fixture::new();
     fixture.finish(fixture.start().await);
@@ -186,7 +186,7 @@ async fn a_stable_source_created_after_first_start_is_never_imported() {
     fixture.no_import_files();
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn beta_writes_survive_restart_and_stable_history_stays_unimported() {
     let fixture = Fixture::new();
     fixture.materialize(false);
@@ -212,7 +212,7 @@ async fn beta_writes_survive_restart_and_stable_history_stays_unimported() {
     fixture.no_import_files();
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn a_corrupt_stable_source_is_ignored() {
     let fixture = Fixture::new();
     std::fs::create_dir_all(&fixture.stable).unwrap();
@@ -227,7 +227,7 @@ async fn a_corrupt_stable_source_is_ignored() {
     fixture.no_import_files();
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn an_existing_import_marker_is_ignored_and_left_unchanged() {
     for marker in [
         "{}",
@@ -247,7 +247,7 @@ async fn an_existing_import_marker_is_ignored_and_left_unchanged() {
     }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn an_existing_unmarked_native_store_is_opened_without_importing() {
     let fixture = Fixture::new();
     fixture.materialize(false);

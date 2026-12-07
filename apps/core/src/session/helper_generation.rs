@@ -1,3 +1,4 @@
+use crate::exec::TaskHandle;
 use crate::{
     event_feed::{Feed, Payload, Scope as FeedScope},
     process::guardrails::is_whitespace,
@@ -13,6 +14,7 @@ use crate::{
         policy::{Effect, helper::Role, permissions::Permissions},
     },
 };
+use maitake_sync::WaitQueue;
 use std::{
     collections::BTreeMap,
     future::Future,
@@ -22,7 +24,6 @@ use std::{
         atomic::{AtomicU64, Ordering},
     },
 };
-use tokio::{sync::Notify, task::JoinHandle};
 use ycoding_schema::{JsonValue, LosslessString, ObjectEncoder, location, session};
 
 pub const RECENT_USER_UNITS: usize = 2_000;
@@ -80,7 +81,7 @@ pub struct Ticket {
     session: session::Id,
     serial: u64,
     pub cancellation: Cancellation,
-    watcher: JoinHandle<()>,
+    watcher: TaskHandle<()>,
 }
 
 impl Active {
@@ -133,19 +134,19 @@ fn watch(
     session: &session::Id,
     cancelling_events: &'static [&'static str],
     cancellation: Cancellation,
-) -> JoinHandle<()> {
-    let wake = Arc::new(Notify::new());
+) -> TaskHandle<()> {
+    let wake = Arc::new(WaitQueue::new());
     let signal = wake.clone();
     let subscriber = feed.subscribe(FeedScope::Session(session.clone()), None, move || {
-        signal.notify_one()
+        signal.wake()
     });
-    tokio::spawn(async move {
+    crate::exec::spawn(async move {
         let Ok(subscriber) = subscriber else {
             cancellation.cancel();
             return;
         };
         loop {
-            wake.notified().await;
+            let _ = wake.wait().await;
             loop {
                 match subscriber.next() {
                     Err(_) => return cancellation.cancel(),

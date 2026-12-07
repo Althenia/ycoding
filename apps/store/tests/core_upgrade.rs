@@ -62,6 +62,9 @@ const ADDED_SINCE_USAGE: &[&str] = &[
     "consumer_cursor",
     "workspace_view",
     "workspace_view_source",
+    "external_invocation",
+    "session_admission_receipt",
+    "session_attachment_retirement",
 ];
 
 static NEXT: AtomicU64 = AtomicU64::new(0);
@@ -460,6 +463,89 @@ fn create(path: &Path, catalog: Catalog) {
     strip_origin(path);
 }
 
+fn strip_legacy_task(path: &Path) {
+    fn str_len(bytes: &[u8], offset: usize) -> usize {
+        let count = i64::from_be_bytes(bytes[offset..offset + 8].try_into().unwrap()) as usize;
+        8 + count * 2
+    }
+    fn skip_json(bytes: &[u8], offset: &mut usize) {
+        let tag = bytes[*offset];
+        *offset += 1;
+        match tag {
+            0..=2 => {}
+            3 => *offset += 8,
+            4 => *offset += str_len(bytes, *offset),
+            5 => {
+                let count =
+                    i64::from_be_bytes(bytes[*offset..*offset + 8].try_into().unwrap()) as usize;
+                *offset += 8;
+                for _ in 0..count {
+                    skip_json(bytes, offset);
+                }
+            }
+            6 => {
+                let count =
+                    i64::from_be_bytes(bytes[*offset..*offset + 8].try_into().unwrap()) as usize;
+                *offset += 8;
+                for _ in 0..count {
+                    *offset += str_len(bytes, *offset);
+                    skip_json(bytes, offset);
+                }
+            }
+            other => panic!("unexpected json tag {other}"),
+        }
+    }
+    let database = redb::Database::open(path).unwrap();
+    let write = database.begin_write().unwrap();
+    {
+        let mut table = write
+            .open_table(TableDefinition::<&[u8], &[u8]>::new("session_task"))
+            .unwrap();
+        let rows = table
+            .iter()
+            .unwrap()
+            .map(|entry| {
+                let (key, value) = entry.unwrap();
+                (key.value().to_vec(), value.value().to_vec())
+            })
+            .collect::<Vec<_>>();
+        for (key, encoded) in rows {
+            let mut offset = 1;
+            offset += str_len(&encoded, offset);
+            offset += str_len(&encoded, offset);
+            let mut legacy = Vec::with_capacity(encoded.len());
+            legacy.extend_from_slice(&encoded[..offset]);
+            assert_eq!(encoded[offset], 1);
+            offset += 1;
+            let msg_len = str_len(&encoded, offset);
+            legacy.extend_from_slice(&encoded[offset..offset + msg_len]);
+            offset += msg_len;
+            assert_eq!(encoded[offset], 1);
+            offset += 1;
+            let call_len = str_len(&encoded, offset);
+            legacy.extend_from_slice(&encoded[offset..offset + call_len]);
+            offset += call_len;
+            if encoded[offset] == 1 {
+                offset += 1;
+                skip_json(&encoded, &mut offset);
+            } else {
+                assert_eq!(encoded[offset], 0);
+                offset += 1;
+            }
+            if encoded[offset] == 1 {
+                offset += 1;
+                offset += str_len(&encoded, offset);
+            } else {
+                assert_eq!(encoded[offset], 0);
+                offset += 1;
+            }
+            legacy.extend_from_slice(&encoded[offset..]);
+            table.insert(key.as_slice(), legacy.as_slice()).unwrap();
+        }
+    }
+    write.commit().unwrap();
+}
+
 fn strip_origin(path: &Path) {
     let database = redb::Database::open(path).unwrap();
     let write = database.begin_write().unwrap();
@@ -483,13 +569,15 @@ fn strip_origin(path: &Path) {
         }
     }
     write.commit().unwrap();
+    drop(database);
+    strip_legacy_task(path);
 }
 
 #[test]
 fn the_current_catalog_registers_new_usage_tables_only_in_core() {
     let current = target();
     assert_eq!(current.version, 6);
-    assert_eq!(current.tables().len(), 57);
+    assert_eq!(current.tables().len(), 60);
     let predecessor = without(&[]);
     assert_eq!(predecessor.tables().len(), 58);
     assert_eq!(
@@ -633,6 +721,16 @@ fn usage_catalog_evolution_preserves_legacy_rows_indexes_history_and_absent_outc
                 .map(|(key, value)| (key.clone(), [value.as_slice(), &[0], BOUND].concat()))
                 .collect::<Vec<_>>();
             assert_eq!(after.get(name), Some(&current), "{name}");
+        } else if name == "session_task" {
+            let expected = task();
+            assert_eq!(
+                after.get(name),
+                Some(&vec![(
+                    session::TaskTable::primary_key(&expected),
+                    session::TaskTable::encode(&expected).unwrap(),
+                )]),
+                "{name}"
+            );
         } else if name != "storage_metadata" {
             assert_eq!(after.get(name), Some(rows), "{name}");
         }
@@ -719,6 +817,18 @@ fn assert_preserved_except(before: &Dump, after: &Dump, rewritten: &[&str]) {
             }
             continue;
         }
+        if name == "session_task" {
+            let expected = task();
+            assert_eq!(
+                &after[name],
+                &vec![(
+                    session::TaskTable::primary_key(&expected),
+                    session::TaskTable::encode(&expected).unwrap(),
+                )],
+                "{name}"
+            );
+            continue;
+        }
         if rewritten.contains(&name.as_str()) || name == "session" {
             let appended: &[u8] = if (rewritten.contains(&name.as_str()) && name == "session")
                 || name == "session_provider_request"
@@ -770,6 +880,9 @@ fn v5_usage_fact_backfill_resumes_without_changing_exact_request_totals() {
                         "consumer_cursor",
                         "workspace_view",
                         "workspace_view_source",
+                        "external_invocation",
+                        "session_admission_receipt",
+                        "session_attachment_retirement",
                     ]
                     .contains(&table.name)
                 })
@@ -2119,7 +2232,7 @@ fn all_predecessors_are_recognized_from_the_live_declarations() {
         .map(|table| table.name)
         .collect::<Vec<_>>();
     names.sort();
-    assert_eq!(names.len(), 57);
+    assert_eq!(names.len(), 60);
     assert_eq!(before_mcp_events().tables().len(), 56);
     assert_eq!(before_incidents().tables().len(), 54);
     assert_eq!(before_analytics().tables().len(), 53);

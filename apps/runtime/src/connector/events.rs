@@ -19,7 +19,7 @@ pub(super) struct Interests {
     pub(super) associations: BTreeMap<String, (String, v5::Scope)>,
     ready: BTreeSet<String>,
     observer: Option<Subscriber>,
-    wake: Arc<tokio::sync::Notify>,
+    wake: Arc<maitake_sync::WaitQueue>,
     pending: BTreeMap<String, VecDeque<Arc<Item>>>,
     pending_count: usize,
 }
@@ -35,7 +35,7 @@ struct Log {
 }
 
 impl Interests {
-    pub(super) fn new(environment: Arc<Environment>, wake: Arc<tokio::sync::Notify>) -> Self {
+    pub(super) fn new(environment: Arc<Environment>, wake: Arc<maitake_sync::WaitQueue>) -> Self {
         Self {
             pending_logs: BTreeMap::new(),
             logs: BTreeMap::new(),
@@ -179,7 +179,7 @@ impl Driver {
                         .as_ref()
                         .ok_or(Error::Setup)?
                         .events
-                        .subscribe_with_watermark(Scope::Global, None, move || wake.notify_one())
+                        .subscribe_with_watermark(Scope::Global, None, move || wake.wake())
                         .map(|(subscriber, _)| subscriber)
                         .map_err(|_| Error::Transport)?,
                 );
@@ -271,9 +271,7 @@ impl Driver {
                             .as_ref()
                             .ok_or(Error::Setup)?
                             .events
-                            .subscribe_with_watermark(Scope::Global, None, move || {
-                                wake.notify_one()
-                            })
+                            .subscribe_with_watermark(Scope::Global, None, move || wake.wake())
                             .map(|(subscriber, _)| subscriber)
                             .map_err(|_| Error::Transport)?,
                     );
@@ -821,7 +819,7 @@ mod tests {
         );
         let enrolled =
             crate::connector::Enrolled::new("https://example.test", "device".into()).unwrap();
-        let (track_stop, _) = tokio::sync::watch::channel(false);
+        let (track_stop, _) = see::sync::channel(false);
         let mut driver = Driver {
             machine,
             peer: credential.authenticate(&enrolled, 0).unwrap(),
@@ -832,7 +830,7 @@ mod tests {
             active_transfers: BTreeSet::new(),
             next_transfer: 1,
             established: true,
-            events: Interests::new(environment, Arc::new(tokio::sync::Notify::new())),
+            events: Interests::new(environment, Arc::new(maitake_sync::WaitQueue::new())),
             notifications: super::super::notifications::Notifications::new(),
             track_stop,
             bound_tracks: BTreeMap::new(),

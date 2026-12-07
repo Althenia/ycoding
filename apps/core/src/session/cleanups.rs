@@ -5,6 +5,7 @@ use super::{
     runner::{Clock, WallClock},
 };
 use crate::resources::{config::Roots, tool_output_store};
+use futures_util::FutureExt;
 use std::{
     io,
     sync::{
@@ -33,7 +34,7 @@ pub enum Error {
     Store(ycoding_store::Error),
     Analytics(analytics::Error),
     Io(io::Error),
-    Worker(tokio::task::JoinError),
+    Worker(crate::exec::TaskError),
     AlreadyStarted,
 }
 impl std::fmt::Display for Error {
@@ -109,7 +110,7 @@ impl Cleanups {
                 if removed < CLEANUP_ROWS {
                     break;
                 }
-                tokio::task::yield_now().await;
+                crate::exec::yield_now().await;
             }
         }
         if deleted > 0 {
@@ -132,14 +133,14 @@ impl Cleanups {
                 if removed < model_incident::CLEANUP_ROWS {
                     break;
                 }
-                tokio::task::yield_now().await;
+                crate::exec::yield_now().await;
             }
         }
         Ok(deleted)
     }
     async fn purge_pending(&self) -> Result<(), Error> {
         let client = self.client.clone();
-        tokio::task::spawn_blocking(move || {
+        crate::exec::spawn_blocking(move || {
             let pending = client
                 .snapshot()?
                 .get::<analytics::DeliveryTable>(&[])?
@@ -172,7 +173,7 @@ impl Cleanups {
         let client = self.client.clone();
         let now = self.clock.now();
         let started = std::time::Instant::now();
-        let status = tokio::task::spawn_blocking(move || client.prepare_pruning(now, free_bytes))
+        let status = crate::exec::spawn_blocking(move || client.prepare_pruning(now, free_bytes))
             .await
             .map_err(Error::Worker)??;
         tracing::info!(
@@ -244,9 +245,9 @@ impl Cleanups {
                         break;
                     }
                     cursor = next;
-                    tokio::task::yield_now().await;
+                    crate::exec::yield_now().await;
                 }
-                tokio::task::yield_now().await;
+                crate::exec::yield_now().await;
             }
             if sessions.len() < CLEANUP_BATCH {
                 return Ok(deleted);
@@ -314,8 +315,8 @@ pub struct Sweep {
 
 pub struct Maintenance {
     startup: Sweep,
-    stop: tokio::sync::watch::Sender<bool>,
-    worker: Option<tokio::task::JoinHandle<Result<(), Error>>>,
+    stop: see::sync::Sender<bool>,
+    worker: Option<crate::exec::TaskHandle<Result<(), Error>>>,
 }
 struct Lease;
 impl Drop for Lease {
@@ -329,15 +330,15 @@ impl Maintenance {
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
             .map_err(|_| Error::AlreadyStarted)?;
         let lease = Lease;
-        let (stop, stopped) = tokio::sync::watch::channel(false);
-        let (ready, startup) = tokio::sync::oneshot::channel();
-        let worker = tokio::spawn(async move {
+        let (stop, stopped) = see::sync::channel(false);
+        let (ready, startup) = futures_channel::oneshot::channel();
+        let worker = crate::exec::spawn(async move {
             let _lease = lease;
             let sweep = cleanups.sweep().await;
             if ready.send(sweep).is_err() {
                 return Ok(());
             }
-            let mut tasks = tokio::task::JoinSet::new();
+            let mut tasks = crate::exec::JoinSet::new();
             for kind in [
                 Kind::ContextExclusions,
                 Kind::FileChanges,
@@ -347,16 +348,15 @@ impl Maintenance {
                 Kind::ToolOutputs,
             ] {
                 let cleanups = cleanups.clone();
-                let mut stopped = stopped.clone();
+                let stopped = stopped.clone();
                 tasks.spawn(async move {
                     loop {
                         if *stopped.borrow() || stopped.has_changed().is_err() {
                             return;
                         }
-                        tokio::select! {
-                            biased;
-                            _ = stopped.changed() => return,
-                            () = cleanups.clock.sleep(INTERVAL_MS) => {}
+                        futures_util::select_biased! {
+                            _ = stopped.changed().fuse() => return,
+                            () = cleanups.clock.sleep(INTERVAL_MS).fuse() => {},
                         }
                         if *stopped.borrow() {
                             return;
@@ -396,7 +396,7 @@ impl Maintenance {
         &self.startup
     }
     pub async fn close(&mut self) -> Result<(), Error> {
-        self.stop.send_replace(true);
+        let _ = self.stop.send_replace(true);
         if let Some(worker) = self.worker.as_mut() {
             let result = worker.await.map_err(Error::Worker);
             self.worker.take();
@@ -407,6 +407,6 @@ impl Maintenance {
 }
 impl Drop for Maintenance {
     fn drop(&mut self) {
-        self.stop.send_replace(true);
+        let _ = self.stop.send_replace(true);
     }
 }

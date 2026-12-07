@@ -37,7 +37,7 @@ const SECRET: &str = "whsec_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
 #[derive(Default)]
 struct Callback {
     state: Mutex<CallbackState>,
-    delivered: tokio::sync::Notify,
+    delivered: maitake_sync::WaitQueue,
 }
 
 #[derive(Default)]
@@ -72,11 +72,12 @@ impl Callback {
 
     async fn wait(&self, url: &str, count: usize) {
         loop {
-            let delivered = self.delivered.notified();
+            let mut delivered = std::pin::pin!(self.delivered.wait());
+            let _ = delivered.as_mut().subscribe();
             if self.count(url, false) >= count {
                 return;
             }
-            delivered.await;
+            let _ = delivered.await;
         }
     }
 }
@@ -135,7 +136,7 @@ impl Transport for Callback {
             );
             *state.deliveries.entry(request.url).or_default() += 1;
             drop(state);
-            self.delivered.notify_waiters();
+            self.delivered.wake_all();
             Ok(HttpResponse {
                 status: 204,
                 body: String::new(),
@@ -264,7 +265,7 @@ async fn serve(fixture: &Fixture, runtime: Arc<direct_mcp::Runtime>) -> Served {
     let sessions = Sessions::new(Arc::new(clock), 0, diagnostics.clone());
     let mut carrier = Harness::standard();
     let channel = carrier.open(STREAM).await;
-    let service = tokio::spawn((serving.serve)(Opened {
+    let service = ycoding_core::exec::spawn((serving.serve)(Opened {
         channel,
         configuration,
         sessions: sessions.clone(),

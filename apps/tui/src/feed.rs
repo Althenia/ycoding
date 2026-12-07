@@ -1,4 +1,5 @@
 use crate::wire;
+use compio::time::{sleep, timeout};
 use std::{
     collections::{BTreeMap, BTreeSet},
     future::Future,
@@ -7,7 +8,6 @@ use std::{
     task::Poll,
     time::Duration,
 };
-use tokio::time::{Sleep, sleep, timeout};
 use ycoding_client::{Client, Domain, Error, Subscription};
 
 const INITIAL_RESUBSCRIBE_BACKOFF: Duration = Duration::from_millis(100);
@@ -34,8 +34,7 @@ enum SubscribeError {
     Client(Error),
 }
 
-type PendingSubscription =
-    Pin<Box<dyn Future<Output = Result<Subscription, SubscribeError>> + Send>>;
+type PendingSubscription = Pin<Box<dyn Future<Output = Result<Subscription, SubscribeError>>>>;
 type PollTask<'a> = Pin<Box<dyn Future<Output = PollOutcome> + 'a>>;
 
 pub(crate) struct EventFeed {
@@ -51,7 +50,7 @@ enum State {
         consecutive_resyncs: u32,
     },
     Backoff {
-        sleep: Pin<Box<Sleep>>,
+        sleep: Pin<Box<dyn Future<Output = ()>>>,
         attempt: u32,
     },
     Subscribing {
@@ -432,6 +431,12 @@ async fn subscribe_session(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use compio::{
+        BufResult,
+        io::{AsyncReadExt as _, AsyncWriteExt as _},
+        net::TcpListener,
+    };
+    use futures_util::{FutureExt as _, select};
     use prost::{Message as _, Name as _};
     use serde_json::{Value, json};
     use std::{
@@ -440,10 +445,6 @@ mod tests {
             atomic::{AtomicUsize, Ordering},
         },
         time::Duration,
-    };
-    use tokio::{
-        io::{AsyncReadExt as _, AsyncWriteExt as _},
-        net::TcpListener,
     };
     use ycoding_client::Endpoint;
     use ycoding_moq::{Carrier, Incoming, Listener, Mapping, Options, PublishDoneCode};
@@ -647,13 +648,13 @@ mod tests {
             .to_string();
             let served = Arc::new(AtomicUsize::new(0));
             let count = served.clone();
-            tokio::spawn(async move {
+            compio::runtime::spawn(async move {
                 loop {
                     let (mut socket, _) = health.accept().await.unwrap();
                     let mut request = Vec::new();
                     while !request.ends_with(b"\r\n\r\n") {
-                        let mut byte = [0];
-                        socket.read_exact(&mut byte).await.unwrap();
+                        let BufResult(res, byte) = socket.read_exact([0u8; 1]).await;
+                        res.unwrap();
                         request.push(byte[0]);
                     }
                     assert!(request.starts_with(b"GET /api/health HTTP/1.1\r\n"));
@@ -662,9 +663,10 @@ mod tests {
                         "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{document}",
                         document.len()
                     );
-                    socket.write_all(response.as_bytes()).await.unwrap();
+                    socket.write_all(response).await.0.unwrap();
                 }
-            });
+            })
+            .detach();
             Self {
                 listener,
                 origin,
@@ -683,7 +685,7 @@ mod tests {
 
         async fn connect(&mut self) -> (Client, Runtime) {
             let options = self.options;
-            let (client, runtime) = tokio::join!(
+            let (client, runtime) = futures_util::join!(
                 timeout(
                     GUARD,
                     Client::connect(Endpoint::explicit(&self.origin, None).unwrap())
@@ -730,7 +732,7 @@ mod tests {
 
         async fn subscribe_legacy(&mut self, id: &str) -> (Client, Runtime, EventFeed) {
             let (client, mut runtime) = self.connect().await;
-            let (feed, ()) = tokio::join!(EventFeed::open(&client), runtime.accept(id));
+            let (feed, ()) = futures_util::join!(EventFeed::open(&client), runtime.accept(id));
             let mut feed = feed.unwrap();
             assert_eq!(index_event_type(next(&mut feed).await), "server.connected");
             (client, runtime, feed)
@@ -747,11 +749,11 @@ mod tests {
     }
 
     async fn resubscription(feed: &mut EventFeed, runtime: &mut Runtime, id: &str) -> Feed {
-        let serve = runtime.accept(id);
-        tokio::pin!(serve);
-        tokio::select! {
-            outcome = feed.next() => outcome,
-            () = &mut serve => next(feed).await,
+        let serve = runtime.accept(id).fuse();
+        let mut serve = std::pin::pin!(serve);
+        select! {
+            outcome = feed.next().fuse() => outcome,
+            () = serve => next(feed).await,
         }
     }
 
@@ -875,13 +877,13 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[compio::test]
     async fn tracks_session_publish_done_resubscribes_only_that_track_while_index_and_sibling_deliver()
      {
         let mut fixture = Fixture::bind().await;
         let (client, mut runtime) = fixture.connect().await;
         assert!(client.supports_tracks());
-        let mut requests = runtime.socket().take_track_requests().unwrap();
+        let requests = runtime.socket().take_track_requests().unwrap();
 
         let mut feed = EventFeed::open(&client).await.unwrap();
         let index_req = timeout(GUARD, requests.recv()).await.unwrap().unwrap();
@@ -891,7 +893,7 @@ mod tests {
         feed.set_sessions(BTreeSet::from(["ses_a".into(), "ses_b".into()]));
 
         let mut session_pubs = BTreeMap::new();
-        let (first_feed, ()) = tokio::join!(next(&mut feed), async {
+        let (first_feed, ()) = futures_util::join!(next(&mut feed), async {
             while session_pubs.len() < 2 {
                 let req = timeout(GUARD, requests.recv()).await.unwrap().unwrap();
                 let name = req.track().to_owned();
@@ -917,7 +919,7 @@ mod tests {
 
         ses_a_pub.end(PublishDoneCode::InternalError, "encode failed");
 
-        let (outcome, retry_pub) = tokio::join!(next(&mut feed), async {
+        let (outcome, retry_pub) = futures_util::join!(next(&mut feed), async {
             let req = timeout(GUARD, requests.recv()).await.unwrap().unwrap();
             assert_eq!(req.track(), "session/ses_a/live");
             req.accept(1)
@@ -956,7 +958,7 @@ mod tests {
         assert_eq!(wire::decode(event).unwrap()["id"], "evt-a-after");
 
         index_pub.end(PublishDoneCode::TooFarBehind, "slow index");
-        let (index_outcome, index_retry) = tokio::join!(next(&mut feed), async {
+        let (index_outcome, index_retry) = futures_util::join!(next(&mut feed), async {
             let req = timeout(GUARD, requests.recv()).await.unwrap().unwrap();
             assert_eq!(req.track(), "index");
             req.accept(1)
@@ -981,11 +983,11 @@ mod tests {
         assert_eq!(fixture.health.load(Ordering::SeqCst), 1);
     }
 
-    #[tokio::test]
+    #[compio::test]
     async fn set_sessions_subscribes_new_sessions_and_drops_removed_sessions() {
         let mut fixture = Fixture::bind().await;
         let (client, mut runtime) = fixture.connect().await;
-        let mut requests = runtime.socket().take_track_requests().unwrap();
+        let requests = runtime.socket().take_track_requests().unwrap();
 
         let mut feed = EventFeed::open(&client).await.unwrap();
         let index_req = timeout(GUARD, requests.recv()).await.unwrap().unwrap();
@@ -993,7 +995,7 @@ mod tests {
         let _index_pub = index_req.accept(1);
 
         feed.set_sessions(BTreeSet::from(["ses_a".into()]));
-        let (first, ses_a_pub) = tokio::join!(next(&mut feed), async {
+        let (first, ses_a_pub) = futures_util::join!(next(&mut feed), async {
             let req = timeout(GUARD, requests.recv()).await.unwrap().unwrap();
             assert_eq!(req.track(), "session/ses_a/live");
             let publisher = req.accept(1);
@@ -1011,7 +1013,7 @@ mod tests {
         feed.set_sessions(BTreeSet::from(["ses_b".into()]));
         timeout(GUARD, ses_a_pub.closed()).await.unwrap();
 
-        let (second, ses_b_pub) = tokio::join!(next(&mut feed), async {
+        let (second, ses_b_pub) = futures_util::join!(next(&mut feed), async {
             let req = timeout(GUARD, requests.recv()).await.unwrap().unwrap();
             assert_eq!(req.track(), "session/ses_b/live");
             let publisher = req.accept(1);
@@ -1034,11 +1036,11 @@ mod tests {
         timeout(GUARD, ses_b_pub.closed()).await.unwrap();
     }
 
-    #[tokio::test]
+    #[compio::test]
     async fn source_epoch_mismatch_on_track_is_reported_as_lost() {
         let mut fixture = Fixture::bind().await;
         let (client, mut runtime) = fixture.connect().await;
-        let mut requests = runtime.socket().take_track_requests().unwrap();
+        let requests = runtime.socket().take_track_requests().unwrap();
 
         let mut feed = EventFeed::open(&client).await.unwrap();
         let index_req = timeout(GUARD, requests.recv()).await.unwrap().unwrap();
@@ -1057,14 +1059,14 @@ mod tests {
         ));
     }
 
-    #[tokio::test]
+    #[compio::test]
     async fn legacy_fallback_uses_global_and_session_subscriptions() {
         let mut fixture = Fixture::bind_legacy().await;
         let (client, mut runtime, mut feed) = fixture.subscribe_legacy("sub-global").await;
         assert!(!client.supports_tracks());
 
         feed.set_sessions(BTreeSet::from(["ses_legacy".into()]));
-        let (connected, ()) = tokio::join!(next(&mut feed), async {
+        let (connected, ()) = futures_util::join!(next(&mut feed), async {
             runtime
                 .accept_scope("sub-session", session_scope("ses_legacy"))
                 .await;
@@ -1088,7 +1090,7 @@ mod tests {
         assert_eq!(wire::decode(event).unwrap()["id"], "evt-session");
     }
 
-    #[tokio::test]
+    #[compio::test]
     async fn runtime_stream_end_resubscribes_once_on_the_same_connection() {
         let (mut feed, mut runtime) = open_legacy().await;
         runtime.publish("sub-1", "evt-before").await;
@@ -1107,7 +1109,7 @@ mod tests {
         assert_eq!(index_event_id(next(&mut feed).await), "evt-later");
     }
 
-    #[tokio::test]
+    #[compio::test]
     async fn stalled_consumer_overflow_resubscribes_without_reconnecting() {
         let (mut feed, mut runtime) = open_legacy().await;
         for sequence in 0..=limits::EVENT_BATCH_COUNT {
@@ -1124,7 +1126,7 @@ mod tests {
         assert_eq!(index_event_id(next(&mut feed).await), "evt-after");
     }
 
-    #[tokio::test]
+    #[compio::test]
     async fn persistent_runtime_overflow_settles_on_the_first_connection() {
         const OVERFLOWS: usize = 5;
         let mut fixture = Fixture::bind_legacy().await;
@@ -1169,7 +1171,7 @@ mod tests {
         );
     }
 
-    #[tokio::test]
+    #[compio::test]
     async fn closed_transport_is_reported_as_lost() {
         let (mut feed, mut runtime) = open_legacy().await;
         runtime
@@ -1184,11 +1186,11 @@ mod tests {
         ));
     }
 
-    #[tokio::test]
+    #[compio::test]
     async fn terminal_and_rejected_session_tracks_stop_resubscribing_and_keep_siblings_live() {
         let mut fixture = Fixture::bind().await;
         let (client, mut runtime) = fixture.connect().await;
-        let mut requests = runtime.socket().take_track_requests().unwrap();
+        let requests = runtime.socket().take_track_requests().unwrap();
 
         let mut feed = EventFeed::open(&client).await.unwrap();
         let index_req = timeout(GUARD, requests.recv()).await.unwrap().unwrap();
@@ -1203,7 +1205,7 @@ mod tests {
         feed.set_sessions(desired.clone());
 
         let mut pubs = BTreeMap::new();
-        let (ended_outcome, ()) = tokio::join!(next(&mut feed), async {
+        let (ended_outcome, ()) = futures_util::join!(next(&mut feed), async {
             while pubs.len() < 3 {
                 let req = timeout(GUARD, requests.recv()).await.unwrap().unwrap();
                 match req.track() {
@@ -1272,18 +1274,18 @@ mod tests {
         assert_eq!(fixture.health.load(Ordering::SeqCst), 1);
     }
 
-    #[tokio::test]
+    #[compio::test]
     async fn repeated_transient_session_resyncs_back_off_while_index_delivers() {
         let mut fixture = Fixture::bind().await;
         let (client, mut runtime) = fixture.connect().await;
-        let mut requests = runtime.socket().take_track_requests().unwrap();
+        let requests = runtime.socket().take_track_requests().unwrap();
 
         let mut feed = EventFeed::open(&client).await.unwrap();
         let index_req = timeout(GUARD, requests.recv()).await.unwrap().unwrap();
         let index_pub = index_req.accept(1);
 
         feed.set_sessions(BTreeSet::from(["ses_flaky".into()]));
-        let (first_resync, second_pub) = tokio::join!(next(&mut feed), async {
+        let (first_resync, second_pub) = futures_util::join!(next(&mut feed), async {
             let req = timeout(GUARD, requests.recv()).await.unwrap().unwrap();
             assert_eq!(req.track(), "session/ses_flaky/live");
             let first_pub = req.accept(1);
@@ -1297,7 +1299,7 @@ mod tests {
             Feed::SessionResubscribed(ref id) if id == "ses_flaky"
         ));
 
-        let started = tokio::time::Instant::now();
+        let started = std::time::Instant::now();
         second_pub.end(PublishDoneCode::InternalError, "transient 2");
         assert!(index_pub.send(track_event_frame(
             "track:index",
@@ -1308,7 +1310,7 @@ mod tests {
         )));
         assert!(matches!(next(&mut feed).await, Feed::IndexEvent(_)));
 
-        let (second_resync, elapsed) = tokio::join!(next(&mut feed), async {
+        let (second_resync, elapsed) = futures_util::join!(next(&mut feed), async {
             let retry = timeout(GUARD, requests.recv()).await.unwrap().unwrap();
             assert_eq!(retry.track(), "session/ses_flaky/live");
             let elapsed = started.elapsed();
@@ -1325,11 +1327,11 @@ mod tests {
         );
     }
 
-    #[tokio::test]
+    #[compio::test]
     async fn session_subscribe_failure_is_isolated_and_completed_pending_is_not_repolled() {
         let mut fixture = Fixture::bind().await;
         let (client, mut runtime) = fixture.connect().await;
-        let mut requests = runtime.socket().take_track_requests().unwrap();
+        let requests = runtime.socket().take_track_requests().unwrap();
 
         let mut feed = EventFeed::open(&client).await.unwrap();
         let index_req = timeout(GUARD, requests.recv()).await.unwrap().unwrap();
@@ -1339,7 +1341,7 @@ mod tests {
         feed.set_sessions(BTreeSet::from([String::new(), "ses_ok".into()]));
         let mut saw_ended = false;
         let mut saw_ok = false;
-        let ((), _ok_pub) = tokio::join!(
+        let ((), _ok_pub) = futures_util::join!(
             async {
                 while !saw_ended || !saw_ok {
                     match next(&mut feed).await {

@@ -14,6 +14,12 @@ mod support;
 #[path = "decision_support/mod.rs"]
 mod modes;
 
+use compio::{
+    BufResult,
+    io::{AsyncRead, AsyncWriteExt},
+    net::TcpListener,
+};
+use maitake_sync::WaitQueue;
 use std::{
     collections::BTreeMap,
     ops::Bound,
@@ -21,11 +27,6 @@ use std::{
     time::Duration,
 };
 use support::{Fixture, rule, until};
-use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
-    net::TcpListener,
-    sync::Notify,
-};
 use ycoding_core::{
     platform::{
         computer::{
@@ -103,7 +104,7 @@ fn perm_request(
 }
 
 async fn within<T>(future: impl std::future::Future<Output = T>) -> T {
-    tokio::time::timeout(Duration::from_secs(30), future)
+    ycoding_core::exec::timeout(Duration::from_secs(30), future)
         .await
         .expect("operation exceeded 30 seconds")
 }
@@ -117,7 +118,7 @@ struct ShellJobs {
     notices: Mutex<Vec<Notice>>,
 }
 impl Jobs for ShellJobs {
-    fn foreground(&self, _job: &Job, _background: Arc<Notify>) -> Lease {
+    fn foreground(&self, _job: &Job, _background: Arc<WaitQueue>) -> Lease {
         Box::new(())
     }
     fn background(&self, _job: &Job) -> Lease {
@@ -228,7 +229,7 @@ impl ShellHarness {
 // TEST-019
 // ---------------------------------------------------------------------------
 
-#[tokio::test]
+#[compio::test]
 async fn test019_permission_rules_reply_ownership_and_child_ceiling_gate_real_shell_effects() {
     let mut fixture = Fixture::new();
     let repo = fixture.temp.repo_a.clone();
@@ -296,7 +297,7 @@ async fn test019_permission_rules_reply_ownership_and_child_ceiling_gate_real_sh
     let input =
         parse_json(&serde_json::json!({"command": command, "background": false}).to_string())
             .unwrap();
-    let call = tokio::spawn(async move { tool.settle(input, context).await });
+    let call = ycoding_core::exec::spawn(async move { tool.settle(input, context).await });
     let pending = until(|| permissions_a.list().into_iter().next()).await;
     assert_eq!(pending.session_id, root);
     assert!(
@@ -325,7 +326,7 @@ async fn test019_permission_rules_reply_ownership_and_child_ceiling_gate_real_sh
     let input =
         parse_json(&serde_json::json!({"command": command, "background": false}).to_string())
             .unwrap();
-    let call = tokio::spawn(async move { tool.settle(input, context).await });
+    let call = ycoding_core::exec::spawn(async move { tool.settle(input, context).await });
     let pending = until(|| permissions_a.list().into_iter().next()).await;
     permissions_a
         .reply(&pending.id, permission::Reply("reject".into()), None)
@@ -394,19 +395,19 @@ async fn provider_server(
     replies: Vec<ProviderReply>,
 ) -> (
     String,
-    tokio::sync::mpsc::UnboundedReceiver<JsonValue>,
-    tokio::task::JoinHandle<()>,
+    async_channel::Receiver<JsonValue>,
+    ycoding_core::exec::TaskHandle<()>,
 ) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = format!("http://{}", listener.local_addr().unwrap());
-    let (send, receive) = tokio::sync::mpsc::unbounded_channel();
-    let task = tokio::spawn(async move {
+    let (send, receive) = async_channel::unbounded();
+    let task = ycoding_core::exec::spawn(async move {
         for reply in replies {
             let (mut stream, _) = listener.accept().await.unwrap();
             let mut raw = Vec::new();
-            let mut buffer = [0u8; 8192];
             let boundary = loop {
-                let read = stream.read(&mut buffer).await.unwrap();
+                let BufResult(res, buffer) = stream.read(Vec::with_capacity(8192)).await;
+                let read = res.unwrap();
                 if read == 0 {
                     return;
                 }
@@ -425,7 +426,8 @@ async fn provider_server(
                 })
                 .unwrap();
             while raw.len() - boundary < length {
-                let read = stream.read(&mut buffer).await.unwrap();
+                let BufResult(res, buffer) = stream.read(Vec::with_capacity(8192)).await;
+                let read = res.unwrap();
                 if read == 0 {
                     return;
                 }
@@ -433,12 +435,12 @@ async fn provider_server(
             }
             let body = parse_json(std::str::from_utf8(&raw[boundary..boundary + length]).unwrap())
                 .unwrap();
-            send.send(body).unwrap();
+            send.try_send(body).unwrap();
             let (status, mime, reply) = match reply {
                 ProviderReply::Stream(reply) => (200, "text/event-stream", reply),
                 ProviderReply::Rejected(reply) => (400, "application/json", reply),
                 ProviderReply::Held => {
-                    let _ = stream.read(&mut buffer).await;
+                    let _ = stream.read(Vec::with_capacity(8192)).await;
                     return;
                 }
             };
@@ -447,7 +449,7 @@ async fn provider_server(
                 reply.len(),
                 reply
             );
-            let _ = stream.write_all(response.as_bytes()).await;
+            let _ = stream.write_all(response).await;
         }
     });
     (address, receive, task)
@@ -509,7 +511,7 @@ async fn admit_prompt(
         .unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn test019_runner_permission_reply_gates_real_shell_effect() {
     let mut fixture = Fixture::new();
     let repo = fixture.temp.repo_a.clone();
@@ -543,7 +545,7 @@ async fn test019_runner_permission_reply_gates_real_shell_effect() {
         .unwrap();
 
     let marker = repo.join("runner.marker");
-    let (endpoint, mut requests, server) = provider_server(vec![
+    let (endpoint, requests, server) = provider_server(vec![
         ProviderReply::Stream(sse_tool(&format!("touch '{}'", marker.display()))),
         ProviderReply::Stream(sse_text("Done")),
     ])
@@ -593,7 +595,7 @@ async fn test019_runner_permission_reply_gates_real_shell_effect() {
     let runner = {
         let coordinator = coordinator.clone();
         let root = root.clone();
-        tokio::spawn(async move { coordinator.run(&root).await })
+        ycoding_core::exec::spawn(async move { coordinator.run(&root).await })
     };
     let pending = until(|| permissions_a.list().into_iter().next()).await;
     assert_eq!(pending.session_id, root);
@@ -629,7 +631,7 @@ async fn test019_runner_permission_reply_gates_real_shell_effect() {
     // Deny in the runner: the tool is refused and no second effect occurs.
     fixture.push_rule("shell", "*", "deny");
     let denied = repo.join("runner-denied.marker");
-    let (endpoint, mut requests, server) = provider_server(vec![
+    let (endpoint, requests, server) = provider_server(vec![
         ProviderReply::Stream(sse_tool(&format!("touch '{}'", denied.display()))),
         ProviderReply::Stream(sse_text("Done")),
     ])
@@ -805,7 +807,7 @@ fn custom_outside_layer() -> Vec<CustomLayer> {
     }]
 }
 
-#[tokio::test]
+#[compio::test]
 async fn test019_root_child_family_and_location_review_reply_matrix_gates_shell_effects() {
     let fixture = Fixture::new();
     let repo = &fixture.temp.repo_a;
@@ -841,10 +843,21 @@ async fn test019_root_child_family_and_location_review_reply_matrix_gates_shell_
         .unwrap();
         let tool = harness.tool.clone();
         let context = harness.context(requestor, &format!("call_matrix_{index}"));
-        let mut task = tokio::spawn(async move { tool.settle(input, context).await });
-        let request = tokio::select! {
-            request = until(|| guardrails.for_session(requestor).unwrap().into_iter().next()) => request,
-            result = &mut task => panic!("shell settled before review: {result:?}"),
+        let mut task = ycoding_core::exec::spawn(async move { tool.settle(input, context).await });
+        let request = {
+            let wait = std::pin::pin!(until(|| {
+                guardrails
+                    .for_session(requestor)
+                    .unwrap()
+                    .into_iter()
+                    .next()
+            }));
+            match futures_util::future::select(wait, &mut task).await {
+                futures_util::future::Either::Left((request, _)) => request,
+                futures_util::future::Either::Right((result, _)) => {
+                    panic!("shell settled before review: {result:?}")
+                }
+            }
         };
         assert_eq!(request.rule_ids, vec!["custom.outside".into()]);
         for non_owner in [&other, &foreign] {
@@ -889,7 +902,7 @@ async fn safe_effect(
         },
         None => admission.reservation.expect("admitted reservation"),
     };
-    let status = tokio::process::Command::new("/bin/sh")
+    let status = compio::process::Command::new("/bin/sh")
         .args(["-c", "printf 'effect\\n' >> \"$1\"", "safe-authority-probe"])
         .arg(marker)
         .status()
@@ -900,7 +913,7 @@ async fn safe_effect(
     true
 }
 
-#[tokio::test]
+#[compio::test]
 async fn test020_auto_goal_matrix_settles_every_authority_kind() {
     for level in 0..=2u8 {
         for goal in [false, true] {
@@ -1019,7 +1032,7 @@ async fn test020_auto_goal_matrix_settles_every_authority_kind() {
                     "call_question",
                 )
                 .unwrap();
-                let task = tokio::spawn(async move {
+                let task = ycoding_core::exec::spawn(async move {
                     question.settle(parse_json(r#"{"questions":[{"question":"Which route?","header":"Route","options":[{"label":"safe (Recommended)","description":"Safe choice"}]}]}"#).unwrap(), context).await
                 });
                 if !auto_answer {
@@ -1116,7 +1129,7 @@ async fn test020_auto_goal_matrix_settles_every_authority_kind() {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn test020_file_backed_restart_preserves_rule_flags_and_durable_child_wait() {
     let mut fixture = Fixture::new();
     let repo = fixture.temp.repo_a.clone();
@@ -1260,7 +1273,7 @@ fn custom_allow_layer() -> Vec<CustomLayer> {
     }]
 }
 
-#[tokio::test]
+#[compio::test]
 async fn test021_configured_guardrail_reviews_gate_effects_and_respect_family_scope() {
     let mut fixture = Fixture::new();
     let repo = fixture.temp.repo_a.clone();
@@ -1343,7 +1356,7 @@ async fn test021_configured_guardrail_reviews_gate_effects_and_respect_family_sc
     fixture.shutdown();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn test021_ordinary_always_is_scoped_to_the_root_family_and_location() {
     let mut fixture = Fixture::new();
     let repo = fixture.temp.repo_a.clone();
@@ -1543,7 +1556,7 @@ impl computer::service::Invoke for RecordedComputer {
     fn invoke<'a>(
         &'a self,
         request: ComputerRequest,
-        _signal: tokio::sync::watch::Receiver<bool>,
+        _signal: see::sync::Receiver<bool>,
     ) -> computer::Future<'a, Result<Success, computer::types::NativeError>> {
         Box::pin(async move {
             self.0
@@ -1559,10 +1572,10 @@ impl computer::service::Invoke for RecordedComputer {
     }
 }
 
-struct SyntheticExtension(tokio::sync::mpsc::UnboundedSender<ycoding_schema::JsonValue>);
+struct SyntheticExtension(async_channel::Sender<ycoding_schema::JsonValue>);
 impl ycoding_core::platform::browser::bridge::Transport for SyntheticExtension {
     fn send(&self, message: ycoding_schema::JsonValue) -> bool {
-        self.0.send(message).is_ok()
+        self.0.try_send(message).is_ok()
     }
     fn close(&self, _code: u16, _reason: &str) {}
 }
@@ -1576,7 +1589,7 @@ impl RecordedBrowser {
     async fn new(calls: Arc<Mutex<Vec<String>>>, tab: ycoding_schema::browser::Tab) -> Self {
         use ycoding_core::platform::browser::{admission::Admission, bridge::Bridge, protocol};
         use ycoding_schema::{DomainDecode, JsonValue, session_id::SessionId};
-        let (outbox, mut inbox) = tokio::sync::mpsc::unbounded_channel();
+        let (outbox, inbox) = async_channel::unbounded();
         let bridge = Bridge::new(
             DomainDecode::decode(&JsonValue::Number(1.)).unwrap(),
             SessionId::new("ses_native").unwrap(),
@@ -1594,7 +1607,7 @@ impl RecordedBrowser {
         receive(
             serde_json::json!({"type":"shared","mode":"profile","tabID":"btab_fixture","title":"Fixture","url":"https://example.test/","documentGeneration":1,"active":false}),
         );
-        let observe = tokio::spawn({
+        let observe = ycoding_core::exec::spawn({
             let bridge = bridge.clone();
             async move {
                 bridge
@@ -1651,7 +1664,7 @@ impl ycoding_core::platform::browser::boundary::Paired for RecordedBrowser {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn test022_native_skip_review_admits_ask_reviews_but_never_denies() {
     for decision in [guardrail::RuleDecision::Ask, guardrail::RuleDecision::Deny] {
         for permission_deny in [false, true] {
@@ -1819,7 +1832,7 @@ fn field<'a>(value: &'a JsonValue, key: &str) -> &'a JsonValue {
     value.get(&key.into()).unwrap()
 }
 
-#[tokio::test]
+#[compio::test]
 async fn test022_decision_real_model_usage_refusal_errors_cancel_and_privacy() {
     for case in [
         "success",
@@ -1858,7 +1871,7 @@ async fn test022_decision_real_model_usage_refusal_errors_cancel_and_privacy() {
             _ => ProviderReply::Stream(decision_text(decision_answer())),
         };
         let recovery = matches!(case, "invalid_output" | "tool_injection");
-        let (endpoint, mut requests, server) = provider_server(if recovery {
+        let (endpoint, requests, mut server) = provider_server(if recovery {
             vec![reply.clone(), reply]
         } else {
             vec![reply]
@@ -1926,7 +1939,7 @@ async fn test022_decision_real_model_usage_refusal_errors_cancel_and_privacy() {
             decision_input()
         };
         let permitted = !matches!(case, "denied" | "ceiling" | "invalid_request");
-        let task = tokio::spawn(async move { tool.settle(input, context).await });
+        let task = ycoding_core::exec::spawn(async move { tool.settle(input, context).await });
         let request = if permitted {
             let request = within(requests.recv()).await.unwrap();
             assert!(!stringify_json(&request).contains("\"tools\":[{"));

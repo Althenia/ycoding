@@ -4,8 +4,8 @@ use super::{
     isolated::{ActionOutput, Availability, Executor, ExecutorError, Launch, Runtime, Snapshot},
 };
 use crate::platform::computer::Future;
+use see::sync as watch;
 use std::{path::PathBuf, sync::Arc, time::Duration};
-use tokio::sync::watch;
 use ycoding_schema::browser;
 
 pub struct IsolatedChrome {

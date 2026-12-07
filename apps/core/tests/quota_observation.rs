@@ -1,8 +1,8 @@
-use std::collections::BTreeMap;
-use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
+use compio::{
+    io::{AsyncRead, AsyncWriteExt},
     net::TcpListener,
 };
+use std::collections::BTreeMap;
 use ycoding_core::resources::{
     credential,
     model::quota::{Endpoints, Service},
@@ -59,14 +59,13 @@ async fn refreshed(responses: Vec<(u16, &'static str)>) -> (Service, provider_us
         .unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let endpoint = format!("http://{}", listener.local_addr().unwrap());
-    let worker = tokio::spawn(async move {
+    let worker = ycoding_core::exec::spawn_local(async move {
         for ((status, body), path) in responses.into_iter().zip(["/key", "/credits"]) {
             let (mut socket, _) = listener.accept().await.unwrap();
-            let mut bytes = vec![0; 4096];
-            let size = socket.read(&mut bytes).await.unwrap();
+            let (size, bytes) = socket.read(Vec::with_capacity(4096)).await.unwrap();
             let request = String::from_utf8(bytes[..size].to_vec()).unwrap();
             assert!(request.starts_with(&format!("GET {path} HTTP/1.1")));
-            socket.write_all(format!("HTTP/1.1 {status} Fixture\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await.unwrap();
+            socket.write_all(format!("HTTP/1.1 {status} Fixture\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).into_bytes()).await.0.unwrap();
         }
     });
     let usage = Service::new(
@@ -82,7 +81,7 @@ async fn refreshed(responses: Vec<(u16, &'static str)>) -> (Service, provider_us
     (usage, snapshot)
 }
 
-#[tokio::test]
+#[compio::test]
 async fn refresh_without_selected_credential_keeps_stored_observation() {
     let store = Store::disposable(
         Options::core(),
@@ -110,7 +109,7 @@ async fn refresh_without_selected_credential_keeps_stored_observation() {
     usage.shutdown().await.unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn refresh_with_empty_unsupported_snapshot_keeps_older_observation() {
     let (usage, snapshot) = refreshed(vec![(404, "{}")]).await;
     assert_eq!(snapshot.status, "available".into());
@@ -121,7 +120,7 @@ async fn refresh_with_empty_unsupported_snapshot_keeps_older_observation() {
     usage.shutdown().await.unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn refresh_with_newer_supported_snapshot_replaces_observation() {
     let (usage, snapshot) =
         refreshed(vec![(200, r#"{"data":{"usage_daily":0}}"#), (403, "{}")]).await;

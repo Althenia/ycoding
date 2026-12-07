@@ -79,7 +79,6 @@ impl Store {
         output: ToolOutput,
         config: Option<&Configuration>,
     ) -> io::Result<BoundResult> {
-        use tokio::io::AsyncWriteExt;
         let limits = self.limits(config);
         let contextual = if output.content.is_empty() {
             pretty(&output.structured)
@@ -103,16 +102,22 @@ impl Store {
                 output_paths: Vec::new(),
             });
         }
-        tokio::fs::create_dir_all(&self.directory).await?;
+        crate::exec::fs::create_dir_all(&self.directory).await?;
         let path = self.directory.join(crate::platform::identifier("tool_")?);
         let _held = self.hold(path.clone());
-        let mut file = tokio::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&path)
-            .await?;
-        file.write_all(contextual.as_bytes()).await?;
-        file.flush().await?;
+        let write_path = path.clone();
+        let write_bytes = contextual.as_bytes().to_vec();
+        crate::exec::spawn_blocking(move || -> io::Result<()> {
+            use std::io::Write;
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&write_path)?;
+            file.write_all(&write_bytes)?;
+            file.flush()
+        })
+        .await
+        .map_err(io::Error::other)??;
         let marker = format!(
             "... output truncated; full content saved to {} ...",
             path.display()
@@ -135,17 +140,17 @@ impl Store {
         })
     }
     pub async fn cleanup(&self, now: SystemTime) -> io::Result<()> {
-        let mut entries = match tokio::fs::read_dir(&self.directory).await {
+        let entries = match crate::exec::fs::read_dir_entries(&self.directory).await {
             Ok(entries) => entries,
             Err(_) => return Ok(()),
         };
         let cutoff = now.checked_sub(RETENTION).unwrap_or(SystemTime::UNIX_EPOCH);
-        while let Ok(Some(entry)) = entries.next_entry().await {
+        for entry in entries {
             if !entry.file_name().to_string_lossy().starts_with("tool_") {
                 continue;
             }
             let path = entry.path();
-            tokio::task::spawn_blocking(move || {
+            crate::exec::spawn_blocking(move || {
                 let held = HELD.lock().unwrap_or_else(|error| error.into_inner());
                 if held.contains_key(&path) {
                     return;

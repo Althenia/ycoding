@@ -53,14 +53,14 @@ async fn remove_replaced(skills: &Path) -> io::Result<()> {
 }
 
 async fn remove_if_present(path: &Path) -> io::Result<()> {
-    match tokio::fs::remove_file(path).await {
+    match ycoding_core::exec::fs::remove_file(path).await {
         Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
         _ => Ok(()),
     }
 }
 
 async fn remove_empty_dir(path: &Path) -> io::Result<()> {
-    match tokio::fs::remove_dir(path).await {
+    match ycoding_core::exec::fs::remove_dir(path).await {
         Err(error)
             if !matches!(
                 error.kind(),
@@ -111,7 +111,7 @@ async fn ensure(data: PathBuf) -> io::Result<()> {
 }
 
 async fn write_if_changed(file: PathBuf, contents: &str) -> io::Result<()> {
-    let current = match tokio::fs::read(&file).await {
+    let current = match ycoding_core::exec::fs::read(&file).await {
         Ok(bytes) => Some(bytes),
         Err(error) if error.kind() == io::ErrorKind::NotFound => None,
         Err(error) => return Err(error),
@@ -120,30 +120,31 @@ async fn write_if_changed(file: PathBuf, contents: &str) -> io::Result<()> {
         return Ok(());
     }
     if let Some(parent) = file.parent() {
-        tokio::fs::create_dir_all(parent).await?;
+        ycoding_core::exec::fs::create_dir_all(parent).await?;
     }
-    tokio::fs::write(&file, contents).await
+    ycoding_core::exec::fs::write(&file, contents).await
 }
 
 async fn write_executable_if_changed(file: PathBuf, contents: &str) -> io::Result<()> {
-    let current = match tokio::fs::read(&file).await {
+    let current = match ycoding_core::exec::fs::read(&file).await {
         Ok(bytes) => Some(bytes),
         Err(error) if error.kind() == io::ErrorKind::NotFound => None,
         Err(error) => return Err(error),
     };
     if current.as_deref() != Some(contents.as_bytes()) {
         if let Some(parent) = file.parent() {
-            tokio::fs::create_dir_all(parent).await?;
+            ycoding_core::exec::fs::create_dir_all(parent).await?;
         }
-        tokio::fs::write(&file, contents).await?;
+        ycoding_core::exec::fs::write(&file, contents).await?;
     }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let metadata = tokio::fs::metadata(&file).await?;
+        let metadata = ycoding_core::exec::fs::metadata(&file).await?;
         let mode = metadata.permissions().mode();
         if mode & 0o777 != 0o755 {
-            tokio::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o755)).await?;
+            ycoding_core::exec::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o755))
+                .await?;
         }
     }
     Ok(())

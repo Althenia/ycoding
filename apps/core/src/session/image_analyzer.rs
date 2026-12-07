@@ -2,6 +2,7 @@ use crate::{
     resources::config::Configuration,
     tools::{code_mode::Cancellation, policy::helper::Models},
 };
+use futures_util::FutureExt;
 use std::{
     collections::{BTreeMap, VecDeque},
     sync::{Arc, Mutex},
@@ -342,7 +343,7 @@ impl Service {
         let settings = Settings::read(&self.0.config);
         let resolved = match settings.as_ref() {
             Some(settings) => {
-                tokio::select! {biased; _ = cancellation.cancelled() => return Err("Image analysis cancelled".into()), resolved = self.0.models.resolve_optional(session, &settings.model) => resolved.ok()}
+                futures_util::select_biased! { _ = cancellation.cancelled().fuse() => return Err("Image analysis cancelled".into()), resolved = self.0.models.resolve_optional(session, &settings.model).fuse() => resolved.ok() }
             }
             None => None,
         };
@@ -417,7 +418,7 @@ impl Service {
             }
             ready.push_back((index, input.clone()));
         }
-        let mut tasks = tokio::task::JoinSet::new();
+        let mut tasks = crate::exec::JoinSet::new();
         loop {
             while tasks.len() < 3 {
                 let Some((index, input)) = ready.pop_front() else {
@@ -449,7 +450,7 @@ impl Service {
             if tasks.is_empty() {
                 break;
             }
-            let next = tokio::select! {biased; _ = cancellation.cancelled() => return Err("Image analysis cancelled".into()), next = tasks.join_next() => next};
+            let next = futures_util::select_biased! { _ = cancellation.cancelled().fuse() => return Err("Image analysis cancelled".into()), next = tasks.join_next().fuse() => next };
             if let Some(next) = next {
                 let (index, result) = next.map_err(|error| error.to_string())?;
                 results.insert(index, result);

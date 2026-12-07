@@ -15,13 +15,13 @@ use crate::{
         registry::{Failure, Registry},
     },
 };
+use see::sync as watch;
 use std::{
     collections::BTreeSet,
     future::Future,
     pin::Pin,
     sync::{Arc, Mutex, atomic::Ordering},
 };
-use tokio::sync::watch;
 use ycoding_ai::llm::{ToolOutput, ToolResultValue};
 use ycoding_schema::{
     DomainDecode, DomainEncode, JsonPath, JsonValue, LosslessString, ObjectDecoder, ObjectEncoder,
@@ -369,7 +369,7 @@ async fn domain_read(
                         .collect(),
                 )));
             }
-            let (location, agents) = tokio::task::spawn_blocking({
+            let (location, agents) = crate::exec::spawn_blocking({
                 let agents_at = reads.agents_at.clone();
                 move || agents_at(&candidate)
             })

@@ -4,7 +4,7 @@ use ycoding_store::{
     Catalog, Metadata, Options, Store, TableDeclaration, project, resources, session,
 };
 
-#[tokio::test]
+#[compio::test]
 async fn durable_binding_rehydrates_and_replacement_requires_explicit_reselection() {
     let tables = resources::TABLES
         .iter()
@@ -183,7 +183,7 @@ async fn durable_binding_rehydrates_and_replacement_requires_explicit_reselectio
     store.shutdown().unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn published_profile_binding_event_is_versioned_and_decodes_via_projector() {
     let tables = resources::TABLES
         .iter()

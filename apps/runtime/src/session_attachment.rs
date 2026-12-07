@@ -18,7 +18,7 @@ pub async fn read(
         .ok_or_else(|| Failure::Unavailable("Managed attachments are unavailable".into()))?;
     let sessions = core.sessions.clone();
     let session = id.clone();
-    let read = tokio::task::spawn_blocking(move || {
+    let read = ycoding_core::exec::spawn_blocking(move || {
         sessions.attachment_read(&attachments, &session, &digest)
     })
     .await

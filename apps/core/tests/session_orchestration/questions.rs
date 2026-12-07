@@ -64,7 +64,7 @@ async fn sleep(harness: &Harness, child: &session::Id, auto: bool) {
     autonomy.set_defer(&id("ses_one"), true).await.unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn an_unanswered_question_stays_waiting_until_its_matching_answer() {
     let harness = harness();
     let child = launched(&harness, "waiting").await;
@@ -112,7 +112,7 @@ async fn an_unanswered_question_stays_waiting_until_its_matching_answer() {
     ));
 }
 
-#[tokio::test]
+#[compio::test]
 async fn pending_child_auto_reconciliation_is_session_owned_and_settles_once() {
     let mut harness = harness();
     let reviews = reviews(&mut harness);
@@ -151,7 +151,7 @@ async fn pending_child_auto_reconciliation_is_session_owned_and_settles_once() {
     assert!(reviews.list(&child).unwrap().is_empty());
 }
 
-#[tokio::test]
+#[compio::test]
 async fn review_owned_questions_stay_waiting_and_reject_parent_answers() {
     let mut harness = harness();
     let reviews = reviews(&mut harness);
@@ -204,7 +204,7 @@ async fn review_owned_questions_stay_waiting_and_reject_parent_answers() {
     assert_eq!(harness.sessions.pending_list(&child).unwrap().len(), 1);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_deferred_child_question_reports_an_unavailable_review_box() {
     let harness = harness();
     let child = launched(&harness, "review-unavailable").await;
@@ -220,7 +220,7 @@ async fn a_deferred_child_question_reports_an_unavailable_review_box() {
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn stale_reconciliation_preserves_waiting_questions_of_any_age_and_owner() {
     let harness = harness();
     let current = launched(&harness, "waiting-current").await;
@@ -270,7 +270,7 @@ async fn stale_reconciliation_preserves_waiting_questions_of_any_age_and_owner()
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn restart_recovery_questions_are_never_automatically_closed() {
     let mut harness = harness();
     let reviews = reviews(&mut harness);
@@ -302,7 +302,7 @@ async fn restart_recovery_questions_are_never_automatically_closed() {
     assert_eq!(harness.sessions.pending_list(&child).unwrap().len(), 1);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn auto_child_questions_answer_with_the_recommended_first_listed_or_progression_text() {
     for (index, data, expected) in [
         (
@@ -350,7 +350,7 @@ async fn auto_child_questions_answer_with_the_recommended_first_listed_or_progre
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn manual_child_questions_defer_while_asleep() {
     for (index, data) in [(0, r#"{"options":["Redis"]}"#), (1, r#"{"options":[]}"#)] {
         let mut harness = harness();

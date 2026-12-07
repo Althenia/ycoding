@@ -1,9 +1,9 @@
+use see::sync as watch;
 use std::{
     future::Future,
     pin::Pin,
     sync::{Arc, Mutex, Weak},
 };
-use tokio::sync::watch;
 use ycoding_schema::{
     JsonValue, LosslessString, ObjectEncoder,
     dots::{RejectionLabel, RejectionMessage},
@@ -394,7 +394,7 @@ impl Attachment {
                 .is_some_and(|owner| Arc::ptr_eq(owner, &self.owner))
             {
                 *attached = None;
-                self.owner.retired.send_replace(true);
+                let _ = self.owner.retired.send_replace(true);
             }
         }
     }
@@ -504,7 +504,7 @@ impl Access {
                     let Ok((access, true)) = result else {
                         return;
                     };
-                    observed.changes.send_replace(access.revision);
+                    let _ = observed.changes.send_replace(access.revision);
                 },
             )
             .map_err(map_store)?
@@ -705,7 +705,7 @@ impl Access {
         } = baseline;
         let (observed, computed) = match &owner {
             Some(owner) => {
-                let (observed, computed) = tokio::join!(owner.transport.status(), async {
+                let (observed, computed) = futures_util::join!(owner.transport.status(), async {
                     match attempted {
                         Some(result) => result,
                         None => owner

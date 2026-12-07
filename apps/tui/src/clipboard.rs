@@ -190,7 +190,7 @@ pub(crate) async fn upload(
 ) -> io::Result<Vec<serde_json::Value>> {
     use ycoding_client::Scope;
     upload_with(files, |request| async move {
-        tokio::time::timeout(
+        compio::time::timeout(
             crate::wire::READ_TIMEOUT,
             client.call(
                 "session.attachment.upload",
@@ -754,7 +754,7 @@ function run(argv) {
         assert_eq!(result.unwrap_err().to_string(), "platform failed");
     }
 
-    #[tokio::test]
+    #[compio::test]
     async fn upload_sends_ordered_chunks_and_returns_confirmed_file() {
         let file = File {
             name: "image.png".into(),
@@ -825,7 +825,7 @@ function run(argv) {
         );
     }
 
-    #[tokio::test]
+    #[compio::test]
     async fn upload_stops_before_the_next_chunk_after_a_wrong_cumulative_receipt() {
         let file = File {
             name: "image.png".into(),

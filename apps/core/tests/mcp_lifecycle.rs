@@ -45,7 +45,7 @@ impl Drop for Fixture {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn excluded_mcp_server_never_starts_on_boot_add_or_connect() {
     let fixture = Fixture::new();
     let marker = fixture.0.join("started");
@@ -107,7 +107,7 @@ async fn excluded_mcp_server_never_starts_on_boot_add_or_connect() {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn configured_servers_start_in_background_and_disabled_servers_do_not_block_queries() {
     let fixture = Fixture::new();
     let config = fixture.config(true);
@@ -141,7 +141,7 @@ async fn configured_servers_start_in_background_and_disabled_servers_do_not_bloc
     service.shutdown().await.unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn interrupted_startup_releases_the_client_and_unblocks_catalog_readers() {
     let fixture = Fixture::new();
     let source = fixture.0.join("startup.ts");
@@ -180,15 +180,16 @@ for await (const chunk of Bun.stdin.stream()) {
     .unwrap();
     service.add("interrupted", config).await.unwrap();
     let running = service.clone();
-    let startup = tokio::spawn(async move { running.connect("interrupted").await });
-    let pid: u32 = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+    let mut startup =
+        ycoding_core::exec::spawn(async move { running.connect("interrupted").await });
+    let pid: u32 = ycoding_core::exec::timeout(std::time::Duration::from_secs(5), async {
         loop {
             if let Ok(pid) = fs::read_to_string(&marker)
                 && let Ok(pid) = pid.parse()
             {
                 break pid;
             }
-            tokio::task::yield_now().await;
+            ycoding_core::exec::yield_now().await;
         }
     })
     .await
@@ -200,9 +201,9 @@ for await (const chunk of Bun.stdin.stream()) {
         Status::Failed("Connection interrupted".into())
     );
     assert!(service.tools().await.unwrap().is_empty());
-    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+    ycoding_core::exec::timeout(std::time::Duration::from_secs(5), async {
         while ycoding_core::platform::process::is_alive(pid).unwrap() {
-            tokio::task::yield_now().await;
+            ycoding_core::exec::yield_now().await;
         }
     })
     .await
@@ -210,7 +211,7 @@ for await (const chunk of Bun.stdin.stream()) {
     service.shutdown().await.unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn concurrent_same_server_lifecycle_operations_leave_a_consistent_catalog() {
     let fixture = Fixture::new();
     let config = fixture.config(true);
@@ -223,7 +224,7 @@ async fn concurrent_same_server_lifecycle_operations_leave_a_consistent_catalog(
     )
     .unwrap();
     service.add("server", config).await.unwrap();
-    let (a, b, c, d) = tokio::join!(
+    let (a, b, c, d) = futures_util::join!(
         service.connect("server"),
         service.connect("server"),
         service.disconnect("server"),

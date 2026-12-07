@@ -1,8 +1,8 @@
-use std::collections::BTreeMap;
-use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
+use compio::{
+    io::{AsyncRead, AsyncWriteExt},
     net::TcpListener,
 };
+use std::collections::BTreeMap;
 use ycoding_core::resources::{
     credential,
     model::{
@@ -958,10 +958,10 @@ async fn add_key(credentials: &credential::Service, label: &str, key: &str) {
 async fn openrouter_server(
     limit: f64,
     remaining: Vec<f64>,
-) -> (String, tokio::task::JoinHandle<()>) {
+) -> (String, ycoding_core::exec::TaskHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let endpoint = format!("http://{}", listener.local_addr().unwrap());
-    let worker = tokio::spawn(async move {
+    let worker = ycoding_core::exec::spawn_local(async move {
         for value in remaining {
             for (path, status, body) in [
                 (
@@ -972,8 +972,7 @@ async fn openrouter_server(
                 ("/credits", 403, "{}".to_string()),
             ] {
                 let (mut socket, _) = listener.accept().await.unwrap();
-                let mut bytes = vec![0; 4096];
-                let size = socket.read(&mut bytes).await.unwrap();
+                let (size, bytes) = socket.read(Vec::with_capacity(4096)).await.unwrap();
                 let request = String::from_utf8(bytes[..size].to_vec()).unwrap();
                 assert!(request.starts_with(&format!("GET {path} HTTP/1.1")));
                 socket
@@ -982,9 +981,10 @@ async fn openrouter_server(
                             "HTTP/1.1 {status} Fixture\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                             body.len()
                         )
-                        .as_bytes(),
+                        .into_bytes(),
                     )
                     .await
+                    .0
                     .unwrap();
             }
         }
@@ -1001,7 +1001,7 @@ fn core_store() -> Store {
     .unwrap()
 }
 
-#[tokio::test]
+#[compio::test]
 async fn forecast_projects_a_bound_account_quota_without_exposing_account_identity() {
     let store = core_store();
     let credentials = credentials_with_key(&store).await;
@@ -1070,7 +1070,7 @@ async fn forecast_projects_a_bound_account_quota_without_exposing_account_identi
     usage.shutdown().await.unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn forecast_keeps_an_unbound_observation_insufficient() {
     let store = core_store();
     let usage = Service::new(
@@ -1164,7 +1164,7 @@ fn tokens(total: u64) -> String {
     format!(r#"{{"input":{total},"output":0,"reasoning":0,"cache":{{"read":0,"write":0}}}}"#)
 }
 
-#[tokio::test]
+#[compio::test]
 async fn forecast_reads_recorded_local_rates_by_scope_with_exact_horizon_and_cost_coverage() {
     let store = core_store();
     let as_of = ORIGIN + 60 * MINUTE;
@@ -1292,7 +1292,7 @@ async fn forecast_reads_recorded_local_rates_by_scope_with_exact_horizon_and_cos
     usage.shutdown().await.unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn an_unreadable_fact_store_leaves_rates_unavailable_without_hiding_quotas() {
     let credentials_store = core_store();
     let facts = core_store();
@@ -1395,7 +1395,7 @@ async fn an_unreadable_fact_store_leaves_rates_unavailable_without_hiding_quotas
     usage.shutdown().await.unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn accounting_loss_retires_a_ready_receipt_and_publishes_only_unbound_rates() {
     let credentials_store = core_store();
     let facts = core_store();
@@ -1456,7 +1456,7 @@ fn forecast_location() -> location::Ref {
     location::Ref::decode(&parse_json(r#"{"directory":"/synthetic"}"#).unwrap()).unwrap()
 }
 
-#[tokio::test]
+#[compio::test]
 async fn expired_quota_publication_wakes_preparation_once() {
     use std::sync::{
         Arc,
@@ -1513,7 +1513,7 @@ async fn expired_quota_publication_wakes_preparation_once() {
             .unwrap()
     );
     wakes.store(0, Ordering::SeqCst);
-    tokio::time::sleep(Duration::from_millis(55)).await;
+    ycoding_core::exec::sleep(Duration::from_millis(55)).await;
     assert!(usage.prepared(&location, 0).unwrap().is_none());
     assert_eq!(wakes.load(Ordering::SeqCst), 1);
     assert!(usage.prepared(&location, 0).unwrap().is_none());
@@ -1532,7 +1532,7 @@ fn key_quota(forecast: &usage_forecast::Info) -> usage_forecast::Quota {
         .clone()
 }
 
-#[tokio::test]
+#[compio::test]
 async fn cached_get_and_list_reads_cannot_manufacture_a_new_observation() {
     let store = core_store();
     let credentials = credentials_with_key(&store).await;
@@ -1588,7 +1588,7 @@ async fn cached_get_and_list_reads_cannot_manufacture_a_new_observation() {
     usage.shutdown().await.unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_replacement_credential_does_not_reuse_the_previous_account_history() {
     let store = core_store();
     let credentials = credentials_with_key(&store).await;
@@ -1647,7 +1647,7 @@ async fn a_replacement_credential_does_not_reuse_the_previous_account_history() 
     usage.shutdown().await.unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn an_eta_beyond_the_contract_integer_range_is_omitted_and_the_forecast_stays_valid() {
     let store = core_store();
     let credentials = credentials_with_key(&store).await;

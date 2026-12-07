@@ -1,10 +1,11 @@
 use super::{Control, KillOptions, KillSignal, Request, Teardown, Termination, tree};
+use maitake_sync::WaitQueue;
+use see::sync as watch;
 use std::{
     io,
     sync::{Arc, atomic::AtomicBool},
     time::Duration,
 };
-use tokio::sync::{Notify, mpsc, watch};
 
 #[derive(Debug)]
 struct Quiet;
@@ -30,12 +31,12 @@ const REFUSED: &str = "cleanup refused";
 
 struct Harness {
     control: Control,
-    requests: mpsc::Receiver<Request>,
+    requests: async_channel::Receiver<Request>,
     teardown: watch::Sender<Teardown>,
 }
 
 async fn harness() -> Harness {
-    let (sender, requests) = mpsc::channel(16);
+    let (sender, requests) = async_channel::bounded(16);
     let (teardown_sender, teardown) = watch::channel(Teardown::default());
     let group = tree::Group::new(Arc::new(Quiet), 1, false).await;
     Harness {
@@ -43,8 +44,8 @@ async fn harness() -> Harness {
             running: Arc::new(AtomicBool::new(true)),
             pid: 1,
             sender,
-            group: Arc::new(tokio::sync::Mutex::new(group)),
-            abandon: Arc::new(Notify::new()),
+            group: Arc::new(maitake_sync::Mutex::new(group)),
+            abandon: Arc::new(WaitQueue::new()),
             teardown,
         },
         requests,
@@ -67,7 +68,7 @@ fn clean(attempt: u64) -> Teardown {
 }
 
 async fn run(control: &Control, operation: Operation) -> io::Result<()> {
-    tokio::time::timeout(Duration::from_secs(5), async {
+    crate::exec::timeout(Duration::from_secs(5), async {
         match operation {
             Operation::Terminate => control.terminate(Termination::Cancelled).await,
             Operation::Kill => control.kill(KillOptions::default()).await,
@@ -93,10 +94,10 @@ async fn closed_sender(operation: Operation, states: Vec<Teardown>) -> io::Resul
 async fn dropped_reply(operation: Operation, state: Option<Teardown>) -> io::Result<()> {
     let Harness {
         control,
-        mut requests,
+        requests,
         teardown,
     } = harness().await;
-    let supervisor = tokio::spawn(async move {
+    let supervisor = crate::exec::spawn(async move {
         let request = requests
             .recv()
             .await
@@ -117,10 +118,10 @@ async fn dropped_reply(operation: Operation, state: Option<Teardown>) -> io::Res
 async fn replied(operation: Operation, error: Option<&'static str>) -> io::Result<()> {
     let Harness {
         control,
-        mut requests,
+        requests,
         teardown: _teardown,
     } = harness().await;
-    let supervisor = tokio::spawn(async move {
+    let supervisor = crate::exec::spawn(async move {
         let request = requests
             .recv()
             .await
@@ -156,21 +157,21 @@ fn assert_cleanup_failure(result: io::Result<()>, operation: Operation) {
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_closed_supervisor_channel_reports_the_failed_cleanup_held_by_the_teardown() {
     for operation in OPERATIONS {
         assert_cleanup_failure(closed_sender(operation, vec![failed(1)]).await, operation);
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_dropped_reply_reports_the_failed_cleanup_held_by_the_teardown() {
     for operation in OPERATIONS {
         assert_cleanup_failure(dropped_reply(operation, Some(failed(1))).await, operation);
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_closed_supervisor_channel_with_a_clean_teardown_is_success() {
     for operation in OPERATIONS {
         closed_sender(operation, vec![]).await.unwrap();
@@ -180,7 +181,7 @@ async fn a_closed_supervisor_channel_with_a_clean_teardown_is_success() {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_dropped_reply_with_a_clean_teardown_is_success() {
     for operation in OPERATIONS {
         dropped_reply(operation, None).await.unwrap();
@@ -188,7 +189,7 @@ async fn a_dropped_reply_with_a_clean_teardown_is_success() {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_supervisor_reply_is_returned_unchanged() {
     for operation in OPERATIONS {
         replied(operation, None).await.unwrap();

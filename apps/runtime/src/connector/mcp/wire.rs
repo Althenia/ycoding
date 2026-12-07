@@ -777,7 +777,15 @@ async fn serve(application: Application<'_>, message: &JsonValue, id: JsonValue)
                         value,
                         cancellation.clone(),
                     );
-                    tokio::select! {biased;_=authority.cancelled()=>{cancellation.cancel();return super::unavailable();},result=run=>result}
+                    let auth = std::pin::pin!(authority.cancelled());
+                    let run = std::pin::pin!(run);
+                    match futures_util::future::select(auth, run).await {
+                        futures_util::future::Either::Left(_) => {
+                            cancellation.cancel();
+                            return super::unavailable();
+                        }
+                        futures_util::future::Either::Right((result, _)) => result,
+                    }
                 }
                 Application::Direct(tools) => {
                     if method == "events/subscribe" {

@@ -65,7 +65,7 @@ impl Controller for Recording {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn prepared_version_extends_the_system_prompt_and_reflection_reports_the_run() {
     let controller = Arc::new(Recording {
         prepared: version(&[

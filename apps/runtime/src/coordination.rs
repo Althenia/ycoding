@@ -4,12 +4,11 @@ use crate::{
     dispatch::{Dispatcher, Failure, Invocation, RegistrationError},
     locations::WeakLocations,
 };
+use maitake_sync::WaitQueue;
 use prost::{Message, Name};
+use see::sync as watch;
 use std::sync::{Arc, Mutex, PoisonError};
-use tokio::{
-    sync::{Notify, watch},
-    task::JoinHandle,
-};
+use ycoding_core::exec::TaskHandle;
 use ycoding_core::{
     coordination::{
         Error,
@@ -23,7 +22,7 @@ use ycoding_core::{
             ModelServicesFactory, Options, Runtime, ValidateModel,
         },
     },
-    event_feed::{Feed, Scope, Subscriber},
+    event_feed::{Feed, Payload, Scope, Subscriber},
     resources::config,
     session::{execution::Execution, store},
     tools::{
@@ -107,7 +106,7 @@ pub(crate) fn configured_settings(global: Arc<config::Configuration>) -> Setting
     Arc::new(move || -> Future<'static, c::Settings> {
         let global = global.clone();
         Box::pin(async move {
-            tokio::task::spawn_blocking(move || global.coordination_settings())
+            ycoding_core::exec::spawn_blocking(move || global.coordination_settings())
                 .await
                 .map_err(|_| unavailable())?
                 .map_err(|_| unavailable())
@@ -497,16 +496,19 @@ fn validate_model(locations: WeakLocations) -> ValidateModel {
     )
 }
 
+pub const CONSUMER: &str = "coordination";
+
 pub(crate) struct Worker {
     stop: watch::Sender<bool>,
-    task: Mutex<Option<JoinHandle<()>>>,
+    task: Mutex<Option<TaskHandle<()>>>,
 }
 
 impl Worker {
     pub(crate) async fn start(runtime: Runtime, feed: Feed) -> Result<Self, Failure> {
-        let notify = Arc::new(Notify::new());
+        let notify = Arc::new(WaitQueue::new());
         let subscriber =
             subscribe(&feed, &notify).map_err(|_| failed("Project notification subscription"))?;
+        let durable = ensure_durable_consumer(runtime.client()).await?;
         let recovery_started = std::time::Instant::now();
         runtime
             .recover()
@@ -520,14 +522,18 @@ impl Worker {
             .map_err(|_| failed("Project admitted input resumption"))?;
         crate::launch::startup_stage("project_admitted_inputs", admission_started);
         let (stop, stopped) = watch::channel(false);
-        let task = tokio::spawn(drive(runtime, feed, subscriber, notify, stopped));
+        if durable {
+            drain_durable_facts(&runtime, &stopped).await;
+        }
+        let task =
+            ycoding_core::exec::spawn(drive(runtime, feed, subscriber, notify, stopped, durable));
         Ok(Self {
             stop,
             task: Mutex::new(Some(task)),
         })
     }
     pub(crate) async fn stop(&self) -> Result<(), Failure> {
-        self.stop.send_replace(true);
+        let _ = self.stop.send_replace(true);
         let task = self
             .task
             .lock()
@@ -549,27 +555,130 @@ fn failed(stage: &'static str) -> Failure {
 
 fn subscribe(
     feed: &Feed,
-    notify: &Arc<Notify>,
+    notify: &Arc<WaitQueue>,
 ) -> Result<Subscriber, ycoding_core::event_feed::ResumeError> {
     let wake = notify.clone();
-    feed.subscribe_types(Scope::Global, HANDLED_EVENTS, move || wake.notify_one())
+    feed.subscribe_types(Scope::Global, HANDLED_EVENTS, move || wake.wake())
+}
+
+async fn ensure_durable_consumer(
+    client: &ycoding_core::ycoding_store::Client,
+) -> Result<bool, Failure> {
+    let client = client.clone();
+    match ycoding_core::exec::spawn_blocking(move || {
+        ycoding_core::ycoding_store::analytics::facts::ensure_consumer(&client, CONSUMER)
+    })
+    .await
+    .map_err(|_| failed("Project durable cursor"))?
+    {
+        Ok(_) => Ok(true),
+        Err(ycoding_core::ycoding_store::Error::UnregisteredTable(_)) => Ok(false),
+        Err(_) => Err(failed("Project durable cursor")),
+    }
+}
+
+async fn drain_durable_facts(runtime: &Runtime, stopped: &watch::Receiver<bool>) {
+    use ycoding_core::ycoding_store::{Error as StoreError, analytics::facts};
+    loop {
+        if *stopped.borrow() {
+            return;
+        }
+        let client = runtime.client().clone();
+        let read = ycoding_core::exec::spawn_blocking(move || {
+            let snapshot = client.snapshot()?;
+            let batch = facts::read_event_batch(&snapshot, CONSUMER, 64)?;
+            let floor = if batch.behind_floor {
+                facts::retained_floor(&snapshot)?
+            } else {
+                0
+            };
+            Ok::<_, StoreError>((batch, floor))
+        })
+        .await;
+        let (batch, floor) = match read {
+            Ok(Ok(value)) => value,
+            Ok(Err(StoreError::UnregisteredTable(_))) => return,
+            Ok(Err(_)) | Err(_) => {
+                tracing::error!("Project durable fact read failed");
+                return;
+            }
+        };
+        if batch.behind_floor {
+            tracing::warn!(
+                consumer = CONSUMER,
+                cursor = batch.position.cursor,
+                floor,
+                "Project durable cursor fell behind retained fact floor"
+            );
+        }
+        let target = if batch.behind_floor {
+            batch.last_sequence.max(floor)
+        } else {
+            batch.last_sequence
+        };
+        if target <= batch.position.cursor {
+            return;
+        }
+        for (_, event) in batch.events {
+            if *stopped.borrow() {
+                return;
+            }
+            if event
+                .type_
+                .as_str()
+                .is_some_and(|kind| HANDLED_EVENTS.contains(&kind))
+                && runtime.handle(&Payload::Durable(event)).await.is_err()
+            {
+                tracing::error!("Project notification handling failed");
+            }
+        }
+        let client = runtime.client().clone();
+        match ycoding_core::exec::spawn_blocking(move || {
+            facts::advance_consumer(&client, CONSUMER, target)
+        })
+        .await
+        {
+            Ok(Ok(())) => {}
+            Ok(Err(StoreError::UnregisteredTable(_))) => return,
+            Ok(Err(_)) | Err(_) => {
+                tracing::error!("Project durable cursor advance failed");
+                return;
+            }
+        }
+        ycoding_core::exec::yield_now().await;
+    }
 }
 
 async fn drive(
     runtime: Runtime,
     feed: Feed,
     mut subscriber: Subscriber,
-    notify: Arc<Notify>,
-    mut stopped: watch::Receiver<bool>,
+    notify: Arc<WaitQueue>,
+    stopped: watch::Receiver<bool>,
+    durable: bool,
 ) {
     loop {
-        tokio::select! {_=stopped.changed()=>return,_=notify.notified()=>{}}
+        if *stopped.borrow() {
+            return;
+        }
+        let stopped_wait = std::pin::pin!(stopped.changed());
+        let notify_wait = std::pin::pin!(notify.wait());
+        if matches!(
+            futures_util::future::select(stopped_wait, notify_wait).await,
+            futures_util::future::Either::Left(_)
+        ) {
+            return;
+        }
+        let mut overflowed = false;
         loop {
             if *stopped.borrow() {
                 return;
             }
             match subscriber.next() {
                 Ok(Some(item)) => {
+                    if durable && matches!(item.payload, Payload::Durable(_)) {
+                        continue;
+                    }
                     if runtime.handle(&item.payload).await.is_err() {
                         tracing::error!("Project notification handling failed");
                     }
@@ -583,12 +692,16 @@ async fn drive(
                             return;
                         }
                     }
-                    if runtime.recover().await.is_err() {
-                        tracing::error!("Project notification recovery failed");
-                    }
+                    overflowed = true;
                     break;
                 }
             }
+        }
+        if durable && !*stopped.borrow() {
+            drain_durable_facts(&runtime, &stopped).await;
+        }
+        if overflowed && !*stopped.borrow() && runtime.recover().await.is_err() {
+            tracing::error!("Project notification recovery failed");
         }
     }
 }

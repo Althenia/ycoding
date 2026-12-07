@@ -1,6 +1,6 @@
-use crate::platform::process::Command;
+use crate::{exec::TaskHandle, platform::process::Command};
 use std::{
-    io,
+    io::{self, Read, Write},
     os::windows::{
         ffi::OsStrExt,
         io::{AsRawHandle, FromRawHandle, OwnedHandle},
@@ -11,7 +11,6 @@ use std::{
     },
     time::Duration,
 };
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use windows_sys::Win32::{
     Foundation::{HANDLE, WAIT_OBJECT_0},
     System::{
@@ -39,14 +38,16 @@ impl Drop for Console {
 }
 pub struct Terminal {
     console: Console,
-    input: tokio::sync::Mutex<tokio::fs::File>,
-    output: tokio::sync::Mutex<tokio::fs::File>,
+    input: Arc<std::fs::File>,
+    output: Arc<std::fs::File>,
 }
+pub(crate) struct Reader(Arc<std::fs::File>);
+pub(crate) struct Writer(Arc<std::fs::File>);
 pub struct Native {
     pub pid: u32,
     pub terminal: Arc<Terminal>,
     process: OwnedHandle,
-    close: Option<tokio::task::JoinHandle<()>>,
+    close: Option<TaskHandle<()>>,
     closed: bool,
 }
 
@@ -221,29 +222,26 @@ pub fn spawn(command: Command, cols: u16, rows: u16) -> io::Result<Native> {
         closed: false,
         terminal: Arc::new(Terminal {
             console,
-            input: tokio::sync::Mutex::new(tokio::fs::File::from_std(std::fs::File::from(input))),
-            output: tokio::sync::Mutex::new(tokio::fs::File::from_std(std::fs::File::from(output))),
+            input: Arc::new(std::fs::File::from(input)),
+            output: Arc::new(std::fs::File::from(output)),
         }),
     })
 }
 impl Terminal {
-    fn begin_close(&self) -> Option<tokio::task::JoinHandle<()>> {
+    fn begin_close(&self) -> Option<TaskHandle<()>> {
         let handle = self.console.0.swap(0, Ordering::AcqRel);
         if handle == 0 {
             return None;
         }
-        Some(tokio::task::spawn_blocking(move || unsafe {
+        Some(crate::exec::spawn_blocking(move || unsafe {
             ClosePseudoConsole(handle);
         }))
     }
-    pub async fn read(&self, bytes: &mut [u8]) -> io::Result<usize> {
-        match self.output.lock().await.read(bytes).await {
-            Err(error) if error.kind() == io::ErrorKind::BrokenPipe => Ok(0),
-            result => result,
-        }
+    pub(crate) fn reader(&self) -> io::Result<Reader> {
+        Ok(Reader(self.output.clone()))
     }
-    pub async fn write(&self, bytes: &[u8]) -> io::Result<()> {
-        self.input.lock().await.write_all(bytes).await
+    pub(crate) fn writer(&self) -> io::Result<Writer> {
+        Ok(Writer(self.input.clone()))
     }
     pub fn resize(&self, cols: u16, rows: u16) -> io::Result<()> {
         let result = unsafe {
@@ -261,6 +259,37 @@ impl Terminal {
             )));
         }
         Ok(())
+    }
+}
+impl Reader {
+    pub async fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
+        let file = self.0.clone();
+        let len = bytes.len();
+        let data = crate::exec::spawn_blocking(move || {
+            let mut buf = vec![0u8; len];
+            match (&*file).read(&mut buf) {
+                Ok(count) => {
+                    buf.truncate(count);
+                    Ok(buf)
+                }
+                Err(error) if error.kind() == io::ErrorKind::BrokenPipe => Ok(Vec::new()),
+                Err(error) => Err(error),
+            }
+        })
+        .await
+        .map_err(io::Error::other)??;
+        let count = data.len();
+        bytes[..count].copy_from_slice(&data);
+        Ok(count)
+    }
+}
+impl Writer {
+    pub async fn write(&mut self, bytes: &[u8]) -> io::Result<()> {
+        let file = self.0.clone();
+        let data = bytes.to_vec();
+        crate::exec::spawn_blocking(move || (&*file).write_all(&data))
+            .await
+            .map_err(io::Error::other)?
     }
 }
 impl Native {
@@ -294,18 +323,23 @@ impl Native {
                 }
                 return Ok(code);
             }
-            tokio::time::sleep(Duration::from_millis(10)).await;
+            crate::exec::sleep(Duration::from_millis(10)).await;
         }
     }
     pub async fn kill(&mut self) -> io::Result<i32> {
         if self.exited()?.is_some() {
             return self.wait().await;
         }
-        let status = tokio::process::Command::new("taskkill")
-            .args(["/pid", &self.pid.to_string(), "/T", "/F"])
-            .creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW)
-            .status()
-            .await?;
+        let pid = self.pid;
+        let status = crate::exec::spawn_blocking(move || {
+            use std::os::windows::process::CommandExt;
+            std::process::Command::new("taskkill")
+                .args(["/pid", &pid.to_string(), "/T", "/F"])
+                .creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW)
+                .status()
+        })
+        .await
+        .map_err(io::Error::other)??;
         if !status.success() && self.exited()?.is_none() {
             return Err(io::Error::other("taskkill failed to terminate PTY tree"));
         }

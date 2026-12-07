@@ -57,7 +57,7 @@ fn allow() -> AuthorizeFn {
     Arc::new(|_| Box::pin(async { Ok(Grant::noop()) }))
 }
 
-#[tokio::test]
+#[compio::test]
 async fn file_handles_keep_independent_storage_and_exact_duplicate_errors() {
     let root = workspace();
     std::fs::write(root.join("a"), b"first").unwrap();
@@ -191,7 +191,7 @@ fn http_ctx() -> HttpRequestContext {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn http_uses_original_selectors_and_field_specific_validation() {
     let seen = Arc::new(Mutex::new(Vec::new()));
     let capture = seen.clone();
@@ -407,7 +407,7 @@ async fn executor(
     )
 }
 
-#[tokio::test]
+#[compio::test]
 async fn process_authorization_and_attribution_keep_original_code_units() {
     let root = workspace();
     let inputs = Arc::new(Mutex::new(vec![]));
@@ -535,7 +535,7 @@ async fn process_authorization_and_attribution_keep_original_code_units() {
 }
 
 #[cfg(unix)]
-#[tokio::test]
+#[compio::test]
 async fn snapshot_scope_keys_and_authorization_process_ids_are_lossless() {
     let inputs = Arc::new(Mutex::new(vec![]));
     let seen = inputs.clone();
@@ -636,7 +636,7 @@ async fn snapshot_scope_keys_and_authorization_process_ids_are_lossless() {
     cache.close().await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn missing_discovery_roots_echo_two_distinct_original_ids() {
     let root = workspace();
     let (executor, ctx) =
@@ -677,7 +677,7 @@ fn dynamic_executor_errors_preserve_utf16_and_long_source_messages() {
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn discovery_ignores_unknown_utf16_tokens_and_preserves_inline_mcp() {
     let root = workspace();
     let plugin = root.join(".codex/plugins/cache/market/demo/local");
@@ -774,33 +774,33 @@ async fn discovery_ignores_unknown_utf16_tokens_and_preserves_inline_mcp() {
     executor.close().await.unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn http_stream_ids_have_independent_lifetimes_and_exact_error_text() {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    use compio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = compio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
-    let (release, released) = tokio::sync::watch::channel(false);
-    let server = tokio::spawn(async move {
+    let (release, released) = see::sync::channel(false);
+    let server = ycoding_core::exec::spawn(async move {
         let mut connections = Vec::new();
         for _ in 0..2 {
             let (mut socket, _) = listener.accept().await.unwrap();
             let mut header = Vec::new();
             while !header.ends_with(b"\r\n\r\n") {
-                let mut byte = [0];
-                assert_eq!(socket.read(&mut byte).await.unwrap(), 1);
-                header.push(byte[0]);
+                let byte = socket.read_u8().await.unwrap();
+                header.push(byte);
             }
             socket
                 .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\n")
                 .await
+                .0
                 .unwrap();
             connections.push(socket);
         }
         let mut released = released;
-        while !*released.borrow() {
+        while !*released.borrow_and_update() {
             released.changed().await.unwrap();
         }
-        connections[1].write_all(b"other").await.unwrap();
+        connections[1].write_all(b"other").await.0.unwrap();
     });
     let handler = HttpHandler::new(allow(), None).unwrap();
     let events = Arc::new(Mutex::new(vec![]));
@@ -888,7 +888,7 @@ impl ScopeProvider for RoutedProvider {
 }
 
 #[cfg(unix)]
-#[tokio::test]
+#[compio::test]
 async fn snapshot_capture_selects_the_invoking_process_active_scope() {
     for with_alias in [false, true] {
         let root = workspace();
@@ -1040,7 +1040,7 @@ async fn snapshot_capture_selects_the_invoking_process_active_scope() {
             assert!(!read.exited);
         }
         executor.close().await.unwrap();
-        tokio::task::yield_now().await;
+        ycoding_core::exec::yield_now().await;
         let events = events.lock().unwrap();
         assert!(events.iter().any(|(method, value)| method == "process/closed" && matches!(value, Value::Object(object) if object_get(object, "processId") == Some(&Value::String(id.clone())))));
     }
@@ -1166,7 +1166,7 @@ impl ScopeProvider for RecordedProvider {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn recorder_receives_original_process_attribution_http_and_denied_subjects() {
     let root = workspace();
     let records = Arc::new(RecordingInputs::default());
@@ -1280,7 +1280,7 @@ async fn recorder_receives_original_process_attribution_http_and_denied_subjects
 }
 
 #[cfg(unix)]
-#[tokio::test]
+#[compio::test]
 async fn sandbox_glob_does_not_alias_a_replacement_spelled_file() {
     let root = workspace();
     let path = root.join("item\u{fffd}");
@@ -1362,7 +1362,7 @@ fn proxy_launch(masking: bool) -> RemoteNetworkProxyLaunchConfig {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn initialize_accepts_original_client_name_without_new_validation() {
     let root = workspace();
     let (executor, _) = executor(&root, Arc::new(Policy(Arc::new(Mutex::new(vec![])))), None).await;
@@ -1386,7 +1386,7 @@ async fn initialize_accepts_original_client_name_without_new_validation() {
 }
 
 #[cfg(unix)]
-#[tokio::test]
+#[compio::test]
 async fn executor_masking_requires_explicit_upstream_trust_before_process_launch() {
     let root = workspace();
     let executor = Executor::new(ExecutorOptions {
@@ -1508,7 +1508,7 @@ async fn executor_masking_requires_explicit_upstream_trust_before_process_launch
 }
 
 #[cfg(target_os = "macos")]
-#[tokio::test]
+#[compio::test]
 async fn executor_reuses_broker_across_processes_and_protected_snapshot_replay() {
     use ycoding_core::cca::{
         mitm_ca::MitmAuthority, network_proxy::NetworkProxyUpstreamTrust,

@@ -1,10 +1,10 @@
+use maitake_sync::Semaphore;
 use std::{
     future::{Future, poll_fn},
     pin::Pin,
     sync::{Arc, Mutex},
     task::Poll,
 };
-use tokio::sync::{Semaphore, mpsc};
 use ycoding_core::session::run_coordinator::{
     Coordinator, Drain, DrainRequest, Error, InterruptReason, Outcome, RunFuture,
 };
@@ -12,7 +12,7 @@ use ycoding_schema::session;
 
 struct Gate {
     calls: Arc<Mutex<Vec<(session::Id, bool)>>>,
-    started: mpsc::UnboundedSender<session::Id>,
+    started: async_channel::Sender<session::Id>,
     permits: Arc<Semaphore>,
 }
 impl Drain for Gate {
@@ -25,15 +25,15 @@ impl Drain for Gate {
                 .lock()
                 .unwrap()
                 .push((request.session_id.clone(), request.force));
-            started.send(request.session_id).unwrap();
-            permits.acquire().await.unwrap().forget();
+            started.try_send(request.session_id).unwrap();
+            permits.acquire(1).await.unwrap().forget();
             Ok(())
         })
     }
 }
 
-fn setup() -> (Coordinator, Arc<Gate>, mpsc::UnboundedReceiver<session::Id>) {
-    let (started, receiver) = mpsc::unbounded_channel();
+fn setup() -> (Coordinator, Arc<Gate>, async_channel::Receiver<session::Id>) {
+    let (started, receiver) = async_channel::unbounded();
     let runner = Arc::new(Gate {
         calls: Arc::new(Mutex::new(Vec::new())),
         started,
@@ -56,27 +56,31 @@ async fn pending(future: Pin<&mut impl Future<Output = Outcome>>) {
 #[test]
 fn runtime_drop_discards_pending_wakes_and_releases_admitted_waiters() {
     const CHILD: &str = "YCODING_COORDINATOR_DROP_CHILD";
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap();
+    let runtime = compio::runtime::Runtime::new().unwrap();
     if std::env::var_os(CHILD).is_none() {
         runtime.block_on(async {
-            let mut child = tokio::process::Command::new(std::env::current_exe().unwrap())
+            let child = compio::process::Command::new(std::env::current_exe().unwrap())
                 .args([
                     "--exact",
                     "runtime_drop_discards_pending_wakes_and_releases_admitted_waiters",
                     "--nocapture",
                 ])
                 .env(CHILD, "1")
-                .kill_on_drop(true)
                 .spawn()
                 .unwrap();
+            let pid = child.id();
             let status =
-                match tokio::time::timeout(std::time::Duration::from_secs(5), child.wait()).await {
+                match ycoding_core::exec::timeout(std::time::Duration::from_secs(5), child.wait())
+                    .await
+                {
                     Ok(status) => status.unwrap(),
                     Err(_) => {
-                        child.kill().await.unwrap();
+                        #[cfg(unix)]
+                        unsafe {
+                            libc::kill(pid as i32, libc::SIGKILL);
+                        }
+                        #[cfg(not(unix))]
+                        let _ = pid;
                         panic!("runtime teardown blocked with a pending wake");
                     }
                 };
@@ -89,18 +93,14 @@ fn runtime_drop_discards_pending_wakes_and_releases_admitted_waiters() {
     }
     drop(runtime);
     for polled in [false, true] {
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        let (coordinator, runner, mut started) = setup();
+        let runtime = compio::runtime::Runtime::new().unwrap();
+        let (coordinator, runner, started) = setup();
         let session = id();
         let mut joined = Box::pin(coordinator.run(&session));
-        {
-            let _entered = runtime.enter();
+        runtime.enter(|| {
             let mut context = std::task::Context::from_waker(std::task::Waker::noop());
             assert!(joined.as_mut().poll(&mut context).is_pending());
-        }
+        });
         if polled {
             runtime.block_on(async { started.recv().await.unwrap() });
         }
@@ -117,13 +117,9 @@ fn runtime_drop_discards_pending_wakes_and_releases_admitted_waiters() {
             Poll::Ready(Err(Error::Panicked))
         ));
     }
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap();
-    let handle = runtime.handle().clone();
-    drop(runtime);
-    let _entered = handle.enter();
+    let pool = ycoding_core::exec::CorePool::new(1).unwrap();
+    ycoding_core::exec::CorePool::install_global(pool.clone());
+    pool.shutdown();
     let (coordinator, runner, _started) = setup();
     let session = id();
     coordinator.wake(&session).unwrap();
@@ -141,13 +137,14 @@ fn runtime_drop_discards_pending_wakes_and_releases_admitted_waiters() {
     drop(transition);
     assert!(coordinator.active().is_empty());
     assert!(runner.calls.lock().unwrap().is_empty());
+    ycoding_core::exec::CorePool::clear_global();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn resume_admission_returns_before_drain_and_keeps_coordinator_ownership() {
-    let (coordinator, runner, mut started) = setup();
+    let (coordinator, runner, started) = setup();
     let session = id();
-    tokio::time::timeout(
+    ycoding_core::exec::timeout(
         std::time::Duration::from_secs(2),
         coordinator.request_resume(&session),
     )
@@ -172,9 +169,9 @@ async fn resume_admission_returns_before_drain_and_keeps_coordinator_ownership()
     ));
 }
 
-#[tokio::test]
+#[compio::test]
 async fn resume_admission_waits_for_a_transition_without_losing_force() {
-    let (coordinator, runner, mut started) = setup();
+    let (coordinator, runner, started) = setup();
     let session = id();
     let mut transition =
         Box::pin(coordinator.with_transition(&session, std::future::pending::<()>()));
@@ -187,7 +184,7 @@ async fn resume_admission_waits_for_a_transition_without_losing_force() {
     pending(admission.as_mut()).await;
     assert!(runner.calls.lock().unwrap().is_empty());
     drop(transition);
-    tokio::time::timeout(std::time::Duration::from_secs(2), admission)
+    ycoding_core::exec::timeout(std::time::Duration::from_secs(2), admission)
         .await
         .unwrap()
         .unwrap();
@@ -196,10 +193,10 @@ async fn resume_admission_waits_for_a_transition_without_losing_force() {
     coordinator.shutdown().await.unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn resume_admission_waits_for_interrupted_cleanup_but_not_the_next_drain() {
-    let (_, runner, mut started) = setup();
-    let (settling, mut settled) = mpsc::unbounded_channel();
+    let (_, runner, started) = setup();
+    let (settling, settled) = async_channel::unbounded();
     let release = Arc::new(Semaphore::new(0));
     let coordinator = Coordinator::new(Arc::new(Hooks {
         runner: runner.clone(),
@@ -221,7 +218,7 @@ async fn resume_admission_waits_for_interrupted_cleanup_but_not_the_next_drain()
     let mut admission = Box::pin(coordinator.request_resume(&session));
     pending(admission.as_mut()).await;
     release.add_permits(1);
-    tokio::time::timeout(std::time::Duration::from_secs(2), admission)
+    ycoding_core::exec::timeout(std::time::Duration::from_secs(2), admission)
         .await
         .unwrap()
         .unwrap();
@@ -234,9 +231,9 @@ async fn resume_admission_waits_for_interrupted_cleanup_but_not_the_next_drain()
     coordinator.shutdown().await.unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn joins_concurrent_resumes_for_one_session_and_wake_started_execution() {
-    let (coordinator, runner, mut started) = setup();
+    let (coordinator, runner, started) = setup();
     let session = id();
     let mut first = Box::pin(coordinator.run(&session));
     pending(first.as_mut()).await;
@@ -267,9 +264,9 @@ async fn joins_concurrent_resumes_for_one_session_and_wake_started_execution() {
     coordinator.shutdown().await.unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn coalesces_active_wakes_into_one_advisory_redrain() {
-    let (coordinator, runner, mut started) = setup();
+    let (coordinator, runner, started) = setup();
     coordinator.wake(&id()).unwrap();
     started.recv().await.unwrap();
     for _ in 0..100 {
@@ -290,9 +287,9 @@ async fn coalesces_active_wakes_into_one_advisory_redrain() {
     coordinator.shutdown().await.unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn different_sessions_run_concurrently_and_idle_wait_never_starts_work() {
-    let (coordinator, runner, mut started) = setup();
+    let (coordinator, runner, started) = setup();
     coordinator.await_idle(&id()).await;
     assert!(runner.calls.lock().unwrap().is_empty());
     let other = session::Id::new("ses_two").unwrap();
@@ -307,9 +304,9 @@ async fn different_sessions_run_concurrently_and_idle_wait_never_starts_work() {
     coordinator.shutdown().await.unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn interruption_clears_the_doorbell_and_waits_for_settlement_while_idle_is_noop() {
-    let (coordinator, runner, mut started) = setup();
+    let (coordinator, runner, started) = setup();
     coordinator
         .interrupt(&id(), InterruptReason::User)
         .await
@@ -327,15 +324,15 @@ async fn interruption_clears_the_doorbell_and_waits_for_settlement_while_idle_is
     assert!(matches!(coordinator.wake(&id()), Err(Error::Closed)));
 }
 
-#[tokio::test]
+#[compio::test]
 async fn transitions_serialize_and_forward_only_one_advisory_doorbell_after_last_release() {
-    let (coordinator, runner, mut started) = setup();
+    let (coordinator, runner, started) = setup();
     let session = id();
-    let (release, gate) = tokio::sync::oneshot::channel();
-    let (entered, entering) = tokio::sync::oneshot::channel();
+    let (release, gate) = futures_channel::oneshot::channel();
+    let (entered, entering) = futures_channel::oneshot::channel();
     let transition_coordinator = coordinator.clone();
     let transition_id = session.clone();
-    let transition = tokio::spawn(async move {
+    let transition = ycoding_core::exec::spawn(async move {
         transition_coordinator
             .with_transition(&transition_id, async {
                 entered.send(()).unwrap();
@@ -381,9 +378,9 @@ async fn transitions_serialize_and_forward_only_one_advisory_doorbell_after_last
     coordinator.shutdown().await.unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn cancelled_transition_releases_reservation_and_explicit_resume_waits() {
-    let (coordinator, runner, mut started) = setup();
+    let (coordinator, runner, started) = setup();
     let session = id();
     let mut transition =
         Box::pin(coordinator.with_transition(&session, std::future::pending::<()>()));
@@ -406,7 +403,7 @@ async fn cancelled_transition_releases_reservation_and_explicit_resume_waits() {
 
 struct Hooks {
     runner: Arc<Gate>,
-    settling: mpsc::UnboundedSender<Outcome>,
+    settling: async_channel::Sender<Outcome>,
     release: Arc<Semaphore>,
     failure: Mutex<Option<Outcome>>,
     panic: bool,
@@ -428,17 +425,17 @@ impl Drain for Hooks {
         let settling = self.settling.clone();
         let release = self.release.clone();
         Box::pin(async move {
-            settling.send(outcome).unwrap();
-            release.acquire().await.unwrap().forget();
+            settling.try_send(outcome).unwrap();
+            release.acquire(1).await.unwrap().forget();
             Ok(())
         })
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn repeated_interrupts_join_the_same_settlement_without_waiting_for_a_successor() {
-    let (_, runner, mut started) = setup();
-    let (settling, mut outcomes) = mpsc::unbounded_channel();
+    let (_, runner, started) = setup();
+    let (settling, outcomes) = async_channel::unbounded();
     let release = Arc::new(Semaphore::new(0));
     let coordinator = Coordinator::new(Arc::new(Hooks {
         runner,
@@ -462,7 +459,7 @@ async fn repeated_interrupts_join_the_same_settlement_without_waiting_for_a_succ
     pending(interrupt.as_mut()).await;
     coordinator.wake(&session).unwrap();
     release.add_permits(1);
-    tokio::time::timeout(std::time::Duration::from_secs(2), interrupt)
+    ycoding_core::exec::timeout(std::time::Duration::from_secs(2), interrupt)
         .await
         .expect("interrupt waited for a successor drain")
         .unwrap();
@@ -472,10 +469,10 @@ async fn repeated_interrupts_join_the_same_settlement_without_waiting_for_a_succ
     coordinator.shutdown().await.unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn late_interrupt_is_noop_after_terminal_settlement_starts() {
-    let (_, runner, mut started) = setup();
-    let (settling, mut settled) = mpsc::unbounded_channel();
+    let (_, runner, started) = setup();
+    let (settling, settled) = async_channel::unbounded();
     let release = Arc::new(Semaphore::new(0));
     let coordinator = Coordinator::new(Arc::new(Hooks {
         runner: runner.clone(),
@@ -503,10 +500,10 @@ async fn late_interrupt_is_noop_after_terminal_settlement_starts() {
     coordinator.shutdown().await.unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn runner_defect_runs_settlement_before_releasing_waiters() {
-    let (_, runner, mut started) = setup();
-    let (settling, mut settled) = mpsc::unbounded_channel();
+    let (_, runner, started) = setup();
+    let (settling, settled) = async_channel::unbounded();
     let release = Arc::new(Semaphore::new(0));
     let coordinator = Coordinator::new(Arc::new(Hooks {
         runner: runner.clone(),
@@ -520,9 +517,12 @@ async fn runner_defect_runs_settlement_before_releasing_waiters() {
     pending(resumed.as_mut()).await;
     started.recv().await.unwrap();
     runner.permits.add_permits(1);
-    tokio::select! {
-        outcome = settled.recv() => assert!(matches!(outcome, Some(Err(Error::Panicked)))),
-        outcome = resumed.as_mut() => panic!("waiter bypassed settlement: {outcome:?}"),
+    {
+        use futures_util::FutureExt;
+        futures_util::select! {
+            outcome = settled.recv().fuse() => assert!(matches!(outcome, Ok(Err(Error::Panicked)))),
+            outcome = resumed.as_mut().fuse() => panic!("waiter bypassed settlement: {outcome:?}"),
+        }
     }
     pending(resumed.as_mut()).await;
     release.add_permits(1);
@@ -531,10 +531,10 @@ async fn runner_defect_runs_settlement_before_releasing_waiters() {
     coordinator.shutdown().await.unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn followup_wakes_share_one_busy_period_and_dropped_joiners_do_not_cancel_it() {
-    let (_, runner, mut started) = setup();
-    let (settling, mut settled) = mpsc::unbounded_channel();
+    let (_, runner, started) = setup();
+    let (settling, settled) = async_channel::unbounded();
     let release = Arc::new(Semaphore::new(0));
     let coordinator = Coordinator::new(Arc::new(Hooks {
         runner: runner.clone(),
@@ -575,10 +575,10 @@ async fn followup_wakes_share_one_busy_period_and_dropped_joiners_do_not_cancel_
     coordinator.shutdown().await.unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn failure_doorbells_register_successor_before_original_waiters_resolve() {
-    let (_, runner, mut started) = setup();
-    let (settling, mut settled) = mpsc::unbounded_channel();
+    let (_, runner, started) = setup();
+    let (settling, settled) = async_channel::unbounded();
     let release = Arc::new(Semaphore::new(0));
     let coordinator = Coordinator::new(Arc::new(Hooks {
         runner: runner.clone(),
@@ -630,10 +630,10 @@ async fn failure_doorbells_register_successor_before_original_waiters_resolve() 
     coordinator.shutdown().await.unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn resume_during_interruption_waits_for_cleanup_then_forces_new_work() {
-    let (_, runner, mut started) = setup();
-    let (settling, mut settled) = mpsc::unbounded_channel();
+    let (_, runner, started) = setup();
+    let (settling, settled) = async_channel::unbounded();
     let release = Arc::new(Semaphore::new(0));
     let coordinator = Coordinator::new(Arc::new(Hooks {
         runner: runner.clone(),
@@ -652,8 +652,8 @@ async fn resume_during_interruption_waits_for_cleanup_then_forces_new_work() {
         Err(Error::Interrupted(InterruptReason::User))
     ));
     let resumed_coordinator = coordinator.clone();
-    let (waiting, waiter) = tokio::sync::oneshot::channel();
-    let resumed = tokio::spawn(async move {
+    let (waiting, waiter) = futures_channel::oneshot::channel();
+    let resumed = ycoding_core::exec::spawn(async move {
         let session = id();
         let mut resumed = Box::pin(resumed_coordinator.run(&session));
         pending(resumed.as_mut()).await;
@@ -680,10 +680,10 @@ async fn resume_during_interruption_waits_for_cleanup_then_forces_new_work() {
     coordinator.shutdown().await.unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn transition_preserves_a_preinterrupt_doorbell_and_cleanup_wakes() {
-    let (_, runner, mut started) = setup();
-    let (settling, mut settled) = mpsc::unbounded_channel();
+    let (_, runner, started) = setup();
+    let (settling, settled) = async_channel::unbounded();
     let release = Arc::new(Semaphore::new(0));
     let coordinator = Coordinator::new(Arc::new(Hooks {
         runner: runner.clone(),
@@ -735,13 +735,13 @@ async fn transition_preserves_a_preinterrupt_doorbell_and_cleanup_wakes() {
 
 struct Chain {
     coordinator: Mutex<Option<Coordinator>>,
-    released: mpsc::UnboundedSender<()>,
+    released: async_channel::Sender<()>,
 }
 
-struct ChainGuard(mpsc::UnboundedSender<()>);
+struct ChainGuard(async_channel::Sender<()>);
 impl Drop for ChainGuard {
     fn drop(&mut self) {
-        self.0.send(()).unwrap();
+        self.0.try_send(()).unwrap();
     }
 }
 
@@ -760,9 +760,9 @@ impl Drain for Chain {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn awaited_child_can_request_interruption_of_its_own_active_chain() {
-    let (released, mut receiver) = mpsc::unbounded_channel();
+    let (released, receiver) = async_channel::unbounded();
     let chain = Arc::new(Chain {
         coordinator: Mutex::new(None),
         released,

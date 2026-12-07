@@ -362,7 +362,7 @@ fn latest_recent_and_unsettled_tool_messages_read_only_rows_after_the_completed_
     assert_eq!(recent, named(&[3, 4, 6, 8, 9, 10, 11]));
 }
 
-#[tokio::test]
+#[compio::test]
 async fn observation_state_skips_unrelated_corrupt_payloads_and_ignores_untrusted_observations() {
     let store = support::store();
     let service = Service::new(store.client());
@@ -384,7 +384,7 @@ async fn observation_state_skips_unrelated_corrupt_payloads_and_ignores_untruste
     assert!(service.model_history(&id()).is_err());
 }
 
-#[tokio::test]
+#[compio::test]
 async fn observation_state_selects_the_newest_trusted_text_per_source_in_chronological_discovery() {
     let store = support::store();
     let service = Service::new(store.client());
@@ -421,7 +421,7 @@ async fn observation_state_selects_the_newest_trusted_text_per_source_in_chronol
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn observation_state_pages_past_untrusted_rows_to_find_older_trusted_observations() {
     let store = support::store();
     let service = Service::new(store.client());
@@ -607,7 +607,7 @@ fn paged(service: &Service, session: &session::Id, limit: usize) -> Vec<session_
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn ended_local_checkpoint_defines_canonical_retained_floor() {
     let store = support::store();
     let client = store.client();
@@ -647,7 +647,7 @@ async fn ended_local_checkpoint_defines_canonical_retained_floor() {
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn failed_remote_unended_and_changed_checkpoints_keep_the_full_canonical_history() {
     let store = support::store();
     let client = store.client();
@@ -731,7 +731,7 @@ async fn failed_remote_unended_and_changed_checkpoints_keep_the_full_canonical_h
     full("ses_changed", &changed.ids.first_user);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn oldest_snapshot_and_transcript_start_with_checkpoint() {
     let store = support::store();
     let client = store.client();
@@ -766,7 +766,7 @@ async fn oldest_snapshot_and_transcript_start_with_checkpoint() {
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn checkpoint_cursors_limits_and_instruction_notices_do_not_leak_covered_rows() {
     let store = support::store();
     let client = store.client();

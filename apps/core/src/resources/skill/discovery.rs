@@ -32,8 +32,9 @@ pub async fn pull(url: &str, cache: &Path) -> Result<Pull, Error> {
     let index = source
         .join("index.json")
         .map_err(|_| Error::Rejected("Invalid skill source URL"))?;
-    let http = reqwest::Client::builder()
-        .retry(reqwest::retry::never())
+    let _ = compio::rustls::crypto::ring::default_provider().install_default();
+    let http = crate::exec::http_client_builder()
+        .use_rustls_default()
         .build()
         .map_err(|_| Error::Rejected("Could not initialize skill HTTP client"))?;
     let index = match get(&http, index.as_str(), true)
@@ -109,7 +110,7 @@ pub async fn pull(url: &str, cache: &Path) -> Result<Pull, Error> {
         diagnostics: Vec::new(),
     };
     for chunk in plans.chunks(4) {
-        let settled = tokio::join!(
+        let settled = futures_util::join!(
             optional_load(&http, chunk.first()),
             optional_load(&http, chunk.get(1)),
             optional_load(&http, chunk.get(2)),
@@ -157,7 +158,7 @@ fn decode_index(value: &JsonValue) -> Result<Vec<IndexSkill>, Error> {
         })
         .collect()
 }
-async fn optional_load(http: &reqwest::Client, plan: Option<&Plan>) -> Result<Option<Pull>, Error> {
+async fn optional_load(http: &cyper::Client, plan: Option<&Plan>) -> Result<Option<Pull>, Error> {
     match plan {
         Some(plan) => load(http, plan.clone()).await.map(Some),
         None => Ok(None),
@@ -192,7 +193,7 @@ fn decoded_segment(value: &str) -> Option<String> {
     }
     String::from_utf8(output).ok()
 }
-async fn load(http: &reqwest::Client, plan: Plan) -> Result<Pull, Error> {
+async fn load(http: &cyper::Client, plan: Plan) -> Result<Pull, Error> {
     let version_file = plan.root.join(".ycoding-version");
     let current = read_text(&version_file)?;
     let refresh = plan
@@ -280,7 +281,7 @@ struct Downloaded {
     diagnostics: Vec<Diagnostic>,
 }
 async fn download_files(
-    http: &reqwest::Client,
+    http: &cyper::Client,
     files: &[(String, PathBuf)],
     buffered: bool,
 ) -> Result<Downloaded, Error> {
@@ -289,7 +290,7 @@ async fn download_files(
         diagnostics: Vec::new(),
     };
     for chunk in files.chunks(8) {
-        let settled = tokio::join!(
+        let settled = futures_util::join!(
             fetch_file(http, chunk.first()),
             fetch_file(http, chunk.get(1)),
             fetch_file(http, chunk.get(2)),
@@ -336,7 +337,7 @@ async fn download_files(
     Ok(downloaded)
 }
 async fn fetch_file(
-    http: &reqwest::Client,
+    http: &cyper::Client,
     file: Option<&(String, PathBuf)>,
 ) -> Result<Option<(PathBuf, Vec<u8>)>, Error> {
     let Some((url, path)) = file else {
@@ -347,15 +348,19 @@ async fn fetch_file(
     }
     Ok(Some((path.clone(), get(http, url, false).await?)))
 }
-async fn get(http: &reqwest::Client, url: &str, json: bool) -> Result<Vec<u8>, Error> {
+async fn get(http: &cyper::Client, url: &str, json: bool) -> Result<Vec<u8>, Error> {
     for attempt in 0..3 {
-        let request = http.get(url);
+        let request = http
+            .get(url)
+            .map_err(|_| Error::Rejected("Failed to download skill resource"))?;
         let request = if json {
-            request.header(reqwest::header::ACCEPT, "application/json")
+            request
+                .header(http::header::ACCEPT, "application/json")
+                .map_err(|_| Error::Rejected("Failed to download skill resource"))?
         } else {
             request
         };
-        let response = request.send().await;
+        let response = Box::pin(request.send()).await;
         let retry = match response {
             Ok(response) if response.status().is_success() => match response.bytes().await {
                 Ok(bytes) => return Ok(bytes.to_vec()),
@@ -375,7 +380,7 @@ async fn get(http: &reqwest::Client, url: &str, json: bool) -> Result<Vec<u8>, E
             .fill(&mut random)
             .map_err(|_| Error::Rejected("Could not schedule skill retry"))?;
         let jitter = 0.8 + f64::from(random[0]) / 255.0 * 0.4;
-        tokio::time::sleep(Duration::from_secs_f64(
+        crate::exec::sleep(Duration::from_secs_f64(
             0.2 * f64::from(1 << attempt) * jitter,
         ))
         .await;

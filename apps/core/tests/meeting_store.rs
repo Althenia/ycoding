@@ -79,7 +79,7 @@ async fn database(fixture: &Fixture) -> MeetingDatabase {
     database
 }
 
-#[tokio::test]
+#[compio::test]
 async fn creating_a_meeting_is_idempotent_and_rejects_a_changed_replay() {
     let fixture = Fixture::new();
     let database = database(&fixture).await;
@@ -112,7 +112,7 @@ async fn creating_a_meeting_is_idempotent_and_rejects_a_changed_replay() {
     database.close().await.unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn updates_set_and_clear_optional_fields_without_touching_the_rest() {
     let fixture = Fixture::new();
     let database = database(&fixture).await;
@@ -162,7 +162,7 @@ async fn updates_set_and_clear_optional_fields_without_touching_the_rest() {
     database.close().await.unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn segments_promote_correct_and_keep_final_sequences_unique_and_monotonic() {
     let fixture = Fixture::new();
     let database = database(&fixture).await;
@@ -222,7 +222,7 @@ async fn segments_promote_correct_and_keep_final_sequences_unique_and_monotonic(
     database.close().await.unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn child_records_round_trip_in_insertion_order_and_approvals_are_immutable() {
     let fixture = Fixture::new();
     let database = database(&fixture).await;
@@ -294,7 +294,7 @@ async fn child_records_round_trip_in_insertion_order_and_approvals_are_immutable
     database.close().await.unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn recovery_interrupts_capture_running_jobs_and_applying_proposals_after_restart() {
     let fixture = Fixture::new();
     let database = database(&fixture).await;
@@ -340,7 +340,7 @@ async fn recovery_interrupts_capture_running_jobs_and_applying_proposals_after_r
     reopened.close().await.unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn deletion_and_retention_erase_data_and_the_facade_keeps_serving_the_replacement_file() {
     let fixture = Fixture::new();
     let database = database(&fixture).await;
@@ -384,7 +384,7 @@ async fn deletion_and_retention_erase_data_and_the_facade_keeps_serving_the_repl
 }
 
 #[cfg(unix)]
-#[tokio::test]
+#[compio::test]
 async fn the_database_is_private_single_owner_and_closed_stores_reject_operations() {
     use std::os::unix::fs::PermissionsExt;
     let fixture = Fixture::new();

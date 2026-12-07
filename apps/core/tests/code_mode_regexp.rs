@@ -66,7 +66,7 @@ async fn value(code: &str) -> JsonValue {
         .unwrap()
 }
 
-#[tokio::test]
+#[compio::test]
 async fn regexp_literals_constructor_cursor_and_brand() {
     for (code, expected) in [
         (
@@ -86,12 +86,12 @@ async fn regexp_literals_constructor_cursor_and_brand() {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn regexp_operations_that_ignore_last_index_do_not_coerce_it() {
     assert_eq!(value("const r=/a/;r.lastIndex=()=>1;const a=r.exec('a');const g=/a/g;g.lastIndex=()=>1;const search='a'.search(g);const split='a'.split(g);const all='a'.match(g);return [a[0],typeof r.lastIndex,search,typeof g.lastIndex,split,all,g.lastIndex]").await,parse_json("[\"a\",\"function\",0,\"number\",[\"\",\"\"],[\"a\"],0]").unwrap());
 }
 
-#[tokio::test]
+#[compio::test]
 async fn console_logs_preserve_raw_lone_surrogates() {
     let result = runtime()
         .execute(
@@ -107,7 +107,7 @@ async fn console_logs_preserve_raw_lone_surrogates() {
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn regexp_interpreter_only_baseline_groups() {
     let runtime = runtime();
     let flags = runtime
@@ -133,7 +133,7 @@ async fn regexp_interpreter_only_baseline_groups() {
     assert_eq!(value("const rejects=(input)=>{try {RegExp.escape(input);return false} catch(error){return error.name==='TypeError'}}; return [rejects(123),rejects({}),rejects([]),rejects(null),rejects(undefined)]").await,parse_json("[true,true,true,true,true]").unwrap());
 }
 
-#[tokio::test]
+#[compio::test]
 async fn remaining_eight_committed_regexp_baseline_groups() {
     let result = runtime().execute("console.log({m:new Map([['a',1]]),when:new Date(0),r:/ab/g,s:new Set([1,2])}); console.log([new Date(0)]); return null", Cancellation::default()).await;
     assert_eq!(result.value, Ok(JsonValue::Null));
@@ -206,7 +206,7 @@ async fn remaining_eight_committed_regexp_baseline_groups() {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn invalid_regexp_patterns_name_the_call_and_input() {
     for (code, message) in [
         (
@@ -225,7 +225,7 @@ async fn invalid_regexp_patterns_name_the_call_and_input() {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn regexp_match_metadata_string_helpers_and_callbacks() {
     for (code, expected) in [
         (
@@ -262,7 +262,7 @@ async fn regexp_match_metadata_string_helpers_and_callbacks() {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn regexp_match_results_carry_index_input_and_groups_in_key_order() {
     for (code, expected) in [
         (
@@ -294,7 +294,7 @@ async fn regexp_match_results_carry_index_input_and_groups_in_key_order() {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn native_regexp_work_obeys_the_selected_deadline_outside_js_catch() {
     let runtime = Runtime::new(
         Arc::new(Host),
@@ -326,7 +326,7 @@ impl RegExpEngine for WorkLimited {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn native_regexp_work_limit_is_not_a_catchable_syntax_error() {
     let runtime = Runtime::new(
         Arc::new(Host),

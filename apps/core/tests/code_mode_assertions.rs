@@ -1,4 +1,5 @@
 mod code_mode_regexp_fixture;
+use maitake_sync::WaitQueue;
 use std::{
     collections::BTreeMap,
     sync::{
@@ -6,7 +7,6 @@ use std::{
         atomic::{AtomicBool, Ordering},
     },
 };
-use tokio::sync::Notify;
 use ycoding_core::tools::code_mode::{
     Cancellation, ExecutionLimits, ExecutionResult, Runtime, ToolDescription, ToolFailure,
     ToolFuture, ToolHost,
@@ -16,7 +16,7 @@ use ycoding_schema::{JsonObject, JsonValue, LosslessString, parse_json};
 #[derive(Default)]
 struct Gate {
     open: AtomicBool,
-    notification: Notify,
+    notification: WaitQueue,
 }
 #[derive(Default)]
 struct Host {
@@ -92,18 +92,26 @@ impl ToolHost for Host {
                 .clone();
             if path.as_str() == Some("host.open") {
                 let previous = gate.open.swap(true, Ordering::AcqRel);
-                gate.notification.notify_waiters();
+                gate.notification.wake_all();
                 return Ok(Some(JsonValue::Bool(!previous)));
             }
             loop {
-                let notified = gate.notification.notified();
-                tokio::pin!(notified);
-                notified.as_mut().enable();
+                let notified = gate.notification.wait();
+                futures_util::pin_mut!(notified);
+                let _ = notified.as_mut().subscribe();
                 if gate.open.load(Ordering::Acquire) {
                     self.completed.fetch_add(1, Ordering::AcqRel);
                     return Ok(Some(id));
                 }
-                tokio::select! { _ = cancellation.cancelled() => return Err(ToolFailure::Cancelled), _ = notified => {} }
+                match futures_util::future::select(
+                    std::pin::pin!(cancellation.cancelled()),
+                    notified,
+                )
+                .await
+                {
+                    futures_util::future::Either::Left(_) => return Err(ToolFailure::Cancelled),
+                    futures_util::future::Either::Right(_) => {}
+                }
             }
         })
     }
@@ -259,7 +267,7 @@ fn assertion_matches(case: &JsonObject, actual: &JsonValue) -> bool {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn committed_typescript_literal_assertions() {
     let fixture = corpus();
     let Some(JsonValue::Array(cases)) = fixture.get(&"cases".into()) else {
@@ -439,7 +447,7 @@ fn math_comparison_rejects_nonfinite_values_wrong_signs_and_signed_zero_changes(
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn transcendental_math_preserves_specified_special_values() {
     let runtime = Runtime::new(
         Arc::new(Host::default()),
@@ -491,7 +499,7 @@ fn manual_translations_name_existing_rust_tests_and_exclusions_state_concrete_re
             (line.starts_with(&format!("fn {rust}("))
                 || line.starts_with(&format!("async fn {rust}(")))
                 && index > 0
-                && matches!(lines[index - 1].trim(), "#[test]" | "#[tokio::test]")
+                && matches!(lines[index - 1].trim(), "#[test]" | "#[compio::test]")
         });
         assert!(declared, "{file} must declare test {rust}: {entry:?}");
     }
@@ -511,7 +519,7 @@ fn manual_translations_name_existing_rust_tests_and_exclusions_state_concrete_re
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn sort_comparators_are_validated_even_when_nothing_is_compared() {
     let runtime = Runtime::new(
         Arc::new(Host::default()),

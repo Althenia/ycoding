@@ -68,7 +68,7 @@ impl Routes {
         for declaration in &ordered {
             let plugin = plugins.clone();
             let identity = declaration.identity;
-            tokio::task::spawn_blocking(move || {
+            crate::exec::spawn_blocking(move || {
                 let declaration = plugin.declaration(identity)?;
                 plugin.invoke(declaration, Call::Init)
             })
@@ -94,7 +94,7 @@ impl Routes {
                         move |input, _| {
                             let owner = owner.clone();
                             Box::pin(async move {
-                                let structured = tokio::task::spawn_blocking(move || {
+                                let structured = crate::exec::spawn_blocking(move || {
                                     owner.tool(identity, name, &input)
                                 })
                                 .await
@@ -153,7 +153,7 @@ async fn callbacks(
     name: &str,
 ) -> Result<(), Refusal> {
     let name = name.to_owned();
-    tokio::task::spawn_blocking(move || {
+    crate::exec::spawn_blocking(move || {
         route_callbacks(&plugins.declarations, family, &name, |declaration, call| {
             plugins.invoke(declaration, call).map(|_| ())
         })

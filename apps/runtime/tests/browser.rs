@@ -1,6 +1,7 @@
 mod support;
 
 use prost::{Message, Name};
+use see::sync as watch;
 use std::{
     sync::{
         Arc, Mutex,
@@ -9,7 +10,6 @@ use std::{
     time::Duration,
 };
 use support::*;
-use tokio::sync::{mpsc, watch};
 use ycoding_core::{
     platform::{
         browser::{admission::Admission, bridge::Transport, isolated, protocol, service},
@@ -43,7 +43,7 @@ fn error<T: Message + Default + Name>(outcome: Outcome) -> T {
 }
 
 async fn call<T: Message>(client: &mut Client, name: &str, id: &str, request: T) -> Outcome {
-    tokio::time::timeout(
+    ycoding_core::exec::timeout(
         WAIT,
         client.call(name, session_scope(id), request.encode_to_vec()),
     )
@@ -52,7 +52,7 @@ async fn call<T: Message>(client: &mut Client, name: &str, id: &str, request: T)
 }
 
 struct Extension {
-    sender: mpsc::Sender<JsonValue>,
+    sender: async_channel::Sender<JsonValue>,
     sent: AtomicUsize,
     fault: AtomicUsize,
 }
@@ -68,13 +68,14 @@ impl Transport for Extension {
 async fn script(
     bridge: Arc<ycoding_core::platform::browser::bridge::Bridge>,
     extension: Arc<Extension>,
-    mut frames: mpsc::Receiver<JsonValue>,
-    mut stop: watch::Receiver<bool>,
+    frames: async_channel::Receiver<JsonValue>,
+    stop: watch::Receiver<bool>,
 ) {
     loop {
-        let message = tokio::select! {
-            _ = stop.changed() => return,
-            value = frames.recv() => match value { Some(value) => value, None => return },
+        use futures_util::FutureExt;
+        let message = futures_util::select! {
+            _ = stop.changed().fuse() => return,
+            value = frames.recv().fuse() => match value { Ok(value) => value, Err(_) => return },
         };
         let path = JsonPath::default();
         let object = ObjectDecoder::new(&message, &path).unwrap();
@@ -173,7 +174,7 @@ impl isolated::Executor for Factory {
     ) -> Future<'_, Result<Arc<dyn isolated::Runtime>, isolated::ExecutorError>> {
         Box::pin(async move {
             self.0.launches.fetch_add(1, Ordering::SeqCst);
-            self.0.closed.send_replace(false);
+            let _ = self.0.closed.send_replace(false);
             Ok(self.0.clone() as Arc<dyn isolated::Runtime>)
         })
     }
@@ -228,7 +229,7 @@ impl isolated::Runtime for Native {
     fn close(&self) -> Future<'_, Result<(), isolated::ExecutorError>> {
         Box::pin(async move {
             self.closes.fetch_add(1, Ordering::SeqCst);
-            self.closed.send_replace(true);
+            let _ = self.closed.send_replace(true);
             Ok(())
         })
     }
@@ -308,7 +309,7 @@ async fn observed(client: &mut Client, id: &str, call_id: &str) -> v5::BrowserOb
     .data
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn browser_wire_flows_preserve_ownership_fences_settlement_and_lifecycle() {
     let admission = Arc::new(Admission::default());
     let credentials = credential::Service::new(world().store.clone());
@@ -429,7 +430,7 @@ async fn browser_wire_flows_preserve_ownership_fences_settlement_and_lifecycle()
         .await,
     );
     assert!(units(&pairing.data.secret).len() >= 32);
-    let (sender, frames) = mpsc::channel(32);
+    let (sender, frames) = async_channel::bounded(32);
     let extension = Arc::new(Extension {
         sender,
         sent: AtomicUsize::new(0),
@@ -456,7 +457,7 @@ async fn browser_wire_flows_preserve_ownership_fences_settlement_and_lifecycle()
         .unwrap();
     attached.receive(frame(decode(r#"{"type":"shared","mode":"profile","tabID":"btab_profile","title":"Fixture","url":"https://example.test/form?private=query","documentGeneration":1,"active":false}"#))).await.unwrap();
     let (stop, stopped) = watch::channel(false);
-    let worker = tokio::spawn(script(
+    let worker = ycoding_core::exec::spawn(script(
         paired.bridge().unwrap(),
         extension.clone(),
         frames,
@@ -763,7 +764,7 @@ async fn browser_wire_flows_preserve_ownership_fences_settlement_and_lifecycle()
             .paired,
         Some(false)
     );
-    stop.send_replace(true);
+    let _ = stop.send_replace(true);
     worker.await.unwrap();
 
     let ready: v5::IsolatedBrowserStartResult = success(
@@ -1071,7 +1072,7 @@ async fn browser_wire_flows_preserve_ownership_fences_settlement_and_lifecycle()
     server.shutdown().await.unwrap();
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn browser_domain_validation_precedes_uncomposed_services() {
     let server = start(services(LocalAuth::disabled(), true), standard().unwrap()).await;
     let mut client = Client::open(server.address(), &[]).await.unwrap();

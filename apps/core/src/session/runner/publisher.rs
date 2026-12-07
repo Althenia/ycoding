@@ -842,7 +842,7 @@ mod tests {
         DomainDecode, DomainEncode, JsonValue, parse_json, session, session_message,
     };
 
-    #[tokio::test]
+    #[compio::test]
     async fn normalized_provider_errors_preserve_unknown_and_context_limit_categories() {
         for (context_overflow, expected) in [(true, "context.limit"), (false, "provider.unknown")] {
             let store = test_support::store();
@@ -876,7 +876,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[compio::test]
     async fn provider_tool_results_prioritize_errors_and_validate_non_error_outputs() {
         for (result, output, expected) in [
             (

@@ -128,9 +128,9 @@ fn unchanged(store: &ycoding_store::Store, id: &str, before: &SessionRow) {
 }
 
 async fn request(
-    requests: &mut mpsc::UnboundedReceiver<ycoding_schema::JsonValue>,
+    requests: &async_channel::Receiver<ycoding_schema::JsonValue>,
 ) -> serde_json::Value {
-    let body = tokio::time::timeout(Duration::from_secs(10), requests.recv())
+    let body = ycoding_core::exec::timeout(Duration::from_secs(10), requests.recv())
         .await
         .expect("the provider request must arrive within 10s")
         .unwrap();
@@ -138,7 +138,7 @@ async fn request(
 }
 
 async fn terminal(store: &ycoding_store::Store, id: &str, kind: &str, count: usize) {
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
     while event_types(store, id)
         .iter()
         .filter(|seen| *seen == kind)
@@ -146,14 +146,14 @@ async fn terminal(store: &ycoding_store::Store, id: &str, kind: &str, count: usi
         < count
     {
         assert!(
-            tokio::time::Instant::now() < deadline,
+            std::time::Instant::now() < deadline,
             "{id} never recorded {count} {kind}"
         );
-        tokio::time::sleep(Duration::from_millis(20)).await;
+        ycoding_core::exec::sleep(Duration::from_millis(20)).await;
     }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn master_send_model_applies_to_the_turn_only_and_never_rebinds_the_member() {
     let store = support::store();
     let a = reference("chat-a", None);
@@ -225,7 +225,7 @@ async fn master_send_model_applies_to_the_turn_only_and_never_rebinds_the_member
         .unwrap();
     assert!(stored(&store, "ses_three").profile_binding.is_some());
 
-    let (endpoint, mut requests, server) = server(vec![TEXT, TEXT, TEXT, TEXT]).await;
+    let (endpoint, requests, server) = server(vec![TEXT, TEXT, TEXT, TEXT]).await;
     let mut catalog = Catalog::new(models_dev::normalize(&parse_json(CHAT).unwrap()).unwrap());
     catalog
         .configure(&[
@@ -288,7 +288,7 @@ async fn master_send_model_applies_to_the_turn_only_and_never_rebinds_the_member
         )
         .await
         .unwrap();
-    let first = request(&mut requests).await;
+    let first = request(&requests).await;
     assert_eq!(first["model"], "chat-b", "{first}");
     assert!(first.to_string().contains("Run the focused checks"));
     terminal(&store, "ses_two", "session.execution.succeeded.1", 1).await;
@@ -308,7 +308,7 @@ async fn master_send_model_applies_to_the_turn_only_and_never_rebinds_the_member
         )
         .await
         .unwrap();
-    let profiled = request(&mut requests).await;
+    let profiled = request(&requests).await;
     assert_eq!(profiled["model"], "chat-b", "{profiled}");
     assert_eq!(
         profiled["_testVariant"], "careful",
@@ -341,7 +341,7 @@ async fn master_send_model_applies_to_the_turn_only_and_never_rebinds_the_member
         )
         .await
         .unwrap();
-    let second = request(&mut requests).await;
+    let second = request(&requests).await;
     assert_eq!(
         second["model"], "chat-a",
         "an ordinary user message uses the persisted model: {second}"
@@ -398,7 +398,7 @@ async fn master_send_model_applies_to_the_turn_only_and_never_rebinds_the_member
         )
         .await
         .unwrap();
-    let recovered = request(&mut requests).await;
+    let recovered = request(&requests).await;
     assert_eq!(
         recovered["model"], "chat-b",
         "a valid override must run although the persisted model is unavailable: {recovered}"

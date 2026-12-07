@@ -129,7 +129,7 @@ impl Clock for ClockControl {
         self.delays.lock().unwrap().push(milliseconds);
         let elapsed = self.elapsed.clone();
         Box::pin(async move {
-            tokio::time::sleep(std::time::Duration::from_millis(milliseconds)).await;
+            ycoding_core::exec::sleep(std::time::Duration::from_millis(milliseconds)).await;
             elapsed.fetch_add(milliseconds, std::sync::atomic::Ordering::SeqCst);
         })
     }

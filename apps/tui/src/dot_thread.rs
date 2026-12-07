@@ -15,13 +15,13 @@ use crate::{
     terminal::{self, Editor, Frame, Ink, Key, Line},
     wire::{self, field},
 };
+use compio::time::timeout;
 use crossterm::style::{Color, ContentStyle};
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, VecDeque},
     time::{Duration, Instant},
 };
-use tokio::time::timeout;
 use ycoding_client::{Client, Error, Location, Scope};
 
 const LIST_TITLE: &str = "Dot threads";
@@ -1245,7 +1245,7 @@ pub(crate) async fn perform(client: &Client, location: &Location, op: Op) -> Out
             Outcome::Listed(result)
         }
         Op::Load { thread_id, serial } => {
-            let (read, requests) = tokio::join!(
+            let (read, requests) = futures_util::join!(
                 wire::read(
                     client,
                     "dots.thread.read",

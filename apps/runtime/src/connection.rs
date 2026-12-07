@@ -7,7 +7,10 @@ use crate::{
     server::Shared,
     wire_trace::Trace,
 };
+use futures_util::FutureExt as _;
+use maitake_sync::WaitQueue;
 use prost::{Message, Name};
+use see::sync as watch;
 use std::{
     collections::{BTreeSet, HashMap, VecDeque},
     sync::{
@@ -16,12 +19,8 @@ use std::{
     },
     time::{Duration, Instant},
 };
-use tokio::{
-    runtime::Handle,
-    sync::{Notify, mpsc, watch},
-    task::AbortHandle,
-};
 use ycoding_core::event_feed::Subscriber;
+use ycoding_core::exec::TaskHandle;
 use ycoding_core::ycoding_schema::{DomainDecode, JsonValue, LosslessString, session};
 use ycoding_moq::{
     Carrier, Incoming, Mapping, PublishDoneCode, REQUEST_ERROR_DOES_NOT_EXIST, TrackPublisher,
@@ -36,7 +35,7 @@ const LOG_PAGE: usize = 64;
 
 struct Inflight {
     cancelled: Arc<AtomicBool>,
-    abort: Option<AbortHandle>,
+    abort: Option<TaskHandle<()>>,
     trace: Option<Trace>,
 }
 
@@ -85,23 +84,22 @@ fn durable_aggregate(scope: &v5::Scope, sub_id: &str) -> String {
 }
 
 struct Lanes {
-    runtime: Handle,
-    senders: HashMap<Option<String>, mpsc::UnboundedSender<Boxed<()>>>,
+    senders: HashMap<Option<String>, async_channel::Sender<Boxed<()>>>,
 }
 
 impl Lanes {
     fn submit(&mut self, key: Option<String>, job: Boxed<()>) {
-        let runtime = &self.runtime;
         let sender = self.senders.entry(key).or_insert_with(|| {
-            let (sender, mut receiver) = mpsc::unbounded_channel::<Boxed<()>>();
-            runtime.spawn(async move {
-                while let Some(job) = receiver.recv().await {
+            let (sender, receiver) = async_channel::unbounded::<Boxed<()>>();
+            ycoding_core::exec::spawn(async move {
+                while let Ok(job) = receiver.recv().await {
                     job.await;
                 }
-            });
+            })
+            .detach();
             sender
         });
-        let _ = sender.send(job);
+        let _ = sender.try_send(job);
     }
 }
 
@@ -115,8 +113,7 @@ struct Driver {
     started: Instant,
     inflight: HashMap<String, Inflight>,
     lanes: Lanes,
-    completions: mpsc::Sender<(String, Option<Settled>)>,
-    runtime: Handle,
+    completions: async_channel::Sender<(String, Option<Settled>)>,
     close: Option<Close>,
     pending_completions: VecDeque<(String, Settled)>,
     transfers: VecDeque<Transfer>,
@@ -127,7 +124,7 @@ struct Driver {
     pending_events: HashMap<String, v5::Scope>,
     streams: Vec<event_streams::Stream>,
     follow: Option<Subscriber>,
-    wake: Arc<Notify>,
+    wake: Arc<WaitQueue>,
     track_stop: watch::Sender<bool>,
     bound_tracks: HashMap<String, TrackPublisher>,
 }
@@ -135,7 +132,7 @@ struct Driver {
 pub(crate) async fn run(
     mut carrier: Carrier,
     shared: Arc<Shared>,
-    mut shutdown: watch::Receiver<bool>,
+    shutdown: watch::Receiver<bool>,
 ) {
     let epoch = shared.next_epoch();
     let stop = crate::health::ConnectionStop::new(
@@ -167,8 +164,7 @@ pub(crate) async fn run(
     let Ok(connection) = Connection::new(config, shared.dispatcher.descriptors(), 0) else {
         return;
     };
-    let (completions, mut results) = mpsc::channel(limits::PENDING_REQUESTS as usize * 2);
-    let runtime = Handle::current();
+    let (completions, results) = async_channel::bounded(limits::PENDING_REQUESTS as usize * 2);
     let (track_stop, _) = watch::channel(false);
     let mut driver = Driver {
         connection,
@@ -180,11 +176,9 @@ pub(crate) async fn run(
         started: Instant::now(),
         inflight: HashMap::new(),
         lanes: Lanes {
-            runtime: runtime.clone(),
             senders: HashMap::new(),
         },
         completions,
-        runtime,
         close: None,
         pending_completions: VecDeque::new(),
         transfers: VecDeque::new(),
@@ -195,7 +189,7 @@ pub(crate) async fn run(
         pending_events: HashMap::new(),
         streams: Vec::new(),
         follow: None,
-        wake: Arc::new(Notify::new()),
+        wake: Arc::new(WaitQueue::new()),
         track_stop,
         bound_tracks: HashMap::new(),
     };
@@ -238,8 +232,52 @@ pub(crate) async fn run(
             .connection
             .next_deadline()
             .and_then(|ms| driver.started.checked_add(Duration::from_millis(ms)));
-        tokio::select! {
-            incoming = carrier.recv() => match incoming {
+        enum Event {
+            Incoming(Incoming),
+            Completed(Result<(String, Option<Settled>), async_channel::RecvError>),
+            Track(Result<TrackRequest, async_channel::RecvError>),
+            Wake,
+            Timer,
+            Shutdown,
+        }
+        let event = {
+            let mut incoming = std::pin::pin!(carrier.recv().fuse());
+            let mut completed = std::pin::pin!(if driver.pending_completions.is_empty() {
+                results.recv().fuse()
+            } else {
+                futures_util::future::Fuse::terminated()
+            });
+            let mut track = std::pin::pin!(
+                async {
+                    match &track_requests {
+                        Some(receiver) => receiver.recv().await,
+                        None => std::future::pending().await,
+                    }
+                }
+                .fuse()
+            );
+            let mut woke = std::pin::pin!(wake.wait().fuse());
+            let mut timer = std::pin::pin!(
+                async {
+                    match deadline {
+                        Some(due) => ycoding_core::exec::sleep_until(due).await,
+                        None => std::future::pending().await,
+                    }
+                }
+                .fuse()
+            );
+            let mut halted = std::pin::pin!(shutdown.changed().fuse());
+            futures_util::select! {
+                incoming = incoming => Event::Incoming(incoming),
+                completed = completed => Event::Completed(completed),
+                request = track => Event::Track(request),
+                _ = woke => Event::Wake,
+                _ = timer => Event::Timer,
+                _ = halted => Event::Shutdown,
+            }
+        };
+        match event {
+            Event::Incoming(incoming) => match incoming {
                 Incoming::Frame(bytes) => driver.receive(&bytes),
                 Incoming::Oversized(length) => driver.reject(length),
                 Incoming::Failed => {
@@ -259,26 +297,15 @@ pub(crate) async fn run(
                     break;
                 }
             },
-            Some((request_id, result)) = results.recv(), if driver.pending_completions.is_empty() => {
-                driver.complete(request_id, result)
-            }
-            request = async {
-                match &mut track_requests {
-                    Some(receiver) => receiver.recv().await,
-                    None => std::future::pending().await,
-                }
-            }, if track_requests.is_some() => match request {
-                Some(request) => driver.handle_track_request(request),
-                None => track_requests = None,
-            },
-            _ = wake.notified() => {}
-            _ = async {
-                match deadline {
-                    Some(due) => tokio::time::sleep_until(due.into()).await,
-                    None => std::future::pending().await,
-                }
-            } => {}
-            _ = shutdown.changed() => driver.fail_with(Close { code: 1012, category: ProtocolError::Closed }),
+            Event::Completed(Ok((request_id, result))) => driver.complete(request_id, result),
+            Event::Completed(Err(_)) => {}
+            Event::Track(Ok(request)) => driver.handle_track_request(request),
+            Event::Track(Err(_)) => track_requests = None,
+            Event::Wake | Event::Timer => {}
+            Event::Shutdown => driver.fail_with(Close {
+                code: 1012,
+                category: ProtocolError::Closed,
+            }),
         }
     }
 }
@@ -464,14 +491,15 @@ impl Driver {
                 let publisher = request.accept(1);
                 let epoch = self.epoch.clone();
                 let stop = self.track_stop.subscribe();
-                self.runtime.spawn(crate::tracks::run_index_track(
+                ycoding_core::exec::spawn(crate::tracks::run_index_track(
                     publisher,
                     core,
                     epoch,
                     source_epoch,
                     false,
                     stop,
-                ));
+                ))
+                .detach();
             }
             crate::tracks::TrackName::SessionLive(session_id) => {
                 let Some(core) = self.shared.environment.services.core.clone() else {
@@ -492,7 +520,7 @@ impl Driver {
                 let publisher = request.accept(1);
                 let epoch = self.epoch.clone();
                 let stop = self.track_stop.subscribe();
-                self.runtime.spawn(crate::tracks::run_session_live_track(
+                ycoding_core::exec::spawn(Box::pin(crate::tracks::run_session_live_track(
                     publisher,
                     core,
                     id,
@@ -500,7 +528,8 @@ impl Driver {
                     source_epoch,
                     None,
                     stop,
-                ));
+                )))
+                .detach();
             }
             crate::tracks::TrackName::SessionLog { session, sub_id } => {
                 let Some(core) = self.shared.environment.services.core.clone() else {
@@ -545,7 +574,7 @@ impl Driver {
                 let publisher = request.accept(1);
                 let epoch = self.epoch.clone();
                 let stop = self.track_stop.subscribe();
-                self.runtime.spawn(crate::tracks::run_session_log_track(
+                ycoding_core::exec::spawn(Box::pin(crate::tracks::run_session_log_track(
                     publisher,
                     core,
                     id,
@@ -556,7 +585,8 @@ impl Driver {
                     source_epoch,
                     None,
                     stop,
-                ));
+                )))
+                .detach();
             }
             crate::tracks::TrackName::Bulk(transfer_id) => {
                 let known = self
@@ -632,7 +662,7 @@ impl Driver {
             self.lanes.submit(lane, Box::pin(job));
             None
         } else {
-            Some(self.runtime.spawn(job).abort_handle())
+            Some(ycoding_core::exec::spawn(job))
         };
         if let Some(stashed) = stashed {
             self.pending_logs.insert(request_id.clone(), stashed);
@@ -681,7 +711,7 @@ impl Driver {
             trace.abandoned("local", &self.epoch, request_id, "cancelled");
         }
         inflight.cancelled.store(true, Ordering::Release);
-        if let Some(abort) = inflight.abort {
+        if let Some(mut abort) = inflight.abort {
             abort.abort();
         }
     }
@@ -690,6 +720,9 @@ impl Driver {
         let Some(inflight) = self.inflight.remove(&request_id) else {
             return;
         };
+        if let Some(abort) = inflight.abort {
+            abort.detach();
+        }
         if let Some(trace) = inflight.trace {
             trace.settled("local", &self.epoch, &request_id, settled.as_ref());
         }
@@ -1048,7 +1081,7 @@ impl Driver {
         if page.events.len() >= LOG_PAGE {
             self.subs[position].dirty = true;
             // A full page can contain only filtered events and yield no outbound frame.
-            self.wake.notify_one();
+            self.wake.wake();
             return Progress::Live;
         }
         let watermark = page.watermark;
@@ -1170,7 +1203,7 @@ impl Driver {
 
     fn finish(&mut self) {
         self.closed.store(true, Ordering::Release);
-        let _ = self.track_stop.send(true);
+        let _ = self.track_stop.send_replace(true);
         for (_, publisher) in self.bound_tracks.drain() {
             publisher.end(PublishDoneCode::GoingAway, "connection closing");
         }
@@ -1180,7 +1213,7 @@ impl Driver {
                 trace.abandoned("local", &self.epoch, &request_id, "connection_closed");
             }
             inflight.cancelled.store(true, Ordering::Release);
-            if let Some(abort) = inflight.abort {
+            if let Some(mut abort) = inflight.abort {
                 abort.abort();
             }
         }
@@ -1271,7 +1304,7 @@ mod tests {
     struct Harness {
         driver: Driver,
         client: Connection,
-        results: mpsc::Receiver<(String, Option<Settled>)>,
+        results: async_channel::Receiver<(String, Option<Settled>)>,
         _store: Store,
     }
 
@@ -1414,8 +1447,8 @@ mod tests {
                 transfer_all(&mut client_conn, &mut server_conn);
                 transfer_all(&mut server_conn, &mut client_conn);
             }
-            let (completions, results) = mpsc::channel(limits::PENDING_REQUESTS as usize * 2);
-            let runtime = Handle::current();
+            let (completions, results) =
+                async_channel::bounded(limits::PENDING_REQUESTS as usize * 2);
             let (track_stop, _) = watch::channel(false);
             let driver = Driver {
                 connection: server_conn,
@@ -1427,11 +1460,9 @@ mod tests {
                 started: Instant::now(),
                 inflight: HashMap::new(),
                 lanes: Lanes {
-                    runtime: runtime.clone(),
                     senders: HashMap::new(),
                 },
                 completions,
-                runtime,
                 close: None,
                 pending_completions: VecDeque::new(),
                 transfers: VecDeque::new(),
@@ -1442,7 +1473,7 @@ mod tests {
                 pending_events: HashMap::new(),
                 streams: Vec::new(),
                 follow: None,
-                wake: Arc::new(Notify::new()),
+                wake: Arc::new(WaitQueue::new()),
                 track_stop,
                 bound_tracks: HashMap::new(),
             };
@@ -1662,7 +1693,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[compio::test]
     async fn availability_requests_log_settlement_and_connection_loss_without_identifiers() {
         let logs = Logs::default();
         let writer = logs.clone();
@@ -1719,7 +1750,7 @@ mod tests {
         assert!(!output.contains("server.get"));
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[compio::test]
     async fn unsubscribe_before_accept_cleans_up_event_stream_without_closing_1002() {
         let mut harness = Harness::new(Budgets::default(), Budgets::default());
         harness.seed_session("ses_race_event").await;
@@ -1773,7 +1804,7 @@ mod tests {
         }
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[compio::test]
     async fn unsubscribe_before_accept_cleans_up_session_log_sub_without_closing_1002() {
         let mut harness = Harness::new(Budgets::default(), Budgets::default());
         harness.seed_session("ses_race_log").await;
@@ -1829,7 +1860,7 @@ mod tests {
         }
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[compio::test]
     async fn finite_session_log_retries_emit_synced_and_ends_after_limit_backpressure() {
         let budgets = Budgets {
             event_queue_count: 1,
@@ -1896,7 +1927,7 @@ mod tests {
         assert!(ended_sub);
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[compio::test]
     async fn finite_session_log_retries_stream_end_after_limit_without_duplicate_synced() {
         let budgets = Budgets {
             interactive_coalesce_ms: 0,
@@ -1959,7 +1990,7 @@ mod tests {
         assert!(ended_sub);
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[compio::test]
     async fn complete_applies_backpressure_on_normal_queue_bytes_instead_of_closing_1002() {
         let budgets = Budgets {
             normal_window_bytes: 128 * 1024,

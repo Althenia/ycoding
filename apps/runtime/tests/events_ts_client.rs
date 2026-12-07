@@ -3,11 +3,11 @@ mod support;
 use std::time::Duration;
 use support::ts_worker::*;
 use support::*;
-use tokio::time::timeout;
+use ycoding_core::exec::timeout;
 use ycoding_protocol::{connection::Budgets, v5};
 use ycoding_runtime::{LocalAuth, standard};
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn a_stalled_typescript_client_resumes_from_the_durable_cursor_after_overflow() {
     timeout(Duration::from_secs(85), async {
         let mut configured = services(LocalAuth::disabled(), true);
@@ -54,7 +54,7 @@ async fn a_stalled_typescript_client_resumes_from_the_durable_cursor_after_overf
         );
         println!("ts child reported: {:#?}", child.seen);
 
-        child.child.kill().await.ok();
+        child.child.kill().ok();
         server.shutdown().await.unwrap();
     })
     .await

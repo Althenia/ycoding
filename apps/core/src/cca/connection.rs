@@ -48,7 +48,7 @@ struct TreeInner {
     tree_root: String,
     restricted: Option<SandboxPolicy>,
     extra_roots: Vec<String>,
-    grant: tokio::sync::Mutex<Option<Grant>>,
+    grant: maitake_sync::Mutex<Option<Grant>>,
 }
 #[derive(Clone)]
 pub struct ReadTree {
@@ -193,7 +193,7 @@ impl Executor {
                 tree_root: opened.resolved,
                 restricted,
                 extra_roots: opened.extra_roots,
-                grant: tokio::sync::Mutex::new(Some(opened.grant)),
+                grant: maitake_sync::Mutex::new(Some(opened.grant)),
             }),
             borrowed: false,
         })
@@ -249,7 +249,7 @@ impl Executor {
             filesystems: Mutex::new(HashMap::new()),
             handles: Mutex::new(HashMap::new()),
             discovery,
-            closing: tokio::sync::OnceCell::new(),
+            closing: async_lock::OnceCell::new(),
         })))
     }
 }
@@ -270,7 +270,7 @@ struct ConnInner {
     filesystems: Mutex<HashMap<String, FsExtended>>,
     handles: Mutex<HashMap<LosslessString, Handle>>,
     discovery: CapabilityDiscoveryV2,
-    closing: tokio::sync::OnceCell<Result<(), ExecutorError>>,
+    closing: async_lock::OnceCell<Result<(), ExecutorError>>,
 }
 #[derive(Clone)]
 pub struct Connection(Arc<ConnInner>);

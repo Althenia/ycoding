@@ -27,11 +27,13 @@ use ycoding_schema::{
 };
 use ycoding_store::{
     Client, IndexOrder, IndexQuery, KeyPart, TableSpec, Write,
+    analytics::facts,
     mcp_events::{OutboxTable, SubscriptionTable},
     session::SessionTable,
     tuple_key,
 };
 
+pub const CONSUMER: &str = "mcp_events";
 const STABLE_KEY_FILE: &str = "mcp-events.key";
 
 pub type ResultFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T, Failure>> + Send + 'a>>;
@@ -90,17 +92,17 @@ pub struct EventInput {
 pub struct Service {
     deps: Dependencies,
     loaded: OnceLock<Result<Arc<secret_box::SecretBox>, Failure>>,
-    mutations: tokio::sync::Mutex<()>,
-    capture_gate: tokio::sync::Mutex<()>,
-    dispatch_gate: tokio::sync::Mutex<()>,
-    handoff: tokio::sync::Mutex<()>,
+    mutations: maitake_sync::Mutex<()>,
+    capture_gate: maitake_sync::Mutex<()>,
+    dispatch_gate: maitake_sync::Mutex<()>,
+    handoff: maitake_sync::Mutex<()>,
     verified: Mutex<BTreeMap<String, i64>>,
     inflight: Mutex<BTreeMap<LosslessString, Cancellation>>,
     capture_failed: AtomicBool,
     delivery_failed: AtomicBool,
-    delivery_wake: Arc<tokio::sync::Notify>,
+    delivery_wake: Arc<maitake_sync::WaitQueue>,
     stop: Cancellation,
-    worker: Mutex<Option<tokio::task::JoinHandle<Result<(), Failure>>>>,
+    worker: Mutex<Option<crate::exec::TaskHandle<Result<(), Failure>>>>,
 }
 
 impl Service {
@@ -108,15 +110,15 @@ impl Service {
         Self {
             deps,
             loaded: OnceLock::new(),
-            mutations: tokio::sync::Mutex::new(()),
-            capture_gate: tokio::sync::Mutex::new(()),
-            dispatch_gate: tokio::sync::Mutex::new(()),
-            handoff: tokio::sync::Mutex::new(()),
+            mutations: maitake_sync::Mutex::new(()),
+            capture_gate: maitake_sync::Mutex::new(()),
+            dispatch_gate: maitake_sync::Mutex::new(()),
+            handoff: maitake_sync::Mutex::new(()),
             verified: Mutex::new(BTreeMap::new()),
             inflight: Mutex::new(BTreeMap::new()),
             capture_failed: AtomicBool::new(false),
             delivery_failed: AtomicBool::new(false),
-            delivery_wake: Arc::new(tokio::sync::Notify::new()),
+            delivery_wake: Arc::new(maitake_sync::WaitQueue::new()),
             stop: Cancellation::default(),
             worker: Mutex::new(None),
         }
@@ -462,7 +464,7 @@ impl Service {
             .map_err(storage)?
             .await;
         if settled.is_ok() && replay.is_some() {
-            self.delivery_wake.notify_one();
+            self.delivery_wake.wake();
         }
         settled.map_err(|error| {
             refused
@@ -685,8 +687,8 @@ impl Service {
                 .map_err(storage)?
                 .await
                 .map_err(storage)?;
-            self.delivery_wake.notify_one();
-            tokio::task::yield_now().await;
+            self.delivery_wake.wake();
+            crate::exec::yield_now().await;
         }
         Ok(())
     }
@@ -735,10 +737,10 @@ impl Service {
     }
 
     pub fn start(self: &Arc<Self>, feed: Feed) -> Result<(), Failure> {
-        let notify = Arc::new(tokio::sync::Notify::new());
+        let notify = Arc::new(maitake_sync::WaitQueue::new());
         let wake = notify.clone();
-        let subscriber = feed
-            .subscribe_types(Scope::Global, capture::TYPES, move || wake.notify_one())
+        let mut subscriber = feed
+            .subscribe_types(Scope::Global, capture::TYPES, move || wake.wake())
             .map_err(|_| unavailable())?;
         let mut owner = self
             .worker
@@ -750,23 +752,57 @@ impl Service {
         let weak = Arc::downgrade(self);
         let stop = self.stop.clone();
         let delivery_wake = self.delivery_wake.clone();
-        *owner = Some(tokio::spawn(async move {
-            if let Some(service) = weak.upgrade()
-                && let Err(error) = service.reconcile().await
-            {
-                service.capture_failed.store(true, Ordering::Release);
-                return Err(error);
-            }
-            let mut capture = tokio::spawn({
+        *owner = Some(crate::exec::spawn(async move {
+            use futures_util::FutureExt;
+            let durable = if let Some(service) = weak.upgrade() {
+                if let Err(error) = service.reconcile().await {
+                    service.capture_failed.store(true, Ordering::Release);
+                    return Err(error);
+                }
+                match service.ensure_durable_consumer().await {
+                    Ok(durable) => durable,
+                    Err(error) => {
+                        service.capture_failed.store(true, Ordering::Release);
+                        return Err(error);
+                    }
+                }
+            } else {
+                return Ok(());
+            };
+            let capture = crate::exec::spawn({
                 let weak = weak.clone();
                 let stop = stop.clone();
                 async move {
+                    if durable
+                        && let Some(service) = weak.upgrade()
+                        && let Err(error) = service.drain_durable_facts().await
+                    {
+                        service.capture_failed.store(true, Ordering::Release);
+                        tracing::error!("MCP Events capture is unavailable");
+                        return Err(error);
+                    }
                     loop {
-                        tokio::select! {biased;_=stop.cancelled()=>{if let Some(service)=weak.upgrade(){service.consume(&subscriber).await?;}return Ok::<_,Failure>(());},_=notify.notified()=>{}}
+                        let cancelled = stop.cancelled().fuse();
+                        let notified = notify.wait().fuse();
+                        futures_util::pin_mut!(cancelled, notified);
+                        futures_util::select_biased! {
+                            _ = cancelled => {
+                                if let Some(service) = weak.upgrade() {
+                                    service
+                                        .consume_live(&mut subscriber, &feed, &notify, durable)
+                                        .await?;
+                                }
+                                return Ok::<_, Failure>(());
+                            }
+                            _ = notified => {}
+                        }
                         let Some(service) = weak.upgrade() else {
                             return Ok(());
                         };
-                        if let Err(error) = service.consume(&subscriber).await {
+                        if let Err(error) = service
+                            .consume_live(&mut subscriber, &feed, &notify, durable)
+                            .await
+                        {
                             service.capture_failed.store(true, Ordering::Release);
                             tracing::error!("MCP Events capture is unavailable");
                             return Err(error);
@@ -774,7 +810,7 @@ impl Service {
                     }
                 }
             });
-            let mut delivery = tokio::spawn({
+            let delivery = crate::exec::spawn({
                 let weak = weak.clone();
                 let stop = stop.clone();
                 let wake = delivery_wake;
@@ -807,27 +843,169 @@ impl Service {
                         };
                         drop(service);
                         if let Some(delay) = delay {
-                            tokio::select! {
-                                biased;
-                                _ = stop.cancelled() => return Ok(()),
-                                _ = wake.notified() => {},
-                                _ = tokio::time::sleep(delay) => {},
+                            let cancelled = stop.cancelled().fuse();
+                            let woken = wake.wait().fuse();
+                            let slept = crate::exec::sleep(delay).fuse();
+                            futures_util::pin_mut!(cancelled, woken, slept);
+                            futures_util::select_biased! {
+                                _ = cancelled => return Ok(()),
+                                _ = woken => {},
+                                _ = slept => {},
                             }
                         } else {
-                            tokio::select! {
-                                biased;
-                                _ = stop.cancelled() => return Ok(()),
-                                _ = wake.notified() => {},
+                            let cancelled = stop.cancelled().fuse();
+                            let woken = wake.wait().fuse();
+                            futures_util::pin_mut!(cancelled, woken);
+                            futures_util::select_biased! {
+                                _ = cancelled => return Ok(()),
+                                _ = woken => {},
                             }
                         }
                     }
                 }
             });
-            tokio::select! {
-                result=&mut capture=>{stop.cancel();delivery.await.map_err(|_|unavailable())??;result.map_err(|_|unavailable())?},
-                result=&mut delivery=>{stop.cancel();capture.await.map_err(|_|unavailable())??;result.map_err(|_|unavailable())?},
+            let mut capture = capture.fuse();
+            let mut delivery = delivery.fuse();
+            futures_util::select! {
+                result = capture => {
+                    stop.cancel();
+                    delivery.await.map_err(|_| unavailable())??;
+                    result.map_err(|_| unavailable())?
+                }
+                result = delivery => {
+                    stop.cancel();
+                    capture.await.map_err(|_| unavailable())??;
+                    result.map_err(|_| unavailable())?
+                }
             }
         }));
+        Ok(())
+    }
+
+    async fn ensure_durable_consumer(&self) -> Result<bool, Failure> {
+        let store = self.deps.store.clone();
+        match crate::exec::spawn_blocking(move || facts::ensure_consumer(&store, CONSUMER))
+            .await
+            .map_err(|_| unavailable())?
+        {
+            Ok(_) => Ok(true),
+            Err(ycoding_store::Error::UnregisteredTable(_)) => Ok(false),
+            Err(error) => Err(storage(error)),
+        }
+    }
+
+    async fn drain_durable_facts(&self) -> Result<(), Failure> {
+        loop {
+            let store = self.deps.store.clone();
+            let read = crate::exec::spawn_blocking(move || {
+                let snapshot = store.snapshot()?;
+                let batch = facts::read_event_batch(&snapshot, CONSUMER, 64)?;
+                let floor = if batch.behind_floor {
+                    facts::retained_floor(&snapshot)?
+                } else {
+                    0
+                };
+                Ok::<_, ycoding_store::Error>((batch, floor))
+            })
+            .await
+            .map_err(|_| unavailable())?;
+            let (batch, floor) = match read {
+                Ok(value) => value,
+                Err(ycoding_store::Error::UnregisteredTable(_)) => return Ok(()),
+                Err(error) => return Err(storage(error)),
+            };
+            if batch.behind_floor {
+                tracing::warn!(
+                    consumer = CONSUMER,
+                    cursor = batch.position.cursor,
+                    floor,
+                    "MCP Events durable cursor fell behind retained fact floor"
+                );
+            }
+            let target = if batch.behind_floor {
+                batch.last_sequence.max(floor)
+            } else {
+                batch.last_sequence
+            };
+            if target <= batch.position.cursor {
+                return Ok(());
+            }
+            for (_, event) in batch.events {
+                if event
+                    .type_
+                    .as_str()
+                    .is_some_and(|kind| capture::TYPES.contains(&kind))
+                {
+                    self.capture(EventInput {
+                        event_type: event.type_,
+                        id: event.id,
+                        created: event.created,
+                        data: event.data,
+                    })
+                    .await?;
+                }
+            }
+            let store = self.deps.store.clone();
+            match crate::exec::spawn_blocking(move || {
+                facts::advance_consumer(&store, CONSUMER, target)
+            })
+            .await
+            .map_err(|_| unavailable())?
+            {
+                Ok(()) | Err(ycoding_store::Error::UnregisteredTable(_)) => {}
+                Err(error) => return Err(storage(error)),
+            }
+            crate::exec::yield_now().await;
+        }
+    }
+
+    async fn consume_live(
+        &self,
+        subscriber: &mut Subscriber,
+        feed: &Feed,
+        notify: &Arc<maitake_sync::WaitQueue>,
+        durable: bool,
+    ) -> Result<(), Failure> {
+        loop {
+            let item = match subscriber.next() {
+                Ok(Some(item)) => item,
+                Ok(None) => break,
+                Err(_) => {
+                    tracing::warn!(
+                        "MCP Events feed overflowed; resubscribing and draining durable facts"
+                    );
+                    let wake = notify.clone();
+                    *subscriber = feed
+                        .subscribe_types(Scope::Global, capture::TYPES, move || wake.wake())
+                        .map_err(|_| unavailable())?;
+                    break;
+                }
+            };
+            match &item.payload {
+                FeedPayload::Durable(event) if !durable => {
+                    self.capture(EventInput {
+                        event_type: event.type_.clone(),
+                        id: event.id.clone(),
+                        created: event.created,
+                        data: event.data.clone(),
+                    })
+                    .await?;
+                }
+                FeedPayload::Durable(_) => {}
+                FeedPayload::Ephemeral(event) => {
+                    self.capture(EventInput {
+                        event_type: event.data.name().into(),
+                        id: event.id.clone(),
+                        created: event.created,
+                        data: event.data.encode(),
+                    })
+                    .await?;
+                }
+            }
+        }
+        if durable {
+            self.drain_durable_facts().await?;
+        }
         Ok(())
     }
 
@@ -878,12 +1056,31 @@ impl Service {
             ));
         }
         let timeout = std::time::Duration::from_millis(request.timeout_ms.min(10_000));
-        tokio::select! {
-            biased;
-            _=self.stop.cancelled()=>{combined.cancel();Err(authorization_unavailable())},
-            _=cancellation.cancelled()=>{combined.cancel();Err(authorization_unavailable())},
-            _=authority.cancelled()=>{combined.cancel();Err(failure(FailureCategory::Unauthorized,FailureReason::GrantRevoked))},
-            result=tokio::time::timeout(timeout,self.deps.transport.send(request,combined.clone()))=>{combined.cancel();result.map_err(|_|failure(FailureCategory::CallbackEndpoint,FailureReason::Timeout))?},
+        use futures_util::FutureExt;
+        let stop = self.stop.cancelled().fuse();
+        let cancelled = cancellation.cancelled().fuse();
+        let auth = authority.cancelled().fuse();
+        let send =
+            crate::exec::timeout(timeout, self.deps.transport.send(request, combined.clone()))
+                .fuse();
+        futures_util::pin_mut!(stop, cancelled, auth, send);
+        futures_util::select_biased! {
+            _ = stop => {
+                combined.cancel();
+                Err(authorization_unavailable())
+            }
+            _ = cancelled => {
+                combined.cancel();
+                Err(authorization_unavailable())
+            }
+            _ = auth => {
+                combined.cancel();
+                Err(failure(FailureCategory::Unauthorized, FailureReason::GrantRevoked))
+            }
+            result = send => {
+                combined.cancel();
+                result.map_err(|_| failure(FailureCategory::CallbackEndpoint, FailureReason::Timeout))?
+            }
         }
     }
 }
@@ -891,7 +1088,7 @@ impl Service {
 impl Drop for Service {
     fn drop(&mut self) {
         self.stop.cancel();
-        if let Some(worker) = self
+        if let Some(mut worker) = self
             .worker
             .get_mut()
             .unwrap_or_else(std::sync::PoisonError::into_inner)

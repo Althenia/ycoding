@@ -106,14 +106,14 @@ fn terminal_dashboard_quota_publications_push_inventory_invalidation() {
             core.platform_default_location = Some(reference.clone());
             let dashboard = core.usage_dashboard.as_ref().unwrap();
             let input = usage_dashboard::Input::decode(&parse_json("{}").unwrap()).unwrap();
-            tokio::time::timeout(WAIT, async {
+            ycoding_core::exec::timeout(WAIT, async {
                 while !core.sessions.views_current().unwrap()
                     || !matches!(
                         dashboard.read(usage_dashboard::Quota::Preparing, &input),
                         usage_dashboard::Info::Ready(_)
                     )
                 {
-                    tokio::time::sleep(Duration::from_millis(10)).await;
+                    ycoding_core::exec::sleep(Duration::from_millis(10)).await;
                 }
             })
             .await
@@ -229,11 +229,11 @@ async fn settlement(
             (false, Kind::Value2(_)) | (true, Kind::Value3(_))
         )
     };
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
     let mut count = 0;
     let mut premature = 0;
     let mut initial = None;
-    while let Ok(Some(seen)) = tokio::time::timeout_at(deadline, relay.frames.recv()).await {
+    while let Ok(Ok(seen)) = ycoding_core::exec::timeout_at(deadline, relay.frames.recv()).await {
         if seen.generation != opening.generation {
             continue;
         }
@@ -261,7 +261,7 @@ async fn settlement(
         unreachable!()
     };
     assert!(
-        tokio::time::timeout(
+        ycoding_core::exec::timeout(
             Duration::from_millis(500),
             relay.matching(opening.generation, inventory)
         )

@@ -374,11 +374,11 @@ pub struct Service {
     pub event_source: crate::event_feed::EventSource,
     options: Options,
     bundled_raw: Option<&'static str>,
-    client: reqwest::Client,
-    snapshot: tokio::sync::Mutex<Option<Vec<Snapshot>>>,
-    load: tokio::sync::Mutex<()>,
-    refreshed: tokio::sync::watch::Sender<u64>,
-    cleanup_error: tokio::sync::watch::Sender<Option<Error>>,
+    client: crate::exec::HttpClient,
+    snapshot: maitake_sync::Mutex<Option<Vec<Snapshot>>>,
+    load: maitake_sync::Mutex<()>,
+    refreshed: see::sync::Sender<u64>,
+    cleanup_error: see::sync::Sender<Option<Error>>,
 }
 impl Service {
     pub fn new(options: Options) -> Result<Self, Error> {
@@ -386,15 +386,17 @@ impl Service {
             options,
             bundled_raw: None,
             event_source: Default::default(),
-            client: reqwest::Client::builder()
-                .no_proxy()
-                .redirect(reqwest::redirect::Policy::none())
-                .build()
-                .map_err(|_| Error::Request)?,
-            snapshot: tokio::sync::Mutex::new(None),
-            load: tokio::sync::Mutex::new(()),
-            refreshed: tokio::sync::watch::channel(0).0,
-            cleanup_error: tokio::sync::watch::channel(None).0,
+            client: crate::exec::HttpClient::new(|| {
+                crate::exec::http_client_builder()
+                    .use_rustls_default()
+                    .no_proxy()
+                    .redirect(cyper::redirect::Policy::none())
+                    .build()
+            }),
+            snapshot: maitake_sync::Mutex::new(None),
+            load: maitake_sync::Mutex::new(()),
+            refreshed: see::sync::channel(0).0,
+            cleanup_error: see::sync::channel(None).0,
         })
     }
     pub fn with_bundled_raw(mut self, raw: &'static str) -> Self {
@@ -407,8 +409,8 @@ impl Service {
             return Ok(snapshot.clone());
         }
         let path = self.options.file.as_ref().unwrap_or(&self.options.cache);
-        let disk = match tokio::fs::read_to_string(path).await {
-            Ok(text) => tokio::task::spawn_blocking(move || {
+        let disk = match crate::exec::fs::read_to_string(path).await {
+            Ok(text) => crate::exec::spawn_blocking(move || {
                 ycoding_schema::parse_json(&text)
                     .ok()
                     .and_then(|v| normalize(&v).ok())
@@ -418,21 +420,21 @@ impl Service {
             Err(_) => None,
         };
         if disk.is_none() && self.options.file.is_none() {
-            let error = match tokio::fs::remove_file(path).await {
+            let error = match crate::exec::fs::remove_file(path).await {
                 Ok(()) => None,
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
                 Err(_) => Some(Error::Storage),
             };
-            self.cleanup_error.send_replace(error);
+            let _ = self.cleanup_error.send_replace(error);
         }
         let loaded = if let Some(disk) = disk {
             disk
         } else if let Some(bundled) = self.options.bundled.clone() {
-            tokio::task::spawn_blocking(move || normalize(&bundled))
+            crate::exec::spawn_blocking(move || normalize(&bundled))
                 .await
                 .map_err(|_| Error::Closed)??
         } else if let Some(raw) = self.bundled_raw {
-            tokio::task::spawn_blocking(move || {
+            crate::exec::spawn_blocking(move || {
                 normalize(&ycoding_schema::parse_json(raw).map_err(|_| Error::InvalidSource)?)
             })
             .await
@@ -485,7 +487,7 @@ impl Service {
             .map_err(|_| Error::Closed)?;
         Ok(true)
     }
-    pub fn refreshed(&self) -> tokio::sync::watch::Receiver<u64> {
+    pub fn refreshed(&self) -> see::sync::Receiver<u64> {
         self.refreshed.subscribe()
     }
     pub fn cleanup_error(&self) -> Option<Error> {
@@ -496,12 +498,12 @@ impl Service {
             return None;
         }
         let service = self.clone();
-        let (sender, error) = tokio::sync::watch::channel(None);
-        let handle = tokio::spawn(async move {
+        let (sender, error) = see::sync::channel(None);
+        let handle = crate::exec::spawn(async move {
             loop {
                 let result = service.refresh(false).await;
-                sender.send_replace(result.err());
-                tokio::time::sleep(Duration::from_secs(3600)).await;
+                let _ = sender.send_replace(result.err());
+                crate::exec::sleep(Duration::from_secs(3600)).await;
             }
         });
         Some(RefreshWorker {
@@ -510,7 +512,7 @@ impl Service {
         })
     }
     async fn fresh(&self) -> bool {
-        tokio::fs::metadata(&self.options.cache)
+        crate::exec::fs::metadata(&self.options.cache)
             .await
             .ok()
             .and_then(|m| m.modified().ok())
@@ -523,7 +525,7 @@ impl Service {
     }
     async fn cache_lock(&self) -> Result<std::fs::File, Error> {
         let path = self.options.cache.with_extension("lock");
-        let file = tokio::task::spawn_blocking(move || {
+        let file = crate::exec::spawn_blocking(move || {
             if let Some(parent) = path.parent() {
                 std::fs::create_dir_all(parent).map_err(|_| Error::Storage)?;
             }
@@ -547,15 +549,15 @@ impl Service {
             if started.elapsed() >= Duration::from_secs(300) {
                 return Err(Error::Storage);
             }
-            tokio::time::sleep(Duration::from_millis(100)).await;
+            crate::exec::sleep(Duration::from_millis(100)).await;
         }
     }
     async fn fetch_and_write(&self) -> Result<Vec<Snapshot>, Error> {
-        let text = tokio::time::timeout(Duration::from_secs(10), self.fetch_text())
+        let text = crate::exec::timeout(Duration::from_secs(10), self.fetch_text())
             .await
             .map_err(|_| Error::Request)??;
         let cache = self.options.cache.clone();
-        tokio::task::spawn_blocking(move || {
+        crate::exec::spawn_blocking(move || {
             use crate::resources::staging;
             use std::io::Write;
             let snapshots =
@@ -580,21 +582,29 @@ impl Service {
     async fn fetch_text(&self) -> Result<String, Error> {
         for attempt in 0..3 {
             let source = self.options.source.trim_end_matches('/');
-            let response = self
+            let request = self
                 .client
                 .get(if source.ends_with("/api.json") {
                     source.to_owned()
                 } else {
                     format!("{source}/api.json")
                 })
-                .header("User-Agent", &self.options.user_agent)
-                .send()
-                .await;
+                .and_then(|request| request.header("User-Agent", &self.options.user_agent));
+            let response = match request {
+                Ok(request) => request.send().await,
+                Err(error) => Err(error),
+            };
             let transient = match &response {
                 Ok(response) => {
                     [408, 429, 500, 502, 503, 504].contains(&response.status().as_u16())
                 }
-                Err(error) => !error.is_builder(),
+                Err(error) => !matches!(
+                    error,
+                    cyper::Error::InvalidUrl(_)
+                        | cyper::Error::BadScheme(_)
+                        | cyper::Error::Http(_)
+                        | cyper::Error::UrlParse(_)
+                ),
             };
             if !transient || attempt == 2 {
                 let response = response.map_err(|_| Error::Request)?;
@@ -609,24 +619,26 @@ impl Service {
                 .map_err(|_| Error::Request)?;
             let unit = (u64::from_be_bytes(random) >> 11) as f64 / 9007199254740992.0;
             let delay = 200.0 * 2_f64.powi(attempt) * (0.8 + 0.4 * unit);
-            tokio::time::sleep(Duration::from_secs_f64(delay / 1000.0)).await;
+            crate::exec::sleep(Duration::from_secs_f64(delay / 1000.0)).await;
         }
         Err(Error::Request)
     }
 }
 pub struct RefreshWorker {
-    handle: Option<tokio::task::JoinHandle<()>>,
-    error: tokio::sync::watch::Receiver<Option<Error>>,
+    handle: Option<crate::exec::TaskHandle<()>>,
+    error: see::sync::Receiver<Option<Error>>,
 }
 impl RefreshWorker {
     pub fn last_error(&self) -> Option<Error> {
         *self.error.borrow()
     }
     pub async fn shutdown(mut self) -> Result<(), Error> {
-        let Some(handle) = self.handle.take() else {
+        let Some(mut handle) = self.handle.take() else {
             return Ok(());
         };
-        handle.abort();
+        if !handle.is_finished() {
+            handle.abort();
+        }
         match handle.await {
             Ok(()) => Ok(()),
             Err(error) if error.is_cancelled() => Ok(()),
@@ -636,7 +648,7 @@ impl RefreshWorker {
 }
 impl Drop for RefreshWorker {
     fn drop(&mut self) {
-        if let Some(handle) = &self.handle {
+        if let Some(handle) = &mut self.handle {
             handle.abort();
         }
     }
@@ -665,7 +677,7 @@ mod tests {
 
     const SAMPLE_RAW: &str = r#"{"openai":{"id":"openai","name":"OpenAI","env":["OPENAI_API_KEY"],"npm":"@ai-sdk/openai","models":{"gpt-lazy":{"id":"gpt-lazy","name":"GPT Lazy","release_date":"2026-01-01","attachment":false,"reasoning":false,"tool_call":true,"limit":{"context":128000,"output":8192}}}}}"#;
 
-    #[tokio::test]
+    #[compio::test]
     async fn bundled_raw_is_parsed_lazily_only_on_disk_miss() {
         let directory = std::env::temp_dir().join(format!(
             "ycoding-models-dev-lazy-{}-{}",

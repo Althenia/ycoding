@@ -2,14 +2,15 @@ mod lid;
 mod manual;
 
 use super::process::{self, Command, Input, Output, Process};
+use crate::exec::TaskHandle;
+use futures_channel::oneshot;
+use futures_util::FutureExt;
+use see::sync as watch;
 use std::collections::BTreeSet;
 use std::path::PathBuf;
+use std::pin::pin;
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::Duration;
-use tokio::{
-    sync::{mpsc, oneshot, watch},
-    task::JoinHandle,
-};
+use std::time::{Duration, Instant};
 use ycoding_schema::keep_awake::{LidState, State, Status};
 
 pub fn macos_inhibitor(pid: u32) -> Command {
@@ -29,8 +30,8 @@ pub fn macos_inhibitor(pid: u32) -> Command {
 }
 
 struct Worker {
-    sender: mpsc::Sender<Request>,
-    task: JoinHandle<()>,
+    sender: async_channel::Sender<Request>,
+    task: TaskHandle<()>,
 }
 struct Inner {
     supported: bool,
@@ -154,10 +155,10 @@ impl Service {
             }
             worker
                 .get_or_insert_with(|| {
-                    let (sender, receiver) = mpsc::channel(8);
+                    let (sender, receiver) = async_channel::bounded(8);
                     Worker {
                         sender,
-                        task: tokio::spawn(run(
+                        task: crate::exec::spawn(run(
                             receiver,
                             self.0.status.clone(),
                             self.0.command.clone(),
@@ -244,7 +245,7 @@ async fn stop(active: &mut Option<Process>) -> Status {
     initial(true)
 }
 async fn run(
-    mut requests: mpsc::Receiver<Request>,
+    requests: async_channel::Receiver<Request>,
     status: watch::Sender<Status>,
     command: Arc<dyn Fn() -> Command + Send + Sync>,
     supported: bool,
@@ -257,8 +258,8 @@ async fn run(
     let mut preference_error = None;
     let mut holds = BTreeSet::new();
     let mut base = initial(supported);
-    let mut interval = tokio::time::interval_at(tokio::time::Instant::now() + reapply, reapply);
-    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut interval = crate::exec::interval_at(Instant::now() + reapply, reapply);
+    interval.set_missed_tick_behavior(crate::exec::MissedTickBehavior::Delay);
     let publish = |base: &Status, manual, holds: &BTreeSet<String>, lid, error: Option<&str>| {
         publish(
             &status,
@@ -271,16 +272,31 @@ async fn run(
     };
     loop {
         let request = if let Some(process) = active.as_mut() {
-            tokio::select! {
-                request = requests.recv() => request,
-                exit = process.wait() => {
+            enum LoopEvent {
+                Request(Result<Request, async_channel::RecvError>),
+                Exit(std::io::Result<process::Exit>),
+                Tick,
+            }
+            let event = {
+                let mut req = pin!(requests.recv().fuse());
+                let mut wait = pin!(process.wait().fuse());
+                let mut tick = pin!(interval.tick().fuse());
+                futures_util::select! {
+                    request = req => LoopEvent::Request(request),
+                    exit = wait => LoopEvent::Exit(exit),
+                    _ = tick => LoopEvent::Tick,
+                }
+            };
+            match event {
+                LoopEvent::Request(request) => request,
+                LoopEvent::Exit(exit) => {
                     active = None;
                     base = exited(exit);
                     lid.apply(false);
                     publish(&base, manual, &holds, lid.state, preference_error);
                     continue;
                 }
-                _ = interval.tick() => {
+                LoopEvent::Tick => {
                     lid.apply(true);
                     publish(&base, manual, &holds, lid.state, preference_error);
                     continue;
@@ -289,7 +305,7 @@ async fn run(
         } else {
             requests.recv().await
         };
-        let Some(request) = request else {
+        let Ok(request) = request else {
             stop(&mut active).await;
             lid.apply(false);
             return;
@@ -311,7 +327,7 @@ async fn run(
         };
         let cancelable = matches!(change, Change::Manual(_));
         let manual_enable = matches!(change, Change::Manual(true));
-        if cancelable && reply.is_closed() {
+        if cancelable && reply.is_canceled() {
             continue;
         }
         let recovering = matches!(change, Change::Recover);
@@ -347,22 +363,42 @@ async fn run(
         let enabled = requested.unwrap_or(manual) || !holds.is_empty();
         let mut staged = None;
         let start = if supported && enabled && active.is_none() {
-            let spawned = tokio::select! {
-                biased;
-                _ = reply.closed(), if cancelable => continue,
-                spawned = process::spawn(command()) => spawned,
+            let spawned = if cancelable {
+                let mut cancel = reply.cancellation().fuse();
+                let mut spawn = pin!(process::spawn(command()).fuse());
+                futures_util::select_biased! {
+                    _ = cancel => continue,
+                    spawned = spawn => spawned,
+                }
+            } else {
+                process::spawn(command()).await
             };
             Some(match spawned {
                 Ok(mut child) => {
                     let next = if manual_enable {
-                        tokio::select! {
-                            biased;
-                            _ = reply.closed() => {
+                        enum StartOutcome {
+                            Cancelled,
+                            Exited(std::io::Result<process::Exit>),
+                            Ready,
+                        }
+                        let outcome = {
+                            let mut cancel = reply.cancellation().fuse();
+                            let mut wait = pin!(child.wait().fuse());
+                            let mut delay =
+                                pin!(crate::exec::sleep(Duration::from_millis(300)).fuse());
+                            futures_util::select_biased! {
+                                _ = cancel => StartOutcome::Cancelled,
+                                exit = wait => StartOutcome::Exited(exit),
+                                _ = delay => StartOutcome::Ready,
+                            }
+                        };
+                        match outcome {
+                            StartOutcome::Cancelled => {
                                 let _ = child.kill(process::KillOptions::default()).await;
                                 continue;
                             }
-                            exit = child.wait() => exited(exit),
-                            _ = tokio::time::sleep(Duration::from_millis(300)) => inhibitor_status(State::On),
+                            StartOutcome::Exited(exit) => exited(exit),
+                            StartOutcome::Ready => inhibitor_status(State::On),
                         }
                     } else if !child.is_running() {
                         exited(child.wait().await)
@@ -446,7 +482,7 @@ fn publish(
             _ => None,
         };
     }
-    status.send_replace(next);
+    let _ = status.send_replace(next);
 }
 
 #[cfg(test)]
@@ -462,7 +498,7 @@ mod tests {
         command
     }
 
-    #[tokio::test]
+    #[compio::test]
     async fn hold_and_recover_start_without_sleeping_and_report_unexpected_exit() {
         let service = Service::with_command(true, Arc::new(sleep_command));
         let started = Instant::now();
@@ -498,9 +534,9 @@ mod tests {
         assert_eq!(recovered.state, State::On);
         assert!(recover_started.elapsed() < Duration::from_millis(200));
 
-        tokio::time::timeout(Duration::from_secs(5), async {
+        crate::exec::timeout(Duration::from_secs(5), async {
             while recovered_service.get().state != State::Error {
-                tokio::time::sleep(Duration::from_millis(10)).await;
+                crate::exec::sleep(Duration::from_millis(10)).await;
             }
         })
         .await

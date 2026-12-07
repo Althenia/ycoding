@@ -394,7 +394,7 @@ fn disabling_variants_omits_only_generated_variants() {
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn plugin_list_omits_disabled_subset_ids_and_keeps_non_disableable_ids() {
     let fixture = ToolFixture::new();
     let (configuration, _) =
@@ -437,7 +437,7 @@ async fn plugin_list_omits_disabled_subset_ids_and_keeps_non_disableable_ids() {
     fixture.cleanup();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_disabled_dynamic_provider_fails_without_a_model_package_host() {
     let fixture = ToolFixture::new();
     let (configuration, _) = configured(r#"{"plugins":["-ycoding.provider.dynamic"]}"#);

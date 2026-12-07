@@ -64,7 +64,7 @@ impl Tool for WebFetch {
                 }
                 _ => return Err(Failure::message("Invalid tool input: Invalid timeout")),
             };
-            let result = tokio::time::timeout(
+            let result = crate::exec::timeout(
                 Duration::from_secs_f64(timeout),
                 self.fetch(&url, format, input, &context),
             )
@@ -98,13 +98,13 @@ impl WebFetch {
         input: &ycoding_schema::JsonObject,
         context: &Context,
     ) -> Result<Fetched, Failure> {
-        let mut url = reqwest::Url::parse(initial)
+        let mut url = url::Url::parse(initial)
             .map_err(|_| Failure::message(format!("Unable to fetch {initial}")))?;
         if !matches!(url.scheme(), "http" | "https") {
             return Err(Failure::message(format!("Unable to fetch {initial}")));
         }
-        let client = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
+        let client = crate::exec::http_client_builder()
+            .redirect(cyper::redirect::Policy::none())
             .build()
             .map_err(|_| Failure::message(format!("Unable to fetch {initial}")))?;
         for redirects in 0..=10 {
@@ -124,22 +124,24 @@ impl WebFetch {
                     _ => Failure::message(format!("Unable to fetch {initial}")),
                 })?;
             let mut response = request(&client, &url, format, BROWSER_USER_AGENT)
+                .map_err(|_| Failure::message(format!("Unable to fetch {initial}")))?
                 .send()
                 .await
                 .map_err(|_| Failure::message(format!("Unable to fetch {initial}")))?;
-            if response.status() == reqwest::StatusCode::FORBIDDEN
+            if response.status() == http::StatusCode::FORBIDDEN
                 && response
                     .headers()
                     .get("cf-mitigated")
                     .is_some_and(|value| value == "challenge")
             {
                 response = request(&client, &url, format, "ycoding")
+                    .map_err(|_| Failure::message(format!("Unable to fetch {initial}")))?
                     .send()
                     .await
                     .map_err(|_| Failure::message(format!("Unable to fetch {initial}")))?;
             }
             if response.status().is_redirection()
-                && let Some(location) = response.headers().get(reqwest::header::LOCATION)
+                && let Some(location) = response.headers().get(http::header::LOCATION)
             {
                 if redirects == 10 {
                     return Err(Failure::message(format!("Unable to fetch {initial}")));
@@ -160,7 +162,7 @@ impl WebFetch {
             }
             let content_type = response
                 .headers()
-                .get(reqwest::header::CONTENT_TYPE)
+                .get(http::header::CONTENT_TYPE)
                 .and_then(|value| value.to_str().ok())
                 .unwrap_or("")
                 .to_owned();
@@ -210,15 +212,15 @@ impl WebFetch {
 }
 
 fn request(
-    client: &reqwest::Client,
-    url: &reqwest::Url,
+    client: &cyper::Client,
+    url: &url::Url,
     format: &str,
     user_agent: &str,
-) -> reqwest::RequestBuilder {
+) -> cyper::Result<cyper::RequestBuilder> {
     client
-        .get(url.clone())
-        .header("User-Agent", user_agent)
-        .header("Accept", accept_header(format))
+        .get(url.clone())?
+        .header("User-Agent", user_agent)?
+        .header("Accept", accept_header(format))?
         .header("Accept-Language", "en-US,en;q=0.9")
 }
 

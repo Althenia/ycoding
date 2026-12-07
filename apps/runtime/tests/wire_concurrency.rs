@@ -1,12 +1,10 @@
 mod support;
 
+use futures_channel::oneshot;
 use prost::{Message, Name};
 use std::time::Duration;
 use support::*;
-use tokio::{
-    sync::{mpsc, oneshot},
-    time::timeout,
-};
+use ycoding_core::exec::timeout;
 use ycoding_protocol::{connection::Decision, v5};
 use ycoding_runtime::{LocalAuth, standard};
 
@@ -132,7 +130,7 @@ fn hydrate(client: &mut Client, sub: &str, epoch: &str) {
     }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn concurrent_session_and_telemetry_flows_preserve_a_held_snapshot_and_publication_order() {
     bounded(async {
         let session = "ses_wire_concurrent";
@@ -241,7 +239,7 @@ async fn concurrent_session_and_telemetry_flows_preserve_a_held_snapshot_and_pub
     .await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn colliding_request_ids_on_two_connections_keep_results_and_subscriptions_isolated() {
     bounded(async {
         let sessions = ["ses_wire_peer_a", "ses_wire_peer_b"];
@@ -271,7 +269,7 @@ async fn colliding_request_ids_on_two_connections_keep_results_and_subscriptions
             )
             .await;
         assert_eq!(left, right);
-        let (left, right) = tokio::join!(owner.settle(&left), peer.settle(&right));
+        let (left, right) = futures_util::join!(owner.settle(&left), peer.settle(&right));
         let left: v5::SessionSnapshotResult = success(left);
         let right: v5::SessionSnapshotResult = success(right);
         assert_eq!(units(&left.data.session.id), sessions[0]);
@@ -307,10 +305,10 @@ async fn colliding_request_ids_on_two_connections_keep_results_and_subscriptions
                 rename_request(sessions[1], "peer title"),
             )
             .await;
-        let (left, right) = tokio::join!(owner.settle(&left), peer.settle(&right));
+        let (left, right) = futures_util::join!(owner.settle(&left), peer.settle(&right));
         let _: v5::SessionRenameResult = success(left);
         let _: v5::SessionRenameResult = success(right);
-        tokio::join!(
+        futures_util::join!(
             until(&mut owner, |client| renamed(client, &own_sub).len() == 1),
             until(&mut peer, |client| renamed(client, &peer_sub).len() == 1)
         );
@@ -340,17 +338,17 @@ async fn colliding_request_ids_on_two_connections_keep_results_and_subscriptions
     .await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn concurrent_request_id_reuse_closes_only_its_connection_before_second_dispatch() {
     bounded(async {
         let session = "ses_wire_duplicate";
         insert_session(session, "/project", None).await;
         let rename = operation("session.rename").operation_id;
-        let (invoked, mut invocations) = mpsc::unbounded_channel();
+        let (invoked, invocations) = async_channel::unbounded();
         let mut dispatcher = standard().unwrap();
         dispatcher.observe_local_invocations(move |request| {
             if request.operation_id == rename {
-                let _ = invoked.send(request.request_id.clone());
+                let _ = invoked.try_send(request.request_id.clone());
             }
         });
         let server = start(
@@ -362,12 +360,12 @@ async fn concurrent_request_id_reuse_closes_only_its_connection_before_second_di
         let mut peer = open(server.address()).await;
         let sub = subscribe(&mut peer, session).await;
         let (started, wait) = oneshot::channel();
-        let (release, gate) = oneshot::channel();
+        let (release, gate) = async_channel::bounded::<()>(1);
         let writer = world()
             .store
             .submit(move |_| {
                 started.send(()).unwrap();
-                gate.blocking_recv().unwrap();
+                gate.recv_blocking().unwrap();
                 Ok(())
             })
             .unwrap();
@@ -379,7 +377,7 @@ async fn concurrent_request_id_reuse_closes_only_its_connection_before_second_di
                 rename_request(session, "first dispatch"),
             )
             .await;
-        assert_eq!(invocations.recv().await, Some(request.clone()));
+        assert_eq!(invocations.recv().await, Ok(request.clone()));
         owner
             .socket
             .send_binary(
@@ -400,7 +398,7 @@ async fn concurrent_request_id_reuse_closes_only_its_connection_before_second_di
             )
             .await;
         assert_eq!(owner.closed().await, (1002, "malformed".into()));
-        release.send(()).unwrap();
+        release.try_send(()).unwrap();
         writer.await.unwrap();
         until(&mut peer, |client| renamed(client, &sub).len() == 1).await;
         let result: v5::SessionSnapshotResult = success(
@@ -423,7 +421,7 @@ async fn concurrent_request_id_reuse_closes_only_its_connection_before_second_di
     .await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn source_epoch_replacement_resyncs_a_stale_snapshot_without_delivering_stale_events() {
     bounded(async {
         let session = "ses_wire_epoch";

@@ -216,7 +216,7 @@ fn the_toggle_is_never_inherited_by_children_or_parents() {
     ));
 }
 
-#[tokio::test]
+#[compio::test]
 async fn each_ask_reads_the_current_toggle() {
     let fixture = Fixture::default();
     let questions = Questions::new(fixture.authority(), fixture.publisher());
@@ -277,7 +277,7 @@ fn a_sleeping_family_answers_recommended_options_only_with_each_sessions_toggle(
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn setting_the_answers_mode_stores_only_that_mode_and_bumps_the_revision_once() {
     let store = support::store();
     put_autonomy(
@@ -491,7 +491,7 @@ fn id(value: &str) -> session::Id {
     session::Id::new(value).unwrap()
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_childs_effective_policy_inherits_auto_modes_from_its_ancestor() {
     let family = Family::new();
     let autonomy = Autonomy::new(family.store.client());
@@ -517,7 +517,7 @@ async fn a_childs_effective_policy_inherits_auto_modes_from_its_ancestor() {
     assert!(family.asked(&own).await);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn subagent_questions_answer_only_with_the_childs_toggle_regardless_of_level_or_goal() {
     let family = Family::new();
     let autonomy = Autonomy::new(family.store.client());
@@ -550,7 +550,7 @@ async fn subagent_questions_answer_only_with_the_childs_toggle_regardless_of_lev
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_sleeping_family_child_question_answers_with_its_toggle_and_defers_without_it() {
     let family = Family::new();
     let autonomy = Autonomy::new(family.store.client());

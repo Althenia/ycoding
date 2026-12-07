@@ -14,8 +14,18 @@ use ycoding_core::platform::computer::{
 
 struct ProcessLauncher {
     behavior: &'static str,
-    children: Mutex<Vec<tokio::process::Child>>,
+    children: Mutex<Vec<compio::process::Child>>,
     directories: Mutex<Vec<std::path::PathBuf>>,
+}
+
+impl Drop for ProcessLauncher {
+    fn drop(&mut self) {
+        if let Ok(mut children) = self.children.lock() {
+            for child in children.iter_mut() {
+                let _ = child.kill();
+            }
+        }
+    }
 }
 
 impl Launcher for ProcessLauncher {
@@ -34,14 +44,13 @@ impl Launcher for ProcessLauncher {
                 "normal"
             };
             children.push(
-                tokio::process::Command::new("python3")
+                compio::process::Command::new("python3")
                     .arg(
                         Path::new(env!("CARGO_MANIFEST_DIR"))
                             .join("tests/fixtures/computer-service.py"),
                     )
                     .arg(request)
                     .arg(behavior)
-                    .kill_on_drop(true)
                     .spawn()
                     .unwrap(),
             );
@@ -54,7 +63,7 @@ impl Launcher for ProcessLauncher {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn timed_out_and_version_mismatched_service_processes_are_terminated_and_replaced() {
     use std::os::unix::process::ExitStatusExt;
     for behavior in ["version", "timeout"] {
@@ -91,8 +100,8 @@ async fn timed_out_and_version_mismatched_service_processes_are_terminated_and_r
                 ..
             })
         ));
-        let mut first = launcher.children.lock().unwrap().remove(0);
-        let status = tokio::time::timeout(Duration::from_secs(2), first.wait())
+        let first = launcher.children.lock().unwrap().remove(0);
+        let status = ycoding_core::exec::timeout(Duration::from_secs(2), first.wait())
             .await
             .unwrap()
             .unwrap();
@@ -108,9 +117,9 @@ async fn timed_out_and_version_mismatched_service_processes_are_terminated_and_r
         );
         coordinator.shutdown().await.unwrap();
         native.shutdown().await.unwrap();
-        let mut second = launcher.children.lock().unwrap().remove(0);
+        let second = launcher.children.lock().unwrap().remove(0);
         assert!(
-            tokio::time::timeout(Duration::from_secs(2), second.wait())
+            ycoding_core::exec::timeout(Duration::from_secs(2), second.wait())
                 .await
                 .unwrap()
                 .unwrap()

@@ -23,7 +23,7 @@ fn request(session: &ycoding_schema::session_id::SessionId, id: &str) -> permiss
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn resolved_external_targets_require_policy_approval_before_write_and_remove() {
     let inside = Fixture::new();
     let outside = Fixture::new();
@@ -62,10 +62,17 @@ async fn resolved_external_targets_require_policy_approval_before_write_and_remo
         request(&session, "per_external"),
         None,
     );
-    tokio::pin!(resolution);
-    tokio::select! {
-        result = &mut resolution => panic!("external mutation resolved without approval: {result:?}"),
-        () = async { while permissions.list().is_empty() { tokio::task::yield_now().await; } } => (),
+    futures_util::pin_mut!(resolution);
+    let wait_pending = std::pin::pin!(async {
+        while permissions.list().is_empty() {
+            ycoding_core::exec::yield_now().await;
+        }
+    });
+    match futures_util::future::select(resolution.as_mut(), wait_pending).await {
+        futures_util::future::Either::Left((result, _)) => {
+            panic!("external mutation resolved without approval: {result:?}")
+        }
+        futures_util::future::Either::Right(((), _)) => (),
     }
     let pending = permissions.list().pop().unwrap();
     assert_eq!(pending.action, "external_directory".into());
@@ -114,7 +121,7 @@ async fn resolved_external_targets_require_policy_approval_before_write_and_remo
 }
 
 #[cfg(unix)]
-#[tokio::test]
+#[compio::test]
 async fn internal_symlink_escape_is_never_an_authorizable_external_target() {
     let inside = Fixture::new();
     let outside = Fixture::new();

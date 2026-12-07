@@ -200,7 +200,7 @@ fn completed_legacy_checkpoint_stops_history_but_running_and_current_markers_do_
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn create_adopts_original_session_and_terminal_activity_does_not_reorder_list_time() {
     let store = support::store();
     let service = Service::new(store.client());
@@ -254,7 +254,7 @@ async fn create_adopts_original_session_and_terminal_activity_does_not_reorder_l
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn suspension_is_preserved_and_only_one_concurrent_caller_consumes_it() {
     let store = support::store();
     let service = Service::new(store.client());
@@ -271,7 +271,7 @@ async fn suspension_is_preserved_and_only_one_concurrent_caller_consumes_it() {
         Some(10)
     );
     let session = id();
-    let (first, second) = tokio::join!(
+    let (first, second) = futures_util::join!(
         service.consume_suspended(&session),
         service.consume_suspended(&session)
     );

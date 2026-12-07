@@ -3,7 +3,7 @@ mod support;
 use prost::{Message, Name};
 use std::time::Duration;
 use support::{wire::*, *};
-use tokio::time::timeout;
+use ycoding_core::exec::timeout;
 use ycoding_protocol::v5;
 
 fn text(value: &str) -> v5::LosslessString {
@@ -40,7 +40,7 @@ fn invalid(payload: v5::TypedPayload) -> v5::InvalidRequestError {
     v5::InvalidRequestError::decode(payload.payload.as_slice()).unwrap()
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn detach_and_removal_reach_the_service_boundary_and_are_unavailable_without_native_dots() {
     timeout(Duration::from_secs(60), async {
         let (_server, mut client) = open().await;
@@ -63,7 +63,7 @@ async fn detach_and_removal_reach_the_service_boundary_and_are_unavailable_witho
     .unwrap();
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn a_malformed_expected_target_is_refused_before_any_native_service() {
     timeout(Duration::from_secs(60), async {
         let (_server, mut client) = open().await;

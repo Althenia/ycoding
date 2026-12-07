@@ -10,6 +10,7 @@ use crate::dots::carrier::executor_rpc::{
     session::{FrameSink, RpcSession, SessionOptions},
     types::*,
 };
+use maitake_sync::Semaphore;
 use std::{
     sync::{
         Arc, Mutex,
@@ -17,11 +18,10 @@ use std::{
     },
     time::Duration,
 };
-use tokio::{
-    sync::{Semaphore, mpsc},
-    task::JoinHandle,
+use ycoding_core::{
+    exec::{self, TaskHandle},
+    ycoding_schema::{JsonValue, parse_json},
 };
-use ycoding_core::ycoding_schema::{JsonValue, parse_json};
 
 pub const SESSION_ID: &str = "session-1";
 pub const FILE: &str = "file:///workspace/a.txt";
@@ -162,7 +162,7 @@ pub async fn eventually(mut condition: impl FnMut() -> bool) {
         if condition() {
             return;
         }
-        tokio::time::sleep(Duration::from_millis(10)).await;
+        exec::sleep(Duration::from_millis(10)).await;
     }
     panic!("condition not reached");
 }
@@ -313,13 +313,16 @@ impl ExecutorHandler for Backend {
         Box::pin(async move {
             self.reads_entered.fetch_add(1, Ordering::SeqCst);
             if self.gate_reads.load(Ordering::SeqCst) {
-                tokio::select! {
-                    permit = self.read_gate.acquire() => {
+                use futures_util::FutureExt;
+                let mut acquire = std::pin::pin!(self.read_gate.acquire(1).fuse());
+                let mut aborted = std::pin::pin!(ctx.signal.aborted().fuse());
+                futures_util::select! {
+                    permit = acquire => {
                         if let Ok(permit) = permit {
                             permit.forget();
                         }
                     }
-                    _ = ctx.signal.aborted() => return Err(HandlerError::Internal),
+                    _ = aborted => return Err(HandlerError::Internal),
                 }
             }
             Ok(ReadResult {
@@ -358,13 +361,16 @@ impl ExecutorHandler for Backend {
         Box::pin(async move {
             self.signals_entered.fetch_add(1, Ordering::SeqCst);
             if self.gate_signals.load(Ordering::SeqCst) {
-                tokio::select! {
-                    permit = self.signal_gate.acquire() => {
+                use futures_util::FutureExt;
+                let mut acquire = std::pin::pin!(self.signal_gate.acquire(1).fuse());
+                let mut aborted = std::pin::pin!(ctx.signal.aborted().fuse());
+                futures_util::select! {
+                    permit = acquire => {
                         if let Ok(permit) = permit {
                             permit.forget();
                         }
                     }
-                    _ = ctx.signal.aborted() => return Err(HandlerError::Internal),
+                    _ = aborted => return Err(HandlerError::Internal),
                 }
             }
             Ok(())
@@ -781,8 +787,8 @@ impl Harness {
 }
 
 pub struct MockChannel {
-    inbound: tokio::sync::Mutex<mpsc::UnboundedReceiver<Vec<u8>>>,
-    outbound: mpsc::UnboundedSender<Vec<u8>>,
+    inbound: maitake_sync::Mutex<async_channel::Receiver<Vec<u8>>>,
+    outbound: async_channel::Sender<Vec<u8>>,
     closed: Signal,
     pub consumed: Arc<AtomicUsize>,
     pub fail_sends: Arc<AtomicBool>,
@@ -795,14 +801,14 @@ impl RpcChannel for MockChannel {
                 return Err(ChannelClosed);
             }
             self.outbound
-                .send(message.to_vec())
+                .try_send(message.to_vec())
                 .map_err(|_| ChannelClosed)
         })
     }
 
     fn next(&self) -> Boxed<'_, Option<Vec<u8>>> {
         Box::pin(async move {
-            let message = self.inbound.lock().await.recv().await;
+            let message = self.inbound.lock().await.recv().await.ok();
             if message.is_some() {
                 self.consumed.fetch_add(1, Ordering::SeqCst);
             }
@@ -816,14 +822,14 @@ impl RpcChannel for MockChannel {
 }
 
 pub struct Peer {
-    to_executor: Option<mpsc::UnboundedSender<Vec<u8>>>,
-    from_executor: mpsc::UnboundedReceiver<Vec<u8>>,
+    to_executor: Option<async_channel::Sender<Vec<u8>>>,
+    from_executor: async_channel::Receiver<Vec<u8>>,
     channel_abort: Abort,
     pub consumed: Arc<AtomicUsize>,
     pub fail_sends: Arc<AtomicBool>,
 }
 
-pub type Run = JoinHandle<Result<RunResult, ChannelRpcError>>;
+pub type Run = TaskHandle<Result<RunResult, ChannelRpcError>>;
 
 pub struct Served {
     pub peer: Peer,
@@ -849,20 +855,20 @@ pub fn serve_observed(
     observer: Option<DiagnosticObserver>,
     diagnostics: Arc<Mutex<Vec<DiagnosticRecord>>>,
 ) -> Served {
-    let (to_executor, inbound) = mpsc::unbounded_channel();
-    let (outbound, from_executor) = mpsc::unbounded_channel();
+    let (to_executor, inbound) = async_channel::unbounded();
+    let (outbound, from_executor) = async_channel::unbounded();
     let channel_abort = Abort::new();
     let consumed = Arc::new(AtomicUsize::new(0));
     let fail_sends = Arc::new(AtomicBool::new(false));
     let channel = MockChannel {
-        inbound: tokio::sync::Mutex::new(inbound),
+        inbound: maitake_sync::Mutex::new(inbound),
         outbound,
         closed: channel_abort.signal(),
         consumed: consumed.clone(),
         fail_sends: fail_sends.clone(),
     };
     let external = Arc::new(Abort::new());
-    let run = tokio::spawn(run_channel_rpc(RunInput {
+    let run = exec::spawn(run_channel_rpc(RunInput {
         channel,
         environment_info: info_fn(),
         handler: backend,
@@ -890,12 +896,12 @@ impl Peer {
 
     pub fn send_bytes(&self, bytes: Vec<u8>) {
         if let Some(sender) = &self.to_executor {
-            let _ = sender.send(bytes);
+            let _ = sender.try_send(bytes);
         }
     }
 
     pub async fn recv(&mut self) -> JsonValue {
-        let bytes = tokio::time::timeout(Duration::from_secs(5), self.from_executor.recv())
+        let bytes = exec::timeout(Duration::from_secs(5), self.from_executor.recv())
             .await
             .expect("executor answered in time")
             .expect("executor channel open");
@@ -903,8 +909,7 @@ impl Peer {
     }
 
     pub async fn recv_none(&mut self) {
-        let outcome =
-            tokio::time::timeout(Duration::from_millis(150), self.from_executor.recv()).await;
+        let outcome = exec::timeout(Duration::from_millis(150), self.from_executor.recv()).await;
         assert!(outcome.is_err(), "unexpected frame: {outcome:?}");
     }
 

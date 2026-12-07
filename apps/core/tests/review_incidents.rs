@@ -139,7 +139,7 @@ async fn decide(service: &ReviewService, session: &SessionId, item: &Item, decis
         .unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn an_escalated_review_deferral_records_one_incident_but_disabled_and_sleep_entry_deferrals_do_not()
  {
     let fixture = Fixture::default();
@@ -188,7 +188,7 @@ async fn an_escalated_review_deferral_records_one_incident_but_disabled_and_slee
     assert!(!format!("{incident:?}").contains("git reset --hard"));
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_human_review_rejection_records_a_client_incident_and_approvals_record_nothing() {
     let fixture = Fixture::default();
     let root = fixture.session("ses_root", None, 0, false, None);
@@ -279,7 +279,7 @@ fn shell(session: &SessionId, command: &str, source: Option<&str>) -> Input {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn an_awake_client_guardrail_rejection_records_its_canonical_source_and_once_records_nothing()
 {
     let fixture = Fixture::default();

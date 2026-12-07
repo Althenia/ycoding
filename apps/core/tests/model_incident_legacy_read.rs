@@ -136,7 +136,7 @@ fn stored(store: &Store) -> Vec<Incident> {
         .unwrap()
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_stored_human_decision_is_read_as_client_and_the_row_stays_human() {
     let store = store();
     let rows = [

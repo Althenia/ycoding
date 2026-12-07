@@ -59,7 +59,7 @@ fn bare_info_fn() -> EnvironmentInfoFn {
     })
 }
 
-#[tokio::test]
+#[compio::test]
 async fn initialize_returns_the_session_id_and_the_full_canonical_environment_info() {
     let harness = Harness::new();
     let response = harness
@@ -81,7 +81,7 @@ async fn initialize_returns_the_session_id_and_the_full_canonical_environment_in
     assert_eq!(harness.backend.recorded(), ["initialize"]);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn initialize_may_only_succeed_once() {
     let harness = Harness::new();
     harness
@@ -99,7 +99,7 @@ async fn initialize_may_only_succeed_once() {
     assert_eq!(harness.backend.recorded(), ["initialize"]);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn initialize_validates_its_params() {
     let harness = Harness::new();
     let missing = harness.one(r#"{"id":1,"method":"initialize"}"#).await;
@@ -129,7 +129,7 @@ async fn initialize_validates_its_params() {
     assert!(harness.backend.recorded().is_empty());
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_failed_initialize_may_be_retried() {
     let harness = Harness::new();
     let resume = harness
@@ -147,7 +147,7 @@ async fn a_failed_initialize_may_be_retried() {
     assert_eq!(harness.backend.recorded(), ["resume", "initialize"]);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_resumable_backend_resumes_the_requested_session() {
     let backend = Backend::new().configure(|backend| backend.resumable = true);
     let harness = Harness::with_backend(backend);
@@ -161,7 +161,7 @@ async fn a_resumable_backend_resumes_the_requested_session() {
     assert_eq!(str_of(at(at(&response, "result"), "sessionId")), "older");
 }
 
-#[tokio::test]
+#[compio::test]
 async fn methods_are_gated_by_initialize_and_initialized() {
     let harness = Harness::new();
     for (method, family) in [
@@ -205,7 +205,7 @@ async fn methods_are_gated_by_initialize_and_initialized() {
     assert_eq!(result_text(&allowed), r#"{"dataBase64":"aGk="}"#);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn malformed_frames_get_an_id_less_error() {
     let harness = Harness::new();
     let cases: [(Vec<u8>, &str); 5] = [
@@ -222,14 +222,14 @@ async fn malformed_frames_get_an_id_less_error() {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn frames_larger_than_the_message_limit_are_refused() {
     let harness = Harness::new();
     let responses = raw(&harness, vec![b' '; MAX_MESSAGE_BYTES + 1]).await;
     assert_error(&responses[0], -1, -32600, "Message exceeds size limit");
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_utf8_byte_order_mark_is_skipped() {
     let harness = ready().await;
     let mut bytes = vec![0xef, 0xbb, 0xbf];
@@ -238,7 +238,7 @@ async fn a_utf8_byte_order_mark_is_skipped() {
     assert_eq!(result_text(&responses[0]), r#"{"status":"ready"}"#);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn request_ids_are_validated_and_echoed() {
     let harness = ready().await;
     let long = format!("\"{}\"", "x".repeat(257));
@@ -265,7 +265,7 @@ async fn request_ids_are_validated_and_echoed() {
     assert_eq!(num_of(at(&max, "id")), 9_007_199_254_740_991.0);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn requests_without_a_usable_method_fail_but_notifications_are_silent() {
     let harness = ready().await;
     let long = format!("\"{}\"", "m".repeat(257));
@@ -282,7 +282,7 @@ async fn requests_without_a_usable_method_fail_but_notifications_are_silent() {
     assert!(harness.rpc(&notification("not/a/method")).await.is_empty());
 }
 
-#[tokio::test]
+#[compio::test]
 async fn unsupported_requests_fail_with_a_truncated_method_name() {
     let harness = Harness::new();
     let unsupported = harness.one(&request(1, "bogus/method", "{}")).await;
@@ -304,7 +304,7 @@ async fn unsupported_requests_fail_with_a_truncated_method_name() {
     assert_error(&initialized, 3, -32601, "Method not supported: initialized");
 }
 
-#[tokio::test]
+#[compio::test]
 async fn deeply_nested_or_huge_messages_exceed_the_complexity_limit() {
     let harness = ready().await;
     let deep = format!("{}{}", "[".repeat(130), "]".repeat(130));
@@ -333,7 +333,7 @@ async fn deeply_nested_or_huge_messages_exceed_the_complexity_limit() {
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn process_methods_round_trip() {
     let harness = ready().await;
     let start = harness
@@ -379,7 +379,7 @@ async fn process_methods_round_trip() {
     assert_eq!(result_text(&terminate), r#"{"running":false}"#);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn filesystem_methods_round_trip() {
     let harness = ready().await;
     let path = format!(r#"{{"path":"{FILE}"}}"#);
@@ -406,7 +406,7 @@ async fn filesystem_methods_round_trip() {
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn environment_and_discovery_methods_round_trip() {
     let harness = ready().await;
     let info = harness.one(&request(10, "environment/info", "{}")).await;
@@ -449,7 +449,7 @@ fn at_first<'a>(value: &'a JsonValue, key: &str) -> &'a JsonValue {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn connection_methods_round_trip() {
     let harness = ready().await;
     let call = |id: i64, method: &'static str, params: String| {
@@ -519,7 +519,7 @@ async fn connection_methods_round_trip() {
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn invalid_params_never_reach_the_backend() {
     let harness = ready().await;
     let missing = harness.one(r#"{"id":3,"method":"process/start"}"#).await;
@@ -544,7 +544,7 @@ async fn invalid_params_never_reach_the_backend() {
     assert_eq!(harness.backend.recorded(), ["initialize"]);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn absent_optional_methods_are_unsupported_before_params_are_decoded() {
     let harness = Harness::build(Backend::minimal(), bare_info_fn(), None);
     harness.handshake().await;
@@ -565,7 +565,7 @@ async fn absent_optional_methods_are_unsupported_before_params_are_decoded() {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn backend_errors_are_relayed_without_fabricating_success() {
     let harness = ready().await;
     let start = r#"{"processId":"p1","argv":["ls"],"cwd":"file:///w","env":{}}"#;
@@ -628,7 +628,7 @@ async fn backend_errors_are_relayed_without_fabricating_success() {
     assert_error(&remove, 11, -32001, "Permission denied");
 }
 
-#[tokio::test]
+#[compio::test]
 async fn advertised_capabilities_without_a_backend_fail_closed() {
     let backend = Backend::new().configure(|backend| backend.features = BackendFeatures::default());
     let harness = Harness::with_backend(backend);
@@ -659,7 +659,7 @@ async fn advertised_capabilities_without_a_backend_fail_closed() {
     assert_error(&response, 2, -32603, "Internal error");
 }
 
-#[tokio::test]
+#[compio::test]
 async fn an_environment_info_failure_is_reported_after_a_successful_initialize() {
     let info: EnvironmentInfoFn = Arc::new(|| {
         let future: Boxed<'static, Result<EnvironmentInfo, HandlerError>> =
@@ -682,11 +682,11 @@ async fn an_environment_info_failure_is_reported_after_a_successful_initialize()
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn control_requests_bypass_a_blocked_ordinary_request() {
     let harness = ready().await;
     harness.backend.gate_reads.store(true, Ordering::SeqCst);
-    let blocked = tokio::spawn(
+    let blocked = ycoding_core::exec::spawn(
         harness
             .session
             .receive(request(10, "process/read", PID).into_bytes()),
@@ -711,22 +711,22 @@ async fn control_requests_bypass_a_blocked_ordinary_request() {
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn ordinary_requests_run_one_at_a_time_in_arrival_order() {
     let harness = ready().await;
     harness.backend.gate_reads.store(true, Ordering::SeqCst);
-    let first = tokio::spawn(
+    let first = ycoding_core::exec::spawn(
         harness
             .session
             .receive(request(10, "process/read", PID).into_bytes()),
     );
-    let second = tokio::spawn(
+    let second = ycoding_core::exec::spawn(
         harness
             .session
             .receive(request(11, "process/read", PID).into_bytes()),
     );
     eventually(|| harness.backend.reads_entered.load(Ordering::SeqCst) == 1).await;
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    ycoding_core::exec::sleep(Duration::from_millis(50)).await;
     assert_eq!(harness.backend.reads_entered.load(Ordering::SeqCst), 1);
     harness.backend.read_gate.add_permits(1);
     eventually(|| harness.backend.reads_entered.load(Ordering::SeqCst) == 2).await;
@@ -740,7 +740,7 @@ async fn ordinary_requests_run_one_at_a_time_in_arrival_order() {
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn streamed_http_bodies_follow_the_response_as_notifications() {
     let harness = ready().await;
     let params =
@@ -770,7 +770,7 @@ async fn streamed_http_bodies_follow_the_response_as_notifications() {
     assert_eq!(harness.backend.http_cancelled.load(Ordering::SeqCst), 0);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn an_unsent_http_response_cancels_the_stream_and_answers_nothing() {
     let harness = ready().await;
     harness.fail_sends.store(true, Ordering::SeqCst);
@@ -800,11 +800,11 @@ fn sent_frames(harness: &Harness) -> Vec<JsonValue> {
         .collect()
 }
 
-#[tokio::test]
+#[compio::test]
 async fn calls_are_numbered_from_one_and_settled_by_matching_responses() {
     let harness = ready().await;
     let caller = context(&harness).caller;
-    let first = tokio::spawn(caller.call(
+    let first = ycoding_core::exec::spawn(caller.call(
         "network/policyRequest",
         parse(r#"{"a":1}"#),
         CallOptions::default(),
@@ -827,7 +827,8 @@ async fn calls_are_numbered_from_one_and_settled_by_matching_responses() {
     );
     assert!(harness.rpc(r#"{"id":1,"result":1}"#).await.is_empty());
 
-    let second = tokio::spawn(caller.call("m", JsonValue::Null, CallOptions::default()));
+    let second =
+        ycoding_core::exec::spawn(caller.call("m", JsonValue::Null, CallOptions::default()));
     eventually(|| sent_frames(&harness).len() == 2).await;
     assert_eq!(num_of(at(&sent_frames(&harness)[1], "id")) as i64, 2);
     assert!(
@@ -841,7 +842,8 @@ async fn calls_are_numbered_from_one_and_settled_by_matching_responses() {
         Err(CallError::Remote(RpcError::new(-32001, "nope")))
     );
 
-    let third = tokio::spawn(caller.call("m", JsonValue::Null, CallOptions::default()));
+    let third =
+        ycoding_core::exec::spawn(caller.call("m", JsonValue::Null, CallOptions::default()));
     eventually(|| sent_frames(&harness).len() == 3).await;
     assert!(harness.rpc(r#"{"id":3,"error":"x"}"#).await.is_empty());
     assert_eq!(
@@ -850,14 +852,14 @@ async fn calls_are_numbered_from_one_and_settled_by_matching_responses() {
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn response_shaped_frames_before_any_call_are_ordinary_invalid_requests() {
     let harness = ready().await;
     let responses = harness.rpc(r#"{"id":5,"result":{}}"#).await;
     assert_error(&responses[0], 5, -32600, "Invalid method name");
 }
 
-#[tokio::test]
+#[compio::test]
 async fn calls_time_out_and_late_responses_are_ignored() {
     let harness = ready().await;
     let caller = context(&harness).caller;
@@ -881,7 +883,7 @@ async fn calls_time_out_and_late_responses_are_ignored() {
     assert!(harness.rpc(r#"{"id":1,"result":{}}"#).await.is_empty());
 }
 
-#[tokio::test]
+#[compio::test]
 async fn calls_can_be_cancelled_before_and_after_they_are_sent() {
     let harness = ready().await;
     let caller = context(&harness).caller;
@@ -890,7 +892,7 @@ async fn calls_can_be_cancelled_before_and_after_they_are_sent() {
         timeout: None,
         signal: Some(cancel.signal()),
     };
-    let pending = tokio::spawn(caller.call("m", JsonValue::Null, options));
+    let pending = ycoding_core::exec::spawn(caller.call("m", JsonValue::Null, options));
     eventually(|| sent_frames(&harness).len() == 1).await;
     cancel.abort();
     let outcome = pending.await.unwrap();
@@ -913,7 +915,7 @@ async fn calls_can_be_cancelled_before_and_after_they_are_sent() {
     assert_eq!(sent_frames(&harness).len(), 1);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_failed_send_rejects_the_call_as_closed() {
     let harness = ready().await;
     harness.fail_sends.store(true, Ordering::SeqCst);
@@ -927,7 +929,7 @@ async fn a_failed_send_rejects_the_call_as_closed() {
     assert_eq!(CallError::Closed.to_string(), "Connection closed");
 }
 
-#[tokio::test]
+#[compio::test]
 async fn process_events_are_delivered_as_notifications() {
     let harness = ready().await;
     let notifier = context(&harness).notifier;
@@ -970,14 +972,14 @@ async fn process_events_are_delivered_as_notifications() {
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn closing_aborts_handlers_rejects_calls_and_refuses_new_frames() {
     let harness = ready().await;
     harness.backend.gate_reads.store(true, Ordering::SeqCst);
     let caller = context(&harness).caller;
-    let call = tokio::spawn(caller.call("m", JsonValue::Null, CallOptions::default()));
+    let call = ycoding_core::exec::spawn(caller.call("m", JsonValue::Null, CallOptions::default()));
     eventually(|| sent_frames(&harness).len() == 1).await;
-    let read = tokio::spawn(
+    let read = ycoding_core::exec::spawn(
         harness
             .session
             .receive(request(10, "process/read", PID).into_bytes()),
@@ -1003,7 +1005,7 @@ async fn closing_aborts_handlers_rejects_calls_and_refuses_new_frames() {
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn an_external_abort_closes_the_session() {
     let external = Abort::new();
     let harness = Harness::build(Backend::new(), info_fn(), Some(external.signal()));
@@ -1015,12 +1017,12 @@ async fn an_external_abort_closes_the_session() {
             assert_error(&response, -1, -32603, "Connection closed");
             return;
         }
-        tokio::time::sleep(Duration::from_millis(10)).await;
+        ycoding_core::exec::sleep(Duration::from_millis(10)).await;
     }
     panic!("session stayed open after the external abort");
 }
 
-#[tokio::test]
+#[compio::test]
 async fn unpaired_surrogates_round_trip_through_the_backend_unchanged() {
     let harness = ready().await;
     let start = harness
@@ -1049,7 +1051,7 @@ async fn unpaired_surrogates_round_trip_through_the_backend_unchanged() {
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn ids_and_messages_echo_unpaired_surrogates() {
     let harness = ready().await;
     let status = harness
@@ -1069,7 +1071,7 @@ async fn ids_and_messages_echo_unpaired_surrogates() {
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn an_unknown_resume_id_is_echoed_without_replacement() {
     let harness = Harness::new();
     let response = harness
@@ -1086,7 +1088,7 @@ async fn an_unknown_resume_id_is_echoed_without_replacement() {
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn backend_error_text_is_relayed_with_every_unit() {
     let harness = ready().await;
     let start = r#"{"processId":"p1","argv":["ls"],"cwd":"file:///w","env":{}}"#;

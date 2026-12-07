@@ -1,5 +1,6 @@
 #![allow(dead_code)]
 
+use see::sync as watch;
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
@@ -9,7 +10,6 @@ use std::{
     },
     time::{SystemTime, UNIX_EPOCH},
 };
-use tokio::sync::watch;
 use ycoding_core::{
     platform::{filesystem, git, project_copy, pty, shell},
     process::guardrails::{Limits, Settings},
@@ -120,7 +120,7 @@ pub struct World {
 }
 pub async fn settle_views() {
     let store = world().store.clone();
-    tokio::task::spawn_blocking(move || {
+    ycoding_core::exec::spawn_blocking(move || {
         while ycoding_store::workspace_view::consume(&store)
             .unwrap()
             .position
@@ -215,8 +215,8 @@ pub async fn activate(id: &str) {
     let mut started = world().started.0.subscribe();
     let execution = world().core.execution;
     let running = id.clone();
-    tokio::spawn(async move { execution.resume(&running).await });
-    tokio::time::timeout(
+    ycoding_core::exec::spawn(async move { execution.resume(&running).await }).detach();
+    ycoding_core::exec::timeout(
         super::connector_support::WAIT,
         started.wait_for(|started| started.contains(&id)),
     )
@@ -334,7 +334,7 @@ impl Fixture {
             references: ycoding_core::resources::domain_state::DomainState::new(
                 reference::Service::from_infos(vec![]),
             ),
-            skills: Arc::new(tokio::sync::Mutex::new(skill::Service::new(
+            skills: Arc::new(maitake_sync::Mutex::new(skill::Service::new(
                 &path.join("skills"),
             ))),
             roots: roots.clone(),

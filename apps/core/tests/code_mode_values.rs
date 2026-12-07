@@ -45,7 +45,7 @@ async fn value(code: &str) -> JsonValue {
     .unwrap()
 }
 
-#[tokio::test]
+#[compio::test]
 async fn values_operators_closures_and_control_flow() {
     for (source, expected) in [
         ("return 1 + 2 * 3", "7"),
@@ -106,12 +106,12 @@ async fn values_operators_closures_and_control_flow() {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn instance_member_reads_expose_only_supported_methods() {
     assert_eq!(value("return [new Date(0).unknown,new Map().unknown,new Map().add,new Set().unknown,new Set().get,new URL('https://example.test').unknown,new URLSearchParams().unknown]").await, parse_json("[null,null,null,null,null,null,null]").unwrap());
 }
 
-#[tokio::test]
+#[compio::test]
 async fn builtin_collections_string_number_and_json() {
     for (source, expected) in [
         (
@@ -151,7 +151,7 @@ async fn builtin_collections_string_number_and_json() {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn raw_source_preserves_lone_surrogates_in_literals_templates_and_regexp() {
     let runtime = Runtime::new(
         Arc::new(Host),
@@ -179,7 +179,7 @@ async fn raw_source_preserves_lone_surrogates_in_literals_templates_and_regexp()
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn source_literal_escapes_and_template_line_endings_keep_javascript_code_units() {
     let runtime = Runtime::new(
         Arc::new(Host),

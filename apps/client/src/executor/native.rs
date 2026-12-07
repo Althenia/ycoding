@@ -7,8 +7,19 @@ use crate::{
     Client, Domain, Endpoint, Location, Scope, Subscription, from_json,
     wire::{field, object},
 };
+use futures_util::{FutureExt, pin_mut, select_biased};
 use serde_json::{Value, json};
-use std::{collections::HashSet, path::Path, time::Duration};
+use std::{collections::HashSet, future::Future, path::Path, time::Duration};
+
+async fn timeout_send<F: Future>(duration: Duration, future: F) -> Result<F::Output, ()> {
+    let sleep = compio::runtime::spawn(compio::time::sleep(duration)).fuse();
+    let work = future.fuse();
+    pin_mut!(sleep, work);
+    select_biased! {
+        output = work => Ok(output),
+        _ = sleep => Err(()),
+    }
+}
 
 impl From<crate::Error> for Error {
     fn from(error: crate::Error) -> Self {
@@ -98,7 +109,7 @@ impl Backend for NativeExecutor {
             _ => None,
         };
         let request = request(operation)?;
-        let value = tokio::time::timeout(Duration::from_secs(30), async {
+        let value = timeout_send(Duration::from_secs(30), async {
             let value = client
                 .call(request.name, request.scope, request.body)
                 .await?;
@@ -642,7 +653,7 @@ async fn subscribe(
     scope: Scope,
     body: Domain,
 ) -> Result<Subscription, Error> {
-    tokio::time::timeout(Duration::from_secs(30), client.subscribe(name, scope, body))
+    timeout_send(Duration::from_secs(30), client.subscribe(name, scope, body))
         .await
         .map_err(|_| Error::ResyncRequired("subscription did not open before the deadline"))?
         .map_err(Error::from)

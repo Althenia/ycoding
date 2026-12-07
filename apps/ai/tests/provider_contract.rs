@@ -236,7 +236,7 @@ fn canonical_acp_language_route_prepares_without_enabling_legacy_http() {
     assert!(altered.model.route.prepare(&altered).is_err());
 }
 
-#[tokio::test]
+#[compio::test]
 async fn antigravity_interactions_uses_direct_identity_body_and_sse() {
     let frames = concat!(
         "data: {\"event_type\":\"step.start\",\"index\":0,\"step\":{\"type\":\"thought\"}}\n\n",
@@ -349,7 +349,7 @@ async fn antigravity_interactions_uses_direct_identity_body_and_sse() {
     assert!(!headers.contains("x-openclaw-"));
 }
 
-#[tokio::test]
+#[compio::test]
 async fn antigravity_plan_billing_failure_is_terminal_authentication_without_api_key_fallback() {
     let replay = Replay::start(vec![Reply::json(
         "POST",
@@ -384,7 +384,7 @@ async fn antigravity_plan_billing_failure_is_terminal_authentication_without_api
     assert!(body.get("system_instruction").is_none());
 }
 
-#[tokio::test]
+#[compio::test]
 async fn antigravity_interactions_preserves_error_metadata_thinking_level_usage_and_sse_errors() {
     let frames = concat!(
         "data: {\"event_type\":\"step.start\",\"index\":0,\"step\":{\"type\":\"model_output\"}}\n\n",
@@ -565,7 +565,7 @@ fn route_admission_rejects_retired_providers_but_keeps_forwarded_models() {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn test_039_route_entrypoints_encode_native_requests_at_the_socket() {
     for (route, family, path) in ROUTES {
         let replay = Replay::start(
@@ -702,7 +702,7 @@ async fn test_039_route_entrypoints_encode_native_requests_at_the_socket() {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn test_040_route_stream_error_usage_and_physical_accounting() {
     for (route, family, path) in ROUTES {
         for usage_after in if *family == "chat" {
@@ -898,16 +898,16 @@ fn test_041_lossless_canonical_request_bytes_and_digest_restore_after_overlay_ch
     assert_eq!(stringify_json(&parse_json(&baseline).unwrap()), baseline);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn openai_websocket_reuses_assistant_output_from_terminal_snapshot() {
-    use futures_util::{SinkExt, StreamExt};
-    use tokio_tungstenite::{accept_async, tungstenite::Message as Frame};
+    use compio_ws::{accept_async, tungstenite::Message as Frame};
+    use futures_util::StreamExt;
 
-    tokio::time::timeout(std::time::Duration::from_secs(5), async {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    compio::time::timeout(std::time::Duration::from_secs(5), async {
+        let listener = compio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let mut common = Config::new(Auth::bearer(Credential::value("synthetic-key")));
         common.base_url = Some(format!("http://{}/v1", listener.local_addr().unwrap()));
-        let server = tokio::spawn(async move {
+        let server = compio::runtime::spawn(async move {
             let (socket, _) = listener.accept().await.unwrap();
             let mut socket = accept_async(socket).await.unwrap();
             let initial = socket.next().await.unwrap().unwrap().into_text().unwrap();
@@ -937,16 +937,16 @@ async fn openai_websocket_reuses_assistant_output_from_terminal_snapshot() {
     }).await.unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn test_039_040_websocket_entrypoint_matrix_native_body_and_terminal_accounting() {
-    use futures_util::{SinkExt, StreamExt};
-    use tokio_tungstenite::accept_async;
+    use compio_ws::{accept_async, tungstenite::Message};
+    use futures_util::StreamExt;
     for codex in [false, true] {
         for outcome in ["complete", "partial", "error"] {
-            tokio::time::timeout(std::time::Duration::from_secs(15), async {
-                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            compio::time::timeout(std::time::Duration::from_secs(15), async {
+                let listener = compio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
                 let address = listener.local_addr().unwrap();
-                let server = tokio::spawn(async move {
+                let server = compio::runtime::spawn(async move {
                     let (socket, _) = listener.accept().await.unwrap();
                     let mut socket = accept_async(socket).await.unwrap();
                     let request = socket.next().await.unwrap().unwrap().into_text().unwrap();
@@ -962,7 +962,7 @@ async fn test_039_040_websocket_entrypoint_matrix_native_body_and_terminal_accou
                             if event["type"] == "response.completed" {
                                 event["response"]["usage"] = serde_json::json!({"input_tokens":0,"output_tokens":0,"input_tokens_details":{"cached_tokens":0}});
                             }
-                            socket.send(tokio_tungstenite::tungstenite::Message::Text(event.to_string().into())).await.unwrap();
+                            socket.send(Message::Text(event.to_string().into())).await.unwrap();
                         }
                         socket.close(None).await.unwrap();
                         return request;
@@ -972,7 +972,7 @@ async fn test_039_040_websocket_entrypoint_matrix_native_body_and_terminal_accou
                         "error" => r#"{"type":"error","error":{"code":"invalid_api_key","message":"synthetic rejection"}}"#,
                         _ => unreachable!(),
                     };
-                    socket.send(tokio_tungstenite::tungstenite::Message::Text(reply.into())).await.unwrap();
+                    socket.send(Message::Text(reply.into())).await.unwrap();
                     socket.close(None).await.unwrap();
                     request
                 });

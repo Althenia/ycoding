@@ -1,18 +1,17 @@
 use super::{
     Authority, ConsentError, Driver, Error, Native, Operation, now, refused, text, uuid, validation,
 };
-use crate::platform::computer::Future;
+use crate::{exec::TaskHandle, platform::computer::Future};
+use futures_channel::oneshot;
+use futures_util::FutureExt;
+use see::sync as watch;
 use serde_json::{Value, json};
 use std::{
     collections::{HashMap, HashSet},
     path::{Path, PathBuf},
+    pin::pin,
     sync::{Arc, Mutex, Weak},
     time::Duration,
-};
-use tokio::{
-    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
-    sync::{mpsc, oneshot, watch},
-    task::JoinHandle,
 };
 
 pub const APPLICATION: &str = "YCoding Interaction.app";
@@ -60,7 +59,7 @@ pub struct Adapter {
     prepared: Mutex<HashMap<String, (Arc<Claim>, Value)>>,
     identities: Mutex<HashMap<String, String>>,
     approving: Mutex<HashSet<String>>,
-    tasks: Mutex<Vec<JoinHandle<()>>>,
+    tasks: Mutex<Vec<TaskHandle<()>>>,
     cancel: watch::Sender<bool>,
 }
 struct Offer {
@@ -128,21 +127,51 @@ impl Adapter {
         let verify: Verify = Arc::new(move |subject, mut cancel| {
             let requirement = requirement.clone();
             Box::pin(async move {
-                let mut command = tokio::process::Command::new("/usr/bin/codesign");
-                command
-                    .args([
+                crate::exec::spawn_local(async move {
+                    let mut command = compio::process::Command::new("/usr/bin/codesign");
+                    command.args([
                         "--verify",
                         "--strict",
                         "--verbose=1",
                         "-R",
                         &requirement,
                         &subject,
-                    ])
-                    .kill_on_drop(true)
-                    .stdin(std::process::Stdio::null())
-                    .stdout(std::process::Stdio::null())
-                    .stderr(std::process::Stdio::null());
-                tokio::select! {result=command.status()=>result.is_ok_and(|s|s.success()),_=cancel.wait_for(|v|*v)=>false}
+                    ]);
+                    let _ = command.stdin(std::process::Stdio::null());
+                    let _ = command.stdout(std::process::Stdio::null());
+                    let _ = command.stderr(std::process::Stdio::null());
+                    let Ok(child) = command.spawn() else {
+                        return false;
+                    };
+                    #[cfg(unix)]
+                    struct KillOnDrop(Option<u32>);
+                    #[cfg(unix)]
+                    impl Drop for KillOnDrop {
+                        fn drop(&mut self) {
+                            if let Some(pid) = self.0.take() {
+                                unsafe {
+                                    libc::kill(pid as i32, libc::SIGKILL);
+                                }
+                            }
+                        }
+                    }
+                    #[cfg(unix)]
+                    let mut guard = KillOnDrop(Some(child.id()));
+                    let mut wait_fut = pin!(child.wait().fuse());
+                    let mut cancel_fut = pin!(cancel.wait_for(|v| *v).fuse());
+                    futures_util::select! {
+                        result = wait_fut => {
+                            #[cfg(unix)]
+                            {
+                                guard.0 = None;
+                            }
+                            result.is_ok_and(|s| s.success())
+                        }
+                        _ = cancel_fut => false,
+                    }
+                })
+                .await
+                .unwrap_or(false)
             })
         });
         let executable = application.join("Contents/MacOS").join(EXECUTABLE);
@@ -172,28 +201,57 @@ impl Adapter {
         let weak = Arc::downgrade(self);
         let mut cancel = self.cancel.subscribe();
         let channel = native.clone();
-        let task = tokio::spawn(async move {
+        let task = crate::exec::spawn(async move {
             loop {
-                tokio::select! {
-                    _=cancel.wait_for(|v|*v)=>break,
-                    event=events.recv()=>match event {
-                        Ok((key,request))if key=="macos"=>{
-                            let Some(adapter)=weak.upgrade()else{break;};
-                            let native=channel.clone();
-                            let id=text(&request,"candidateID").to_owned();
-                            let pending=tokio::spawn(async move{
-                                let Some(scoped)=native.cancellation(&id)else{return;};
-                                let choice=request.clone();
-                                native.consent(&request,scoped,move|targets,scoped|async move{
-                                    let selected=adapter.choose(&choice,&targets,scoped.clone()).await.map_err(|_|Error("not_chosen"))?.ok_or(Error("not_chosen"))?;
-                                    if *scoped.borrow(){return Err(Error("aborted").into());}
-                                    adapter.approve(&id,&selected,scoped).await
-                                }).await;
-                            });
-                            if let Some(adapter)=weak.upgrade(){adapter.tasks.lock().unwrap_or_else(|e|e.into_inner()).push(pending);}
-                        },
-                        Ok(_)=>{},Err(_)=>break,
+                enum LoopEvent {
+                    Cancel,
+                    Event(Result<(String, Value), async_broadcast::RecvError>),
+                }
+                let event = {
+                    let mut cancel_fut = pin!(cancel.wait_for(|v| *v).fuse());
+                    let mut recv_fut = pin!(events.recv().fuse());
+                    futures_util::select! {
+                        _ = cancel_fut => LoopEvent::Cancel,
+                        event = recv_fut => LoopEvent::Event(event),
                     }
+                };
+                match event {
+                    LoopEvent::Cancel => break,
+                    LoopEvent::Event(Ok((key, request))) if key == "macos" => {
+                        let Some(adapter) = weak.upgrade() else {
+                            break;
+                        };
+                        let native = channel.clone();
+                        let id = text(&request, "candidateID").to_owned();
+                        let pending = crate::exec::spawn(async move {
+                            let Some(scoped) = native.cancellation(&id) else {
+                                return;
+                            };
+                            let choice = request.clone();
+                            native
+                                .consent(&request, scoped, move |targets, scoped| async move {
+                                    let selected = adapter
+                                        .choose(&choice, &targets, scoped.clone())
+                                        .await
+                                        .map_err(|_| Error("not_chosen"))?
+                                        .ok_or(Error("not_chosen"))?;
+                                    if *scoped.borrow() {
+                                        return Err(Error("aborted").into());
+                                    }
+                                    adapter.approve(&id, &selected, scoped).await
+                                })
+                                .await;
+                        });
+                        if let Some(adapter) = weak.upgrade() {
+                            adapter
+                                .tasks
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .push(pending);
+                        }
+                    }
+                    LoopEvent::Event(Ok(_)) => {}
+                    LoopEvent::Event(Err(_)) => break,
                 }
             }
         });
@@ -207,10 +265,15 @@ impl Adapter {
         if *self.cancel.borrow() || *cancel.borrow() {
             return Err(Error("stopped"));
         }
-        let file = tokio::fs::File::open(&self.options.executable)
-            .await
-            .map_err(|_| Error("unavailable"))?;
-        let before = file.metadata().await.map_err(|_| Error("unavailable"))?;
+        let executable_path = self.options.executable.clone();
+        let (_file, before) = crate::exec::spawn_blocking(move || {
+            let file = std::fs::File::open(&executable_path)?;
+            let metadata = file.metadata()?;
+            std::io::Result::Ok((file, metadata))
+        })
+        .await
+        .map_err(|_| Error("unavailable"))?
+        .map_err(|_| Error("unavailable"))?;
         if !before.is_file()
             || !(self.options.verify)(
                 self.options.application.to_string_lossy().into_owned(),
@@ -220,7 +283,7 @@ impl Adapter {
         {
             return Err(Error("unavailable"));
         }
-        let after = tokio::fs::metadata(&self.options.executable)
+        let after = crate::exec::fs::metadata(&self.options.executable)
             .await
             .map_err(|_| Error("unavailable"))?;
         if !same_file(&before, &after) {
@@ -474,9 +537,14 @@ impl Adapter {
                     {
                         break;
                     }
-                    tokio::select! {
-                        _ = tokio::time::sleep(Duration::from_millis(delay)) => {},
-                        _ = cancel.wait_for(|v| *v) => return Err(Error("stale").into()),
+                    {
+                        let mut sleep_fut =
+                            pin!(crate::exec::sleep(Duration::from_millis(delay)).fuse());
+                        let mut cancel_fut = pin!(cancel.wait_for(|v| *v).fuse());
+                        futures_util::select! {
+                            () = sleep_fut => {},
+                            _ = cancel_fut => return Err(Error("stale").into()),
+                        }
                     }
                     if *cancel.borrow()
                         || *claim.link.cancel.borrow()
@@ -840,7 +908,7 @@ impl Adapter {
         }
     }
     pub async fn shutdown(&self) -> Result<(), Error> {
-        self.cancel.send_replace(true);
+        let _ = self.cancel.send_replace(true);
         if let Some(native) = self.native.lock().unwrap_or_else(|e| e.into_inner()).take() {
             native.disconnect();
         }
@@ -871,7 +939,7 @@ impl Adapter {
 }
 impl Drop for Adapter {
     fn drop(&mut self) {
-        self.cancel.send_replace(true);
+        let _ = self.cancel.send_replace(true);
         for claim in self
             .claims
             .lock()
@@ -927,80 +995,251 @@ impl Drop for Approval<'_> {
 }
 struct Link {
     pid: u32,
-    requests: mpsc::Sender<WireRequest>,
+    requests: async_channel::Sender<WireRequest>,
     cancel: watch::Sender<bool>,
-    task: tokio::sync::Mutex<Option<JoinHandle<Result<(), Error>>>>,
+    task: maitake_sync::Mutex<Option<TaskHandle<Result<(), Error>>>>,
 }
 impl Link {
     async fn start(
         executable: &Path,
         event: Arc<dyn Fn(Value) + Send + Sync>,
     ) -> Result<Arc<Self>, Error> {
-        let mut command = tokio::process::Command::new(executable);
-        command.env_clear();
-        for key in ["HOME", "TMPDIR"] {
-            if let Some(value) = std::env::var_os(key) {
-                command.env(key, value);
-            }
-        }
-        command
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::null())
-            .kill_on_drop(true);
-        let mut child = command.spawn().map_err(|_| Error("unavailable"))?;
-        let pid = child.id().ok_or(Error("unavailable"))?;
-        let mut input = child.stdin.take().ok_or(Error("unavailable"))?;
-        let output = child.stdout.take().ok_or(Error("unavailable"))?;
-        let generation = uuid()?;
-        let (requests, mut receive) = mpsc::channel::<WireRequest>(4);
-        let (cancel, mut cancelled) = watch::channel(false);
-        let ended = cancel.clone();
-        let task = tokio::spawn(async move {
-            let mut reader = BufReader::new(output);
-            let mut line = Vec::new();
-            let mut next = 0u32;
-            let mut waiting = HashMap::new();
-            let mut lease = String::new();
-            loop {
-                let mut bounded = (&mut reader).take(1048577);
-                tokio::select! {
-                    _=async { let _=cancelled.wait_for(|v|*v).await; }=>break,
-                    request=receive.recv()=>{let Some(request)=request else{break;};if next==u32::MAX || waiting.len()>=4{let _=request.reply.send(Err(Error("busy").into()));continue;}next+=1;let mut body=request.body;body["id"]=json!(next);body["generation"]=json!(generation);body["operation"]=json!(request.operation);let payload=body.to_string();if payload.len()>1048576{let _=request.reply.send(Err(Error("invalidRequest").into()));continue;}waiting.insert(next,(request.operation,request.reply));if input.write_all(format!("{payload}\n").as_bytes()).await.is_err(){break;}},
-                    result=bounded.read_until(b'\n',&mut line)=>{
-                        if !matches!(result,Ok(n)if n>0) || line.len()>1048576{break;}let Ok(reply)=serde_json::from_slice::<Value>(&line)else{break;};line.clear();if !text(&reply,"generation").eq_ignore_ascii_case(&generation){break;}
-                        if reply.get("id").is_none(){if matches!(text(&reply,"state"),"stopped"|"resumed") && validation::id(&text(&reply,"lease").to_ascii_lowercase()){event(reply);continue;}break;}
-                        let Some(id)=reply["id"].as_u64().and_then(|n|u32::try_from(n).ok())else{break;};let Some((op,sender))=waiting.remove(&id)else{break;};
-                        if op=="attach" && validation::id(&text(&reply,"lease").to_ascii_lowercase()){lease=text(&reply,"lease").to_ascii_lowercase();}
-                        let result=match text(&reply,"state"){"ok"=>Ok(reply),"paused" if validation::pause_reason(text(&reply,"reason")) && validation::id(&text(&reply,"lease").to_ascii_lowercase())=>{event(reply);Err(Error("paused").into())},"uncertain"=>Err(Error("uncertain").into()),"refused" if !text(&reply,"code").is_empty() && text(&reply,"code").len()<=40 && text(&reply,"code").bytes().all(|b|b.is_ascii_alphabetic())=>Err(ConsentError(text(&reply,"code").into())),_=>{let _=sender.send(Err(Error(if op=="perform"{"uncertain"}else{"unavailable"}).into()));break;}};let _=sender.send(result);
-                    }
+        let executable = executable.to_path_buf();
+        crate::exec::spawn_local(async move {
+            let mut command = compio::process::Command::new(&executable);
+            command.env_clear();
+            for key in ["HOME", "TMPDIR"] {
+                if let Some(value) = std::env::var_os(key) {
+                    command.env(key, value);
                 }
             }
-            drop(input);
-            let killed = match child.try_wait() {
-                Ok(Some(_)) => Ok(()),
-                Ok(None) => child.start_kill().map_err(|_| Error("cleanup")),
-                Err(_) => Err(Error("cleanup")),
-            };
-            let waited = child.wait().await.map(|_| ()).map_err(|_| Error("cleanup"));
-            for (_, (op, sender)) in waiting {
-                let _ = sender.send(Err(Error(if op == "perform" {
-                    "uncertain"
-                } else {
-                    "unavailable"
-                })
-                .into()));
-            }
-            ended.send_replace(true);
-            event(json!({"state":"disconnected","lease":lease}));
-            killed.and(waited)
-        });
-        Ok(Arc::new(Self {
-            pid,
-            requests,
-            cancel,
-            task: tokio::sync::Mutex::new(Some(task)),
-        }))
+            let _ = command.stdin(std::process::Stdio::piped());
+            let _ = command.stdout(std::process::Stdio::piped());
+            let _ = command.stderr(std::process::Stdio::null());
+            let mut child = crate::platform::process::tree::Owned::new(
+                command.spawn().map_err(|_| Error("unavailable"))?,
+                false,
+            );
+            let pid = child.id().ok_or(Error("unavailable"))?;
+            let mut input = child.stdin.take().ok_or(Error("unavailable"))?;
+            let mut output = child.stdout.take().ok_or(Error("unavailable"))?;
+            let generation = uuid()?;
+            let (requests, receive) = async_channel::bounded::<WireRequest>(4);
+            let (cancel, mut cancelled) = watch::channel(false);
+            let ended = cancel.clone();
+            let task = crate::exec::spawn_local(async move {
+                use compio::{
+                    BufResult,
+                    io::{AsyncRead, AsyncWriteExt},
+                };
+                let (line_tx, line_rx) = async_channel::bounded::<Result<Vec<u8>, ()>>(4);
+                let mut line_task = crate::exec::spawn_local(async move {
+                    let mut buf = Vec::new();
+                    let mut chunk = Vec::with_capacity(8192);
+                    loop {
+                        while let Some(pos) = buf.iter().position(|b| *b == b'\n') {
+                            let line: Vec<u8> = buf.drain(..=pos).collect();
+                            if line.len() > 1048576 {
+                                let _ = line_tx.send(Err(())).await;
+                                return;
+                            }
+                            if line_tx.send(Ok(line)).await.is_err() {
+                                return;
+                            }
+                        }
+                        if buf.len() > 1048576 {
+                            let _ = line_tx.send(Err(())).await;
+                            return;
+                        }
+                        chunk.clear();
+                        let BufResult(res, returned) = output.read(chunk).await;
+                        chunk = returned;
+                        match res {
+                            Ok(0) => {
+                                if !buf.is_empty() {
+                                    let _ = line_tx.send(Ok(std::mem::take(&mut buf))).await;
+                                }
+                                return;
+                            }
+                            Ok(count) => buf.extend_from_slice(&chunk[..count]),
+                            Err(_) => {
+                                let _ = line_tx.send(Err(())).await;
+                                return;
+                            }
+                        }
+                    }
+                });
+                let mut next = 0u32;
+                let mut waiting = HashMap::new();
+                let mut lease = String::new();
+                loop {
+                    enum LoopEvent {
+                        Cancelled,
+                        Request(Result<WireRequest, async_channel::RecvError>),
+                        Line(Result<Result<Vec<u8>, ()>, async_channel::RecvError>),
+                    }
+                    let ev = {
+                        let mut cancel_fut = pin!(
+                            async {
+                                let _ = cancelled.wait_for(|v| *v).await;
+                            }
+                            .fuse()
+                        );
+                        let mut req_fut = pin!(receive.recv().fuse());
+                        let mut line_fut = pin!(line_rx.recv().fuse());
+                        futures_util::select! {
+                            () = cancel_fut => LoopEvent::Cancelled,
+                            request = req_fut => LoopEvent::Request(request),
+                            result = line_fut => LoopEvent::Line(result),
+                        }
+                    };
+                    match ev {
+                        LoopEvent::Cancelled => break,
+                        LoopEvent::Request(request) => {
+                            let Ok(request) = request else {
+                                break;
+                            };
+                            if next == u32::MAX || waiting.len() >= 4 {
+                                let _ = request.reply.send(Err(Error("busy").into()));
+                                continue;
+                            }
+                            next += 1;
+                            let mut body = request.body;
+                            body["id"] = json!(next);
+                            body["generation"] = json!(generation);
+                            body["operation"] = json!(request.operation);
+                            let payload = body.to_string();
+                            if payload.len() > 1048576 {
+                                let _ = request.reply.send(Err(Error("invalidRequest").into()));
+                                continue;
+                            }
+                            waiting.insert(next, (request.operation, request.reply));
+                            if input
+                                .write_all(format!("{payload}\n").into_bytes())
+                                .await
+                                .0
+                                .is_err()
+                            {
+                                break;
+                            }
+                        }
+                        LoopEvent::Line(result) => {
+                            let Ok(Ok(line)) = result else {
+                                break;
+                            };
+                            if line.is_empty() || line.len() > 1048576 {
+                                break;
+                            }
+                            let Ok(reply) = serde_json::from_slice::<Value>(&line) else {
+                                break;
+                            };
+                            if !text(&reply, "generation").eq_ignore_ascii_case(&generation) {
+                                break;
+                            }
+                            if reply.get("id").is_none() {
+                                if matches!(text(&reply, "state"), "stopped" | "resumed")
+                                    && validation::id(&text(&reply, "lease").to_ascii_lowercase())
+                                {
+                                    event(reply);
+                                    continue;
+                                }
+                                break;
+                            }
+                            let Some(id) = reply["id"].as_u64().and_then(|n| u32::try_from(n).ok())
+                            else {
+                                break;
+                            };
+                            let Some((op, sender)) = waiting.remove(&id) else {
+                                break;
+                            };
+                            if op == "attach"
+                                && validation::id(&text(&reply, "lease").to_ascii_lowercase())
+                            {
+                                lease = text(&reply, "lease").to_ascii_lowercase();
+                            }
+                            let result = match text(&reply, "state") {
+                                "ok" => Ok(reply),
+                                "paused"
+                                    if validation::pause_reason(text(&reply, "reason"))
+                                        && validation::id(
+                                            &text(&reply, "lease").to_ascii_lowercase(),
+                                        ) =>
+                                {
+                                    event(reply);
+                                    Err(Error("paused").into())
+                                }
+                                "uncertain" => Err(Error("uncertain").into()),
+                                "refused"
+                                    if !text(&reply, "code").is_empty()
+                                        && text(&reply, "code").len() <= 40
+                                        && text(&reply, "code")
+                                            .bytes()
+                                            .all(|b| b.is_ascii_alphabetic()) =>
+                                {
+                                    Err(ConsentError(text(&reply, "code").into()))
+                                }
+                                _ => {
+                                    let _ = sender.send(Err(Error(if op == "perform" {
+                                        "uncertain"
+                                    } else {
+                                        "unavailable"
+                                    })
+                                    .into()));
+                                    break;
+                                }
+                            };
+                            let _ = sender.send(result);
+                        }
+                    }
+                }
+                drop(input);
+                line_task.abort();
+                let _ = line_task.await;
+                let killed = match child.id() {
+                    None => Ok(()),
+                    Some(pid) => {
+                        #[cfg(unix)]
+                        {
+                            if unsafe { libc::kill(pid as i32, libc::SIGKILL) } != 0 {
+                                let err = std::io::Error::last_os_error();
+                                if err.raw_os_error() == Some(libc::ESRCH) {
+                                    Ok(())
+                                } else {
+                                    Err(Error("cleanup"))
+                                }
+                            } else {
+                                Ok(())
+                            }
+                        }
+                        #[cfg(windows)]
+                        {
+                            let _ = pid;
+                            child.start_kill().map_err(|_| Error("cleanup"))
+                        }
+                    }
+                };
+                let waited = child.wait().await.map(|_| ()).map_err(|_| Error("cleanup"));
+                for (_, (op, sender)) in waiting {
+                    let _ = sender.send(Err(Error(if op == "perform" {
+                        "uncertain"
+                    } else {
+                        "unavailable"
+                    })
+                    .into()));
+                }
+                let _ = ended.send_replace(true);
+                event(json!({"state":"disconnected","lease":lease}));
+                killed.and(waited)
+            });
+            Ok(Arc::new(Self {
+                pid,
+                requests,
+                cancel,
+                task: maitake_sync::Mutex::new(Some(task)),
+            }))
+        })
+        .await
+        .map_err(|_| Error("unavailable"))?
     }
     async fn request(
         &self,
@@ -1018,7 +1257,44 @@ impl Link {
             body,
             reply,
         };
-        let result = tokio::select! {biased;result=async{self.requests.send(request).await.map_err(|_|Error("unavailable"))?;receive.await.map_err(|_|Error("unavailable"))?}=>result,_=cancel.wait_for(|v|*v)=>Err(Error("stopped").into()),_=lifetime.wait_for(|v|*v)=>Err(Error(if operation=="perform"{"uncertain"}else{"unavailable"}).into()),_=tokio::time::sleep(Duration::from_secs(if matches!(operation,"choose"|"authorize"|"confirmChromeProfile"|"confirmIsolated"){60}else{10}))=>Err(Error("uncertain").into())};
+        let result = {
+            let mut req_fut = pin!(
+                async {
+                    self.requests
+                        .send(request)
+                        .await
+                        .map_err(|_| Error("unavailable"))?;
+                    receive.await.map_err(|_| Error("unavailable"))?
+                }
+                .fuse()
+            );
+            let mut cancel_fut = pin!(cancel.wait_for(|v| *v).fuse());
+            let mut life_fut = pin!(lifetime.wait_for(|v| *v).fuse());
+            let mut timeout_fut = pin!(
+                crate::exec::sleep(Duration::from_secs(
+                    if matches!(
+                        operation,
+                        "choose" | "authorize" | "confirmChromeProfile" | "confirmIsolated"
+                    ) {
+                        60
+                    } else {
+                        10
+                    }
+                ))
+                .fuse()
+            );
+            futures_util::select_biased! {
+                result = req_fut => result,
+                _ = cancel_fut => Err(Error("stopped").into()),
+                _ = life_fut => Err(Error(if operation == "perform" {
+                    "uncertain"
+                } else {
+                    "unavailable"
+                })
+                .into()),
+                () = timeout_fut => Err(Error("uncertain").into()),
+            }
+        };
         if result
             .as_ref()
             .is_err_and(|error| matches!(error.0.as_str(), "stopped" | "uncertain"))
@@ -1028,7 +1304,7 @@ impl Link {
         result
     }
     fn close(&self) {
-        self.cancel.send_replace(true);
+        let _ = self.cancel.send_replace(true);
     }
     async fn join(&self) -> Result<(), Error> {
         if let Some(task) = self.task.lock().await.take() {
@@ -1039,7 +1315,7 @@ impl Link {
 }
 impl Drop for Link {
     fn drop(&mut self) {
-        self.cancel.send_replace(true);
+        let _ = self.cancel.send_replace(true);
     }
 }
 fn wire_action(action: &Value, controls: &HashMap<String, String>) -> Result<Value, Error> {
@@ -1153,7 +1429,7 @@ mod tests {
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
         path
     }
-    #[tokio::test]
+    #[compio::test]
     async fn helper_disconnect_revokes_the_bound_lease_and_notifies_its_lifetime() {
         let executable = executable(
             r#"while IFS= read -r line; do
@@ -1163,11 +1439,11 @@ generation=$(printf '%s' "$line" | /usr/bin/sed -n 's/.*"generation":"\([^"]*\)"
 printf '{"id":%s,"generation":"%s","state":"ok","lease":"10000000-0000-4000-8000-000000000001"}\n' "$id" "$generation"
 done"#,
         );
-        let (events, mut receive) = mpsc::unbounded_channel();
+        let (events, receive) = async_channel::unbounded();
         let link = Link::start(
             &executable,
             Arc::new(move |event| {
-                events.send(event).unwrap();
+                events.try_send(event).unwrap();
             }),
         )
         .await
@@ -1189,7 +1465,7 @@ done"#,
         assert_eq!(lost["lease"], attached["lease"]);
         std::fs::remove_file(executable).unwrap();
     }
-    #[tokio::test]
+    #[compio::test]
     async fn helper_identity_and_generation_are_verified_before_accepting_replies() {
         let executable = executable(
             "while IFS= read -r line; do printf '{\"id\":1,\"generation\":\"invalid\",\"state\":\"ok\"}\\n'; done",
@@ -1285,7 +1561,8 @@ done"#,
         );
         let approved = if mode == "revision" {
             let (approved, observed) =
-                tokio::join!(biased;approval,authority.observe("ses_confirm",generation));
+                futures_util::future::join(approval, authority.observe("ses_confirm", generation))
+                    .await;
             assert_eq!(observed.unwrap()["revision"], 2);
             approved
         } else {
@@ -1318,13 +1595,13 @@ done"#,
         std::fs::remove_file(executable).unwrap();
         (approved, operations)
     }
-    #[tokio::test]
+    #[compio::test]
     async fn confirmation_retries_only_pre_authentication_refusals() {
         let (approved, operations) = confirm_fixture("cold").await;
         assert_eq!(approved, Ok(()));
         assert_eq!(operations.iter().filter(|op| *op == "authorize").count(), 3);
     }
-    #[tokio::test]
+    #[compio::test]
     async fn confirmation_preserves_declined_and_invalid_receipts_without_retry() {
         for (mode, reason, attempts) in [
             ("denied", "notAuthorized", 1),
@@ -1340,7 +1617,7 @@ done"#,
             );
         }
     }
-    #[tokio::test]
+    #[compio::test]
     async fn confirmation_does_not_retry_after_lease_or_revision_changes() {
         for mode in ["stopped", "revision"] {
             let (approved, operations) = confirm_fixture(mode).await;

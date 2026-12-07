@@ -307,7 +307,7 @@ fn scroll_height(size: (usize, usize)) -> usize {
 pub(crate) async fn perform(client: &Client, op: Op) -> Outcome {
     let mut resolution = None;
     if let Some(pair) = &op.resolution {
-        let result = tokio::time::timeout(
+        let result = compio::time::timeout(
             wire::READ_TIMEOUT,
             client.call(
                 "session.resolveSkillConflict",
@@ -358,7 +358,7 @@ pub(crate) async fn perform(client: &Client, op: Op) -> Outcome {
         Scope::Location(op.location),
         json!({"query":{}}),
     );
-    let (skills, inventory) = tokio::join!(skills, inventory);
+    let (skills, inventory) = futures_util::join!(skills, inventory);
     let directory = crate::settings::Settings::path_from(|name| std::env::var_os(name))
         .and_then(|file| file.parent().map(Path::to_path_buf));
     let home = std::env::var_os("HOME").map(PathBuf::from);

@@ -141,7 +141,7 @@ fn managed_paths_nfc_identity_and_redacted_parser() {
     assert!(update.contains("-U -X 666978747572652d616363657373\n"));
 }
 
-#[tokio::test]
+#[compio::test]
 async fn managed_file_writes_preserve_metadata_permissions_and_reject_symlinks() {
     let root = root();
     let file = profile(&root, 100);
@@ -198,7 +198,7 @@ impl claude::Keychain for KeychainFixture {
         })
     }
 }
-#[tokio::test]
+#[compio::test]
 async fn exact_keychain_service_missing_only_file_fallback() {
     let root = root();
     let file = profile(&root, 100);
@@ -248,7 +248,7 @@ async fn exact_keychain_service_missing_only_file_fallback() {
     std::fs::remove_dir_all(root).unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn managed_cli_isolates_environment_submits_once_and_verifies_status() {
     let root = root();
     let script = r#"import os,json,sys
@@ -310,7 +310,7 @@ assert sys.stdin.readline() == 'code#state\n'
     std::fs::remove_dir_all(root).unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn managed_cli_rejects_foreign_url_empty_store_and_nonzero_exit() {
     let root = root();
     for (url, logged_in, exit, expected) in [
@@ -378,7 +378,7 @@ sys.exit({exit})
 }
 
 #[cfg(unix)]
-#[tokio::test]
+#[compio::test]
 async fn registry_managed_cli_enrollment_persists_only_source_and_emits_after_storage() {
     use std::os::unix::fs::PermissionsExt;
     use ycoding_core::resources::{
@@ -435,7 +435,7 @@ if code == 'fixture#external\n':
         .unwrap();
     let mut events = registry.subscribe();
     let mut next_connection = async || {
-        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        ycoding_core::exec::timeout(std::time::Duration::from_secs(5), async {
             loop {
                 let event = events.recv().await.unwrap();
                 if !matches!(event, Event::Updated) {
@@ -565,11 +565,11 @@ if code == 'fixture#external\n':
         .complete(&provider, &attempt.attempt_id, Some("fixture#external"), 5)
         .await
         .unwrap();
-    let message = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+    let message = ycoding_core::exec::timeout(std::time::Duration::from_secs(5), async {
         loop {
             match registry.status(&provider, &attempt.attempt_id).unwrap() {
                 ycoding_schema::integration::AttemptStatus::Pending(_) => {
-                    tokio::task::yield_now().await
+                    ycoding_core::exec::yield_now().await
                 }
                 ycoding_schema::integration::AttemptStatus::Failed { message, .. } => {
                     break message;
@@ -593,7 +593,7 @@ if code == 'fixture#external\n':
     std::fs::remove_dir_all(root).unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn managed_refresh_coalesces_and_updates_selected_file() {
     let root = root();
     let file = profile(&root, 0);
@@ -604,7 +604,7 @@ async fn managed_refresh_coalesces_and_updates_selected_file() {
         claude::Source::new(root.clone(), None).unwrap(),
         Client::new(&fixture.endpoint, "fixture").unwrap(),
     );
-    let (first, second) = tokio::join!(
+    let (first, second) = futures_util::join!(
         store.resolve(SOURCE, 100, false),
         store.resolve(SOURCE, 100, false)
     );
@@ -633,7 +633,7 @@ async fn managed_refresh_coalesces_and_updates_selected_file() {
     std::fs::remove_dir_all(root).unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn managed_refresh_adopts_a_same_source_rotation_instead_of_overwriting_or_replaying() {
     let root = root();
     let file = profile(&root, 0);
@@ -663,7 +663,7 @@ async fn managed_refresh_adopts_a_same_source_rotation_instead_of_overwriting_or
     std::fs::remove_dir_all(root).unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn prepare_managed_profile_resolves_selected_source_before_synchronous_ai_auth() {
     use ycoding_core::resources::credential::Service;
     use ycoding_store::{Catalog, Metadata, Options, Store, resources};

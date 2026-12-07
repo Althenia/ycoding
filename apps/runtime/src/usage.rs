@@ -103,7 +103,7 @@ pub async fn get(
 ) -> Result<v5::UsageGetResult, Failure> {
     let core = invocation.core()?;
     let sessions = core.sessions.clone();
-    let summary = tokio::task::spawn_blocking(move || {
+    let summary = ycoding_core::exec::spawn_blocking(move || {
         ycoding_core::session::usage_read::prepared_or_reason(&sessions, || sessions.usage_all())
     })
     .await
@@ -124,7 +124,7 @@ pub async fn report(
     let core = invocation.core()?;
     let input = session_read_models::report_input(&request.query)?;
     let sessions = core.sessions.clone();
-    let report = tokio::task::spawn_blocking(move || {
+    let report = ycoding_core::exec::spawn_blocking(move || {
         ycoding_core::session::usage_read::prepared_or_reason(&sessions, || {
             sessions.usage_report_all(&input)
         })

@@ -6,7 +6,7 @@ use ycoding_core::resources::{
 use ycoding_schema::{DomainEncode, credential, parse_json, provider};
 use ycoding_store::{Metadata, Options, Store, resources};
 
-#[tokio::test]
+#[compio::test]
 async fn current_models_and_variants_reach_subscription_and_api_key_profiles() {
     let store = Store::disposable(
         Options::core(),
@@ -117,7 +117,7 @@ async fn current_models_and_variants_reach_subscription_and_api_key_profiles() {
     credentials.shutdown().await.unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn account_generation_fence_profile_inventory_and_config_overlay() {
     let store = Store::disposable(
         Options::core(),

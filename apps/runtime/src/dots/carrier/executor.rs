@@ -1,4 +1,5 @@
 use super::{Clock, server_name_for_host, until};
+use see::sync as watch;
 use std::{
     future::Future,
     path::{Path, PathBuf},
@@ -9,9 +10,9 @@ use std::{
     },
     time::Duration,
 };
-use tokio::{io::AsyncWriteExt, sync::watch};
 use ycoding_core::{
     dots::{access, enrollment, native},
+    exec,
     session::prompt_cache::sha256,
     ycoding_schema::{JsonValue, LosslessString, ObjectEncoder, parse_json, stringify_json},
 };
@@ -330,7 +331,7 @@ fn decode(text: &str) -> Option<Record> {
 }
 
 pub async fn load(path: &Path) -> Result<Option<Record>, ()> {
-    match tokio::fs::read_to_string(path).await {
+    match exec::fs::read_to_string(path).await {
         Ok(text) => decode(&text).map(Some).ok_or(()),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(_) => Err(()),
@@ -344,18 +345,28 @@ async fn read(path: &Path) -> Result<Option<Record>, Problem> {
 }
 
 async fn write_private(path: &Path, text: &str, exclusive: bool) -> std::io::Result<()> {
-    let mut options = tokio::fs::OpenOptions::new();
-    options.write(true);
-    if exclusive {
-        options.create_new(true);
-    } else {
-        options.create(true).truncate(true);
-    }
-    #[cfg(unix)]
-    options.mode(0o600);
-    let mut file = options.open(path).await?;
-    file.write_all(text.as_bytes()).await?;
-    file.sync_all().await
+    let path = path.to_path_buf();
+    let bytes = text.as_bytes().to_vec();
+    exec::spawn_blocking(move || {
+        use std::io::Write;
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true);
+        if exclusive {
+            options.create_new(true);
+        } else {
+            options.create(true).truncate(true);
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options.open(&path)?;
+        file.write_all(&bytes)?;
+        file.sync_all()
+    })
+    .await
+    .map_err(std::io::Error::other)?
 }
 
 fn request_body(name: &LosslessString, installation_id: &str, roots: &[Root]) -> String {
@@ -462,7 +473,7 @@ async fn post_registration(
     let deadline = Duration::from_millis(enrollment::EXECUTOR_DEADLINE_MS);
     match until(
         cancel,
-        tokio::time::timeout(deadline, exchange(ctx, credential, body)),
+        exec::timeout(deadline, exchange(ctx, credential, body)),
     )
     .await
     {
@@ -507,7 +518,7 @@ pub async fn register(
     match post_registration(ctx, credential, &body, cancel).await {
         Err(failure) => {
             if failure.retryable {
-                let _ = tokio::fs::remove_file(ctx.path).await;
+                let _ = exec::fs::remove_file(ctx.path).await;
             } else {
                 let failed = Record {
                     status: Status::Failed,
@@ -658,7 +669,7 @@ pub async fn resolve(
         .as_ref()
         .is_some_and(|record| matches!(record.status, Status::Failed | Status::Removed))
     {
-        let _ = tokio::fs::remove_file(ctx.path).await;
+        let _ = exec::fs::remove_file(ctx.path).await;
         state = None;
     }
     if state.is_none() {
@@ -749,7 +760,7 @@ pub async fn resolve(
 }
 
 async fn fenced(path: &Path, record: &Record) -> Option<(String, Record)> {
-    let raw = tokio::fs::read_to_string(path).await.ok()?;
+    let raw = exec::fs::read_to_string(path).await.ok()?;
     let current = decode(&raw)?;
     (current.account_hash == record.account_hash
         && current.installation_id == record.installation_id

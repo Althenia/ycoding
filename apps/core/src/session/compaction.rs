@@ -205,7 +205,7 @@ pub async fn manifest(input: Input<'_, '_>) -> Result<Manifest, Failure> {
         };
         let candidate = match input.generate {
             Some(_) if input.policy.timeout_seconds > 0 => {
-                let bounded = tokio::time::timeout(
+                let bounded = crate::exec::timeout(
                     std::time::Duration::from_secs(input.policy.timeout_seconds as u64),
                     compaction_summary::generate(&source, &settings, input.generate),
                 )

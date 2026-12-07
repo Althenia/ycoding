@@ -79,7 +79,7 @@ fn relay_config(bridge: &Bridge) -> ServerConfig {
     ServerConfig::decode(&JsonValue::Object(config)).unwrap()
 }
 
-#[tokio::test]
+#[compio::test]
 async fn provider_mcp_stdio_relay_speaks_2026_07_28_and_sep_2640_skills_end_to_end() {
     let runtime = runtime_bin();
     let mut bridge = Bridge::open(
@@ -205,7 +205,7 @@ async fn provider_mcp_stdio_relay_speaks_2026_07_28_and_sep_2640_skills_end_to_e
             .reply_value(object_entry("content", "hello from ycoding"))
             .unwrap();
     };
-    let (result, ()) = tokio::join!(call, handle);
+    let (result, ()) = futures_util::join!(call, handle);
     let result = result.unwrap();
     assert!(!result.is_error);
     assert_eq!(
@@ -216,7 +216,7 @@ async fn provider_mcp_stdio_relay_speaks_2026_07_28_and_sep_2640_skills_end_to_e
     connection.close().await.unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn claude_provider_mcp_stdio_relay_exposes_aliased_tool_skill_over_2026_07_28() {
     let runtime = runtime_bin();
     let bridge = Bridge::open_for_claude_with_names(

@@ -1,3 +1,4 @@
+use compio::io::{AsyncRead, AsyncWriteExt};
 use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
@@ -9,7 +10,6 @@ use std::{
     thread,
     time::Duration,
 };
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use ycoding_core::{
     event_feed::{Data, Ephemeral, Feed},
     observability::{self, Options},
@@ -431,15 +431,14 @@ fn receiver(status: u16) -> (String, thread::JoinHandle<Vec<OtlpRequest>>) {
     let url = format!("http://{}", listener.local_addr().unwrap());
     listener.set_nonblocking(true).unwrap();
     let task = thread::spawn(move || {
-        tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async move {
-        let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+        compio::runtime::Runtime::new().unwrap().block_on(async move {
+        let listener = compio::net::TcpListener::from_std(listener).unwrap();
         let mut requests = Vec::new();
         for _ in 0..2 {
-            let (mut stream, _) = tokio::time::timeout(Duration::from_secs(15), listener.accept()).await.expect("missing OTLP request").unwrap();
+            let (mut stream, _) = ycoding_core::exec::timeout(Duration::from_secs(15), listener.accept()).await.expect("missing OTLP request").unwrap();
             let mut raw = Vec::new();
-            let mut buffer = [0; 4096];
             let end = loop {
-                let len = tokio::time::timeout(Duration::from_secs(10),stream.read(&mut buffer)).await.unwrap().unwrap(); assert_ne!(len, 0);
+                let (len, buffer) = ycoding_core::exec::timeout(Duration::from_secs(10), stream.read(Vec::with_capacity(4096))).await.unwrap().unwrap(); assert_ne!(len, 0);
                 raw.extend_from_slice(&buffer[..len]);
                 if let Some(end) = raw.windows(4).position(|x| x == b"\r\n\r\n") { break end + 4; }
             };
@@ -449,11 +448,11 @@ fn receiver(status: u16) -> (String, thread::JoinHandle<Vec<OtlpRequest>>) {
                 key.eq_ignore_ascii_case("content-length").then(|| value.trim().parse().unwrap())
             }).unwrap();
             while raw.len() < end + len {
-                let n = tokio::time::timeout(Duration::from_secs(10),stream.read(&mut buffer)).await.unwrap().unwrap(); assert_ne!(n, 0); raw.extend_from_slice(&buffer[..n]);
+                let (n, buffer) = ycoding_core::exec::timeout(Duration::from_secs(10), stream.read(Vec::with_capacity(4096))).await.unwrap().unwrap(); assert_ne!(n, 0); raw.extend_from_slice(&buffer[..n]);
             }
             let path = headers.split_whitespace().nth(1).unwrap().to_owned();
             requests.push((path, headers, serde_json::from_slice(&raw[end..end+len]).unwrap()));
-            stream.write_all(format!("HTTP/1.1 {status} fixture\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}").as_bytes()).await.unwrap();
+            stream.write_all(format!("HTTP/1.1 {status} fixture\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}").into_bytes()).await.0.unwrap();
         }
         requests
         })

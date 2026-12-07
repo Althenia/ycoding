@@ -1,6 +1,7 @@
 mod spec;
 
 use super::{Cancellation, ToolDescription, ToolFailure, ToolFuture, ToolHost};
+use futures_util::{FutureExt, StreamExt};
 use std::{future::Future, pin::Pin, sync::Arc};
 use ycoding_schema::{JsonObject, JsonValue, LosslessString, parse_json, stringify_json};
 
@@ -9,7 +10,7 @@ pub struct Options {
     pub namespace: Option<LosslessString>,
     pub headers: JsonObject,
     pub auth: Option<Arc<dyn AuthResolver>>,
-    pub client: reqwest::Client,
+    pub client: crate::exec::HttpClient,
 }
 
 #[derive(Clone, Debug)]
@@ -158,7 +159,7 @@ impl Host {
                 }
             }
         }
-        let mut headers = reqwest::header::HeaderMap::new();
+        let mut headers = http::HeaderMap::new();
         for (name, value) in self.options.headers.iter() {
             let Some(name) = name.as_str() else {
                 return Err(safe("Invalid HTTP header."));
@@ -215,9 +216,19 @@ impl Host {
                 .extend_pairs(previous)
                 .append_pair(&name, &value);
         }
-        let method = reqwest::Method::from_bytes(plan.operation.method.as_bytes())
+        let method = http::Method::from_bytes(plan.operation.method.as_bytes())
             .map_err(|_| safe("Invalid HTTP method."))?;
-        let request = self.options.client.request(method, url).headers(headers);
+        let request = self
+            .options
+            .client
+            .request(method, url)
+            .map_err(|_| {
+                safe(format!(
+                    "{} {} failed: transport error",
+                    plan.operation.method, plan.operation.path
+                ))
+            })?
+            .headers(headers);
         let request = match body {
             Some(body) => request.body(body),
             None => request,
@@ -245,12 +256,13 @@ impl Host {
             )));
         }
         let mut bytes = Vec::new();
-        while let Some(chunk) = response.chunk().await.map_err(|_| {
-            safe(format!(
-                "{} {} failed while reading the response body.",
-                plan.operation.method, plan.operation.path
-            ))
-        })? {
+        while let Some(chunk) = response.next().await {
+            let chunk = chunk.map_err(|_| {
+                safe(format!(
+                    "{} {} failed while reading the response body.",
+                    plan.operation.method, plan.operation.path
+                ))
+            })?;
             if bytes.len() + chunk.len() > limit {
                 return Err(safe(format!(
                     "{} {} response exceeds 50 MiB.",
@@ -352,9 +364,9 @@ impl Host {
                             .options
                             .client
                             .get("http://localhost")
-                            .basic_auth(username, Some(password))
-                            .build()
-                            .map_err(|_| safe("Invalid authentication credential."))?;
+                            .and_then(|builder| builder.basic_auth(username, Some(password)))
+                            .map_err(|_| safe("Invalid authentication credential."))?
+                            .build();
                         let value = request
                             .headers()
                             .get("authorization")
@@ -439,7 +451,7 @@ impl ToolHost for Host {
                 .iter()
                 .find(|plan| plan.description.path == path)
                 .ok_or(ToolFailure::Internal)?;
-            tokio::select! { biased; _ = cancellation.cancelled() => Err(ToolFailure::Cancelled), result = self.execute(plan, input) => result }
+            futures_util::select_biased! { _ = cancellation.cancelled().fuse() => Err(ToolFailure::Cancelled), result = self.execute(plan, input).fuse() => result }
         })
     }
     fn decode_output(
@@ -487,15 +499,10 @@ fn json_media(media: &str) -> bool {
         .to_lowercase();
     media == "application/json" || media.ends_with("+json")
 }
-fn set_header(
-    headers: &mut reqwest::header::HeaderMap,
-    name: &str,
-    value: &str,
-) -> Result<(), ToolFailure> {
-    let name = reqwest::header::HeaderName::from_bytes(name.as_bytes())
-        .map_err(|_| safe("Invalid HTTP header."))?;
-    let value =
-        reqwest::header::HeaderValue::from_str(value).map_err(|_| safe("Invalid HTTP header."))?;
+fn set_header(headers: &mut http::HeaderMap, name: &str, value: &str) -> Result<(), ToolFailure> {
+    let name =
+        http::HeaderName::from_bytes(name.as_bytes()).map_err(|_| safe("Invalid HTTP header."))?;
+    let value = http::HeaderValue::from_str(value).map_err(|_| safe("Invalid HTTP header."))?;
     headers.insert(name, value);
     Ok(())
 }

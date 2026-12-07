@@ -21,12 +21,12 @@ struct Native {
     actions: AtomicUsize,
     closes: AtomicUsize,
     phase: Mutex<Option<Phase>>,
-    closed: tokio::sync::watch::Sender<bool>,
-    held_observation: Mutex<Option<Arc<tokio::sync::Notify>>>,
+    closed: see::sync::Sender<bool>,
+    held_observation: Mutex<Option<Arc<maitake_sync::WaitQueue>>>,
     held_action: std::sync::atomic::AtomicBool,
-    started: tokio::sync::Notify,
+    started: maitake_sync::WaitQueue,
     element_count: AtomicUsize,
-    observed_closed: tokio::sync::Notify,
+    observed_closed: maitake_sync::WaitQueue,
 }
 fn decode<T: DomainDecode>(v: serde_json::Value) -> T {
     T::decode(&parse_json(&v.to_string()).unwrap()).unwrap()
@@ -48,8 +48,8 @@ impl Runtime for Native {
         Box::pin(async move {
             let held = self.held_observation.lock().unwrap().clone();
             if let Some(held) = held {
-                self.started.notify_one();
-                held.notified().await;
+                self.started.wake();
+                let _ = held.wait().await;
             }
             let mut snapshot = snapshot();
             snapshot.elements=(1..=self.element_count.load(Ordering::Relaxed)).map(|index|decode(json!({"ref":format!("b{index}"),"role":"button","name":format!("Item {index}")}))).collect();
@@ -60,12 +60,12 @@ impl Runtime for Native {
         &'a self,
         _action: browser::Action,
         _origins: Vec<String>,
-        _cancel: tokio::sync::watch::Receiver<bool>,
+        _cancel: see::sync::Receiver<bool>,
     ) -> Future<'a, Result<ActionOutput, ExecutorError>> {
         Box::pin(async move {
             self.actions.fetch_add(1, Ordering::Relaxed);
             if self.held_action.load(Ordering::Relaxed) {
-                self.started.notify_one();
+                self.started.wake();
                 return std::future::pending().await;
             }
             if let Some(phase) = *self.phase.lock().unwrap() {
@@ -100,7 +100,7 @@ impl Runtime for Native {
     fn close(&self) -> Future<'_, Result<(), ExecutorError>> {
         Box::pin(async move {
             self.closes.fetch_add(1, Ordering::Relaxed);
-            self.closed.send_replace(true);
+            let _ = self.closed.send_replace(true);
             Ok(())
         })
     }
@@ -108,7 +108,7 @@ impl Runtime for Native {
         Box::pin(async move {
             let mut closed = self.closed.subscribe();
             let _ = closed.wait_for(|v| *v).await;
-            self.observed_closed.notify_one();
+            self.observed_closed.wake();
         })
     }
 }
@@ -125,15 +125,15 @@ impl Executor for Factory {
     fn launch(
         &self,
         _input: Launch,
-        _cancel: tokio::sync::watch::Receiver<bool>,
+        _cancel: see::sync::Receiver<bool>,
     ) -> Future<'_, Result<Arc<dyn Runtime>, ExecutorError>> {
         Box::pin(async move { Ok(self.0.clone() as Arc<dyn Runtime>) })
     }
 }
 struct DelayedFactory {
     native: Arc<Native>,
-    entered: tokio::sync::Notify,
-    released: tokio::sync::Notify,
+    entered: maitake_sync::WaitQueue,
+    released: maitake_sync::WaitQueue,
     available: bool,
     launches: AtomicUsize,
 }
@@ -149,12 +149,12 @@ impl Executor for DelayedFactory {
     fn launch(
         &self,
         _input: Launch,
-        _cancel: tokio::sync::watch::Receiver<bool>,
+        _cancel: see::sync::Receiver<bool>,
     ) -> Future<'_, Result<Arc<dyn Runtime>, ExecutorError>> {
         Box::pin(async move {
             self.launches.fetch_add(1, Ordering::Relaxed);
-            self.entered.notify_one();
-            self.released.notified().await;
+            self.entered.wake();
+            let _ = self.released.wait().await;
             Ok(self.native.clone() as Arc<dyn Runtime>)
         })
     }
@@ -164,12 +164,12 @@ fn setup(limit: usize) -> (Arc<Service>, Arc<Native>) {
         actions: AtomicUsize::new(0),
         closes: AtomicUsize::new(0),
         phase: Mutex::new(None),
-        closed: tokio::sync::watch::channel(false).0,
+        closed: see::sync::channel(false).0,
         held_observation: Mutex::new(None),
         held_action: std::sync::atomic::AtomicBool::new(false),
-        started: tokio::sync::Notify::new(),
+        started: maitake_sync::WaitQueue::new(),
         element_count: AtomicUsize::new(1),
-        observed_closed: tokio::sync::Notify::new(),
+        observed_closed: maitake_sync::WaitQueue::new(),
     });
     (
         Service::new(
@@ -204,7 +204,7 @@ fn click(status: &isolated_browser::Status, call: &str) -> isolated_browser::Act
         .unwrap(),
     }
 }
-#[tokio::test]
+#[compio::test]
 async fn start_fences_actions_retains_replay_identity_and_requires_stop_before_restart() {
     let (service, native) = setup(1);
     let status = service
@@ -238,7 +238,7 @@ async fn start_fences_actions_retains_replay_identity_and_requires_stop_before_r
     assert!(service.action(action).await.is_err());
     service.shutdown().await.unwrap();
 }
-#[tokio::test]
+#[compio::test]
 async fn postdispatch_failure_is_uncertain_closed_once_and_exact_retry_does_not_replay() {
     for phase in [Phase::Predispatch, Phase::Postdispatch] {
         let (service, native) = setup(256);
@@ -270,12 +270,12 @@ async fn postdispatch_failure_is_uncertain_closed_once_and_exact_retry_does_not_
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn stopping_during_startup_observation_never_publishes_ready_or_retains_admission() {
     let (service, native) = setup(256);
-    let held = Arc::new(tokio::sync::Notify::new());
+    let held = Arc::new(maitake_sync::WaitQueue::new());
     *native.held_observation.lock().unwrap() = Some(held.clone());
-    let starting = tokio::spawn({
+    let starting = ycoding_core::exec::spawn({
         let service = service.clone();
         async move {
             service
@@ -283,16 +283,16 @@ async fn stopping_during_startup_observation_never_publishes_ready_or_retains_ad
                 .await
         }
     });
-    native.started.notified().await;
+    let _ = native.started.wait().await;
     service.stop(&session()).await.unwrap();
-    held.notify_one();
+    held.wake();
     assert!(starting.await.unwrap().is_err());
     assert!(service.list(&session()).unwrap().is_empty());
     assert_eq!(native.closes.load(Ordering::Relaxed), 1);
     service.shutdown().await.unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn stop_and_caller_cancellation_settle_once_and_prevent_late_replay() {
     for abort in [false, true] {
         let (service, native) = setup(256);
@@ -305,12 +305,12 @@ async fn stop_and_caller_cancellation_settle_once_and_prevent_late_replay() {
             .await
             .unwrap();
         let input = click(&status, "pending");
-        let running = tokio::spawn({
+        let mut running = ycoding_core::exec::spawn({
             let service = service.clone();
             let input = input.clone();
             async move { service.action(input).await }
         });
-        native.started.notified().await;
+        let _ = native.started.wait().await;
         if abort {
             running.abort();
             assert!(running.await.unwrap_err().is_cancelled());
@@ -329,7 +329,7 @@ async fn stop_and_caller_cancellation_settle_once_and_prevent_late_replay() {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn foreign_instance_and_every_numeric_fence_fail_before_executor_dispatch() {
     let (service, native) = setup(256);
     let status = service
@@ -362,7 +362,7 @@ async fn foreign_instance_and_every_numeric_fence_fail_before_executor_dispatch(
     service.shutdown().await.unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn observations_preserve_the_executor_semantic_element_order() {
     let (service, native) = setup(256);
     native
@@ -400,7 +400,7 @@ async fn observations_preserve_the_executor_semantic_element_order() {
     service.shutdown().await.unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn spontaneous_runtime_close_settles_pending_work_and_invalidates_control() {
     let (service, native) = setup(256);
     native.held_action.store(true, Ordering::Relaxed);
@@ -412,13 +412,13 @@ async fn spontaneous_runtime_close_settles_pending_work_and_invalidates_control(
         .await
         .unwrap();
     let input = click(&status, "disconnected");
-    let running = tokio::spawn({
+    let running = ycoding_core::exec::spawn({
         let service = service.clone();
         async move { service.action(input).await }
     });
-    native.started.notified().await;
-    native.closed.send_replace(true);
-    native.observed_closed.notified().await;
+    let _ = native.started.wait().await;
+    let _ = native.closed.send_replace(true);
+    let _ = native.observed_closed.wait().await;
     assert_eq!(
         running.await.unwrap().unwrap().status,
         isolated_browser::ActionStatus::Uncertain
@@ -432,14 +432,14 @@ async fn spontaneous_runtime_close_settles_pending_work_and_invalidates_control(
     assert_eq!(native.closes.load(Ordering::Relaxed), 1);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_late_launch_is_closed_after_stop_and_unavailability_never_launches() {
     for available in [false, true] {
         let (_, native) = setup(256);
         let factory = Arc::new(DelayedFactory {
             native: native.clone(),
-            entered: tokio::sync::Notify::new(),
-            released: tokio::sync::Notify::new(),
+            entered: maitake_sync::WaitQueue::new(),
+            released: maitake_sync::WaitQueue::new(),
             available,
             launches: AtomicUsize::new(0),
         });
@@ -462,7 +462,7 @@ async fn a_late_launch_is_closed_after_stop_and_unavailability_never_launches() 
             service.shutdown().await.unwrap();
             continue;
         }
-        let starting = tokio::spawn({
+        let starting = ycoding_core::exec::spawn({
             let service = service.clone();
             async move {
                 service
@@ -470,10 +470,10 @@ async fn a_late_launch_is_closed_after_stop_and_unavailability_never_launches() 
                     .await
             }
         });
-        factory.entered.notified().await;
+        let _ = factory.entered.wait().await;
         service.stop(&session()).await.unwrap();
         assert_eq!(admission.current("ses_owner"), None);
-        factory.released.notify_one();
+        factory.released.wake();
         assert!(starting.await.unwrap().is_err());
         service.shutdown().await.unwrap();
         assert_eq!(native.closes.load(Ordering::Relaxed), 1);
@@ -481,7 +481,7 @@ async fn a_late_launch_is_closed_after_stop_and_unavailability_never_launches() 
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn cancellation_before_the_owned_worker_is_polled_never_dispatches_to_the_executor() {
     use std::future::Future;
     let (service, native) = setup(256);
@@ -504,13 +504,13 @@ async fn cancellation_before_the_owned_worker_is_polled_never_dispatches_to_the_
     assert_eq!(native.closes.load(Ordering::Relaxed), 1);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn concurrent_starts_launch_one_runtime_and_shutdown_releases_it_once() {
     let native = setup(256).1;
     let factory = Arc::new(DelayedFactory {
         native: native.clone(),
-        entered: tokio::sync::Notify::new(),
-        released: tokio::sync::Notify::new(),
+        entered: maitake_sync::WaitQueue::new(),
+        released: maitake_sync::WaitQueue::new(),
         available: true,
         launches: AtomicUsize::new(0),
     });
@@ -521,7 +521,7 @@ async fn concurrent_starts_launch_one_runtime_and_shutdown_releases_it_once() {
         Arc::new(|_| true),
         Options::default(),
     );
-    let first = tokio::spawn({
+    let first = ycoding_core::exec::spawn({
         let service = service.clone();
         async move {
             service
@@ -532,7 +532,7 @@ async fn concurrent_starts_launch_one_runtime_and_shutdown_releases_it_once() {
                 .await
         }
     });
-    factory.entered.notified().await;
+    let _ = factory.entered.wait().await;
     assert!(matches!(
         service
             .start(
@@ -543,7 +543,7 @@ async fn concurrent_starts_launch_one_runtime_and_shutdown_releases_it_once() {
         Err(ycoding_core::platform::browser::bridge::Error::Busy(_))
     ));
     assert_eq!(factory.launches.load(Ordering::Relaxed), 1);
-    factory.released.notify_one();
+    factory.released.wake();
     assert_eq!(
         first.await.unwrap().unwrap().state,
         isolated_browser::State::Ready

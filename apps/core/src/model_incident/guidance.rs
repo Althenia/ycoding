@@ -135,7 +135,7 @@ pub fn source(
             let now = clock();
             Box::pin(async move {
                 let text =
-                    tokio::task::spawn_blocking(move || text(&client.snapshot()?, &model, now))
+                    crate::exec::spawn_blocking(move || text(&client.snapshot()?, &model, now))
                         .await
                         .map_err(|_| instructions::Error::ReaderFailed)??;
                 Ok(text.map_or(Observation::Removed, |text| {

@@ -3,6 +3,7 @@ use super::executor::{
     load, reconcile, register, rename, reregister, resolve, same_roots,
 };
 use super::test_support::{self, WALL_BASE};
+use see::sync as watch;
 use std::{
     collections::VecDeque,
     path::{Path, PathBuf},
@@ -12,7 +13,6 @@ use std::{
     },
     time::Duration,
 };
-use tokio::sync::watch;
 use ycoding_core::{
     dots::{access, enrollment, native},
     session::prompt_cache::sha256,
@@ -139,7 +139,7 @@ fn cancel() -> (watch::Sender<bool>, watch::Receiver<bool>) {
 struct Fixture {
     directory: Directory,
     clock: test_support::TestClock,
-    armed: tokio::sync::mpsc::UnboundedReceiver<u64>,
+    armed: async_channel::Receiver<u64>,
 }
 impl Fixture {
     fn new() -> Self {
@@ -189,7 +189,7 @@ fn capability_roots_are_the_codex_home_ycoding_skills_and_ycoding_app_plugin_in_
     assert!(!same_roots(Some(moved.as_slice()), &roots));
 }
 
-#[tokio::test]
+#[compio::test]
 async fn registration_reserves_privately_posts_the_canonical_body_and_completes() {
     let fixture = Fixture::new();
     let script = Script::new(vec![reply(
@@ -290,7 +290,7 @@ async fn registration_reserves_privately_posts_the_canonical_body_and_completes(
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn display_names_follow_javascript_trim_and_utf16_slice_semantics() {
     let fixture = Fixture::new();
     let script = Script::new(vec![completed("exec-1")]);
@@ -334,7 +334,7 @@ async fn display_names_follow_javascript_trim_and_utf16_slice_semantics() {
     assert!(sent_roots.is_empty());
 }
 
-#[tokio::test]
+#[compio::test]
 async fn name_trimming_keeps_next_line_and_removes_only_javascript_whitespace() {
     let fixture = Fixture::new();
     let script = Script::new(vec![completed("exec-1")]);
@@ -356,7 +356,7 @@ async fn name_trimming_keeps_next_line_and_removes_only_javascript_whitespace() 
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn an_existing_state_file_blocks_a_second_reservation_and_never_posts() {
     let fixture = Fixture::new();
     std::fs::write(fixture.directory.state(), "sentinel").unwrap();
@@ -381,7 +381,7 @@ async fn an_existing_state_file_blocks_a_second_reservation_and_never_posts() {
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn blank_inputs_fail_before_any_state_or_request_exists() {
     let fixture = Fixture::new();
     let script = Script::new(vec![]);
@@ -403,7 +403,7 @@ async fn blank_inputs_fail_before_any_state_or_request_exists() {
     assert!(!fixture.directory.state().exists());
 }
 
-#[tokio::test]
+#[compio::test]
 async fn retryable_failures_remove_the_reservation_and_definitive_ones_record_failed() {
     for (status, retryable) in [
         (401u16, true),
@@ -448,7 +448,7 @@ async fn retryable_failures_remove_the_reservation_and_definitive_ones_record_fa
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_cloudflare_challenge_is_definitive_even_for_a_retryable_status() {
     let fixture = Fixture::new();
     let script = Script::new(vec![Ok(enrollment::ExecutorResponse {
@@ -476,7 +476,7 @@ async fn a_cloudflare_challenge_is_definitive_even_for_a_retryable_status() {
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn transport_errors_including_redirects_are_retryable_and_leave_no_state() {
     let fixture = Fixture::new();
     let script = Script::new(vec![Err(access::Error::Unavailable)]);
@@ -497,7 +497,7 @@ async fn transport_errors_including_redirects_are_retryable_and_leave_no_state()
     assert!(!fixture.directory.state().exists());
 }
 
-#[tokio::test]
+#[compio::test]
 async fn invalid_success_payloads_are_definitive() {
     for body in [
         "",
@@ -551,7 +551,7 @@ async fn invalid_success_payloads_are_definitive() {
     assert_eq!(record.custom_display_name, None);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn unauthorized_refreshes_once_and_only_to_the_same_account() {
     let seen = Arc::new(Mutex::new(Vec::<String>::new()));
     let refresh_to = |next: Option<Arc<native::ResolvedCredential>>| -> Refresh {
@@ -640,21 +640,21 @@ async fn unauthorized_refreshes_once_and_only_to_the_same_account() {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn cancellation_during_the_post_removes_the_reservation() {
     let fixture = Fixture::new();
-    let (entered, mut observed) = tokio::sync::mpsc::unbounded_channel::<()>();
+    let (entered, observed) = async_channel::unbounded::<()>();
     let post: enrollment::ExecutorPost = Arc::new(move |_| {
         let entered = entered.clone();
         Box::pin(async move {
-            let _ = entered.send(());
+            let _ = entered.try_send(());
             std::future::pending::<Reply>().await
         })
     });
     let (stop, mut stopped) = cancel();
     let path = fixture.directory.state();
     let clock = fixture.clock.clone();
-    let task = tokio::spawn(async move {
+    let task = ycoding_core::exec::spawn(async move {
         register(
             &context(&path, &post, &clock, None),
             &credential("synthetic-access", "synthetic-account"),
@@ -665,7 +665,7 @@ async fn cancellation_during_the_post_removes_the_reservation() {
         )
         .await
     });
-    tokio::time::timeout(Duration::from_secs(5), observed.recv())
+    ycoding_core::exec::timeout(Duration::from_secs(5), observed.recv())
         .await
         .unwrap()
         .unwrap();
@@ -673,8 +673,8 @@ async fn cancellation_during_the_post_removes_the_reservation() {
         text(&saved(&fixture.directory.state()), "status").as_deref(),
         Some("pending")
     );
-    stop.send_replace(true);
-    let failure: Failure = tokio::time::timeout(Duration::from_secs(5), task)
+    let _ = stop.send_replace(true);
+    let failure: Failure = ycoding_core::exec::timeout(Duration::from_secs(5), task)
         .await
         .unwrap()
         .unwrap()
@@ -703,9 +703,9 @@ fn installation(value: Option<&'static str>) -> super::executor::Installation {
     Box::new(move || Box::pin(async move { value.map(str::to_owned) }))
 }
 
-#[tokio::test]
+#[compio::test]
 async fn reregistration_replaces_roots_name_and_executor_and_keeps_the_identity_fields() {
-    let mut fixture = Fixture::new();
+    let fixture = Fixture::new();
     let original = seed(&fixture, "exec-1", "synthetic-account", &[]).await;
     let script = Script::new(vec![
         reply(503, "{}"),
@@ -719,7 +719,7 @@ async fn reregistration_replaces_roots_name_and_executor_and_keeps_the_identity_
     let path = fixture.directory.state();
     let clock = fixture.clock.clone();
     let record = original.clone();
-    let task = tokio::spawn(async move {
+    let task = ycoding_core::exec::spawn(async move {
         reregister(
             &context(&path, &post, &clock, None),
             &credential("synthetic-access", "synthetic-account"),
@@ -730,13 +730,13 @@ async fn reregistration_replaces_roots_name_and_executor_and_keeps_the_identity_
         )
         .await
     });
-    let armed = tokio::time::timeout(Duration::from_secs(5), fixture.armed.recv())
+    let armed = ycoding_core::exec::timeout(Duration::from_secs(5), fixture.armed.recv())
         .await
         .unwrap()
         .unwrap();
     assert_eq!(armed, 1_000);
     fixture.clock.advance_to(1_000);
-    let result = tokio::time::timeout(Duration::from_secs(5), task)
+    let result = ycoding_core::exec::timeout(Duration::from_secs(5), task)
         .await
         .unwrap()
         .unwrap()
@@ -766,9 +766,9 @@ async fn reregistration_replaces_roots_name_and_executor_and_keeps_the_identity_
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn reregistration_stops_after_two_attempts_and_leaves_the_stored_record_untouched() {
-    let mut fixture = Fixture::new();
+    let fixture = Fixture::new();
     let original = seed(&fixture, "exec-1", "synthetic-account", &[]).await;
     let before = std::fs::read_to_string(fixture.directory.state()).unwrap();
     let script = Script::new(vec![reply(500, "{}"), reply(500, "{}"), completed("never")]);
@@ -776,7 +776,7 @@ async fn reregistration_stops_after_two_attempts_and_leaves_the_stored_record_un
     let (_stop, mut stop) = cancel();
     let path = fixture.directory.state();
     let clock = fixture.clock.clone();
-    let task = tokio::spawn(async move {
+    let task = ycoding_core::exec::spawn(async move {
         reregister(
             &context(&path, &post, &clock, None),
             &credential("synthetic-access", "synthetic-account"),
@@ -788,13 +788,13 @@ async fn reregistration_stops_after_two_attempts_and_leaves_the_stored_record_un
         .await
     });
     assert_eq!(
-        tokio::time::timeout(Duration::from_secs(5), fixture.armed.recv())
+        ycoding_core::exec::timeout(Duration::from_secs(5), fixture.armed.recv())
             .await
             .unwrap(),
-        Some(1_000)
+        Ok(1_000)
     );
     fixture.clock.advance_to(1_000);
-    let failure = tokio::time::timeout(Duration::from_secs(5), task)
+    let failure = ycoding_core::exec::timeout(Duration::from_secs(5), task)
         .await
         .unwrap()
         .unwrap()
@@ -808,7 +808,7 @@ async fn reregistration_stops_after_two_attempts_and_leaves_the_stored_record_un
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn reregistration_does_not_retry_definitive_failures_or_blank_names() {
     let fixture = Fixture::new();
     let original = seed(&fixture, "exec-1", "synthetic-account", &[]).await;
@@ -842,7 +842,7 @@ async fn reregistration_does_not_retry_definitive_failures_or_blank_names() {
     assert_eq!(script.count(), 1);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn resolve_registers_once_on_first_run_with_the_default_label_and_reuses_the_record() {
     let fixture = Fixture::new();
     let script = Script::new(vec![completed("exec-1")]);
@@ -893,7 +893,7 @@ async fn resolve_registers_once_on_first_run_with_the_default_label_and_reuses_t
     assert_eq!(script.count(), 1);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn resolve_classifies_stored_state_and_fails_closed() {
     let fixture = Fixture::new();
     let script = Script::new(vec![]);
@@ -966,7 +966,7 @@ async fn resolve_classifies_stored_state_and_fails_closed() {
     let _ = &mut stop;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn resolve_discards_a_failed_record_and_registers_again() {
     let fixture = Fixture::new();
     std::fs::write(
@@ -998,7 +998,7 @@ async fn resolve_discards_a_failed_record_and_registers_again() {
     assert_eq!(script.count(), 1);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn resolve_maps_registration_failures_to_retry_or_rejection() {
     let fixture = Fixture::new();
     let (_stop, mut stop) = cancel();
@@ -1062,9 +1062,9 @@ async fn resolve_maps_registration_failures_to_retry_or_rejection() {
     assert!(!fixture.directory.state().exists());
 }
 
-#[tokio::test]
+#[compio::test]
 async fn resolve_reregisters_changed_roots_and_keeps_the_old_record_when_that_fails() {
-    let mut fixture = Fixture::new();
+    let fixture = Fixture::new();
     let stale = vec![Root {
         id: "codex-home-skills".into(),
         path: "/old".into(),
@@ -1158,7 +1158,7 @@ async fn resolve_reregisters_changed_roots_and_keeps_the_old_record_when_that_fa
     assert_eq!(fixture.clock.wall(), WALL_BASE);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn the_default_name_cuts_the_host_by_utf16_units_before_the_suffix() {
     let fixture = Fixture::new();
     let script = Script::new(vec![completed("exec-1")]);
@@ -1189,7 +1189,7 @@ async fn the_default_name_cuts_the_host_by_utf16_units_before_the_suffix() {
     assert_eq!(&sent[91..], suffix.as_slice());
 }
 
-#[tokio::test]
+#[compio::test]
 async fn resolve_registers_with_the_configured_label_and_reregisters_with_it_over_the_stored_one() {
     let fixture = Fixture::new();
     let script = Script::new(vec![completed("exec-1")]);
@@ -1269,7 +1269,7 @@ async fn renamed(
     (result, script)
 }
 
-#[tokio::test]
+#[compio::test]
 async fn rename_confirms_posts_the_installation_and_label_and_clears_the_intent() {
     let fixture = Fixture::new();
     let record = seed(&fixture, "exec-1", "synthetic-account", &roots()).await;
@@ -1306,7 +1306,7 @@ async fn rename_confirms_posts_the_installation_and_label_and_clears_the_intent(
     assert_eq!(shown(&stored.executor_id).as_deref(), Some("exec-1"));
 }
 
-#[tokio::test]
+#[compio::test]
 async fn rename_answered_with_a_name_confirmed_replacement_adopts_it_without_a_decline() {
     let fixture = Fixture::new();
     let record = seed(&fixture, "exec-1", "synthetic-account", &roots()).await;
@@ -1336,7 +1336,7 @@ async fn rename_answered_with_a_name_confirmed_replacement_adopts_it_without_a_d
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn rename_that_the_service_answers_differently_is_remembered_as_declined() {
     let fixture = Fixture::new();
     let record = seed(&fixture, "exec-1", "synthetic-account", &roots()).await;
@@ -1381,7 +1381,7 @@ async fn rename_that_the_service_answers_differently_is_remembered_as_declined()
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn rename_after_a_dispatched_failure_is_uncertain_and_keeps_the_intent() {
     let fixture = Fixture::new();
     let record = seed(&fixture, "exec-1", "synthetic-account", &roots()).await;
@@ -1398,7 +1398,7 @@ async fn rename_after_a_dispatched_failure_is_uncertain_and_keeps_the_intent() {
     assert_eq!(stored.installation_id, "inst-1");
 }
 
-#[tokio::test]
+#[compio::test]
 async fn rename_is_unrecorded_without_a_request_when_the_stored_identity_changed() {
     let fixture = Fixture::new();
     let record = seed(&fixture, "exec-1", "synthetic-account", &roots()).await;
@@ -1413,7 +1413,7 @@ async fn rename_is_unrecorded_without_a_request_when_the_stored_identity_changed
     assert_eq!(script.count(), 0);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn rename_keeps_at_most_one_hundred_utf16_units_and_rejects_a_blank_label() {
     let fixture = Fixture::new();
     let record = seed(&fixture, "exec-1", "synthetic-account", &roots()).await;
@@ -1429,7 +1429,7 @@ async fn rename_keeps_at_most_one_hundred_utf16_units_and_rejects_a_blank_label(
     assert_eq!(script.count(), 0);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn reconcile_leaves_the_recorded_display_name_alone_without_server_confirmation() {
     let fixture = Fixture::new();
     let record = seed(&fixture, "exec-1", "synthetic-account", &roots()).await;
@@ -1465,7 +1465,7 @@ async fn reconcile_leaves_the_recorded_display_name_alone_without_server_confirm
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn resolve_reconciles_once_per_run_and_adopts_the_confirmed_replacement_with_a_rename_pending()
  {
     let fixture = Fixture::new();
@@ -1538,7 +1538,7 @@ async fn resolve_reconciles_once_per_run_and_adopts_the_confirmed_replacement_wi
     assert_eq!(script.count(), 1);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn resolve_reconcile_without_confirmation_keeps_the_stored_label_so_the_rename_still_fires() {
     let fixture = Fixture::new();
     seed(&fixture, "exec-1", "synthetic-account", &roots()).await;
@@ -1576,7 +1576,7 @@ async fn resolve_reconcile_without_confirmation_keeps_the_stored_label_so_the_re
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_declined_label_does_not_block_reconcile_and_adoption_supersedes_the_decline() {
     let fixture = Fixture::new();
     let record = seed(&fixture, "exec-1", "synthetic-account", &roots()).await;
@@ -1626,7 +1626,7 @@ async fn a_declined_label_does_not_block_reconcile_and_adoption_supersedes_the_d
     assert_eq!(script.count(), 1);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_failed_reconcile_keeps_the_stored_executor_and_record() {
     let fixture = Fixture::new();
     seed(&fixture, "exec-1", "synthetic-account", &roots()).await;

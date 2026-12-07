@@ -2,6 +2,7 @@ use super::{
     filesystem::{Paths, object, optional_number, path_text, utf8},
     native::definition,
 };
+use crate::exec::MissedTickBehavior;
 use crate::{
     job,
     platform::{self, filesystem},
@@ -12,6 +13,9 @@ use crate::{
         registry::{Failure, Tool, ToolFuture},
     },
 };
+use futures_channel::oneshot;
+use futures_util::FutureExt;
+use maitake_sync::WaitQueue;
 use std::{
     collections::HashMap,
     future::Future,
@@ -21,10 +25,6 @@ use std::{
     sync::{Arc, Mutex, Weak},
     task::Poll,
     time::Duration,
-};
-use tokio::{
-    sync::{Notify, oneshot},
-    time::MissedTickBehavior,
 };
 use ycoding_ai::llm::{ToolDefinition, ToolOutput};
 use ycoding_schema::{
@@ -72,7 +72,7 @@ pub type Lease = Box<dyn Send + Sync>;
 pub type NoticeFuture = Pin<Box<dyn Future<Output = io::Result<()>> + Send>>;
 
 pub trait Jobs: Send + Sync {
-    fn foreground(&self, job: &Job, background: Arc<Notify>) -> Lease;
+    fn foreground(&self, job: &Job, background: Arc<WaitQueue>) -> Lease;
     fn background(&self, job: &Job) -> Lease;
     fn deliver(&self, notice: Notice) -> NoticeFuture;
 }
@@ -143,7 +143,7 @@ impl JobShells {
 }
 
 impl Jobs for JobShells {
-    fn foreground(&self, job: &Job, background: Arc<Notify>) -> Lease {
+    fn foreground(&self, job: &Job, background: Arc<WaitQueue>) -> Lease {
         let hold = self.hold(job);
         let jobs = self.jobs.clone();
         let input = job::BlockInput {
@@ -158,7 +158,7 @@ impl Jobs for JobShells {
         {
             Poll::Ready(result) => signal(result, &background),
             Poll::Pending => {
-                tokio::spawn(async move { signal(blocked.await, &background) });
+                crate::exec::spawn(async move { signal(blocked.await, &background) }).detach();
             }
         }
         Box::new(hold)
@@ -235,9 +235,9 @@ impl Jobs for JobShells {
     }
 }
 
-fn signal(result: Option<job::BlockResult>, background: &Notify) {
+fn signal(result: Option<job::BlockResult>, background: &WaitQueue) {
     if let Some(job::BlockResult::Backgrounded { .. }) = result {
-        background.notify_one();
+        background.wake();
     }
 }
 
@@ -467,25 +467,46 @@ impl ShellTool {
                 .map_err(|_| generic());
         }
 
-        let background = Arc::new(Notify::new());
+        let background = Arc::new(WaitQueue::new());
         let _lease = self.jobs.foreground(&job, background.clone());
-        let waiting = self.shell.wait(&id);
-        tokio::pin!(waiting);
+        let mut waiting = std::pin::pin!(self.shell.wait(&id).fuse());
         let has_deadline = Duration::from_millis(timeout) > self.auto_background;
-        let deadline = tokio::time::sleep(self.auto_background);
-        tokio::pin!(deadline);
-        let mut ticker = tokio::time::interval_at(
-            tokio::time::Instant::now() + Duration::from_secs(1),
+        let mut deadline = std::pin::pin!(
+            async {
+                if has_deadline {
+                    crate::exec::sleep(self.auto_background).await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            }
+            .fuse()
+        );
+        let mut ticker = crate::exec::interval_at(
+            std::time::Instant::now() + Duration::from_secs(1),
             Duration::from_secs(1),
         );
         ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
         let exit = loop {
-            tokio::select! {
-                settled = &mut waiting => break Exit::Settled(settled.map(drop)),
-                () = context.cancellation.cancelled() => break Exit::Cancelled,
-                () = background.notified() => break Exit::Signal,
-                () = &mut deadline, if has_deadline => break Exit::Deadline,
-                _ = ticker.tick() => {
+            enum Step {
+                Settled(io::Result<()>),
+                Cancelled,
+                Signal,
+                Deadline,
+                Tick,
+            }
+            let step = futures_util::select! {
+                settled = waiting => Step::Settled(settled.map(drop)),
+                () = context.cancellation.cancelled().fuse() => Step::Cancelled,
+                _ = background.wait().fuse() => Step::Signal,
+                () = deadline => Step::Deadline,
+                _ = ticker.tick().fuse() => Step::Tick,
+            };
+            match step {
+                Step::Settled(result) => break Exit::Settled(result),
+                Step::Cancelled => break Exit::Cancelled,
+                Step::Signal => break Exit::Signal,
+                Step::Deadline => break Exit::Deadline,
+                Step::Tick => {
                     if let Ok((text, truncated)) = capture(&self.shell, &id, &watch.file).await {
                         context.report(progress(text, truncated)).await;
                     }
@@ -550,7 +571,7 @@ impl ShellTool {
         let lease = self.jobs.background(&job);
         let shell = self.shell.clone();
         let jobs = self.jobs.clone();
-        tokio::spawn(async move {
+        crate::exec::spawn(async move {
             let settled = settle_shell(&shell, &watch).await;
             let (state, text) = match settled {
                 Ok(outcome) if outcome.killed => ("cancelled", "Command cancelled".into()),
@@ -577,7 +598,8 @@ impl ShellTool {
                 let _ = shell.notice_admitted(&watch.id).await;
             }
             drop(lease);
-        });
+        })
+        .detach();
         Ok(started.into_output())
     }
 

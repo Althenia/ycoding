@@ -1,9 +1,8 @@
-use std::sync::Arc;
-use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
+use compio::{
+    io::{AsyncRead, AsyncWrite, AsyncWriteExt},
     net::TcpListener,
-    sync::mpsc,
 };
+use std::sync::Arc;
 use ycoding_core::{
     resources::{
         agent, attachment_store,
@@ -48,7 +47,7 @@ mod delegation_policy_fixture;
 #[path = "filesystem_fixture.rs"]
 mod delegation_filesystem_fixture;
 
-#[tokio::test]
+#[compio::test]
 async fn delegation_restores_parent_memory_only_with_current_child_permission() {
     use ycoding_core::resources::memory::{Limits, Options, Repository, Scope};
     use ycoding_core::session::{
@@ -180,7 +179,7 @@ async fn delegation_restores_parent_memory_only_with_current_child_permission() 
     assert!(denied.messages.is_empty());
 }
 
-#[tokio::test]
+#[compio::test]
 async fn delegation_injects_parent_reference_at_child_runner_boundary() {
     use ycoding_core::resources::memory::{Limits, Options, Repository, Scope};
     use ycoding_core::session::activation;
@@ -294,7 +293,7 @@ async fn delegation_injects_parent_reference_at_child_runner_boundary() {
             ycoding_core::tools::registry::Options::direct(),
         )
         .unwrap();
-    let (endpoint, mut requests, server) = server(vec![TEXT, TEXT]).await;
+    let (endpoint, requests, server) = server(vec![TEXT, TEXT]).await;
     checkpoint::admit(
         &service,
         "ses_delegation_child",
@@ -367,7 +366,7 @@ async fn delegation_injects_parent_reference_at_child_runner_boundary() {
     coordinator.shutdown().await.unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn delegated_skill_replay_yields_to_a_completed_local_load() {
     use ycoding_core::{
         resources::{domain_state::DomainState, memory},
@@ -509,7 +508,7 @@ async fn delegated_skill_replay_yields_to_a_completed_local_load() {
                 (
                     "skill".to_owned(),
                     Arc::new(SkillTool {
-                        skills: Arc::new(tokio::sync::Mutex::new(catalog)),
+                        skills: Arc::new(maitake_sync::Mutex::new(catalog)),
                         mcp: std::sync::Weak::new(),
                         sessions: service.clone(),
                         reader: Read {
@@ -532,7 +531,7 @@ data: {"id":"load","choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"
 data: [DONE]
 
 "#;
-    let (endpoint, mut requests, server) = server(vec![reply, TEXT]).await;
+    let (endpoint, requests, server) = server(vec![reply, TEXT]).await;
     let mut services =
         recovery_services(&store, &endpoint, &fixture.root, vec![info], false, tools);
     services.agents = DomainState::new(agent::Service::new(vec![agent::empty("test".into())]));
@@ -591,9 +590,9 @@ impl Resolver for ReplayDeleteSkill {
 #[path = "orchestration_restart_recovery.rs"]
 mod restart_fixture;
 
-#[tokio::test]
+#[compio::test]
 async fn pruning_changes_neither_next_provider_request_nor_live_state() {
-    let (endpoint, mut requests, server) = server(vec![TEXT, TEXT]).await;
+    let (endpoint, requests, server) = server(vec![TEXT, TEXT]).await;
     let mut outbound = Vec::new();
     for prune in [false, true] {
         let store = support::store();
@@ -680,8 +679,8 @@ async fn server(
     replies: Vec<&'static str>,
 ) -> (
     String,
-    mpsc::UnboundedReceiver<ycoding_schema::JsonValue>,
-    tokio::task::JoinHandle<()>,
+    async_channel::Receiver<ycoding_schema::JsonValue>,
+    ycoding_core::exec::TaskHandle<()>,
 ) {
     server_status(replies.into_iter().map(|reply| (200, reply)).collect()).await
 }
@@ -690,8 +689,8 @@ async fn server_status(
     replies: Vec<(u16, &'static str)>,
 ) -> (
     String,
-    mpsc::UnboundedReceiver<ycoding_schema::JsonValue>,
-    tokio::task::JoinHandle<()>,
+    async_channel::Receiver<ycoding_schema::JsonValue>,
+    ycoding_core::exec::TaskHandle<()>,
 ) {
     server_headers(
         replies
@@ -706,30 +705,29 @@ async fn server_headers(
     replies: Vec<(u16, &'static str, &'static str)>,
 ) -> (
     String,
-    mpsc::UnboundedReceiver<ycoding_schema::JsonValue>,
-    tokio::task::JoinHandle<()>,
+    async_channel::Receiver<ycoding_schema::JsonValue>,
+    ycoding_core::exec::TaskHandle<()>,
 ) {
     server_headers_gated(replies, None).await
 }
 
 async fn server_headers_gated(
     replies: Vec<(u16, &'static str, &'static str)>,
-    mut gate: Option<tokio::sync::oneshot::Receiver<()>>,
+    mut gate: Option<futures_channel::oneshot::Receiver<()>>,
 ) -> (
     String,
-    mpsc::UnboundedReceiver<ycoding_schema::JsonValue>,
-    tokio::task::JoinHandle<()>,
+    async_channel::Receiver<ycoding_schema::JsonValue>,
+    ycoding_core::exec::TaskHandle<()>,
 ) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = format!("http://{}", listener.local_addr().unwrap());
-    let (send, receive) = mpsc::unbounded_channel();
-    let task = tokio::spawn(async move {
+    let (send, receive) = async_channel::unbounded();
+    let task = ycoding_core::exec::spawn_local(async move {
         for (status, extra, reply) in replies {
             let (mut stream, _) = listener.accept().await.unwrap();
             let mut request = Vec::new();
-            let mut buffer = [0u8; 4096];
             let boundary = loop {
-                let read = stream.read(&mut buffer).await.unwrap();
+                let (read, buffer) = stream.read(Vec::with_capacity(4096)).await.unwrap();
                 assert!(read > 0);
                 request.extend_from_slice(&buffer[..read]);
                 if let Some(boundary) = request.windows(4).position(|bytes| bytes == b"\r\n\r\n") {
@@ -746,7 +744,7 @@ async fn server_headers_gated(
                 })
                 .unwrap();
             while request.len() - boundary < length {
-                let read = stream.read(&mut buffer).await.unwrap();
+                let (read, buffer) = stream.read(Vec::with_capacity(4096)).await.unwrap();
                 assert!(read > 0);
                 request.extend_from_slice(&buffer[..read]);
             }
@@ -786,7 +784,7 @@ async fn server_headers_gated(
                     ycoding_schema::JsonValue::String(variant.into()),
                 );
             }
-            send.send(body).unwrap();
+            send.try_send(body).unwrap();
             let response = format!(
                 "HTTP/1.1 {status} Response\r\nContent-Type: {}\r\nContent-Length: {}\r\n{extra}Connection: close\r\n\r\n{reply}",
                 if status == 200 {
@@ -796,7 +794,7 @@ async fn server_headers_gated(
                 },
                 reply.len() + usize::from(extra.contains("x-fixture-truncate: true"))
             );
-            stream.write_all(response.as_bytes()).await.unwrap();
+            stream.write_all(response.into_bytes()).await.0.unwrap();
             if let Some(gate) = gate.take() {
                 gate.await.unwrap();
             }
@@ -917,7 +915,7 @@ fn fixture_services(
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn unchanged_instruction_files_keep_fresh_sessions_quiet_and_one_edit_notifies_once() {
     let root = std::env::temp_dir().join(format!(
         "ycoding-instruction-notices-{}-{}",
@@ -939,7 +937,7 @@ async fn unchanged_instruction_files_keep_fresh_sessions_quiet_and_one_edit_noti
             max_bytes: None,
         },
     );
-    let (endpoint, mut requests, server) = server(vec![TEXT; 8]).await;
+    let (endpoint, requests, server) = server(vec![TEXT; 8]).await;
     let id = session::Id::new("ses_one").unwrap();
     for index in 0..3 {
         let store = support::store();
@@ -989,7 +987,7 @@ async fn unchanged_instruction_files_keep_fresh_sessions_quiet_and_one_edit_noti
     std::fs::remove_dir_all(root).unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn composed_builtin_file_and_entry_sources_render_updates_and_removal_from_admitted_values() {
     let root = std::env::temp_dir().join(format!(
         "ycoding-instructions-{}-{}",
@@ -1013,7 +1011,7 @@ async fn composed_builtin_file_and_entry_sources_render_updates_and_removal_from
         .await
         .unwrap();
     admit(&service).await;
-    let (endpoint, mut requests, server) = server(vec![TEXT, TEXT, TEXT]).await;
+    let (endpoint, requests, server) = server(vec![TEXT, TEXT, TEXT]).await;
     let mut sources = ycoding_core::instructions::builtins::load(
         ycoding_core::instructions::builtins::Environment {
             directory: "/project".into(),
@@ -1095,12 +1093,12 @@ impl ycoding_core::session::runner::Clock for ImmediateClock {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn rate_limit_retries_one_logical_step_with_a_second_physical_request() {
     let store = support::store();
     let service = Service::new(store.client());
     admit(&service).await;
-    let (endpoint, mut requests, server) = server_status(vec![
+    let (endpoint, requests, server) = server_status(vec![
         (429, r#"{"error":{"message":"rate limited"}}"#),
         (200, TEXT),
     ])
@@ -1345,7 +1343,7 @@ fn recovery_recall(
 }
 
 #[cfg(unix)]
-#[tokio::test]
+#[compio::test]
 async fn antigravity_uses_the_reviewed_acp_route_and_normal_session_projection() {
     use std::os::unix::fs::PermissionsExt;
     use ycoding_core::{
@@ -1394,10 +1392,12 @@ async fn antigravity_uses_the_reviewed_acp_route_and_normal_session_projection()
             "Normal runner fixture instruction",
         ));
     let service = services.store.clone();
-    let (requests, mut events) = mpsc::unbounded_channel();
+    let (requests, events) = async_channel::unbounded();
     let publish: ycoding_core::tools::policy::Publisher = Arc::new(move |event| {
         if matches!(event.type_, "permission.asked" | "guardrail.asked") {
-            requests.send(event).map_err(|error| error.to_string())?;
+            requests
+                .try_send(event)
+                .map_err(|error| error.to_string())?;
         }
         Ok(())
     });
@@ -1514,12 +1514,12 @@ async fn antigravity_uses_the_reviewed_acp_route_and_normal_session_projection()
             4,
         )
         .await;
-        let completion = tokio::spawn({
+        let completion = ycoding_core::exec::spawn({
             let coordinator = coordinator.clone();
             let current = current.clone();
             async move { coordinator.run(&current).await }
         });
-        let asked = tokio::time::timeout(wait, events.recv())
+        let asked = ycoding_core::exec::timeout(wait, events.recv())
             .await
             .unwrap()
             .unwrap();
@@ -1535,7 +1535,7 @@ async fn antigravity_uses_the_reviewed_acp_route_and_normal_session_projection()
             .reply(&pending[0].id, permission::Reply(decision.into()), None)
             .unwrap();
         if decision == "once" {
-            let asked = tokio::time::timeout(wait, events.recv())
+            let asked = ycoding_core::exec::timeout(wait, events.recv())
                 .await
                 .unwrap()
                 .unwrap();
@@ -1550,7 +1550,7 @@ async fn antigravity_uses_the_reviewed_acp_route_and_normal_session_projection()
                 .reply(current, &reviews[0].1.id, guardrail::Reply::Once)
                 .unwrap();
         }
-        let outcome = tokio::time::timeout(wait, completion)
+        let outcome = ycoding_core::exec::timeout(wait, completion)
             .await
             .unwrap()
             .unwrap();
@@ -1686,7 +1686,7 @@ async fn recovery_boundary(restart: bool) {
         std::fs::write(&path, text).unwrap();
         skill::Info::decode(&parse_json(&format!(r#"{{"id":"{id}","name":"{id}","location":"{}","content":"{text}","autoinvoke":true}}"#, path.display())).unwrap()).unwrap()
     }).collect::<Vec<_>>();
-    let (endpoint, mut requests, server) = server(vec![TEXT, TEXT, TEXT, TEXT]).await;
+    let (endpoint, requests, server) = server(vec![TEXT, TEXT, TEXT, TEXT]).await;
     checkpoint::admit(
         &service,
         "ses_recovery",
@@ -1895,17 +1895,17 @@ async fn recovery_boundary(restart: bool) {
     std::fs::remove_dir_all(root).unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn reopened_session_revalidates_automatic_skills_in_first_provider_request() {
     recovery_boundary(true).await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn compacted_session_revalidates_automatic_skills_in_first_provider_request() {
     recovery_boundary(false).await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn resumed_task_cue_activates_before_first_provider_request_without_new_input() {
     let root = std::env::temp_dir().join(format!(
         "ycoding-resumed-cue-{}-{}",
@@ -1937,7 +1937,7 @@ async fn resumed_task_cue_activates_before_first_provider_request_without_new_in
         .wait()
         .unwrap();
     let skill = skill::Info::decode(&parse_json(&format!(r#"{{"id":"recovery-only","name":"Recovery","location":"{}","content":"RECOVERED-CUE-GUIDANCE","autoinvoke":true}}"#, file.display())).unwrap()).unwrap();
-    let (endpoint, mut requests, server) = server(vec![TEXT]).await;
+    let (endpoint, requests, server) = server(vec![TEXT]).await;
     let service = Service::new(store.client());
     assert!(service.pending_list(&child).unwrap().is_empty());
     let coordinator = Coordinator::new(Arc::new(Local::new(recovery_services(
@@ -1956,7 +1956,7 @@ async fn resumed_task_cue_activates_before_first_provider_request_without_new_in
     std::fs::remove_dir_all(root).unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn compaction_cue_activates_before_a_resumed_request_without_new_input() {
     let root = std::env::temp_dir().join(format!(
         "ycoding-skill-cue-{}-{}",
@@ -1980,7 +1980,7 @@ async fn compaction_cue_activates_before_a_resumed_request_without_new_input() {
     checkpoint::session(&store.client(), "ses_compaction_cue");
     let service = Service::new(store.client());
     let skill = skill::Info::decode(&parse_json(&format!(r#"{{"id":"compaction-only","name":"Compaction","location":"{}","content":"COMPACTION-RESUME-GUIDANCE","autoinvoke":true}}"#, file.display())).unwrap()).unwrap();
-    let (endpoint, mut requests, server) = server(vec![TEXT, TEXT]).await;
+    let (endpoint, requests, server) = server(vec![TEXT, TEXT]).await;
     let coordinator = Coordinator::new(Arc::new(Local::new(recovery_services(
         &store,
         &endpoint,
@@ -2052,7 +2052,7 @@ async fn compaction_cue_activates_before_a_resumed_request_without_new_input() {
     std::fs::remove_dir_all(root).unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn memory_changed_cue_activates_once_before_the_next_request() {
     let root = std::env::temp_dir().join(format!(
         "ycoding-memory-cue-{}-{}",
@@ -2076,7 +2076,7 @@ async fn memory_changed_cue_activates_once_before_the_next_request() {
     checkpoint::session(&store.client(), "ses_memory_cue");
     let service = Service::new(store.client());
     let skill = skill::Info::decode(&parse_json(&format!(r#"{{"id":"memory-only","name":"Memory","location":"{}","content":"MEMORY-CHANGED-GUIDANCE","autoinvoke":true}}"#, file.display())).unwrap()).unwrap();
-    let (endpoint, mut requests, server) = server(vec![TEXT, TEXT, TEXT]).await;
+    let (endpoint, requests, server) = server(vec![TEXT, TEXT, TEXT]).await;
     let coordinator = Coordinator::new(Arc::new(Local::new(recovery_services(
         &store,
         &endpoint,
@@ -2151,7 +2151,7 @@ async fn memory_changed_cue_activates_once_before_the_next_request() {
     std::fs::remove_dir_all(root).unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn promoted_cue_survives_interruption_until_explicit_activation_is_durable() {
     let root = std::env::temp_dir().join(format!(
         "ycoding-cue-interruption-{}-{}",
@@ -2177,7 +2177,7 @@ async fn promoted_cue_survives_interruption_until_explicit_activation_is_durable
         std::fs::write(&file, content).unwrap();
         skill::Info::decode(&parse_json(&format!(r#"{{"id":"{id}","name":"{id}","location":"{}","content":"{content}","autoinvoke":true}}"#, file.display())).unwrap()).unwrap()
     }).collect::<Vec<_>>();
-    let (endpoint, mut requests, server) = server(vec![TEXT, TEXT]).await;
+    let (endpoint, requests, server) = server(vec![TEXT, TEXT]).await;
     let coordinator = Coordinator::new(Arc::new(Local::new(recovery_services(
         &store,
         &endpoint,
@@ -2325,7 +2325,7 @@ impl Resolver for TagSkills {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn tagged_recall_selects_only_allowed_automatic_skills_and_records_the_match() {
     let root = std::env::temp_dir().join(format!(
         "ycoding-tag-skill-{}-{}",
@@ -2351,7 +2351,7 @@ async fn tagged_recall_selects_only_allowed_automatic_skills_and_records_the_mat
         std::fs::write(&file, content).unwrap();
         skill::Info::decode(&parse_json(&format!(r#"{{"id":"{id}","name":"guide","location":"{}","content":"{content}","autoinvoke":{automatic}}}"#, file.display())).unwrap()).unwrap()
     }).collect();
-    let (endpoint, mut requests, server) = server(vec![TEXT, TEXT, TEXT]).await;
+    let (endpoint, requests, server) = server(vec![TEXT, TEXT, TEXT]).await;
     let mut services = recovery_services(&store, &endpoint, &root, Vec::new(), true, registry());
     let resolver = Arc::new(TagSkills(skills, std::sync::RwLock::new("zirconium")));
     services.skill_resolver = Some(resolver.clone());
@@ -2466,7 +2466,7 @@ fn cue_recall_events(service: &Service, id: &str) -> Vec<(String, String)> {
         .collect()
 }
 
-#[tokio::test]
+#[compio::test]
 async fn concurrent_sessions_record_their_own_selection_once() {
     let root = std::env::temp_dir().join(format!(
         "ycoding-concurrent-skill-{}-{}",
@@ -2491,7 +2491,7 @@ async fn concurrent_sessions_record_their_own_selection_once() {
     let file = root.join("build.md");
     std::fs::write(&file, "CONCURRENT-KEYWORD-SKILL").unwrap();
     let skills = vec![skill::Info::decode(&parse_json(&format!(r#"{{"id":"build","name":"build","location":"{}","content":"CONCURRENT-KEYWORD-SKILL","autoinvoke":true}}"#, file.display())).unwrap()).unwrap()];
-    let (endpoint, mut requests, server) = server(vec![TEXT, TEXT]).await;
+    let (endpoint, requests, server) = server(vec![TEXT, TEXT]).await;
     let mut catalog = Catalog::new(
         models_dev::normalize(
             &parse_json(include_str!(
@@ -2529,7 +2529,8 @@ async fn concurrent_sessions_record_their_own_selection_once() {
     }
     let first_id = session::Id::new(ids[0]).unwrap();
     let second_id = session::Id::new(ids[1]).unwrap();
-    let (first, second) = tokio::join!(coordinator.run(&first_id), coordinator.run(&second_id));
+    let (first, second) =
+        futures_util::join!(coordinator.run(&first_id), coordinator.run(&second_id));
     first.unwrap();
     second.unwrap();
     for _ in 0..2 {
@@ -2553,7 +2554,7 @@ async fn concurrent_sessions_record_their_own_selection_once() {
     std::fs::remove_dir_all(root).unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn keyword_relevance_activates_only_strong_eligible_skills() {
     let root = std::env::temp_dir().join(format!(
         "ycoding-keyword-skill-{}-{}",
@@ -2579,7 +2580,7 @@ async fn keyword_relevance_activates_only_strong_eligible_skills() {
         std::fs::write(&file, content).unwrap();
         skill::Info::decode(&parse_json(&format!(r#"{{"id":"{id}","name":"{id}","location":"{}","content":"{content}","autoinvoke":true}}"#, file.display())).unwrap()).unwrap()
     }).collect();
-    let (endpoint, mut requests, server) = server(vec![TEXT, TEXT]).await;
+    let (endpoint, requests, server) = server(vec![TEXT, TEXT]).await;
     let mut catalog = Catalog::new(
         models_dev::normalize(
             &parse_json(include_str!(
@@ -2664,7 +2665,7 @@ impl Resolver for PathSkills {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn materialized_workspace_path_activates_only_matching_skill() {
     let root = std::env::temp_dir().join(format!(
         "ycoding-path-runner-{}-{}",
@@ -2689,7 +2690,7 @@ async fn materialized_workspace_path_activates_only_matching_skill() {
             .unwrap();
     }
     let service = Service::new(store.client());
-    let (endpoint, mut requests, server) = server(vec![TEXT, TEXT]).await;
+    let (endpoint, requests, server) = server(vec![TEXT, TEXT]).await;
     let mut catalog = Catalog::new(
         models_dev::normalize(
             &parse_json(include_str!(
@@ -2792,7 +2793,7 @@ impl Resolver for AutomaticSkills {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn promoted_input_activates_matching_skill_in_first_request() {
     let root = std::env::temp_dir().join(format!(
         "ycoding-auto-skill-{}-{}",
@@ -2813,7 +2814,7 @@ async fn promoted_input_activates_matching_skill_in_first_request() {
         .wait()
         .unwrap();
     let service = Service::new(store.client());
-    let (endpoint, mut requests, server) = server(vec![TEXT, TEXT, TEXT, TEXT]).await;
+    let (endpoint, requests, server) = server(vec![TEXT, TEXT, TEXT, TEXT]).await;
     let mut catalog = Catalog::new(
         models_dev::normalize(
             &parse_json(include_str!(
@@ -3084,11 +3085,11 @@ fn promotion_skill_order(events: &[String]) -> Vec<&str> {
         .collect()
 }
 
-#[tokio::test]
+#[compio::test]
 async fn skill_mentions_and_selected_ids_activate_after_promotion_before_request() {
     let store = support::store();
     let service = Service::new(store.client());
-    let (endpoint, mut requests, server) = server(vec![TEXT, TEXT]).await;
+    let (endpoint, requests, server) = server(vec![TEXT, TEXT]).await;
     let skills = Arc::new(FixtureSkills(vec![
         fixture_skill("audit", "Audit", "Audit all changed boundaries."),
         fixture_skill("selected", "Selected", "Explicit selection instructions."),
@@ -3210,11 +3211,11 @@ async fn skill_mentions_and_selected_ids_activate_after_promotion_before_request
     coordinator.shutdown().await.unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn steer_batch_promotes_and_activates_each_input_in_admission_order_before_request() {
     let store = support::store();
     let service = Service::new(store.client());
-    let (endpoint, mut requests, server) = server(vec![TEXT]).await;
+    let (endpoint, requests, server) = server(vec![TEXT]).await;
     let local = skill_local(
         &store,
         &endpoint,
@@ -3288,7 +3289,7 @@ Base directory: /skills/second-skill/
     coordinator.shutdown().await.unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn later_steer_skill_failure_keeps_only_that_and_later_inputs_pending() {
     let store = support::store();
     let service = Service::new(store.client());
@@ -3370,11 +3371,11 @@ Base directory: /skills/first-skill/
     coordinator.shutdown().await.unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn queued_input_is_promoted_and_activated_before_the_following_steers() {
     let store = support::store();
     let service = Service::new(store.client());
-    let (endpoint, mut requests, server) = server(vec![TEXT]).await;
+    let (endpoint, requests, server) = server(vec![TEXT]).await;
     let local = skill_local(
         &store,
         &endpoint,
@@ -3422,7 +3423,7 @@ async fn queued_input_is_promoted_and_activated_before_the_following_steers() {
     coordinator.shutdown().await.unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn denied_selected_skills_remain_pending_without_activation_or_provider_requests() {
     let store = support::store();
     let service = Service::new(store.client());
@@ -3503,7 +3504,7 @@ async fn denied_selected_skills_remain_pending_without_activation_or_provider_re
     coordinator.shutdown().await.unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn unavailable_selected_skills_remain_pending_without_activation_or_provider_requests() {
     let store = support::store();
     let service = Service::new(store.client());
@@ -3566,12 +3567,12 @@ async fn unavailable_selected_skills_remain_pending_without_activation_or_provid
     coordinator.shutdown().await.unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn actual_location_runner_streams_one_physical_request_and_projects_a_terminal_assistant() {
     let store = support::store();
     let service = Service::new(store.client());
     admit(&service).await;
-    let (endpoint, mut requests, server) = server(vec![TEXT]).await;
+    let (endpoint, requests, server) = server(vec![TEXT]).await;
     let coordinator = Coordinator::new(Arc::new(local(&store, &endpoint, registry())));
     coordinator
         .run(&session::Id::new("ses_one").unwrap())
@@ -3603,7 +3604,7 @@ async fn actual_location_runner_streams_one_physical_request_and_projects_a_term
     coordinator.shutdown().await.unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn session_instruction_entries_are_admitted_before_promotion_and_rendered_in_the_first_request()
  {
     let store = support::store();
@@ -3628,7 +3629,7 @@ async fn session_instruction_entries_are_admitted_before_promotion_and_rendered_
         .wait()
         .unwrap();
     admit(&service).await;
-    let (endpoint, mut requests, server) = server(vec![TEXT]).await;
+    let (endpoint, requests, server) = server(vec![TEXT]).await;
     let coordinator = Coordinator::new(Arc::new(local(&store, &endpoint, registry())));
     coordinator
         .run(&session::Id::new("ses_one").unwrap())
@@ -3674,7 +3675,7 @@ async fn session_instruction_entries_are_admitted_before_promotion_and_rendered_
     coordinator.shutdown().await.unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn profile_creation_commits_binding_with_creation_and_dispatches_the_selected_account() {
     let store = support::store();
     let service = Service::new(store.client());
@@ -3721,7 +3722,7 @@ async fn profile_creation_commits_binding_with_creation_and_dispatches_the_selec
         }
         true
     });
-    let (endpoint, mut requests, server) = server(vec![TEXT]).await;
+    let (endpoint, requests, server) = server(vec![TEXT]).await;
     let local = local(&store, &endpoint, registry());
     let created = local.create(ycoding_store::session::NewEvent {
         id: "evt_profile_create".into(),
@@ -3784,7 +3785,7 @@ async fn profile_creation_commits_binding_with_creation_and_dispatches_the_selec
     credentials.shutdown().await.unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn named_profile_pins_the_selected_account_and_rejects_replacement_before_another_request() {
     let store = support::store();
     let service = Service::new(store.client());
@@ -3835,7 +3836,7 @@ async fn named_profile_pins_the_selected_account_and_rejects_replacement_before_
         .wait()
         .unwrap();
     admit(&service).await;
-    let (endpoint, mut requests, server) = server(vec![TEXT, TEXT]).await;
+    let (endpoint, requests, server) = server(vec![TEXT, TEXT]).await;
     let coordinator = Coordinator::new(Arc::new(local(&store, &endpoint, registry())));
     let id = session::Id::new("ses_one").unwrap();
     coordinator.run(&id).await.unwrap();
@@ -3902,12 +3903,12 @@ async fn named_profile_pins_the_selected_account_and_rejects_replacement_before_
     credentials.shutdown().await.unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn settled_empty_output_gets_one_text_only_recovery_without_an_extra_user_prompt() {
     let store = support::store();
     let service = Service::new(store.client());
     admit(&service).await;
-    let (endpoint, mut requests, server) = server(vec![EMPTY, TEXT]).await;
+    let (endpoint, requests, server) = server(vec![EMPTY, TEXT]).await;
     let coordinator = Coordinator::new(Arc::new(local(&store, &endpoint, registry())));
     coordinator
         .run(&session::Id::new("ses_one").unwrap())
@@ -3945,7 +3946,7 @@ async fn settled_empty_output_gets_one_text_only_recovery_without_an_extra_user_
     coordinator.shutdown().await.unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn output_limit_without_answer_recovers_but_visible_truncation_does_not() {
     const EMPTY_LENGTH: &str = "data: {\"id\":\"reply\",\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\"Unfinished thought\"},\"finish_reason\":\"length\"}]}\n\ndata: [DONE]\n\n";
     const PARTIAL_LENGTH: &str = "data: {\"id\":\"reply\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Partial answer\"},\"finish_reason\":\"length\"}]}\n\ndata: [DONE]\n\n";
@@ -3953,7 +3954,7 @@ async fn output_limit_without_answer_recovers_but_visible_truncation_does_not() 
         let store = support::store();
         let service = Service::new(store.client());
         admit(&service).await;
-        let (endpoint, mut requests, server) = server(responses).await;
+        let (endpoint, requests, server) = server(responses).await;
         let coordinator = Coordinator::new(Arc::new(local(&store, &endpoint, registry())));
         coordinator
             .run(&session::Id::new("ses_one").unwrap())
@@ -3985,12 +3986,12 @@ async fn output_limit_without_answer_recovers_but_visible_truncation_does_not() 
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn clean_stream_end_without_terminal_uses_text_only_recovery() {
     let store = support::store();
     let service = Service::new(store.client());
     admit(&service).await;
-    let (endpoint, mut requests, server) = server(vec![PARTIAL_TEXT, TEXT]).await;
+    let (endpoint, requests, server) = server(vec![PARTIAL_TEXT, TEXT]).await;
     let coordinator = Coordinator::new(Arc::new(local(&store, &endpoint, registry())));
     coordinator
         .run(&session::Id::new("ses_one").unwrap())
@@ -4019,12 +4020,12 @@ async fn clean_stream_end_without_terminal_uses_text_only_recovery() {
     coordinator.shutdown().await.unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn repeated_empty_stop_records_an_incomplete_reply_without_a_third_step() {
     let store = support::store();
     let service = Service::new(store.client());
     admit(&service).await;
-    let (endpoint, mut requests, server) = server(vec![EMPTY, EMPTY]).await;
+    let (endpoint, requests, server) = server(vec![EMPTY, EMPTY]).await;
     let coordinator = Coordinator::new(Arc::new(local(&store, &endpoint, registry())));
     coordinator
         .run(&session::Id::new("ses_one").unwrap())
@@ -4063,7 +4064,7 @@ async fn repeated_empty_stop_records_an_incomplete_reply_without_a_third_step() 
     coordinator.shutdown().await.unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn known_incomplete_responses_with_partial_text_get_text_only_recovery() {
     const INCOMPLETE: &str = concat!(
         "data: {\"type\":\"response.output_text.delta\",\"item_id\":\"msg_part\",\"output_index\":0,\"content_index\":0,\"delta\":\"Unfinished answer\"}\n\n",
@@ -4073,7 +4074,7 @@ async fn known_incomplete_responses_with_partial_text_get_text_only_recovery() {
     initial_context(&store);
     let service = Service::new(store.client());
     admit(&service).await;
-    let (endpoint, mut requests, server) = server(vec![INCOMPLETE, RESPONSES]).await;
+    let (endpoint, requests, server) = server(vec![INCOMPLETE, RESPONSES]).await;
     let coordinator = Coordinator::new(Arc::new(responses_local(
         &store, &endpoint, "fixture", "gpt-5.5",
     )));
@@ -4103,13 +4104,13 @@ async fn known_incomplete_responses_with_partial_text_get_text_only_recovery() {
     coordinator.shutdown().await.unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn explicit_gemini_failure_is_not_an_answer_or_recovery_even_with_text() {
     let store = support::store();
     let service = Service::new(store.client());
     admit(&service).await;
     let reply = "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"Partial answer\"}]}}]}\n\ndata: {\"candidates\":[{\"finishReason\":\"MALFORMED_FUNCTION_CALL\"}]}\n\n";
-    let (endpoint, mut requests, server) = server(vec![reply]).await;
+    let (endpoint, requests, server) = server(vec![reply]).await;
     let mut catalog = Catalog::new(
         models_dev::normalize(
             &parse_json(include_str!(
@@ -4145,12 +4146,12 @@ async fn explicit_gemini_failure_is_not_an_answer_or_recovery_even_with_text() {
     coordinator.shutdown().await.unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn reasoning_only_unknown_finish_recovers_once_then_closes_incomplete() {
     let store = support::store();
     let service = Service::new(store.client());
     admit(&service).await;
-    let (endpoint, mut requests, server) = server(vec![REASONING_UNKNOWN, REASONING_UNKNOWN]).await;
+    let (endpoint, requests, server) = server(vec![REASONING_UNKNOWN, REASONING_UNKNOWN]).await;
     let coordinator = Coordinator::new(Arc::new(local(&store, &endpoint, registry())));
     coordinator
         .run(&session::Id::new("ses_one").unwrap())
@@ -4213,12 +4214,12 @@ async fn reasoning_only_unknown_finish_recovers_once_then_closes_incomplete() {
     coordinator.shutdown().await.unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn reasoning_only_ending_answers_through_one_recovery_without_the_unfinished_tail() {
     let store = support::store();
     let service = Service::new(store.client());
     admit(&service).await;
-    let (endpoint, mut requests, server) = server(vec![REASONING_UNKNOWN, TEXT]).await;
+    let (endpoint, requests, server) = server(vec![REASONING_UNKNOWN, TEXT]).await;
     let coordinator = Coordinator::new(Arc::new(local(&store, &endpoint, registry())));
     coordinator
         .run(&session::Id::new("ses_one").unwrap())
@@ -4244,13 +4245,12 @@ async fn reasoning_only_ending_answers_through_one_recovery_without_the_unfinish
     coordinator.shutdown().await.unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn answerless_recovery_ending_is_omitted_from_later_requests() {
     let store = support::store();
     let service = Service::new(store.client());
     admit(&service).await;
-    let (endpoint, mut requests, server) =
-        server(vec![REASONING_STOP, REASONING_RECOVERY, TEXT]).await;
+    let (endpoint, requests, server) = server(vec![REASONING_STOP, REASONING_RECOVERY, TEXT]).await;
     let coordinator = Coordinator::new(Arc::new(local(&store, &endpoint, registry())));
     let id = session::Id::new("ses_one").unwrap();
     coordinator.run(&id).await.unwrap();
@@ -4268,7 +4268,7 @@ async fn answerless_recovery_ending_is_omitted_from_later_requests() {
     coordinator.shutdown().await.unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn text_only_recovery_keeps_tool_definitions_on_responses_routes() {
     let store = support::store();
     initial_context(&store);
@@ -4276,7 +4276,7 @@ async fn text_only_recovery_keeps_tool_definitions_on_responses_routes() {
     admit(&service).await;
     let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let (registry, _registration) = responses_registry(calls.clone());
-    let (endpoint, mut requests, server) = server(vec![RESPONSES_EMPTY, RESPONSES]).await;
+    let (endpoint, requests, server) = server(vec![RESPONSES_EMPTY, RESPONSES]).await;
     let coordinator = Coordinator::new(Arc::new(responses_local_with_registry(
         &store, &endpoint, registry,
     )));
@@ -4328,7 +4328,7 @@ fn assert_incomplete_after_recovery(assistant: &ycoding_schema::session_message:
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn tool_call_during_text_only_recovery_is_rejected_without_execution() {
     let store = support::store();
     initial_context(&store);
@@ -4336,7 +4336,7 @@ async fn tool_call_during_text_only_recovery_is_rejected_without_execution() {
     admit(&service).await;
     let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let (registry, _registration) = responses_registry(calls.clone());
-    let (endpoint, mut requests, server) = server(vec![RESPONSES_EMPTY, RESPONSES_TOOL]).await;
+    let (endpoint, requests, server) = server(vec![RESPONSES_EMPTY, RESPONSES_TOOL]).await;
     let coordinator = Coordinator::new(Arc::new(responses_local_with_registry(
         &store, &endpoint, registry,
     )));
@@ -4362,13 +4362,13 @@ async fn tool_call_during_text_only_recovery_is_rejected_without_execution() {
     coordinator.shutdown().await.unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn recovery_tools_and_partial_text_after_an_unknown_ending_settle_incomplete_without_another_request()
  {
     let store = support::store();
     let service = Service::new(store.client());
     admit(&service).await;
-    let (endpoint, mut requests, server) =
+    let (endpoint, requests, server) =
         server(vec![REASONING_UNKNOWN, PARTIAL_TEXT_TWO_TOOLS]).await;
     let coordinator = Coordinator::new(Arc::new(local(&store, &endpoint, registry())));
     coordinator
@@ -4412,13 +4412,13 @@ async fn recovery_tools_and_partial_text_after_an_unknown_ending_settle_incomple
     coordinator.shutdown().await.unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn whitespace_only_recovery_output_settles_incomplete_without_a_third_request() {
     for (reply, reasoning) in [(WHITESPACE_TEXT, false), (WHITESPACE_REASONING, true)] {
         let store = support::store();
         let service = Service::new(store.client());
         admit(&service).await;
-        let (endpoint, mut requests, server) = server(vec![EMPTY, reply]).await;
+        let (endpoint, requests, server) = server(vec![EMPTY, reply]).await;
         let coordinator = Coordinator::new(Arc::new(local(&store, &endpoint, registry())));
         coordinator
             .run(&session::Id::new("ses_one").unwrap())
@@ -4448,11 +4448,11 @@ async fn whitespace_only_recovery_output_settles_incomplete_without_a_third_requ
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn explicit_skill_activation_records_its_source_directory() {
     let store = support::store();
     let service = Service::new(store.client());
-    let (endpoint, mut requests, server) = server(vec![TEXT]).await;
+    let (endpoint, requests, server) = server(vec![TEXT]).await;
     let local = skill_local(
         &store,
         &endpoint,
@@ -4490,12 +4490,12 @@ async fn explicit_skill_activation_records_its_source_directory() {
     coordinator.shutdown().await.unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn durable_state_updates_extend_the_request_prefix_without_rewriting_it() {
     let store = support::store();
     let service = Service::new(store.client());
     admit(&service).await;
-    let (endpoint, mut requests, server) = server(vec![TEXT, TEXT]).await;
+    let (endpoint, requests, server) = server(vec![TEXT, TEXT]).await;
     let coordinator = Coordinator::new(Arc::new(local(&store, &endpoint, registry())));
     let id = session::Id::new("ses_one").unwrap();
     coordinator.run(&id).await.unwrap();
@@ -4544,7 +4544,7 @@ async fn durable_state_updates_extend_the_request_prefix_without_rewriting_it() 
     coordinator.shutdown().await.unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn registered_tool_settlement_is_reloaded_into_the_next_real_provider_request() {
     let store = support::store();
     let service = Service::new(store.client());
@@ -4556,7 +4556,7 @@ async fn registered_tool_settlement_is_reloaded_into_the_next_real_provider_requ
         let called = called.clone();
         Box::pin(async move { assert_eq!(context.session_id.as_lossless().as_str(), Some("ses_one")); assert_eq!(context.assistant().unwrap().call_id.as_str(), Some("call_fixture")); called.fetch_add(1, std::sync::atomic::Ordering::SeqCst); Ok(ycoding_ai::llm::ToolOutput { structured: input, content: Vec::new() }) })
     })))], ycoding_core::tools::registry::Options::direct()).unwrap();
-    let (endpoint, mut requests, server) = server(vec![TOOL, TEXT]).await;
+    let (endpoint, requests, server) = server(vec![TOOL, TEXT]).await;
     let coordinator = Coordinator::new(Arc::new(local(&store, &endpoint, registry)));
     coordinator
         .run(&session::Id::new("ses_one").unwrap())
@@ -4587,7 +4587,7 @@ async fn registered_tool_settlement_is_reloaded_into_the_next_real_provider_requ
     coordinator.shutdown().await.unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn interruption_joins_owned_tool_work_and_closes_the_step_before_the_waiter_settles() {
     struct Dropped(Arc<std::sync::atomic::AtomicBool>);
     impl Drop for Dropped {
@@ -4601,7 +4601,7 @@ async fn interruption_joins_owned_tool_work_and_closes_the_step_before_the_waite
     let registry = registry();
     let dropped = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let drop_flag = dropped.clone();
-    let (started, mut begin) = mpsc::unbounded_channel();
+    let (started, begin) = async_channel::unbounded();
     let _registration = registry
         .register(
             vec![(
@@ -4616,7 +4616,7 @@ async fn interruption_joins_owned_tool_work_and_closes_the_step_before_the_waite
                         let dropped = drop_flag.clone();
                         Box::pin(async move {
                             let _dropped = Dropped(dropped);
-                            started.send(()).unwrap();
+                            started.try_send(()).unwrap();
                             context.cancellation.cancelled().await;
                             Err(ycoding_core::tools::registry::Failure::Cancelled)
                         })
@@ -4632,8 +4632,9 @@ async fn interruption_joins_owned_tool_work_and_closes_the_step_before_the_waite
     let clock = services.clock.clone();
     let coordinator = Coordinator::new(Arc::new(Local::new(services)));
     let running = coordinator.clone();
-    let task =
-        tokio::spawn(async move { running.run(&session::Id::new("ses_one").unwrap()).await });
+    let task = ycoding_core::exec::spawn(async move {
+        running.run(&session::Id::new("ses_one").unwrap()).await
+    });
     begin.recv().await.unwrap();
     assert_eq!(
         activity_number(&generation.snapshot(clock.nanos()), "active"),
@@ -4672,7 +4673,7 @@ async fn interruption_joins_owned_tool_work_and_closes_the_step_before_the_waite
     coordinator.shutdown().await.unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn interruption_leaves_an_active_compaction_worker_to_settle_without_resuming_the_session() {
     use std::time::Duration;
     use ycoding_core::{
@@ -4696,16 +4697,16 @@ async fn interruption_leaves_an_active_compaction_worker_to_settle_without_resum
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let endpoint = format!("http://{}", listener.local_addr().unwrap());
-    let gate = Arc::new(tokio::sync::Notify::new());
-    let (sent, mut requests) = mpsc::unbounded_channel();
+    let gate = Arc::new(maitake_sync::WaitQueue::new());
+    let (sent, requests) = async_channel::unbounded();
     let app = axum::Router::new().fallback(axum::routing::post({
         let gate = gate.clone();
         move |body: String| {
             let gate = gate.clone();
             let sent = sent.clone();
             async move {
-                sent.send(body).unwrap();
-                gate.notified().await;
+                sent.try_send(body).unwrap();
+                let _ = gate.wait().await;
                 (
                     axum::http::StatusCode::BAD_REQUEST,
                     r#"{"error":{"message":"Fixture unavailable"}}"#,
@@ -4713,24 +4714,25 @@ async fn interruption_leaves_an_active_compaction_worker_to_settle_without_resum
             }
         }
     }));
-    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let mut server =
+        ycoding_core::exec::spawn_local(
+            async move { cyper_axum::serve(listener, app).await.unwrap() },
+        );
     let mut services = snapshot_services(&store, &endpoint, registry(), Arc::new(WallClock));
     services.compaction.context_safety_margin_tokens = 125_000;
     let id = checkpoint::id("ses_one");
-    let notified = Arc::new(tokio::sync::Notify::new());
+    let notified = Arc::new(maitake_sync::WaitQueue::new());
     let notify = notified.clone();
     let events = services
         .events
-        .subscribe(Scope::Session(id.clone()), None, move || {
-            notify.notify_one()
-        })
+        .subscribe(Scope::Session(id.clone()), None, move || notify.wake())
         .unwrap();
     let coordinator = Coordinator::new(Arc::new(Local::new(services)));
     let owner = coordinator.clone();
     let running_id = id.clone();
-    let running = tokio::spawn(async move { owner.run(&running_id).await });
+    let running = ycoding_core::exec::spawn(async move { owner.run(&running_id).await });
 
-    let helper = tokio::time::timeout(Duration::from_secs(5), requests.recv())
+    let helper = ycoding_core::exec::timeout(Duration::from_secs(5), requests.recv())
         .await
         .expect("the mandatory compaction helper did not start")
         .unwrap();
@@ -4744,8 +4746,8 @@ async fn interruption_leaves_an_active_compaction_worker_to_settle_without_resum
         running.await.unwrap(),
         Err(Error::Interrupted(InterruptReason::User))
     ));
-    gate.notify_one();
-    let terminal = tokio::time::timeout(Duration::from_secs(5), async {
+    gate.wake();
+    let terminal = ycoding_core::exec::timeout(Duration::from_secs(5), async {
         loop {
             while let Some(item) = events.next().unwrap() {
                 if let Payload::Durable(event) = &item.payload
@@ -4757,7 +4759,7 @@ async fn interruption_leaves_an_active_compaction_worker_to_settle_without_resum
                     return event.type_.clone();
                 }
             }
-            notified.notified().await;
+            let _ = notified.wait().await;
         }
     })
     .await;
@@ -4829,7 +4831,7 @@ fn admitting_echo(
     (registry, Box::new(registration))
 }
 
-#[tokio::test]
+#[compio::test]
 async fn provider_cache_diagnostics_separate_unreported_telemetry_from_a_reported_zero() {
     let store = support::store();
     let service = Service::new(store.client());
@@ -4859,7 +4861,7 @@ async fn provider_cache_diagnostics_separate_unreported_telemetry_from_a_reporte
     coordinator.shutdown().await.unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn settled_diagnostics_preserve_capacity_and_breakdown_after_reload() {
     let store = support::store();
     let service = Service::new(store.client());
@@ -4892,7 +4894,7 @@ async fn settled_diagnostics_preserve_capacity_and_breakdown_after_reload() {
     coordinator.shutdown().await.unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn unpriced_step_keeps_usage_without_live_or_reloaded_cost_estimates() {
     use ycoding_core::event_feed::{Data, Payload, Scope};
     use ycoding_store::{IndexOrder, TableSpec, resources};
@@ -4959,7 +4961,7 @@ async fn unpriced_step_keeps_usage_without_live_or_reloaded_cost_estimates() {
     coordinator.shutdown().await.unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn one_hour_cache_writes_bill_at_twice_input_and_impossible_metadata_keeps_the_five_minute_rate()
  {
     let store = support::store();
@@ -5000,12 +5002,12 @@ async fn one_hour_cache_writes_bill_at_twice_input_and_impossible_metadata_keeps
     coordinator.shutdown().await.unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn dropped_response_body_retries_and_replaces_partial_text() {
     let store = support::store();
     let service = Service::new(store.client());
     admit(&service).await;
-    let (endpoint, mut requests, server) = server_headers(vec![
+    let (endpoint, requests, mut server) = server_headers(vec![
         (200, "x-fixture-truncate: true\r\n", PARTIAL_TEXT),
         (200, "", TEXT),
     ])
@@ -5045,12 +5047,12 @@ const PARTIAL_TEXT: &str = "data: {\"id\":\"reply\",\"choices\":[{\"index\":0,\"
 const PARTIAL_REASONING: &str = "data: {\"id\":\"reply\",\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\"Abandoned thought\"},\"finish_reason\":null}]}\n\ndata: {\"id\":\"reply\",\"choices\":[],\"usage\":{\"prompt_tokens\":7,\"completion_tokens\":5}}\n\n";
 const FINAL_PARTIAL_TEXT: &str = "data: {\"id\":\"reply\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Final partial answer\"},\"finish_reason\":null}]}\n\n";
 
-#[tokio::test]
+#[compio::test]
 async fn dropped_response_body_retries_and_replaces_partial_reasoning() {
     let store = support::store();
     let service = Service::new(store.client());
     admit(&service).await;
-    let (endpoint, mut requests, server) = server_headers(vec![
+    let (endpoint, requests, mut server) = server_headers(vec![
         (200, "x-fixture-truncate: true\r\n", PARTIAL_REASONING),
         (200, "", TEXT),
     ])
@@ -5101,7 +5103,7 @@ async fn dropped_response_body_retries_and_replaces_partial_reasoning() {
     coordinator.shutdown().await.unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn dropped_response_body_exhausts_retries_and_keeps_last_partial_text() {
     let store = support::store();
     let service = Service::new(store.client());
@@ -5109,7 +5111,7 @@ async fn dropped_response_body_exhausts_retries_and_keeps_last_partial_text() {
     let mut replies = vec![(200, "x-fixture-truncate: true\r\n", PARTIAL_TEXT); 9];
     replies.push((200, "x-fixture-truncate: true\r\n", FINAL_PARTIAL_TEXT));
     replies.push((200, "", TEXT));
-    let (endpoint, mut requests, server) = server_headers(replies).await;
+    let (endpoint, requests, mut server) = server_headers(replies).await;
     let delays = Arc::new(std::sync::Mutex::new(Vec::new()));
     let coordinator = Coordinator::new(Arc::new(local_clock(
         &store,
@@ -5156,9 +5158,9 @@ async fn dropped_response_body_exhausts_retries_and_keeps_last_partial_text() {
     coordinator.shutdown().await.unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn dropped_response_body_backoff_is_promptly_interrupted() {
-    struct Stalled(mpsc::UnboundedSender<u64>);
+    struct Stalled(async_channel::Sender<u64>);
     impl ycoding_core::session::runner::Clock for Stalled {
         fn now(&self) -> i64 {
             10
@@ -5167,16 +5169,16 @@ async fn dropped_response_body_backoff_is_promptly_interrupted() {
             &self,
             milliseconds: u64,
         ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> {
-            self.0.send(milliseconds).unwrap();
+            self.0.try_send(milliseconds).unwrap();
             Box::pin(std::future::pending())
         }
     }
     let store = support::store();
     let service = Service::new(store.client());
     admit(&service).await;
-    let (endpoint, mut requests, server) =
+    let (endpoint, requests, server) =
         server_headers(vec![(200, "x-fixture-truncate: true\r\n", PARTIAL_TEXT)]).await;
-    let (slept, mut backoff) = mpsc::unbounded_channel();
+    let (slept, backoff) = async_channel::unbounded();
     let coordinator = Coordinator::new(Arc::new(local_clock(
         &store,
         &endpoint,
@@ -5184,15 +5186,16 @@ async fn dropped_response_body_backoff_is_promptly_interrupted() {
         Arc::new(Stalled(slept)),
     )));
     let running = coordinator.clone();
-    let task =
-        tokio::spawn(async move { running.run(&session::Id::new("ses_one").unwrap()).await });
+    let task = ycoding_core::exec::spawn(async move {
+        running.run(&session::Id::new("ses_one").unwrap()).await
+    });
     assert_eq!(
-        tokio::time::timeout(std::time::Duration::from_secs(5), backoff.recv())
+        ycoding_core::exec::timeout(std::time::Duration::from_secs(5), backoff.recv())
             .await
             .unwrap(),
-        Some(2000)
+        Ok(2000)
     );
-    tokio::time::timeout(
+    ycoding_core::exec::timeout(
         std::time::Duration::from_secs(5),
         coordinator.interrupt(
             &session::Id::new("ses_one").unwrap(),
@@ -5203,7 +5206,7 @@ async fn dropped_response_body_backoff_is_promptly_interrupted() {
     .unwrap()
     .unwrap();
     assert!(matches!(
-        tokio::time::timeout(std::time::Duration::from_secs(5), task)
+        ycoding_core::exec::timeout(std::time::Duration::from_secs(5), task)
             .await
             .unwrap()
             .unwrap(),
@@ -5224,7 +5227,7 @@ async fn dropped_response_body_backoff_is_promptly_interrupted() {
     coordinator.shutdown().await.unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn dropped_messages_stream_after_tool_execution_continues_without_reexecution() {
     let store = support::store();
     initial_context(&store);
@@ -5232,7 +5235,7 @@ async fn dropped_messages_stream_after_tool_execution_continues_without_reexecut
     admit(&service).await;
     let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let registry = registry();
-    let (released, gate) = tokio::sync::oneshot::channel();
+    let (released, gate) = futures_channel::oneshot::channel();
     let released = Arc::new(std::sync::Mutex::new(Some(released)));
     let called = calls.clone();
     let _registration = registry.register(vec![("echo".into(), Arc::new(ycoding_core::tools::registry::DynamicTool::new(
@@ -5252,7 +5255,7 @@ async fn dropped_messages_stream_after_tool_execution_continues_without_reexecut
         "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"value\\\":\\\"settled-once\\\"}\"}}\n\n",
         "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
     );
-    let (endpoint, mut requests, server) = server_headers_gated(
+    let (endpoint, requests, mut server) = server_headers_gated(
         vec![
             (200, "x-fixture-truncate: true\r\n", partial),
             (200, "", THINKING),
@@ -5263,7 +5266,7 @@ async fn dropped_messages_stream_after_tool_execution_continues_without_reexecut
     let coordinator = Coordinator::new(Arc::new(anthropic_local(
         &store, &endpoint, "fixture", registry,
     )));
-    let result = tokio::time::timeout(
+    let result = ycoding_core::exec::timeout(
         std::time::Duration::from_secs(10),
         coordinator.run(&session::Id::new("ses_one").unwrap()),
     )
@@ -5309,7 +5312,7 @@ async fn dropped_messages_stream_after_tool_execution_continues_without_reexecut
     coordinator.shutdown().await.unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_malformed_provider_stream_after_output_publishes_exactly_one_terminal_step_failure() {
     let store = support::store();
     let service = Service::new(store.client());
@@ -5335,12 +5338,12 @@ async fn a_malformed_provider_stream_after_output_publishes_exactly_one_terminal
     coordinator.shutdown().await.unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn retry_ceiling_stops_after_ten_physical_attempts_with_one_terminal_failure() {
     let store = support::store();
     let service = Service::new(store.client());
     admit(&service).await;
-    let (endpoint, mut requests, server) = server_status(vec![(429, RATE_LIMITED); 10]).await;
+    let (endpoint, requests, server) = server_status(vec![(429, RATE_LIMITED); 10]).await;
     let delays = Arc::new(std::sync::Mutex::new(Vec::new()));
     let services = snapshot_services(
         &store,
@@ -5377,7 +5380,7 @@ async fn retry_ceiling_stops_after_ten_physical_attempts_with_one_terminal_failu
     coordinator.shutdown().await.unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn provider_retry_after_extends_but_never_shortens_the_exponential_backoff() {
     let store = support::store();
     let service = Service::new(store.client());
@@ -5406,9 +5409,9 @@ async fn provider_retry_after_extends_but_never_shortens_the_exponential_backoff
     coordinator.shutdown().await.unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn interruption_during_retry_backoff_closes_the_step_with_one_aborted_failure() {
-    struct Stalled(mpsc::UnboundedSender<u64>);
+    struct Stalled(async_channel::Sender<u64>);
     impl ycoding_core::session::runner::Clock for Stalled {
         fn now(&self) -> i64 {
             10
@@ -5417,7 +5420,7 @@ async fn interruption_during_retry_backoff_closes_the_step_with_one_aborted_fail
             &self,
             milliseconds: u64,
         ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> {
-            self.0.send(milliseconds).unwrap();
+            self.0.try_send(milliseconds).unwrap();
             Box::pin(std::future::pending())
         }
     }
@@ -5425,14 +5428,15 @@ async fn interruption_during_retry_backoff_closes_the_step_with_one_aborted_fail
     let service = Service::new(store.client());
     admit(&service).await;
     let (endpoint, _requests, server) = server_status(vec![(429, RATE_LIMITED)]).await;
-    let (slept, mut backoff) = mpsc::unbounded_channel();
+    let (slept, backoff) = async_channel::unbounded();
     let services = snapshot_services(&store, &endpoint, registry(), Arc::new(Stalled(slept)));
     let generation = services.generation.clone();
     let clock = services.clock.clone();
     let coordinator = Coordinator::new(Arc::new(Local::new(services)));
     let running = coordinator.clone();
-    let task =
-        tokio::spawn(async move { running.run(&session::Id::new("ses_one").unwrap()).await });
+    let task = ycoding_core::exec::spawn(async move {
+        running.run(&session::Id::new("ses_one").unwrap()).await
+    });
     assert_eq!(backoff.recv().await.unwrap(), 2000);
     assert_eq!(
         activity_number(&generation.snapshot(clock.nanos()), "active"),
@@ -5474,7 +5478,7 @@ async fn interruption_during_retry_backoff_closes_the_step_with_one_aborted_fail
     coordinator.shutdown().await.unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn steers_promote_at_the_next_step_while_a_queued_input_waits_for_idle() {
     let store = support::store();
     let service = Service::new(store.client());
@@ -5486,7 +5490,7 @@ async fn steers_promote_at_the_next_step_while_a_queued_input_waits_for_idle() {
             ("steered", "Steered question", "steer"),
         ],
     );
-    let (endpoint, mut requests, server) = server(vec![TOOL, TEXT, TEXT]).await;
+    let (endpoint, requests, server) = server(vec![TOOL, TEXT, TEXT]).await;
     let coordinator = Coordinator::new(Arc::new(local(&store, &endpoint, registry)));
     coordinator
         .run(&session::Id::new("ses_one").unwrap())
@@ -5509,7 +5513,7 @@ async fn steers_promote_at_the_next_step_while_a_queued_input_waits_for_idle() {
     coordinator.shutdown().await.unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn promoting_new_user_input_resets_the_step_allowance() {
     let allowance = |steps: i64| {
         let mut build = agent::empty("build".into());
@@ -5534,7 +5538,7 @@ async fn promoting_new_user_input_resets_the_step_allowance() {
     let service = Service::new(store.client());
     admit(&service).await;
     let (registry_without_input, _registration) = admitting_echo(&store, Vec::new());
-    let (endpoint, mut requests, server_without_input) = server(vec![TOOL, TEXT]).await;
+    let (endpoint, requests, server_without_input) = server(vec![TOOL, TEXT]).await;
     let coordinator = Coordinator::new(Arc::new(local_services(
         &store,
         catalog(&endpoint),
@@ -5557,7 +5561,7 @@ async fn promoting_new_user_input_resets_the_step_allowance() {
     admit(&service).await;
     let (registry_with_input, _registration) =
         admitting_echo(&store, vec![("steered", "Steered question", "steer")]);
-    let (endpoint, mut requests, server_with_input) = server(vec![TOOL, TEXT]).await;
+    let (endpoint, requests, server_with_input) = server(vec![TOOL, TEXT]).await;
     let coordinator = Coordinator::new(Arc::new(local_services(
         &store,
         catalog(&endpoint),
@@ -5579,7 +5583,7 @@ async fn promoting_new_user_input_resets_the_step_allowance() {
     drop(service);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_failed_step_after_a_settled_answer_keeps_usage_cost_and_cache_diagnostics() {
     let store = support::store();
     let service = Service::new(store.client());
@@ -5627,7 +5631,7 @@ async fn a_failed_step_after_a_settled_answer_keeps_usage_cost_and_cache_diagnos
     coordinator.shutdown().await.unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn step_limit_notice_and_its_reset_are_durable_system_observations() {
     let store = support::store();
     let service = Service::new(store.client());
@@ -5635,7 +5639,7 @@ async fn step_limit_notice_and_its_reset_are_durable_system_observations() {
     let (registry, _registration) = admitting_echo(&store, Vec::new());
     let mut build = agent::empty("build".into());
     build.steps = Some(ycoding_schema::schema::PositiveInt::new(2).unwrap());
-    let (endpoint, mut requests, server) = server(vec![TOOL, TEXT, TEXT]).await;
+    let (endpoint, requests, server) = server(vec![TOOL, TEXT, TEXT]).await;
     let mut catalog = Catalog::new(
         models_dev::normalize(
             &parse_json(include_str!(
@@ -5696,7 +5700,7 @@ fn provider_requests(store: &ycoding_store::Store) -> Vec<ycoding_store::resourc
     .collect()
 }
 
-#[tokio::test]
+#[compio::test]
 async fn partial_cache_read_reports_changed_system_or_tool_digest() {
     for (system_changed, expected) in [
         (true, "system-prefix-changed"),
@@ -5732,7 +5736,7 @@ async fn partial_cache_read_reports_changed_system_or_tool_digest() {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn partial_cache_read_reports_model_and_variant_switches() {
     for (model, expected) in [
         (
@@ -5773,7 +5777,7 @@ async fn partial_cache_read_reports_model_and_variant_switches() {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn each_logical_step_records_one_provider_request_with_attempts_cache_and_usage() {
     let store = support::store();
     let service = Service::new(store.client());
@@ -5840,7 +5844,7 @@ async fn each_logical_step_records_one_provider_request_with_attempts_cache_and_
     coordinator.shutdown().await.unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_step_that_fails_before_settlement_records_a_not_reported_zero_usage_request() {
     let store = support::store();
     let service = Service::new(store.client());
@@ -5888,7 +5892,7 @@ fn anthropic_local(
     )
 }
 
-#[tokio::test]
+#[compio::test]
 async fn provider_executed_error_result_settles_the_tool_and_step_and_replays() {
     const ERROR: &str = concat!(
         "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"server_tool_use\",\"id\":\"search_1\",\"name\":\"web_search\",\"input\":{}}}\n\n",
@@ -5902,7 +5906,7 @@ async fn provider_executed_error_result_settles_the_tool_and_step_and_replays() 
     let store = support::store();
     let service = Service::new(store.client());
     admit(&service).await;
-    let (endpoint, mut requests, server) = server(vec![ERROR, ONE_HOUR]).await;
+    let (endpoint, requests, server) = server(vec![ERROR, ONE_HOUR]).await;
     let coordinator = Coordinator::new(Arc::new(anthropic_local(
         &store,
         &endpoint,
@@ -5993,12 +5997,12 @@ async fn provider_executed_error_result_settles_the_tool_and_step_and_replays() 
     coordinator.shutdown().await.unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn captured_reasoning_state_replays_only_for_the_same_model_and_account() {
     let store = support::store();
     let service = Service::new(store.client());
     admit(&service).await;
-    let (endpoint, mut requests, server) = server(vec![THINKING, ONE_HOUR, ONE_HOUR]).await;
+    let (endpoint, requests, server) = server(vec![THINKING, ONE_HOUR, ONE_HOUR]).await;
     let id = session::Id::new("ses_one").unwrap();
     let same = Coordinator::new(Arc::new(anthropic_local(
         &store,
@@ -6094,7 +6098,7 @@ async fn external_lease_rejects(
     assert!(matches!((scope.current)().await, Err(Failure::Cancelled)));
 }
 
-#[tokio::test]
+#[compio::test]
 async fn external_scope_rejects_archived_moved_reassigned_or_restricted_sessions() {
     external_lease_rejects(|row| row.time_archived = Some(1)).await;
     external_lease_rejects(|row| row.directory = "/other".into()).await;
@@ -6192,13 +6196,13 @@ fn wire_key(body: &str) -> String {
     body[start..start + 64].to_string()
 }
 
-#[tokio::test]
+#[compio::test]
 async fn responses_continuation_reuses_the_stored_response_only_for_the_same_account() {
     let store = support::store();
     initial_context(&store);
     let service = Service::new(store.client());
     admit(&service).await;
-    let (endpoint, mut requests, server) = server(vec![RESPONSES, RESPONSES, RESPONSES]).await;
+    let (endpoint, requests, server) = server(vec![RESPONSES, RESPONSES, RESPONSES]).await;
     let id = session::Id::new("ses_one").unwrap();
     let same = Coordinator::new(Arc::new(responses_local(
         &store, &endpoint, "fixture", "gpt-5.5",
@@ -6282,13 +6286,13 @@ fn reasoning_ended(store: &ycoding_store::Store) -> Vec<String> {
         .collect()
 }
 
-#[tokio::test]
+#[compio::test]
 async fn an_opaque_compaction_item_is_captured_redacted_and_replayed_only_for_the_same_account() {
     let store = support::store();
     initial_context(&store);
     let service = Service::new(store.client());
     admit(&service).await;
-    let (endpoint, mut requests, server) =
+    let (endpoint, requests, server) =
         server(vec![with_compaction_item(), RESPONSES, RESPONSES]).await;
     let id = session::Id::new("ses_one").unwrap();
     let same = Coordinator::new(Arc::new(stateless_local(&store, &endpoint, "fixture")));
@@ -6379,13 +6383,13 @@ async fn an_opaque_compaction_item_is_captured_redacted_and_replayed_only_for_th
     other.shutdown().await.unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn prompt_cache_options_follow_the_model_family_and_anthropic_policy() {
     let store = support::store();
     initial_context(&store);
     let service = Service::new(store.client());
     admit(&service).await;
-    let (endpoint, mut requests, server) = server(vec![RESPONSES, RESPONSES, ONE_HOUR]).await;
+    let (endpoint, requests, server) = server(vec![RESPONSES, RESPONSES, ONE_HOUR]).await;
     let modern = Coordinator::new(Arc::new(responses_local(
         &store, &endpoint, "fixture", "gpt-5.6",
     )));
@@ -6435,7 +6439,7 @@ async fn prompt_cache_options_follow_the_model_family_and_anthropic_policy() {
     anthropic.shutdown().await.unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn request_latency_requires_consent_while_generation_counts_are_always_reported() {
     let store = support::store();
     let service = Service::new(store.client());
@@ -6551,7 +6555,7 @@ fn snapshot_services(
     )
 }
 
-#[tokio::test]
+#[compio::test]
 async fn runner_snapshots_restore_shell_and_external_tool_edits_through_revert_clear_and_commit() {
     use ycoding_core::session::revert;
     let project = SnapshotProject::new();
@@ -6664,7 +6668,7 @@ async fn runner_snapshots_restore_shell_and_external_tool_edits_through_revert_c
     coordinator.shutdown().await.unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_failed_step_still_captures_tool_side_effects_for_revert() {
     let project = SnapshotProject::new();
     let store = support::store();
@@ -6756,7 +6760,7 @@ fn activity_number(value: &ycoding_schema::JsonValue, key: &str) -> f64 {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn overlapping_step_and_helper_ordinals_follow_initiation_not_settlement_order() {
     use axum::{
         Router,
@@ -6768,8 +6772,8 @@ async fn overlapping_step_and_helper_ordinals_follow_initiation_not_settlement_o
     use ycoding_core::session::helper_generation::Generate;
     type ActivityState = (
         Arc<std::sync::atomic::AtomicU64>,
-        mpsc::UnboundedSender<ycoding_schema::JsonValue>,
-        Arc<tokio::sync::Notify>,
+        async_channel::Sender<ycoding_schema::JsonValue>,
+        Arc<maitake_sync::WaitQueue>,
         ycoding_core::generation_activity::Service,
         Arc<dyn ycoding_core::session::runner::Clock>,
     );
@@ -6782,18 +6786,18 @@ async fn overlapping_step_and_helper_ordinals_follow_initiation_not_settlement_o
     let time: Arc<dyn ycoding_core::session::runner::Clock> = clock.clone();
     let services = snapshot_services(&store, &endpoint, registry(), time.clone());
     let generation = services.generation.clone();
-    let held = Arc::new(tokio::sync::Notify::new());
+    let held = Arc::new(maitake_sync::WaitQueue::new());
     let gate = held.clone();
-    let (sent, mut received) = mpsc::unbounded_channel();
+    let (sent, received) = async_channel::unbounded();
     let app = Router::new()
         .fallback(any(
             |State((counter, sent, gate, generation, clock)): State<ActivityState>,
              request: Request| async move {
                 to_bytes(request.into_body(), 1_048_576).await.unwrap();
                 let first = counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 0;
-                sent.send(generation.snapshot(clock.nanos())).unwrap();
+                sent.try_send(generation.snapshot(clock.nanos())).unwrap();
                 if first {
-                    gate.notified().await;
+                    let _ = gate.wait().await;
                 }
                 Response::builder()
                     .header("content-type", "text/event-stream")
@@ -6808,9 +6812,9 @@ async fn overlapping_step_and_helper_ordinals_follow_initiation_not_settlement_o
             generation.clone(),
             time,
         ));
-    let (stop, stopped) = tokio::sync::oneshot::channel();
-    let server = tokio::spawn(async move {
-        axum::serve(listener, app)
+    let (stop, stopped) = futures_channel::oneshot::channel();
+    let server = ycoding_core::exec::spawn_local(async move {
+        cyper_axum::serve(listener, app)
             .with_graceful_shutdown(async {
                 stopped.await.unwrap();
             })
@@ -6822,8 +6826,8 @@ async fn overlapping_step_and_helper_ordinals_follow_initiation_not_settlement_o
     let owner = coordinator.clone();
     let id = session::Id::new("ses_one").unwrap();
     let running_id = id.clone();
-    let step = tokio::spawn(async move { owner.run(&running_id).await });
-    let waiting = tokio::time::timeout(std::time::Duration::from_secs(5), received.recv())
+    let step = ycoding_core::exec::spawn(async move { owner.run(&running_id).await });
+    let waiting = ycoding_core::exec::timeout(std::time::Duration::from_secs(5), received.recv())
         .await
         .unwrap()
         .unwrap();
@@ -6846,7 +6850,7 @@ async fn overlapping_step_and_helper_ordinals_follow_initiation_not_settlement_o
         attribution: ycoding_core::session::usage_attribution::Attribution::Unset,
     });
     assert_eq!(
-        tokio::time::timeout(std::time::Duration::from_secs(5), helper)
+        ycoding_core::exec::timeout(std::time::Duration::from_secs(5), helper)
             .await
             .unwrap()
             .as_deref(),
@@ -6868,7 +6872,7 @@ async fn overlapping_step_and_helper_ordinals_follow_initiation_not_settlement_o
     clock
         .0
         .store(2_000_000_000, std::sync::atomic::Ordering::SeqCst);
-    held.notify_one();
+    held.wake();
     step.await.unwrap().unwrap();
     let finished = generation.snapshot(2_000_000_000);
     assert_eq!(activity_number(&finished, "active"), 0.0);
@@ -6888,7 +6892,7 @@ async fn overlapping_step_and_helper_ordinals_follow_initiation_not_settlement_o
     stop.send(()).unwrap();
     server.await.unwrap();
 }
-#[tokio::test]
+#[compio::test]
 async fn cancelling_a_helper_while_its_stream_opens_retires_its_physical_activity() {
     use axum::{
         Router,
@@ -6900,15 +6904,18 @@ async fn cancelling_a_helper_while_its_stream_opens_retires_its_physical_activit
     use ycoding_core::session::helper_generation::Generate;
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let endpoint = format!("http://{}", listener.local_addr().unwrap());
-    let held = Arc::new(tokio::sync::Notify::new());
-    let (sent, mut received) = mpsc::unbounded_channel();
+    let held = Arc::new(maitake_sync::WaitQueue::new());
+    let (sent, received) = async_channel::unbounded();
     let app = Router::new()
         .fallback(any(
-            |State((sent, gate)): State<(mpsc::UnboundedSender<()>, Arc<tokio::sync::Notify>)>,
+            |State((sent, gate)): State<(
+                async_channel::Sender<()>,
+                Arc<maitake_sync::WaitQueue>,
+            )>,
              request: Request| async move {
                 to_bytes(request.into_body(), 1_048_576).await.unwrap();
-                sent.send(()).unwrap();
-                gate.notified().await;
+                sent.try_send(()).unwrap();
+                let _ = gate.wait().await;
                 Response::builder()
                     .header("content-type", "text/event-stream")
                     .body(Body::from(TEXT))
@@ -6916,9 +6923,9 @@ async fn cancelling_a_helper_while_its_stream_opens_retires_its_physical_activit
             },
         ))
         .with_state((sent, held.clone()));
-    let (stop, stopped) = tokio::sync::oneshot::channel();
-    let server = tokio::spawn(async move {
-        axum::serve(listener, app)
+    let (stop, stopped) = futures_channel::oneshot::channel();
+    let server = ycoding_core::exec::spawn_local(async move {
+        cyper_axum::serve(listener, app)
             .with_graceful_shutdown(async {
                 stopped.await.unwrap();
             })
@@ -6951,7 +6958,7 @@ async fn cancelling_a_helper_while_its_stream_opens_retires_its_physical_activit
         attribution: ycoding_core::session::usage_attribution::Attribution::Unset,
     });
     let interrupt = async {
-        tokio::time::timeout(std::time::Duration::from_secs(5), received.recv())
+        ycoding_core::exec::timeout(std::time::Duration::from_secs(5), received.recv())
             .await
             .unwrap()
             .unwrap();
@@ -6959,7 +6966,7 @@ async fn cancelling_a_helper_while_its_stream_opens_retires_its_physical_activit
         assert_eq!(activity_number(&generation.snapshot(0), "streaming"), 0.0);
         cancellation.cancel();
     };
-    let (answer, ()) = tokio::join!(generated, interrupt);
+    let (answer, ()) = futures_util::join!(generated, interrupt);
     assert!(answer.is_none());
     assert_eq!(activity_number(&generation.snapshot(0), "active"), 0.0);
     assert!(generation.live(&id).is_none());
@@ -6970,7 +6977,7 @@ async fn cancelling_a_helper_while_its_stream_opens_retires_its_physical_activit
         rows[0].outcome.as_ref().and_then(|value| value.as_str()),
         Some("cancelled")
     );
-    held.notify_one();
+    held.wake();
     stop.send(()).unwrap();
     server.await.unwrap();
 }
@@ -6988,7 +6995,7 @@ impl ycoding_core::session::runner::Clock for GenerationClock {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn runner_records_generation_speed_without_telemetry_consent_and_rehydrates_snapshot_diagnostics()
  {
     let store = support::store();
@@ -7046,14 +7053,14 @@ async fn runner_records_generation_speed_without_telemetry_consent_and_rehydrate
     coordinator.shutdown().await.unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn step_finish_emits_scoped_request_diagnostics_before_owned_tools_settle() {
     use ycoding_core::event_feed::{Data, Payload, Scope};
     let store = support::store();
     let service = Service::new(store.client());
     admit(&service).await;
     let tools = registry();
-    let held = Arc::new(tokio::sync::Notify::new());
+    let held = Arc::new(maitake_sync::WaitQueue::new());
     let release = held.clone();
     let _registration = tools
         .register(
@@ -7067,7 +7074,7 @@ async fn step_finish_emits_scoped_request_diagnostics_before_owned_tools_settle(
                     move |_, _| {
                         let held = held.clone();
                         Box::pin(async move {
-                            held.notified().await;
+                            let _ = held.wait().await;
                             Ok(ycoding_ai::llm::ToolOutput {
                                 structured: parse_json(r#"{"observed":true}"#).unwrap(),
                                 content: Vec::new(),
@@ -7080,7 +7087,7 @@ async fn step_finish_emits_scoped_request_diagnostics_before_owned_tools_settle(
         )
         .unwrap();
     let used = Box::leak(TOOL.replace("data: [DONE]\n\n", "data: {\"id\":\"tool\",\"choices\":[],\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":2}}\n\ndata: [DONE]\n\n").into_boxed_str());
-    let (endpoint, mut requests, server) = server(vec![used, TEXT]).await;
+    let (endpoint, requests, server) = server(vec![used, TEXT]).await;
     let services = snapshot_services(
         &store,
         &endpoint,
@@ -7091,12 +7098,10 @@ async fn step_finish_emits_scoped_request_diagnostics_before_owned_tools_settle(
     let feed = services.events.clone();
     let location = services.location.clone();
     let id = session::Id::new("ses_one").unwrap();
-    let wake = Arc::new(tokio::sync::Notify::new());
+    let wake = Arc::new(maitake_sync::WaitQueue::new());
     let signal = wake.clone();
     let scoped = feed
-        .subscribe(Scope::Session(id.clone()), None, move || {
-            signal.notify_one()
-        })
+        .subscribe(Scope::Session(id.clone()), None, move || signal.wake())
         .unwrap();
     let other = feed
         .subscribe(
@@ -7108,15 +7113,15 @@ async fn step_finish_emits_scoped_request_diagnostics_before_owned_tools_settle(
     let coordinator = Coordinator::new(Arc::new(Local::new(services)));
     let owner = coordinator.clone();
     let running_id = id.clone();
-    let running = tokio::spawn(async move { owner.run(&running_id).await });
-    let observed = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+    let running = ycoding_core::exec::spawn(async move { owner.run(&running_id).await });
+    let observed = ycoding_core::exec::timeout(std::time::Duration::from_secs(10), async {
         loop {
             while let Some(item) = scoped.next().unwrap() {
                 if matches!(&item.payload, Payload::Ephemeral(event) if matches!(&event.data, Data::SessionDiagnosticsUpdated(_))) {
                     return item;
                 }
             }
-            wake.notified().await;
+            let _ = wake.wait().await;
         }
     }).await.expect("valid StepFinish emits while the tool is held");
     let Payload::Ephemeral(event) = &observed.payload else {
@@ -7156,8 +7161,8 @@ async fn step_finish_emits_scoped_request_diagnostics_before_owned_tools_settle(
     assert!(provider_requests(&store).is_empty());
     assert!(!running.is_finished());
     assert!(other.next().unwrap().is_none());
-    release.notify_one();
-    tokio::time::timeout(std::time::Duration::from_secs(10), running)
+    release.wake();
+    ycoding_core::exec::timeout(std::time::Duration::from_secs(10), running)
         .await
         .unwrap()
         .unwrap()
@@ -7193,7 +7198,7 @@ async fn assert_fallback(rejection: &'static str) {
     initial_context(&store);
     let service = Service::new(store.client());
     admit(&service).await;
-    let (endpoint, mut requests, server) =
+    let (endpoint, requests, server) =
         server_status(vec![(200, RESPONSES), (400, rejection), (200, RESPONSES)]).await;
     let coordinator = Coordinator::new(Arc::new(responses_local(
         &store, &endpoint, "fixture", "gpt-5.5",
@@ -7223,12 +7228,12 @@ async fn assert_fallback(rejection: &'static str) {
     coordinator.shutdown().await.unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_rejected_previous_response_falls_back_to_one_full_replay_and_records_it() {
     assert_fallback(INVALID_PREVIOUS).await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_missing_previous_response_without_an_error_type_still_falls_back() {
     assert_fallback(r#"{"error":{"message":"Previous response with id 'resp_x' not found."}}"#)
         .await;
@@ -7289,12 +7294,12 @@ fn analysis_local(
     })
 }
 
-#[tokio::test]
+#[compio::test]
 async fn meeting_analysis_generates_through_a_bounded_toolless_child_session() {
     use ycoding_core::session::analysis::{Analysis, Generator, SYSTEM};
     let store = support::store();
     let service = Service::new(store.client());
-    let (endpoint, mut requests, server) = server(vec![TEXT, TEXT]).await;
+    let (endpoint, requests, server) = server(vec![TEXT, TEXT]).await;
     let analysis = Analysis::new(60);
     let coordinator = Coordinator::new(Arc::new(analysis_local(
         &store,
@@ -7355,7 +7360,7 @@ async fn meeting_analysis_generates_through_a_bounded_toolless_child_session() {
     assert!(!first.contains("\"tools\"") && !second.contains("\"tools\""));
     let oversized = "x".repeat(61);
     assert!(
-        tokio::time::timeout(
+        ycoding_core::exec::timeout(
             std::time::Duration::from_secs(10),
             generate(parent.clone(), oversized)
         )
@@ -7374,7 +7379,7 @@ async fn meeting_analysis_generates_through_a_bounded_toolless_child_session() {
     coordinator.shutdown().await.unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn meeting_analysis_refuses_a_parent_from_another_location() {
     use ycoding_core::session::analysis::{Analysis, Generator};
     let store = support::store();
@@ -7467,13 +7472,13 @@ fn system_text(body: &ycoding_schema::JsonValue) -> String {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn session_steps_send_the_agent_or_model_family_prompt_before_initial_instructions() {
     for (selected, id, model_id, expected) in prompt_cases() {
         let store = support::store();
         let service = Service::new(store.client());
         admit(&service).await;
-        let (endpoint, mut requests, server) = server(vec![TEXT]).await;
+        let (endpoint, requests, server) = server(vec![TEXT]).await;
         let coordinator = Coordinator::new(Arc::new(local_services(
             &store,
             prompt_catalog(&endpoint, id, model_id),
@@ -7510,12 +7515,12 @@ async fn session_steps_send_the_agent_or_model_family_prompt_before_initial_inst
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn session_generation_sends_the_agent_or_model_family_prompt_before_initial_instructions() {
     for (selected, id, model_id, expected) in prompt_cases() {
         let store = support::store();
         let service = Service::new(store.client());
-        let (endpoint, mut requests, server) = server(vec![TEXT]).await;
+        let (endpoint, requests, server) = server(vec![TEXT]).await;
         let generate = ycoding_core::session::generate::Service {
             store: service.clone(),
             location: service
@@ -7653,12 +7658,12 @@ fn child_task(state: &str, revision: i64) -> ycoding_store::session::Task {
 
 const STATE_PREFIX: &str = "Authoritative current Session state (JSON):";
 
-#[tokio::test]
+#[compio::test]
 async fn session_state_is_observed_as_a_system_message_only_when_it_changes() {
     let store = support::store();
     let service = Service::new(store.client());
     admit(&service).await;
-    let (endpoint, mut requests, server) = server(vec![TEXT, TEXT, TEXT]).await;
+    let (endpoint, requests, server) = server(vec![TEXT, TEXT, TEXT]).await;
     let coordinator = Coordinator::new(Arc::new(local(&store, &endpoint, registry())));
     let id = session::Id::new("ses_one").unwrap();
     coordinator.run(&id).await.unwrap();
@@ -7706,7 +7711,7 @@ async fn session_state_is_observed_as_a_system_message_only_when_it_changes() {
     coordinator.shutdown().await.unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn team_view_is_observed_as_user_context_and_an_emptied_team_is_announced_once() {
     let store = support::store();
     let service = Service::new(store.client());
@@ -7716,7 +7721,7 @@ async fn team_view_is_observed_as_user_context_and_an_emptied_team_is_announced_
         .unwrap()
         .wait()
         .unwrap();
-    let (endpoint, mut requests, server) = server(vec![TEXT, TEXT, TEXT]).await;
+    let (endpoint, requests, server) = server(vec![TEXT, TEXT, TEXT]).await;
     let coordinator = Coordinator::new(Arc::new(local(&store, &endpoint, registry())));
     let id = session::Id::new("ses_one").unwrap();
     coordinator.run(&id).await.unwrap();
@@ -7761,7 +7766,7 @@ async fn team_view_is_observed_as_user_context_and_an_emptied_team_is_announced_
 
 const MCP_TOOL: &str = "data: {\"id\":\"tool\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_mcp\",\"type\":\"function\",\"function\":{\"name\":\"jobs_run_job\",\"arguments\":\"{\\\"background\\\":true}\"}}]},\"finish_reason\":null}]}\n\ndata: {\"id\":\"tool\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\ndata: [DONE]\n\n";
 
-#[tokio::test]
+#[compio::test]
 async fn a_backgrounded_mcp_completion_is_admitted_as_a_steer_input_and_wakes_the_next_step() {
     use ycoding_core::{
         job::{Jobs, Status},
@@ -7873,19 +7878,19 @@ async fn a_backgrounded_mcp_completion_is_admitted_as_a_steer_input_and_wakes_th
             notifier: mcp_notifier(orchestration),
         }),
     );
-    tokio::time::timeout(std::time::Duration::from_secs(15), async {
+    ycoding_core::exec::timeout(std::time::Duration::from_secs(15), async {
         while !registry
             .materialize(&[])
             .definitions
             .iter()
             .any(|definition| definition.name.as_str() == Some("jobs_run_job"))
         {
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            ycoding_core::exec::sleep(std::time::Duration::from_millis(20)).await;
         }
     })
     .await
     .expect("MCP tool registered");
-    let (endpoint, mut requests, server) = server(vec![MCP_TOOL, TEXT, TEXT]).await;
+    let (endpoint, requests, server) = server(vec![MCP_TOOL, TEXT, TEXT]).await;
     let mut build = agent::empty("build".into());
     build.permissions = vec![allow];
     let mut catalog = Catalog::new(
@@ -7915,7 +7920,7 @@ async fn a_backgrounded_mcp_completion_is_admitted_as_a_steer_input_and_wakes_th
         second.contains("The MCP tool was moved to the background."),
         "{second}"
     );
-    let woken = tokio::time::timeout(std::time::Duration::from_secs(15), requests.recv())
+    let woken = ycoding_core::exec::timeout(std::time::Duration::from_secs(15), requests.recv())
         .await
         .expect("completion wakes the Session")
         .unwrap();
@@ -7980,7 +7985,7 @@ fn w40_request(session: &str, input: &str, body: &str) -> ycoding_core::session:
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn tool_progress_is_live_only_and_absent_from_durable_history() {
     use ycoding_core::event_feed::{Data, Payload, Scope};
     let store = support::store();
@@ -8165,7 +8170,7 @@ async fn w40_tool_context(
     (observed, current, ledger)
 }
 
-#[tokio::test]
+#[compio::test]
 async fn w40_tools_receive_the_anchor_captured_when_their_step_request_began() {
     use ycoding_core::session::usage_attribution::Attribution;
     let (observed, current, ledger) = w40_tool_context(true).await;
@@ -8186,7 +8191,7 @@ async fn w40_tools_receive_the_anchor_captured_when_their_step_request_began() {
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn w40_tools_receive_a_resolved_none_capture_even_after_a_prompt_becomes_current() {
     use ycoding_core::session::usage_attribution::Attribution;
     let (observed, current, ledger) = w40_tool_context(false).await;
@@ -8229,7 +8234,7 @@ fn prompt_status(
     )
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_completed_real_prompt_settles_its_cost_status_while_the_runner_and_service_stay_alive() {
     let store = support::store();
     let client = store.client();
@@ -8291,11 +8296,11 @@ async fn a_completed_real_prompt_settles_its_cost_status_while_the_runner_and_se
     store.shutdown().unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn shared_historical_skill_mentions_never_activate_but_task_mentions_do() {
     use ycoding_core::session::shared_context;
     use ycoding_schema::ObjectEncoder;
-    let (endpoint, mut requests, server) = server(vec![TEXT, TEXT, TEXT, TEXT]).await;
+    let (endpoint, requests, server) = server(vec![TEXT, TEXT, TEXT, TEXT]).await;
     for prepare in [false, true] {
         for explicit in [false, true] {
             let store = support::store();
@@ -8373,24 +8378,23 @@ const LAST_CHUNK: &str = "data: {\"id\":\"reply\",\"choices\":[{\"index\":0,\"de
 
 struct Stepped {
     endpoint: String,
-    requested: Option<tokio::sync::oneshot::Receiver<()>>,
-    proceed: Option<tokio::sync::oneshot::Sender<()>>,
-    finish: Option<tokio::sync::oneshot::Sender<()>>,
-    task: tokio::task::JoinHandle<()>,
+    requested: Option<futures_channel::oneshot::Receiver<()>>,
+    proceed: Option<futures_channel::oneshot::Sender<()>>,
+    finish: Option<futures_channel::oneshot::Sender<()>>,
+    task: ycoding_core::exec::TaskHandle<()>,
 }
 
 async fn stepped_server() -> Stepped {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let endpoint = format!("http://{}", listener.local_addr().unwrap());
-    let (requested, requested_receiver) = tokio::sync::oneshot::channel();
-    let (proceed, proceed_receiver) = tokio::sync::oneshot::channel::<()>();
-    let (finish, finish_receiver) = tokio::sync::oneshot::channel::<()>();
-    let task = tokio::spawn(async move {
+    let (requested, requested_receiver) = futures_channel::oneshot::channel();
+    let (proceed, proceed_receiver) = futures_channel::oneshot::channel::<()>();
+    let (finish, finish_receiver) = futures_channel::oneshot::channel::<()>();
+    let task = ycoding_core::exec::spawn_local(async move {
         let (mut stream, _) = listener.accept().await.unwrap();
         let mut request = Vec::new();
-        let mut buffer = [0u8; 4096];
         let boundary = loop {
-            let read = stream.read(&mut buffer).await.unwrap();
+            let (read, buffer) = stream.read(Vec::with_capacity(4096)).await.unwrap();
             assert!(read > 0);
             request.extend_from_slice(&buffer[..read]);
             if let Some(boundary) = request.windows(4).position(|bytes| bytes == b"\r\n\r\n") {
@@ -8407,7 +8411,7 @@ async fn stepped_server() -> Stepped {
             })
             .unwrap();
         while request.len() - boundary < length {
-            let read = stream.read(&mut buffer).await.unwrap();
+            let (read, buffer) = stream.read(Vec::with_capacity(4096)).await.unwrap();
             assert!(read > 0);
             request.extend_from_slice(&buffer[..read]);
         }
@@ -8420,9 +8424,10 @@ async fn stepped_server() -> Stepped {
                 format!(
                     "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n{FIRST_CHUNK}"
                 )
-                .as_bytes(),
+                .into_bytes(),
             )
             .await
+            .0
             .unwrap();
         stream.flush().await.unwrap();
         if finish_receiver.await.is_err() {
@@ -8458,7 +8463,7 @@ async fn stall_writer(store: &ycoding_store::Store) -> Stall {
             Ok(())
         })
         .unwrap();
-    tokio::task::spawn_blocking(move || {
+    ycoding_core::exec::spawn_blocking(move || {
         blocked
             .recv_timeout(std::time::Duration::from_secs(10))
             .unwrap()
@@ -8479,7 +8484,7 @@ async fn text_delta_reaches_feed(subscriber: &ycoding_core::event_feed::Subscrib
                 return;
             }
         }
-        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        ycoding_core::exec::sleep(std::time::Duration::from_millis(10)).await;
     }
     panic!("the live text delta did not arrive while the store writer was stalled");
 }
@@ -8518,7 +8523,7 @@ async fn stalled_run(
     Coordinator,
     Stall,
     ycoding_core::event_feed::Subscriber,
-    tokio::task::JoinHandle<Result<(), ycoding_core::session::run_coordinator::Error>>,
+    ycoding_core::exec::TaskHandle<Result<(), ycoding_core::session::run_coordinator::Error>>,
 ) {
     let services = snapshot_services(store, &stepped.endpoint, registry(), Arc::new(WallClock));
     let subscriber = services
@@ -8531,7 +8536,9 @@ async fn stalled_run(
         .unwrap();
     let coordinator = Coordinator::new(Arc::new(Local::new(services)));
     let running = coordinator.clone();
-    let run = tokio::spawn(async move { running.run(&session::Id::new("ses_one").unwrap()).await });
+    let run = ycoding_core::exec::spawn(async move {
+        running.run(&session::Id::new("ses_one").unwrap()).await
+    });
     stepped.requested.take().unwrap().await.unwrap();
     let stall = stall_writer(store).await;
     stepped.proceed.take().unwrap().send(()).unwrap();
@@ -8539,7 +8546,7 @@ async fn stalled_run(
     (coordinator, stall, subscriber, run)
 }
 
-#[tokio::test]
+#[compio::test]
 async fn streaming_consumes_provider_events_while_the_store_writer_is_stalled() {
     let store = support::store();
     let service = Service::new(store.client());
@@ -8579,7 +8586,7 @@ async fn streaming_consumes_provider_events_while_the_store_writer_is_stalled() 
     coordinator.shutdown().await.unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn interrupting_a_stalled_stream_commits_every_queued_event_before_the_terminal_failure() {
     let store = support::store();
     let service = Service::new(store.client());
@@ -8587,7 +8594,7 @@ async fn interrupting_a_stalled_stream_commits_every_queued_event_before_the_ter
     let mut stepped = stepped_server().await;
     let (coordinator, stall, _subscriber, run) = stalled_run(&mut stepped, &store).await;
     let interrupting = coordinator.clone();
-    let interrupt = tokio::spawn(async move {
+    let interrupt = ycoding_core::exec::spawn(async move {
         interrupting
             .interrupt(
                 &session::Id::new("ses_one").unwrap(),
@@ -8595,7 +8602,7 @@ async fn interrupting_a_stalled_stream_commits_every_queued_event_before_the_ter
             )
             .await
     });
-    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    ycoding_core::exec::sleep(std::time::Duration::from_millis(100)).await;
     stall.release.send(false).unwrap();
     interrupt.await.unwrap().unwrap();
     assert!(matches!(
@@ -8634,7 +8641,7 @@ async fn interrupting_a_stalled_stream_commits_every_queued_event_before_the_ter
     coordinator.shutdown().await.unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_failed_queued_write_fails_the_run_with_the_store_error() {
     let store = support::store();
     let service = Service::new(store.client());
@@ -8657,7 +8664,7 @@ async fn a_failed_queued_write_fails_the_run_with_the_store_error() {
     let _ = coordinator.shutdown().await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn queued_publication_keeps_contiguous_sequence_and_the_awaited_event_order_for_text_and_tools()
  {
     let store = support::store();
@@ -8743,8 +8750,8 @@ struct RecallRounds {
     tools: Arc<Registry>,
     rules: Arc<std::sync::Mutex<ycoding_schema::permission::Ruleset>>,
     endpoint: String,
-    requests: mpsc::UnboundedReceiver<ycoding_schema::JsonValue>,
-    server: tokio::task::JoinHandle<()>,
+    requests: async_channel::Receiver<ycoding_schema::JsonValue>,
+    server: ycoding_core::exec::TaskHandle<()>,
     _tool_fixture: ToolFixture,
     _registration: ycoding_core::tools::registry::Registration,
     _echo: ycoding_core::tools::registry::Registration,
@@ -8894,7 +8901,7 @@ impl RecallRounds {
             .collect()
     }
 
-    async fn next_request(&mut self) -> String {
+    async fn next_request(&self) -> String {
         ycoding_schema::stringify_json(&self.requests.recv().await.unwrap())
     }
 
@@ -8917,9 +8924,9 @@ fn delivered_rows(events: &[String], concept: &str) -> usize {
         .count()
 }
 
-#[tokio::test]
+#[compio::test]
 async fn recall_tool_rounds_record_once_and_carry_the_recall_once_per_request() {
-    let mut f = RecallRounds::new(vec![echo_round(1), echo_round(2), echo_round(3), TEXT]).await;
+    let f = RecallRounds::new(vec![echo_round(1), echo_round(2), echo_round(3), TEXT]).await;
     let coordinator = f.coordinator();
     f.turn(&coordinator, "turn_one", RECALL_QUERY, 1).await;
     for index in 0..4 {
@@ -8941,9 +8948,9 @@ async fn recall_tool_rounds_record_once_and_carry_the_recall_once_per_request() 
     f.finish(coordinator).await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn recall_second_turn_with_a_matching_query_recalls_again() {
-    let mut f = RecallRounds::new(vec![echo_round(1), TEXT, TEXT]).await;
+    let f = RecallRounds::new(vec![echo_round(1), TEXT, TEXT]).await;
     let coordinator = f.coordinator();
     f.turn(&coordinator, "turn_one", RECALL_QUERY, 1).await;
     f.turn(&coordinator, "turn_two", RECALL_QUERY, 2).await;
@@ -8958,9 +8965,9 @@ async fn recall_second_turn_with_a_matching_query_recalls_again() {
     f.finish(coordinator).await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn recall_replays_the_original_user_reference_in_place_after_tools_and_a_new_prompt() {
-    let mut f = RecallRounds::new(vec![echo_round(1), echo_round(2), TEXT, TEXT]).await;
+    let f = RecallRounds::new(vec![echo_round(1), echo_round(2), TEXT, TEXT]).await;
     let coordinator = f.coordinator();
     f.turn(&coordinator, "turn_one", RECALL_QUERY, 1).await;
     let first = serde_json::from_str::<serde_json::Value>(&f.next_request().await).unwrap();
@@ -9000,9 +9007,9 @@ async fn recall_replays_the_original_user_reference_in_place_after_tools_and_a_n
     f.finish(reopened).await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn historical_recall_keeps_its_position_and_counts_against_the_automatic_limit() {
-    let mut f = RecallRounds::new(vec![TEXT, TEXT]).await;
+    let f = RecallRounds::new(vec![TEXT, TEXT]).await;
     let scope = ycoding_core::resources::memory::Scope::Repository;
     let first = "Quasar optics ceramic interferometer";
     let second = "Indigo orchard pruning apricot";
@@ -9044,9 +9051,9 @@ async fn historical_recall_keeps_its_position_and_counts_against_the_automatic_l
     f.finish(coordinator).await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn recall_changed_concept_revision_recalls_again_within_the_turn() {
-    let mut f = RecallRounds::with_rewrite(vec![echo_round(1), echo_round(2), TEXT], Some(1)).await;
+    let f = RecallRounds::with_rewrite(vec![echo_round(1), echo_round(2), TEXT], Some(1)).await;
     let coordinator = f.coordinator();
     f.turn(&coordinator, "turn_one", RECALL_QUERY, 1).await;
     let first = f.next_request().await;
@@ -9066,7 +9073,7 @@ async fn recall_changed_concept_revision_recalls_again_within_the_turn() {
     f.finish(coordinator).await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn recall_reopened_session_resumes_without_a_duplicate_recall_event() {
     let mut f = RecallRounds::new(vec![echo_round(1), echo_round(2), TEXT, TEXT]).await;
     let coordinator = f.coordinator();
@@ -9109,9 +9116,9 @@ async fn recall_reopened_session_resumes_without_a_duplicate_recall_event() {
     f.finish(reopened).await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn recall_delegated_reference_and_prompt_recall_inject_the_concept_once() {
-    let mut f = RecallRounds::new(vec![echo_round(1), TEXT]).await;
+    let f = RecallRounds::new(vec![echo_round(1), TEXT]).await;
     let parent = checkpoint::id("ses_recall_parent");
     let mut record = support::record("ses_recall_parent");
     record.directory = f.root.to_str().unwrap().into();

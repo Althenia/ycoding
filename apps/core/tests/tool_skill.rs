@@ -12,7 +12,7 @@ use ycoding_schema::{schema::AbsolutePath, skill::Info};
 #[derive(Default)]
 struct Instructions(std::sync::Mutex<Vec<std::path::PathBuf>>);
 
-#[tokio::test]
+#[compio::test]
 async fn all_skill_sources_and_explicit_active_resource_loads_obey_selection() {
     use served::*;
     use ycoding_core::resources::{config::Entry, mcp::skills as mcp_skills};
@@ -116,7 +116,7 @@ impl ReadInstructions for Instructions {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn local_skill_rendering_and_active_resource_reads_are_fenced_to_the_skill_directory() {
     let fixture = ToolFixture::new();
     fs::create_dir_all(fixture.root.join("effect")).unwrap();
@@ -216,14 +216,14 @@ async fn local_skill_rendering_and_active_resource_reads_are_fenced_to_the_skill
 
 mod served {
     use super::*;
+    use compio::{
+        io::{AsyncRead, AsyncWriteExt},
+        net::TcpListener,
+    };
     use serde_json::{Value, json};
     use std::{collections::BTreeMap, path::PathBuf};
-    use tokio::{
-        io::{AsyncReadExt, AsyncWriteExt},
-        net::TcpListener,
-        task::JoinHandle,
-    };
     pub use ycoding_ai::llm::ToolOutput;
+    use ycoding_core::exec::TaskHandle as JoinHandle;
     pub use ycoding_core::{
         resources::skill::Service as Catalog, session::store::Service as Sessions,
     };
@@ -256,14 +256,14 @@ mod served {
         pub async fn start() -> Self {
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let url = format!("http://{}/mcp", listener.local_addr().unwrap());
-            let task = tokio::spawn(async move {
+            let task = ycoding_core::exec::spawn_local(async move {
                 loop {
                     let (mut stream, _) = listener.accept().await.unwrap();
-                    tokio::spawn(async move {
+                    ycoding_core::exec::spawn_local(async move {
                         let mut request = Vec::new();
-                        let mut buffer = [0; 2048];
                         let end = loop {
-                            let length = stream.read(&mut buffer).await.unwrap();
+                            let (length, buffer) =
+                                stream.read(Vec::with_capacity(2048)).await.unwrap();
                             if length == 0 {
                                 return;
                             }
@@ -284,7 +284,8 @@ mod served {
                             })
                             .unwrap_or(0);
                         while request.len() < end + length {
-                            let read = stream.read(&mut buffer).await.unwrap();
+                            let (read, buffer) =
+                                stream.read(Vec::with_capacity(2048)).await.unwrap();
                             if read == 0 {
                                 return;
                             }
@@ -312,9 +313,10 @@ mod served {
                             "HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                             response.len()
                         );
-                        stream.write_all(head.as_bytes()).await.unwrap();
-                        stream.write_all(response.as_bytes()).await.unwrap();
-                    });
+                        stream.write_all(head.into_bytes()).await.0.unwrap();
+                        stream.write_all(response.into_bytes()).await.0.unwrap();
+                    })
+                    .detach();
                 }
             });
             Self { url, task }
@@ -412,7 +414,7 @@ mod served {
 
     pub fn tool(fixture: &ToolFixture, catalog: Catalog, mcp: &Arc<Mcp>) -> SkillTool {
         SkillTool {
-            skills: Arc::new(tokio::sync::Mutex::new(catalog)),
+            skills: Arc::new(maitake_sync::Mutex::new(catalog)),
             mcp: Arc::downgrade(mcp),
             sessions: Sessions::new(fixture.authority.store.client()),
             reader: Read {
@@ -557,7 +559,7 @@ mod served {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn skill_tool_is_advertised_with_the_ts_contract_and_follows_the_permission_filter() {
     use served::*;
     let fixture = ToolFixture::new();
@@ -602,7 +604,7 @@ async fn skill_tool_is_advertised_with_the_ts_contract_and_follows_the_permissio
     fixture.cleanup();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn skill_tool_loads_authorized_skills_and_rejects_denied_unknown_and_inactive_ids() {
     use served::*;
     let fixture = ToolFixture::new();
@@ -670,7 +672,7 @@ async fn skill_tool_loads_authorized_skills_and_rejects_denied_unknown_and_inact
     fixture.cleanup();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn discovered_claude_skill_resources_require_explicit_activation_and_use_the_winning_root() {
     use served::*;
     use ycoding_core::resources::config::Entry;
@@ -734,7 +736,7 @@ async fn discovered_claude_skill_resources_require_explicit_activation_and_use_t
     fixture.cleanup();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn skill_tool_reports_a_duplicate_load_as_already_active_without_a_new_activation() {
     use served::*;
     use ycoding_core::session::skill_status;
@@ -802,7 +804,7 @@ async fn skill_tool_reports_a_duplicate_load_as_already_active_without_a_new_act
     fixture.cleanup();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn skill_tool_loads_an_mcp_served_skill_under_a_content_bound_approval_and_reads_its_resources()
  {
     use served::*;
@@ -905,7 +907,7 @@ async fn skill_tool_loads_an_mcp_served_skill_under_a_content_bound_approval_and
     fixture.cleanup();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn mcp_skill_calls_retain_the_service_through_approval_and_release_it_on_settlement() {
     use served::*;
     use ycoding_core::tools::policy::permissions::Permissions;
@@ -927,7 +929,7 @@ async fn mcp_skill_calls_retain_the_service_through_approval_and_release_it_on_s
         }
         fixture.authority.session("ses_tool", None, 0, false, None);
         fixture.authority.rules.lock().unwrap().clear();
-        let requested = Arc::new(tokio::sync::Notify::new());
+        let requested = Arc::new(maitake_sync::WaitQueue::new());
         let notify = requested.clone();
         let publisher = fixture.authority.publisher();
         let permissions = Permissions::new(
@@ -935,7 +937,7 @@ async fn mcp_skill_calls_retain_the_service_through_approval_and_release_it_on_s
             ycoding_schema::project_id::ProjectId::new("project").unwrap(),
             Arc::new(move |event| {
                 publisher(event)?;
-                notify.notify_one();
+                notify.wake();
                 Ok(())
             }),
         );
@@ -950,10 +952,13 @@ async fn mcp_skill_calls_retain_the_service_through_approval_and_release_it_on_s
         };
         let held = Arc::downgrade(&mcp);
         let mut pending = Box::pin(call(&tool, fixture.context(), input.clone()));
-        tokio::select! {
-            result = &mut pending => panic!("skill call settled before approval: {result:?}"),
-            _ = requested.notified() => {},
-            _ = tokio::time::sleep(std::time::Duration::from_secs(5)) => panic!("skill approval was not requested"),
+        {
+            use futures_util::FutureExt;
+            futures_util::select! {
+                result = (&mut pending).fuse() => panic!("skill call settled before approval: {result:?}"),
+                _ = requested.wait().fuse() => {},
+                _ = ycoding_core::exec::sleep(std::time::Duration::from_secs(5)).fuse() => panic!("skill approval was not requested"),
+            }
         }
         drop(mcp);
         assert!(held.upgrade().is_some());
@@ -981,7 +986,7 @@ async fn mcp_skill_calls_retain_the_service_through_approval_and_release_it_on_s
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn skill_resource_reads_stay_bound_to_the_recorded_activation_directory() {
     use served::*;
     use ycoding_schema::JsonObject;

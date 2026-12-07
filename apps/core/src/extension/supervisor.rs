@@ -1,4 +1,5 @@
 use super::{Error, schema, v6, wire};
+use crate::exec::{TaskHandle, timeout, timeout_at};
 use crate::{
     platform::process,
     tools::{
@@ -6,7 +7,11 @@ use crate::{
         registry::{self, Failure, Registration, Registry, Tool, ToolFuture},
     },
 };
+use async_channel as mpsc;
+use futures_channel::oneshot;
+use futures_util::FutureExt;
 use prost::Message;
+use see::sync as watch;
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     path::PathBuf,
@@ -14,12 +19,7 @@ use std::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
-    time::Duration,
-};
-use tokio::{
-    sync::{mpsc, oneshot, watch},
-    task::JoinHandle,
-    time::{Instant, timeout},
+    time::{Duration, Instant},
 };
 use ycoding_ai::llm::{ToolDefinition, ToolOutput};
 use ycoding_schema::{JsonValue, LosslessString, ObjectEncoder, session_error};
@@ -68,7 +68,7 @@ pub struct Reads {
     pub location: ycoding_schema::location::Info,
     pub references:
         crate::resources::domain_state::DomainState<crate::resources::reference::Service>,
-    pub skills: Arc<tokio::sync::Mutex<crate::resources::skill::Service>>,
+    pub skills: Arc<maitake_sync::Mutex<crate::resources::skill::Service>>,
     pub credentials: crate::resources::credential::Service,
     pub activation: Arc<super::activation::Activation>,
     pub reload: super::reload::Reloader,
@@ -87,7 +87,7 @@ impl SessionServices {
         references: crate::resources::domain_state::DomainState<
             crate::resources::reference::Service,
         >,
-        skills: Arc<tokio::sync::Mutex<crate::resources::skill::Service>>,
+        skills: Arc<maitake_sync::Mutex<crate::resources::skill::Service>>,
         credentials: crate::resources::credential::Service,
         activation: Arc<super::activation::Activation>,
         reload: super::reload::Reloader,
@@ -473,15 +473,18 @@ impl Default for Options {
         }
     }
 }
+type RequestItem = (Request, Option<maitake_sync::semaphore::OwnedPermit>);
+const REQUEST_CAPACITY: usize = 32;
 pub(super) struct Shared {
-    sender: mpsc::Sender<Request>,
+    sender: mpsc::Sender<RequestItem>,
+    sender_budget: Arc<maitake_sync::Semaphore>,
     pub(super) accepting: AtomicBool,
     next: AtomicU64,
     diagnostics: Mutex<VecDeque<v6::DiagnosticCode>>,
     control: Option<process::Control>,
     pid: u32,
-    closed: tokio::sync::watch::Sender<bool>,
-    task: tokio::sync::Mutex<Option<JoinHandle<()>>>,
+    closed: watch::Sender<bool>,
+    task: maitake_sync::Mutex<Option<TaskHandle<()>>>,
     pub(super) families: Vec<FamilyGrant>,
     pub(super) host: Host,
     pub(super) policy: Arc<LeafPolicy>,
@@ -506,7 +509,6 @@ pub(super) struct Failed {
     pub(super) error: Error,
     pub(super) message: Option<ycoding_schema::LosslessString>,
 }
-type LanguageParts = mpsc::Receiver<Result<JsonValue, ycoding_ai::Error>>;
 const LANGUAGE_PARTS: usize = 64;
 impl From<Error> for Failed {
     fn from(error: Error) -> Self {
@@ -526,14 +528,32 @@ pub struct Extension {
     declared: Option<LosslessString>,
 }
 impl Shared {
+    async fn send_request(&self, request: Request) -> Result<(), Error> {
+        let permit = self
+            .sender_budget
+            .acquire_owned(1)
+            .await
+            .map_err(|_| Error::Stopped)?;
+        self.sender
+            .try_send((request, Some(permit)))
+            .map_err(|_| Error::Stopped)
+    }
+    fn try_send_request(&self, request: Request) -> Result<(), Error> {
+        let permit = self
+            .sender_budget
+            .try_acquire_owned(1)
+            .map_err(|_| Error::Capacity)?;
+        self.sender
+            .try_send((request, Some(permit)))
+            .map_err(|_| Error::Stopped)
+    }
     pub(super) fn setup_pending(&self) -> bool {
         self.setup.borrow().is_none()
     }
     pub(super) fn release(&self, implementation: u64) {
         if self.accepting.load(Ordering::Acquire)
             && self
-                .sender
-                .try_send(Request::Release(implementation))
+                .try_send_request(Request::Release(implementation))
                 .is_err()
             && let Some(parent) = &self.parent_handle
         {
@@ -577,7 +597,7 @@ impl Shared {
             .agents_at
             .clone();
         let requested = location.clone();
-        tokio::task::spawn_blocking(move || read(&requested))
+        crate::exec::spawn_blocking(move || read(&requested))
             .await
             .map_err(|_| Error::Stopped)??;
         parent.services(location).ok_or(Error::Stopped)
@@ -596,16 +616,14 @@ impl Shared {
         }
         let request = self.next.fetch_add(1, Ordering::Relaxed);
         let (reply, receive) = oneshot::channel();
-        self.sender
-            .send(Request::Auth {
-                request: v6::AuthRequest {
-                    request,
-                    operation: Some(operation),
-                },
-                reply,
-            })
-            .await
-            .map_err(|_| Error::Stopped)?;
+        self.send_request(Request::Auth {
+            request: v6::AuthRequest {
+                request,
+                operation: Some(operation),
+            },
+            reply,
+        })
+        .await?;
         let outcome = receive.await.map_err(|_| Error::UnknownOutcome)?;
         Ok((request, outcome?))
     }
@@ -624,14 +642,12 @@ impl Shared {
         }
         let request = self.next.fetch_add(1, Ordering::Relaxed);
         let (reply, receive) = oneshot::channel();
-        self.sender
-            .send(Request::Provider {
-                id: request,
-                attempt,
-                reply,
-            })
-            .await
-            .map_err(|_| Error::Stopped)?;
+        self.send_request(Request::Provider {
+            id: request,
+            attempt,
+            reply,
+        })
+        .await?;
         Ok((request, receive))
     }
     pub(super) async fn resolve_language(
@@ -646,13 +662,12 @@ impl Shared {
         }
         let request = self.next.fetch_add(1, Ordering::Relaxed);
         let (reply, receive) = oneshot::channel();
-        self.sender
-            .send(Request::Resolve {
-                resolve: v6::LanguageResolve { request, ..resolve },
-                reply,
-            })
-            .await
-            .map_err(|_| Failed::from(Error::Stopped))?;
+        self.send_request(Request::Resolve {
+            resolve: v6::LanguageResolve { request, ..resolve },
+            reply,
+        })
+        .await
+        .map_err(Failed::from)?;
         receive
             .await
             .map_err(|_| Failed::from(Error::UnknownOutcome))?
@@ -660,7 +675,7 @@ impl Shared {
     pub(super) async fn language(
         self: &Arc<Self>,
         attempt: v6::LanguageAttempt,
-    ) -> Result<LanguageParts, Failed> {
+    ) -> Result<ycoding_ai::route::LanguageParts, Failed> {
         if !self.trusted {
             return Err(Error::Unauthorized.into());
         }
@@ -668,29 +683,26 @@ impl Shared {
             return Err(Error::Stopped.into());
         }
         let request = self.next.fetch_add(1, Ordering::Relaxed);
-        let (parts, receive) = mpsc::channel(LANGUAGE_PARTS + 1);
-        let terminal = parts
-            .clone()
-            .reserve_owned()
-            .await
-            .map_err(|_| Failed::from(Error::Stopped))?;
+        let (parts, receive) = mpsc::unbounded();
+        let credits = Arc::new(maitake_sync::Semaphore::new(LANGUAGE_PARTS));
         let (ready, started) = oneshot::channel();
-        self.sender
-            .send(Request::Language {
-                attempt: v6::LanguageAttempt { request, ..attempt },
-                ready,
-                parts,
-                terminal,
-            })
-            .await
-            .map_err(|_| Failed::from(Error::Stopped))?;
+        self.send_request(Request::Language {
+            attempt: v6::LanguageAttempt { request, ..attempt },
+            ready,
+            parts,
+            credits: credits.clone(),
+        })
+        .await
+        .map_err(Failed::from)?;
         started
             .await
             .map_err(|_| Failed::from(Error::UnknownOutcome))??;
-        Ok(receive)
+        Ok(ycoding_ai::route::LanguageParts::with_credits(
+            receive, credits,
+        ))
     }
     pub(super) fn provider_cancel(&self, request: u64) {
-        let _ = self.sender.try_send(Request::ProviderCancel(request));
+        let _ = self.try_send_request(Request::ProviderCancel(request));
     }
     pub(super) async fn transform(
         self: &Arc<Self>,
@@ -775,20 +787,18 @@ impl Shared {
             },
         };
         let (reply, mut receive) = oneshot::channel();
-        self.sender
-            .send(Request::Transform {
-                transform: Box::new(v6::Transform {
-                    call,
-                    registration: registration.id.clone(),
-                    stage: registration.stage,
-                    revision,
-                    draft: wire::value(&draft),
-                }),
-                context: context.cloned(),
-                reply,
-            })
-            .await
-            .map_err(|_| Error::Stopped)?;
+        self.send_request(Request::Transform {
+            transform: Box::new(v6::Transform {
+                call,
+                registration: registration.id.clone(),
+                stage: registration.stage,
+                revision,
+                draft: wire::value(&draft),
+            }),
+            context: context.cloned(),
+            reply,
+        })
+        .await?;
         let mut guard = Invocation {
             shared: self.clone(),
             invocation,
@@ -800,7 +810,22 @@ impl Shared {
                 None => std::future::pending().await,
             }
         };
-        let result = tokio::select! { result = &mut receive => result, _ = cancelled => { let _ = self.sender.send(Request::Cancel(invocation)).await; receive.await } }.map_err(|_| Error::UnknownOutcome)?;
+        let result = {
+            let cancelled = cancelled.fuse();
+            futures_util::pin_mut!(cancelled);
+            futures_util::select! {
+                result = receive => Some(result),
+                _ = cancelled => None,
+            }
+        };
+        let result = match result {
+            Some(result) => result,
+            None => {
+                let _ = self.send_request(Request::Cancel(invocation)).await;
+                receive.await
+            }
+        }
+        .map_err(|_| Error::UnknownOutcome)?;
         guard.armed = false;
         let result = result?;
         if !self.accepting.load(Ordering::Acquire) {
@@ -810,7 +835,10 @@ impl Shared {
     }
 }
 impl Extension {
-    async fn reserve(owner: Owner, receiver: mpsc::Receiver<Request>) -> Result<Arc<Self>, Error> {
+    async fn reserve(
+        owner: Owner,
+        receiver: mpsc::Receiver<RequestItem>,
+    ) -> Result<Arc<Self>, Error> {
         let shared = owner.shared.clone();
         let extension = Arc::new(Self {
             shared: shared.clone(),
@@ -822,7 +850,7 @@ impl Extension {
             declared: None,
         });
         shared.accepting.store(true, Ordering::Release);
-        *shared.task.lock().await = Some(tokio::spawn(async move {
+        *shared.task.lock().await = Some(crate::exec::spawn(async move {
             let mut owner = owner;
             owner.run(receiver).await;
         }));
@@ -862,9 +890,10 @@ impl Extension {
         }
         let generation = crate::platform::identifier("ext_").map_err(|_| Error::Spawn)?;
         let channel = parent.channel(&entry, generation.clone()).await?;
-        let (sender, receiver) = mpsc::channel(32);
+        let (sender, receiver) = mpsc::unbounded();
         let shared = Arc::new(Shared {
             sender,
+            sender_budget: Arc::new(maitake_sync::Semaphore::new(REQUEST_CAPACITY)),
             accepting: AtomicBool::new(false),
             next: AtomicU64::new(1),
             diagnostics: Default::default(),
@@ -899,7 +928,7 @@ impl Extension {
         let mut owner = Owner {
             process: None,
             parent: Some(channel),
-            output: mpsc::channel(1).1,
+            output: None,
             decoder: Default::default(),
             frames: Default::default(),
             shared: shared.clone(),
@@ -978,7 +1007,7 @@ impl Extension {
             domains: vec![],
             declared: Some(entry.id.into()),
         });
-        *shared.task.lock().await = Some(tokio::spawn(async move {
+        *shared.task.lock().await = Some(crate::exec::spawn(async move {
             owner.run(receiver).await;
         }));
         Ok(extension)
@@ -1012,7 +1041,7 @@ impl Extension {
         policy: Arc<LeafPolicy>,
         launch: &Launch,
         host: Host,
-    ) -> Result<(Owner, mpsc::Receiver<Request>, Instant), Error> {
+    ) -> Result<(Owner, mpsc::Receiver<RequestItem>, Instant), Error> {
         if [
             &options.startup,
             &options.cleanup,
@@ -1042,16 +1071,17 @@ impl Extension {
         command.cwd = Some(configuration.directory.clone());
         let mut process = process::spawn(command).await.map_err(|_| Error::Spawn)?;
         let output = process.take_output().ok_or(Error::Spawn)?;
-        let (sender, receiver) = mpsc::channel(32);
+        let (sender, receiver) = mpsc::unbounded();
         let shared = Arc::new(Shared {
             sender,
+            sender_budget: Arc::new(maitake_sync::Semaphore::new(REQUEST_CAPACITY)),
             accepting: AtomicBool::new(false),
             next: AtomicU64::new(1),
             diagnostics: Mutex::new(VecDeque::new()),
             control: Some(process.control()),
             pid: process.control().pid(),
-            closed: tokio::sync::watch::channel(false).0,
-            task: tokio::sync::Mutex::new(None),
+            closed: watch::channel(false).0,
+            task: maitake_sync::Mutex::new(None),
             families: configuration.families.clone(),
             host,
             policy,
@@ -1070,7 +1100,7 @@ impl Extension {
         let mut owner = Owner {
             process: Some(process),
             parent: None,
-            output,
+            output: Some(output),
             decoder: wire::Decoder::default(),
             frames: VecDeque::new(),
             shared,
@@ -1099,9 +1129,14 @@ impl Extension {
             extra_tools: BTreeMap::new(),
             extra_auth: Vec::new(),
         };
-        let negotiated = tokio::select! {
-            negotiated = owner.hello(configuration) => negotiated,
-            () = launch.cancellation.cancelled() => Err(Error::Cancelled),
+        let negotiated = {
+            let hello = owner.hello(configuration).fuse();
+            let cancelled = launch.cancellation.cancelled().fuse();
+            futures_util::pin_mut!(hello, cancelled);
+            futures_util::select! {
+                negotiated = hello => negotiated,
+                () = cancelled => Err(Error::Cancelled),
+            }
         };
         match negotiated {
             Ok(started) => Ok((owner, receiver, started)),
@@ -1113,16 +1148,21 @@ impl Extension {
     }
     async fn complete(
         mut owner: Owner,
-        mut receiver: mpsc::Receiver<Request>,
+        receiver: mpsc::Receiver<RequestItem>,
         configuration: &Configuration,
         registry: &Registry,
         policy: Arc<LeafPolicy>,
         launch: &Launch,
         deadline: Instant,
     ) -> Result<Self, Error> {
-        let registered = tokio::select! {
-            registered = owner.tools(&mut receiver, deadline) => registered,
-            () = launch.cancellation.cancelled() => Err(Error::Cancelled),
+        let registered = {
+            let tools = owner.tools(&receiver, deadline).fuse();
+            let cancelled = launch.cancellation.cancelled().fuse();
+            futures_util::pin_mut!(tools, cancelled);
+            futures_util::select! {
+                registered = tools => registered,
+                () = cancelled => Err(Error::Cancelled),
+            }
         };
         let declarations = match registered {
             Ok(tools) => tools,
@@ -1172,7 +1212,7 @@ impl Extension {
         }
         shared.accepting.store(true, Ordering::Release);
         diagnose(&shared, v6::DiagnosticCode::Started);
-        let task = tokio::spawn(async move {
+        let task = crate::exec::spawn(async move {
             owner.run(receiver).await;
         });
         *shared.task.lock().await = Some(task);
@@ -1220,7 +1260,7 @@ impl Extension {
     }
     pub(super) fn retire(&self) {
         self.shared.accepting.store(false, Ordering::Release);
-        let _ = self.shared.sender.try_send(Request::Stop);
+        let _ = self.shared.try_send_request(Request::Stop);
     }
     pub(super) fn domains(&self) -> Vec<v6::DomainRegistration> {
         self.domains
@@ -1238,18 +1278,19 @@ impl Extension {
     }
     pub(super) async fn setup_plugin(&self) -> Result<(), Error> {
         if self.shared.trusted && !self.shared.setup_started.swap(true, Ordering::AcqRel) {
-            self.shared
-                .sender
-                .send(Request::Setup)
-                .await
-                .map_err(|_| Error::Stopped)?;
+            self.shared.send_request(Request::Setup).await?;
         }
         let mut setup = self.shared.setup.subscribe();
         loop {
             if let Some(result) = *setup.borrow_and_update() {
                 return result;
             }
-            setup.changed().await.map_err(|_| Error::Stopped)?;
+            if setup.changed().await.is_err() {
+                if let Some(result) = *setup.borrow_and_update() {
+                    return result;
+                }
+                return Err(Error::Stopped);
+            }
         }
     }
     pub(super) async fn reload_integrations(&self) -> Result<(), Error> {
@@ -1420,9 +1461,8 @@ impl Extension {
         let permits = (0..events.len())
             .map(|_| {
                 self.shared
-                    .sender
-                    .clone()
-                    .try_reserve_owned()
+                    .sender_budget
+                    .try_acquire_owned(1)
                     .map_err(|_| Error::Capacity)
             })
             .collect::<Result<Vec<_>, Error>>()?;
@@ -1439,7 +1479,10 @@ impl Extension {
         }
         for (event, permit) in events.into_iter().zip(permits) {
             pending.insert(event.delivery);
-            permit.send(Request::Event(event));
+            let _ = self
+                .shared
+                .sender
+                .try_send((Request::Event(event), Some(permit)));
         }
         Ok(subscriptions.len())
     }
@@ -1462,7 +1505,7 @@ impl Extension {
     }
     pub async fn shutdown(&self) {
         self.shared.accepting.store(false, Ordering::Release);
-        let _ = self.shared.sender.send(Request::Stop).await;
+        let _ = self.shared.send_request(Request::Stop).await;
         let mut task = self.shared.task.lock().await;
         if let Some(task) = task.as_mut()
             && let Err(error) = task.await
@@ -1489,7 +1532,7 @@ impl Extension {
 impl Drop for Extension {
     fn drop(&mut self) {
         self.shared.accepting.store(false, Ordering::Release);
-        if self.shared.sender.try_send(Request::Stop).is_err() {
+        if self.shared.try_send_request(Request::Stop).is_err() {
             self.shared.terminate();
         }
     }
@@ -1618,20 +1661,24 @@ impl Tool for ProcessTool {
                 context: context.clone(),
                 reply: send,
             };
-            self.shared
-                .sender
-                .send(request)
-                .await
-                .map_err(|_| failure(Error::Stopped))?;
+            self.shared.send_request(request).await.map_err(failure)?;
             let mut guard = Invocation {
                 shared: self.shared.clone(),
                 invocation,
                 armed: true,
             };
-            let result = tokio::select! {
-                result = &mut receive => result,
-                _ = context.cancellation.cancelled() => {
-                    let _ = self.shared.sender.send(Request::Cancel(invocation)).await;
+            let result = {
+                let cancelled = context.cancellation.cancelled().fuse();
+                futures_util::pin_mut!(cancelled);
+                futures_util::select! {
+                    result = receive => Some(result),
+                    _ = cancelled => None,
+                }
+            };
+            let result = match result {
+                Some(result) => result,
+                None => {
+                    let _ = self.shared.send_request(Request::Cancel(invocation)).await;
                     receive.await
                 }
             }
@@ -1832,8 +1879,7 @@ impl Drop for Invocation {
         if self.armed
             && self
                 .shared
-                .sender
-                .try_send(Request::Cancel(self.invocation))
+                .try_send_request(Request::Cancel(self.invocation))
                 .is_err()
         {
             self.shared.terminate();
@@ -1882,11 +1928,11 @@ pub(super) enum Request {
         attempt: v6::LanguageAttempt,
         ready: oneshot::Sender<Result<(), Failed>>,
         parts: mpsc::Sender<Result<JsonValue, ycoding_ai::Error>>,
-        terminal: mpsc::OwnedPermit<Result<JsonValue, ycoding_ai::Error>>,
+        credits: Arc<maitake_sync::Semaphore>,
     },
     LanguageCredit {
         request: u64,
-        permit: mpsc::OwnedPermit<Result<JsonValue, ycoding_ai::Error>>,
+        permit: maitake_sync::semaphore::OwnedPermit,
     },
     LanguageCancel(u64),
     Stop,
@@ -1894,31 +1940,42 @@ pub(super) enum Request {
 struct PendingLanguage {
     ready: Option<oneshot::Sender<Result<(), Failed>>>,
     parts: mpsc::Sender<Result<JsonValue, ycoding_ai::Error>>,
-    terminal: mpsc::OwnedPermit<Result<JsonValue, ycoding_ai::Error>>,
-    credit: Option<mpsc::OwnedPermit<Result<JsonValue, ycoding_ai::Error>>>,
-    watcher: Option<JoinHandle<()>>,
-    closed: JoinHandle<()>,
+    credits: Arc<maitake_sync::Semaphore>,
+    credit: Option<maitake_sync::semaphore::OwnedPermit>,
+    watcher: Option<TaskHandle<()>>,
+    closed: TaskHandle<()>,
     deadline: Instant,
 }
 impl PendingLanguage {
-    async fn grant(&mut self, request: u64, shared: &Shared) {
+    async fn grant(&mut self, request: u64, shared: &Arc<Shared>) {
         if let Some(watcher) = self.watcher.take() {
             let _ = watcher.await;
         }
         let parts = self.parts.clone();
-        let sender = shared.sender.clone();
-        self.watcher = Some(tokio::spawn(async move {
-            let message = match parts.reserve_owned().await {
-                Ok(permit) => Request::LanguageCredit { request, permit },
-                Err(_) => Request::LanguageCancel(request),
+        let credits = self.credits.clone();
+        let shared = shared.clone();
+        self.watcher = Some(crate::exec::spawn(async move {
+            let message = if parts.is_closed() {
+                Request::LanguageCancel(request)
+            } else {
+                let closed = parts.closed().fuse();
+                let acquire = credits.acquire_owned(1).fuse();
+                futures_util::pin_mut!(closed, acquire);
+                futures_util::select_biased! {
+                    () = closed => Request::LanguageCancel(request),
+                    acquired = acquire => match acquired {
+                        Ok(permit) if !parts.is_closed() => Request::LanguageCredit { request, permit },
+                        _ => Request::LanguageCancel(request),
+                    },
+                }
             };
-            let _ = sender.send(message).await;
+            let _ = shared.send_request(message).await;
         }));
     }
     async fn settle(mut self, failure: Option<Failed>) {
         self.closed.abort();
         let _ = self.closed.await;
-        if let Some(watcher) = self.watcher.take() {
+        if let Some(mut watcher) = self.watcher.take() {
             watcher.abort();
             let _ = watcher.await;
         }
@@ -1927,7 +1984,7 @@ impl PendingLanguage {
                 let _ = ready.send(failure.map_or(Ok(()), Err));
             }
             (None, Some(failure)) => {
-                self.terminal.send(Err(language_error(failure)));
+                let _ = self.parts.try_send(Err(language_error(failure)));
             }
             (None, None) => {}
         }
@@ -1997,7 +2054,7 @@ struct PendingProvider {
 struct HostInflight {
     invocation: u64,
     signal: watch::Sender<bool>,
-    task: JoinHandle<()>,
+    task: TaskHandle<()>,
 }
 struct Active {
     call: v6::Call,
@@ -2019,7 +2076,7 @@ struct ActiveTransform {
 struct Owner {
     process: Option<process::Process>,
     parent: Option<super::parent::Channel>,
-    output: mpsc::Receiver<process::Chunk>,
+    output: Option<process::OutputReceiver>,
     decoder: wire::Decoder,
     frames: VecDeque<v6::ChildFrame>,
     shared: Arc<Shared>,
@@ -2211,10 +2268,15 @@ impl Owner {
                 }
                 return Ok(frame);
             }
-            let chunk = self.output.recv().await.ok_or(if self.decoder.is_empty() {
-                Error::UnknownOutcome
-            } else {
-                Error::Protocol
+            let Some(output) = self.output.as_ref() else {
+                return Err(Error::UnknownOutcome);
+            };
+            let chunk = output.recv().await.map_err(|_| {
+                if self.decoder.is_empty() {
+                    Error::UnknownOutcome
+                } else {
+                    Error::Protocol
+                }
             })?;
             if chunk.kind == process::StreamKind::Stderr {
                 diagnose(&self.shared, v6::DiagnosticCode::StderrDiscarded);
@@ -2228,7 +2290,7 @@ impl Owner {
     }
     async fn hello(&mut self, configuration: &Configuration) -> Result<Instant, Error> {
         let started = Instant::now();
-        tokio::time::timeout_at(started + self.options.startup, async {
+        timeout_at(started + self.options.startup, async {
             self.send(v6::host_frame::Body::Hello(hello(
                 configuration,
                 &self.generation,
@@ -2254,7 +2316,7 @@ impl Owner {
         &mut self,
         deadline: Instant,
     ) -> Result<ycoding_schema::LosslessString, Error> {
-        tokio::time::timeout_at(deadline, async {
+        timeout_at(deadline, async {
             loop {
                 match self.next(wire::FRAME_BYTES).await?.body {
                     Some(v6::child_frame::Body::Declared(declared)) => {
@@ -2274,7 +2336,7 @@ impl Owner {
     }
     async fn tools(
         &mut self,
-        receiver: &mut mpsc::Receiver<Request>,
+        receiver: &mpsc::Receiver<RequestItem>,
         deadline: Instant,
     ) -> Result<v6::RegisterTools, Error> {
         let trusted = self.shared.trusted;
@@ -2283,25 +2345,55 @@ impl Owner {
         } else {
             wire::STARTUP_BYTES
         };
-        let tools = tokio::time::timeout_at(deadline, async {
+        let tools = timeout_at(deadline, async {
+            enum ToolsStep {
+                Frame(Result<v6::ChildFrame, Error>),
+                Request(Result<RequestItem, mpsc::RecvError>),
+            }
             loop {
-                tokio::select! {
-                    frame = self.next(limit) => match frame?.body {
+                let step = {
+                    let frame = self.next(limit).fuse();
+                    let request = receiver.recv().fuse();
+                    futures_util::pin_mut!(frame, request);
+                    futures_util::select! {
+                        frame = frame => ToolsStep::Frame(frame),
+                        request = request => ToolsStep::Request(request),
+                    }
+                };
+                match step {
+                    ToolsStep::Frame(frame) => match frame?.body {
                         Some(v6::child_frame::Body::RegisterTools(tools)) => return Ok(tools),
-                        Some(v6::child_frame::Body::PluginCall(call)) if trusted => self.plugin_call(call).await?,
-                        Some(v6::child_frame::Body::Subscribe(subscription)) if trusted => super::families::subscribe(&self.shared, subscription)?,
-                        Some(v6::child_frame::Body::Unsubscribe(unsubscribe)) if trusted => super::families::unsubscribe(&self.shared, unsubscribe.subscription)?,
-                        Some(v6::child_frame::Body::Diagnostic(diagnostic)) if trusted && diagnostic.code == v6::DiagnosticCode::ChildWarning as i32 => diagnose(&self.shared, v6::DiagnosticCode::ChildWarning),
+                        Some(v6::child_frame::Body::PluginCall(call)) if trusted => {
+                            self.plugin_call(call).await?
+                        }
+                        Some(v6::child_frame::Body::Subscribe(subscription)) if trusted => {
+                            super::families::subscribe(&self.shared, subscription)?
+                        }
+                        Some(v6::child_frame::Body::Unsubscribe(unsubscribe)) if trusted => {
+                            super::families::unsubscribe(&self.shared, unsubscribe.subscription)?
+                        }
+                        Some(v6::child_frame::Body::Diagnostic(diagnostic))
+                            if trusted
+                                && diagnostic.code == v6::DiagnosticCode::ChildWarning as i32 =>
+                        {
+                            diagnose(&self.shared, v6::DiagnosticCode::ChildWarning)
+                        }
                         _ => return Err(Error::Protocol),
                     },
-                    request = receiver.recv() => match request {
-                        Some(Request::PluginReply { request, outcome }) => {
-                            if self.plugin_calls.remove(&request).is_some() {
-                                self.send(v6::host_frame::Body::PluginReply(v6::PluginReply { request, outcome: Some(outcome) })).await?;
+                    ToolsStep::Request(request) => {
+                        match request.map(|(request, _permit)| request) {
+                            Ok(Request::PluginReply { request, outcome }) => {
+                                if self.plugin_calls.remove(&request).is_some() {
+                                    self.send(v6::host_frame::Body::PluginReply(v6::PluginReply {
+                                        request,
+                                        outcome: Some(outcome),
+                                    }))
+                                    .await?;
+                                }
                             }
+                            _ => return Err(Error::Stopped),
                         }
-                        _ => return Err(Error::Stopped),
-                    },
+                    }
                 }
             }
         })
@@ -2332,7 +2424,7 @@ impl Owner {
                 self.options.shutdown
             };
         loop {
-            match tokio::time::timeout_at(deadline, self.next(wire::FRAME_BYTES)).await {
+            match timeout_at(deadline, self.next(wire::FRAME_BYTES)).await {
                 Ok(Ok(frame)) if matches!(frame.body, Some(v6::child_frame::Body::Stopped(_))) => {
                     break;
                 }
@@ -2348,7 +2440,7 @@ impl Owner {
             if call.invocation != invocation {
                 return true;
             }
-            call.signal.send_replace(true);
+            let _ = call.signal.send_replace(true);
             false
         });
     }
@@ -2378,13 +2470,12 @@ impl Owner {
         let (signal, cancelled) = watch::channel(false);
         let shared = self.shared.clone();
         let (call, request) = (host.call.clone(), host.request);
-        let task = tokio::spawn(async move {
+        let task = crate::exec::spawn(async move {
             let outcome =
                 super::families::host_operation(&shared, context.as_ref(), operation, cancelled)
                     .await;
             let _ = shared
-                .sender
-                .send(Request::HostReply {
+                .send_request(Request::HostReply {
                     call,
                     request,
                     outcome,
@@ -2424,7 +2515,7 @@ impl Owner {
         let (signal, cancelled) = watch::channel(false);
         let shared = self.shared.clone();
         let request = call.request;
-        let task = tokio::spawn(async move {
+        let task = crate::exec::spawn(async move {
             let outcome = match super::families::host_operation(&shared, None, operation, cancelled)
                 .await
             {
@@ -2434,8 +2525,7 @@ impl Owner {
                 }
             };
             let _ = shared
-                .sender
-                .send(Request::PluginReply { request, outcome })
+                .send_request(Request::PluginReply { request, outcome })
                 .await;
         });
         self.plugin_calls.insert(
@@ -2488,7 +2578,7 @@ impl Owner {
         self.send(v6::host_frame::Body::Cancel(v6::Cancel { call }))
             .await
     }
-    async fn run(&mut self, mut receiver: mpsc::Receiver<Request>) {
+    async fn run(&mut self, receiver: mpsc::Receiver<RequestItem>) {
         let mut stopping = None;
         let terminal = loop {
             if stopping.is_some() && self.active.is_empty() && self.transforms.is_empty() {
@@ -2516,144 +2606,482 @@ impl Owner {
                 .chain(stopping)
                 .min()
                 .unwrap_or_else(|| Instant::now() + Duration::from_secs(86400));
-            tokio::select! {
-                request = receiver.recv() => match request {
-                    Some(Request::Setup) => {
-                        if !self.shared.trusted || self.shared.parent_services.lock().unwrap_or_else(|error| error.into_inner()).is_none() { break Error::Stopped; }
-                        if !self.shared.parent { self.setup_deadline = Some(Instant::now() + self.options.startup); }
-                        if let Err(error) = self.send(v6::host_frame::Body::Setup(v6::PluginSetup {})).await { break error; }
+            enum RunStep {
+                Request(Result<RequestItem, mpsc::RecvError>),
+                Frame(Result<v6::ChildFrame, Error>),
+                Timeout,
+            }
+            let step = {
+                let request = receiver.recv().fuse();
+                let frame = self.next(wire::FRAME_BYTES).fuse();
+                let timer = crate::exec::sleep_until(deadline).fuse();
+                futures_util::pin_mut!(request, frame, timer);
+                futures_util::select! {
+                    request = request => RunStep::Request(request),
+                    frame = frame => RunStep::Frame(frame),
+                    _ = timer => RunStep::Timeout,
+                }
+            };
+            match step {
+                RunStep::Request(request) => match request.map(|(request, _permit)| request) {
+                    Ok(Request::Setup) => {
+                        if !self.shared.trusted
+                            || self
+                                .shared
+                                .parent_services
+                                .lock()
+                                .unwrap_or_else(|error| error.into_inner())
+                                .is_none()
+                        {
+                            break Error::Stopped;
+                        }
+                        if !self.shared.parent {
+                            self.setup_deadline = Some(Instant::now() + self.options.startup);
+                        }
+                        if let Err(error) = self
+                            .send(v6::host_frame::Body::Setup(v6::PluginSetup {}))
+                            .await
+                        {
+                            break error;
+                        }
                     }
-                    Some(Request::Release(implementation)) => {
-                        if let Err(error) = self.send(v6::host_frame::Body::Release(v6::Release { implementations: vec![implementation] })).await { break error; }
+                    Ok(Request::Release(implementation)) => {
+                        if let Err(error) = self
+                            .send(v6::host_frame::Body::Release(v6::Release {
+                                implementations: vec![implementation],
+                            }))
+                            .await
+                        {
+                            break error;
+                        }
                     }
-                    Some(Request::Execute { execute, context, reply }) => {
-                        if stopping.is_some() || !self.shared.accepting.load(Ordering::Acquire) { let _ = reply.send(Err(Error::Stopped.into())); continue; }
-                        let Ok(source_id) = context.source.identity().0.to_utf8() else { let _ = reply.send(Err(Error::Protocol.into())); continue; };
-                        let identity = (execute.call.session_id.clone(), source_id, context.invocation_id().clone());
-                        if self.shared.trusted && self.seen.len() >= 4096 && let Some(oldest) = self.seen_order.pop_front() { self.seen.remove(&oldest); }
-                        if self.active.len() + self.transforms.len() >= 32 || self.seen.len() >= 4096 || !self.seen.insert(identity.clone()) { let _ = reply.send(Err(Error::Capacity.into())); continue; }
-                        if self.shared.trusted { self.seen_order.push_back(identity); }
-                        let id = execute.call.invocation;
-                        self.active.insert(id, Active { call: execute.call.clone(), context, reply, deadline: Instant::now() + self.options.execution, cancellation: None, progress: 0 });
-                        if let Err(error) = self.send(v6::host_frame::Body::Execute(*execute)).await { break error; }
-                    }
-                    Some(Request::Transform { transform, context, reply }) => {
-                        if stopping.is_some() || !self.shared.accepting.load(Ordering::Acquire) { let _ = reply.send(Err(Error::Stopped)); continue; }
-                        if self.active.len() + self.transforms.len() >= 32 || context.as_ref().is_some_and(|context| context.cancellation.is_cancelled()) { let _ = reply.send(Err(Error::Cancelled)); continue; }
-                        self.transforms.insert(transform.call.invocation, ActiveTransform { call: transform.call.clone(), stage: transform.stage, revision: transform.revision, context, reply, deadline: Instant::now() + self.options.execution, cancellation: None });
-                        if let Err(error) = self.send(v6::host_frame::Body::Transform(*transform)).await { break error; }
-                    }
-                    Some(Request::Event(event)) => {
+                    Ok(Request::Execute {
+                        execute,
+                        context,
+                        reply,
+                    }) => {
                         if stopping.is_some() || !self.shared.accepting.load(Ordering::Acquire) {
-                            self.shared.pending_events.lock().unwrap_or_else(|error| error.into_inner()).remove(&event.delivery);
+                            let _ = reply.send(Err(Error::Stopped.into()));
                             continue;
                         }
-                        if self.event_credits.len() >= wire::MAX_EVENT_DELIVERIES { break Error::Capacity; }
-                        let allowed = self.shared.subscriptions.lock().unwrap_or_else(|error| error.into_inner()).get(&event.subscription).is_some_and(|families| super::families::event_matches(families, &event.family));
-                        if !allowed { self.shared.pending_events.lock().unwrap_or_else(|error| error.into_inner()).remove(&event.delivery); continue; }
-                        self.event_credits.insert(event.delivery, Instant::now() + self.options.write);
-                        if let Err(error) = self.send(v6::host_frame::Body::Event(event)).await { break error; }
+                        let Ok(source_id) = context.source.identity().0.to_utf8() else {
+                            let _ = reply.send(Err(Error::Protocol.into()));
+                            continue;
+                        };
+                        let identity = (
+                            execute.call.session_id.clone(),
+                            source_id,
+                            context.invocation_id().clone(),
+                        );
+                        if self.shared.trusted
+                            && self.seen.len() >= 4096
+                            && let Some(oldest) = self.seen_order.pop_front()
+                        {
+                            self.seen.remove(&oldest);
+                        }
+                        if self.active.len() + self.transforms.len() >= 32
+                            || self.seen.len() >= 4096
+                            || !self.seen.insert(identity.clone())
+                        {
+                            let _ = reply.send(Err(Error::Capacity.into()));
+                            continue;
+                        }
+                        if self.shared.trusted {
+                            self.seen_order.push_back(identity);
+                        }
+                        let id = execute.call.invocation;
+                        self.active.insert(
+                            id,
+                            Active {
+                                call: execute.call.clone(),
+                                context,
+                                reply,
+                                deadline: Instant::now() + self.options.execution,
+                                cancellation: None,
+                                progress: 0,
+                            },
+                        );
+                        if let Err(error) = self.send(v6::host_frame::Body::Execute(*execute)).await
+                        {
+                            break error;
+                        }
                     }
-                    Some(Request::Auth { request, reply }) => {
-                        if stopping.is_some() || !self.shared.accepting.load(Ordering::Acquire) { let _ = reply.send(Err(Error::Stopped)); continue; }
-                        let Some(kind) = auth_kind(&request) else { let _ = reply.send(Err(Error::Protocol)); continue; };
-                        if self.auth.len() >= 8 { let _ = reply.send(Err(Error::Capacity)); continue; }
-                        self.auth.insert(request.request, PendingAuth { kind, reply, deadline: Instant::now() + self.options.execution });
-                        if let Err(error) = self.send(v6::host_frame::Body::Auth(request)).await { break error; }
+                    Ok(Request::Transform {
+                        transform,
+                        context,
+                        reply,
+                    }) => {
+                        if stopping.is_some() || !self.shared.accepting.load(Ordering::Acquire) {
+                            let _ = reply.send(Err(Error::Stopped));
+                            continue;
+                        }
+                        if self.active.len() + self.transforms.len() >= 32
+                            || context
+                                .as_ref()
+                                .is_some_and(|context| context.cancellation.is_cancelled())
+                        {
+                            let _ = reply.send(Err(Error::Cancelled));
+                            continue;
+                        }
+                        self.transforms.insert(
+                            transform.call.invocation,
+                            ActiveTransform {
+                                call: transform.call.clone(),
+                                stage: transform.stage,
+                                revision: transform.revision,
+                                context,
+                                reply,
+                                deadline: Instant::now() + self.options.execution,
+                                cancellation: None,
+                            },
+                        );
+                        if let Err(error) =
+                            self.send(v6::host_frame::Body::Transform(*transform)).await
+                        {
+                            break error;
+                        }
                     }
-                    Some(Request::Provider { id, attempt, reply }) => {
-                        if stopping.is_some() || !self.shared.accepting.load(Ordering::Acquire) { let _ = reply.send(Err(Error::Stopped)); continue; }
-                        if self.providers.len() >= 8 { let _ = reply.send(Err(Error::Capacity)); continue; }
-                        self.providers.insert(id, PendingProvider { reply, deadline: Instant::now() + self.options.execution });
-                        if let Err(error) = self.send(v6::host_frame::Body::Provider(v6::ProviderRequest { request: id, attempt })).await { break error; }
+                    Ok(Request::Event(event)) => {
+                        if stopping.is_some() || !self.shared.accepting.load(Ordering::Acquire) {
+                            self.shared
+                                .pending_events
+                                .lock()
+                                .unwrap_or_else(|error| error.into_inner())
+                                .remove(&event.delivery);
+                            continue;
+                        }
+                        if self.event_credits.len() >= wire::MAX_EVENT_DELIVERIES {
+                            break Error::Capacity;
+                        }
+                        let allowed = self
+                            .shared
+                            .subscriptions
+                            .lock()
+                            .unwrap_or_else(|error| error.into_inner())
+                            .get(&event.subscription)
+                            .is_some_and(|families| {
+                                super::families::event_matches(families, &event.family)
+                            });
+                        if !allowed {
+                            self.shared
+                                .pending_events
+                                .lock()
+                                .unwrap_or_else(|error| error.into_inner())
+                                .remove(&event.delivery);
+                            continue;
+                        }
+                        self.event_credits
+                            .insert(event.delivery, Instant::now() + self.options.write);
+                        if let Err(error) = self.send(v6::host_frame::Body::Event(event)).await {
+                            break error;
+                        }
                     }
-                    Some(Request::Resolve { resolve, reply }) => {
-                        if stopping.is_some() || !self.shared.accepting.load(Ordering::Acquire) { let _ = reply.send(Err(Error::Stopped.into())); continue; }
-                        if self.resolves.len() >= 8 { let _ = reply.send(Err(Error::Capacity.into())); continue; }
-                        self.resolves.insert(resolve.request, (reply, Instant::now() + self.options.execution));
-                        if let Err(error) = self.send(v6::host_frame::Body::LanguageResolve(resolve)).await { break error; }
+                    Ok(Request::Auth { request, reply }) => {
+                        if stopping.is_some() || !self.shared.accepting.load(Ordering::Acquire) {
+                            let _ = reply.send(Err(Error::Stopped));
+                            continue;
+                        }
+                        let Some(kind) = auth_kind(&request) else {
+                            let _ = reply.send(Err(Error::Protocol));
+                            continue;
+                        };
+                        if self.auth.len() >= 8 {
+                            let _ = reply.send(Err(Error::Capacity));
+                            continue;
+                        }
+                        self.auth.insert(
+                            request.request,
+                            PendingAuth {
+                                kind,
+                                reply,
+                                deadline: Instant::now() + self.options.execution,
+                            },
+                        );
+                        if let Err(error) = self.send(v6::host_frame::Body::Auth(request)).await {
+                            break error;
+                        }
                     }
-                    Some(Request::Language { attempt, ready, parts, terminal }) => {
-                        if stopping.is_some() || !self.shared.accepting.load(Ordering::Acquire) { let _ = ready.send(Err(Error::Stopped.into())); continue; }
-                        if self.languages.len() >= 8 { let _ = ready.send(Err(Error::Capacity.into())); continue; }
+                    Ok(Request::Provider { id, attempt, reply }) => {
+                        if stopping.is_some() || !self.shared.accepting.load(Ordering::Acquire) {
+                            let _ = reply.send(Err(Error::Stopped));
+                            continue;
+                        }
+                        if self.providers.len() >= 8 {
+                            let _ = reply.send(Err(Error::Capacity));
+                            continue;
+                        }
+                        self.providers.insert(
+                            id,
+                            PendingProvider {
+                                reply,
+                                deadline: Instant::now() + self.options.execution,
+                            },
+                        );
+                        if let Err(error) = self
+                            .send(v6::host_frame::Body::Provider(v6::ProviderRequest {
+                                request: id,
+                                attempt,
+                            }))
+                            .await
+                        {
+                            break error;
+                        }
+                    }
+                    Ok(Request::Resolve { resolve, reply }) => {
+                        if stopping.is_some() || !self.shared.accepting.load(Ordering::Acquire) {
+                            let _ = reply.send(Err(Error::Stopped.into()));
+                            continue;
+                        }
+                        if self.resolves.len() >= 8 {
+                            let _ = reply.send(Err(Error::Capacity.into()));
+                            continue;
+                        }
+                        self.resolves.insert(
+                            resolve.request,
+                            (reply, Instant::now() + self.options.execution),
+                        );
+                        if let Err(error) = self
+                            .send(v6::host_frame::Body::LanguageResolve(resolve))
+                            .await
+                        {
+                            break error;
+                        }
+                    }
+                    Ok(Request::Language {
+                        attempt,
+                        ready,
+                        parts,
+                        credits,
+                    }) => {
+                        if stopping.is_some() || !self.shared.accepting.load(Ordering::Acquire) {
+                            let _ = ready.send(Err(Error::Stopped.into()));
+                            continue;
+                        }
+                        if self.languages.len() >= 8 {
+                            let _ = ready.send(Err(Error::Capacity.into()));
+                            continue;
+                        }
                         let request = attempt.request;
                         let parts_closed = parts.clone();
-                        let sender = self.shared.sender.clone();
-                        let closed = tokio::spawn(async move {
+                        let shared = self.shared.clone();
+                        let closed = crate::exec::spawn(async move {
                             parts_closed.closed().await;
-                            let _ = sender.send(Request::LanguageCancel(request)).await;
+                            let _ = shared.send_request(Request::LanguageCancel(request)).await;
                         });
-                        let mut pending = PendingLanguage { ready: Some(ready), parts, terminal, credit: None, watcher: None, closed, deadline: Instant::now() + self.options.execution };
+                        let mut pending = PendingLanguage {
+                            ready: Some(ready),
+                            parts,
+                            credits,
+                            credit: None,
+                            watcher: None,
+                            closed,
+                            deadline: Instant::now() + self.options.execution,
+                        };
                         pending.grant(request, &self.shared).await;
                         self.languages.insert(request, pending);
-                        if let Err(error) = self.send(v6::host_frame::Body::LanguageAttempt(attempt)).await { break error; }
-                    }
-                    Some(Request::LanguageCredit { request, permit }) => {
-                        if let Some(pending) = self.languages.get_mut(&request) {
-                            if pending.credit.replace(permit).is_some() { break Error::Protocol; }
-                            if let Err(error) = self.send(v6::host_frame::Body::LanguageCredit(v6::LanguageCredit { request })).await { break error; }
+                        if let Err(error) = self
+                            .send(v6::host_frame::Body::LanguageAttempt(attempt))
+                            .await
+                        {
+                            break error;
                         }
                     }
-                    Some(Request::LanguageCancel(id)) => {
+                    Ok(Request::LanguageCredit { request, permit }) => {
+                        if let Some(pending) = self.languages.get_mut(&request) {
+                            if pending.credit.replace(permit).is_some() {
+                                break Error::Protocol;
+                            }
+                            if let Err(error) = self
+                                .send(v6::host_frame::Body::LanguageCredit(v6::LanguageCredit {
+                                    request,
+                                }))
+                                .await
+                            {
+                                break error;
+                            }
+                        }
+                    }
+                    Ok(Request::LanguageCancel(id)) => {
                         if let Some(pending) = self.languages.remove(&id) {
                             pending.settle(Some(Error::Cancelled.into())).await;
-                            if let Err(error) = self.send(v6::host_frame::Body::LanguageCancel(v6::LanguageCancel { request: id })).await { break error; }
+                            if let Err(error) = self
+                                .send(v6::host_frame::Body::LanguageCancel(v6::LanguageCancel {
+                                    request: id,
+                                }))
+                                .await
+                            {
+                                break error;
+                            }
                         }
                     }
-                    Some(Request::ProviderCancel(id)) => {
+                    Ok(Request::ProviderCancel(id)) => {
                         if self.providers.remove(&id).is_some()
-                            && let Err(error) = self.send(v6::host_frame::Body::ProviderCancel(v6::ProviderCancel { request: id })).await { break error; }
+                            && let Err(error) = self
+                                .send(v6::host_frame::Body::ProviderCancel(v6::ProviderCancel {
+                                    request: id,
+                                }))
+                                .await
+                        {
+                            break error;
+                        }
                     }
-                    Some(Request::PluginReply { request, outcome }) => {
-                        if self.plugin_calls.remove(&request).is_none() { continue; }
-                        let reply = v6::PluginReply { request, outcome: Some(outcome) };
-                        if let Err(error) = self.send(v6::host_frame::Body::PluginReply(reply)).await { break error; }
+                    Ok(Request::PluginReply { request, outcome }) => {
+                        if self.plugin_calls.remove(&request).is_none() {
+                            continue;
+                        }
+                        let reply = v6::PluginReply {
+                            request,
+                            outcome: Some(outcome),
+                        };
+                        if let Err(error) =
+                            self.send(v6::host_frame::Body::PluginReply(reply)).await
+                        {
+                            break error;
+                        }
                     }
-                    Some(Request::HostReply { call, request, outcome }) => {
-                        if self.host_calls.remove(&request).is_none() { continue; }
-                        let reply = v6::HostReply { call, request, outcome: Some(outcome) };
-                        if let Err(error) = self.send(v6::host_frame::Body::HostReply(reply)).await { break error; }
+                    Ok(Request::HostReply {
+                        call,
+                        request,
+                        outcome,
+                    }) => {
+                        if self.host_calls.remove(&request).is_none() {
+                            continue;
+                        }
+                        let reply = v6::HostReply {
+                            call,
+                            request,
+                            outcome: Some(outcome),
+                        };
+                        if let Err(error) = self.send(v6::host_frame::Body::HostReply(reply)).await
+                        {
+                            break error;
+                        }
                     }
-                    Some(Request::Cancel(id)) => if let Err(error) = self.cancel(id, Error::Cancelled).await { break error; },
-                    Some(Request::Stop) | None => {
+                    Ok(Request::Cancel(id)) => {
+                        if let Err(error) = self.cancel(id, Error::Cancelled).await {
+                            break error;
+                        }
+                    }
+                    Ok(Request::Stop) | Err(_) => {
                         if stopping.is_none() {
                             self.shared.accepting.store(false, Ordering::Release);
                             self.setup_deadline = None;
                             stopping = Some(Instant::now() + self.options.cleanup);
-                            for pending in std::mem::take(&mut self.auth).into_values() { let _ = pending.reply.send(Err(Error::Stopped)); }
-                            for pending in std::mem::take(&mut self.providers).into_values() { let _ = pending.reply.send(Err(Error::Stopped)); }
-                            for (reply, _) in std::mem::take(&mut self.resolves).into_values() { let _ = reply.send(Err(Error::Stopped.into())); }
-                            for pending in std::mem::take(&mut self.languages).into_values() { pending.settle(Some(Error::Stopped.into())).await; }
-                            for id in self.active.keys().copied().collect::<Vec<_>>() { if let Err(error) = self.cancel(id, Error::Cancelled).await { self.finish(error).await; return; } }
-                            for id in self.transforms.keys().copied().collect::<Vec<_>>() { if let Err(error) = self.cancel(id, Error::Cancelled).await { self.finish(error).await; return; } }
+                            for pending in std::mem::take(&mut self.auth).into_values() {
+                                let _ = pending.reply.send(Err(Error::Stopped));
+                            }
+                            for pending in std::mem::take(&mut self.providers).into_values() {
+                                let _ = pending.reply.send(Err(Error::Stopped));
+                            }
+                            for (reply, _) in std::mem::take(&mut self.resolves).into_values() {
+                                let _ = reply.send(Err(Error::Stopped.into()));
+                            }
+                            for pending in std::mem::take(&mut self.languages).into_values() {
+                                pending.settle(Some(Error::Stopped.into())).await;
+                            }
+                            for id in self.active.keys().copied().collect::<Vec<_>>() {
+                                if let Err(error) = self.cancel(id, Error::Cancelled).await {
+                                    self.finish(error).await;
+                                    return;
+                                }
+                            }
+                            for id in self.transforms.keys().copied().collect::<Vec<_>>() {
+                                if let Err(error) = self.cancel(id, Error::Cancelled).await {
+                                    self.finish(error).await;
+                                    return;
+                                }
+                            }
                         }
                     }
                 },
-                frame = self.next(wire::FRAME_BYTES) => {
-                    let frame = match frame { Ok(frame) => frame, Err(error) => break error };
-                    if let Err(error) = self.receive(frame).await { break error; }
-                }
-                _ = tokio::time::sleep_until(deadline) => {
-                    if self.setup_deadline.is_some_and(|deadline| Instant::now() >= deadline) { break Error::Timeout; }
-                    if stopping.is_some_and(|deadline| Instant::now() >= deadline) { break Error::Timeout; }
-                    if self.event_credits.values().any(|deadline| Instant::now() >= *deadline) { break Error::Timeout; }
-                    if self.auth.values().any(|pending| Instant::now() >= pending.deadline) { break Error::Timeout; }
-                    if self.providers.values().any(|pending| Instant::now() >= pending.deadline) { break Error::Timeout; }
-                    if self.resolves.values().any(|pending| Instant::now() >= pending.1) || self.languages.values().any(|pending| Instant::now() >= pending.deadline) { break Error::Timeout; }
-                    let expired = self.active.iter().filter(|(_, active)| Instant::now() >= active.deadline).map(|(id, _)| *id).collect::<Vec<_>>();
-                    for id in expired {
-                        if self.active[&id].cancellation.is_some() { self.finish(Error::Timeout).await; return; }
-                        if let Err(error) = self.cancel(id, Error::Timeout).await { self.finish(error).await; return; }
+                RunStep::Frame(frame) => {
+                    let frame = match frame {
+                        Ok(frame) => frame,
+                        Err(error) => break error,
+                    };
+                    if let Err(error) = self.receive(frame).await {
+                        break error;
                     }
-                    for id in self.transforms.iter().filter(|(_, active)| Instant::now() >= active.deadline).map(|(id, _)| *id).collect::<Vec<_>>() {
-                        if self.transforms[&id].cancellation.is_some() { self.finish(Error::Timeout).await; return; }
-                        if let Err(error) = self.cancel(id, Error::Timeout).await { self.finish(error).await; return; }
+                }
+                RunStep::Timeout => {
+                    if self
+                        .setup_deadline
+                        .is_some_and(|deadline| Instant::now() >= deadline)
+                    {
+                        break Error::Timeout;
+                    }
+                    if stopping.is_some_and(|deadline| Instant::now() >= deadline) {
+                        break Error::Timeout;
+                    }
+                    if self
+                        .event_credits
+                        .values()
+                        .any(|deadline| Instant::now() >= *deadline)
+                    {
+                        break Error::Timeout;
+                    }
+                    if self
+                        .auth
+                        .values()
+                        .any(|pending| Instant::now() >= pending.deadline)
+                    {
+                        break Error::Timeout;
+                    }
+                    if self
+                        .providers
+                        .values()
+                        .any(|pending| Instant::now() >= pending.deadline)
+                    {
+                        break Error::Timeout;
+                    }
+                    if self
+                        .resolves
+                        .values()
+                        .any(|pending| Instant::now() >= pending.1)
+                        || self
+                            .languages
+                            .values()
+                            .any(|pending| Instant::now() >= pending.deadline)
+                    {
+                        break Error::Timeout;
+                    }
+                    let expired = self
+                        .active
+                        .iter()
+                        .filter(|(_, active)| Instant::now() >= active.deadline)
+                        .map(|(id, _)| *id)
+                        .collect::<Vec<_>>();
+                    for id in expired {
+                        if self.active[&id].cancellation.is_some() {
+                            self.finish(Error::Timeout).await;
+                            return;
+                        }
+                        if let Err(error) = self.cancel(id, Error::Timeout).await {
+                            self.finish(error).await;
+                            return;
+                        }
+                    }
+                    for id in self
+                        .transforms
+                        .iter()
+                        .filter(|(_, active)| Instant::now() >= active.deadline)
+                        .map(|(id, _)| *id)
+                        .collect::<Vec<_>>()
+                    {
+                        if self.transforms[&id].cancellation.is_some() {
+                            self.finish(Error::Timeout).await;
+                            return;
+                        }
+                        if let Err(error) = self.cancel(id, Error::Timeout).await {
+                            self.finish(error).await;
+                            return;
+                        }
                     }
                 }
             }
         };
         self.finish(terminal).await;
-        while let Ok(request) = receiver.try_recv() {
+        while let Ok((request, _permit)) = receiver.try_recv() {
             match request {
                 Request::Execute { reply, .. } => {
                     let _ = reply.send(Err(Error::Stopped.into()));
@@ -2683,7 +3111,7 @@ impl Owner {
                     self.install_initial(batch)?;
                 }
                 self.setup_deadline = None;
-                self.shared.setup.send_replace(Some(Ok(())));
+                let _ = self.shared.setup.send_replace(Some(Ok(())));
             }
             v6::child_frame::Body::AuthReply(reply) => {
                 let pending = self.auth.remove(&reply.request).ok_or(Error::Protocol)?;
@@ -2757,11 +3185,9 @@ impl Owner {
                 let [part] =
                     <[v6::Value; 1]>::try_from(parts.parts).map_err(|_| Error::Protocol)?;
                 let value = wire::read_value(part)?;
-                pending
-                    .credit
-                    .take()
-                    .ok_or(Error::Protocol)?
-                    .send(Ok(value));
+                let permit = pending.credit.take().ok_or(Error::Protocol)?;
+                permit.forget();
+                let _ = pending.parts.try_send(Ok(value));
                 pending.grant(parts.request, &self.shared).await;
             }
             v6::child_frame::Body::LanguageResult(result) => {
@@ -2967,11 +3393,11 @@ impl Owner {
         }
         super::provider::unregister_generation(&self.generation);
         self.event_credits.clear();
-        for call in std::mem::take(&mut self.host_calls)
+        for mut call in std::mem::take(&mut self.host_calls)
             .into_values()
             .chain(std::mem::take(&mut self.plugin_calls).into_values())
         {
-            call.signal.send_replace(true);
+            let _ = call.signal.send_replace(true);
             call.task.abort();
             let _ = call.task.await;
         }
@@ -2980,7 +3406,10 @@ impl Owner {
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .clear();
-        self.output.close();
+        self.shared.sender_budget.close();
+        if let Some(output) = &self.output {
+            output.close();
+        }
         let reaped = if let Some(parent) = &mut self.parent {
             parent.close().await
         } else if let Some(process) = &mut self.process {
@@ -2999,7 +3428,7 @@ impl Owner {
             false
         };
         if self.shared.setup.borrow().is_none() {
-            self.shared.setup.send_replace(Some(Err(error)));
+            let _ = self.shared.setup.send_replace(Some(Err(error)));
         }
         for (_, active) in std::mem::take(&mut self.active) {
             let _ = active.reply.send(Err(if reaped {
@@ -3016,7 +3445,7 @@ impl Owner {
                 Error::UnknownOutcome
             }));
         }
-        self.shared.closed.send_replace(true);
+        let _ = self.shared.closed.send_replace(true);
         self.shared
             .parent_services
             .lock()
@@ -3045,7 +3474,7 @@ mod tests {
         session::{EventTable, NewEvent},
     };
 
-    #[tokio::test]
+    #[compio::test]
     async fn extension_session_create_emits_bound_scope() {
         let store = Store::disposable(
             StoreOptions::core(),
@@ -3119,16 +3548,17 @@ mod tests {
                 publisher,
             ),
         });
-        let (sender, _receiver) = mpsc::channel(1);
+        let (sender, _receiver) = mpsc::unbounded();
         let shared = Shared {
             sender,
+            sender_budget: Arc::new(maitake_sync::Semaphore::new(REQUEST_CAPACITY)),
             accepting: AtomicBool::new(false),
             next: AtomicU64::new(1),
             diagnostics: Mutex::new(VecDeque::new()),
             control: None,
             pid: std::process::id(),
             closed: watch::channel(false).0,
-            task: tokio::sync::Mutex::new(None),
+            task: maitake_sync::Mutex::new(None),
             families: vec![FamilyGrant {
                 family: v6::CapabilityFamily::Session,
                 scopes: vec!["create".into()],

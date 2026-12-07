@@ -157,7 +157,7 @@ impl Workspace {
     ) -> Result<AtRevision<SessionData<Pending>>, WorkspaceError> {
         validate_session(id)?;
         let lease = self.lease(None, false)?;
-        let (permissions, forms, questions, guardrails, reviews, children) = tokio::join!(
+        let (permissions, forms, questions, guardrails, reviews, children) = futures_util::join!(
             self.pending_kind(&lease, id, Kind::Permission),
             self.pending_kind(&lease, id, Kind::Form),
             self.pending_kind(&lease, id, Kind::Question),
@@ -321,7 +321,7 @@ impl Workspace {
         )?;
         let listed = if kind == Kind::ChildQuestion {
             let selected = &answer.selected_session_id;
-            let (children, guardrails, permissions, forms) = tokio::join!(
+            let (children, guardrails, permissions, forms) = futures_util::join!(
                 self.child_questions(
                     &lease,
                     selected,

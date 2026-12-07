@@ -128,7 +128,7 @@ pub fn paging_journey(output: PathBuf, viewport: Option<&str>) -> Result<(), Str
             let mut clicked = false;
             let mut settled = 0;
             for _ in 0..600 {
-                let (tx, rx) = tokio::sync::oneshot::channel();
+                let (tx, rx) = futures_channel::oneshot::channel();
                 if window.update(cx, |_, window, _| window.on_next_frame(move |_, _| { let _ = tx.send(()); })).is_err() || rx.await.is_err() { break; }
                 let step = window.update(cx, |root, window, cx| {
                     let Some(desktop) = &mut root.0 else { return Some(Err("paging desktop did not initialize".to_owned())); };

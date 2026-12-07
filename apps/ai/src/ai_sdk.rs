@@ -1018,7 +1018,7 @@ fn stream_error(error: &JsonValue) -> Error {
     }
     let url = get(error, "url")
         .and_then(json::text)
-        .and_then(|url| reqwest::Url::parse(url).ok())
+        .and_then(|url| url::Url::parse(url).ok())
         .map(|mut url| {
             for (key, value) in url.query_pairs() {
                 if sensitive(&key) || matches!(key.to_lowercase().as_str(), "key" | "sig") {

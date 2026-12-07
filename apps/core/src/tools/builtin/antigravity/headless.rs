@@ -2,7 +2,11 @@ use super::{Error, HEADLESS_ROUTE_ID, environment, valid_slug};
 use crate::{
     process::guardrails::Reservation,
     resources::{
-        acp::{client::LimitedRead, current_user_prompt, process::Process},
+        acp::{
+            client::{LimitedRead, PipeReader, PipeWriter},
+            current_user_prompt,
+            process::Process,
+        },
         downstream::{self, IsolatedWorkspace},
         provider_mcp::{Bridge, Proposal, Relay},
     },
@@ -12,6 +16,9 @@ use crate::{
         context::{Context, policy::LeafPolicy},
     },
 };
+use compio::process::Command;
+use futures_util::{AsyncBufReadExt, AsyncWriteExt, FutureExt, future::FusedFuture, io::BufReader};
+use maitake_sync::Mutex;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
@@ -19,16 +26,12 @@ use std::{
     sync::Arc,
     time::Duration,
 };
-use tokio::{
-    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
-    process::{ChildStdin, ChildStdout, Command},
-    sync::{Mutex, mpsc},
-};
 use ycoding_ai::{
     llm,
     provider_error::{Failure, Reason, classify},
     route::{
-        LanguageAttempt, LanguageFuture, ProcessInput, Protocol, Route, StreamParser, Transport,
+        LanguageAttempt, LanguageFuture, LanguageParts, ProcessInput, Protocol, Route,
+        StreamParser, Transport,
     },
 };
 use ycoding_schema::{JsonObject, JsonValue, LosslessString, model};
@@ -192,8 +195,8 @@ fn build_mcp_config(bridge: Option<(&Relay, &downstream::NameMap)>) -> Value {
 
 struct HeadlessProcess {
     process: Process,
-    stdin: Option<ChildStdin>,
-    stdout: BufReader<LimitedRead<ChildStdout>>,
+    stdin: Option<PipeWriter>,
+    stdout: BufReader<LimitedRead<PipeReader>>,
     stdout_buf: Vec<u8>,
     _reservation: Reservation,
     _environment: HeadlessEnvironment,
@@ -203,7 +206,7 @@ impl HeadlessProcess {
     async fn shutdown_graceful(mut self) {
         drop(self.stdin.take());
         let mut drain = Vec::new();
-        let _ = tokio::time::timeout(GRACEFUL_EOF_TIMEOUT, async {
+        let _ = crate::exec::timeout(GRACEFUL_EOF_TIMEOUT, async {
             loop {
                 drain.clear();
                 match self.stdout.read_until(b'\n', &mut drain).await {
@@ -517,7 +520,7 @@ impl Host {
 impl LanguageAttempt for Attempt {
     fn attempt(&self, input: ProcessInput) -> LanguageFuture<'_> {
         Box::pin(async move {
-            let (sender, receiver) = mpsc::channel(32);
+            let (sender, receiver) = async_channel::bounded(32);
             let executable = self.executable.clone();
             let runtime = self.runtime.clone();
             let policy = self.policy.clone();
@@ -527,8 +530,8 @@ impl LanguageAttempt for Attempt {
             let cwd = self.cwd.clone();
             let context = self.context.clone();
             let conversation = self.conversation.clone();
-            tokio::spawn(async move {
-                let result = run(
+            crate::exec::spawn(async move {
+                let result = Box::pin(run(
                     executable,
                     runtime,
                     policy,
@@ -540,13 +543,14 @@ impl LanguageAttempt for Attempt {
                     conversation,
                     input,
                     &sender,
-                )
+                ))
                 .await;
                 if let Err(error) = result {
                     let _ = sender.send(Err(error)).await;
                 }
-            });
-            Ok(receiver)
+            })
+            .detach();
+            Ok(LanguageParts::from(receiver))
         })
     }
 }
@@ -612,7 +616,7 @@ async fn run(
     context: Context,
     conversation: Conversation,
     input: ProcessInput,
-    sender: &mpsc::Sender<Result<JsonValue, ycoding_ai::Error>>,
+    sender: &async_channel::Sender<Result<JsonValue, ycoding_ai::Error>>,
 ) -> Result<(), ycoding_ai::Error> {
     let failed = |phase: &'static str| {
         ycoding_ai::Error::output(format!("Antigravity headless session failed: {phase}"))
@@ -664,18 +668,17 @@ async fn run(
     let session_cwd = session_cwd_key(bound_cwd.as_deref());
 
     let cancelled = async {
-        tokio::select! {
-            _ = context.cancellation.cancelled() => {},
-            _ = conversation.stopped.cancelled() => {},
-            _ = sender.closed() => {},
+        futures_util::select! {
+            _ = context.cancellation.cancelled().fuse() => {},
+            _ = conversation.stopped.cancelled().fuse() => {},
+            _ = sender.closed().fuse() => {},
         }
     };
-    tokio::pin!(cancelled);
+    let mut cancelled = std::pin::pin!(cancelled.fuse());
 
-    let mut slot = tokio::select! {
-        biased;
-        _ = &mut cancelled => return Err(ycoding_ai::Error::interrupted()),
-        slot = conversation.live.lock() => slot,
+    let mut slot = futures_util::select_biased! {
+        _ = cancelled => return Err(ycoding_ai::Error::interrupted()),
+        slot = conversation.live.lock().fuse() => slot,
     };
 
     let mut stream_started = false;
@@ -722,7 +725,7 @@ async fn run(
                 previous.deferred_context |= deferred_context;
                 delete_record(&store, &context.session_id).await;
                 ensure_stream_started(sender, &mut stream_started, &mut cancelled).await?;
-                match pump_turn(
+                match Box::pin(pump_turn(
                     &mut previous,
                     &tools,
                     false,
@@ -730,11 +733,11 @@ async fn run(
                     capacity,
                     sender,
                     &mut cancelled,
-                )
+                ))
                 .await
                 {
                     Ok(outcome) => {
-                        return settle_outcome(
+                        return Box::pin(settle_outcome(
                             &store,
                             &context,
                             &mut slot,
@@ -745,7 +748,7 @@ async fn run(
                             outcome,
                             sender,
                             &mut cancelled,
-                        )
+                        ))
                         .await;
                     }
                     Err(failure) => {
@@ -763,7 +766,7 @@ async fn run(
                 }
                 delete_record(&store, &context.session_id).await;
                 ensure_stream_started(sender, &mut stream_started, &mut cancelled).await?;
-                match send_and_pump_turn(
+                match Box::pin(send_and_pump_turn(
                     &mut previous,
                     &followup,
                     &tools,
@@ -771,11 +774,11 @@ async fn run(
                     capacity,
                     sender,
                     &mut cancelled,
-                )
+                ))
                 .await
                 {
                     Ok(outcome) => {
-                        return settle_outcome(
+                        return Box::pin(settle_outcome(
                             &store,
                             &context,
                             &mut slot,
@@ -786,7 +789,7 @@ async fn run(
                             outcome,
                             sender,
                             &mut cancelled,
-                        )
+                        ))
                         .await;
                     }
                     Err(failure) => {
@@ -820,7 +823,7 @@ async fn run(
         )
     {
         let (bridge, name_map) = open_bridge(&tools, &runtime, text_only)?;
-        let spawned = spawn_process(
+        let spawned = Box::pin(spawn_process(
             &executable,
             &policy,
             &context,
@@ -829,7 +832,7 @@ async fn run(
             Some(&conversation_id),
             bridge.as_ref().map(|bridge| (bridge.relay(), &name_map)),
             &mut cancelled,
-        )
+        ))
         .await;
         match spawned {
             Ok(process) => {
@@ -856,7 +859,7 @@ async fn run(
                     last_context: None,
                     context_step: None,
                 };
-                match send_and_pump_turn(
+                match Box::pin(send_and_pump_turn(
                     &mut live,
                     &followup,
                     &tools,
@@ -864,11 +867,11 @@ async fn run(
                     capacity,
                     sender,
                     &mut cancelled,
-                )
+                ))
                 .await
                 {
                     Ok(outcome) => {
-                        return settle_outcome(
+                        return Box::pin(settle_outcome(
                             &store,
                             &context,
                             &mut slot,
@@ -879,7 +882,7 @@ async fn run(
                             outcome,
                             sender,
                             &mut cancelled,
-                        )
+                        ))
                         .await;
                     }
                     Err(failure) => {
@@ -916,7 +919,7 @@ async fn run(
     )
     .ok_or_else(|| failed("invalid user message format"))?;
     let (bridge, name_map) = open_bridge(&tools, &runtime, text_only)?;
-    let process = spawn_process(
+    let process = Box::pin(spawn_process(
         &executable,
         &policy,
         &context,
@@ -925,7 +928,7 @@ async fn run(
         None,
         bridge.as_ref().map(|bridge| (bridge.relay(), &name_map)),
         &mut cancelled,
-    )
+    ))
     .await
     .map_err(SpawnFailure::into_ai_error)?;
 
@@ -951,7 +954,7 @@ async fn run(
         last_context: None,
         context_step: None,
     };
-    match send_and_pump_turn(
+    match Box::pin(send_and_pump_turn(
         &mut live,
         &prompt_text,
         &tools,
@@ -959,11 +962,11 @@ async fn run(
         capacity,
         sender,
         &mut cancelled,
-    )
+    ))
     .await
     {
         Ok(outcome) => {
-            settle_outcome(
+            Box::pin(settle_outcome(
                 &store,
                 &context,
                 &mut slot,
@@ -974,7 +977,7 @@ async fn run(
                 outcome,
                 sender,
                 &mut cancelled,
-            )
+            ))
             .await
         }
         Err(failure) => {
@@ -1121,8 +1124,8 @@ fn ensure_reuse_not_denied(
     Ok(())
 }
 
-async fn ensure_stream_started<F: std::future::Future<Output = ()> + Unpin>(
-    sender: &mpsc::Sender<Result<JsonValue, ycoding_ai::Error>>,
+async fn ensure_stream_started<F: FusedFuture<Output = ()> + Unpin>(
+    sender: &async_channel::Sender<Result<JsonValue, ycoding_ai::Error>>,
     stream_started: &mut bool,
     cancelled: &mut F,
 ) -> Result<(), ycoding_ai::Error> {
@@ -1139,7 +1142,7 @@ async fn ensure_stream_started<F: std::future::Future<Output = ()> + Unpin>(
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn settle_outcome<F: std::future::Future<Output = ()> + Unpin>(
+async fn settle_outcome<F: FusedFuture<Output = ()> + Unpin>(
     store: &crate::session::store::Service,
     context: &Context,
     slot: &mut Option<Live>,
@@ -1148,7 +1151,7 @@ async fn settle_outcome<F: std::future::Future<Output = ()> + Unpin>(
     system_updates: Vec<String>,
     tools: &[Value],
     outcome: TurnOutcome,
-    sender: &mpsc::Sender<Result<JsonValue, ycoding_ai::Error>>,
+    sender: &async_channel::Sender<Result<JsonValue, ycoding_ai::Error>>,
     cancelled: &mut F,
 ) -> Result<(), ycoding_ai::Error> {
     match outcome {
@@ -1248,7 +1251,7 @@ async fn settle_outcome<F: std::future::Future<Output = ()> + Unpin>(
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn spawn_process<F: std::future::Future<Output = ()> + Unpin>(
+async fn spawn_process<F: FusedFuture<Output = ()> + Unpin>(
     executable: &Path,
     policy: &LeafPolicy,
     context: &Context,
@@ -1256,24 +1259,22 @@ async fn spawn_process<F: std::future::Future<Output = ()> + Unpin>(
     text_only: bool,
     resume_conversation: Option<&str>,
     bridge: Option<(&Relay, &downstream::NameMap)>,
-    cancelled: &mut F,
+    mut cancelled: &mut F,
 ) -> Result<HeadlessProcess, SpawnFailure> {
     if !executable.is_absolute() || !executable.is_file() {
         return Err(SpawnFailure::Startup);
     }
     let args = build_args(slug, text_only, resume_conversation);
     let resources = vec![format!("{} {}", executable.display(), args.join(" ")).into()];
-    tokio::select! {
-        biased;
-        _ = &mut *cancelled => return Err(SpawnFailure::Cancelled),
-        result = policy.assert(context, "shell", resources.clone(), resources.clone(), None) => {
+    futures_util::select_biased! {
+        _ = cancelled => return Err(SpawnFailure::Cancelled),
+        result = policy.assert(context, "shell", resources.clone(), resources.clone(), None).fuse() => {
             result.map_err(|_| SpawnFailure::Permission)?;
         }
     }
-    let reservation = tokio::select! {
-        biased;
-        _ = &mut *cancelled => return Err(SpawnFailure::Cancelled),
-        result = policy.reserve(context, "shell", resources, None) => {
+    let reservation = futures_util::select_biased! {
+        _ = cancelled => return Err(SpawnFailure::Cancelled),
+        result = policy.reserve(context, "shell", resources, None).fuse() => {
             result.map_err(|_| SpawnFailure::Permission)?
         }
     };
@@ -1285,15 +1286,14 @@ async fn spawn_process<F: std::future::Future<Output = ()> + Unpin>(
         .env_clear()
         .envs(environment().filter(|(key, _)| key != "HOME"))
         .env("HOME", &headless_env.home_dir);
-    let (process, stdin, stdout) = tokio::select! {
-        biased;
-        _ = &mut *cancelled => return Err(SpawnFailure::Cancelled),
-        spawned = Process::spawn(&mut command) => spawned.map_err(|_| SpawnFailure::Startup)?,
+    let (process, stdin, stdout) = futures_util::select_biased! {
+        _ = cancelled => return Err(SpawnFailure::Cancelled),
+        spawned = Process::spawn(&mut command).fuse() => spawned.map_err(|_| SpawnFailure::Startup)?,
     };
     Ok(HeadlessProcess {
         process,
-        stdin: Some(stdin),
-        stdout: BufReader::new(LimitedRead::new(stdout)),
+        stdin: Some(PipeWriter::new(stdin)),
+        stdout: BufReader::new(LimitedRead::new(PipeReader::new(stdout))),
         stdout_buf: Vec::new(),
         _reservation: reservation,
         _environment: headless_env,
@@ -1661,14 +1661,14 @@ async fn delete_record(
 }
 
 #[allow(clippy::too_many_arguments, clippy::result_large_err)]
-async fn send_and_pump_turn<F: std::future::Future<Output = ()> + Unpin>(
+async fn send_and_pump_turn<F: FusedFuture<Output = ()> + Unpin>(
     live: &mut Live,
     prompt_text: &str,
     tools: &[Value],
     resumed: bool,
     capacity: i64,
-    sender: &mpsc::Sender<Result<JsonValue, ycoding_ai::Error>>,
-    cancelled: &mut F,
+    sender: &async_channel::Sender<Result<JsonValue, ycoding_ai::Error>>,
+    mut cancelled: &mut F,
 ) -> Result<TurnOutcome, TurnFailure> {
     let fail = |error: ycoding_ai::Error| TurnFailure {
         error,
@@ -1694,13 +1694,12 @@ async fn send_and_pump_turn<F: std::future::Future<Output = ()> + Unpin>(
             "Antigravity headless stdin unavailable",
         ))
     })?;
-    tokio::select! {
-        biased;
-        _ = &mut *cancelled => return Err(fail(ycoding_ai::Error::interrupted())),
+    futures_util::select_biased! {
+        _ = cancelled => return Err(fail(ycoding_ai::Error::interrupted())),
         write = async {
             stdin.write_all(encoded.as_bytes()).await?;
             stdin.flush().await
-        } => {
+        }.fuse() => {
             write.map_err(|_| {
                 fail(ycoding_ai::Error::output(
                     "Antigravity headless stdin write failed",
@@ -1711,7 +1710,10 @@ async fn send_and_pump_turn<F: std::future::Future<Output = ()> + Unpin>(
     live.turn_in_flight = true;
     live.last_context = None;
     live.context_step = None;
-    pump_turn(live, tools, resumed, true, capacity, sender, cancelled).await
+    Box::pin(pump_turn(
+        live, tools, resumed, true, capacity, sender, cancelled,
+    ))
+    .await
 }
 
 async fn next_bridge_proposal(bridge: &mut Option<Bridge>) -> Option<Proposal> {
@@ -1762,14 +1764,14 @@ fn cancel_batch(batch: &mut Vec<(String, Proposal)>, reason: &str) {
 }
 
 #[allow(clippy::too_many_arguments, clippy::result_large_err)]
-async fn pump_turn<F: std::future::Future<Output = ()> + Unpin>(
+async fn pump_turn<F: FusedFuture<Output = ()> + Unpin>(
     live: &mut Live,
     tools: &[Value],
     resumed: bool,
     prompt_delivered: bool,
     capacity: i64,
-    sender: &mpsc::Sender<Result<JsonValue, ycoding_ai::Error>>,
-    cancelled: &mut F,
+    sender: &async_channel::Sender<Result<JsonValue, ycoding_ai::Error>>,
+    mut cancelled: &mut F,
 ) -> Result<TurnOutcome, TurnFailure> {
     let mut emitted_output = false;
     let fail =
@@ -1787,18 +1789,18 @@ async fn pump_turn<F: std::future::Future<Output = ()> + Unpin>(
     let mut noise_lines = 0usize;
     let mut noise_bytes = 0usize;
     let mut batch: Vec<(String, Proposal)> = Vec::new();
-    let mut settle_deadline: Option<tokio::time::Instant> = None;
+    let mut settle_deadline: Option<std::time::Instant> = None;
 
     loop {
         if !batch.is_empty() {
             let deadline = settle_deadline.expect("settle deadline set for non-empty batch");
-            tokio::select! {
-                biased;
-                _ = &mut *cancelled => {
+            let wait = deadline.saturating_duration_since(std::time::Instant::now());
+            futures_util::select_biased! {
+                _ = cancelled => {
                     cancel_batch(&mut batch, "Antigravity headless turn cancelled");
                     return Err(fail(ycoding_ai::Error::interrupted(), emitted_output, false));
                 }
-                proposal = next_bridge_proposal(&mut live.bridge) => {
+                proposal = next_bridge_proposal(&mut live.bridge).fuse() => {
                     let Some(proposal) = proposal else {
                         cancel_batch(&mut batch, "Antigravity headless MCP bridge disconnected");
                         return Err(fail(
@@ -1819,7 +1821,7 @@ async fn pump_turn<F: std::future::Future<Output = ()> + Unpin>(
                                     reasoning_open,
                                 });
                             }
-                            settle_deadline = Some(tokio::time::Instant::now() + PARALLEL_SETTLE_WINDOW);
+                            settle_deadline = Some(std::time::Instant::now() + PARALLEL_SETTLE_WINDOW);
                         }
                         Err(error) => {
                             cancel_batch(&mut batch, "Antigravity headless tool error");
@@ -1827,7 +1829,7 @@ async fn pump_turn<F: std::future::Future<Output = ()> + Unpin>(
                         }
                     }
                 }
-                _ = tokio::time::sleep_until(deadline) => {
+                _ = crate::exec::sleep(wait).fuse() => {
                     return Ok(TurnOutcome::Tools {
                         calls: batch,
                         text_open,
@@ -1838,12 +1840,11 @@ async fn pump_turn<F: std::future::Future<Output = ()> + Unpin>(
             continue;
         }
 
-        let bytes = tokio::select! {
-            biased;
-            _ = &mut *cancelled => {
+        let bytes = futures_util::select_biased! {
+            _ = cancelled => {
                 return Err(fail(ycoding_ai::Error::interrupted(), emitted_output, false));
             }
-            proposal = next_bridge_proposal(&mut live.bridge) => {
+            proposal = next_bridge_proposal(&mut live.bridge).fuse() => {
                 let Some(proposal) = proposal else {
                     return Err(fail(
                         ycoding_ai::Error::output(
@@ -1856,10 +1857,10 @@ async fn pump_turn<F: std::future::Future<Output = ()> + Unpin>(
                 let admitted = admit_proposal(proposal, tools, &live.name_map)
                     .map_err(|error| fail(error, emitted_output, false))?;
                 batch.push(admitted);
-                settle_deadline = Some(tokio::time::Instant::now() + PARALLEL_SETTLE_WINDOW);
+                settle_deadline = Some(std::time::Instant::now() + PARALLEL_SETTLE_WINDOW);
                 continue;
             }
-            result = live.process.stdout.read_until(b'\n', &mut live.process.stdout_buf) => {
+            result = live.process.stdout.read_until(b'\n', &mut live.process.stdout_buf).fuse() => {
                 result.map_err(|_| {
                     fail(
                         ycoding_ai::Error::output("Antigravity headless stdout read failed"),
@@ -2307,23 +2308,22 @@ fn meaningful_text(text: &str) -> bool {
         .any(|character| !character.is_whitespace() && character != '\u{feff}')
 }
 
-async fn emit<F: std::future::Future<Output = ()> + Unpin>(
-    sender: &mpsc::Sender<Result<JsonValue, ycoding_ai::Error>>,
+async fn emit<F: FusedFuture<Output = ()> + Unpin>(
+    sender: &async_channel::Sender<Result<JsonValue, ycoding_ai::Error>>,
     part: Value,
-    cancelled: &mut F,
+    mut cancelled: &mut F,
 ) -> Result<(), ycoding_ai::Error> {
     let value = ycoding_schema::parse_json(&part.to_string())
         .map_err(|_| ycoding_ai::Error::output("Antigravity headless response was invalid"))?;
-    tokio::select! {
-        biased;
-        _ = &mut *cancelled => Err(ycoding_ai::Error::interrupted()),
-        sent = sender.send(Ok(value)) => sent
+    futures_util::select_biased! {
+        _ = cancelled => Err(ycoding_ai::Error::interrupted()),
+        sent = sender.send(Ok(value)).fuse() => sent
             .map_err(|_| ycoding_ai::Error::output("Antigravity headless response stream closed")),
     }
 }
 
-async fn close_blocks<F: std::future::Future<Output = ()> + Unpin>(
-    sender: &mpsc::Sender<Result<JsonValue, ycoding_ai::Error>>,
+async fn close_blocks<F: FusedFuture<Output = ()> + Unpin>(
+    sender: &async_channel::Sender<Result<JsonValue, ycoding_ai::Error>>,
     text_open: &mut bool,
     reasoning_open: &mut bool,
     cancelled: &mut F,
@@ -2344,8 +2344,8 @@ async fn close_blocks<F: std::future::Future<Output = ()> + Unpin>(
     Ok(())
 }
 
-async fn emit_finish<F: std::future::Future<Output = ()> + Unpin>(
-    sender: &mpsc::Sender<Result<JsonValue, ycoding_ai::Error>>,
+async fn emit_finish<F: FusedFuture<Output = ()> + Unpin>(
+    sender: &async_channel::Sender<Result<JsonValue, ycoding_ai::Error>>,
     reason: &str,
     usage: Option<Value>,
     context: Option<(u64, u64)>,
@@ -2534,7 +2534,7 @@ mod tests {
         let Transport::Language(attempt) = &model.route.transport else {
             panic!("expected language transport");
         };
-        let mut rx = attempt
+        let rx = attempt
             .attempt(ProcessInput {
                 model: model.id.clone(),
                 options: None,
@@ -2561,7 +2561,7 @@ mod tests {
         Ok((raw_frames, events))
     }
 
-    #[tokio::test]
+    #[compio::test]
     async fn ndjson_parses_text_thinking_tools_usage_deltas_and_errors() {
         let fixture = TestFixture::new().await;
         let script = fixture.write_script(
@@ -2718,7 +2718,7 @@ done
         }
     }
 
-    #[tokio::test]
+    #[compio::test]
     async fn warm_process_reuses_live_session_across_turns_without_history_replay() {
         let fixture = TestFixture::new().await;
         let script = fixture.write_script(
@@ -2824,7 +2824,7 @@ done
         assert_eq!(stdins[1]["message"]["content"], "second question");
     }
 
-    #[tokio::test]
+    #[compio::test]
     async fn persisted_conversation_resumes_across_restart_and_model_switch() {
         let fixture = TestFixture::new().await;
         let script = fixture.write_script(
@@ -2958,7 +2958,7 @@ done
         );
     }
 
-    #[tokio::test]
+    #[compio::test]
     async fn recall_and_skill_synthetic_user_messages_reuse_live_headless_session() {
         let fixture = TestFixture::new().await;
         let script = fixture.write_script(
@@ -3037,7 +3037,7 @@ done
         );
     }
 
-    #[tokio::test]
+    #[compio::test]
     async fn diverged_history_starts_fresh_headless_session_without_conversation_flag() {
         let fixture = TestFixture::new().await;
         let script = fixture.write_script(
@@ -3113,7 +3113,7 @@ done
         assert!(prompt2.ends_with("Current user request:\ncontinue after compaction"));
     }
 
-    #[tokio::test]
+    #[compio::test]
     async fn failed_conversation_resume_falls_back_once_to_fresh_session() {
         let fixture = TestFixture::new().await;
         let script = fixture.write_script(
@@ -3428,7 +3428,7 @@ done
         }));
     }
 
-    #[tokio::test]
+    #[compio::test]
     async fn mid_execution_failure_does_not_duplicate_prompt_and_clears_tainted_kv_record() {
         let fixture = TestFixture::new().await;
         let script = fixture.write_script(
@@ -3513,7 +3513,7 @@ exit 1
         assert_eq!(stdins.len(), 1, "must not duplicate prompt delivery");
     }
 
-    #[tokio::test]
+    #[compio::test]
     async fn stream_tolerates_non_utf8_and_bounded_noise_but_fails_closed_on_malformed_json() {
         let fixture = TestFixture::new().await;
         let script = fixture.write_script(
@@ -3586,17 +3586,16 @@ exit 1
         bad_run.cancel().await;
     }
 
-    #[tokio::test]
+    #[compio::test]
     async fn emit_unblocks_immediately_when_cancelled_on_stalled_receiver() {
-        let (tx, _rx) = mpsc::channel(1);
+        let (tx, _rx) = async_channel::bounded(1);
         tx.send(Ok(ycoding_schema::parse_json("{}").unwrap()))
             .await
             .unwrap();
         let cancellation = Cancellation::default();
-        let cancelled = cancellation.cancelled();
-        tokio::pin!(cancelled);
+        let mut cancelled = std::pin::pin!(cancellation.cancelled().fuse());
         cancellation.cancel();
-        let result = tokio::time::timeout(
+        let result = crate::exec::timeout(
             Duration::from_secs(1),
             emit(
                 &tx,
@@ -3609,7 +3608,7 @@ exit 1
         assert_eq!(result.unwrap_err().reason, Reason::Interrupted);
     }
 
-    #[tokio::test]
+    #[compio::test]
     async fn warm_reuse_rechecks_shell_deny_before_delivering_followup() {
         use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -3781,7 +3780,7 @@ done
         }
     }
 
-    #[tokio::test]
+    #[compio::test]
     async fn headless_bridges_ycoding_mcp_tools_with_parallel_calls_and_warm_reuse() {
         let fixture = TestFixture::new().await;
         let mcp_config_dump = fixture.dir.join("captured_mcp_config.json");

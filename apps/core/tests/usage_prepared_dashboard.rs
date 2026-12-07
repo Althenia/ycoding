@@ -242,7 +242,7 @@ fn an_independent_presentation_producer_runs_while_another_waits() {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn cold_dashboard_read_does_not_start_any_producer() {
     let store = Store::disposable(
         Options::core(),
@@ -279,7 +279,7 @@ async fn cold_dashboard_read_does_not_start_any_producer() {
     assert_eq!(pricing_calls.load(std::sync::atomic::Ordering::SeqCst), 0);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn reads_never_wait_on_preparation_or_quota_and_reports_equal_the_accounting_oracle() {
     let store = Store::disposable(
         Options::core(),
@@ -343,7 +343,7 @@ async fn reads_never_wait_on_preparation_or_quota_and_reports_equal_the_accounti
     service.shutdown().await.unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn failures_are_data_and_refresh_never_repairs_or_retires_prepared_results() {
     let store = Store::disposable(
         Options::core(),
@@ -395,7 +395,7 @@ async fn failures_are_data_and_refresh_never_repairs_or_retires_prepared_results
     service.shutdown().await.unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn warm_dashboard_reads_have_a_representative_bounded_cost() {
     let store = Store::disposable(
         Options::core(),

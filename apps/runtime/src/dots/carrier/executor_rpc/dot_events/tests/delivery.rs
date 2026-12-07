@@ -123,12 +123,12 @@ where
     F: FnMut() -> Fut,
     Fut: Future<Output = bool>,
 {
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
-    while tokio::time::Instant::now() < deadline {
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    while std::time::Instant::now() < deadline {
         if check().await {
             return;
         }
-        tokio::time::sleep(Duration::from_millis(10)).await;
+        ycoding_core::exec::sleep(Duration::from_millis(10)).await;
     }
     panic!("timed out waiting for {description}");
 }
@@ -171,7 +171,7 @@ macro_rules! fixture {
     };
 }
 
-#[tokio::test]
+#[compio::test]
 async fn ordinary_thread_route_tracks_transport_send_host_receipt_and_wake_separately() {
     fixture!(sessions, messenger, router, _host, _feed, "ses_ordinary");
     let ctx = StdioContext {
@@ -242,7 +242,7 @@ async fn ordinary_thread_route_tracks_transport_send_host_receipt_and_wake_separ
     router.shutdown().await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn mcp_frames_are_transport_sends_only_and_never_host_receipt_or_wake() {
     fixture!(sessions, messenger, router, _host, _feed, "ses_mcp");
     let connection = Connection::new("sess-1:proc-ephemeral", Some("thr_sub_ephemeral"));
@@ -343,7 +343,7 @@ async fn mcp_frames_are_transport_sends_only_and_never_host_receipt_or_wake() {
     router.shutdown().await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn require_wake_reports_an_actionable_capability_error_when_the_route_cannot_wake() {
     fixture!(_sessions, _messenger, router, _host, _feed, "ses_require");
     let connection = Connection::new("sess-1:proc-require", Some("thr_sub_ephemeral"));
@@ -381,7 +381,7 @@ async fn require_wake_reports_an_actionable_capability_error_when_the_route_cann
     router.shutdown().await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn receiver_must_belong_to_the_authenticated_connection_thread() {
     fixture!(_sessions, _messenger, router, _host, _feed, "ses_receiver");
     let connection = Connection::new("sess-1:proc-sub", Some("thr_sub_ephemeral"));
@@ -444,7 +444,7 @@ async fn receiver_must_belong_to_the_authenticated_connection_thread() {
     router.shutdown().await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn closed_connection_retires_its_subscription_and_resubscribe_is_idempotent() {
     fixture!(sessions, _messenger, router, _host, _feed, "ses_reconnect");
     let first = Connection::new("sess-1:proc-first", Some("thr_sub_ephemeral"));
@@ -513,7 +513,7 @@ async fn closed_connection_retires_its_subscription_and_resubscribe_is_idempoten
         async move { frames.lock().unwrap().len() == 1 }
     })
     .await;
-    tokio::time::sleep(Duration::from_millis(60)).await;
+    ycoding_core::exec::sleep(Duration::from_millis(60)).await;
     assert_eq!(
         second.frames(),
         1,
@@ -528,7 +528,7 @@ async fn closed_connection_retires_its_subscription_and_resubscribe_is_idempoten
     router.shutdown().await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn connection_bound_subscription_is_private_to_its_connection() {
     fixture!(_sessions, _messenger, router, _host, _feed, "ses_private");
     let owner = Connection::new("sess-1:proc-owner", Some("thr_sub_owner"));
@@ -577,7 +577,7 @@ async fn connection_bound_subscription_is_private_to_its_connection() {
     router.shutdown().await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn repeated_thread_subscription_sends_each_event_once() {
     fixture!(sessions, messenger, router, _host, _feed, "ses_once");
     let ctx = StdioContext {
@@ -611,12 +611,12 @@ async fn repeated_thread_subscription_sends_each_event_once() {
     );
     complete(&sessions, "evt_once", "ses_once").await;
     wait_for_sent(&messenger, 1).await;
-    tokio::time::sleep(Duration::from_millis(60)).await;
+    ycoding_core::exec::sleep(Duration::from_millis(60)).await;
     assert_eq!(messenger.attempts().len(), 1);
     router.shutdown().await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn disconnected_mcp_connection_resyncs_pending_decisions_on_reconnect_without_leaking_to_closed_peer()
  {
     fixture!(sessions, _messenger, router, _host, _feed, "ses_resync");
@@ -674,7 +674,7 @@ async fn disconnected_mcp_connection_resyncs_pending_decisions_on_reconnect_with
         is_question_form: false,
     });
     complete(&sessions, "evt_resync_during_drop", "ses_resync").await;
-    tokio::time::sleep(Duration::from_millis(60)).await;
+    ycoding_core::exec::sleep(Duration::from_millis(60)).await;
     assert_eq!(
         first.frames(),
         1,
@@ -747,11 +747,11 @@ async fn disconnected_mcp_connection_resyncs_pending_decisions_on_reconnect_with
     router.shutdown().await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn durable_coordinator_socket_disconnect_reconnects_and_delivers_with_stable_idempotency_key()
 {
+    use compio_ws::tungstenite::Message as WsMessage;
     use std::sync::atomic::AtomicUsize;
-    use tokio_tungstenite::tungstenite::Message as WsMessage;
     use ycoding_core::dots::access::{
         ComputerAttach, ComputerDetach, ComputerRemove, ComputerStatus, Transport, TransportStatus,
     };
@@ -804,9 +804,9 @@ async fn durable_coordinator_socket_disconnect_reconnects_and_delivers_with_stab
 
     struct ReconnectingSocket {
         generation: usize,
-        incoming: mpsc::UnboundedReceiver<Option<WsMessage>>,
-        replies: mpsc::UnboundedSender<Option<WsMessage>>,
-        connected: Arc<Notify>,
+        incoming: async_channel::Receiver<Option<WsMessage>>,
+        replies: async_channel::Sender<Option<WsMessage>>,
+        connected: async_channel::Sender<()>,
         ws_requests: Arc<Mutex<Vec<(usize, String, JsonValue)>>>,
         initialized: bool,
     }
@@ -900,7 +900,7 @@ async fn durable_coordinator_socket_disconnect_reconnects_and_delivers_with_stab
             };
             let _ = self
                 .replies
-                .send(Some(WsMessage::Text(stringify_json(&reply).into())));
+                .try_send(Some(WsMessage::Text(stringify_json(&reply).into())));
             Ok(())
         }
 
@@ -915,11 +915,11 @@ async fn durable_coordinator_socket_disconnect_reconnects_and_delivers_with_stab
         ) -> conversation::SocketFuture<'_, Option<Result<WsMessage, conversation::SocketError>>>
         {
             if std::mem::take(&mut self.initialized) {
-                self.connected.notify_one();
+                let _ = self.connected.try_send(());
             }
             Box::pin(async {
                 match self.incoming.recv().await {
-                    Some(Some(message)) => Some(Ok(message)),
+                    Ok(Some(message)) => Some(Ok(message)),
                     _ => None,
                 }
             })
@@ -938,21 +938,21 @@ async fn durable_coordinator_socket_disconnect_reconnects_and_delivers_with_stab
         .attach_transport(Arc::new(NoopTransport))
         .unwrap();
 
-    let connected = Arc::new(Notify::new());
+    let (connected_tx, connected_rx) = async_channel::unbounded::<()>();
     let ws_requests = Arc::new(Mutex::new(Vec::<(usize, String, JsonValue)>::new()));
     let generation = Arc::new(AtomicUsize::new(0));
     let drop_handles = Arc::new(Mutex::new(
-        Vec::<mpsc::UnboundedSender<Option<WsMessage>>>::new(),
+        Vec::<async_channel::Sender<Option<WsMessage>>>::new(),
     ));
 
     let connect: conversation::Connect = {
-        let connected = connected.clone();
+        let connected = connected_tx.clone();
         let ws_requests = ws_requests.clone();
         let generation = generation.clone();
         let drop_handles = drop_handles.clone();
         Arc::new(move |_| {
             let gen_id = generation.fetch_add(1, Ordering::AcqRel) + 1;
-            let (tx, rx) = mpsc::unbounded_channel();
+            let (tx, rx) = async_channel::unbounded();
             drop_handles.lock().unwrap().push(tx.clone());
             let socket = ReconnectingSocket {
                 generation: gen_id,
@@ -966,7 +966,7 @@ async fn durable_coordinator_socket_disconnect_reconnects_and_delivers_with_stab
         })
     };
 
-    let rest: conversation::RestDriver = Arc::new(|_, request| {
+    let rest: conversation::RestDriver = Arc::new(|client, request| {
         Box::pin(async move {
             let (status, body) = match (request.method().as_str(), request.url().path()) {
                 ("GET", "/backend-api/tbo") => (
@@ -985,11 +985,7 @@ async fn durable_coordinator_socket_disconnect_reconnects_and_delivers_with_stab
                 }
                 (method, path) => panic!("unexpected REST request {method} {path}"),
             };
-            Ok(axum::http::Response::builder()
-                .status(status)
-                .body(body.to_owned())
-                .unwrap()
-                .into())
+            synthetic_rest_response(client, status, body).await
         })
     });
 
@@ -1001,8 +997,9 @@ async fn durable_coordinator_socket_disconnect_reconnects_and_delivers_with_stab
         watch::channel(None).1,
     )
     .unwrap();
-    tokio::time::timeout(Duration::from_secs(5), connected.notified())
+    ycoding_core::exec::timeout(Duration::from_secs(5), connected_rx.recv())
         .await
+        .unwrap()
         .unwrap();
 
     let router = DotEventRouter::with_messenger_and_retries(
@@ -1044,13 +1041,14 @@ async fn durable_coordinator_socket_disconnect_reconnects_and_delivers_with_stab
     assert_eq!(text(get(&subscribed, "deliveryMode")), Some("dot_thread"));
 
     let first_socket = drop_handles.lock().unwrap()[0].clone();
-    let _ = first_socket.send(None);
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    let _ = first_socket.try_send(None);
+    ycoding_core::exec::sleep(Duration::from_millis(50)).await;
 
     complete(&sessions, "evt_ws_during_drop", "ses_ws_reconnect").await;
 
-    tokio::time::timeout(Duration::from_secs(5), connected.notified())
+    ycoding_core::exec::timeout(Duration::from_secs(5), connected_rx.recv())
         .await
+        .unwrap()
         .unwrap();
     wait_for("coordinator wake delivered after WS reconnect", || {
         let router = router.clone();

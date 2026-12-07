@@ -27,7 +27,7 @@ fn request(id: &str, text: &str, kind: &str, delivery: &str, event: &str) -> Req
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn first_admission_wins_changed_text_and_delivery_without_another_event() {
     let store = support::store();
     let service = Service::new(store.client());
@@ -61,7 +61,7 @@ async fn first_admission_wins_changed_text_and_delivery_without_another_event() 
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn rejects_cross_session_and_cross_kind_reuse_atomically() {
     let store = support::store();
     let service = Service::new(store.client());
@@ -92,7 +92,7 @@ async fn rejects_cross_session_and_cross_kind_reuse_atomically() {
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn promoted_retry_reconstructs_original_admission_not_the_visible_message() {
     let store = support::store();
     let service = Service::new(store.client());
@@ -136,7 +136,7 @@ async fn promoted_retry_reconstructs_original_admission_not_the_visible_message(
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn copied_visible_history_without_admission_is_not_retryable() {
     let store = support::store();
     store
@@ -184,7 +184,7 @@ async fn copied_visible_history_without_admission_is_not_retryable() {
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn queue_waits_for_idle_boundary_and_steers_promote_in_admission_order() {
     let store = support::store();
     let service = Service::new(store.client());
@@ -296,11 +296,11 @@ async fn queue_waits_for_idle_boundary_and_steers_promote_in_admission_order() {
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn concurrent_admissions_and_promotions_commit_one_identity_once() {
     let store = support::store();
     let service = Service::new(store.client());
-    let (first, second) = tokio::join!(
+    let (first, second) = futures_util::join!(
         service.admit(request("msg_first", "first", "user", "steer", "evt_first")),
         service.admit(request(
             "msg_first",
@@ -312,7 +312,7 @@ async fn concurrent_admissions_and_promotions_commit_one_identity_once() {
     );
     assert_eq!(first.unwrap(), second.unwrap());
     let id = session::Id::new("ses_one").unwrap();
-    let (first, second) = tokio::join!(
+    let (first, second) = futures_util::join!(
         service.promote_steers(&id, 20),
         service.promote_steers(&id, 20)
     );
@@ -344,7 +344,7 @@ async fn concurrent_admissions_and_promotions_commit_one_identity_once() {
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn compaction_beyond_a_scan_page_blocks_every_promotion_without_consuming_inputs() {
     let store = support::store();
     let service = Service::new(store.client());
@@ -402,7 +402,7 @@ async fn compaction_beyond_a_scan_page_blocks_every_promotion_without_consuming_
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn pending_reads_reject_invalid_message_data_and_missing_delivery() {
     for (data, delivery) in [
         (JsonValue::Null, Some("steer".into())),

@@ -142,7 +142,7 @@ fn input(session: &str, message: &str, kind: &str) -> Request {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn any_member_switches_the_root_family_marker_and_every_descendant_reads_it() {
     let store = family();
     let service = Service::new(store.client());
@@ -183,7 +183,7 @@ async fn any_member_switches_the_root_family_marker_and_every_descendant_reads_i
     assert!(!has(stored(&store, "ses_one").as_ref().unwrap(), "defer"));
 }
 
-#[tokio::test]
+#[compio::test]
 async fn waking_preserves_modes_and_goal_and_never_restores_legacy_delegation() {
     let store = family();
     put_autonomy(
@@ -223,7 +223,7 @@ async fn waking_preserves_modes_and_goal_and_never_restores_legacy_delegation() 
     assert!(!effective.can_auto_guardrail());
 }
 
-#[tokio::test]
+#[compio::test]
 async fn defer_holds_keep_awake_for_the_root_until_disabled_and_restores_holds_on_restart() {
     let store = family();
     let awake = keep_awake();
@@ -254,7 +254,7 @@ async fn defer_holds_keep_awake_for_the_root_until_disabled_and_restores_holds_o
     restarted.close().await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn an_archived_deferred_root_restores_its_hold_on_restart() {
     let store = support::store();
     put_autonomy(
@@ -281,7 +281,7 @@ async fn an_archived_deferred_root_restores_its_hold_on_restart() {
     awake.close().await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn every_family_member_observes_each_transition_once() {
     let store = family();
     let service = Service::new(store.client());
@@ -311,7 +311,7 @@ async fn every_family_member_observes_each_transition_once() {
     assert!(observations(&store, "ses_two").is_empty());
 }
 
-#[tokio::test]
+#[compio::test]
 async fn fresh_user_input_and_other_origins_preserve_family_defer() {
     let store = family();
     let awake = keep_awake();
@@ -360,7 +360,7 @@ async fn fresh_user_input_and_other_origins_preserve_family_defer() {
     awake.close().await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn retried_and_fresh_prompts_preserve_defer() {
     let store = family();
     let service = Service::new(store.client());
@@ -469,7 +469,7 @@ fn child_stores_no_marker(store: &Store) {
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn child_mutation_results_report_the_inherited_marker_without_storing_it() {
     let store = family();
     let service = Service::new(store.client());
@@ -514,7 +514,7 @@ async fn child_mutation_results_report_the_inherited_marker_without_storing_it()
     assert!(service.get(&child).unwrap().is_deferred());
 }
 
-#[tokio::test]
+#[compio::test]
 async fn conditional_child_mutations_report_the_inherited_marker_when_applied_or_stale() {
     let store = family();
     let service = Service::new(store.client());
@@ -570,7 +570,7 @@ async fn conditional_child_mutations_report_the_inherited_marker_when_applied_or
     child_stores_no_marker(&store);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn child_mutation_results_stay_awake_in_an_awake_family() {
     let store = family();
     let service = Service::new(store.client());

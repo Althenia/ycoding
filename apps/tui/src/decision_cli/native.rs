@@ -1,6 +1,6 @@
 use super::{Result, error};
 use crate::wire::{decode, encode};
-use futures_util::future::BoxFuture;
+use futures_util::future::LocalBoxFuture;
 use serde_json::{Value, json};
 use std::{collections::VecDeque, io, task::Poll};
 use ycoding_client::{Client, Error, Scope, Subscription};
@@ -180,7 +180,7 @@ pub(super) fn terminal(kind: &str) -> bool {
 }
 
 pub(super) type Read = (String, Result<Option<Value>>, Subscription);
-type Pending = (String, BoxFuture<'static, Read>);
+type Pending = (String, LocalBoxFuture<'static, Read>);
 #[derive(Default)]
 pub(super) struct Readers(VecDeque<Pending>);
 

@@ -919,7 +919,7 @@ pub(crate) async fn write(
             }
             let force = write == Write::ForceDeleteCopy;
             let request = json!({"params":{"projectID":project},"query":{"location":query},"payload":{"directory":directory,"force":force}});
-            let result = tokio::time::timeout(
+            let result = compio::time::timeout(
                 wire::READ_TIMEOUT,
                 client.call(
                     "projectCopy.remove",

@@ -25,7 +25,7 @@ async fn child(sessions: &Service, id: &str, parent: &str) {
         .unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn remove_deletes_the_session_with_every_descendant_and_nothing_else() {
     let store = support::store();
     let sessions = Service::new(store.client());
@@ -47,7 +47,7 @@ async fn remove_deletes_the_session_with_every_descendant_and_nothing_else() {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn remove_of_an_unknown_session_changes_nothing() {
     let store = support::store();
     let sessions = Service::new(store.client());
@@ -63,7 +63,7 @@ async fn remove_of_an_unknown_session_changes_nothing() {
     assert!(sessions.get(&id("ses_two")).unwrap().is_some());
 }
 
-#[tokio::test]
+#[compio::test]
 async fn remove_of_a_leaf_keeps_its_parent() {
     let store = support::store();
     let sessions = Service::new(store.client());

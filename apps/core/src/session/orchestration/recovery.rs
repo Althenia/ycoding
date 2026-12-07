@@ -66,7 +66,7 @@ impl Service {
     {
         let client = self.sessions.client.clone();
         let rows =
-            tokio::task::spawn_blocking(move || -> Result<Vec<Task>, ycoding_store::Error> {
+            crate::exec::spawn_blocking(move || -> Result<Vec<Task>, ycoding_store::Error> {
                 let mut rows = client
                     .snapshot()?
                     .scan::<TaskTable>(Bound::Unbounded, Bound::Unbounded, usize::MAX)?
@@ -563,7 +563,7 @@ impl Service {
     pub async fn recover(&self) -> Result<usize, Error> {
         let client = self.sessions.client.clone();
         let rows =
-            tokio::task::spawn_blocking(move || -> Result<Vec<Task>, ycoding_store::Error> {
+            crate::exec::spawn_blocking(move || -> Result<Vec<Task>, ycoding_store::Error> {
                 let mut rows = client.snapshot()?.scan::<TaskTable>(
                     Bound::Unbounded,
                     Bound::Unbounded,
@@ -893,7 +893,7 @@ mod tests {
         child
     }
 
-    #[tokio::test]
+    #[compio::test]
     async fn recover_restart_and_reconcile_stale_reuse_supplied_process_snapshot() {
         let store = crate::test_support::store();
         let sessions = store::Service::new(store.client());

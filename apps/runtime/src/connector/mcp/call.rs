@@ -188,18 +188,20 @@ async fn execute_direct(
         } else {
             "local-direct-mcp"
         };
-        return tokio::select! {
-            result = directory_with(
-                environment,
-                connection_id.into(),
-                home,
-                request_id,
-                Arc::new(std::sync::atomic::AtomicBool::new(false)),
-                external,
-                true,
-                get(arguments, "input"),
-            ) => result,
-            _ = cancellation.cancelled() => Err(Problem::Unknown),
+        let work = std::pin::pin!(directory_with(
+            environment,
+            connection_id.into(),
+            home,
+            request_id,
+            Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            external,
+            true,
+            get(arguments, "input"),
+        ));
+        let cancel = std::pin::pin!(cancellation.cancelled());
+        return match futures_util::future::select(work, cancel).await {
+            futures_util::future::Either::Left((result, _)) => result,
+            futures_util::future::Either::Right(_) => Err(Problem::Unknown),
         };
     }
     let descriptor = spec
@@ -246,7 +248,7 @@ async fn execute_direct(
         payload,
     };
     let mutation = spec.tool.mutation;
-    let mut task = tokio::spawn(async move {
+    let mut task = ycoding_core::exec::spawn(async move {
         let settled = match external {
             Some(external) => {
                 dispatcher
@@ -266,13 +268,34 @@ async fn execute_direct(
         };
         settled.map(|settled| (settled, environment))
     });
-    let (settled, environment) = tokio::select! {
-        result = &mut task => result
-            .map_err(|_| if mutation { Problem::Unknown } else { Problem::Engine("internal_error", "The local read ended without a result".into()) })?
-            .ok_or_else(|| Problem::Engine("unknown_operation", "The operation is not available on this machine".into()))?,
-        _ = cancellation.cancelled() => {
-            task.abort();
-            return Err(if mutation { Problem::Unknown } else { Problem::Cancelled });
+    let (settled, environment) = {
+        let cancel = std::pin::pin!(cancellation.cancelled());
+        match futures_util::future::select(&mut task, cancel).await {
+            futures_util::future::Either::Left((result, _)) => result
+                .map_err(|_| {
+                    if mutation {
+                        Problem::Unknown
+                    } else {
+                        Problem::Engine(
+                            "internal_error",
+                            "The local read ended without a result".into(),
+                        )
+                    }
+                })?
+                .ok_or_else(|| {
+                    Problem::Engine(
+                        "unknown_operation",
+                        "The operation is not available on this machine".into(),
+                    )
+                })?,
+            futures_util::future::Either::Right(_) => {
+                task.abort();
+                return Err(if mutation {
+                    Problem::Unknown
+                } else {
+                    Problem::Cancelled
+                });
+            }
         }
     };
     let result = settled_value(settled)?;
@@ -550,21 +573,31 @@ async fn dispatch(
     let environment = cx.environment.clone();
     let connection = cx.connection_id.clone();
     let peer = cx.peer.clone();
-    let task = tokio::spawn(async move {
+    let task = ycoding_core::exec::spawn(async move {
         dispatcher
             .dispatch_mcp(environment, connection, &peer, request, access)
             .await
     });
-    struct ReadAbort(Option<tokio::task::AbortHandle>);
-    impl Drop for ReadAbort {
+    struct Guard {
+        task: Option<ycoding_core::exec::TaskHandle<Option<Settled>>>,
+        mutation: bool,
+    }
+    impl Drop for Guard {
         fn drop(&mut self) {
-            if let Some(task) = &self.0 {
-                task.abort();
+            if let Some(task) = self.task.take()
+                && self.mutation
+            {
+                task.detach();
             }
         }
     }
-    let _read = ReadAbort((!spec.tool.mutation).then(|| task.abort_handle()));
-    match task.await {
+    let mut guard = Guard {
+        task: Some(task),
+        mutation: spec.tool.mutation,
+    };
+    let outcome = guard.task.as_mut().unwrap().await;
+    guard.task = None;
+    match outcome {
         Ok(Some(settled)) => Ok(settled),
         Ok(None) => Err(Problem::Engine(
             "unknown_operation",

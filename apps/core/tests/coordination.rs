@@ -123,7 +123,7 @@ fn update(revision: i64) -> c::UpdateInput {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn defaults_replacement_cas_and_restart_are_observable_without_rewriting_rows() {
     let (store, service, feed) = fixture();
     let group = service
@@ -196,7 +196,7 @@ async fn defaults_replacement_cas_and_restart_are_observable_without_rewriting_r
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn subagent_launches_are_blocked_only_while_their_project_is_inactive() {
     let (_store, service, _feed) = fixture();
     let group = service
@@ -224,7 +224,7 @@ async fn subagent_launches_are_blocked_only_while_their_project_is_inactive() {
     );
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn pausing_by_session_requires_the_master_and_persists_without_a_run() {
     let (store, service, feed) = fixture();
     let group = service
@@ -252,13 +252,13 @@ async fn pausing_by_session_requires_the_master_and_persists_without_a_run() {
     assert_eq!(active.paused_reason, None);
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn competing_updates_append_one_changed_event_and_feed_only_after_commit() {
     let (store, service, feed) = fixture();
     let group = service.create(input("ses_master", &[])).await.unwrap();
     let watermark = feed.watermark();
-    let start = tokio::sync::Barrier::new(2);
-    let (a, b) = tokio::join!(
+    let start = async_lock::Barrier::new(2);
+    let (a, b) = futures_util::join!(
         async {
             start.wait().await;
             service.update(&group.id, update(0)).await
@@ -294,7 +294,7 @@ async fn competing_updates_append_one_changed_event_and_feed_only_after_commit()
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn ownership_is_exact_and_release_revokes_supervisor_not_executor_inheritance() {
     let (store, service, _) = fixture();
     let group = service
@@ -383,7 +383,7 @@ async fn ownership_is_exact_and_release_revokes_supervisor_not_executor_inherita
         .unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn archived_retention_is_not_new_admission_and_foreign_directory_projects_are_allowed() {
     let (store, service, _) = fixture();
     store
@@ -471,7 +471,7 @@ fn role_instruction_revocation_is_explicit() {
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn coordination_instruction_release_text_matches_every_role_and_revocation() {
     use ycoding_core::instructions::Observation;
     let digest = |text: &LosslessString| {
@@ -812,7 +812,7 @@ fn member_event(store: &Store, id: &str, kind: &str, created: i64) -> tables::Ev
         .wait()
         .unwrap()
 }
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn runtime_projects_controls_revokes_owner_authority_and_replays_without_waking() {
     use coordination::runtime::{InspectInput, Options, ReleaseInput, Runtime};
     use std::sync::{
@@ -1035,7 +1035,7 @@ fn coordinators_delegate_all_project_work_without_direct_master_defaults() {
 
 mod prompt_support;
 
-#[tokio::test]
+#[compio::test]
 async fn master_effective_prompt_routes_delegation_through_recorded_owners() {
     let world = prompt_support::world().await;
     let text = prompt_support::effective_prompt(&world, "ses_master", "god").await;
@@ -1048,7 +1048,7 @@ async fn master_effective_prompt_routes_delegation_through_recorded_owners() {
     println!("<<<master>>>\n{text}\n<<<end:master>>>");
 }
 
-#[tokio::test]
+#[compio::test]
 async fn supervisor_effective_prompt_routes_delegation_to_owned_members() {
     let world = prompt_support::world().await;
     let text = prompt_support::effective_prompt(&world, "ses_supervisor", "zeus").await;

@@ -68,7 +68,7 @@ fn admission(
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn coordination_admission_stamps_once_and_reconciles_pinned_provenance() {
     let (_store, sessions, _projects, group) = fixture().await;
     let input = request("msg_coordination_first");
@@ -116,7 +116,7 @@ async fn coordination_admission_stamps_once_and_reconciles_pinned_provenance() {
     assert_eq!(retry.pending.admitted_seq, first.pending.admitted_seq);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn coordination_admission_rechecks_message_master_and_current_membership_in_writer() {
     let (_store, sessions, projects, group) = fixture().await;
     let input = request("msg_coordination_rejected");

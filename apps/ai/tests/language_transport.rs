@@ -2,7 +2,6 @@ use std::{
     sync::{Arc, Mutex},
     time::Duration,
 };
-use tokio::sync::mpsc;
 use ycoding_ai::{
     Error,
     llm::{self, Event, Request},
@@ -31,14 +30,14 @@ impl LanguageAttempt for Language {
 }
 
 fn fixture() -> (
-    mpsc::Sender<Result<JsonValue, Error>>,
+    async_channel::Sender<Result<JsonValue, Error>>,
     Arc<Language>,
     Request,
 ) {
-    let (send, parts) = mpsc::channel(2);
+    let (send, parts) = async_channel::bounded(4);
     let language = Arc::new(Language {
         input: Mutex::new(Vec::new()),
-        parts: Mutex::new(Some(parts)),
+        parts: Mutex::new(Some(LanguageParts::from(parts))),
     });
     let mut route = Route::openai_chat();
     route.transport = Transport::Language(language.clone());
@@ -58,7 +57,7 @@ fn part(text: &str) -> Result<JsonValue, Error> {
     Ok(parse_json(text).unwrap())
 }
 
-#[tokio::test]
+#[compio::test]
 async fn language_transport_delivers_parts_before_the_producer_finishes() {
     let (send, language, request) = fixture();
     send.send(part(
@@ -70,7 +69,7 @@ async fn language_transport_delivers_parts_before_the_producer_finishes() {
         .stream(&request)
         .await
         .unwrap();
-    let text = tokio::time::timeout(Duration::from_secs(5), async {
+    let text = compio::time::timeout(Duration::from_secs(5), async {
         loop {
             match stream.next().await.unwrap() {
                 Some(Event::TextDelta(delta)) => break delta.text,
@@ -115,7 +114,7 @@ async fn language_transport_delivers_parts_before_the_producer_finishes() {
     assert_eq!(finished, 1);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn dropping_the_language_stream_closes_its_owned_receiver() {
     let (send, _, request) = fixture();
     let stream = Executor::new(Executor::http_client().unwrap())
@@ -124,12 +123,12 @@ async fn dropping_the_language_stream_closes_its_owned_receiver() {
         .unwrap();
     assert!(!send.is_closed());
     drop(stream);
-    tokio::time::timeout(Duration::from_secs(5), send.closed())
+    compio::time::timeout(Duration::from_secs(5), send.closed())
         .await
         .unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn language_startup_failure_does_not_create_a_successful_stream() {
     let (_, language, request) = fixture();
     language.parts.lock().unwrap().take();
@@ -143,7 +142,7 @@ async fn language_startup_failure_does_not_create_a_successful_stream() {
     assert_eq!(language.input.lock().unwrap().len(), 1);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn language_failure_after_visible_output_remains_an_error() {
     let (send, _, request) = fixture();
     send.send(part(

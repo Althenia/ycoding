@@ -24,7 +24,7 @@ mod support;
 use support::{Fixture, Options, Reply, field, local_with_settings, text};
 
 async fn within<T>(future: impl std::future::Future<Output = T>) -> T {
-    tokio::time::timeout(Duration::from_secs(30), future)
+    ycoding_core::exec::timeout(Duration::from_secs(30), future)
         .await
         .expect("goal request settles")
 }
@@ -87,7 +87,7 @@ fn message(f: &Fixture, index: usize) -> String {
     text(&field(messages.last().unwrap(), "content"))
 }
 
-#[tokio::test]
+#[compio::test]
 async fn goal_steers_read_the_current_session_answer_policy() {
     within(async {
         let f = Fixture::new(Options {
@@ -109,7 +109,7 @@ async fn goal_steers_read_the_current_session_answer_policy() {
     .await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn synthesis_and_start_steer_match_ts_messages_and_leave_the_user_owned_state_unchanged() {
     within(async {
         let f = Fixture::new(Options { goal: true, user: Some("The project uses SQLite.".into()), ..Options::default() }).await;
@@ -136,7 +136,7 @@ async fn synthesis_and_start_steer_match_ts_messages_and_leave_the_user_owned_st
     }).await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn synthesis_errors_and_cancellation_never_fall_back_to_the_raw_goal() {
     within(async {
         let f = Fixture::new(Options {
@@ -165,7 +165,7 @@ async fn synthesis_errors_and_cancellation_never_fall_back_to_the_raw_goal() {
         }
         let cancellation = Cancellation::default();
         let gate = f.provider.hold();
-        let (outcome, ()) = tokio::join!(
+        let (outcome, ()) = futures_util::join!(
             service.synthesize(&session, "Interrupted request", &cancellation),
             async {
                 f.provider.started().await;
@@ -174,7 +174,7 @@ async fn synthesis_errors_and_cancellation_never_fall_back_to_the_raw_goal() {
         );
         assert_eq!(outcome, Err(goal::Error::Interrupted));
         f.provider.closed(1).await;
-        gate.notify_one();
+        gate.wake();
         assert_eq!(f.autonomy.snapshot(&f.id).unwrap(), before);
         assert_eq!(f.ledger().len(), 5);
         assert_eq!(
@@ -187,7 +187,7 @@ async fn synthesis_errors_and_cancellation_never_fall_back_to_the_raw_goal() {
     .await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn contextual_goal_steer_uses_the_configured_system_and_records_accounting_without_mutating_history_or_goal()
  {
     within(async {
@@ -226,7 +226,7 @@ async fn contextual_goal_steer_uses_the_configured_system_and_records_accounting
     }).await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn missing_empty_unsettled_and_failed_provider_outputs_return_none_and_still_record_attempts()
 {
     within(async {
@@ -271,7 +271,7 @@ async fn missing_empty_unsettled_and_failed_provider_outputs_return_none_and_sti
     .await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn goal_accepts_a_settled_length_finish_while_prediction_and_prompt_keep_their_stop_requirement()
  {
     within(async {
@@ -308,7 +308,7 @@ async fn goal_accepts_a_settled_length_finish_while_prediction_and_prompt_keep_t
     .await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn model_precedence_is_agent_then_role_then_session_then_catalog_default_without_resolution_fallback()
  {
     within(async {
@@ -408,7 +408,7 @@ async fn model_precedence_is_agent_then_role_then_session_then_catalog_default_w
     .await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn session_location_unknown_session_missing_environment_and_missing_goal_agent_never_request_a_provider()
  {
     within(async {
@@ -456,7 +456,7 @@ async fn session_location_unknown_session_missing_environment_and_missing_goal_a
     .await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn history_and_latest_response_are_bounded_like_ts_and_none_uses_the_latest_assistant() {
     within(async {
         let f = Fixture::new(Options {

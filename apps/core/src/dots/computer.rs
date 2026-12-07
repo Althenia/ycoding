@@ -6,13 +6,13 @@ use super::{
     native,
 };
 use ring::digest;
+use see::sync as watch;
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::PathBuf,
     sync::{Arc, Mutex, MutexGuard},
     time::Duration,
 };
-use tokio::sync::watch;
 use ycoding_schema::{JsonObject, JsonValue, LosslessString, parse_json};
 
 pub const BASE_URL: &str = "https://chatgpt.com/backend-api";
@@ -91,41 +91,50 @@ pub fn dispatch(request: Request) -> native::NativeFuture<'static, Response> {
         if !request.query.is_empty() {
             url.query_pairs_mut().extend_pairs(request.query.iter());
         }
-        let client = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .timeout(request.timeout)
-            .build()
+        let work = async {
+            let client = crate::exec::http_client_builder()
+                .redirect(cyper::redirect::Policy::none())
+                .build()
+                .map_err(|_| super::access::Error::Unavailable)?;
+            let mut builder = match request.method {
+                Method::Get => client.get(url),
+                Method::Post => client.post(url),
+                Method::Delete => client.delete(url),
+            }
+            .and_then(|builder| builder.bearer_auth(&request.credential.access_token))
+            .and_then(|builder| {
+                builder.header("chatgpt-account-id", &request.credential.account_id)
+            })
+            .and_then(|builder| builder.header(http::header::CONTENT_TYPE, "application/json"))
             .map_err(|_| super::access::Error::Unavailable)?;
-        let mut builder = match request.method {
-            Method::Get => client.get(url),
-            Method::Post => client.post(url),
-            Method::Delete => client.delete(url),
-        }
-        .bearer_auth(&request.credential.access_token)
-        .header("chatgpt-account-id", &request.credential.account_id)
-        .header(reqwest::header::CONTENT_TYPE, "application/json");
-        for (name, value) in super::enrollment::cca_headers::headers() {
-            builder = builder.header(name, value);
-        }
-        let response = builder
-            .send()
+            for (name, value) in super::enrollment::cca_headers::headers() {
+                builder = builder
+                    .header(name, value)
+                    .map_err(|_| super::access::Error::Unavailable)?;
+            }
+            let response = builder
+                .send()
+                .await
+                .map_err(|_| super::access::Error::Unavailable)?;
+            if response.status().is_redirection() {
+                return Err(super::access::Error::Unavailable);
+            }
+            let status = response.status().as_u16();
+            if request.method != Method::Get {
+                return Ok(Response {
+                    status,
+                    body: String::new(),
+                });
+            }
+            let body = response
+                .text()
+                .await
+                .map_err(|_| super::access::Error::Unavailable)?;
+            Ok(Response { status, body })
+        };
+        crate::exec::timeout(request.timeout, work)
             .await
-            .map_err(|_| super::access::Error::Unavailable)?;
-        if response.status().is_redirection() {
-            return Err(super::access::Error::Unavailable);
-        }
-        let status = response.status().as_u16();
-        if request.method != Method::Get {
-            return Ok(Response {
-                status,
-                body: String::new(),
-            });
-        }
-        let body = response
-            .text()
-            .await
-            .map_err(|_| super::access::Error::Unavailable)?;
-        Ok(Response { status, body })
+            .map_err(|_| super::access::Error::Unavailable)?
     })
 }
 
@@ -375,7 +384,7 @@ impl Control {
     }
 
     async fn enrollment(&self, account_id: &str) -> Result<Enrolled, ComputerProblem> {
-        let content = tokio::fs::read_to_string(&self.0.settings.state_path)
+        let content = crate::exec::fs::read_to_string(&self.0.settings.state_path)
             .await
             .map_err(|_| ComputerProblem::Enrollment)?;
         let Ok(JsonValue::Object(state)) = parse_json(&content) else {
@@ -699,9 +708,9 @@ impl Control {
 
     async fn supplements(&self, owner: &Binding, target: &Target, row: &JsonObject) -> Supplements {
         let bound = self.0.settings.supplement;
-        let (readiness, environment) = tokio::join!(
-            tokio::time::timeout(bound, self.readiness(owner)),
-            tokio::time::timeout(bound, self.dot_environment(target)),
+        let (readiness, environment) = futures_util::join!(
+            crate::exec::timeout(bound, self.readiness(owner)),
+            crate::exec::timeout(bound, self.dot_environment(target)),
         );
         Supplements {
             readiness: readiness.ok().flatten(),
@@ -785,7 +794,7 @@ impl Control {
     }
 
     async fn observe(&self, owner: &Binding) -> Observation {
-        match tokio::time::timeout(self.0.settings.observe, self.read(owner)).await {
+        match crate::exec::timeout(self.0.settings.observe, self.read(owner)).await {
             Ok(Ok(observation)) => observation,
             Ok(Err(problem)) => Observation::only(unavailable(problem)),
             Err(_) => Observation::only(unavailable(ComputerProblem::Connection)),
@@ -808,7 +817,7 @@ impl Control {
             timeout: self.0.settings.connect,
         };
         let response =
-            tokio::time::timeout(self.0.settings.connect, (self.0.settings.dispatch)(request))
+            crate::exec::timeout(self.0.settings.connect, (self.0.settings.dispatch)(request))
                 .await;
         match response {
             Ok(Ok(response)) if (200..300).contains(&response.status) => Outcome::Accepted,
@@ -923,7 +932,7 @@ impl Control {
         };
         if let Some((id, started, sender)) = spawned {
             let this = self.clone();
-            tokio::spawn(async move {
+            crate::exec::spawn(async move {
                 let observation = this.observe(&owner).await;
                 let current = this.lock().generation;
                 let status = if started == current {
@@ -931,7 +940,7 @@ impl Control {
                 } else {
                     observation.status
                 };
-                sender.send_replace(Some(status));
+                let _ = sender.send_replace(Some(status));
                 let mut state = this.lock();
                 if state
                     .refreshing
@@ -940,7 +949,8 @@ impl Control {
                 {
                     state.refreshing = None;
                 }
-            });
+            })
+            .detach();
         }
         wait(flight).await
     }
@@ -970,9 +980,10 @@ impl Control {
             Some((at, status)) => {
                 if self.now().saturating_sub(at) >= CACHE_MS {
                     let this = self.clone();
-                    tokio::spawn(async move {
+                    crate::exec::spawn(async move {
                         this.refresh(current, key).await;
-                    });
+                    })
+                    .detach();
                 }
                 status
             }
@@ -1165,7 +1176,9 @@ impl Control {
 
     async fn mark_removed(&self, environment_id: &LosslessString) -> Result<(), ()> {
         let path = &self.0.settings.state_path;
-        let content = tokio::fs::read_to_string(path).await.map_err(|_| ())?;
+        let content = crate::exec::fs::read_to_string(path)
+            .await
+            .map_err(|_| ())?;
         let Ok(JsonValue::Object(state)) = parse_json(&content) else {
             return Err(());
         };
@@ -1195,22 +1208,31 @@ impl Control {
             std::process::id(),
             NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
         ));
-        let written = async {
-            use tokio::io::AsyncWriteExt;
-            let mut options = tokio::fs::OpenOptions::new();
-            options.write(true).create_new(true);
+        let target = path.to_path_buf();
+        let written = crate::exec::spawn_blocking(move || -> std::io::Result<()> {
+            use std::io::Write;
             #[cfg(unix)]
-            options.mode(0o600);
-            let mut file = options.open(&temporary).await?;
-            file.write_all(encoded.as_bytes()).await?;
-            file.sync_all().await?;
-            tokio::fs::rename(&temporary, path).await
-        }
+            use std::os::unix::fs::OpenOptionsExt;
+            let result = (|| -> std::io::Result<()> {
+                let mut options = std::fs::OpenOptions::new();
+                options.write(true).create_new(true);
+                #[cfg(unix)]
+                options.mode(0o600);
+                let mut file = options.open(&temporary)?;
+                file.write_all(encoded.as_bytes())?;
+                file.sync_all()?;
+                std::fs::rename(&temporary, &target)
+            })();
+            if result.is_err() {
+                let _ = std::fs::remove_file(&temporary);
+            }
+            result
+        })
         .await;
-        if written.is_err() {
-            let _ = tokio::fs::remove_file(&temporary).await;
+        match written {
+            Ok(Ok(())) => Ok(()),
+            _ => Err(()),
         }
-        written.map_err(|_| ())
     }
 
     async fn run(
@@ -1266,14 +1288,15 @@ impl Control {
         };
         if let Some(sender) = spawned {
             let this = self.clone();
-            tokio::spawn(async move {
+            crate::exec::spawn(async move {
                 let status = this
                     .run(&owner, operation)
                     .await
                     .unwrap_or_else(unavailable);
                 this.lock().changing.remove(&key);
-                sender.send_replace(Some(status));
-            });
+                let _ = sender.send_replace(Some(status));
+            })
+            .detach();
         }
         wait(flight).await
     }

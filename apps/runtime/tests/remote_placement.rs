@@ -124,7 +124,7 @@ async fn advertised(fixture: &Fixture) -> v5::LosslessString {
         .id
 }
 
-#[tokio::test]
+#[compio::test]
 async fn remote_find_resolves_session_and_advertised_workspace_without_local_location() {
     let mut fixture = Fixture::new().await;
     std::fs::write(fixture.path.join("needle.txt"), "root").unwrap();
@@ -175,7 +175,7 @@ async fn remote_find_resolves_session_and_advertised_workspace_without_local_loc
     fixture.close().await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn remote_quota_resolves_ts_default_machine_placement_and_keeps_location() {
     let fixture = Fixture::new().await;
     let quota = Arc::new(
@@ -296,7 +296,7 @@ async fn remote_quota_resolves_ts_default_machine_placement_and_keeps_location()
     fixture.close().await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn remote_scope_rejects_caller_location_and_unadvertised_workspace_but_local_is_unchanged() {
     let fixture = Fixture::new().await;
     std::fs::write(fixture.path.join("needle.txt"), "root").unwrap();
@@ -368,7 +368,7 @@ async fn remote_scope_rejects_caller_location_and_unadvertised_workspace_but_loc
     fixture.close().await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn remote_forms_use_real_session_owner_not_form_id_or_global_sentinel() {
     let fixture = Fixture::new().await;
     let (_, services) = world()
@@ -425,7 +425,7 @@ async fn remote_forms_use_real_session_owner_not_form_id_or_global_sentinel() {
     fixture.close().await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn remote_deleted_unavailable_and_moved_placements_fail_closed() {
     let fixture = Fixture::new().await;
     let id = advertised(&fixture).await;
@@ -494,7 +494,7 @@ async fn remote_deleted_unavailable_and_moved_placements_fail_closed() {
     fixture.close().await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn remote_shell_output_resolves_owner_and_omits_location() {
     let fixture = Fixture::new().await;
     let shell = owned_shell(
@@ -570,7 +570,7 @@ async fn remote_shell_output_resolves_owner_and_omits_location() {
     fixture.close().await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn remote_create_uses_advertised_workspace_and_revalidates_reused_placement() {
     let fixture = Fixture::new().await;
     let id = advertised(&fixture).await;
@@ -677,7 +677,7 @@ async fn record_global(directory: &str, worktree: &str) {
         .unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn global_folders_are_creation_workspaces_without_the_global_worktree_temporary_or_standalone_paths()
  {
     let fixture = Fixture::new().await;

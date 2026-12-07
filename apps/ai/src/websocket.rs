@@ -4,35 +4,35 @@ use crate::{
     llm::Request,
     route::{Observer, Prepared, Tracker},
 };
-use futures_util::{SinkExt, StreamExt};
+use compio::{net::TcpStream, runtime::JoinHandle};
+use compio_ws::{
+    WebSocketStream,
+    tungstenite::{
+        Error as SocketError, Message, client::IntoClientRequest, error::ProtocolError,
+        protocol::CloseFrame,
+    },
+};
+use futures_channel::oneshot;
+use futures_util::{FutureExt, StreamExt};
+use maitake_sync::{OwnedMutexGuard, blocking::DefaultMutex};
 use std::{
     collections::BTreeMap,
     sync::{
         Arc, Mutex, Weak,
         atomic::{AtomicBool, Ordering},
     },
-    time::Duration,
-};
-use tokio::{
-    net::TcpStream,
-    sync::{OwnedMutexGuard, mpsc, oneshot},
-    task::JoinHandle,
-    time::Instant,
-};
-use tokio_tungstenite::{
-    MaybeTlsStream, WebSocketStream,
-    tungstenite::{Error as SocketError, Message, client::IntoClientRequest, error::ProtocolError},
+    time::{Duration, Instant},
 };
 use ycoding_schema::{JsonValue, parse_json, stringify_json};
 
-type RawSocket = WebSocketStream<MaybeTlsStream<TcpStream>>;
+type RawSocket = WebSocketStream<TcpStream>;
 struct Command {
     message: Option<Message>,
     reply: oneshot::Sender<Result<(), Error>>,
 }
 struct Socket {
-    commands: mpsc::Sender<Command>,
-    messages: mpsc::Receiver<Result<Message, Error>>,
+    commands: async_channel::Sender<Command>,
+    messages: async_channel::Receiver<Result<Message, Error>>,
     task: Option<JoinHandle<()>>,
     open: Arc<AtomicBool>,
 }
@@ -44,44 +44,105 @@ impl Drop for OpenFlag {
 }
 impl Socket {
     fn new(mut socket: RawSocket) -> Self {
-        let (commands, mut command_rx) = mpsc::channel::<Command>(128);
-        let (message_tx, messages) = mpsc::channel(128);
+        let (commands, command_rx) = async_channel::bounded::<Command>(128);
+        let (message_tx, messages) = async_channel::bounded(128);
         let open = Arc::new(AtomicBool::new(true));
         let flag = OpenFlag(open.clone());
-        let task = tokio::spawn(async move {
+        let task = compio::runtime::spawn(async move {
             let _flag = flag;
             let mut heartbeat = Instant::now();
             let mut due = heartbeat + Duration::from_secs(25);
+            enum SocketEvent {
+                Command(Result<Command, async_channel::RecvError>),
+                Message(Option<Result<Message, SocketError>>),
+                Tick,
+            }
             loop {
-                tokio::select! {
-                    command=command_rx.recv()=>{
-                        let Some(command)=command else {let _=socket.close(None).await;break;};
-                        let close=command.message.is_none();let result=match command.message {Some(message)=>socket.send(message).await,None=>socket.close(None).await}.map_err(|_|Error::transport("WebSocket send failed","write"));let failed=result.is_err();let canceled=command.reply.send(result).is_err();if close || failed || canceled {let _=socket.close(None).await;break;}
-                    },
-                    message=socket.next()=>{
+                let event = futures_util::select! {
+                    command = command_rx.recv().fuse() => SocketEvent::Command(command),
+                    message = socket.next().fuse() => SocketEvent::Message(message),
+                    _ = compio::time::sleep_until(due).fuse() => SocketEvent::Tick,
+                };
+                match event {
+                    SocketEvent::Command(command) => {
+                        let Ok(command) = command else {
+                            let _ = socket.close(None).await;
+                            break;
+                        };
+                        let close = command.message.is_none();
+                        let result = match command.message {
+                            Some(message) => socket.send(message).await,
+                            None => socket.close(None).await,
+                        }
+                        .map_err(|_| Error::transport("WebSocket send failed", "write"));
+                        let failed = result.is_err();
+                        let canceled = command.reply.send(result).is_err();
+                        if close || failed || canceled {
+                            let _ = socket.close(None).await;
+                            break;
+                        }
+                    }
+                    SocketEvent::Message(message) => {
                         let message = match message {
                             Some(Ok(message)) => message,
                             Some(Err(error)) => {
                                 let failure = match error {
-                                    SocketError::Io(_) | SocketError::ConnectionClosed
-                                    | SocketError::Protocol(ProtocolError::ResetWithoutClosingHandshake) => {
-                                        Error::transport("WebSocket read failed", "read")
+                                    SocketError::Io(_)
+                                    | SocketError::ConnectionClosed
+                                    | SocketError::Protocol(
+                                        ProtocolError::ResetWithoutClosingHandshake,
+                                    ) => Error::transport("WebSocket read failed", "read"),
+                                    _ => {
+                                        Error::output("Provider sent an invalid WebSocket message")
                                     }
-                                    _ => Error::output("Provider sent an invalid WebSocket message"),
                                 };
                                 let _ = message_tx.send(Err(failure)).await;
                                 break;
                             }
                             None => break,
                         };
-                        if matches!(message,Message::Ping(_)|Message::Pong(_)) {if socket.flush().await.is_err() {let _=message_tx.send(Err(Error::transport("WebSocket control write failed","write"))).await;break;}continue;}
-                        let closed=matches!(message,Message::Close(_));if message_tx.send(Ok(message)).await.is_err() {let _=socket.close(None).await;break;}
-                        if closed {break;}
-                    },
-                    _=tokio::time::sleep_until(due)=>{
-                        let now=Instant::now();let elapsed=now.duration_since(heartbeat);heartbeat=now;due=now+Duration::from_secs(25);
-                        if elapsed>Duration::from_secs(50) {let _=message_tx.send(Err(Error::transport("WebSocket lifecycle heartbeat delayed","lifecycle"))).await;let _=socket.close(None).await;break;}
-                        if socket.send(Message::Ping(Vec::new().into())).await.is_err() {let _=message_tx.send(Err(Error::transport("WebSocket heartbeat failed","write"))).await;break;}
+                        if matches!(message, Message::Ping(_) | Message::Pong(_)) {
+                            if socket.flush().await.is_err() {
+                                let _ = message_tx
+                                    .send(Err(Error::transport(
+                                        "WebSocket control write failed",
+                                        "write",
+                                    )))
+                                    .await;
+                                break;
+                            }
+                            continue;
+                        }
+                        let closed = matches!(message, Message::Close(_));
+                        if message_tx.send(Ok(message)).await.is_err() {
+                            let _ = socket.close(None).await;
+                            break;
+                        }
+                        if closed {
+                            break;
+                        }
+                    }
+                    SocketEvent::Tick => {
+                        let now = Instant::now();
+                        let elapsed = now.duration_since(heartbeat);
+                        heartbeat = now;
+                        due = now + Duration::from_secs(25);
+                        if elapsed > Duration::from_secs(50) {
+                            let _ = message_tx
+                                .send(Err(Error::transport(
+                                    "WebSocket lifecycle heartbeat delayed",
+                                    "lifecycle",
+                                )))
+                                .await;
+                            let _ = socket.close(None).await;
+                            break;
+                        }
+                        if socket.send(Message::Ping(Vec::new().into())).await.is_err() {
+                            let _ = message_tx
+                                .send(Err(Error::transport("WebSocket heartbeat failed", "write")))
+                                .await;
+                            break;
+                        }
                     }
                 }
             }
@@ -107,12 +168,9 @@ impl Socket {
             .map_err(|_| Error::transport("WebSocket send aborted", "write"))?
     }
     async fn next(&mut self) -> Option<Result<Message, Error>> {
-        self.messages.recv().await
+        self.messages.recv().await.ok()
     }
-    async fn close(
-        &mut self,
-        _: Option<tokio_tungstenite::tungstenite::protocol::CloseFrame>,
-    ) -> Result<(), Error> {
+    async fn close(&mut self, _: Option<CloseFrame>) -> Result<(), Error> {
         let (reply, result) = oneshot::channel();
         if self
             .commands
@@ -137,9 +195,7 @@ impl Socket {
 }
 impl Drop for Socket {
     fn drop(&mut self) {
-        if let Some(task) = self.task.take() {
-            task.abort();
-        }
+        let _ = self.task.take();
     }
 }
 struct ActiveLease(Arc<Slot>);
@@ -178,7 +234,7 @@ struct Session {
     previous: Option<Previous>,
 }
 struct Slot {
-    state: Arc<tokio::sync::Mutex<Session>>,
+    state: Arc<maitake_sync::Mutex<Session>>,
     active: AtomicBool,
     idle: Mutex<Option<JoinHandle<()>>>,
 }
@@ -202,9 +258,8 @@ fn evict_inactive(
         let key = order.remove(index);
         if let Some(slot) = sessions.remove(&key)
             && let Ok(mut timer) = slot.idle.lock()
-            && let Some(timer) = timer.take()
         {
-            timer.abort();
+            let _ = timer.take();
         }
     }
 }
@@ -295,7 +350,7 @@ impl JsonTransport {
                     sessions.insert(
                         metadata.key.clone(),
                         Arc::new(Slot {
-                            state: Arc::new(tokio::sync::Mutex::new(Session {
+                            state: Arc::new(maitake_sync::Mutex::new(Session {
                                 socket: None,
                                 fingerprint: metadata.fingerprint.clone(),
                                 previous: None,
@@ -312,10 +367,8 @@ impl JsonTransport {
         let mut session = slot.state.clone().lock_owned().await;
         slot.active.store(true, Ordering::Release);
         let active = ActiveLease(slot.clone());
-        if let Ok(mut timer) = slot.idle.lock()
-            && let Some(timer) = timer.take()
-        {
-            timer.abort();
+        if let Ok(mut timer) = slot.idle.lock() {
+            let _ = timer.take();
         }
         let continuation = self
             .continuation
@@ -465,33 +518,37 @@ async fn open_socket(prepared: &Prepared) -> Result<Socket, Error> {
     for (name, value) in &prepared.headers {
         request.headers_mut().insert(name.clone(), value.clone());
     }
-    tokio_tungstenite::connect_async(request)
-        .await
-        .map(|(socket, _)| Socket::new(socket))
-        .map_err(|error| match error {
-            SocketError::Http(response) => {
-                let status = response.status().as_u16();
-                let raw_body = response
-                    .body()
-                    .as_deref()
-                    .filter(|bytes| !bytes.is_empty())
-                    .map(|bytes| String::from_utf8_lossy(bytes).into_owned());
-                crate::route::classify_http_error(
-                    &reqwest::Method::GET,
-                    &url,
-                    &prepared.headers,
-                    status,
-                    response.headers(),
-                    raw_body,
-                    None,
-                )
-            }
-            _ => Error::transport("Failed to open WebSocket", "open"),
-        })
+    let _ = compio::rustls::crypto::ring::default_provider().install_default();
+    let connect = compio::runtime::spawn(async move {
+        compio_ws::connect_async(request)
+            .await
+            .map(|(socket, _)| Socket::new(socket))
+    });
+    match connect.await {
+        Ok(Ok(socket)) => Ok(socket),
+        Ok(Err(SocketError::Http(response))) => {
+            let status = response.status().as_u16();
+            let raw_body = response
+                .body()
+                .as_deref()
+                .filter(|bytes| !bytes.is_empty())
+                .map(|bytes| String::from_utf8_lossy(bytes).into_owned());
+            Err(crate::route::classify_http_error(
+                &http::Method::GET,
+                &url,
+                &prepared.headers,
+                status,
+                response.headers(),
+                raw_body,
+                None,
+            ))
+        }
+        Ok(Err(_)) | Err(_) => Err(Error::transport("Failed to open WebSocket", "open")),
+    }
 }
 pub struct Connection {
     secrets: Vec<String>,
-    session: Option<OwnedMutexGuard<Session>>,
+    session: Option<OwnedMutexGuard<Session, DefaultMutex>>,
     one_shot: Option<Socket>,
     slot: Option<Arc<Slot>>,
     pool: Weak<Pool>,
@@ -702,37 +759,37 @@ impl Drop for Connection {
         };
         let weak = Arc::downgrade(&slot);
         let pool = self.pool.clone();
-        let timer = tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_secs(60)).await;
-            let Some(slot) = weak.upgrade() else {
-                return;
-            };
-            if slot.active.load(Ordering::Acquire) {
-                return;
-            }
-            let mut state = slot.state.lock().await;
-            if slot.active.load(Ordering::Acquire) {
-                return;
-            }
-            if let Some(mut socket) = state.socket.take() {
-                let _ = socket.close(None).await;
-            }
-            if let Some(pool) = pool.upgrade()
-                && let Ok(mut sessions) = pool.sessions.lock()
-                && sessions
-                    .get(&key)
-                    .is_some_and(|current| Arc::ptr_eq(current, &slot))
-            {
-                sessions.remove(&key);
-                if let Ok(mut order) = pool.order.lock() {
-                    order.retain(|current| *current != key);
+        if let Some(runtime) = compio::runtime::Runtime::try_current() {
+            let timer = runtime.spawn(async move {
+                compio::time::sleep(Duration::from_secs(60)).await;
+                let Some(slot) = weak.upgrade() else {
+                    return;
+                };
+                if slot.active.load(Ordering::Acquire) {
+                    return;
                 }
+                let mut state = slot.state.lock().await;
+                if slot.active.load(Ordering::Acquire) {
+                    return;
+                }
+                if let Some(mut socket) = state.socket.take() {
+                    let _ = socket.close(None).await;
+                }
+                if let Some(pool) = pool.upgrade()
+                    && let Ok(mut sessions) = pool.sessions.lock()
+                    && sessions
+                        .get(&key)
+                        .is_some_and(|current| Arc::ptr_eq(current, &slot))
+                {
+                    sessions.remove(&key);
+                    if let Ok(mut order) = pool.order.lock() {
+                        order.retain(|current| *current != key);
+                    }
+                }
+            });
+            if let Ok(mut current) = slot.idle.lock() {
+                let _ = current.replace(timer);
             }
-        });
-        if let Ok(mut current) = slot.idle.lock()
-            && let Some(previous) = current.replace(timer)
-        {
-            previous.abort();
         }
         if let Some(pool) = self.pool.upgrade()
             && let Ok(mut sessions) = pool.sessions.lock()
@@ -744,10 +801,8 @@ impl Drop for Connection {
 }
 impl Drop for Slot {
     fn drop(&mut self) {
-        if let Ok(timer) = self.idle.get_mut()
-            && let Some(timer) = timer.take()
-        {
-            timer.abort();
+        if let Ok(timer) = self.idle.get_mut() {
+            let _ = timer.take();
         }
     }
 }

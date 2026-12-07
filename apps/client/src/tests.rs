@@ -1,14 +1,13 @@
 use crate::{Client, Domain, Error, Location, Scope, from_json, to_json, wire};
+use compio::time::timeout;
+use compio_ws::tungstenite::handshake::server::{Callback, ErrorResponse, Request, Response};
+use futures_util::{FutureExt, pin_mut};
 use prost::{Message as _, Name as _};
 use std::{
     collections::BTreeSet,
     future::Future,
     task::{Context, Waker},
     time::Duration,
-};
-use tokio::time::timeout;
-use tokio_tungstenite::tungstenite::handshake::server::{
-    Callback, ErrorResponse, Request, Response,
 };
 use ycoding_moq::{
     Carrier, Incoming, LOCAL_PATH, Listener, Mapping, Options, PublishDoneCode, dial_webtransport,
@@ -266,7 +265,7 @@ async fn boot_with_options(
     let pin = std::array::from_fn(|index| {
         u8::from_str_radix(&digest[index * 2..index * 2 + 2], 16).unwrap()
     });
-    let (local, socket) = tokio::join!(
+    let (local, socket) = futures_util::join!(
         dial_webtransport(url, vec![pin], None, limits::SERVER_FRAME_BYTES),
         async {
             let request = listener.accept().await.unwrap();
@@ -304,7 +303,7 @@ async fn boot_with_options(
         normal_credit: 0,
         mismatch_digest,
     };
-    let (client, ()) = tokio::join!(
+    let (client, ()) = futures_util::join!(
         timeout(
             GUARD,
             Client::from_carrier(
@@ -451,7 +450,7 @@ fn scoped_requests_preserve_named_query_and_selector_fields() {
     ));
 }
 
-#[tokio::test]
+#[compio::test]
 async fn ready_pins_authenticated_health_getters_but_digest_is_diagnostic() {
     let (accepted, _peer) = boot(SOURCE, SOURCE).await;
     let accepted = accepted.unwrap();
@@ -465,12 +464,12 @@ async fn ready_pins_authenticated_health_getters_but_digest_is_diagnostic() {
     assert!(matches!(rejected, Err(Error::IdentityMismatch)));
 }
 
-#[tokio::test]
+#[compio::test]
 async fn event_subscription_delivers_connected_with_its_epoch_before_buffered_public_events() {
     let (client, mut peer) = boot(SOURCE, SOURCE).await;
     let client = client.unwrap();
     let global = wire::scope(v5::scope::Target::Global(v5::Empty {}));
-    let (stream, ()) = tokio::join!(
+    let (stream, ()) = futures_util::join!(
         client.subscribe(
             "event.subscribe",
             Scope::Global,
@@ -536,13 +535,13 @@ async fn event_subscription_delivers_connected_with_its_epoch_before_buffered_pu
     assert_eq!(stream.cursor(), None);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn shutdown_retires_socket_once_despite_waiter_cancellation_and_live_clones() {
     let (client, mut peer) = boot(SOURCE, SOURCE).await;
     let client = client.unwrap();
     let clone = client.clone();
     let request = || value(r#"{"params":{"sessionID":"ses_fixture"},"query":{"follow":true}}"#);
-    let (stream, ()) = tokio::join!(
+    let (stream, ()) = futures_util::join!(
         client.subscribe("session.log", Scope::Session(SESSION.into()), request()),
         async {
             let call = peer.request("session.log").await;
@@ -553,9 +552,14 @@ async fn shutdown_retires_socket_once_despite_waiter_cancellation_and_live_clone
     let mut stream = stream.unwrap();
     let stop = || value(r#"{"payload":{"instanceID":"source-current"}}"#);
     let mut pending = Box::pin(clone.call("health.stop", Scope::Machine, stop()));
-    tokio::select! {
-        result = &mut pending => panic!("the request settled before shutdown: {result:?}"),
-        request = peer.request("health.stop") => assert_eq!(request.request_id, "2"),
+    {
+        let mut pending_fut = (&mut pending).fuse();
+        let peer_req = peer.request("health.stop").fuse();
+        pin_mut!(peer_req);
+        futures_util::select! {
+            result = pending_fut => panic!("the request settled before shutdown: {result:?}"),
+            request = peer_req => assert_eq!(request.request_id, "2"),
+        }
     }
     let mut waiter = Box::pin(client.shutdown());
     let _ = waiter
@@ -587,7 +591,7 @@ async fn shutdown_retires_socket_once_despite_waiter_cancellation_and_live_clone
                 frame => panic!("shutdown sent an unexpected frame: {frame:?}"),
             }
         }
-        let (first, second) = tokio::join!(client.shutdown(), clone.shutdown());
+        let (first, second) = futures_util::join!(client.shutdown(), clone.shutdown());
         first.unwrap();
         second.unwrap();
     })
@@ -605,7 +609,7 @@ async fn closed_by(
     peer: &mut Peer,
     closing: impl std::future::Future<Output = Result<(), Error>>,
 ) -> Incoming {
-    let (closed, incoming) = tokio::join!(closing, async {
+    let (closed, incoming) = futures_util::join!(closing, async {
         loop {
             match timeout(GUARD, peer.socket.recv()).await.unwrap() {
                 Incoming::Frame(_) => {}
@@ -617,7 +621,7 @@ async fn closed_by(
     incoming
 }
 
-#[tokio::test]
+#[compio::test]
 async fn close_reports_its_bounded_reason_to_the_runtime() {
     let (client, mut peer) = boot(SOURCE, SOURCE).await;
     let client = client.unwrap();
@@ -658,7 +662,7 @@ async fn close_reports_its_bounded_reason_to_the_runtime() {
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn request_outcomes_distinguish_unsent_rejected_admitted_and_unknown() {
     let (client, mut peer) = boot(SOURCE, SOURCE).await;
     let client = client.unwrap();
@@ -667,23 +671,24 @@ async fn request_outcomes_distinguish_unsent_rejected_admitted_and_unknown() {
         client.call("health.stop", Scope::Global, stop()).await,
         Err(Error::RequestRejected(_))
     ));
-    let (reply, ()) = tokio::join!(client.call("health.stop", Scope::Machine, stop()), async {
-        let call = peer.request("health.stop").await;
-        assert_eq!(call.request_id, "1");
-        assert_eq!(
-            domain_json::decode(&operation("health.stop").request_type, &call.payload).unwrap(),
-            stop()
-        );
-        peer.reply(
-            call,
-            "health.stop",
-            v5::result::Outcome::Error(payload(
-                "ycoding.v5.InvalidRequestError",
-                &value(r#"{"_tag":"InvalidRequestError","message":"fixture rejection"}"#),
-            )),
-        )
-        .await;
-    },);
+    let (reply, ()) =
+        futures_util::join!(client.call("health.stop", Scope::Machine, stop()), async {
+            let call = peer.request("health.stop").await;
+            assert_eq!(call.request_id, "1");
+            assert_eq!(
+                domain_json::decode(&operation("health.stop").request_type, &call.payload).unwrap(),
+                stop()
+            );
+            peer.reply(
+                call,
+                "health.stop",
+                v5::result::Outcome::Error(payload(
+                    "ycoding.v5.InvalidRequestError",
+                    &value(r#"{"_tag":"InvalidRequestError","message":"fixture rejection"}"#),
+                )),
+            )
+            .await;
+        },);
     let rejection = reply.unwrap_err();
     assert!(!format!("{rejection:?}").contains("fixture rejection"));
     assert_eq!(
@@ -695,7 +700,7 @@ async fn request_outcomes_distinguish_unsent_rejected_admitted_and_unknown() {
     let answer = value(
         r#"{"data":{"admittedSeq":9,"id":"evt_fixture","sessionID":"ses_fixture","timeCreated":0,"type":"user","delivery":"queue"}}"#,
     );
-    let (reply, ()) = tokio::join!(
+    let (reply, ()) = futures_util::join!(
         client.call(
             "session.prompt",
             Scope::Session(SESSION.into()),
@@ -723,10 +728,11 @@ async fn request_outcomes_distinguish_unsent_rejected_admitted_and_unknown() {
         wire::field(wire::field(&reply.unwrap(), "data").unwrap(), "admittedSeq"),
         Some(&Domain::Number(9.0))
     );
-    let (reply, ()) = tokio::join!(client.call("health.stop", Scope::Machine, stop()), async {
-        assert_eq!(peer.request("health.stop").await.request_id, "3");
-        drop(peer);
-    });
+    let (reply, ()) =
+        futures_util::join!(client.call("health.stop", Scope::Machine, stop()), async {
+            assert_eq!(peer.request("health.stop").await.request_id, "3");
+            drop(peer);
+        });
     assert!(matches!(reply, Err(Error::Unknown)));
     assert!(matches!(
         client.call("health.stop", Scope::Machine, stop()).await,
@@ -734,15 +740,20 @@ async fn request_outcomes_distinguish_unsent_rejected_admitted_and_unknown() {
     ));
 }
 
-#[tokio::test]
+#[compio::test]
 async fn dropped_sent_call_emits_one_cancel_and_discards_late_result() {
     let (client, mut peer) = boot(SOURCE, SOURCE).await;
     let client = client.unwrap();
     let stop = || value(r#"{"payload":{"instanceID":"source-current"}}"#);
     let mut call = Box::pin(client.call("health.stop", Scope::Machine, stop()));
-    let request = tokio::select! {
-        result = &mut call => panic!("unsettled mutation returned: {result:?}"),
-        request = peer.request("health.stop") => request,
+    let request = {
+        let mut call_fut = (&mut call).fuse();
+        let peer_req = peer.request("health.stop").fuse();
+        pin_mut!(peer_req);
+        futures_util::select! {
+            result = call_fut => panic!("unsettled mutation returned: {result:?}"),
+            request = peer_req => request,
+        }
     };
     drop(call);
     let mut late = v5::Frame {
@@ -779,33 +790,34 @@ async fn dropped_sent_call_emits_one_cancel_and_discards_late_result() {
     assert_eq!(cancelled, 1);
     late.tiny_consumed_through = Some(peer.last_tiny);
     assert!(peer.socket.send(late.encode_to_vec()));
-    let (result, ()) = tokio::join!(client.call("health.stop", Scope::Machine, stop()), async {
-        let second = loop {
-            match peer.frame().await.body.unwrap() {
-                v5::frame::Body::Request(request) => break request,
-                v5::frame::Body::Control(v5::Control {
-                    kind: Some(v5::control::Kind::Credit(_)),
-                }) => {}
-                frame => panic!("unexpected frame after cancellation: {frame:?}"),
+    let (result, ()) =
+        futures_util::join!(client.call("health.stop", Scope::Machine, stop()), async {
+            let second = loop {
+                match peer.frame().await.body.unwrap() {
+                    v5::frame::Body::Request(request) => break request,
+                    v5::frame::Body::Control(v5::Control {
+                        kind: Some(v5::control::Kind::Credit(_)),
+                    }) => {}
+                    frame => panic!("unexpected frame after cancellation: {frame:?}"),
+                }
+            };
+            assert_eq!(second.request_id, "2");
+            late.delivery_ordinal = Some(2);
+            if let Some(v5::frame::Body::Result(result)) = &mut late.body {
+                result.request_id = second.request_id;
             }
-        };
-        assert_eq!(second.request_id, "2");
-        late.delivery_ordinal = Some(2);
-        if let Some(v5::frame::Body::Result(result)) = &mut late.body {
-            result.request_id = second.request_id;
-        }
-        assert!(peer.socket.send(late.encode_to_vec()));
-    });
+            assert!(peer.socket.send(late.encode_to_vec()));
+        });
     assert_eq!(result.unwrap(), value(r#"{"data":{"accepted":true}}"#));
 }
 
-#[tokio::test]
+#[compio::test]
 async fn session_log_replays_sparse_positions_and_finishes_at_wire_terminal() {
     let (client, mut peer) = boot(SOURCE, SOURCE).await;
     let client = client.unwrap();
     let request =
         value(r#"{"params":{"sessionID":"ses_fixture"},"query":{"after":4,"follow":false}}"#);
-    let (stream, ()) = tokio::join!(
+    let (stream, ()) = futures_util::join!(
         client.subscribe("session.log", Scope::Session(SESSION.into()), request),
         async {
             let call = peer.request("session.log").await;
@@ -838,11 +850,11 @@ async fn session_log_replays_sparse_positions_and_finishes_at_wire_terminal() {
     assert!(stream.next().await.unwrap().is_none());
 }
 
-#[tokio::test]
+#[compio::test]
 async fn gap_preserves_last_delivered_cursor_and_cancels_only_the_affected_stream() {
     let (client, mut peer) = boot(SOURCE, SOURCE).await;
     let client = client.unwrap();
-    let (stream, ()) = tokio::join!(
+    let (stream, ()) = futures_util::join!(
         client.subscribe(
             "session.log",
             Scope::Session(SESSION.into()),
@@ -904,7 +916,7 @@ async fn gap_preserves_last_delivered_cursor_and_cancels_only_the_affected_strea
         peer.flush().await;
     }
     peer.end("sub-gap").await;
-    let (replay, ()) = tokio::join!(
+    let (replay, ()) = futures_util::join!(
         client.subscribe(
             "session.log",
             Scope::Session(SESSION.into()),
@@ -951,11 +963,11 @@ async fn gap_preserves_last_delivered_cursor_and_cancels_only_the_affected_strea
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn stale_source_batch_and_stale_connection_result_are_not_delivered() {
     let (client, mut peer) = boot(SOURCE, SOURCE).await;
     let client = client.unwrap();
-    let (stream, ()) = tokio::join!(
+    let (stream, ()) = futures_util::join!(
         client.subscribe(
             "session.log",
             Scope::Session(SESSION.into()),
@@ -978,7 +990,7 @@ async fn stale_source_batch_and_stale_connection_result_are_not_delivered() {
     assert_eq!(stream.cursor(), Some(4));
     let (client, mut peer) = boot(SOURCE, SOURCE).await;
     let client = client.unwrap();
-    let (result, ()) = tokio::join!(
+    let (result, ()) = futures_util::join!(
         client.call(
             "health.stop",
             Scope::Machine,
@@ -1008,13 +1020,13 @@ async fn stale_source_batch_and_stale_connection_result_are_not_delivered() {
     assert!(matches!(result, Err(Error::Unknown)));
 }
 
-#[tokio::test]
+#[compio::test]
 async fn stalled_consumer_overflows_only_its_subscription() {
     let (client, mut peer) = boot(SOURCE, SOURCE).await;
     let client = client.unwrap();
     let request =
         value(r#"{"params":{"sessionID":"ses_fixture"},"query":{"after":4,"follow":true}}"#);
-    let (slow, ()) = tokio::join!(
+    let (slow, ()) = futures_util::join!(
         client.subscribe(
             "session.log",
             Scope::Session(SESSION.into()),
@@ -1027,7 +1039,7 @@ async fn stalled_consumer_overflows_only_its_subscription() {
         }
     );
     let mut slow = slow.unwrap();
-    let (fast, ()) = tokio::join!(
+    let (fast, ()) = futures_util::join!(
         client.subscribe("session.log", Scope::Session(SESSION.into()), request),
         async {
             let call = peer.request("session.log").await;
@@ -1148,12 +1160,12 @@ fn text_delta_record(session_id: &str, seq: u64, delta: &str) -> v5::EventRecord
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn stalled_subscription_exhausts_only_its_own_byte_slice() {
     let (client, mut peer) = boot(SOURCE, SOURCE).await;
     let client = client.unwrap();
     assert!(client.supports_tracks());
-    let mut requests = peer.socket.take_track_requests().unwrap();
+    let requests = peer.socket.take_track_requests().unwrap();
 
     let mut slow = client.subscribe_session("ses_slow").await.unwrap();
     let slow_req = timeout(GUARD, requests.recv()).await.unwrap().unwrap();
@@ -1203,12 +1215,12 @@ async fn stalled_subscription_exhausts_only_its_own_byte_slice() {
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn tracks_publish_done_ends_only_affected_track_while_rpc_and_sibling_deliver() {
     let (client, mut peer) = boot(SOURCE, SOURCE).await;
     let client = client.unwrap();
     assert!(client.supports_tracks());
-    let mut requests = peer.socket.take_track_requests().unwrap();
+    let requests = peer.socket.take_track_requests().unwrap();
 
     let mut index = client.subscribe_index().await.unwrap();
     let index_req = timeout(GUARD, requests.recv()).await.unwrap().unwrap();
@@ -1279,18 +1291,19 @@ async fn tracks_publish_done_ends_only_affected_track_while_rpc_and_sibling_deli
     ));
 
     let stop = value(r#"{"payload":{"instanceID":"source-current"}}"#);
-    let (rpc_result, ()) = tokio::join!(client.call("health.stop", Scope::Machine, stop), async {
-        let call = peer.request("health.stop").await;
-        peer.reply(
-            call,
-            "health.stop",
-            v5::result::Outcome::Success(payload(
-                &operation("health.stop").result_type,
-                &value(r#"{"data":{"accepted":true}}"#),
-            )),
-        )
-        .await;
-    });
+    let (rpc_result, ()) =
+        futures_util::join!(client.call("health.stop", Scope::Machine, stop), async {
+            let call = peer.request("health.stop").await;
+            peer.reply(
+                call,
+                "health.stop",
+                v5::result::Outcome::Success(payload(
+                    &operation("health.stop").result_type,
+                    &value(r#"{"data":{"accepted":true}}"#),
+                )),
+            )
+            .await;
+        });
     assert_eq!(rpc_result.unwrap(), value(r#"{"data":{"accepted":true}}"#));
 
     let ses_b_frame = track_event_frame(
@@ -1314,11 +1327,11 @@ async fn tracks_publish_done_ends_only_affected_track_while_rpc_and_sibling_deli
     timeout(GUARD, ses_b_pub.closed()).await.unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn tracks_delta_subgroup_reset_and_backpressure_preserve_durable_subgroup() {
     let (client, mut peer) = boot(SOURCE, SOURCE).await;
     let client = client.unwrap();
-    let mut requests = peer.socket.take_track_requests().unwrap();
+    let requests = peer.socket.take_track_requests().unwrap();
 
     let mut ses = client.subscribe_session("ses_delta").await.unwrap();
     let req = timeout(GUARD, requests.recv()).await.unwrap().unwrap();
@@ -1401,7 +1414,7 @@ async fn tracks_delta_subgroup_reset_and_backpressure_preserve_durable_subgroup(
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn legacy_peer_falls_back_from_subscribe_index_and_session() {
     let (client, mut peer) = boot_with_options(
         SOURCE,
@@ -1414,7 +1427,7 @@ async fn legacy_peer_falls_back_from_subscribe_index_and_session() {
     assert!(!client.supports_tracks());
 
     let global = wire::scope(v5::scope::Target::Global(v5::Empty {}));
-    let (index, ()) = tokio::join!(client.subscribe_index(), async {
+    let (index, ()) = futures_util::join!(client.subscribe_index(), async {
         let call = peer.request("event.subscribe").await;
         assert_eq!(call.scope, global);
         let request: v5::EventSubscribeRequest = decode_strict(&call.payload).unwrap();
@@ -1433,7 +1446,7 @@ async fn legacy_peer_falls_back_from_subscribe_index_and_session() {
         Some(&wire::text("server.connected"))
     );
 
-    let (session, ()) = tokio::join!(client.subscribe_session(SESSION), async {
+    let (session, ()) = futures_util::join!(client.subscribe_session(SESSION), async {
         let call = peer.request("event.subscribe").await;
         assert_eq!(call.scope, global);
         let request: v5::EventSubscribeRequest = decode_strict(&call.payload).unwrap();
@@ -1494,12 +1507,12 @@ async fn legacy_peer_falls_back_from_subscribe_index_and_session() {
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn tracks_terminal_endings_distinguish_clean_end_and_rejections_from_transient_resync() {
     let (client, mut peer) = boot(SOURCE, SOURCE).await;
     let client = client.unwrap();
     assert!(client.supports_tracks());
-    let mut requests = peer.socket.take_track_requests().unwrap();
+    let requests = peer.socket.take_track_requests().unwrap();
 
     let mut ended = client.subscribe_session("ses_ended").await.unwrap();
     let ended_req = timeout(GUARD, requests.recv()).await.unwrap().unwrap();
@@ -1564,7 +1577,7 @@ async fn tracks_terminal_endings_distinguish_clean_end_and_rejections_from_trans
     ));
 }
 
-#[tokio::test]
+#[compio::test]
 async fn queued_backlog_requests_settle_unsent_on_shutdown() {
     let (client, mut peer) = boot(SOURCE, SOURCE).await;
     let client = client.unwrap();
@@ -1573,7 +1586,7 @@ async fn queued_backlog_requests_settle_unsent_on_shutdown() {
     let mut handles = Vec::with_capacity(total);
     for _ in 0..total {
         let client = client.clone();
-        handles.push(tokio::spawn(async move {
+        handles.push(compio::runtime::spawn(async move {
             client
                 .call("health.get", Scope::Machine, wire::object([]))
                 .await
@@ -1588,7 +1601,17 @@ async fn queued_backlog_requests_settle_unsent_on_shutdown() {
         }
     }
     assert_eq!(received.len(), pending_budget);
-    tokio::task::yield_now().await;
+    let mut yielded = false;
+    std::future::poll_fn(|cx| {
+        if yielded {
+            std::task::Poll::Ready(())
+        } else {
+            yielded = true;
+            cx.waker().wake_by_ref();
+            std::task::Poll::Pending
+        }
+    })
+    .await;
     client.shutdown().await.unwrap();
     let mut unsent = 0usize;
     for handle in handles {
@@ -1604,7 +1627,7 @@ async fn queued_backlog_requests_settle_unsent_on_shutdown() {
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn burst_beyond_pending_request_limit_queues_and_completes_without_limit_rejection() {
     let (client, mut peer) = boot(SOURCE, SOURCE).await;
     let client = client.unwrap();
@@ -1646,7 +1669,7 @@ async fn burst_beyond_pending_request_limit_queues_and_completes_without_limit_r
         }
         assert_eq!(max_inflight, limits::PENDING_REQUESTS as usize);
     };
-    let (results, ()) = timeout(GUARD, async { tokio::join!(client_task, peer_task) })
+    let (results, ()) = timeout(GUARD, async { futures_util::join!(client_task, peer_task) })
         .await
         .unwrap();
     assert_eq!(results.len(), total);
@@ -1668,7 +1691,7 @@ async fn burst_beyond_pending_request_limit_queues_and_completes_without_limit_r
         let pin = std::array::from_fn(|index| {
             u8::from_str_radix(&digest[index * 2..index * 2 + 2], 16).unwrap()
         });
-        let (local, socket) = tokio::join!(
+        let (local, socket) = futures_util::join!(
             dial_webtransport(url, vec![pin], None, limits::SERVER_FRAME_BYTES),
             async {
                 let request = listener.accept().await.unwrap();
@@ -1707,7 +1730,7 @@ async fn burst_beyond_pending_request_limit_queues_and_completes_without_limit_r
             normal_credit: 0,
             mismatch_digest: true,
         };
-        let (client, ()) = tokio::join!(
+        let (client, ()) = futures_util::join!(
             timeout(
                 GUARD,
                 Client::from_carrier(
@@ -1746,7 +1769,7 @@ async fn burst_beyond_pending_request_limit_queues_and_completes_without_limit_r
     drop(tight_peer);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn abandoned_waiting_request_is_dropped_and_shutdown_rejects_waiting_as_unsent() {
     let (client, mut peer) = boot(SOURCE, SOURCE).await;
     let client = client.unwrap();
@@ -1782,7 +1805,7 @@ async fn abandoned_waiting_request_is_dropped_and_shutdown_rejects_waiting_as_un
         .poll(&mut Context::from_waker(Waker::noop()));
 
     // Let the driver admit all 3 into its waiting queue, then drop `abandoned`.
-    tokio::task::yield_now().await;
+    yield_now().await;
     drop(abandoned);
 
     // Complete 1 in-flight request: `kept` must be sent next (never `abandoned`).
@@ -1822,9 +1845,9 @@ async fn abandoned_waiting_request_is_dropped_and_shutdown_rejects_waiting_as_un
     let _ = queued_for_shutdown
         .as_mut()
         .poll(&mut Context::from_waker(Waker::noop()));
-    tokio::task::yield_now().await;
+    yield_now().await;
 
-    let (shutdown, ()) = tokio::join!(client.shutdown(), async {
+    let (shutdown, ()) = futures_util::join!(client.shutdown(), async {
         loop {
             match timeout(GUARD, peer.socket.recv()).await.unwrap() {
                 Incoming::Closed { .. } => break,
@@ -1894,12 +1917,26 @@ fn log_track_record(seq: u64, synced: bool) -> v5::EventRecord {
     }
 }
 
-#[tokio::test]
+async fn yield_now() {
+    let mut yielded = false;
+    std::future::poll_fn(|cx| {
+        if yielded {
+            std::task::Poll::Ready(())
+        } else {
+            yielded = true;
+            cx.waker().wake_by_ref();
+            std::task::Poll::Pending
+        }
+    })
+    .await;
+}
+
+#[compio::test]
 async fn subscribe_session_log_uses_dedicated_track_and_falls_back_on_legacy_peer() {
     let (client, mut peer) = boot(SOURCE, SOURCE).await;
     let client = client.unwrap();
     assert!(client.supports_tracks());
-    let mut requests = peer.socket.take_track_requests().unwrap();
+    let requests = peer.socket.take_track_requests().unwrap();
 
     let mut log = client.subscribe_session_log(SESSION).await.unwrap();
     let req = timeout(GUARD, requests.recv()).await.unwrap().unwrap();
@@ -1962,18 +1999,19 @@ async fn subscribe_session_log_uses_dedicated_track_and_falls_back_on_legacy_pee
     .await;
     let legacy_client = legacy_client.unwrap();
     assert!(!legacy_client.supports_tracks());
-    let (legacy_log, ()) = tokio::join!(legacy_client.subscribe_session_log(SESSION), async {
-        let call = legacy_peer.request("session.log").await;
-        let parsed = decode_strict::<v5::SessionLogRequest>(&call.payload).unwrap();
-        assert_eq!(parsed.query.after, None);
-        assert_eq!(parsed.query.follow, Some(false));
-        legacy_peer
-            .accept(call, "session.log", session_scope(), "sub-legacy-log")
-            .await;
-        legacy_peer.log_item("sub-legacy-log", SOURCE, 3, false);
-        legacy_peer.log_item("sub-legacy-log", SOURCE, 3, true);
-        legacy_peer.end("sub-legacy-log").await;
-    });
+    let (legacy_log, ()) =
+        futures_util::join!(legacy_client.subscribe_session_log(SESSION), async {
+            let call = legacy_peer.request("session.log").await;
+            let parsed = decode_strict::<v5::SessionLogRequest>(&call.payload).unwrap();
+            assert_eq!(parsed.query.after, None);
+            assert_eq!(parsed.query.follow, Some(false));
+            legacy_peer
+                .accept(call, "session.log", session_scope(), "sub-legacy-log")
+                .await;
+            legacy_peer.log_item("sub-legacy-log", SOURCE, 3, false);
+            legacy_peer.log_item("sub-legacy-log", SOURCE, 3, true);
+            legacy_peer.end("sub-legacy-log").await;
+        });
     let mut legacy_log = legacy_log.unwrap();
     let item = timeout(GUARD, legacy_log.next())
         .await

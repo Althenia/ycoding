@@ -3,7 +3,7 @@ mod support;
 use prost::Message;
 use std::{sync::Arc, time::Duration};
 use support::*;
-use tokio::time::timeout;
+use ycoding_core::exec::timeout;
 use ycoding_core::{
     platform::{
         keep_awake,
@@ -106,7 +106,7 @@ fn held(awake: &keep_awake::Service) -> bool {
     awake.get().defer_hold == Some(true)
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn defer_is_family_wide_and_persists_through_user_prompts_and_archive() {
     timeout(Duration::from_secs(60), async {
         let server = start(services(LocalAuth::disabled(), true), standard().unwrap()).await;

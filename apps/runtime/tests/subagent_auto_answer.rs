@@ -4,7 +4,7 @@ mod production_owner;
 mod support;
 
 use std::{collections::BTreeMap, path::Path, time::Duration};
-use tokio::time::timeout;
+use ycoding_core::exec::timeout;
 use ycoding_core::{
     job::StartInput,
     resources::{catalog::models_dev, config},

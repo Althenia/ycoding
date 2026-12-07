@@ -63,8 +63,8 @@ struct Recorder {
     attach: Mutex<Result<ComputerStatus, Error>>,
     connection_name: Mutex<Option<String>>,
     hold: bool,
-    entered: tokio::sync::Notify,
-    proceed: tokio::sync::Notify,
+    entered: maitake_sync::WaitQueue,
+    proceed: maitake_sync::WaitQueue,
 }
 impl Recorder {
     fn new(hold: bool) -> Arc<Self> {
@@ -100,8 +100,8 @@ impl Transport for Recorder {
         self.requests.lock().unwrap().push(input);
         Box::pin(async {
             if self.hold {
-                self.entered.notify_one();
-                self.proceed.notified().await;
+                self.entered.wake();
+                let _ = self.proceed.wait().await;
             }
             self.attach.lock().unwrap().clone()
         })
@@ -126,7 +126,7 @@ fn unavailable() -> Computer {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn the_expected_target_reaches_the_transport_unchanged_and_absence_stays_absent() {
     let store = store();
     let service = Access::new(store.client(), Arc::new(|| Ok(ready())));
@@ -157,7 +157,7 @@ async fn the_expected_target_reaches_the_transport_unchanged_and_absence_stays_a
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_target_mismatch_reported_by_the_transport_is_published_as_target_changed_without_a_target()
  {
     let store = store();
@@ -190,7 +190,7 @@ async fn a_target_mismatch_reported_by_the_transport_is_published_as_target_chan
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn names_and_targets_round_trip_in_every_optional_combination() {
     let store = store();
     let service = Access::new(store.client(), Arc::new(|| Ok(ready())));
@@ -236,7 +236,7 @@ async fn names_and_targets_round_trip_in_every_optional_combination() {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn names_are_bounded_and_control_characters_are_replaced() {
     let store = store();
     let service = Access::new(store.client(), Arc::new(|| Ok(ready())));
@@ -261,7 +261,7 @@ async fn names_are_bounded_and_control_characters_are_replaced() {
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_malformed_transport_target_is_never_published() {
     let store = store();
     let service = Access::new(store.client(), Arc::new(|| Ok(ready())));
@@ -305,7 +305,7 @@ async fn a_malformed_transport_target_is_never_published() {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_disabled_or_unready_access_never_reaches_the_transport_with_an_expected_target() {
     let store = store();
     let readiness = Arc::new(Mutex::new(ready()));
@@ -332,7 +332,7 @@ async fn a_disabled_or_unready_access_never_reaches_the_transport_with_an_expect
     assert_eq!(transport.requests(), Vec::new());
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_failed_transport_completion_is_unavailable_and_never_a_confirmed_attach() {
     let store = store();
     let service = Access::new(store.client(), Arc::new(|| Ok(ready())));
@@ -358,7 +358,7 @@ async fn a_failed_transport_completion_is_unavailable_and_never_a_confirmed_atta
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_completion_after_a_binding_change_cannot_publish_an_attached_computer() {
     for change in ["revoke", "revoke-and-restore", "profile", "owner"] {
         let store = store();
@@ -371,7 +371,7 @@ async fn a_completion_after_a_binding_change_cannot_publish_an_attached_computer
         service.set(true, 0).await.unwrap();
         let transport = Recorder::new(true);
         let owner = service.attach_transport(transport.clone()).unwrap();
-        let attaching = tokio::spawn({
+        let attaching = ycoding_core::exec::spawn({
             let service = service.clone();
             async move {
                 service
@@ -380,7 +380,7 @@ async fn a_completion_after_a_binding_change_cannot_publish_an_attached_computer
                     .unwrap()
             }
         });
-        transport.entered.notified().await;
+        let _ = transport.entered.wait().await;
         match change {
             "revoke" => {
                 service.set(false, 1).await.unwrap();
@@ -392,7 +392,7 @@ async fn a_completion_after_a_binding_change_cannot_publish_an_attached_computer
             "profile" => configuration.lock().unwrap().profile = Some("replacement".into()),
             _ => owner.release(),
         }
-        transport.proceed.notify_one();
+        transport.proceed.wake();
         let status = attaching.await.unwrap();
         assert_eq!(transport.requests().len(), 1, "{change}");
         match change {
@@ -405,14 +405,14 @@ async fn a_completion_after_a_binding_change_cannot_publish_an_attached_computer
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_replacement_owner_does_not_inherit_the_previous_attach_result() {
     let store = store();
     let service = Access::new(store.client(), Arc::new(|| Ok(ready())));
     service.set(true, 0).await.unwrap();
     let first = Recorder::new(true);
     let owner = service.attach_transport(first.clone()).unwrap();
-    let attaching = tokio::spawn({
+    let attaching = ycoding_core::exec::spawn({
         let service = service.clone();
         async move {
             service
@@ -421,12 +421,12 @@ async fn a_replacement_owner_does_not_inherit_the_previous_attach_result() {
                 .unwrap()
         }
     });
-    first.entered.notified().await;
+    let _ = first.entered.wait().await;
     owner.release();
     let second = Recorder::new(false);
     *second.computer.lock().unwrap() = Ok(ComputerStatus::new(ComputerState::Detached, None));
     let _replacement = service.attach_transport(second.clone()).unwrap();
-    first.proceed.notify_one();
+    first.proceed.wake();
     let status = attaching.await.unwrap();
     assert_eq!(status.computer, None);
     assert_eq!(status.connection.state, "unavailable");
@@ -509,7 +509,7 @@ fn owner_keys_and_receipt_revisions_match_the_canonical_typescript_vectors() {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn names_trim_like_javascript_and_slice_by_utf16_units() {
     let store = store();
     let service = Access::new(store.client(), Arc::new(|| Ok(ready())));

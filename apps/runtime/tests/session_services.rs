@@ -5,7 +5,7 @@ use support::*;
 use ycoding_protocol::v5;
 use ycoding_runtime::{LocalAuth, standard};
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn existing_session_services_are_available_over_the_socket() {
     let server = start(services(LocalAuth::disabled(), true), standard().unwrap()).await;
     let mut client = Client::open(server.address(), &[]).await.unwrap();

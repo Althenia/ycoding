@@ -64,7 +64,7 @@ pub async fn usage(
     let id = invocation.session(&request.params.session_id)?;
     let sessions = core.sessions.clone();
     let read_id = id.clone();
-    let summary = tokio::task::spawn_blocking(move || {
+    let summary = ycoding_core::exec::spawn_blocking(move || {
         ycoding_core::session::usage_read::prepared_or_reason(&sessions, || {
             sessions.usage(&read_id)
         })
@@ -87,7 +87,7 @@ pub async fn usage_report(
     let input = report_input(&request.query)?;
     let sessions = core.sessions.clone();
     let read_id = id.clone();
-    let report = tokio::task::spawn_blocking(move || {
+    let report = ycoding_core::exec::spawn_blocking(move || {
         ycoding_core::session::usage_read::prepared_or_reason(&sessions, || {
             sessions.usage_report(&read_id, &input)
         })

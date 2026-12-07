@@ -1,6 +1,6 @@
 #![cfg(unix)]
+use see::sync as watch;
 use std::time::Duration;
-use tokio::sync::{mpsc, watch};
 use ycoding_core::platform::process::{
     self, Command, Input, KillOptions, KillSignal, Output, PipeOptions, PipeSource, RunOptions,
     StreamKind,
@@ -10,7 +10,7 @@ fn command(text: &str) -> Command {
     Command::new("/bin/sh", ["-c", text])
 }
 
-#[tokio::test]
+#[compio::test]
 async fn pipelines_preserve_stage_options_and_select_stdout_stderr_or_all() {
     let first = command("printf 'hello world'");
     let second = command("tr 'a-z' 'A-Z'");
@@ -53,10 +53,10 @@ async fn pipelines_preserve_stage_options_and_select_stdout_stderr_or_all() {
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn stdin_streams_on_commands_and_run_options_and_propagates_input_failure() {
     for in_command in [true, false] {
-        let (send, receive) = mpsc::channel(2);
+        let (send, receive) = async_channel::bounded(2);
         send.send(Ok(b"first".to_vec())).await.unwrap();
         send.send(Ok(b"second".to_vec())).await.unwrap();
         drop(send);
@@ -72,7 +72,7 @@ async fn stdin_streams_on_commands_and_run_options_and_propagates_input_failure(
             b"firstsecond"
         );
     }
-    let (send, receive) = mpsc::channel(1);
+    let (send, receive) = async_channel::bounded(1);
     send.send(Err(std::io::Error::other("input fixture failed")))
         .await
         .unwrap();
@@ -90,7 +90,7 @@ async fn stdin_streams_on_commands_and_run_options_and_propagates_input_failure(
     assert!(error.to_string().contains("input fixture failed"));
 }
 
-#[tokio::test]
+#[compio::test]
 async fn cancellation_is_owned_preaborted_and_stream_safe() {
     let marker = std::env::temp_dir().join(format!("ycoding-wp009-cancel-{}", std::process::id()));
     let (cancel, signal) = watch::channel(true);
@@ -110,7 +110,7 @@ async fn cancellation_is_owned_preaborted_and_stream_safe() {
     assert!(!spawned, "preaborted work was spawned");
     drop(cancel);
     let (cancel, signal) = watch::channel(false);
-    let worker = tokio::spawn(process::run(
+    let worker = ycoding_core::exec::spawn(process::run(
         command(&format!(
             "printf '%s' $$ > '{}'; exec tail -f /dev/null",
             marker.display()
@@ -121,14 +121,14 @@ async fn cancellation_is_owned_preaborted_and_stream_safe() {
             ..Default::default()
         },
     ));
-    let pid = tokio::time::timeout(Duration::from_secs(3), async {
+    let pid = ycoding_core::exec::timeout(Duration::from_secs(3), async {
         loop {
             if let Ok(text) = std::fs::read_to_string(&marker)
                 && let Ok(pid) = text.parse::<u32>()
             {
                 break pid;
             }
-            tokio::task::yield_now().await;
+            ycoding_core::exec::yield_now().await;
         }
     })
     .await
@@ -137,7 +137,7 @@ async fn cancellation_is_owned_preaborted_and_stream_safe() {
     assert!(process::is_alive(pid).unwrap());
     cancel.send(true).unwrap();
     assert!(
-        tokio::time::timeout(Duration::from_secs(2), worker)
+        ycoding_core::exec::timeout(Duration::from_secs(2), worker)
             .await
             .unwrap()
             .unwrap()
@@ -158,14 +158,14 @@ async fn cancellation_is_owned_preaborted_and_stream_safe() {
     let pid = stream.control().pid();
     cancel.send(true).unwrap();
     assert!(
-        tokio::time::timeout(Duration::from_secs(2), stream.next())
+        ycoding_core::exec::timeout(Duration::from_secs(2), stream.next())
             .await
             .unwrap()
             .is_err()
     );
     assert!(!process::is_alive(pid).unwrap());
 }
-#[tokio::test]
+#[compio::test]
 async fn shell_routing_descriptions_and_graceful_early_exit_are_observable() {
     let mut cmd = Command::new("printf", ["routed"]);
     cmd.shell = Some(process::ShellRoute::System);
@@ -177,12 +177,12 @@ async fn shell_routing_descriptions_and_graceful_early_exit_are_observable() {
     ))
     .await
     .unwrap();
-    let mut output = child.take_output().unwrap();
+    let output = child.take_output().unwrap();
     assert_eq!(output.recv().await.unwrap().bytes, b"READY");
-    let started = tokio::time::Instant::now();
+    let started = std::time::Instant::now();
     let exit = child.shutdown(Duration::from_millis(500)).await.unwrap();
     let mut text = Vec::new();
-    while let Some(chunk) = output.recv().await {
+    while let Ok(chunk) = output.recv().await {
         text.extend(chunk.bytes);
     }
     assert_eq!(text, b"TERM");
@@ -191,7 +191,7 @@ async fn shell_routing_descriptions_and_graceful_early_exit_are_observable() {
     assert!(started.elapsed() < Duration::from_millis(400));
 }
 
-#[tokio::test]
+#[compio::test]
 async fn per_command_detach_and_kill_overrides_and_stdio_modes() {
     let mut cmd = command("printf READY; exec tail -f /dev/null");
     cmd.detached = false;
@@ -201,7 +201,7 @@ async fn per_command_detach_and_kill_overrides_and_stdio_modes() {
     };
     let mut child = process::spawn(cmd).await.unwrap();
     let pid = child.pid() as i32;
-    let mut output = child.take_output().unwrap();
+    let output = child.take_output().unwrap();
     assert_eq!(output.recv().await.unwrap().bytes, b"READY");
     assert_ne!(unsafe { libc::getsid(pid) }, pid);
     child.terminate(process::Termination::Killed).await.unwrap();
@@ -215,13 +215,13 @@ async fn per_command_detach_and_kill_overrides_and_stdio_modes() {
     assert!(result.stderr.is_empty());
 }
 
-#[tokio::test]
+#[compio::test]
 async fn extra_fds_are_writable_readable_sparse_and_pipeline_targets() {
     let mut cmd = command("read value <&3; printf '%s' \"$value\" >&5; printf ignored >&4");
     cmd.additional_fds.insert(3, process::FdDirection::Input);
     cmd.additional_fds.insert(5, process::FdDirection::Output);
     let mut child = process::spawn(cmd).await.unwrap();
-    let mut output = child.take_output().unwrap();
+    let output = child.take_output().unwrap();
     child
         .control()
         .write_fd(3, b"extra\n".to_vec())
@@ -229,7 +229,7 @@ async fn extra_fds_are_writable_readable_sparse_and_pipeline_targets() {
         .unwrap();
     child.control().close_fd(3).await.unwrap();
     let mut extra = Vec::new();
-    while let Some(chunk) = output.recv().await {
+    while let Ok(chunk) = output.recv().await {
         if chunk.kind == StreamKind::Fd(5) {
             extra.extend(chunk.bytes);
         }

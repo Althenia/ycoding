@@ -1,3 +1,10 @@
+use compio::{
+    BufResult,
+    io::{AsyncRead, AsyncWriteExt},
+    net::{TcpListener, TcpStream},
+};
+use futures_util::FutureExt;
+use maitake_sync::WaitQueue;
 use serde_json::{Value, json};
 use std::{
     collections::VecDeque,
@@ -8,13 +15,8 @@ use std::{
     },
     time::Duration,
 };
-use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
-    net::{TcpListener, TcpStream},
-    sync::Notify,
-    task::{JoinHandle, JoinSet},
-};
 use ycoding_ai::route::{AttemptPhase, Executor};
+use ycoding_core::exec::{JoinSet, TaskHandle};
 use ycoding_core::{
     resources::{
         agent,
@@ -129,9 +131,9 @@ fn frames(mode: Mode, text: &str, finish: Option<&str>, usage: bool) -> String {
 
 async fn read_request(socket: &mut TcpStream) -> Value {
     let mut bytes = Vec::new();
-    let mut buffer = [0u8; 8192];
     let boundary = loop {
-        let count = socket.read(&mut buffer).await.unwrap();
+        let BufResult(res, buffer) = socket.read(Vec::with_capacity(8192)).await;
+        let count = res.unwrap();
         assert_ne!(count, 0, "provider request ended before its headers");
         bytes.extend_from_slice(&buffer[..count]);
         if let Some(boundary) = bytes.windows(4).position(|bytes| bytes == b"\r\n\r\n") {
@@ -148,7 +150,8 @@ async fn read_request(socket: &mut TcpStream) -> Value {
         })
         .unwrap();
     while bytes.len() < boundary + length {
-        let count = socket.read(&mut buffer).await.unwrap();
+        let BufResult(res, buffer) = socket.read(Vec::with_capacity(8192)).await;
+        let count = res.unwrap();
         assert_ne!(count, 0, "provider request ended before its body");
         bytes.extend_from_slice(&buffer[..count]);
     }
@@ -158,14 +161,13 @@ async fn read_request(socket: &mut TcpStream) -> Value {
 struct Provider {
     seen: Mutex<Vec<Value>>,
     replies: Mutex<VecDeque<Reply>>,
-    arrived: Notify,
+    arrived: WaitQueue,
 }
 
 async fn serve(mut socket: TcpStream, provider: Arc<Provider>, mode: Mode, shutdown: Cancellation) {
-    let body = tokio::select! {
-        biased;
-        _ = shutdown.cancelled() => return,
-        body = read_request(&mut socket) => body,
+    let body = futures_util::select_biased! {
+        _ = shutdown.cancelled().fuse() => return,
+        body = read_request(&mut socket).fuse() => body,
     };
     provider.seen.lock().unwrap().push(body);
     let reply = provider
@@ -174,7 +176,7 @@ async fn serve(mut socket: TcpStream, provider: Arc<Provider>, mode: Mode, shutd
         .unwrap()
         .pop_front()
         .expect("unexpected physical attempt");
-    provider.arrived.notify_one();
+    provider.arrived.wake();
     let (status, kind, body) = match reply {
         Reply::Stream { text, finish, usage } => (200, "text/event-stream", frames(mode, &text, finish, usage)),
         Reply::Http(status, body) => (status, "application/json", body.to_owned()),
@@ -188,11 +190,9 @@ async fn serve(mut socket: TcpStream, provider: Arc<Provider>, mode: Mode, shutd
         ).to_owned()),
         Reply::Disconnect => return,
         Reply::Hold => {
-            let mut byte = [0];
-            tokio::select! {
-                biased;
-                _ = shutdown.cancelled() => {},
-                result = socket.read(&mut byte) => assert!(matches!(result, Ok(0) | Err(_))),
+            futures_util::select_biased! {
+                _ = shutdown.cancelled().fuse() => {},
+                result = socket.read(Vec::with_capacity(1)).fuse() => assert!(matches!(result.0, Ok(0) | Err(_))),
             }
             return;
         }
@@ -201,11 +201,10 @@ async fn serve(mut socket: TcpStream, provider: Arc<Provider>, mode: Mode, shutd
         "HTTP/1.1 {status} Response\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
     );
-    tokio::select! {
-        biased;
-        _ = shutdown.cancelled() => {},
-        result = socket.write_all(response.as_bytes()) => {
-            if let Err(error) = result {
+    futures_util::select_biased! {
+        _ = shutdown.cancelled().fuse() => {},
+        result = socket.write_all(response).fuse() => {
+            if let Err(error) = result.0 {
                 assert!(matches!(error.kind(), std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::ConnectionAborted));
             }
         },
@@ -219,7 +218,7 @@ struct World {
     started: Arc<AtomicUsize>,
     settled: Arc<AtomicUsize>,
     shutdown: Cancellation,
-    server: Option<JoinHandle<()>>,
+    server: Option<TaskHandle<()>>,
 }
 
 impl World {
@@ -229,24 +228,36 @@ impl World {
         let provider = Arc::new(Provider {
             seen: Mutex::new(Vec::new()),
             replies: Mutex::new(replies.into()),
-            arrived: Notify::new(),
+            arrived: WaitQueue::new(),
         });
         let shutdown = Cancellation::default();
         let server = {
             let provider = provider.clone();
             let shutdown = shutdown.clone();
-            tokio::spawn(async move {
+            ycoding_core::exec::spawn(async move {
                 let mut peers = JoinSet::new();
                 loop {
-                    tokio::select! {
-                        biased;
-                        _ = shutdown.cancelled() => break,
-                        result = peers.join_next(), if !peers.is_empty() => result.unwrap().unwrap(),
-                        accepted = listener.accept() => {
-                            let (socket, _) = accepted.unwrap();
-                            peers.spawn(serve(socket, provider.clone(), mode, shutdown.clone()));
+                    let accepted = if peers.is_empty() {
+                        futures_util::select_biased! {
+                            _ = shutdown.cancelled().fuse() => break,
+                            accepted = listener.accept().fuse() => accepted,
                         }
-                    }
+                    } else {
+                        let next = futures_util::select_biased! {
+                            _ = shutdown.cancelled().fuse() => break,
+                            result = peers.join_next().fuse() => {
+                                result.unwrap().unwrap();
+                                None
+                            }
+                            accepted = listener.accept().fuse() => Some(accepted),
+                        };
+                        let Some(accepted) = next else {
+                            continue;
+                        };
+                        accepted
+                    };
+                    let (socket, _) = accepted.unwrap();
+                    peers.spawn(serve(socket, provider.clone(), mode, shutdown.clone()));
                 }
                 while let Some(result) = peers.join_next().await {
                     result.unwrap();
@@ -461,7 +472,7 @@ impl World {
 
     async fn stop(&mut self) {
         self.shutdown.cancel();
-        tokio::time::timeout(Duration::from_secs(3), self.server.take().unwrap())
+        ycoding_core::exec::timeout(Duration::from_secs(3), self.server.take().unwrap())
             .await
             .unwrap()
             .unwrap();
@@ -471,14 +482,14 @@ impl World {
 impl Drop for World {
     fn drop(&mut self) {
         self.shutdown.cancel();
-        if let Some(server) = self.server.take() {
+        if let Some(mut server) = self.server.take() {
             server.abort();
         }
     }
 }
 
 async fn bounded<T>(future: impl std::future::Future<Output = T>) -> T {
-    tokio::time::timeout(Duration::from_secs(5), future)
+    ycoding_core::exec::timeout(Duration::from_secs(5), future)
         .await
         .expect("decision boundary did not settle")
 }
@@ -487,7 +498,7 @@ fn assert_error(result: Result<JsonValue, decision::Error>, expected: &str) {
     assert_eq!(format!("{:?}", result.unwrap_err()), expected);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn strict_json_request_and_valid_json_settlement() {
     for mode in [Mode::Anthropic, Mode::Responses] {
         let mut world = World::new(mode, 16384, vec![valid()]).await;
@@ -564,7 +575,7 @@ async fn strict_json_request_and_valid_json_settlement() {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn json_answers_restore_question_order_and_preserve_typed_grades_and_score() {
     let input = parse_json(r#"{"provider":"agent","request":{"state":{},"questions":[{"type":"predicate","name":"safe","instructions":"Read-only?"},{"type":"choice","name":"grade","instructions":"Grade independently","grade":true,"choices":[{"value":false},{"value":"false"}]},{"type":"score","name":"risk","instructions":"Score","levels":[{"label":"low"},{"label":"high"}]},{"type":"choice","name":"pick","instructions":"Choose one","choices":[{"value":false},{"value":"false"}]}]}}"#).unwrap();
     let grades = json!({"name":"grade","type":"choice","answer":null,"choice":null,"score":null,"confidence":0,"grades":[{"choice":"false","confidence":1,"evidence":"Supported"},{"choice":false,"confidence":0,"evidence":"Unsupported"}]});
@@ -605,7 +616,7 @@ async fn json_answers_restore_question_order_and_preserve_typed_grades_and_score
     world.stop().await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn invalid_graded_json_is_rejected_without_a_pick_or_partial_grades() {
     let input = parse_json(r#"{"provider":"agent","request":{"state":{},"questions":[{"type":"choice","name":"grade","instructions":"Grade independently","grade":true,"choices":[{"value":false},{"value":"false"}]}]}}"#).unwrap();
     let valid = json!({"name":"grade","type":"choice","answer":null,"choice":null,"score":null,"confidence":0,"grades":[{"choice":false,"confidence":0,"evidence":"Unsupported"},{"choice":"false","confidence":1,"evidence":"Supported"}]});
@@ -636,7 +647,7 @@ async fn invalid_graded_json_is_rejected_without_a_pick_or_partial_grades() {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn malformed_json_and_toon_recover_once_without_rewriting_model_visible_prefixes() {
     let toon = decision::toon::encode(
         &parse_json(&document(json!([
@@ -671,7 +682,7 @@ async fn malformed_json_and_toon_recover_once_without_rewriting_model_visible_pr
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn invalid_json_or_answers_exhaust_exactly_two_attempts() {
     let wrong = ANSWER.replace("\"answer\":true", "\"answer\":\"true\"");
     let duplicate = document(json!([
@@ -694,7 +705,7 @@ async fn invalid_json_or_answers_exhaust_exactly_two_attempts() {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn truncation_expands_only_the_token_limit_within_the_model_ceiling() {
     for (limit, expected) in [(16384, 8192), (6000, 6000), (2048, 4096)] {
         let mut world = World::new(
@@ -725,7 +736,7 @@ async fn truncation_expands_only_the_token_limit_within_the_model_ceiling() {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn missing_terminal_provider_output_recovers_without_token_expansion() {
     let mut world = World::new(
         Mode::Anthropic,
@@ -748,7 +759,7 @@ async fn missing_terminal_provider_output_recovers_without_token_expansion() {
     world.stop().await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn truncation_exhaustion_retains_its_typed_reason() {
     let mut world = World::new(
         Mode::Anthropic,
@@ -777,7 +788,7 @@ async fn truncation_exhaustion_retains_its_typed_reason() {
     world.stop().await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn typed_refusal_is_a_success_without_a_recovery_attempt() {
     let refusal = json!({"name":"safe","type":"refusal","answer":null,"choice":null,"score":null,"confidence":0});
     let mut world = World::new(
@@ -794,7 +805,7 @@ async fn typed_refusal_is_a_success_without_a_recovery_attempt() {
     world.stop().await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn provider_refusal_auth_quota_rate_limit_and_bad_requests_are_not_retried() {
     for (reply, reason) in [
         (
@@ -856,7 +867,7 @@ async fn provider_refusal_auth_quota_rate_limit_and_bad_requests_are_not_retried
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn transport_and_server_internal_failures_recover_on_one_new_request() {
     for reply in [
         Reply::Disconnect,
@@ -881,7 +892,7 @@ async fn transport_and_server_internal_failures_recover_on_one_new_request() {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn unexpected_tool_output_is_rejected_and_recovered_without_executing_tools() {
     let mut world = World::new(Mode::Anthropic, 16384, vec![Reply::ToolCall, valid()]).await;
     let result = bounded(world.evaluate(&parse_json(INPUT).unwrap(), &Cancellation::default()))
@@ -898,7 +909,7 @@ async fn unexpected_tool_output_is_rejected_and_recovered_without_executing_tool
     world.stop().await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn unverified_compatible_route_has_no_physical_or_durable_request() {
     let mut world = World::new(Mode::Compatible, 16384, vec![valid()]).await;
     assert_error(
@@ -909,7 +920,7 @@ async fn unverified_compatible_route_has_no_physical_or_durable_request() {
     world.stop().await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn missing_usage_stays_absent_and_reported_usage_is_not_reconstructed() {
     for first in [false, true] {
         let mut world = World::new(
@@ -949,7 +960,7 @@ async fn missing_usage_stays_absent_and_reported_usage_is_not_reconstructed() {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn exact_utf8_input_and_output_byte_limits_are_accepted() {
     let text = document(json!([serde_json::from_str::<Value>(ANSWER).unwrap()]));
     let remaining = BYTE_LIMIT - text.len();
@@ -986,7 +997,7 @@ async fn exact_utf8_input_and_output_byte_limits_are_accepted() {
     world.stop().await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn byte_limits_are_utf8_exact_and_oversized_output_is_not_retried() {
     let mut world = World::new(
         Mode::Anthropic,
@@ -1028,7 +1039,7 @@ async fn byte_limits_are_utf8_exact_and_oversized_output_is_not_retried() {
     world.stop().await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn an_unavailable_decision_agent_dispatches_nothing() {
     let mut world = World::new(Mode::Anthropic, 16384, vec![]).await;
     world.decision.agents =
@@ -1041,7 +1052,7 @@ async fn an_unavailable_decision_agent_dispatches_nothing() {
     world.stop().await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn cancellation_before_dispatch_or_during_a_request_never_recovers() {
     let mut world = World::new(Mode::Anthropic, 16384, vec![Reply::Hold]).await;
     let cancellation = Cancellation::default();
@@ -1054,14 +1065,17 @@ async fn cancellation_before_dispatch_or_during_a_request_never_recovers() {
     let cancellation = Cancellation::default();
     let input = parse_json(INPUT).unwrap();
     let result = {
-        let evaluation = world.evaluate(&input, &cancellation);
-        tokio::pin!(evaluation);
+        let mut evaluation = std::pin::pin!(world.evaluate(&input, &cancellation));
         bounded(async {
-            tokio::select! {
-                result = &mut evaluation => panic!("request settled before cancellation: {result:?}"),
-                _ = world.provider.arrived.notified() => {},
+            let arrived = std::pin::pin!(world.provider.arrived.wait());
+            match futures_util::future::select(evaluation.as_mut(), arrived).await {
+                futures_util::future::Either::Left((result, _)) => {
+                    panic!("request settled before cancellation: {result:?}")
+                }
+                futures_util::future::Either::Right((_, _)) => {}
             }
-        }).await;
+        })
+        .await;
         cancellation.cancel();
         bounded(evaluation).await
     };
@@ -1070,11 +1084,11 @@ async fn cancellation_before_dispatch_or_during_a_request_never_recovers() {
     world.stop().await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn two_twenty_five_second_attempts_settle_within_the_sixty_second_budget() {
     let mut world = World::new(Mode::Anthropic, 16384, vec![Reply::Hold, Reply::Hold]).await;
-    let started = tokio::time::Instant::now();
-    let result = tokio::time::timeout(
+    let started = std::time::Instant::now();
+    let result = ycoding_core::exec::timeout(
         Duration::from_secs(55),
         world.evaluate(&parse_json(INPUT).unwrap(), &Cancellation::default()),
     )
@@ -1095,7 +1109,7 @@ fn hidden(id: &str, pin: Option<&str>) -> ycoding_schema::agent::Info {
     agent
 }
 
-#[tokio::test]
+#[compio::test]
 async fn text_questions_return_bounded_text_and_reject_overlong_or_blank_text() {
     let input = parse_json(r#"{"provider":"agent","request":{"state":{"field":"name"},"questions":[{"type":"text","name":"reply","instructions":"Answer the field","maxLength":5}]}}"#).unwrap();
     let text = |value: &str| {
@@ -1137,7 +1151,7 @@ async fn text_questions_return_bounded_text_and_reject_overlong_or_blank_text() 
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn every_evaluation_appends_one_audit_without_raw_answers_or_prompts() {
     let input = parse_json(r#"{"provider":"agent","request":{"state":{"secret":"do-not-store"},"questions":[{"type":"choice","name":"route","instructions":"Pick","choices":[{"value":"Fast"},{"value":"Careful"}]}]}}"#).unwrap();
     let mut world = World::new(
@@ -1181,7 +1195,7 @@ async fn every_evaluation_appends_one_audit_without_raw_answers_or_prompts() {
     world.stop().await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn an_unavailable_decision_pin_never_hops_to_another_route() {
     let mut world = World::new(Mode::Responses, 16384, vec![valid()]).await;
     world.agents(vec![hidden(
@@ -1196,7 +1210,7 @@ async fn an_unavailable_decision_pin_never_hops_to_another_route() {
     world.stop().await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn invocation_keys_must_be_nonempty_and_bounded() {
     let world = World::new(Mode::Responses, 16384, vec![]).await;
     for key in [String::new(), "k".repeat(257)] {
@@ -1208,11 +1222,11 @@ async fn invocation_keys_must_be_nonempty_and_bounded() {
     assert!(world.seen().is_empty());
 }
 
-#[tokio::test]
+#[compio::test]
 async fn keyed_evaluations_join_one_request_and_reuse_the_settled_result() {
     let mut world = World::new(Mode::Responses, 16384, vec![valid(), valid()]).await;
     let input = parse_json(INPUT).unwrap();
-    let (first, second) = tokio::join!(
+    let (first, second) = futures_util::join!(
         world.evaluate_as(&input, Some("tool:msg_one:call_one")),
         world.evaluate_as(&input, Some("tool:msg_one:call_one")),
     );
@@ -1264,7 +1278,7 @@ fn system_text(body: &Value) -> String {
     parts.join("\n")
 }
 
-#[tokio::test]
+#[compio::test]
 async fn every_decision_agent_sends_the_shared_line_once_in_its_effective_system() {
     let roots = ycoding_core::resources::config::Roots::development(&std::env::temp_dir().join(
         format!("ycoding-decision_agent-prompts-{}", std::process::id()),
@@ -1310,7 +1324,7 @@ async fn every_decision_agent_sends_the_shared_line_once_in_its_effective_system
     }
 }
 
-#[tokio::test]
+#[compio::test]
 #[ignore = "local synthetic decision contention measurement"]
 async fn concurrent_decision_wake_latency() {
     let replies = (0..45).map(|_| valid()).collect();
@@ -1333,7 +1347,7 @@ async fn concurrent_decision_wake_latency() {
                     start.elapsed().as_micros()
                 })
             });
-            let latency = tokio::join!(a, b, c, d, e, f, g, h);
+            let latency = futures_util::join!(a, b, c, d, e, f, g, h);
             let dispatched = world.seen().len() - seen;
             assert_eq!(dispatched, if shared { 1 } else { 8 });
             eprintln!(

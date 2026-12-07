@@ -20,7 +20,7 @@ use ycoding_runtime::{Core, Identity, LocalAuth, Production, Services, standard}
 fn exact_ts_openrouter_smoke_block_loads_registers_key_integration_and_resolves_native_model() {
     production_owner::run(|host| {
         Box::pin(async move {
-            tokio::time::timeout(Duration::from_secs(90), flow(host))
+            ycoding_core::exec::timeout(Duration::from_secs(90), flow(host))
                 .await
                 .unwrap();
         })

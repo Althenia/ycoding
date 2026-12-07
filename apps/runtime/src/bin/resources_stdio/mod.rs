@@ -76,7 +76,7 @@ fn dispatch(input: JsonValue) -> Result<JsonValue, Error> {
             {
                 return Err(Error::InvalidConcept);
             }
-            let runtime = tokio::runtime::Builder::new_current_thread().build()?;
+            let runtime = compio::runtime::Runtime::new()?;
             let skills = runtime
                 .block_on(skill::Service::list_resolved(sources))
                 .map_err(|_| Error::Unavailable)?;

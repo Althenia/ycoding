@@ -49,9 +49,9 @@ fn modes(id: &str) -> (DecisionMode, DecisionMode, DecisionMode) {
     (state.permissions, state.guardrails, state.answers)
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn saved_defaults_apply_to_new_root_sessions_only() {
-    tokio::time::timeout(Duration::from_secs(60), async {
+    ycoding_core::exec::timeout(Duration::from_secs(60), async {
         let root = std::env::temp_dir().join(format!("ycoding-defaults-{}", std::process::id()));
         std::fs::create_dir_all(&root).unwrap();
         let root = std::fs::canonicalize(root).unwrap();

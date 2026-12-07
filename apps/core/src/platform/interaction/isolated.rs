@@ -5,21 +5,26 @@ use super::{
     script::{self, Runner},
     text, uuid, validation,
 };
-use crate::platform::{
-    browser::cdp::{Client, Event},
-    computer::Future,
+use crate::{
+    exec::TaskHandle,
+    platform::{
+        browser::cdp::{Client, Event},
+        computer::Future,
+    },
 };
+use futures_util::FutureExt;
+use see::sync as watch;
 use serde_json::{Value, json};
 use std::{
     collections::{HashMap, HashSet},
     path::PathBuf,
+    pin::pin,
     sync::{
         Arc, Mutex, Weak,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::Duration,
 };
-use tokio::{sync::watch, task::JoinHandle};
 use url::Url;
 
 pub struct Isolated {
@@ -28,7 +33,7 @@ pub struct Isolated {
     offers: Mutex<HashMap<String, Offer>>,
     prepared: Mutex<HashMap<String, (Value, IsolatedConsent)>>,
     active: Mutex<HashMap<String, Arc<Active>>>,
-    tasks: Mutex<Vec<JoinHandle<()>>>,
+    tasks: Mutex<Vec<TaskHandle<()>>>,
     cancel: watch::Sender<bool>,
     executable: PathBuf,
 }
@@ -66,27 +71,53 @@ impl Isolated {
         let weak = Arc::downgrade(self);
         let channel = native.clone();
         let mut cancel = self.cancel.subscribe();
-        let task = tokio::spawn(async move {
+        let task = crate::exec::spawn(async move {
             loop {
-                tokio::select! {
-                    _=cancel.wait_for(|v|*v)=>break,
-                    event=events.recv()=>match event {
-                        Ok((key,request))if key=="chrome-isolated"=>{
-                            let Some(owner)=weak.upgrade()else{break;};
-                            let channel=channel.clone();
-                            let task=tokio::spawn(async move{
-                                let id=text(&request,"candidateID").to_owned();
-                                let Some(scoped)=channel.cancellation(&id)else{return;};
-                                let choice=request.clone();
-                                channel.consent(&request,scoped,move|targets,scoped|async move{
-                                    if targets.len()!=1 || targets[0]["kind"]!="chrome-isolated"{return Err(Error("target_mismatch").into());}
-                                    owner.approve(&choice,&targets[0],scoped).await
-                                }).await;
-                            });
-                            if let Some(owner)=weak.upgrade(){owner.tasks.lock().unwrap_or_else(|e|e.into_inner()).push(task);}
-                        },
-                        Ok(_)=>{},Err(_)=>break,
+                enum LoopEvent {
+                    Cancel,
+                    Event(Result<(String, Value), async_broadcast::RecvError>),
+                }
+                let event = {
+                    let mut cancel_fut = pin!(cancel.wait_for(|v| *v).fuse());
+                    let mut recv_fut = pin!(events.recv().fuse());
+                    futures_util::select! {
+                        _ = cancel_fut => LoopEvent::Cancel,
+                        event = recv_fut => LoopEvent::Event(event),
                     }
+                };
+                match event {
+                    LoopEvent::Cancel => break,
+                    LoopEvent::Event(Ok((key, request))) if key == "chrome-isolated" => {
+                        let Some(owner) = weak.upgrade() else {
+                            break;
+                        };
+                        let channel = channel.clone();
+                        let task = crate::exec::spawn(async move {
+                            let id = text(&request, "candidateID").to_owned();
+                            let Some(scoped) = channel.cancellation(&id) else {
+                                return;
+                            };
+                            let choice = request.clone();
+                            channel
+                                .consent(&request, scoped, move |targets, scoped| async move {
+                                    if targets.len() != 1 || targets[0]["kind"] != "chrome-isolated"
+                                    {
+                                        return Err(Error("target_mismatch").into());
+                                    }
+                                    owner.approve(&choice, &targets[0], scoped).await
+                                })
+                                .await;
+                        });
+                        if let Some(owner) = weak.upgrade() {
+                            owner
+                                .tasks
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .push(task);
+                        }
+                    }
+                    LoopEvent::Event(Ok(_)) => {}
+                    LoopEvent::Event(Err(_)) => break,
                 }
             }
         });
@@ -251,8 +282,15 @@ impl Isolated {
             let mut stopped = active.consent.cancelled();
             let lease = id.clone();
             let mut pipe_stop = pipe.cancel.subscribe();
-            let task = tokio::spawn(async move {
-                tokio::select! {_=lost.wait_for(|v|*v)=>{native.stop(&lease,"target_lost");},_=stopped.wait_for(|v|*v)=>{native.stop(&lease,"stopped");},_=pipe_stop.wait_for(|v|*v)=>{native.stop(&lease,"target_lost");}}
+            let task = crate::exec::spawn(async move {
+                let mut lost_fut = pin!(lost.wait_for(|v| *v).fuse());
+                let mut stopped_fut = pin!(stopped.wait_for(|v| *v).fuse());
+                let mut pipe_fut = pin!(pipe_stop.wait_for(|v| *v).fuse());
+                futures_util::select! {
+                    _ = lost_fut => { native.stop(&lease, "target_lost"); }
+                    _ = stopped_fut => { native.stop(&lease, "stopped"); }
+                    _ = pipe_fut => { native.stop(&lease, "target_lost"); }
+                }
             });
             self.tasks
                 .lock()
@@ -288,7 +326,7 @@ impl Isolated {
         }
     }
     pub async fn shutdown(&self) -> Result<(), Error> {
-        self.cancel.send_replace(true);
+        let _ = self.cancel.send_replace(true);
         if let Some(native) = self.native.lock().unwrap_or_else(|e| e.into_inner()).take() {
             native.disconnect();
         }
@@ -312,7 +350,7 @@ impl Isolated {
 }
 impl Drop for Isolated {
     fn drop(&mut self) {
-        self.cancel.send_replace(true);
+        let _ = self.cancel.send_replace(true);
     }
 }
 struct IsolatedDriver(Weak<Isolated>);
@@ -351,7 +389,7 @@ pub struct Page {
     lost: watch::Sender<bool>,
     transition: AtomicBool,
     preview_epoch: AtomicU64,
-    events: Mutex<Option<JoinHandle<()>>>,
+    events: Mutex<Option<TaskHandle<()>>>,
     runner: Runner,
 }
 impl Page {
@@ -478,7 +516,7 @@ impl Page {
         });
         let mut events = client.subscribe();
         let weak = Arc::downgrade(&page);
-        let task = tokio::spawn(async move {
+        let task = crate::exec::spawn(async move {
             loop {
                 match events.recv().await {
                     Ok(event) => {
@@ -486,13 +524,13 @@ impl Page {
                             break;
                         };
                         if page.event(event).await.is_err() {
-                            page.lost.send_replace(true);
+                            let _ = page.lost.send_replace(true);
                             break;
                         }
                     }
                     Err(_) => {
                         if let Some(page) = weak.upgrade() {
-                            page.lost.send_replace(true);
+                            let _ = page.lost.send_replace(true);
                         }
                         break;
                     }
@@ -620,7 +658,7 @@ impl Page {
                 u.origin().ascii_serialization() == self.origin && u.path() == self.pathname
             });
         if !matches {
-            self.lost.send_replace(true);
+            let _ = self.lost.send_replace(true);
             return Err(Error("target_lost"));
         }
         if self.context.load(Ordering::Acquire) != 0
@@ -664,7 +702,14 @@ impl Page {
                 }
             }
         };
-        tokio::select! {r=tokio::time::timeout(Duration::from_secs(10),completed)=>r.map_err(|_|Error("target_lost"))??,_=cancel.wait_for(|v|*v)=>return Err(Error("stale"))};
+        {
+            let mut nav_fut = pin!(crate::exec::timeout(Duration::from_secs(10), completed).fuse());
+            let mut cancel_fut = pin!(cancel.wait_for(|v| *v).fuse());
+            futures_util::select! {
+                r = nav_fut => r.map_err(|_| Error("target_lost"))??,
+                _ = cancel_fut => return Err(Error("stale")),
+            }
+        }
         *self.document.lock().unwrap_or_else(|e| e.into_inner()) =
             text(&navigation, "loaderId").into();
         let world = self
@@ -758,7 +803,7 @@ impl Page {
         self.refs.lock().unwrap_or_else(|e| e.into_inner()).clear();
         let result = self.runner.run(lease, script, cancel).await?;
         if self.verify(super::signal()).await.is_err() {
-            self.lost.send_replace(true);
+            let _ = self.lost.send_replace(true);
         }
         Ok(result)
     }
@@ -832,9 +877,9 @@ impl Page {
         })
     }
     pub async fn close(&self) -> Result<(), Error> {
-        self.lost.send_replace(true);
+        let _ = self.lost.send_replace(true);
         let task = self.events.lock().unwrap_or_else(|e| e.into_inner()).take();
-        if let Some(task) = task {
+        if let Some(mut task) = task {
             task.abort();
             match task.await {
                 Ok(()) => {}
@@ -847,8 +892,8 @@ impl Page {
 }
 impl Drop for Page {
     fn drop(&mut self) {
-        self.lost.send_replace(true);
-        if let Some(task) = self.events.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        let _ = self.lost.send_replace(true);
+        if let Some(mut task) = self.events.lock().unwrap_or_else(|e| e.into_inner()).take() {
             task.abort();
         }
     }

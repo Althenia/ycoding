@@ -6,12 +6,12 @@ use icu_properties::props::{
 };
 use icu_properties::{CodePointMapData, CodePointSetData};
 use ring::digest::{Context, SHA256};
+use see::sync as watch;
 use serde_json::Value;
 use std::collections::{HashMap, VecDeque};
 use std::f64::consts::PI;
 use std::fmt;
 use std::sync::{Arc, Mutex, MutexGuard};
-use tokio::sync::watch;
 
 const SPEECH_RMS: f64 = 0.005;
 const REPLAY_LIMIT: usize = 256;
@@ -241,22 +241,26 @@ impl AudioProcessor {
                 let (sender, receiver) = watch::channel(None);
                 state.running = Some(receiver.clone());
                 let inner = self.inner.clone();
-                tokio::spawn(async move {
-                    let result = match tokio::spawn(inner.clone().process()).await {
+                crate::exec::spawn(async move {
+                    let result = match crate::exec::spawn(inner.clone().process()).await {
                         Ok(result) => result,
                         Err(_) => Err("Audio inference task failed".into()),
                     };
                     inner.lock().running = None;
                     let _ = sender.send(Some(result));
-                });
+                })
+                .detach();
                 receiver
             }
         };
-        let outcome = receiver
+        let waited = receiver
             .wait_for(Option::is_some)
             .await
-            .ok()
-            .and_then(|completion| completion.clone());
+            .map(|completion| completion.clone());
+        let outcome = match waited {
+            Ok(completion) => completion,
+            Err(_) => receiver.borrow_and_update().clone(),
+        };
         match outcome {
             Some(Ok(())) => Ok(()),
             Some(Err(message)) => Err(AudioError::Inference(message)),

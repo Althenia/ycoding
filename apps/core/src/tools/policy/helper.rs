@@ -2,6 +2,7 @@ use crate::{
     regexp::{Budget, RegExp},
     resources::config::Configuration,
 };
+use futures_util::FutureExt;
 use std::collections::BTreeMap;
 use ycoding_schema::{DecodeError, DomainDecode, JsonValue, LosslessString, ObjectEncoder, model};
 
@@ -777,7 +778,7 @@ async fn consume_inner<S: Events>(
     };
     let mut units = Vec::new();
     let mut bytes = 0;
-    let opened = tokio::select! {biased; _ = input.cancellation.cancelled() => {result.cancelled = true; None}, opened = open => Some(opened)};
+    let opened = futures_util::select_biased! { _ = input.cancellation.cancelled().fuse() => { result.cancelled = true; None }, opened = open.fuse() => Some(opened) };
     match opened {
         None => {}
         Some(Err(error)) => {
@@ -785,7 +786,7 @@ async fn consume_inner<S: Events>(
             result.error = Some(error);
         }
         Some(Ok(mut response)) => loop {
-            let next = tokio::select! {biased; _ = input.cancellation.cancelled() => {result.cancelled = true; break;}, next = response.next() => next};
+            let next = futures_util::select_biased! { _ = input.cancellation.cancelled().fuse() => { result.cancelled = true; break; }, next = response.next().fuse() => next };
             if let Ok(Some(event)) = &next {
                 settlement.meter.observe(event, input.clock.nanos());
             }

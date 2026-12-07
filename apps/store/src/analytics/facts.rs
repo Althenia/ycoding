@@ -95,7 +95,10 @@ macro_rules! sources {
             identity: &[u8],
             removed: bool,
         ) -> Result<(), Error> {
-            if matches!(kind, $(<$table>::NAME)|+) && tx.registered::<FactTable>() {
+            if tx.registered::<FactTable>()
+                && (matches!(kind, $(<$table>::NAME)|+)
+                    || (!removed && kind == session::EventTable::NAME))
+            {
                 let change = if removed { Change::Remove } else { Change::Put };
                 append(tx, kind, identity.to_vec(), change)?;
             }
@@ -437,6 +440,147 @@ pub(crate) fn consume_tx(
     })
 }
 
+pub fn ensure_consumer(client: &Client, name: &'static str) -> Result<Position, Error> {
+    if name == RETIRED {
+        return Err(Error::Rejected("reserved consumer cursor name"));
+    }
+    {
+        let snapshot = client.snapshot()?;
+        if let Some(row) = snapshot.get::<CursorTable>(&cursor_key(name))? {
+            return Ok(Position {
+                cursor: row.sequence,
+                high_water: snapshot
+                    .get::<SequenceTable>(&high_water_key())?
+                    .map_or(0, |row| row.high_water),
+            });
+        }
+    }
+    client
+        .submit(move |tx| {
+            let current = match tx.get::<CursorTable>(&cursor_key(name))? {
+                Some(row) => row.sequence,
+                None => {
+                    let floor = cursor(tx, RETIRED)?;
+                    advance(tx, name, floor)?;
+                    floor
+                }
+            };
+            Ok(Position {
+                cursor: current,
+                high_water: high_water(tx)?,
+            })
+        })?
+        .wait()
+}
+
+pub fn advance_consumer_tx(tx: &mut Write<'_>, name: &str, sequence: i64) -> Result<(), Error> {
+    if name == RETIRED {
+        return Err(Error::Rejected("reserved consumer cursor name"));
+    }
+    if sequence < 0 {
+        return Err(Error::Rejected("invalid consumer cursor sequence"));
+    }
+    let current = cursor(tx, name)?;
+    if sequence > current {
+        advance(tx, name, sequence)?;
+    }
+    Ok(())
+}
+
+pub fn advance_consumer(client: &Client, name: &'static str, sequence: i64) -> Result<(), Error> {
+    if name == RETIRED {
+        return Err(Error::Rejected("reserved consumer cursor name"));
+    }
+    if sequence < 0 {
+        return Err(Error::Rejected("invalid consumer cursor sequence"));
+    }
+    if position(&client.snapshot()?, name)?.cursor >= sequence {
+        return Ok(());
+    }
+    client
+        .submit(move |tx| advance_consumer_tx(tx, name, sequence))?
+        .wait()
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct EventBatch {
+    pub events: Vec<(i64, session::Event)>,
+    pub position: Position,
+    pub last_sequence: i64,
+    pub behind_floor: bool,
+}
+
+pub fn read_event_batch(
+    snapshot: &Snapshot,
+    name: &str,
+    batch: usize,
+) -> Result<EventBatch, Error> {
+    let position = position(snapshot, name)?;
+    let behind_floor = position.cursor < retained_floor(snapshot)?;
+    let facts = page(snapshot, position.cursor, batch)?;
+    let mut last_sequence = position.cursor;
+    let mut events = Vec::new();
+    for fact in facts {
+        last_sequence = fact.sequence;
+        if fact.change == Change::Put
+            && fact.kind.as_str() == Some(session::EventTable::NAME)
+            && let Some(event) = snapshot.get::<session::EventTable>(&fact.identity)?
+        {
+            events.push((fact.sequence, event));
+        }
+    }
+    Ok(EventBatch {
+        events,
+        position,
+        last_sequence,
+        behind_floor,
+    })
+}
+
+fn covered_snapshot(snapshot: &Snapshot) -> Result<i64, Error> {
+    use crate::{usage_cells, workspace_view};
+    let mut covered = position(snapshot, usage_cells::CONSUMER)?
+        .cursor
+        .min(position(snapshot, workspace_view::CONSUMER)?.cursor);
+    let mut after: Option<Vec<u8>> = None;
+    loop {
+        let lower = after.as_deref().map_or(Bound::Unbounded, Bound::Excluded);
+        let rows = snapshot.scan::<CursorTable>(lower, Bound::Unbounded, 64)?;
+        let count = rows.len();
+        for row in &rows {
+            if row.name.as_str() != Some(RETIRED) {
+                covered = covered.min(row.sequence);
+            }
+        }
+        if count < 64 {
+            break;
+        }
+        after = rows.last().map(CursorTable::primary_key);
+    }
+    Ok(covered)
+}
+
+fn covered_tx(tx: &mut Write<'_>) -> Result<i64, Error> {
+    use crate::{usage_cells, workspace_view};
+    let mut covered = cursor(tx, usage_cells::CONSUMER)?.min(cursor(tx, workspace_view::CONSUMER)?);
+    let mut after: Option<Vec<u8>> = None;
+    loop {
+        let lower = after.as_deref().map_or(Bound::Unbounded, Bound::Excluded);
+        let rows = tx.scan::<CursorTable>(lower, Bound::Unbounded, 64)?;
+        let count = rows.len();
+        for row in &rows {
+            if row.name.as_str() != Some(RETIRED) {
+                covered = covered.min(row.sequence);
+            }
+        }
+        if count < 64 {
+            break;
+        }
+        after = rows.last().map(CursorTable::primary_key);
+    }
+    Ok(covered)
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum Retirement {
     Idle,
@@ -449,13 +593,10 @@ pub fn retire_batch(
     now: i64,
     free: impl FnOnce(&std::path::Path) -> Result<u64, Error>,
 ) -> Result<Retirement, Error> {
-    use crate::{usage_cells, workspace_view};
     const BATCH: usize = 100;
     {
         let snapshot = client.snapshot()?;
-        let covered = position(&snapshot, usage_cells::CONSUMER)?
-            .cursor
-            .min(position(&snapshot, workspace_view::CONSUMER)?.cursor);
+        let covered = covered_snapshot(&snapshot)?;
         if covered <= retained_floor(&snapshot)? || backfilling(&snapshot)? {
             return Ok(Retirement::Idle);
         }
@@ -465,8 +606,7 @@ pub fn retire_batch(
     }
     client
         .submit(|tx| {
-            let covered =
-                cursor(tx, usage_cells::CONSUMER)?.min(cursor(tx, workspace_view::CONSUMER)?);
+            let covered = covered_tx(tx)?;
             let floor = cursor(tx, RETIRED)?;
             let high = high_water(tx)?;
             if floor > high || covered > high {

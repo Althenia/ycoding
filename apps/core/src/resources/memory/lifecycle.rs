@@ -600,7 +600,7 @@ mod tests {
         format::parse(id, content, moment()).unwrap()
     }
 
-    #[tokio::test]
+    #[compio::test]
     async fn generic_experience_write_accepts_optional_extensions() {
         let path = std::env::temp_dir().join(format!(
             "ycoding-lifecycle-experience-{}",
@@ -652,7 +652,7 @@ mod tests {
         ));
     }
 
-    #[tokio::test]
+    #[compio::test]
     async fn malformed_human_verification_cannot_be_added_without_approval() {
         let path =
             std::env::temp_dir().join(format!("ycoding-lifecycle-human-{}", std::process::id()));
@@ -806,7 +806,7 @@ mod tests {
         );
     }
 
-    #[tokio::test]
+    #[compio::test]
     async fn replacement_preserves_history_without_reusing_it_for_changed_content() {
         let path =
             std::env::temp_dir().join(format!("ycoding-lifecycle-update-{}", std::process::id()));

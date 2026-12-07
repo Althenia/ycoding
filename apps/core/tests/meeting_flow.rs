@@ -1,5 +1,6 @@
 #![cfg(unix)]
 
+use maitake_sync::{Semaphore, WaitQueue};
 use serde_json::{Value, json};
 use std::future::Future;
 use std::os::unix::fs::PermissionsExt;
@@ -7,7 +8,6 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tokio::sync::{Notify, Semaphore};
 use ycoding_core::meeting::BoxFuture;
 use ycoding_core::meeting::bridge::CaptureMessage;
 use ycoding_core::meeting::config::{MeetingConfig, TranscriptionConfig};
@@ -22,7 +22,7 @@ const MAX_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
 static NEXT: AtomicU64 = AtomicU64::new(0);
 
 async fn bounded<T>(work: impl Future<Output = T>) -> T {
-    tokio::time::timeout(Duration::from_secs(120), work)
+    ycoding_core::exec::timeout(Duration::from_secs(120), work)
         .await
         .expect("meeting flow test exceeded 120 seconds")
 }
@@ -88,7 +88,7 @@ for line in sys.stdin:
 struct Analysis {
     prompts: Arc<Mutex<Vec<String>>>,
     hold: Arc<AtomicBool>,
-    entered: Arc<Notify>,
+    entered: Arc<WaitQueue>,
     release: Arc<Semaphore>,
 }
 
@@ -97,7 +97,7 @@ impl Analysis {
         Self {
             prompts: Arc::new(Mutex::new(Vec::new())),
             hold: Arc::new(AtomicBool::new(false)),
-            entered: Arc::new(Notify::new()),
+            entered: Arc::new(WaitQueue::new()),
             release: Arc::new(Semaphore::new(0)),
         }
     }
@@ -120,8 +120,8 @@ impl Analysis {
                 analysis.prompts.lock().unwrap().push(prompt.clone());
                 if analysis.hold.load(Ordering::SeqCst) && prompt.contains("Held analysis evidence")
                 {
-                    analysis.entered.notify_one();
-                    analysis.release.acquire().await.unwrap().forget();
+                    analysis.entered.wake();
+                    analysis.release.acquire(1).await.unwrap().forget();
                 }
                 Ok(
                     json!({ "summary": "Flow summary", "findings": [], "proposals": [] })
@@ -251,7 +251,7 @@ async fn seed_meeting(database: &MeetingDatabase) {
         .unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn meeting_capture_analysis_interrupt_restart_and_approval_readback_from_an_empty_store() {
     bounded(async {
         let scratch = Scratch::new();
@@ -353,8 +353,8 @@ async fn meeting_capture_analysis_interrupt_restart_and_approval_readback_from_a
             .control(json!({ "action": "summary", "meetingID": "held" }))
             .await
             .unwrap();
-        analysis.entered.notified().await;
-        let closing = tokio::spawn({
+        let _ = analysis.entered.wait().await;
+        let closing = ycoding_core::exec::spawn({
             let runtime = runtime.clone();
             async move { runtime.close().await }
         });
@@ -465,7 +465,7 @@ async fn reaped(pid: i32) -> bool {
         if gone(pid) {
             return true;
         }
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        ycoding_core::exec::sleep(Duration::from_millis(50)).await;
     }
     false
 }
@@ -484,7 +484,7 @@ fn flow_chunk(
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn worker_response_bounds_accept_n_minus_1_and_n_and_reject_n_plus_1() {
     bounded(async {
         for (target, accepted) in [
@@ -538,7 +538,7 @@ async fn worker_response_bounds_accept_n_minus_1_and_n_and_reject_n_plus_1() {
     .await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn worker_request_bounds_accept_n_minus_1_and_n_and_reject_n_plus_1() {
     bounded(async {
         for target in [
@@ -633,7 +633,7 @@ for line in sys.stdin:
     sys.stdout.flush()
 "#;
 
-#[tokio::test]
+#[compio::test]
 async fn worker_partial_unicode_and_wrong_id_are_reassembled_and_ignored() {
     bounded(async {
         let scratch = Scratch::new();
@@ -678,7 +678,7 @@ for line in sys.stdin:
     sys.stdout.flush()
 "#;
 
-#[tokio::test]
+#[compio::test]
 async fn worker_stderr_overflow_keeps_only_the_tail_and_marks_health_unavailable() {
     bounded(async {
         let scratch = Scratch::new();
@@ -717,7 +717,7 @@ for line in sys.stdin:
         time.sleep(600)
 "#;
 
-#[tokio::test]
+#[compio::test]
 async fn worker_timeout_is_explicit_and_leaves_no_running_worker() {
     bounded(async {
         let scratch = Scratch::new();

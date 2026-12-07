@@ -3,20 +3,24 @@ mod production_owner;
 #[path = "../../runtime/tests/support/mod.rs"]
 mod support;
 
+use compio::{
+    BufResult,
+    buf::{IoBuf, IoBufMut},
+    io::{AsyncRead, AsyncWrite, AsyncWriteExt, compat::AsyncReadStream},
+    runtime::JoinHandle,
+    time::timeout,
+};
+use futures_util::AsyncBufReadExt;
 use native_executor::{Runtime, native::Native, server::serve};
 use serde_json::{Value, json};
 use std::{
     fs::{self, OpenOptions},
     path::PathBuf,
+    pin::Pin,
     sync::Arc,
     time::Duration,
 };
 use support::{record, services, start, world};
-use tokio::{
-    io::{AsyncBufReadExt, AsyncWriteExt, BufReader, DuplexStream, ReadHalf, WriteHalf},
-    task::JoinHandle,
-    time::timeout,
-};
 use ycoding_core::{
     resources::{catalog::models_dev, config},
     ycoding_schema::{parse_json, session::Id, session_pending},
@@ -92,13 +96,13 @@ impl RuntimeFixture {
         let home = self.registration.0.parent().unwrap().to_owned();
         let expected_home = home.clone();
         let native = Arc::new(Native::new(self.registration.0.clone(), workspace.clone()));
-        let (client, server) = tokio::io::duplex(64 * 1024);
-        let (read, write) = tokio::io::split(client);
-        let (input, output) = tokio::io::split(server);
+        let ((read, write), (input, output)) = duplex();
         let task =
-            tokio::spawn(async move { serve(input, output, native, &workspace, home).await });
+            compio::runtime::spawn(
+                async move { serve(input, output, native, &workspace, home).await },
+            );
         let mut peer = AppPeer {
-            input: BufReader::new(read),
+            input: Box::pin(AsyncReadStream::new(read)),
             output: write,
             task,
             next: 1,
@@ -128,9 +132,103 @@ impl RuntimeFixture {
     }
 }
 
+struct ChannelReader {
+    rx: Pin<Box<async_channel::Receiver<Vec<u8>>>>,
+    pending: Vec<u8>,
+    offset: usize,
+}
+
+impl AsyncRead for ChannelReader {
+    async fn read<B: IoBufMut>(&mut self, buf: B) -> BufResult<usize, B> {
+        while self.offset >= self.pending.len() {
+            match self.rx.recv().await {
+                Ok(chunk) => {
+                    self.pending = chunk;
+                    self.offset = 0;
+                }
+                Err(_) => return BufResult(Ok(0), buf),
+            }
+        }
+        let mut slice = &self.pending[self.offset..];
+        let res = slice.read(buf).await;
+        if let Ok(n) = res.0 {
+            self.offset += n;
+        }
+        res
+    }
+}
+
+struct ChannelWriter {
+    tx: Option<async_channel::Sender<Vec<u8>>>,
+}
+
+impl AsyncWrite for ChannelWriter {
+    async fn write<T: IoBuf>(&mut self, buf: T) -> BufResult<usize, T> {
+        let slice = buf.as_init();
+        if slice.is_empty() {
+            return BufResult(Ok(0), buf);
+        }
+        let Some(tx) = &self.tx else {
+            return BufResult(
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "channel writer closed",
+                )),
+                buf,
+            );
+        };
+        let len = slice.len();
+        match tx.send(slice.to_vec()).await {
+            Ok(()) => BufResult(Ok(len), buf),
+            Err(_) => BufResult(
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "channel reader dropped",
+                )),
+                buf,
+            ),
+        }
+    }
+
+    async fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+
+    async fn shutdown(&mut self) -> std::io::Result<()> {
+        self.tx = None;
+        Ok(())
+    }
+}
+
+fn duplex() -> (
+    (ChannelReader, ChannelWriter),
+    (ChannelReader, ChannelWriter),
+) {
+    let (c2s_tx, c2s_rx) = async_channel::bounded(64);
+    let (s2c_tx, s2c_rx) = async_channel::bounded(64);
+    (
+        (
+            ChannelReader {
+                rx: Box::pin(s2c_rx),
+                pending: Vec::new(),
+                offset: 0,
+            },
+            ChannelWriter { tx: Some(c2s_tx) },
+        ),
+        (
+            ChannelReader {
+                rx: Box::pin(c2s_rx),
+                pending: Vec::new(),
+                offset: 0,
+            },
+            ChannelWriter { tx: Some(s2c_tx) },
+        ),
+    )
+}
+
 struct AppPeer {
-    input: BufReader<ReadHalf<DuplexStream>>,
-    output: WriteHalf<DuplexStream>,
+    input: Pin<Box<AsyncReadStream<ChannelReader>>>,
+    output: ChannelWriter,
     task: JoinHandle<std::io::Result<()>>,
     next: u64,
     notices: Vec<Value>,
@@ -140,7 +238,7 @@ impl AppPeer {
     async fn send(&mut self, request: Value) {
         let mut bytes = serde_json::to_vec(&request).unwrap();
         bytes.push(b'\n');
-        timeout(RPC_TIMEOUT, self.output.write_all(&bytes))
+        timeout(RPC_TIMEOUT, async { self.output.write_all(bytes).await.0 })
             .await
             .unwrap()
             .unwrap_or_else(|error| panic!("Could not send {}: {error}", request["method"]));
@@ -766,7 +864,7 @@ async fn direct_mcp_fixture(host: &production_owner::Host) {
             })
     };
     let (stale_call, _) = timeout(RPC_TIMEOUT, async {
-        tokio::join!(pending_call, move_session)
+        futures_util::join!(pending_call, move_session)
     })
     .await
     .expect("Session move must settle and cancel a direct call awaiting review");
@@ -830,7 +928,7 @@ async fn direct_mcp_fixture(host: &production_owner::Host) {
     runtime.shutdown().await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn direct_mcp_requires_the_same_live_session_in_every_selector() {
     const THREAD: &str = "ses_native_app_mcp";
     const FOREIGN: &str = "ses_native_app_mcp_foreign";
@@ -901,7 +999,7 @@ async fn direct_mcp_requires_the_same_live_session_in_every_selector() {
     runtime.shutdown().await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn registered_app_server_lists_workspace_threads_and_rejects_outside_reads() {
     const INVENTORY_THREAD: &str = "ses_native_app_inventory";
     const OUTSIDE_THREAD: &str = "ses_native_app_outside";
@@ -943,7 +1041,7 @@ async fn registered_app_server_lists_workspace_threads_and_rejects_outside_reads
     runtime.shutdown().await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn reconnect_attaches_a_thread_and_rehydrates_all_structured_conversation_pages() {
     seed_history().await;
     let runtime = RuntimeFixture::start("history").await;
@@ -1005,7 +1103,7 @@ fn pending_texts(id: &Id) -> Vec<String> {
     texts
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn actual_turn_controls_admit_input_and_interrupt_only_the_exact_running_turn() {
     world()
         .store

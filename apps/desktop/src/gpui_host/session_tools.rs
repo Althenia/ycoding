@@ -300,16 +300,16 @@ impl Desktop {
                 cx,
                 label,
                 Rc::new(move |event| match event {
-                    InputEvent::Changed(_) => sender.send(Action::Tool(Event::Changed)).is_ok(),
+                    InputEvent::Changed(_) => sender.try_send(Action::Tool(Event::Changed)).is_ok(),
                     InputEvent::Command {
                         command: InputCommand::Escape,
                         ..
-                    } => sender.send(Action::Tool(Event::Close)).is_ok(),
+                    } => sender.try_send(Action::Tool(Event::Close)).is_ok(),
                     InputEvent::Command {
                         command: command @ (InputCommand::Tab | InputCommand::Backtab),
                         shift,
                     } => sender
-                        .send(Action::Traverse(shift || command == InputCommand::Backtab))
+                        .try_send(Action::Traverse(shift || command == InputCommand::Backtab))
                         .is_ok(),
                     _ => false,
                 }),
@@ -1339,7 +1339,7 @@ impl Desktop {
         }
         let tx = self.sender.clone();
         let action: Rc<dyn Fn(Event)> = Rc::new(move |event| {
-            let _ = tx.send(Action::Tool(event));
+            let _ = tx.try_send(Action::Tool(event));
         });
         tool_panel(
             &editor.focus,
@@ -1382,7 +1382,7 @@ impl Desktop {
             contents.clone(),
             control,
             move |command| {
-                let _ = sender.send(Action::Tool(Event::TerminalInput(token, epoch, command)));
+                let _ = sender.try_send(Action::Tool(Event::TerminalInput(token, epoch, command)));
             },
         );
         let controls = div()
@@ -1452,7 +1452,7 @@ impl Desktop {
             enabled,
             event,
             Rc::new(move |event| {
-                let _ = tx.send(Action::Tool(event));
+                let _ = tx.try_send(Action::Tool(event));
             }),
         )
     }

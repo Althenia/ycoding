@@ -13,19 +13,23 @@ use super::{
 mod interception;
 #[cfg(test)]
 mod interception_tests;
-use interception::{RequestHead, TunnelMode, forward_request, read_request_head, run_tunnel};
+use compio::{
+    buf::BufResult,
+    io::{AsyncRead, AsyncWriteExt, compat::AsyncStream},
+    net::{TcpListener, TcpStream},
+};
+use futures_util::FutureExt;
+use interception::{
+    RequestHead, TunnelMode, forward_request, read_request_head_compio, run_tunnel,
+};
+use maitake_sync::WaitQueue;
 use std::{
-    net::{IpAddr, Ipv4Addr, Ipv6Addr},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, ToSocketAddrs},
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::Duration,
-};
-use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
-    net::{TcpListener, TcpStream},
-    sync::Notify,
 };
 
 pub const REASON_DENIED: &str = "denied";
@@ -601,10 +605,14 @@ pub struct HostPolicy {
 pub fn default_lookup() -> DnsLookup {
     Arc::new(|host: String, port: u16| {
         Box::pin(async move {
-            tokio::net::lookup_host((host.as_str(), port))
-                .await
-                .map(|addresses| addresses.map(|address| address.ip().to_string()).collect())
-                .map_err(|_| ())
+            crate::exec::spawn_blocking(move || {
+                (host.as_str(), port)
+                    .to_socket_addrs()
+                    .map(|addresses| addresses.map(|address| address.ip().to_string()).collect())
+                    .map_err(|_| ())
+            })
+            .await
+            .map_err(|_| ())?
         })
     })
 }
@@ -667,7 +675,7 @@ impl HostPolicy {
         if strict_ip(host) != 0 {
             return is_non_public_ip(host);
         }
-        match tokio::time::timeout(DNS_LOOKUP_TIMEOUT, (self.lookup)(host.to_owned(), port)).await {
+        match crate::exec::timeout(DNS_LOOKUP_TIMEOUT, (self.lookup)(host.to_owned(), port)).await {
             Ok(Ok(addresses)) => addresses.iter().any(|address| is_non_public_ip(address)),
             _ => true,
         }
@@ -1025,9 +1033,9 @@ struct Shared {
     shutdown: Signal,
     grants: Mutex<Vec<Arc<Grant>>>,
     active: AtomicUsize,
-    idle: Notify,
-    workers: Mutex<tokio::task::JoinSet<()>>,
-    releases: Mutex<tokio::task::JoinSet<()>>,
+    idle: WaitQueue,
+    workers: Mutex<crate::exec::JoinSet<()>>,
+    releases: Mutex<crate::exec::JoinSet<()>>,
 }
 impl Shared {
     fn emit(&self, event: NetworkPolicyAuditEvent) {
@@ -1136,7 +1144,7 @@ struct ActiveGuard(Arc<Shared>);
 impl Drop for ActiveGuard {
     fn drop(&mut self) {
         if self.0.active.fetch_sub(1, Ordering::AcqRel) == 1 {
-            self.0.idle.notify_waiters();
+            self.0.idle.wake_all();
         }
     }
 }
@@ -1255,7 +1263,7 @@ fn header_is(name: &LosslessString, expected: &str) -> bool {
 
 async fn forward_opaque(
     shared: &Arc<Shared>,
-    mut socket: TcpStream,
+    socket: TcpStream,
     prefix: Vec<u8>,
     host: &str,
     port: u16,
@@ -1263,12 +1271,15 @@ async fn forward_opaque(
     let Ok(mut upstream) = TcpStream::connect((host, port)).await else {
         return;
     };
-    if !prefix.is_empty() && upstream.write_all(&prefix).await.is_err() {
+    if !prefix.is_empty() && upstream.write_all(prefix).await.0.is_err() {
         return;
     }
-    tokio::select! {
-        _ = tokio::io::copy_bidirectional(&mut socket, &mut upstream) => {}
-        _ = shared.shutdown.cancelled() => {}
+    let copy = compio::io::util::copy_bidirectional(socket, upstream).fuse();
+    let shutdown = shared.shutdown.cancelled().fuse();
+    futures_util::pin_mut!(copy, shutdown);
+    futures_util::select! {
+        _ = copy => {}
+        _ = shutdown => {}
     }
 }
 
@@ -1295,8 +1306,9 @@ async fn handle_connect(
         .unwrap_or_default();
     let Some((_, port)) = target.filter(|_| !host.is_empty()) else {
         let _ = socket
-            .write_all(text_response(400, "Bad Request", "missing authority", &[]).as_bytes())
-            .await;
+            .write_all(text_response(400, "Bad Request", "missing authority", &[]).into_bytes())
+            .await
+            .0;
         return;
     };
     let admitted = shared
@@ -1316,14 +1328,16 @@ async fn handle_connect(
         Ok(grant) => grant,
         Err(reason) => {
             let _ = socket
-                .write_all(blocked_response(reason.as_str().unwrap_or("")).as_bytes())
-                .await;
+                .write_all(blocked_response(reason.as_str().unwrap_or("")).into_bytes())
+                .await
+                .0;
             return;
         }
     };
     if socket
-        .write_all(b"HTTP/1.1 200 Connection established\r\n\r\n")
+        .write_all(&b"HTTP/1.1 200 Connection established\r\n\r\n"[..])
         .await
+        .0
         .is_ok()
     {
         run_tunnel(shared, socket, head.rest, &host, port).await;
@@ -1344,27 +1358,31 @@ async fn handle_plain(
         .count();
     if host_headers > 1 {
         let _ = socket
-            .write_all(text_response(400, "Bad Request", "multiple Host headers", &[]).as_bytes())
-            .await;
+            .write_all(text_response(400, "Bad Request", "multiple Host headers", &[]).into_bytes())
+            .await
+            .0;
         return;
     }
     let Ok(url) = url::Url::parse(&head.target) else {
         let _ = socket
-            .write_all(text_response(400, "Bad Request", "missing host", &[]).as_bytes())
-            .await;
+            .write_all(text_response(400, "Bad Request", "missing host", &[]).into_bytes())
+            .await
+            .0;
         return;
     };
     if url.scheme() != "http" {
         let _ = socket
-            .write_all(text_response(400, "Bad Request", "unsupported scheme", &[]).as_bytes())
-            .await;
+            .write_all(text_response(400, "Bad Request", "unsupported scheme", &[]).into_bytes())
+            .await
+            .0;
         return;
     }
     let host = normalize_host(url.host_str().unwrap_or(""));
     if host.is_empty() {
         let _ = socket
-            .write_all(text_response(400, "Bad Request", "missing host", &[]).as_bytes())
-            .await;
+            .write_all(text_response(400, "Bad Request", "missing host", &[]).into_bytes())
+            .await
+            .0;
         return;
     }
     let port = url.port().unwrap_or(80);
@@ -1395,8 +1413,9 @@ async fn handle_plain(
         Ok(grant) => grant,
         Err(reason) => {
             let _ = socket
-                .write_all(blocked_response(reason.as_str().unwrap_or("")).as_bytes())
-                .await;
+                .write_all(blocked_response(reason.as_str().unwrap_or("")).into_bytes())
+                .await
+                .0;
             return;
         }
     };
@@ -1418,14 +1437,24 @@ async fn handle_plain(
     match TcpStream::connect((host.as_str(), port)).await {
         Ok(upstream) => {
             let target = format!("{}{query}", url.path());
-            forward_request(shared, socket, upstream, &head, &target, &headers).await;
+            forward_request(
+                shared,
+                Box::pin(AsyncStream::new(socket)),
+                Box::pin(AsyncStream::new(upstream)),
+                &head,
+                &target,
+                &headers,
+            )
+            .await;
         }
         Err(_) => {
             let _ = socket
                 .write_all(
-                    text_response(502, "Bad Gateway", "upstream connection failed", &[]).as_bytes(),
+                    text_response(502, "Bad Gateway", "upstream connection failed", &[])
+                        .into_bytes(),
                 )
-                .await;
+                .await
+                .0;
         }
     }
     shared.release_grant(grant);
@@ -1437,10 +1466,11 @@ async fn handle_http(shared: Arc<Shared>, mut socket: TcpStream) {
         .peer_addr()
         .ok()
         .map(|address| address.ip().to_string());
-    let Some(head) = read_request_head(&mut socket).await else {
+    let Some(head) = read_request_head_compio(&mut socket).await else {
         let _ = socket
-            .write_all(text_response(400, "Bad Request", "invalid request", &[]).as_bytes())
-            .await;
+            .write_all(text_response(400, "Bad Request", "invalid request", &[]).into_bytes())
+            .await
+            .0;
         return;
     };
     if head.method == "CONNECT" {
@@ -1458,9 +1488,12 @@ async fn read_exactly(
     buffer: &mut Vec<u8>,
     count: usize,
 ) -> Option<Vec<u8>> {
-    let mut chunk = [0u8; 4096];
+    let mut chunk = Vec::with_capacity(4096);
     while buffer.len() < count {
-        let read = socket.read(&mut chunk).await.ok()?;
+        chunk.clear();
+        let BufResult(res, returned) = socket.read(chunk).await;
+        chunk = returned;
+        let read = res.ok()?;
         if read == 0 {
             return None;
         }
@@ -1482,10 +1515,10 @@ async fn handle_socks(shared: Arc<Shared>, mut socket: TcpStream) {
         return;
     };
     if !methods.contains(&0) {
-        let _ = socket.write_all(&[5, 0xff]).await;
+        let _ = socket.write_all(vec![5u8, 0xff]).await.0;
         return;
     }
-    if socket.write_all(&[5, 0]).await.is_err() {
+    if socket.write_all(vec![5u8, 0]).await.0.is_err() {
         return;
     }
     let Some(request) = read_exactly(&mut socket, &mut buffer, 4).await else {
@@ -1530,7 +1563,7 @@ async fn handle_socks(shared: Arc<Shared>, mut socket: TcpStream) {
                 .join(":")
         }
         _ => {
-            let _ = socket.write_all(&socks_reply(8)).await;
+            let _ = socket.write_all(socks_reply(8).to_vec()).await.0;
             return;
         }
     };
@@ -1538,13 +1571,13 @@ async fn handle_socks(shared: Arc<Shared>, mut socket: TcpStream) {
         return;
     };
     if request[1] != 1 {
-        let _ = socket.write_all(&socks_reply(7)).await;
+        let _ = socket.write_all(socks_reply(7).to_vec()).await.0;
         return;
     }
     let port = u16::from_be_bytes([port_bytes[0], port_bytes[1]]);
     let host = normalize_host(&raw_host);
     if host.is_empty() || port == 0 {
-        let _ = socket.write_all(&socks_reply(1)).await;
+        let _ = socket.write_all(socks_reply(1).to_vec()).await.0;
         return;
     }
     let guard = if shared.mode == NetworkMode::Limited
@@ -1575,11 +1608,11 @@ async fn handle_socks(shared: Arc<Shared>, mut socket: TcpStream) {
     let grant = match admitted {
         Ok(grant) => grant,
         Err(_) => {
-            let _ = socket.write_all(&socks_reply(2)).await;
+            let _ = socket.write_all(socks_reply(2).to_vec()).await.0;
             return;
         }
     };
-    if socket.write_all(&socks_reply(0)).await.is_ok() {
+    if socket.write_all(socks_reply(0).to_vec()).await.0.is_ok() {
         run_tunnel(&shared, socket, buffer, &host, port).await;
     }
     shared.release_grant(grant);
@@ -1596,13 +1629,20 @@ fn spawn_connection(shared: &Arc<Shared>, socket: TcpStream, socks: bool) {
             tracing::warn!("CCA proxy connection task failed");
         }
     }
-    workers.spawn(async move {
-        tokio::select! {
-            _ = async {
-                if socks { handle_socks(owner.clone(), socket).await; }
-                else { handle_http(owner.clone(), socket).await; }
-            } => {}
-            _ = owner.shutdown.cancelled() => {}
+    workers.spawn_local(async move {
+        let work = async {
+            if socks {
+                handle_socks(owner.clone(), socket).await;
+            } else {
+                handle_http(owner.clone(), socket).await;
+            }
+        }
+        .fuse();
+        let shutdown = owner.shutdown.cancelled().fuse();
+        futures_util::pin_mut!(work, shutdown);
+        futures_util::select! {
+            _ = work => {}
+            _ = shutdown => {}
         }
     });
 }
@@ -1616,8 +1656,8 @@ pub struct NetworkProxyHandle {
     pub child_trust: Option<ChildTrustBundle>,
     pub(crate) credential_broker: Option<Arc<CredentialBrokerEntry>>,
     shared: Arc<Shared>,
-    tasks: Mutex<Vec<tokio::task::JoinHandle<()>>>,
-    close_lock: tokio::sync::Mutex<()>,
+    tasks: Mutex<Vec<crate::exec::TaskHandle<()>>>,
+    close_lock: maitake_sync::Mutex<()>,
 }
 impl NetworkProxyHandle {
     pub async fn close(&self) {
@@ -1628,9 +1668,6 @@ impl NetworkProxyHandle {
         self.shared.shutdown.cancel();
         let tasks =
             std::mem::take(&mut *self.tasks.lock().unwrap_or_else(|error| error.into_inner()));
-        for task in &tasks {
-            task.abort();
-        }
         for task in tasks {
             let _ = task.await;
         }
@@ -1669,13 +1706,13 @@ impl NetworkProxyHandle {
             }
         }
         loop {
-            let idle = self.shared.idle.notified();
-            tokio::pin!(idle);
-            idle.as_mut().enable();
+            let idle = self.shared.idle.wait();
+            futures_util::pin_mut!(idle);
+            let _ = idle.as_mut().subscribe();
             if self.shared.active.load(Ordering::Acquire) == 0 {
                 break;
             }
-            let _ = tokio::time::timeout(Duration::from_secs(5), idle).await;
+            let _ = crate::exec::timeout(Duration::from_secs(5), idle).await;
             if self.shared.active.load(Ordering::Acquire) != 0 {
                 break;
             }
@@ -1785,24 +1822,20 @@ pub async fn start_network_proxy(
         shutdown: Signal::default(),
         grants: Mutex::new(vec![]),
         active: AtomicUsize::new(0),
-        idle: Notify::new(),
-        workers: Mutex::new(tokio::task::JoinSet::new()),
-        releases: Mutex::new(tokio::task::JoinSet::new()),
+        idle: WaitQueue::new(),
+        workers: Mutex::new(crate::exec::JoinSet::new()),
+        releases: Mutex::new(crate::exec::JoinSet::new()),
     });
     let failed = || NetworkProxyError {
         code: -32603,
         message: "failed to start executor network proxy".into(),
     };
-    let http_listener = TcpListener::bind(("127.0.0.1", 0))
-        .await
-        .map_err(|_| failed())?;
+    let http_listener = std::net::TcpListener::bind(("127.0.0.1", 0)).map_err(|_| failed())?;
     let http_port = http_listener.local_addr().map_err(|_| failed())?.port();
     let mut socks_port = None;
     let mut socks_listener = None;
     if proxy.enable_socks5 {
-        let listener = TcpListener::bind(("127.0.0.1", 0))
-            .await
-            .map_err(|_| failed())?;
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).map_err(|_| failed())?;
         socks_port = Some(listener.local_addr().map_err(|_| failed())?.port());
         socks_listener = Some(listener);
     }
@@ -1835,16 +1868,42 @@ pub async fn start_network_proxy(
     env = ordered_environment(&env);
     let mut tasks = vec![];
     let accept_shared = shared.clone();
-    tasks.push(tokio::spawn(async move {
-        while let Ok((socket, _)) = http_listener.accept().await {
-            spawn_connection(&accept_shared, socket, false);
+    tasks.push(crate::exec::spawn_local(async move {
+        let Ok(listener) = TcpListener::from_std(http_listener) else {
+            return;
+        };
+        let shutdown = accept_shared.shutdown.cancelled().fuse();
+        futures_util::pin_mut!(shutdown);
+        loop {
+            let accept = listener.accept().fuse();
+            futures_util::pin_mut!(accept);
+            futures_util::select_biased! {
+                _ = shutdown => break,
+                accepted = accept => match accepted {
+                    Ok((socket, _)) => spawn_connection(&accept_shared, socket, false),
+                    Err(_) => break,
+                },
+            }
         }
     }));
-    if let Some(listener) = socks_listener {
+    if let Some(socks_listener) = socks_listener {
         let accept_shared = shared.clone();
-        tasks.push(tokio::spawn(async move {
-            while let Ok((socket, _)) = listener.accept().await {
-                spawn_connection(&accept_shared, socket, true);
+        tasks.push(crate::exec::spawn_local(async move {
+            let Ok(listener) = TcpListener::from_std(socks_listener) else {
+                return;
+            };
+            let shutdown = accept_shared.shutdown.cancelled().fuse();
+            futures_util::pin_mut!(shutdown);
+            loop {
+                let accept = listener.accept().fuse();
+                futures_util::pin_mut!(accept);
+                futures_util::select_biased! {
+                    _ = shutdown => break,
+                    accepted = accept => match accepted {
+                        Ok((socket, _)) => spawn_connection(&accept_shared, socket, true),
+                        Err(_) => break,
+                    },
+                }
             }
         }));
     }
@@ -1868,6 +1927,6 @@ pub async fn start_network_proxy(
         },
         shared,
         tasks: Mutex::new(tasks),
-        close_lock: tokio::sync::Mutex::new(()),
+        close_lock: maitake_sync::Mutex::new(()),
     })
 }

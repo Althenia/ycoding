@@ -118,7 +118,7 @@ const MANUAL: (DecisionMode, DecisionMode, DecisionMode) = (
     DecisionMode::Manual,
 );
 
-#[tokio::test]
+#[compio::test]
 async fn auto_reconciliation_rejects_an_existing_permission_after_its_session_becomes_a_coordinator()
  {
     let world = world(&["ses_member"]);
@@ -158,7 +158,7 @@ async fn auto_reconciliation_rejects_an_existing_permission_after_its_session_be
         .unwrap();
     permissions.reconcile_autonomy(&sid("ses_master")).unwrap();
     assert!(permissions.list().is_empty());
-    let outcome = tokio::time::timeout(std::time::Duration::from_secs(5), wait)
+    let outcome = ycoding_core::exec::timeout(std::time::Duration::from_secs(5), wait)
         .await
         .unwrap()
         .unwrap();
@@ -188,7 +188,7 @@ async fn auto_reconciliation_rejects_an_existing_permission_after_its_session_be
     assert!(permissions.list().is_empty());
 }
 
-#[tokio::test]
+#[compio::test]
 async fn creating_a_project_with_members_gives_each_member_the_masters_modes() {
     let world = world(&["ses_alpha", "ses_beta"]);
     promote_master(&world).await;
@@ -205,7 +205,7 @@ async fn creating_a_project_with_members_gives_each_member_the_masters_modes() {
     assert_eq!(modes(&world, "ses_beta"), MASTER_MODES);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn updating_a_project_gives_only_newly_added_members_the_masters_modes() {
     let world = world(&["ses_alpha", "ses_beta", "ses_gamma"]);
     let group = world
@@ -271,7 +271,7 @@ async fn updating_a_project_gives_only_newly_added_members_the_masters_modes() {
     assert_eq!(modes(&world, "ses_gamma"), MASTER_MODES);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn replacing_the_master_leaves_existing_members_unchanged_and_goal_and_sleep_are_not_copied()
 {
     let world = world(&["ses_alpha"]);
@@ -326,7 +326,7 @@ async fn replacing_the_master_leaves_existing_members_unchanged_and_goal_and_sle
     assert!(!state.defer);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn an_attached_session_keeps_its_own_modes_while_a_created_member_takes_the_masters() {
     let world = world(&["ses_alpha"]);
     promote_master(&world).await;
@@ -361,7 +361,7 @@ async fn an_attached_session_keeps_its_own_modes_while_a_created_member_takes_th
     assert_eq!(modes(&world, "ses_joined"), MASTER_MODES);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_member_subagent_inherits_the_modes_the_member_took_from_the_master() {
     let world = world(&["ses_alpha"]);
     promote_master(&world).await;
@@ -441,7 +441,7 @@ async fn a_member_subagent_inherits_the_modes_the_member_took_from_the_master() 
     assert_eq!(resolved.inherited.answers, Some("ses_alpha".into()));
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn a_member_created_by_the_master_starts_with_the_masters_effective_modes() {
     let world = world(&[]);
     let group = world
@@ -531,7 +531,7 @@ async fn a_member_created_by_the_master_starts_with_the_masters_effective_modes(
     execution.shutdown().await.unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn the_updated_event_is_published_only_after_a_joining_member_holds_the_masters_modes() {
     let fixture = Fixture::default();
     for id in ["ses_master", "ses_alpha", "ses_beta", "ses_gamma"] {

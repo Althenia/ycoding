@@ -116,7 +116,7 @@ fn admitted_event_with_attachment(
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn compacted_history_pruning_unlinks_managed_blob_and_clears_retirement_row() {
     let temp = Temp::new();
     let attachments = AttachmentStore::new(temp.0.join("data")).unwrap();
@@ -193,7 +193,7 @@ async fn compacted_history_pruning_unlinks_managed_blob_and_clears_retirement_ro
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn retention_deletion_unlinks_managed_blobs_from_messages_and_events() {
     let temp = Temp::new();
     let attachments = AttachmentStore::new(temp.0.join("data")).unwrap();
@@ -273,7 +273,7 @@ async fn retention_deletion_unlinks_managed_blobs_from_messages_and_events() {
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn shared_digest_survives_first_session_deletion_and_unlinks_after_last_session() {
     let temp = Temp::new();
     let attachments = AttachmentStore::new(temp.0.join("data")).unwrap();

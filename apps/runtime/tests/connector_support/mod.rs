@@ -2,12 +2,17 @@
 
 use axum::{
     Router,
-    extract::{State, WebSocketUpgrade},
+    extract::State,
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
     routing::get,
 };
+use compio::net::TcpListener;
+use cyper_axum::ws::WebSocketUpgrade;
+use futures_channel::oneshot;
+use futures_util::FutureExt;
 use prost::Message;
+use see::sync as watch;
 use std::{
     collections::{BTreeMap, BTreeSet},
     net::SocketAddr,
@@ -17,11 +22,7 @@ use std::{
     },
     time::{Duration, Instant},
 };
-use tokio::{
-    net::TcpListener,
-    sync::{mpsc, oneshot, watch},
-    task::JoinHandle,
-};
+use ycoding_core::exec::{TaskHandle, interval, spawn_local, timeout};
 use ycoding_protocol::{
     OPERATIONS,
     connection::{Budgets, Config, Connection, Decision},
@@ -41,7 +42,7 @@ pub enum Command {
 
 pub struct Opening {
     pub generation: usize,
-    pub commands: mpsc::Sender<Command>,
+    pub commands: async_channel::Sender<Command>,
 }
 
 pub struct Seen {
@@ -58,12 +59,12 @@ pub enum FirstConnection {
 }
 
 struct Shared {
-    frames: mpsc::Sender<Seen>,
-    openings: mpsc::Sender<Opening>,
+    frames: async_channel::Sender<Seen>,
+    openings: async_channel::Sender<Opening>,
     generation: AtomicUsize,
     upgrades: AtomicUsize,
     bulk_credits: AtomicUsize,
-    tasks: Mutex<Vec<JoinHandle<()>>>,
+    tasks: Mutex<Vec<TaskHandle<()>>>,
     ready_revision: u32,
     corrupt_digest: bool,
     budgets: Budgets,
@@ -72,11 +73,11 @@ struct Shared {
 
 pub struct Relay {
     pub address: SocketAddr,
-    pub frames: mpsc::Receiver<Seen>,
-    pub openings: mpsc::Receiver<Opening>,
+    pub frames: async_channel::Receiver<Seen>,
+    pub openings: async_channel::Receiver<Opening>,
     shared: Arc<Shared>,
     stop: watch::Sender<bool>,
-    server: JoinHandle<()>,
+    server: TaskHandle<()>,
 }
 
 impl Relay {
@@ -90,8 +91,8 @@ impl Relay {
         budgets: Budgets,
         first: FirstConnection,
     ) -> Self {
-        let (frames, receiver) = mpsc::channel(512);
-        let (openings, opened) = mpsc::channel(16);
+        let (frames, receiver) = async_channel::bounded(512);
+        let (openings, opened) = async_channel::bounded(16);
         let shared = Arc::new(Shared {
             frames,
             openings,
@@ -109,9 +110,9 @@ impl Relay {
             .with_state(shared.clone());
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
-        let (stop, mut stopped) = watch::channel(false);
-        let server = tokio::spawn(async move {
-            axum::serve(listener, router)
+        let (stop, stopped) = watch::channel(false);
+        let server = spawn_local(async move {
+            cyper_axum::serve(listener, router)
                 .with_graceful_shutdown(async move {
                     let _ = stopped.changed().await;
                 })
@@ -141,10 +142,7 @@ impl Relay {
     }
 
     pub async fn opening(&mut self) -> Opening {
-        tokio::time::timeout(WAIT, self.openings.recv())
-            .await
-            .unwrap()
-            .unwrap()
+        timeout(WAIT, self.openings.recv()).await.unwrap().unwrap()
     }
 
     pub async fn matching(
@@ -152,7 +150,7 @@ impl Relay {
         generation: usize,
         predicate: impl Fn(&v5::Frame) -> bool,
     ) -> v5::Frame {
-        tokio::time::timeout(WAIT, async {
+        timeout(WAIT, async {
             loop {
                 let seen = self.frames.recv().await.unwrap();
                 if seen.generation != generation {
@@ -171,7 +169,7 @@ impl Relay {
     }
 
     pub async fn closed(&mut self, generation: usize) {
-        tokio::time::timeout(WAIT, async {
+        timeout(WAIT, async {
             loop {
                 let seen = self.frames.recv().await.unwrap();
                 if seen.generation == generation && seen.frame.is_none() {
@@ -184,14 +182,11 @@ impl Relay {
     }
 
     pub async fn shutdown(self) {
-        self.stop.send_replace(true);
-        tokio::time::timeout(WAIT, self.server)
-            .await
-            .unwrap()
-            .unwrap();
+        let _ = self.stop.send_replace(true);
+        timeout(WAIT, self.server).await.unwrap().unwrap();
         let tasks = std::mem::take(&mut *self.shared.tasks.lock().unwrap());
         for task in tasks {
-            tokio::time::timeout(WAIT, task).await.unwrap().unwrap();
+            timeout(WAIT, task).await.unwrap().unwrap();
         }
     }
 }
@@ -211,13 +206,13 @@ impl Opening {
             ))
             .await
             .unwrap();
-        tokio::time::timeout(WAIT, receive).await.unwrap().unwrap()
+        timeout(WAIT, receive).await.unwrap().unwrap()
     }
 
     pub async fn cancel(&self, id: String) -> u64 {
         let (send, receive) = oneshot::channel();
         self.commands.send(Command::Cancel(id, send)).await.unwrap();
-        tokio::time::timeout(WAIT, receive).await.unwrap().unwrap()
+        timeout(WAIT, receive).await.unwrap().unwrap()
     }
 }
 
@@ -251,9 +246,7 @@ async fn upgrade(
             else {
                 return;
             };
-            let runtime = tokio::runtime::Handle::current();
-            let owner = shared.clone();
-            let task = tokio::task::spawn_blocking(move || runtime.block_on(drive(carrier, owner)));
+            let task = ycoding_core::exec::spawn_local(drive(carrier, shared.clone()));
             shared.tasks.lock().unwrap().push(task);
         })
 }
@@ -294,7 +287,7 @@ async fn drive(mut socket: ycoding_moq::Carrier, shared: Arc<Shared>) {
         0,
     )
     .unwrap();
-    let (commands, mut command) = mpsc::channel(32);
+    let (commands, command) = async_channel::bounded(32);
     shared
         .openings
         .send(Opening {
@@ -304,7 +297,7 @@ async fn drive(mut socket: ycoding_moq::Carrier, shared: Arc<Shared>) {
         .await
         .unwrap();
     let started = Instant::now();
-    let mut ticker = tokio::time::interval(Duration::from_millis(5));
+    let mut ticker = interval(Duration::from_millis(5));
     let mut requests = BTreeMap::new();
     let mut scopes = BTreeMap::new();
     let mut epochs: BTreeMap<String, String> = BTreeMap::new();
@@ -351,35 +344,35 @@ async fn drive(mut socket: ycoding_moq::Carrier, shared: Arc<Shared>) {
         {
             break;
         }
-        tokio::select! {
-            _ = ticker.tick() => {},
-            next = command.recv() => match next {
-                Some(Command::Request(request, reply)) => {
+        futures_util::select! {
+            _ = ticker.tick().fuse() => {},
+            next = command.recv().fuse() => match next {
+                Ok(Command::Request(request, reply)) => {
                     let scope = request.scope.clone();
                     let reserved = reserve(&epoch, v5::frame::Body::Request(v5::Request { request_id: u64::MAX.to_string(), ..request.clone() }));
                     let id = machine.request(request.operation_id, request.scope, request.payload, reserved, started.elapsed().as_millis() as u64).unwrap();
                     scopes.insert(id.clone(), scope);
                     requests.insert(id, reply);
                 },
-                Some(Command::Cancel(id, reply)) => {
+                Ok(Command::Cancel(id, reply)) => {
                     let _ = machine.cancel_request(&id, started.elapsed().as_millis() as u64).unwrap();
                     cancels.insert(id, reply);
                 },
-                Some(Command::Close(code)) => {
+                Ok(Command::Close(code)) => {
                     socket.close(code, "stand-in close").await;
                     return shared.frames.send(Seen { generation, frame: None }).await.unwrap_or(());
                 },
-                Some(Command::Raw(frame)) => { assert!(socket.send(frame.encode_to_vec())); },
-                Some(Command::Body(body)) => {
+                Ok(Command::Raw(frame)) => { assert!(socket.send(frame.encode_to_vec())); },
+                Ok(Command::Body(body)) => {
                     let reserved = reserve(&epoch, body.clone());
                     machine.enqueue(body, reserved, started.elapsed().as_millis() as u64).unwrap();
                 },
-                Some(Command::ConsumeEvent(ordinal)) => {
+                Ok(Command::ConsumeEvent(ordinal)) => {
                     machine.consume(v5::LedgerClass::Event, ordinal, started.elapsed().as_millis() as u64).unwrap();
                 },
-                None => break,
+                Err(_) => break,
             },
-            next = socket.recv() => {
+            next = socket.recv().fuse() => {
                 let bytes = match next { ycoding_moq::Incoming::Frame(bytes) => bytes, _ => break };
                 let frame = decode_strict::<v5::Frame>(&bytes).unwrap();
                 shared.frames.send(Seen { generation, frame: Some(frame.clone()) }).await.unwrap();

@@ -1,5 +1,6 @@
 use super::ceiling;
 use crate::session::autonomy::{self, Effective, State};
+use futures_channel::oneshot;
 use std::{
     collections::BTreeSet,
     future::Future,
@@ -7,7 +8,6 @@ use std::{
     sync::Arc,
     task::{Context, Poll},
 };
-use tokio::sync::oneshot;
 use ycoding_schema::{DomainDecode, JsonValue, LosslessString, permission, session_id::SessionId};
 use ycoding_store::{Client, KeyPart, session::SessionTable, tuple_key};
 
@@ -125,7 +125,7 @@ impl<T> Wait<T> {
     }
 }
 impl<T> Future for Wait<T> {
-    type Output = Result<T, oneshot::error::RecvError>;
+    type Output = Result<T, oneshot::Canceled>;
     fn poll(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Self::Output> {
         let result = Pin::new(&mut self.receiver).poll(context);
         if result.is_ready() {

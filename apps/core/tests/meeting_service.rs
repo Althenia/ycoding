@@ -18,7 +18,7 @@ use ycoding_core::meeting::transcription::{
 static NEXT: AtomicU64 = AtomicU64::new(0);
 
 async fn bounded<T>(work: impl Future<Output = T>) -> T {
-    tokio::time::timeout(Duration::from_secs(25), work)
+    ycoding_core::exec::timeout(Duration::from_secs(25), work)
         .await
         .expect("service test exceeded 25 seconds")
 }
@@ -101,17 +101,22 @@ impl Drop for Directory {
 }
 
 async fn post(base: &str, key: &str, path: &str, body: Value) -> Value {
-    let response = reqwest::Client::new()
+    let response = ycoding_core::exec::http_client()
+        .unwrap()
         .post(format!("{base}{path}"))
+        .unwrap()
         .header("origin", base)
+        .unwrap()
         .header("authorization", format!("Bearer {key}"))
+        .unwrap()
         .header("content-type", "application/json")
+        .unwrap()
         .body(body.to_string())
         .send()
         .await
         .unwrap();
     assert_eq!(response.status(), 200, "{path}");
-    response.json().await.unwrap()
+    serde_json::from_slice(&response.bytes().await.unwrap()).unwrap()
 }
 
 async fn view_key(directory: &Path) -> String {
@@ -126,7 +131,7 @@ async fn view_key(directory: &Path) -> String {
         .to_owned()
 }
 
-#[tokio::test]
+#[compio::test]
 async fn startup_publishes_a_private_descriptor_holds_the_runtime_lock_and_shutdown_releases_both()
 {
     bounded(async {
@@ -178,7 +183,7 @@ async fn startup_publishes_a_private_descriptor_holds_the_runtime_lock_and_shutd
     .await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn invalid_saved_settings_fail_startup_without_leaving_a_lock_or_descriptor() {
     bounded(async {
         let directory = Directory::new();
@@ -209,7 +214,7 @@ async fn invalid_saved_settings_fail_startup_without_leaving_a_lock_or_descripto
     .await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn saved_settings_take_precedence_over_options_on_the_next_start() {
     bounded(async {
         let directory = Directory::new();
@@ -228,7 +233,7 @@ async fn saved_settings_take_precedence_over_options_on_the_next_start() {
     .await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn live_page_capture_round_trips_through_the_bridge_into_durable_final_segments() {
     bounded(async {
         let directory = Directory::new();
@@ -282,14 +287,17 @@ async fn live_page_capture_round_trips_through_the_bridge_into_durable_final_seg
         )
         .await;
         assert_eq!(stopped, json!({ "stop": true }));
-        let state = reqwest::Client::new()
+        let state = ycoding_core::exec::http_client()
+            .unwrap()
             .get(format!("{base}/view/state"))
+            .unwrap()
             .header("authorization", format!("Bearer {key}"))
+            .unwrap()
             .send()
             .await
             .unwrap();
         assert_eq!(state.status(), 200);
-        let state: Value = state.json().await.unwrap();
+        let state: Value = serde_json::from_slice(&state.bytes().await.unwrap()).unwrap();
         assert_eq!(state["meeting"]["status"], "stopped");
         assert_eq!(state["segments"][0]["text"], "Service speech");
         assert_eq!(state["segments"][0]["state"], "final");
@@ -305,7 +313,7 @@ async fn live_page_capture_round_trips_through_the_bridge_into_durable_final_seg
     .await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn the_expiry_timer_interrupts_a_capture_whose_source_stopped_sending_heartbeats() {
     bounded(async {
         let directory = Directory::new();
@@ -343,7 +351,7 @@ async fn the_expiry_timer_interrupts_a_capture_whose_source_stopped_sending_hear
                 );
                 break;
             }
-            tokio::time::sleep(Duration::from_millis(20)).await;
+            ycoding_core::exec::sleep(Duration::from_millis(20)).await;
         }
         service.shutdown().await.unwrap();
     })

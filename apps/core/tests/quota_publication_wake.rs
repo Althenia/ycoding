@@ -5,7 +5,7 @@ use ycoding_core::resources::{
 use ycoding_schema::{DomainDecode, location, parse_json, schema::NonNegativeInt};
 use ycoding_store::{Metadata, Options, Store, native};
 
-#[tokio::test]
+#[compio::test]
 async fn stale_generation_cannot_retire_current_quota_demand_or_publication() {
     let store = Store::disposable(
         Options::core(),
@@ -41,7 +41,7 @@ async fn stale_generation_cannot_retire_current_quota_demand_or_publication() {
     service.shutdown().await.unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn stale_preparation_cannot_replace_current_demand() {
     let store = Store::disposable(
         Options::core(),

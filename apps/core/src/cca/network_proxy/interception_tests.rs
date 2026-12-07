@@ -1,10 +1,18 @@
 use super::interception::{
     BodyFraming, TunnelTransport, classify_tunnel, raw_path_of, read_request_head,
+    read_request_head_compio,
 };
 use super::*;
 use crate::cca::credential_broker::{CredentialBrokerCache, CredentialBrokerKey};
 use crate::cca::value::os_text;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use compio::io::{AsyncReadExt, AsyncWrite, AsyncWriteExt, compat::AsyncStream};
+
+async fn loopback_pair() -> (TcpStream, TcpStream) {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (client, server) = futures_util::join!(TcpStream::connect(addr), listener.accept());
+    (client.unwrap(), server.unwrap().0)
+}
 
 fn provider() -> CredentialProviderConfig {
     CredentialProviderConfig {
@@ -35,7 +43,7 @@ async fn parse(bytes: &[u8]) -> Option<interception::RequestHead> {
     read_request_head(&mut input).await
 }
 
-#[tokio::test]
+#[compio::test]
 async fn parser_preserves_raw_order_latin1_and_preread_body() {
     let head = parse(b"POST /api?q=1 HTTP/1.1\r\nX-A: first\r\nx-a: second\r\nX-Byte: \xff\r\nContent-Length: 4\r\n\r\nbodyNEXT").await.unwrap();
     assert_eq!(head.headers[0], ("X-A".into(), "first".into()));
@@ -48,7 +56,7 @@ async fn parser_preserves_raw_order_latin1_and_preread_body() {
     assert_eq!(head.framing, BodyFraming::Length(4));
 }
 
-#[tokio::test]
+#[compio::test]
 async fn parser_rejects_ambiguous_framing_and_header_injection() {
     for bytes in [
         &b"POST / HTTP/1.1\r\nContent-Length: 1\r\nContent-Length: 1\r\n\r\n"[..],
@@ -67,7 +75,7 @@ async fn parser_rejects_ambiguous_framing_and_header_injection() {
     assert!(parse(&oversized).await.is_none());
 }
 
-#[tokio::test]
+#[compio::test]
 async fn streaming_body_stops_before_pipelined_request() {
     for (framing, chunks, expected) in [
         (
@@ -84,41 +92,47 @@ async fn streaming_body_stops_before_pipelined_request() {
             b"4;ext=x\r\nbody\r\n0\r\nX-End: yes\r\n\r\n".to_vec(),
         ),
     ] {
-        let (mut sender, receiver) = tokio::io::duplex(4096);
-        let (mut output, mut capture) = tokio::io::duplex(4096);
-        let writer = tokio::spawn(async move {
+        let (mut sender, receiver) = loopback_pair().await;
+        let (output, mut capture) = loopback_pair().await;
+        let writer = crate::exec::spawn_local(async move {
             for chunk in chunks {
-                sender.write_all(&chunk).await.unwrap();
+                sender.write_all(chunk).await.0.unwrap();
             }
             sender.shutdown().await.unwrap();
         });
+        let mut output = Box::pin(AsyncStream::new(output));
         interception::forward_body(
-            &mut tokio::io::BufReader::new(receiver),
+            &mut futures_util::io::BufReader::new(Box::pin(AsyncStream::new(receiver))),
             &mut output,
             framing,
         )
         .await
         .unwrap();
-        output.shutdown().await.unwrap();
-        let mut actual = vec![];
-        capture.read_to_end(&mut actual).await.unwrap();
+        futures_util::AsyncWriteExt::close(&mut output)
+            .await
+            .unwrap();
+        let actual = capture.read_to_end(vec![]).await.1;
         assert_eq!(actual, expected);
         writer.await.unwrap();
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn truncated_and_forbidden_chunk_trailers_fail() {
     for bytes in [
         &b"4\r\nabc"[..],
         &b"0\r\nContent-Length: 8\r\n\r\n"[..],
         &b"z\r\n"[..],
     ] {
-        let mut source = tokio::io::BufReader::new(bytes);
+        let mut source = futures_util::io::BufReader::new(bytes);
         assert!(
-            interception::forward_body(&mut source, &mut tokio::io::sink(), BodyFraming::Chunked)
-                .await
-                .is_err()
+            interception::forward_body(
+                &mut source,
+                &mut futures_util::io::sink(),
+                BodyFraming::Chunked
+            )
+            .await
+            .is_err()
         );
     }
 }
@@ -318,22 +332,21 @@ fn masking_options(
 
 async fn roundtrip(port: u16, request: &[u8]) -> Vec<u8> {
     let mut socket = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
-    socket.write_all(request).await.unwrap();
-    let mut bytes = vec![];
-    socket.read_to_end(&mut bytes).await.unwrap();
-    bytes
+    socket.write_all(request.to_vec()).await.0.unwrap();
+    socket.read_to_end(vec![]).await.1
 }
 
-#[tokio::test]
+#[compio::test]
 async fn disabled_launch_preserves_credentials_trust_and_lossless_identity_metadata() {
     let upstream = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
     let port = upstream.local_addr().unwrap().port();
-    let server = tokio::spawn(async move {
+    let server = crate::exec::spawn_local(async move {
         let (mut socket, _) = upstream.accept().await.unwrap();
-        let head = read_request_head(&mut socket).await.unwrap();
+        let head = read_request_head_compio(&mut socket).await.unwrap();
         socket
-            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+            .write_all(&b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"[..])
             .await
+            .0
             .unwrap();
         head.headers
     });
@@ -401,7 +414,7 @@ async fn disabled_launch_preserves_credentials_trust_and_lossless_identity_metad
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn masking_missing_roots_is_explicit_and_does_not_downgrade() {
     let error = start_network_proxy(options(true)).await.err().unwrap();
     assert_eq!(error.code, -32603);
@@ -413,26 +426,30 @@ async fn masking_missing_roots_is_explicit_and_does_not_downgrade() {
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn tls_connect_and_socks_restore_only_after_validated_upstream_handshake() {
     let upstream_ca = Arc::new(MitmAuthority::issue().unwrap());
     let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
     let port = listener.local_addr().unwrap().port();
     let config = upstream_ca.server_config_for_host("127.0.0.1").unwrap();
-    let server = tokio::spawn(async move {
+    let server = crate::exec::spawn_local(async move {
         let mut requests = vec![];
         for _ in 0..2 {
             let (socket, _) = listener.accept().await.unwrap();
-            let mut secure = tokio_rustls::TlsAcceptor::from(config.clone())
+            let mut secure = compio_tls::TlsAcceptor::from(config.clone())
                 .accept(socket)
                 .await
                 .unwrap();
             let head = read_request_head(&mut secure).await.unwrap();
             requests.push(head.headers);
             secure
-                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+                .write_all(
+                    &b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"[..],
+                )
                 .await
+                .0
                 .unwrap();
+            secure.flush().await.unwrap();
             secure.shutdown().await.unwrap();
         }
         requests
@@ -463,7 +480,7 @@ async fn tls_connect_and_socks_restore_only_after_validated_upstream_handshake()
             .mask_text(&"vendor_abcdefgh".into()),
         LosslessString::from(dummy.clone())
     );
-    let bundle = tokio::fs::read_to_string(&handle.child_trust.as_ref().unwrap().bundle_path)
+    let bundle = crate::exec::fs::read_to_string(&handle.child_trust.as_ref().unwrap().bundle_path)
         .await
         .unwrap();
     assert!(bundle.contains(upstream_ca.certificate_pem().trim()));
@@ -481,43 +498,59 @@ async fn tls_connect_and_socks_restore_only_after_validated_upstream_handshake()
             proxy_ca.certificate_der().to_vec(),
         ))
         .unwrap();
-    let connector = tokio_rustls::TlsConnector::from(test_rustls_client_config(client_roots));
+    let connector = compio_tls::TlsConnector::from(test_rustls_client_config(client_roots));
     for socks in [false, true] {
         let proxy_port = handle.managed_network.loopback_ports[if socks { 1 } else { 0 }];
         let mut socket = TcpStream::connect(("127.0.0.1", proxy_port)).await.unwrap();
         if socks {
-            socket.write_all(&[5, 1, 0]).await.unwrap();
-            let mut method = [0u8; 2];
-            socket.read_exact(&mut method).await.unwrap();
-            assert_eq!(method, [5, 0]);
+            socket.write_all(vec![5u8, 1, 0]).await.0.unwrap();
+            let (res, method) = socket
+                .read_exact(vec![0u8; 2].into_boxed_slice())
+                .await
+                .into();
+            res.unwrap();
+            assert_eq!(&method[..], &[5, 0]);
             let mut request = vec![5, 1, 0, 1, 127, 0, 0, 1];
             request.extend_from_slice(&port.to_be_bytes());
-            socket.write_all(&request).await.unwrap();
-            let mut reply = [0u8; 10];
-            socket.read_exact(&mut reply).await.unwrap();
+            socket.write_all(request).await.0.unwrap();
+            let (res, reply) = socket
+                .read_exact(vec![0u8; 10].into_boxed_slice())
+                .await
+                .into();
+            res.unwrap();
             assert_eq!(reply[1], 0);
         } else {
             socket
                 .write_all(
                     format!("CONNECT 127.0.0.1:{port} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n")
-                        .as_bytes(),
+                        .into_bytes(),
                 )
                 .await
+                .0
                 .unwrap();
-            let mut reply = vec![0u8; b"HTTP/1.1 200 Connection established\r\n\r\n".len()];
-            socket.read_exact(&mut reply).await.unwrap();
-            assert_eq!(reply, b"HTTP/1.1 200 Connection established\r\n\r\n");
+            let (res, reply) = socket
+                .read_exact(
+                    vec![0u8; b"HTTP/1.1 200 Connection established\r\n\r\n".len()]
+                        .into_boxed_slice(),
+                )
+                .await
+                .into();
+            res.unwrap();
+            assert_eq!(&reply[..], b"HTTP/1.1 200 Connection established\r\n\r\n");
         }
-        let mut secure = connector
-            .connect(
-                crate::cca::mitm_ca::upstream_server_name("127.0.0.1").unwrap(),
-                socket,
+        let mut secure = connector.connect("127.0.0.1", socket).await.unwrap();
+        secure
+            .write_all(
+                format!(
+                    "GET /api/items HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-Vendor-Key: Key {dummy}\r\nAuthorization: Bearer {dummy}\r\n\r\n"
+                )
+                .into_bytes(),
             )
             .await
+            .0
             .unwrap();
-        secure.write_all(format!("GET /api/items HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-Vendor-Key: Key {dummy}\r\nAuthorization: Bearer {dummy}\r\n\r\n").as_bytes()).await.unwrap();
-        let mut response = vec![];
-        secure.read_to_end(&mut response).await.unwrap();
+        secure.flush().await.unwrap();
+        let response = secure.read_to_end(vec![]).await.1;
         assert!(response.starts_with(b"HTTP/1.1 200"));
     }
     let requests = server.await.unwrap();
@@ -540,10 +573,10 @@ async fn tls_connect_and_socks_restore_only_after_validated_upstream_handshake()
         );
     }
     handle.close().await;
-    tokio::fs::remove_dir_all(directory).await.unwrap();
+    crate::exec::fs::remove_dir_all(directory).await.unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn upstream_validation_rejects_unknown_issuer_and_wrong_hostname() {
     let authority = MitmAuthority::issue().unwrap();
     let config = authority.server_config_for_host("allowed.example").unwrap();
@@ -560,12 +593,11 @@ async fn upstream_validation_rejects_unknown_issuer_and_wrong_hostname() {
                 ))
                 .unwrap();
         }
-        let (client, server) = tokio::io::duplex(16 * 1024);
-        let acceptor = tokio_rustls::TlsAcceptor::from(config.clone());
-        let connector = tokio_rustls::TlsConnector::from(test_rustls_client_config(roots));
-        let name = crate::cca::mitm_ca::upstream_server_name(hostname).unwrap();
+        let (client, server) = loopback_pair().await;
+        let acceptor = compio_tls::TlsAcceptor::from(config.clone());
+        let connector = compio_tls::TlsConnector::from(test_rustls_client_config(roots));
         let (accepted, connected) =
-            tokio::join!(acceptor.accept(server), connector.connect(name, client));
+            futures_util::join!(acceptor.accept(server), connector.connect(hostname, client));
         assert_eq!(connected.is_ok(), succeeds);
         assert_eq!(accepted.is_ok(), succeeds);
     }
@@ -591,7 +623,7 @@ fn child_ca_is_never_inserted_into_upstream_bundle() {
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn denied_destinations_never_authorize_or_restore_headers() {
     let authorizations = Arc::new(AtomicUsize::new(0));
     let calls = authorizations.clone();
@@ -607,41 +639,41 @@ async fn denied_destinations_never_authorize_or_restore_headers() {
     handle.close().await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn close_cancels_partial_heads_and_pending_authorization() {
-    let started = Arc::new(Notify::new());
+    let started = Arc::new(WaitQueue::new());
     let arrived = started.clone();
     let mut options = options(false);
     options.authorize = Arc::new(move |_| {
         let arrived = arrived.clone();
         Box::pin(async move {
-            arrived.notify_one();
+            arrived.wake();
             std::future::pending().await
         })
     });
     let handle = start_network_proxy(options).await.unwrap();
     let port = handle.managed_network.loopback_ports[0];
     let mut incomplete = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
-    incomplete.write_all(b"GET ").await.unwrap();
+    incomplete.write_all(&b"GET "[..]).await.0.unwrap();
     let mut pending = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
     pending
-        .write_all(b"CONNECT 127.0.0.1:443 HTTP/1.1\r\n\r\n")
+        .write_all(&b"CONNECT 127.0.0.1:443 HTTP/1.1\r\n\r\n"[..])
         .await
+        .0
         .unwrap();
-    started.notified().await;
+    let _ = started.wait().await;
     handle.close().await;
-    let mut bytes = vec![];
-    incomplete.read_to_end(&mut bytes).await.unwrap();
-    pending.read_to_end(&mut bytes).await.unwrap();
+    let bytes = incomplete.read_to_end(vec![]).await.1;
+    let bytes = pending.read_to_end(bytes).await.1;
     assert!(bytes.is_empty());
 }
 
-#[tokio::test]
+#[compio::test]
 async fn close_owns_and_waits_for_grant_release_once() {
     let upstream = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
     let port = upstream.local_addr().unwrap().port();
-    let release_started = Arc::new(Notify::new());
-    let release_continue = Arc::new(Notify::new());
+    let release_started = Arc::new(WaitQueue::new());
+    let release_continue = Arc::new(WaitQueue::new());
     let releases = Arc::new(AtomicUsize::new(0));
     let (started, resume, count) = (
         release_started.clone(),
@@ -655,8 +687,8 @@ async fn close_owns_and_waits_for_grant_release_once() {
             Ok(Grant::new(vec![], move || {
                 Box::pin(async move {
                     count.fetch_add(1, Ordering::SeqCst);
-                    started.notify_one();
-                    resume.notified().await;
+                    started.wake();
+                    let _ = resume.wait().await;
                     Ok(())
                 })
             }))
@@ -667,37 +699,46 @@ async fn close_owns_and_waits_for_grant_release_once() {
         .await
         .unwrap();
     client
-        .write_all(format!("CONNECT 127.0.0.1:{port} HTTP/1.1\r\n\r\n").as_bytes())
+        .write_all(format!("CONNECT 127.0.0.1:{port} HTTP/1.1\r\n\r\n").into_bytes())
         .await
+        .0
         .unwrap();
-    let mut reply = vec![0; b"HTTP/1.1 200 Connection established\r\n\r\n".len()];
-    client.read_exact(&mut reply).await.unwrap();
+    let (res, _reply) = client
+        .read_exact(
+            vec![0u8; b"HTTP/1.1 200 Connection established\r\n\r\n".len()].into_boxed_slice(),
+        )
+        .await
+        .into();
+    res.unwrap();
     let owner = handle.clone();
-    let closing = tokio::spawn(async move {
+    let closing = crate::exec::spawn(async move {
         owner.close().await;
     });
-    release_started.notified().await;
+    let _ = release_started.wait().await;
     assert!(!closing.is_finished());
-    release_continue.notify_one();
+    release_continue.wake();
     closing.await.unwrap();
     handle.close().await;
     assert_eq!(releases.load(Ordering::SeqCst), 1);
     drop(upstream);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn plain_http_interception_preserves_placeholders_outside_raw_prefix() {
     let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
     let port = listener.local_addr().unwrap().port();
-    let server = tokio::spawn(async move {
+    let server = crate::exec::spawn_local(async move {
         let mut received = vec![];
         for _ in 0..3 {
             let (mut socket, _) = listener.accept().await.unwrap();
-            let head = read_request_head(&mut socket).await.unwrap();
+            let head = read_request_head_compio(&mut socket).await.unwrap();
             received.push(head.headers);
             socket
-                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                .write_all(
+                    &b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"[..],
+                )
                 .await
+                .0
                 .unwrap();
         }
         received
@@ -752,10 +793,10 @@ async fn plain_http_interception_preserves_placeholders_outside_raw_prefix() {
         );
     }
     handle.close().await;
-    tokio::fs::remove_dir_all(directory).await.unwrap();
+    crate::exec::fs::remove_dir_all(directory).await.unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn proxy_parser_streams_preread_and_later_body_without_forwarding_a_pipeline() {
     for (framing, first, last, expected) in [
         (
@@ -773,22 +814,28 @@ async fn proxy_parser_streams_preread_and_later_body_without_forwarding_a_pipeli
     ] {
         let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
         let port = listener.local_addr().unwrap().port();
-        let (ready, proceed) = tokio::sync::oneshot::channel();
-        let server = tokio::spawn(async move {
+        let (ready, proceed) = futures_channel::oneshot::channel();
+        let server = crate::exec::spawn_local(async move {
             let (mut socket, _) = listener.accept().await.unwrap();
-            let head = read_request_head(&mut socket).await.unwrap();
+            let head = read_request_head_compio(&mut socket).await.unwrap();
             ready.send(()).unwrap();
-            let mut source = tokio::io::BufReader::new(crate::cca::mitm_ca::PrefixedStream::new(
-                head.rest,
-                &mut socket,
-            ));
+            let (reader, mut writer) =
+                futures_util::AsyncReadExt::split(Box::pin(AsyncStream::new(socket)));
+            let mut source = futures_util::io::BufReader::new(
+                crate::cca::mitm_ca::PrefixedStream::new(head.rest, reader),
+            );
             let mut body = vec![];
             interception::forward_body(&mut source, &mut body, head.framing)
                 .await
                 .unwrap();
             drop(source);
-            socket
-                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            futures_util::AsyncWriteExt::write_all(
+                &mut writer,
+                b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            )
+            .await
+            .unwrap();
+            futures_util::AsyncWriteExt::close(&mut writer)
                 .await
                 .unwrap();
             body
@@ -798,18 +845,26 @@ async fn proxy_parser_streams_preread_and_later_body_without_forwarding_a_pipeli
             TcpStream::connect(("127.0.0.1", handle.managed_network.loopback_ports[0]))
                 .await
                 .unwrap();
-        socket.write_all(format!("POST http://127.0.0.1:{port}/body HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n{framing}\r\n\r\n{first}").as_bytes()).await.unwrap();
+        socket
+            .write_all(
+                format!(
+                    "POST http://127.0.0.1:{port}/body HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n{framing}\r\n\r\n{first}"
+                )
+                .into_bytes(),
+            )
+            .await
+            .0
+            .unwrap();
         proceed.await.unwrap();
-        socket.write_all(last.as_bytes()).await.unwrap();
-        let mut response = vec![];
-        socket.read_to_end(&mut response).await.unwrap();
+        socket.write_all(last.as_bytes().to_vec()).await.0.unwrap();
+        let response = socket.read_to_end(vec![]).await.1;
         assert!(response.starts_with(b"HTTP/1.1 200"));
         assert_eq!(server.await.unwrap(), expected.as_bytes());
         handle.close().await;
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn intercepted_upstream_validation_failure_sends_no_credential_headers() {
     for wrong_hostname in [false, true] {
         let upstream_ca = MitmAuthority::issue().unwrap();
@@ -823,16 +878,18 @@ async fn intercepted_upstream_validation_failure_sends_no_credential_headers() {
                 "127.0.0.1"
             })
             .unwrap();
-        let server = tokio::spawn(async move {
+        let server = crate::exec::spawn_local(async move {
             let (socket, _) = listener.accept().await.unwrap();
-            match tokio_rustls::TlsAcceptor::from(config).accept(socket).await {
+            match compio_tls::TlsAcceptor::from(config).accept(socket).await {
                 Ok(mut stream) => {
                     let head = read_request_head(&mut stream).await;
                     let _ = stream
                         .write_all(
-                            b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                            &b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"[..],
                         )
-                        .await;
+                        .await
+                        .0;
+                    let _ = stream.flush().await;
                     head.map(|head| head.headers)
                 }
                 Err(_) => None,
@@ -863,36 +920,45 @@ async fn intercepted_upstream_validation_failure_sends_no_credential_headers() {
                 .await
                 .unwrap();
         socket
-            .write_all(format!("CONNECT 127.0.0.1:{port} HTTP/1.1\r\n\r\n").as_bytes())
+            .write_all(format!("CONNECT 127.0.0.1:{port} HTTP/1.1\r\n\r\n").into_bytes())
             .await
+            .0
             .unwrap();
-        let mut reply = vec![0; b"HTTP/1.1 200 Connection established\r\n\r\n".len()];
-        socket.read_exact(&mut reply).await.unwrap();
+        let (res, _reply) = socket
+            .read_exact(
+                vec![0u8; b"HTTP/1.1 200 Connection established\r\n\r\n".len()].into_boxed_slice(),
+            )
+            .await
+            .into();
+        res.unwrap();
         let mut client_roots = rustls::RootCertStore::empty();
         client_roots
             .add(rustls::pki_types::CertificateDer::from(
                 proxy_ca.certificate_der().to_vec(),
             ))
             .unwrap();
-        let connector = tokio_rustls::TlsConnector::from(test_rustls_client_config(client_roots));
-        let mut secure = connector
-            .connect(
-                crate::cca::mitm_ca::upstream_server_name("127.0.0.1").unwrap(),
-                socket,
+        let connector = compio_tls::TlsConnector::from(test_rustls_client_config(client_roots));
+        let mut secure = connector.connect("127.0.0.1", socket).await.unwrap();
+        secure
+            .write_all(
+                format!(
+                    "GET /api HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-Vendor-Key: Key {dummy}\r\n\r\n"
+                )
+                .into_bytes(),
             )
             .await
+            .0
             .unwrap();
-        secure.write_all(format!("GET /api HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-Vendor-Key: Key {dummy}\r\n\r\n").as_bytes()).await.unwrap();
-        let mut response = vec![];
-        secure.read_to_end(&mut response).await.unwrap();
+        secure.flush().await.unwrap();
+        let response = secure.read_to_end(vec![]).await.1;
         assert!(response.starts_with(b"HTTP/1.1 502"));
         assert!(server.await.unwrap().is_none());
         handle.close().await;
-        tokio::fs::remove_dir_all(directory).await.unwrap();
+        crate::exec::fs::remove_dir_all(directory).await.unwrap();
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn upstream_validation_failure_sends_zero_http_bytes_and_zero_restored_credentials() {
     for (wrong_hostname, description) in [(false, "bad chain"), (true, "wrong identity")] {
         let upstream_ca = MitmAuthority::issue().unwrap();
@@ -906,14 +972,10 @@ async fn upstream_validation_failure_sends_zero_http_bytes_and_zero_restored_cre
                 "127.0.0.1"
             })
             .unwrap();
-        let server = tokio::spawn(async move {
+        let server = crate::exec::spawn_local(async move {
             let (socket, _) = listener.accept().await.unwrap();
-            match tokio_rustls::TlsAcceptor::from(config).accept(socket).await {
-                Ok(mut stream) => {
-                    let mut payload = vec![];
-                    let _ = stream.read_to_end(&mut payload).await;
-                    payload
-                }
+            match compio_tls::TlsAcceptor::from(config).accept(socket).await {
+                Ok(mut stream) => stream.read_to_end(vec![]).await.1,
                 Err(_) => vec![],
             }
         });
@@ -942,28 +1004,37 @@ async fn upstream_validation_failure_sends_zero_http_bytes_and_zero_restored_cre
                 .await
                 .unwrap();
         socket
-            .write_all(format!("CONNECT 127.0.0.1:{port} HTTP/1.1\r\n\r\n").as_bytes())
+            .write_all(format!("CONNECT 127.0.0.1:{port} HTTP/1.1\r\n\r\n").into_bytes())
             .await
+            .0
             .unwrap();
-        let mut reply = vec![0; b"HTTP/1.1 200 Connection established\r\n\r\n".len()];
-        socket.read_exact(&mut reply).await.unwrap();
+        let (res, _reply) = socket
+            .read_exact(
+                vec![0u8; b"HTTP/1.1 200 Connection established\r\n\r\n".len()].into_boxed_slice(),
+            )
+            .await
+            .into();
+        res.unwrap();
         let mut client_roots = rustls::RootCertStore::empty();
         client_roots
             .add(rustls::pki_types::CertificateDer::from(
                 proxy_ca.certificate_der().to_vec(),
             ))
             .unwrap();
-        let connector = tokio_rustls::TlsConnector::from(test_rustls_client_config(client_roots));
-        let mut secure = connector
-            .connect(
-                crate::cca::mitm_ca::upstream_server_name("127.0.0.1").unwrap(),
-                socket,
+        let connector = compio_tls::TlsConnector::from(test_rustls_client_config(client_roots));
+        let mut secure = connector.connect("127.0.0.1", socket).await.unwrap();
+        secure
+            .write_all(
+                format!(
+                    "GET /api HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-Vendor-Key: Key {dummy}\r\n\r\n"
+                )
+                .into_bytes(),
             )
             .await
+            .0
             .unwrap();
-        secure.write_all(format!("GET /api HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-Vendor-Key: Key {dummy}\r\n\r\n").as_bytes()).await.unwrap();
-        let mut response = vec![];
-        secure.read_to_end(&mut response).await.unwrap();
+        secure.flush().await.unwrap();
+        let response = secure.read_to_end(vec![]).await.1;
         assert!(
             response.starts_with(b"HTTP/1.1 502"),
             "client must receive 502 on {description}"
@@ -981,11 +1052,11 @@ async fn upstream_validation_failure_sends_zero_http_bytes_and_zero_restored_cre
             "restored credential must never be sent on {description}"
         );
         handle.close().await;
-        tokio::fs::remove_dir_all(directory).await.unwrap();
+        crate::exec::fs::remove_dir_all(directory).await.unwrap();
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn http_upstream_connection_failure_is_a_bad_gateway() {
     let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -1010,42 +1081,46 @@ async fn tls_proxy_request(
         .await
         .unwrap();
     socket
-        .write_all(format!("CONNECT 127.0.0.1:{port} HTTP/1.1\r\n\r\n").as_bytes())
+        .write_all(format!("CONNECT 127.0.0.1:{port} HTTP/1.1\r\n\r\n").into_bytes())
         .await
+        .0
         .unwrap();
-    let mut reply = vec![0; b"HTTP/1.1 200 Connection established\r\n\r\n".len()];
-    socket.read_exact(&mut reply).await.unwrap();
-    assert_eq!(reply, b"HTTP/1.1 200 Connection established\r\n\r\n");
-    let mut secure = tokio_rustls::TlsConnector::from(config)
-        .connect(
-            crate::cca::mitm_ca::upstream_server_name("127.0.0.1").unwrap(),
-            socket,
+    let (res, reply) = socket
+        .read_exact(
+            vec![0u8; b"HTTP/1.1 200 Connection established\r\n\r\n".len()].into_boxed_slice(),
         )
         .await
+        .into();
+    res.unwrap();
+    assert_eq!(&reply[..], b"HTTP/1.1 200 Connection established\r\n\r\n");
+    let mut secure = compio_tls::TlsConnector::from(config)
+        .connect("127.0.0.1", socket)
+        .await
         .unwrap();
-    secure.write_all(request).await.unwrap();
-    let mut response = vec![];
-    secure.read_to_end(&mut response).await.unwrap();
-    response
+    secure.write_all(request.to_vec()).await.0.unwrap();
+    secure.flush().await.unwrap();
+    secure.read_to_end(vec![]).await.1
 }
 
-#[tokio::test]
+#[compio::test]
 async fn limited_tls_rejects_unsafe_methods_host_changes_and_nested_connect() {
     let upstream_ca = MitmAuthority::issue().unwrap();
     let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
     let port = listener.local_addr().unwrap().port();
     let config = upstream_ca.server_config_for_host("127.0.0.1").unwrap();
-    let server = tokio::spawn(async move {
+    let server = crate::exec::spawn_local(async move {
         let (socket, _) = listener.accept().await.unwrap();
-        let mut secure = tokio_rustls::TlsAcceptor::from(config)
+        let mut secure = compio_tls::TlsAcceptor::from(config)
             .accept(socket)
             .await
             .unwrap();
         let head = read_request_head(&mut secure).await.unwrap();
         secure
-            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            .write_all(&b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"[..])
             .await
+            .0
             .unwrap();
+        secure.flush().await.unwrap();
         secure.shutdown().await.unwrap();
         head.method
     });
@@ -1090,10 +1165,10 @@ async fn limited_tls_rejects_unsafe_methods_host_changes_and_nested_connect() {
     }
     assert_eq!(server.await.unwrap(), "GET");
     handle.close().await;
-    tokio::fs::remove_dir_all(directory).await.unwrap();
+    crate::exec::fs::remove_dir_all(directory).await.unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn launch_states_mask_or_restore_environment_and_handoff_only_canonical_snapshot() {
     let root = MitmAuthority::issue().unwrap();
     let mut roots = rustls::RootCertStore::empty();
@@ -1165,11 +1240,11 @@ async fn launch_states_mask_or_restore_environment_and_handoff_only_canonical_sn
             );
         }
         handle.close().await;
-        tokio::fs::remove_dir_all(directory).await.unwrap();
+        crate::exec::fs::remove_dir_all(directory).await.unwrap();
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn ca_export_reuses_content_and_exports_no_private_key() {
     let authority = MitmAuthority::issue().unwrap();
     let upstream = MitmAuthority::issue().unwrap();
@@ -1188,13 +1263,13 @@ async fn ca_export_reuses_content_and_exports_no_private_key() {
     assert_eq!(bundle.bundle_path, reused.bundle_path);
     assert_eq!(bundle.certificate_path, reused.certificate_path);
     for path in [&bundle.certificate_path, &bundle.bundle_path] {
-        let text = tokio::fs::read_to_string(path).await.unwrap();
+        let text = crate::exec::fs::read_to_string(path).await.unwrap();
         assert!(!text.contains("PRIVATE KEY"));
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             assert_eq!(
-                tokio::fs::metadata(path)
+                crate::exec::fs::metadata(path)
                     .await
                     .unwrap()
                     .permissions()
@@ -1208,7 +1283,7 @@ async fn ca_export_reuses_content_and_exports_no_private_key() {
     {
         use std::os::unix::fs::PermissionsExt;
         assert_eq!(
-            tokio::fs::metadata(&directory)
+            crate::exec::fs::metadata(&directory)
                 .await
                 .unwrap()
                 .permissions()
@@ -1217,7 +1292,7 @@ async fn ca_export_reuses_content_and_exports_no_private_key() {
             0o700
         );
     }
-    tokio::fs::remove_dir_all(directory).await.unwrap();
+    crate::exec::fs::remove_dir_all(directory).await.unwrap();
 }
 
 #[test]

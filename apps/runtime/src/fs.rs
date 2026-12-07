@@ -37,7 +37,7 @@ pub async fn list(
         .as_ref()
         .map(convert::identifier::<RelativePath>)
         .transpose()?;
-    let entries = tokio::task::spawn_blocking(move || {
+    let entries = ycoding_core::exec::spawn_blocking(move || {
         services.filesystem.list(
             path.as_ref()
                 .map(|path| path.as_lossless().to_utf8())
@@ -96,7 +96,7 @@ pub async fn find(
             .transpose()
             .map_err(|error| Failure::Invalid(error.to_string()))?,
     };
-    let entries = tokio::task::spawn_blocking(move || services.search.find(&input))
+    let entries = ycoding_core::exec::spawn_blocking(move || services.search.find(&input))
         .await
         .map_err(|error| Failure::Unavailable(error.to_string()))?
         .map_err(platform_services::io)?;
@@ -156,7 +156,7 @@ pub async fn read(
     )
     .await?;
     let path = convert::identifier::<RelativePath>(&request.params.path)?;
-    let file = tokio::task::spawn_blocking(move || {
+    let file = ycoding_core::exec::spawn_blocking(move || {
         services.filesystem.read(
             &path
                 .as_lossless()

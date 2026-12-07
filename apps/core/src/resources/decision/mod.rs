@@ -16,12 +16,13 @@ use crate::{
         policy::helper::{self, Models, Resolved, Role, StreamInput},
     },
 };
+use futures_util::FutureExt;
+use see::sync as watch;
 use std::{
     collections::{BTreeMap, VecDeque},
     sync::{Arc, Mutex},
     time::Duration,
 };
-use tokio::sync::watch;
 use ycoding_ai::{llm, route::Executor};
 use ycoding_schema::{
     DomainDecode, JsonValue, LosslessString, ObjectEncoder, model, session, session_message,
@@ -267,7 +268,7 @@ impl Service {
         options: EvalOptions,
     ) -> Result<EvalResult, Error> {
         let agents = self.agents.snapshot();
-        let started = tokio::time::Instant::now();
+        let started = std::time::Instant::now();
         let JsonValue::Object(object) = input else {
             return Err(Error::InvalidRequest);
         };
@@ -321,11 +322,20 @@ impl Service {
                         return Ok(eval_result_from_output(output, true, 0));
                     }
                     Claim::Wait(mut receiver) => {
-                        let joined = tokio::select! {
-                            biased;
-                            _ = invocation.cancellation.cancelled() => return Err(Error::Cancelled),
-                            _ = tokio::time::sleep_until(deadline) => return Err(Error::Timeout),
-                            joined = receiver.wait_for(Option::is_some) => joined.ok().and_then(|value| value.clone()).flatten(),
+                        let wait = async {
+                            loop {
+                                if let Some(value) = receiver.borrow_and_update().clone() {
+                                    return value;
+                                }
+                                if receiver.changed().await.is_err() {
+                                    return receiver.borrow_and_update().clone().flatten();
+                                }
+                            }
+                        };
+                        let joined = futures_util::select_biased! {
+                            _ = invocation.cancellation.cancelled().fuse() => return Err(Error::Cancelled),
+                            _ = crate::exec::sleep_until(deadline).fuse() => return Err(Error::Timeout),
+                            joined = wait.fuse() => joined,
                         };
                         if let Some(outcome) = joined {
                             return outcome.map(|output| eval_result_from_output(output, true, 0));
@@ -481,7 +491,7 @@ impl Service {
         &self,
         session: &session::Info,
         candidate: &Option<model::Ref>,
-        deadline: tokio::time::Instant,
+        deadline: std::time::Instant,
         cancellation: &Cancellation,
     ) -> Result<Option<Resolved>, Error> {
         let Some(selected) = candidate
@@ -490,11 +500,10 @@ impl Service {
         else {
             return Ok(None);
         };
-        tokio::select! {
-            biased;
-            _ = cancellation.cancelled() => Err(Error::Cancelled),
-            _ = tokio::time::sleep_until(deadline) => Err(Error::Timeout),
-            resolved = self.models.resolve(session, &selected) => Ok(resolved.ok()),
+        futures_util::select_biased! {
+            _ = cancellation.cancelled().fuse() => Err(Error::Cancelled),
+            _ = crate::exec::sleep_until(deadline).fuse() => Err(Error::Timeout),
+            resolved = self.models.resolve(session, &selected).fuse() => Ok(resolved.ok()),
         }
     }
 
@@ -786,7 +795,7 @@ impl Service {
             if invocation.cancellation.is_cancelled() {
                 return Err(Failure::new(Error::Cancelled, false));
             }
-            let now = tokio::time::Instant::now();
+            let now = std::time::Instant::now();
             if now >= deadline {
                 return Err(Failure::new(Error::Timeout, false));
             }
@@ -821,18 +830,27 @@ impl Service {
                     attribution: attribution.clone(),
                 },
             );
-            tokio::pin!(collect);
-            let (streamed, timed_out, interrupted) = tokio::select! {
-                biased;
-                _ = invocation.cancellation.cancelled() => {
+            let mut collect = std::pin::pin!(collect.fuse());
+            enum CollectOutcome<T> {
+                Cancelled,
+                TimedOut,
+                Done(T),
+            }
+            let outcome = futures_util::select_biased! {
+                _ = invocation.cancellation.cancelled().fuse() => CollectOutcome::Cancelled,
+                _ = crate::exec::sleep(ATTEMPT_TIMEOUT.min(remaining)).fuse() => CollectOutcome::TimedOut,
+                result = collect.as_mut() => CollectOutcome::Done(result),
+            };
+            let (streamed, timed_out, interrupted) = match outcome {
+                CollectOutcome::Cancelled => {
                     cancellation.cancel();
                     (collect.await, false, true)
                 }
-                _ = tokio::time::sleep(ATTEMPT_TIMEOUT.min(remaining)) => {
+                CollectOutcome::TimedOut => {
                     cancellation.cancel();
                     (collect.await, true, false)
                 }
-                result = &mut collect => (result, false, false),
+                CollectOutcome::Done(result) => (result, false, false),
             };
             let streamed = streamed.map_err(|_| Failure::new(Error::ProviderFailed, false))?;
             if interrupted || (streamed.cancelled && !timed_out) {
@@ -927,7 +945,7 @@ impl Service {
             if invocation.cancellation.is_cancelled() {
                 return Err(Failure::new(Error::Cancelled, false));
             }
-            let now = tokio::time::Instant::now();
+            let now = std::time::Instant::now();
             if now >= deadline {
                 return Err(Failure::new(Error::Timeout, false));
             }
@@ -969,18 +987,27 @@ impl Service {
                     helper::stream(&self.store, &self.executor, stream_input).await
                 }
             };
-            tokio::pin!(collect);
-            let (streamed, timed_out, interrupted) = tokio::select! {
-                biased;
-                _ = invocation.cancellation.cancelled() => {
+            let mut collect = std::pin::pin!(collect.fuse());
+            enum CollectOutcome<T> {
+                Cancelled,
+                TimedOut,
+                Done(T),
+            }
+            let outcome = futures_util::select_biased! {
+                _ = invocation.cancellation.cancelled().fuse() => CollectOutcome::Cancelled,
+                _ = crate::exec::sleep(ATTEMPT_TIMEOUT.min(remaining)).fuse() => CollectOutcome::TimedOut,
+                result = collect.as_mut() => CollectOutcome::Done(result),
+            };
+            let (streamed, timed_out, interrupted) = match outcome {
+                CollectOutcome::Cancelled => {
                     cancellation.cancel();
                     (collect.await, false, true)
                 }
-                _ = tokio::time::sleep(ATTEMPT_TIMEOUT.min(remaining)) => {
+                CollectOutcome::TimedOut => {
                     cancellation.cancel();
                     (collect.await, true, false)
                 }
-                result = &mut collect => (result, false, false),
+                CollectOutcome::Done(result) => (result, false, false),
             };
             let streamed = streamed.map_err(|_| Failure::new(Error::ProviderFailed, false))?;
             if interrupted || (streamed.cancelled && !timed_out) {
@@ -1059,7 +1086,7 @@ struct RunInput<'a, 'b> {
     request: &'a judgment::Request,
     context: Option<&'a Context>,
     invocation: &'a Invocation<'b>,
-    deadline: tokio::time::Instant,
+    deadline: std::time::Instant,
     agents: &'a agent::Service,
     options: &'a EvalOptions,
 }
@@ -1068,7 +1095,7 @@ struct ChainInput<'a, 'b> {
     request: &'a judgment::Request,
     context: &'a Context,
     invocation: &'a Invocation<'b>,
-    deadline: tokio::time::Instant,
+    deadline: std::time::Instant,
     progress: &'a mut Progress,
     agents: &'a agent::Service,
     options: &'a EvalOptions,
@@ -1083,7 +1110,7 @@ struct Attempts<'a, 'b> {
     schema: &'a JsonValue,
     invocation: &'a Invocation<'b>,
     attribution: &'a Attribution,
-    deadline: tokio::time::Instant,
+    deadline: std::time::Instant,
     progress: &'a mut Progress,
 }
 

@@ -1,8 +1,6 @@
+use futures_channel::oneshot;
 use std::{future::Future, pin::Pin, sync::Arc, time::Duration};
-use tokio::{
-    sync::{mpsc, oneshot, watch},
-    task::JoinHandle,
-};
+use ycoding_core::exec::TaskHandle;
 use ycoding_core::extension::{Error, reload::Reloader, v6::TransformStage};
 
 struct Attempt {
@@ -23,15 +21,15 @@ impl Drop for Dropped {
 
 struct Harness {
     reload: Reloader,
-    stop: watch::Sender<bool>,
-    tasks: Vec<JoinHandle<()>>,
-    attempts: mpsc::UnboundedReceiver<Attempt>,
+    stop: see::sync::Sender<bool>,
+    tasks: Vec<TaskHandle<()>>,
+    attempts: async_channel::Receiver<Attempt>,
 }
 
 impl Harness {
     fn new(debounce: Duration) -> Self {
-        let (stop, stopped) = watch::channel(false);
-        let (send, attempts) = mpsc::unbounded_channel();
+        let (stop, stopped) = see::sync::channel(false);
+        let (send, attempts) = async_channel::unbounded();
         let (reload, tasks) = Reloader::start(
             debounce,
             stopped,
@@ -41,7 +39,7 @@ impl Harness {
                     let (finish, result) = oneshot::channel();
                     let (drop_send, dropped) = oneshot::channel();
                     let _guard = Dropped(Some(drop_send));
-                    send.send(Attempt {
+                    send.try_send(Attempt {
                         stage,
                         finish,
                         dropped,
@@ -59,12 +57,12 @@ impl Harness {
         }
     }
 
-    async fn request(&self, stage: TransformStage) -> JoinHandle<Result<(), Error>> {
+    async fn request(&self, stage: TransformStage) -> TaskHandle<Result<(), Error>> {
         let reload = self.reload.clone();
         let (send, admitted) = oneshot::channel();
-        let task = tokio::spawn(async move {
+        let task = ycoding_core::exec::spawn(async move {
             let pending = reload.request(stage);
-            tokio::pin!(pending);
+            futures_util::pin_mut!(pending);
             let mut send = Some(send);
             std::future::poll_fn(|context| {
                 let result = pending.as_mut().poll(context);
@@ -80,16 +78,16 @@ impl Harness {
     }
 
     async fn next(&mut self) -> Attempt {
-        tokio::time::timeout(Duration::from_secs(5), self.attempts.recv())
+        ycoding_core::exec::timeout(Duration::from_secs(5), self.attempts.recv())
             .await
             .unwrap()
             .unwrap()
     }
 
     async fn close(self) {
-        self.stop.send_replace(true);
+        let _ = self.stop.send_replace(true);
         for task in self.tasks {
-            tokio::time::timeout(Duration::from_secs(5), task)
+            ycoding_core::exec::timeout(Duration::from_secs(5), task)
                 .await
                 .unwrap()
                 .unwrap();
@@ -101,22 +99,22 @@ impl Harness {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn reload_requests_inside_the_debounce_window_share_one_rebuild() {
     let mut harness = Harness::new(Duration::from_millis(500));
     let first = harness.request(TransformStage::Agents).await;
     assert!(
-        tokio::time::timeout(Duration::from_millis(100), harness.attempts.recv())
+        ycoding_core::exec::timeout(Duration::from_millis(100), harness.attempts.recv())
             .await
             .is_err()
     );
     let second = harness.request(TransformStage::Agents).await;
     assert!(
-        tokio::time::timeout(Duration::from_millis(100), harness.attempts.recv())
+        ycoding_core::exec::timeout(Duration::from_millis(100), harness.attempts.recv())
             .await
             .is_err()
     );
-    let last_requested = tokio::time::Instant::now();
+    let last_requested = std::time::Instant::now();
     let third = harness.request(TransformStage::Agents).await;
     let attempt = harness.next().await;
     let elapsed = last_requested.elapsed();
@@ -137,7 +135,7 @@ async fn reload_requests_inside_the_debounce_window_share_one_rebuild() {
     assert!(!extra);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn reload_arriving_during_a_rebuild_schedules_one_more_rebuild() {
     let mut harness = Harness::new(Duration::ZERO);
     let first = harness.request(TransformStage::Agents).await;
@@ -169,7 +167,7 @@ async fn reload_arriving_during_a_rebuild_schedules_one_more_rebuild() {
     assert!(!extra);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn failed_rebuild_rejects_its_waiters_and_allows_a_later_request() {
     let mut harness = Harness::new(Duration::from_millis(10));
     let first = harness.request(TransformStage::Agents).await;
@@ -192,11 +190,11 @@ async fn failed_rebuild_rejects_its_waiters_and_allows_a_later_request() {
     assert_eq!(recovered, Ok(()));
 }
 
-#[tokio::test]
+#[compio::test]
 async fn stop_settles_pending_and_in_flight_reloads_and_joins_workers() {
-    let mut waiting = Harness::new(Duration::from_secs(3600));
+    let waiting = Harness::new(Duration::from_secs(3600));
     let pending = waiting.request(TransformStage::Agents).await;
-    waiting.stop.send_replace(true);
+    let _ = waiting.stop.send_replace(true);
     let delayed = pending.await.unwrap();
     let rebuilt_while_delayed = waiting.attempts.try_recv().is_ok();
     waiting.close().await;
@@ -204,9 +202,9 @@ async fn stop_settles_pending_and_in_flight_reloads_and_joins_workers() {
     let mut active = Harness::new(Duration::ZERO);
     let pending = active.request(TransformStage::Agents).await;
     let attempt = active.next().await;
-    active.stop.send_replace(true);
+    let _ = active.stop.send_replace(true);
     let result = pending.await.unwrap();
-    tokio::time::timeout(Duration::from_secs(5), attempt.dropped)
+    ycoding_core::exec::timeout(Duration::from_secs(5), attempt.dropped)
         .await
         .unwrap()
         .unwrap();
@@ -217,10 +215,10 @@ async fn stop_settles_pending_and_in_flight_reloads_and_joins_workers() {
     assert_eq!(result, Err(Error::Stopped));
 }
 
-#[tokio::test]
+#[compio::test]
 async fn dropped_reload_waiter_does_not_cancel_the_rebuild() {
     let mut harness = Harness::new(Duration::from_millis(10));
-    let abandoned = harness.request(TransformStage::Agents).await;
+    let mut abandoned = harness.request(TransformStage::Agents).await;
     let retained = harness.request(TransformStage::Agents).await;
     let attempt = harness.next().await;
     abandoned.abort();
@@ -233,7 +231,7 @@ async fn dropped_reload_waiter_does_not_cancel_the_rebuild() {
     assert!(!extra);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn all_five_domain_stages_reload_and_non_domain_stages_are_rejected() {
     let mut harness = Harness::new(Duration::ZERO);
     for stage in [

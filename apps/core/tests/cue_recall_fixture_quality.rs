@@ -10,7 +10,7 @@ impl Drop for Scratch {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn held_out_fixture_meets_retrieval_quality() {
     let path = std::env::temp_dir().join(format!("ycoding-cue-quality-{}", std::process::id()));
     fs::create_dir(&path).unwrap();

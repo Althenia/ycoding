@@ -119,22 +119,22 @@ async fn check_retired_selector(provider: &str, boundary: &str) {
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn retired_muse_persisted_model() {
     check_retired_selector("muse", "persisted").await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn retired_muse_profile_selector() {
     check_retired_selector("muse", "profile").await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn retired_muse_configured_model() {
     check_retired_selector("muse", "configured").await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn retired_selectors_do_not_change_supported_configured_profile_and_persisted_selection() {
     let root = Root::new("supported-provider");
     let store = support::store();
@@ -294,7 +294,7 @@ fn catalog_temperature_capabilities_inherit_across_experimental_modes() {
     assert!(catalog.supports_temperature(&provider, &"gpt-runtime".into()));
 }
 
-#[tokio::test]
+#[compio::test]
 async fn terra_fast_omits_agent_temperature_on_codex_and_api_key_routes() {
     let root = Root::new("terra-temperature");
     let store = support::store();
@@ -425,7 +425,7 @@ async fn terra_fast_omits_agent_temperature_on_codex_and_api_key_routes() {
     store.shutdown().unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn codex_http_turn_state_follows_the_latest_typed_user_prompt() {
     let root = Root::new("codex-turn-state");
     let store = support::store();
@@ -659,7 +659,7 @@ impl ycoding_core::session::skill::Resolver for CodexSkillFixture {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn codex_http_turn_state_does_not_reuse_pre_compaction_user_id_after_compaction() {
     use ycoding_core::session::{
         compaction, compaction_execution, compaction_job, compaction_policy, runner::Clock,
@@ -834,7 +834,7 @@ async fn codex_http_turn_state_does_not_reuse_pre_compaction_user_id_after_compa
     store.shutdown().unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn codex_http_omits_conflicting_x_session_id_header() {
     let root = Root::new("codex-headers");
     let store = support::store();
@@ -883,7 +883,7 @@ async fn codex_http_omits_conflicting_x_session_id_header() {
     store.shutdown().unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn codex_http_multi_feature_turn_preserves_exact_prefix_order_and_turn_state() {
     let root = Root::new("codex-multi-feature");
     let store = support::store();
@@ -1160,7 +1160,7 @@ async fn codex_http_multi_feature_turn_preserves_exact_prefix_order_and_turn_sta
     store.shutdown().unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn coordination_instruction_source_retains_initial_system_when_project_ceiling_clears() {
     let root = Root::new("coordination-initial-system");
     let store = support::store();
@@ -1201,7 +1201,7 @@ async fn coordination_instruction_source_retains_initial_system_when_project_cei
         system_prompt_paths: None,
         configuration,
         registry,
-        skills: Arc::new(tokio::sync::Mutex::new(
+        skills: Arc::new(maitake_sync::Mutex::new(
             ycoding_core::resources::skill::Service::new(root.path()),
         )),
         mcp: Arc::downgrade(&mcp),
@@ -1348,7 +1348,7 @@ fn tool() -> ToolDefinition {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn test_039_derived_catalog_manifest_covers_entrypoints_variants_and_profiles() {
     let store = support::store();
     let credentials = credential::Service::new(store.client());
@@ -1539,7 +1539,7 @@ async fn test_039_derived_catalog_manifest_covers_entrypoints_variants_and_profi
                             continue;
                         }
                         let prepared = native.route.prepare(&input).unwrap();
-                        let model_base = model_base.map(|base| reqwest::Url::parse(&base).unwrap());
+                        let model_base = model_base.map(|base| url::Url::parse(&base).unwrap());
                         assert_eq!(
                             prepared.url.host_str(),
                             Some(
@@ -1738,7 +1738,7 @@ fn test_039_aisdk_openrouter_entrypoints() {
     assert_aisdk_route("openrouter-responses");
 }
 
-#[tokio::test]
+#[compio::test]
 async fn test_042_named_profiles_replacement_usage_report_and_privacy() {
     let root = Root::new("accounts");
     let store = support::store();
@@ -1936,7 +1936,7 @@ async fn test_042_named_profiles_replacement_usage_report_and_privacy() {
     store.shutdown().unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn test_040_runner_retry_agrees_with_physical_requests_and_terminal_consumers() {
     let root = Root::new("retry");
     let store = support::store();
@@ -2022,7 +2022,7 @@ async fn test_040_runner_retry_agrees_with_physical_requests_and_terminal_consum
     store.shutdown().unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn runner_does_not_retry_after_partial_chat_output() {
     let root = Root::new("partial-chat");
     let store = support::store();
@@ -2081,7 +2081,7 @@ async fn runner_does_not_retry_after_partial_chat_output() {
     store.shutdown().unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn test_059_catalog_startup_failure_then_explicit_sync_before_list() {
     let root = Root::new("catalog");
     let source = r#"{"openai":{"id":"openai","name":"OpenAI","env":[],"npm":"@ai-sdk/openai","models":{"catalog-model":{"id":"catalog-model","name":"Catalog","release_date":"2026-01-01","attachment":false,"reasoning":false,"tool_call":true,"limit":{"context":128000,"output":8192}}}}}"#;
@@ -2143,7 +2143,7 @@ async fn test_059_catalog_startup_failure_then_explicit_sync_before_list() {
     drop(source_service);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn test_059_resumed_session_own_location_selection_no_admission_and_omitted_effort() {
     let root = Root::new("locations");
     let store = support::store();
@@ -2299,7 +2299,7 @@ async fn test_059_resumed_session_own_location_selection_no_admission_and_omitte
     store.shutdown().unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn test_042_unavailable_saved_selection_blocks_without_consuming_the_draft() {
     for selection in ["profile", "model", "agent", "agy"] {
         let root = Root::new("unavailable");
@@ -2524,7 +2524,7 @@ fn test_041_namespace_partition_round_trips_preserve_canonical_prefix_and_wire_k
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn test_042_quota_endpoint_source_stability_absence_zero_and_privacy() {
     let store = support::store();
     let credentials = credential::Service::new(store.client());
@@ -2615,7 +2615,7 @@ async fn test_042_quota_endpoint_source_stability_absence_zero_and_privacy() {
     store.shutdown().unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn test_041_runner_instruction_tool_permission_profile_variant_away_back_and_compaction() {
     use ycoding_core::{
         session::{compaction, compaction_execution, compaction_job, compaction_policy},
@@ -2967,7 +2967,7 @@ async fn test_041_runner_instruction_tool_permission_profile_variant_away_back_a
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn test_039_040_hosted_tool_runner_replays_natively_without_local_dispatch() {
     let root = Root::new("hosted");
     let store = support::store();

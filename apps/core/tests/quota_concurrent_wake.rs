@@ -13,7 +13,7 @@ use ycoding_schema::{
 };
 use ycoding_store::{Metadata, Options, Store, native};
 
-#[tokio::test]
+#[compio::test]
 async fn simultaneous_expired_reads_issue_one_preparation_wake() {
     let store = Store::disposable(
         Options::core(),
@@ -93,7 +93,7 @@ async fn simultaneous_expired_reads_issue_one_preparation_wake() {
         observer_workers.lock().unwrap().push(worker);
         false
     });
-    tokio::time::sleep(Duration::from_millis(255)).await;
+    ycoding_core::exec::sleep(Duration::from_millis(255)).await;
     let barrier = Arc::new(Barrier::new(9));
     std::thread::scope(|scope| {
         for _ in 0..8 {

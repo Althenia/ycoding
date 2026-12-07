@@ -5,8 +5,8 @@ pub(crate) mod process;
 
 pub(crate) use language::Conversation;
 
+use futures_util::FutureExt;
 use std::{collections::BTreeMap, path::PathBuf, sync::Arc};
-use tokio_util::compat::{TokioAsyncReadCompatExt, TokioAsyncWriteCompatExt};
 
 #[derive(Clone)]
 pub(crate) struct Spawn {
@@ -122,7 +122,7 @@ async fn start(spawn: &Spawn) -> Result<(process::Process, client::Client), Erro
     {
         return Err(Error::Startup);
     }
-    let mut command = tokio::process::Command::new(&spawn.executable);
+    let mut command = compio::process::Command::new(&spawn.executable);
     command
         .args(&spawn.args)
         .current_dir(&spawn.cwd)
@@ -132,8 +132,8 @@ async fn start(spawn: &Spawn) -> Result<(process::Process, client::Client), Erro
         .await
         .map_err(|_| Error::Startup)?;
     let transport = agent_client_protocol::ByteStreams::new(
-        input.compat_write(),
-        client::LimitedRead::new(output).compat(),
+        client::PipeWriter::new(input),
+        client::LimitedRead::new(client::PipeReader::new(output)),
     );
     let client = match client::Client::open(transport).await {
         Ok(client) => client,
@@ -335,7 +335,7 @@ async fn observe_capacity_with(
     client: &mut client::Client,
     mut observer: CapacityObserver<'_>,
 ) -> Result<i64, Error> {
-    let mut settle_until: Option<tokio::time::Instant> = None;
+    let mut settle_until: Option<std::time::Instant> = None;
     loop {
         if observer.confirmed {
             observer.drain(client)?;
@@ -343,7 +343,7 @@ async fn observe_capacity_with(
                 return Ok(size);
             }
             if observer.needs_settle() {
-                settle_until.get_or_insert_with(|| tokio::time::Instant::now() + CAPACITY_SETTLE);
+                settle_until.get_or_insert_with(|| std::time::Instant::now() + CAPACITY_SETTLE);
             } else {
                 settle_until = None;
             }
@@ -351,7 +351,7 @@ async fn observe_capacity_with(
             settle_until = None;
         }
         let event = match settle_until {
-            Some(deadline) => match tokio::time::timeout_at(deadline, client.incoming.recv()).await
+            Some(deadline) => match crate::exec::timeout_at(deadline, client.incoming.recv()).await
             {
                 Ok(event) => event,
                 Err(_) => {
@@ -386,7 +386,7 @@ pub(crate) async fn discover_with_selection(
         return Err(Error::Options);
     }
     let (process, mut client) = start(spawn).await?;
-    let result = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+    let result = crate::exec::timeout(std::time::Duration::from_secs(30), async {
         use agent_client_protocol::{schema::ProtocolVersion, v1::schema};
         let initialization = client
             .initialize(schema::InitializeRequest::new(ProtocolVersion::V1))
@@ -400,7 +400,7 @@ pub(crate) async fn discover_with_selection(
             if let Some(validate) = selection.validate {
                 validate(&initialization, &session)?;
             }
-            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            crate::exec::timeout(std::time::Duration::from_secs(5), async {
                 client
                     .configure(
                         &session.session_id,
@@ -438,7 +438,7 @@ pub(crate) async fn discover_with_selection(
     })
     .await
     .unwrap_or(Err(Error::Protocol));
-    let protocol = tokio::time::timeout(std::time::Duration::from_secs(5), client.close()).await;
+    let protocol = crate::exec::timeout(std::time::Duration::from_secs(5), client.close()).await;
     let cleanup = process.shutdown().await;
     let inspection = result?;
     protocol
@@ -465,7 +465,7 @@ where
         return Err(Error::Options);
     }
     let (process, client) = start(spawn).await?;
-    let result = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+    let result = crate::exec::timeout(std::time::Duration::from_secs(30), async {
         use agent_client_protocol::{schema::ProtocolVersion, v1::schema};
         let initialization = client
             .initialize(schema::InitializeRequest::new(ProtocolVersion::V1))
@@ -523,7 +523,7 @@ where
                 break;
             }
             let options = [("model".to_owned(), target.clone())];
-            if let Ok(Ok(updated)) = tokio::time::timeout(
+            if let Ok(Ok(updated)) = crate::exec::timeout(
                 std::time::Duration::from_secs(3),
                 client.configure(&session.session_id, &options, None),
             )
@@ -548,7 +548,7 @@ where
     })
     .await
     .unwrap_or(Err(Error::Protocol));
-    let protocol = tokio::time::timeout(std::time::Duration::from_secs(5), client.close()).await;
+    let protocol = crate::exec::timeout(std::time::Duration::from_secs(5), client.close()).await;
     let cleanup = process.shutdown().await;
     let inspection = result?;
     protocol
@@ -568,7 +568,7 @@ pub(crate) async fn discover_capacities(
         return Err(Error::Options);
     }
     let (process, mut client) = start(spawn).await?;
-    let result = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+    let result = crate::exec::timeout(std::time::Duration::from_secs(30), async {
         use agent_client_protocol::{schema::ProtocolVersion, v1::schema};
         let initialization = client
             .initialize(schema::InitializeRequest::new(ProtocolVersion::V1))
@@ -598,7 +598,7 @@ pub(crate) async fn discover_capacities(
             }
         }
         let mut capacities = BTreeMap::new();
-        let _ = tokio::time::timeout(std::time::Duration::from_secs(12), async {
+        let _ = crate::exec::timeout(std::time::Duration::from_secs(12), async {
             let mut last_size: Option<i64> = None;
             for model in ordered {
                 if client.is_closed() {
@@ -611,7 +611,7 @@ pub(crate) async fn discover_capacities(
                         last_size,
                         &[],
                     );
-                    if let Ok(Ok(size)) = tokio::time::timeout(
+                    if let Ok(Ok(size)) = crate::exec::timeout(
                         std::time::Duration::from_secs(2),
                         observe_capacity_with(&mut client, observer),
                     )
@@ -623,7 +623,7 @@ pub(crate) async fn discover_capacities(
                     continue;
                 }
                 let options = [("model".to_owned(), model.clone())];
-                let configured = tokio::time::timeout(
+                let configured = crate::exec::timeout(
                     std::time::Duration::from_secs(2),
                     client.configure(&session.session_id, &options, None),
                 )
@@ -639,7 +639,7 @@ pub(crate) async fn discover_capacities(
                     last_size,
                     &options,
                 );
-                let observed = tokio::time::timeout(
+                let observed = crate::exec::timeout(
                     std::time::Duration::from_secs(2),
                     observe_capacity_with(&mut client, observer),
                 )
@@ -677,7 +677,7 @@ pub(crate) async fn discover_capacities(
     })
     .await
     .unwrap_or(Err(Error::Protocol));
-    let protocol = tokio::time::timeout(std::time::Duration::from_secs(5), client.close()).await;
+    let protocol = crate::exec::timeout(std::time::Duration::from_secs(5), client.close()).await;
     let cleanup = process.shutdown().await;
     let inspection = result?;
     protocol
@@ -692,7 +692,7 @@ impl Connected {
         &self,
         session: &agent_client_protocol::v1::schema::SessionId,
     ) -> Result<(), Error> {
-        tokio::time::timeout(
+        crate::exec::timeout(
             std::time::Duration::from_secs(2),
             self.client.close_session(session),
         )
@@ -703,7 +703,7 @@ impl Connected {
 
     pub(crate) async fn shutdown(self) -> Result<(), Error> {
         let protocol =
-            tokio::time::timeout(std::time::Duration::from_secs(5), self.client.close()).await;
+            crate::exec::timeout(std::time::Duration::from_secs(5), self.client.close()).await;
         let process = self.process.shutdown().await;
         protocol
             .map_err(|_| Error::Cleanup)?
@@ -875,9 +875,9 @@ impl Host {
                 .map_err(|_| Error::Protocol)?;
             Ok((size, initialized))
         };
-        let result = tokio::select! {
-            _ = context.cancellation.cancelled() => Err(Error::Protocol),
-            result = tokio::time::timeout(std::time::Duration::from_secs(30), operation) => result.unwrap_or(Err(Error::Capacity)),
+        let result = futures_util::select! {
+            _ = context.cancellation.cancelled().fuse() => Err(Error::Protocol),
+            result = crate::exec::timeout(std::time::Duration::from_secs(30), operation).fuse() => result.unwrap_or(Err(Error::Capacity)),
         };
         match result {
             Ok((size, initialized)) => Ok((connection, size, initialized)),

@@ -1,5 +1,11 @@
 mod support;
 
+use compio::{
+    BufResult,
+    io::{AsyncRead, AsyncReadExt, AsyncWriteExt},
+    net::{TcpListener, TcpStream},
+};
+use maitake_sync::WaitQueue;
 use std::{
     collections::BTreeMap,
     sync::{
@@ -10,11 +16,6 @@ use std::{
 use support::{
     wire::{ask, location_scope, query, refuse},
     *,
-};
-use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
-    net::{TcpListener, TcpStream},
-    sync::Notify,
 };
 use ycoding_core::resources::{
     auth::{
@@ -330,8 +331,8 @@ async fn cancel(client: &mut Client, id: &str, attempt: &v5::IntegrationAttempt)
     .await;
 }
 
-async fn connected(events: &mut tokio::sync::broadcast::Receiver<Event>) {
-    tokio::time::timeout(WAIT, async {
+async fn connected(events: &mut async_broadcast::Receiver<Event>) {
+    ycoding_core::exec::timeout(WAIT, async {
         loop {
             if matches!(events.recv().await.unwrap(), Event::ConnectionUpdated(_)) {
                 return;
@@ -342,7 +343,7 @@ async fn connected(events: &mut tokio::sync::broadcast::Receiver<Event>) {
     .unwrap();
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn listing_registration_key_profiles_and_location_fences_match_ts() {
     let mut fixture = Fixture::new();
     fixture.method(
@@ -543,7 +544,7 @@ async fn listing_registration_key_profiles_and_location_fences_match_ts() {
     fixture.close(server).await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn code_oauth_claims_once_requires_code_and_preserves_owner_expiry_and_cancellation() {
     let mut fixture = Fixture::new();
     let calls = Arc::new(AtomicUsize::new(0));
@@ -688,10 +689,10 @@ async fn code_oauth_claims_once_requires_code_and_preserves_owner_expiry_and_can
     fixture.close(server).await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn automatic_manual_submission_is_single_owned_cancelable_and_callback_settled() {
     let mut fixture = Fixture::new();
-    let finish = Arc::new(Notify::new());
+    let finish = Arc::new(WaitQueue::new());
     let submitted = Arc::new(AtomicUsize::new(0));
     let callback_finish = finish.clone();
     let submissions = submitted.clone();
@@ -703,7 +704,7 @@ async fn automatic_manual_submission_is_single_owned_cancelable_and_callback_set
                 "http://example.invalid/authorize".into(),
                 "Browser".into(),
                 Box::pin(async move {
-                    finish.notified().await;
+                    let _ = finish.wait().await;
                     Ok(secret("auto"))
                 }),
                 Some(Arc::new(move |code| {
@@ -749,7 +750,7 @@ async fn automatic_manual_submission_is_single_owned_cancelable_and_callback_set
     .await;
     assert_eq!(submitted.load(Ordering::SeqCst), 1);
     let mut events = fixture.registry.subscribe();
-    finish.notify_one();
+    finish.wake();
     connected(&mut events).await;
     assert!(matches!(
         status(&mut client, "manual", &attempt).await.kind,
@@ -758,11 +759,11 @@ async fn automatic_manual_submission_is_single_owned_cancelable_and_callback_set
     fixture.close(server).await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn cancel_interrupts_inflight_manual_submission_and_rejects_late_persistence() {
     let mut fixture = Fixture::new();
-    let started = Arc::new(Notify::new());
-    let release = Arc::new(Notify::new());
+    let started = Arc::new(WaitQueue::new());
+    let release = Arc::new(WaitQueue::new());
     let finished = Arc::new(AtomicUsize::new(0));
     let started_submission = started.clone();
     let release_submission = release.clone();
@@ -781,8 +782,8 @@ async fn cancel_interrupts_inflight_manual_submission_and_rejects_late_persisten
                     let release = release.clone();
                     let submitted = submitted.clone();
                     Box::pin(async move {
-                        started.notify_one();
-                        release.notified().await;
+                        started.wake();
+                        let _ = release.wait().await;
                         submitted.fetch_add(1, Ordering::SeqCst);
                         Ok(())
                     })
@@ -797,8 +798,8 @@ async fn cancel_interrupts_inflight_manual_submission_and_rejects_late_persisten
         .await
         .unwrap();
     let completion = completion("cancel", &attempt, Some("code"));
-    tokio::time::timeout(WAIT, async {
-        tokio::join!(
+    ycoding_core::exec::timeout(WAIT, async {
+        futures_util::join!(
             refuse::<_, v5::InvalidRequestError>(
                 &mut second,
                 "integration.oauth.complete",
@@ -806,9 +807,9 @@ async fn cancel_interrupts_inflight_manual_submission_and_rejects_late_persisten
                 completion
             ),
             async {
-                started.notified().await;
+                let _ = started.wait().await;
                 cancel(&mut client, "cancel", &attempt).await;
-                release.notify_one();
+                release.wake();
             },
         );
     })
@@ -869,7 +870,7 @@ async fn wait_command(
     attempt: &v5::IntegrationCommandAttempt,
     predicate: impl Fn(&integration::CommandAttemptStatus) -> bool,
 ) {
-    tokio::time::timeout(WAIT, async {
+    ycoding_core::exec::timeout(WAIT, async {
         loop {
             if predicate(
                 &fixture
@@ -882,14 +883,14 @@ async fn wait_command(
             ) {
                 return;
             }
-            tokio::task::yield_now().await;
+            ycoding_core::exec::yield_now().await;
         }
     })
     .await
     .unwrap();
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn command_progress_success_failures_and_cancellation_reap_the_owned_process() {
     let mut fixture = Fixture::new();
     let release = fixture.root.join("release");
@@ -1056,11 +1057,11 @@ async fn command_progress_success_failures_and_cancellation_reap_the_owned_proce
     assert!(!ycoding_core::platform::process::is_alive(shutdown_pid).unwrap());
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn concurrent_code_completion_claims_one_callback_and_one_credential() {
     let mut fixture = Fixture::new();
-    let started = Arc::new(Notify::new());
-    let release = Arc::new(Notify::new());
+    let started = Arc::new(WaitQueue::new());
+    let release = Arc::new(WaitQueue::new());
     let calls = Arc::new(AtomicUsize::new(0));
     let callback_started = started.clone();
     let callback_release = release.clone();
@@ -1079,8 +1080,8 @@ async fn concurrent_code_completion_claims_one_callback_and_one_credential() {
                     let calls = calls.clone();
                     Box::pin(async move {
                         calls.fetch_add(1, Ordering::SeqCst);
-                        started.notify_one();
-                        release.notified().await;
+                        started.wake();
+                        let _ = release.wait().await;
                         Ok(secret("code"))
                     })
                 }),
@@ -1092,8 +1093,8 @@ async fn concurrent_code_completion_claims_one_callback_and_one_credential() {
     let mut second = Client::open(server.address(), &[("Authorization", basic("fixture"))])
         .await
         .unwrap();
-    tokio::time::timeout(WAIT, async {
-        tokio::join!(
+    ycoding_core::exec::timeout(WAIT, async {
+        futures_util::join!(
             ask::<_, v5::IntegrationOauthCompleteResult>(
                 &mut client,
                 "integration.oauth.complete",
@@ -1101,7 +1102,7 @@ async fn concurrent_code_completion_claims_one_callback_and_one_credential() {
                 completion("concurrent", &attempt, Some("first"))
             ),
             async {
-                started.notified().await;
+                let _ = started.wait().await;
                 let _: v5::InvalidRequestError = refuse(
                     &mut second,
                     "integration.oauth.complete",
@@ -1109,7 +1110,7 @@ async fn concurrent_code_completion_claims_one_callback_and_one_credential() {
                     completion("concurrent", &attempt, Some("second")),
                 )
                 .await;
-                release.notify_one();
+                release.wake();
             },
         );
     })
@@ -1120,7 +1121,7 @@ async fn concurrent_code_completion_claims_one_callback_and_one_credential() {
     fixture.close(server).await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn manual_submission_rejection_fails_attempt_and_store_failure_is_terminal() {
     let mut fixture = Fixture::new();
     fixture.oauth("submission", "auto", |_| {
@@ -1186,7 +1187,7 @@ struct HttpFixture {
     url: String,
     body: Arc<Mutex<String>>,
     requests: Arc<Mutex<Vec<String>>>,
-    task: tokio::task::JoinHandle<()>,
+    task: ycoding_core::exec::TaskHandle<()>,
 }
 impl HttpFixture {
     async fn new(body: &str) -> Self {
@@ -1196,13 +1197,16 @@ impl HttpFixture {
         let response = body.clone();
         let requests = Arc::new(Mutex::new(Vec::new()));
         let observed = requests.clone();
-        let task = tokio::spawn(async move {
+        let task = ycoding_core::exec::spawn_local(async move {
             loop {
                 let (mut stream, _) = listener.accept().await.unwrap();
                 let mut bytes = Vec::new();
-                let mut buffer = [0; 4096];
+                let mut buffer = Vec::with_capacity(4096);
                 let end = loop {
-                    let count = stream.read(&mut buffer).await.unwrap();
+                    buffer.clear();
+                    let BufResult(count, next) = stream.read(buffer).await;
+                    buffer = next;
+                    let count = count.unwrap();
                     if count == 0 {
                         break None;
                     }
@@ -1224,7 +1228,10 @@ impl HttpFixture {
                     })
                     .unwrap_or(0);
                 while bytes.len() < end + length {
-                    let count = stream.read(&mut buffer).await.unwrap();
+                    buffer.clear();
+                    let BufResult(count, next) = stream.read(buffer).await;
+                    buffer = next;
+                    let count = count.unwrap();
                     if count == 0 {
                         break;
                     }
@@ -1235,7 +1242,7 @@ impl HttpFixture {
                     .unwrap()
                     .push(String::from_utf8_lossy(&bytes).into_owned());
                 let body = response.lock().unwrap().clone();
-                stream.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await.unwrap();
+                stream.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len())).await.0.unwrap();
             }
         });
         Self {
@@ -1245,13 +1252,13 @@ impl HttpFixture {
             task,
         }
     }
-    async fn close(self) {
+    async fn close(mut self) {
         self.task.abort();
         assert!(self.task.await.unwrap_err().is_cancelled());
     }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn wellknown_validates_registers_normalizes_deduplicates_and_persists_sources() {
     let fixture = Fixture::new();
     let http = HttpFixture::new(r#"{"auth":{"command":["login"],"env":"TOKEN"}}"#).await;
@@ -1366,17 +1373,18 @@ async fn http_get(url: &str) -> String {
         .unwrap();
     let mut socket = TcpStream::connect(host).await.unwrap();
     socket
-        .write_all(
-            format!("GET /{path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n").as_bytes(),
-        )
+        .write_all(format!(
+            "GET /{path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n"
+        ))
         .await
+        .0
         .unwrap();
-    let mut bytes = Vec::new();
-    socket.read_to_end(&mut bytes).await.unwrap();
+    let BufResult(res, bytes) = socket.read_to_end(Vec::new()).await;
+    res.unwrap();
     String::from_utf8(bytes).unwrap()
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn oauth_wire_drives_real_loopback_state_pkce_exchange_and_closes_on_cancel() {
     let mut fixture = Fixture::new();
     let http = HttpFixture::new(r#"{"access_token":"loopback-secret","refresh_token":"refresh-secret","id_token":"invalid"}"#).await;
@@ -1439,7 +1447,7 @@ async fn oauth_wire_drives_real_loopback_state_pkce_exchange_and_closes_on_cance
             .await
             .starts_with("HTTP/1.1 400")
     );
-    tokio::time::timeout(WAIT, async {
+    ycoding_core::exec::timeout(WAIT, async {
         loop {
             if matches!(
                 status(&mut client, "browser", &invalid).await.kind,
@@ -1447,7 +1455,7 @@ async fn oauth_wire_drives_real_loopback_state_pkce_exchange_and_closes_on_cance
             ) {
                 break;
             }
-            tokio::task::yield_now().await;
+            ycoding_core::exec::yield_now().await;
         }
     })
     .await
@@ -1557,7 +1565,7 @@ async fn catalog(client: &mut Client) -> v5::McpResourceCatalog {
     result.data
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn mcp_shared_manager_runtime_lifecycle_paging_catalog_failures_and_not_found() {
     let fixture = Fixture::new();
     let (server, mut client) = fixture.open().await;
@@ -1711,7 +1719,7 @@ async fn mcp_shared_manager_runtime_lifecycle_paging_catalog_failures_and_not_fo
     fixture.close(server).await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn mcp_remote_configuration_registers_auth_and_removal_preserves_saved_credentials() {
     let fixture = Fixture::new();
     let http = HttpFixture::new("{}").await;
@@ -1808,7 +1816,7 @@ async fn mcp_remote_configuration_registers_auth_and_removal_preserves_saved_cre
     fixture.close(server).await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn absent_location_resolvers_answer_declared_unavailable_without_constructing_managers() {
     locations_ready();
     let server = start(services(LocalAuth::disabled(), true), standard().unwrap()).await;
@@ -1836,7 +1844,7 @@ async fn absent_location_resolvers_answer_declared_unavailable_without_construct
     server.shutdown().await.unwrap();
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn unpaired_mcp_name_reports_the_core_representation_dependency_without_lossy_registration() {
     let fixture = Fixture::new();
     let (server, mut client) = fixture.open().await;

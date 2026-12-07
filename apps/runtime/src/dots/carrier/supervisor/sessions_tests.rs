@@ -13,7 +13,6 @@ use std::{
     },
     time::Duration,
 };
-use tokio::sync::mpsc;
 use ycoding_core::ycoding_schema::LosslessString;
 
 struct Fake {
@@ -78,7 +77,7 @@ impl Default for Knobs {
 struct Fixture {
     registry: Arc<Sessions>,
     clock: TestClock,
-    armed: mpsc::UnboundedReceiver<u64>,
+    armed: async_channel::Receiver<u64>,
     closed: Arc<AtomicUsize>,
     lines: Arc<Mutex<Vec<String>>>,
     created: Arc<Mutex<Vec<Arc<dyn Resources>>>>,
@@ -121,7 +120,7 @@ impl Fixture {
     }
 
     async fn armed(&mut self) -> u64 {
-        tokio::time::timeout(Duration::from_secs(5), self.armed.recv())
+        ycoding_core::exec::timeout(Duration::from_secs(5), self.armed.recv())
             .await
             .expect("no timer armed")
             .unwrap()
@@ -136,7 +135,7 @@ impl Fixture {
             if self.closes() == count {
                 return;
             }
-            tokio::time::sleep(Duration::from_millis(10)).await;
+            ycoding_core::exec::sleep(Duration::from_millis(10)).await;
         }
         panic!("closes stayed at {} instead of {count}", self.closes());
     }
@@ -161,7 +160,7 @@ fn peer_name(link: &Link) -> Option<&'static str> {
         .and_then(|peer| peer.downcast_ref::<&'static str>().copied())
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_detached_session_resumes_on_another_connection_with_the_same_resources() {
     let f = Fixture::new();
     let open = f.opener(Knobs::default());
@@ -186,7 +185,7 @@ async fn a_detached_session_resumes_on_another_connection_with_the_same_resource
     assert_eq!(f.closes(), 0);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn resume_rejects_an_attached_or_unknown_session() {
     let f = Fixture::new();
     let open = f.opener(Knobs::default());
@@ -204,7 +203,7 @@ async fn resume_rejects_an_attached_or_unknown_session() {
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_session_detached_past_its_ttl_is_retired_and_cannot_resume() {
     let mut f = Fixture::new();
     let open = f.opener(Knobs::default());
@@ -219,11 +218,11 @@ async fn a_session_detached_past_its_ttl_is_retired_and_cannot_resume() {
     let second = f.registry.connect(open);
     let error = second.resume("session-1", peer("b")).await.unwrap_err();
     assert_eq!(error.code, INVALID_REQUEST);
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    ycoding_core::exec::sleep(Duration::from_millis(50)).await;
     assert_eq!(f.closes(), 1);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn resume_at_the_expiry_instant_closes_the_session_exactly_once() {
     let mut f = Fixture::new();
     let open = f.opener(Knobs::default());
@@ -236,11 +235,11 @@ async fn resume_at_the_expiry_instant_closes_the_session_exactly_once() {
     let error = second.resume("session-1", peer("b")).await.unwrap_err();
     assert_eq!(error.code, INVALID_REQUEST);
     f.closes_reach(1).await;
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    ycoding_core::exec::sleep(Duration::from_millis(50)).await;
     assert_eq!(f.closes(), 1);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn resuming_inside_the_ttl_cancels_the_retirement() {
     let mut f = Fixture::new();
     let open = f.opener(Knobs::default());
@@ -252,13 +251,13 @@ async fn resuming_inside_the_ttl_cancels_the_retirement() {
     let second = f.registry.connect(open);
     second.resume("session-1", peer("b")).await.unwrap();
     f.clock.advance_to(DETACHED_TTL_MS * 2);
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    ycoding_core::exec::sleep(Duration::from_millis(100)).await;
     assert_eq!(f.closes(), 0);
     assert!(second.attached().is_ok());
     assert!(!*f.link(0).retired().borrow());
 }
 
-#[tokio::test]
+#[compio::test]
 async fn dropping_a_connection_detaches_its_session_for_resume() {
     let mut f = Fixture::new();
     let open = f.opener(Knobs::default());
@@ -272,7 +271,7 @@ async fn dropping_a_connection_detaches_its_session_for_resume() {
     assert_eq!(f.closes(), 0);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_failed_initialize_closes_its_resources_and_registers_nothing() {
     let f = Fixture::new();
     let failing = f.opener(Knobs {
@@ -293,7 +292,7 @@ async fn a_failed_initialize_closes_its_resources_and_registers_nothing() {
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_duplicate_session_id_is_refused_and_its_resources_closed() {
     let f = Fixture::new();
     let first = f.registry.connect(f.opener(Knobs::default()));
@@ -309,7 +308,7 @@ async fn a_duplicate_session_id_is_refused_and_its_resources_closed() {
     assert!(second.attached().is_err());
 }
 
-#[tokio::test]
+#[compio::test]
 async fn shutdown_retires_every_session_and_refuses_new_ones() {
     let f = Fixture::new();
     let first = f.registry.connect(f.opener(Knobs {
@@ -341,7 +340,7 @@ async fn shutdown_retires_every_session_and_refuses_new_ones() {
     assert_eq!(f.created.lock().unwrap().len(), 2);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_resource_that_fails_to_close_is_reported_as_a_cleanup_failure() {
     let f = Fixture::new();
     let connection = f.registry.connect(f.opener(Knobs {
@@ -360,7 +359,7 @@ async fn a_resource_that_fails_to_close_is_reported_as_a_cleanup_failure() {
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_rejection_message_keeps_an_unpaired_unit_through_initialize() {
     let f = Fixture::new();
     let failing = f.opener(Knobs {
@@ -409,7 +408,7 @@ fn rejections_compare_by_code_units_and_accept_text_or_lossless_messages() {
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn the_client_name_reaches_the_resources_as_the_original_units() {
     let f = Fixture::new();
     let connection = f.registry.connect(f.opener(Knobs::default()));

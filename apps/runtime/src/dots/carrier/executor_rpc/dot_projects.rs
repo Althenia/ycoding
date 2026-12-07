@@ -1601,7 +1601,7 @@ mod tests {
         }
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[compio::test]
     async fn dot_session_ensure_promote_master_and_member_lifecycle() {
         let harness = Harness::new();
         let dir_str = harness.project_dir.to_string_lossy().into_owned();

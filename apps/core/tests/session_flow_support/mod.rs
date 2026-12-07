@@ -1,14 +1,15 @@
+use compio::{
+    BufResult,
+    io::{AsyncRead, AsyncWriteExt},
+    net::TcpListener,
+};
+use futures_channel::oneshot;
 use std::{
     path::PathBuf,
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
     },
-};
-use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
-    net::TcpListener,
-    sync::{mpsc, oneshot},
 };
 use ycoding_core::{
     resources::{
@@ -357,8 +358,8 @@ pub async fn server(
     replies: Vec<&'static str>,
 ) -> (
     String,
-    mpsc::UnboundedReceiver<JsonValue>,
-    tokio::task::JoinHandle<()>,
+    async_channel::Receiver<JsonValue>,
+    ycoding_core::exec::TaskHandle<()>,
 ) {
     server_status(replies.into_iter().map(|reply| (200, reply)).collect()).await
 }
@@ -375,8 +376,8 @@ pub async fn server_status(
     replies: Vec<(u16, &'static str)>,
 ) -> (
     String,
-    mpsc::UnboundedReceiver<JsonValue>,
-    tokio::task::JoinHandle<()>,
+    async_channel::Receiver<JsonValue>,
+    ycoding_core::exec::TaskHandle<()>,
 ) {
     server_replies(
         replies
@@ -391,21 +392,21 @@ pub async fn server_replies(
     replies: Vec<Reply>,
 ) -> (
     String,
-    mpsc::UnboundedReceiver<JsonValue>,
-    tokio::task::JoinHandle<()>,
+    async_channel::Receiver<JsonValue>,
+    ycoding_core::exec::TaskHandle<()>,
 ) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = format!("http://{}", listener.local_addr().unwrap());
-    let (send, receive) = mpsc::unbounded_channel();
-    let task = tokio::spawn(async move {
+    let (send, receive) = async_channel::unbounded();
+    let task = ycoding_core::exec::spawn_local(async move {
         for reply in replies {
             let Ok((mut stream, _)) = listener.accept().await else {
                 return;
             };
             let mut request = Vec::new();
-            let mut buffer = [0u8; 4096];
             let boundary = loop {
-                let read = stream.read(&mut buffer).await.unwrap_or(0);
+                let BufResult(read, buffer) = stream.read(Vec::with_capacity(4096)).await;
+                let read = read.unwrap_or(0);
                 if read == 0 {
                     break 0;
                 }
@@ -427,7 +428,8 @@ pub async fn server_replies(
                 })
                 .unwrap_or(0);
             while request.len() - boundary < length {
-                let read = stream.read(&mut buffer).await.unwrap_or(0);
+                let BufResult(read, buffer) = stream.read(Vec::with_capacity(4096)).await;
+                let read = read.unwrap_or(0);
                 if read == 0 {
                     break;
                 }
@@ -438,7 +440,7 @@ pub async fn server_replies(
                     .unwrap_or("{}"),
             )
             .unwrap_or(JsonValue::Null);
-            let _ = send.send(body);
+            let _ = send.try_send(body);
             let (status, declared, sent) = match reply {
                 Reply::Status(status, body) => (status, body.len(), body),
                 Reply::Truncated(prefix, rest) => (200, prefix.len() + rest.len(), prefix),
@@ -455,7 +457,7 @@ pub async fn server_replies(
                     "application/json"
                 },
             );
-            let _ = stream.write_all(response.as_bytes()).await;
+            let _ = stream.write_all(response.into_bytes()).await;
         }
     });
     (address, receive, task)
@@ -890,10 +892,10 @@ pub fn admitting_echo(
     admitting_tool(store, session, inputs, false)
 }
 
-struct Ended(mpsc::UnboundedSender<()>);
+struct Ended(async_channel::Sender<()>);
 impl Drop for Ended {
     fn drop(&mut self) {
-        let _ = self.0.send(());
+        let _ = self.0.try_send(());
     }
 }
 
@@ -901,8 +903,8 @@ impl Drop for Ended {
 /// `ended` receives one signal when the owned tool future is released, so tests can
 /// prove cancellation joined the tool before the interruption settled.
 pub fn held_echo(
-    started: mpsc::UnboundedSender<()>,
-    ended: mpsc::UnboundedSender<()>,
+    started: async_channel::Sender<()>,
+    ended: async_channel::Sender<()>,
 ) -> (Arc<Registry>, Box<dyn std::any::Any>) {
     let registry = registry();
     let registration = registry
@@ -919,7 +921,7 @@ pub fn held_echo(
                         let ended = Ended(ended.clone());
                         Box::pin(async move {
                             let _ended = ended;
-                            started.send(()).unwrap();
+                            started.try_send(()).unwrap();
                             context.cancellation.cancelled().await;
                             Ok(ycoding_ai::llm::ToolOutput {
                                 structured: input,

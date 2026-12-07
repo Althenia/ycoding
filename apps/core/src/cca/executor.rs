@@ -26,6 +26,11 @@ use super::{
         object_get, os_text, stringify_json, trim,
     },
 };
+use async_channel as mpsc;
+use compio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
+use futures_util::FutureExt;
+use maitake_sync::WaitQueue;
+use see::sync as watch;
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, HashMap, VecDeque},
@@ -36,10 +41,6 @@ use std::{
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::Duration,
-};
-use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
-    sync::{Notify, mpsc, watch},
 };
 
 pub const CHUNK_SPLIT_SIZE: usize = 64 * 1024;
@@ -432,8 +433,40 @@ pub enum ExecutorAccess {
     UnrestrictedHost,
 }
 
-tokio::task_local! {
-    static REFUSALS: Arc<Mutex<Option<LosslessString>>>;
+thread_local! {
+    static REFUSALS: std::cell::RefCell<Option<Arc<Mutex<Option<LosslessString>>>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+struct RefusalScope<F> {
+    slot: Arc<Mutex<Option<LosslessString>>>,
+    future: F,
+}
+
+impl<F: std::future::Future> std::future::Future for RefusalScope<F> {
+    type Output = F::Output;
+
+    fn poll(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Self::Output> {
+        struct Guard(Option<Arc<Mutex<Option<LosslessString>>>>);
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                REFUSALS.with(|cell| *cell.borrow_mut() = self.0.take());
+            }
+        }
+        let (slot, future) = unsafe {
+            let this = self.get_unchecked_mut();
+            (
+                this.slot.clone(),
+                std::pin::Pin::new_unchecked(&mut this.future),
+            )
+        };
+        let previous = REFUSALS.with(|cell| cell.borrow_mut().replace(slot));
+        let _guard = Guard(previous);
+        future.poll(cx)
+    }
 }
 
 pub(super) struct ActiveScope {
@@ -470,10 +503,12 @@ impl ActiveScope {
                 let subject = denied_subject(&input);
                 self.record(|recorder| recorder.denied(&input.action, &subject, &denied.trace));
                 if let Some(text) = denied.refusal_text() {
-                    let _ = REFUSALS.try_with(|slot| {
-                        let mut slot = slot.lock().unwrap_or_else(|error| error.into_inner());
-                        if slot.is_none() {
-                            *slot = Some(text);
+                    REFUSALS.with(|cell| {
+                        if let Some(slot) = cell.borrow().as_ref() {
+                            let mut slot = slot.lock().unwrap_or_else(|error| error.into_inner());
+                            if slot.is_none() {
+                                *slot = Some(text);
+                            }
                         }
                     });
                 }
@@ -513,7 +548,11 @@ pub(super) async fn refusing<T>(
     run: impl std::future::Future<Output = Result<T, ExecutorError>>,
 ) -> Result<T, ExecutorError> {
     let slot = Arc::new(Mutex::new(None));
-    let outcome = REFUSALS.scope(slot.clone(), run).await;
+    let outcome = RefusalScope {
+        slot: slot.clone(),
+        future: run,
+    }
+    .await;
     match outcome {
         Err(error) if error.refusal.is_none() => {
             let text = slot
@@ -529,14 +568,13 @@ pub(super) async fn refusing<T>(
     }
 }
 fn slot_text() -> Option<LosslessString> {
-    REFUSALS
-        .try_with(|slot| {
+    REFUSALS.with(|cell| {
+        cell.borrow().as_ref().and_then(|slot| {
             slot.lock()
                 .unwrap_or_else(|error| error.into_inner())
                 .clone()
         })
-        .ok()
-        .flatten()
+    })
 }
 
 pub(super) fn default_temporary_directories() -> Vec<String> {
@@ -676,7 +714,7 @@ fn not_a_directory() -> ExecutorError {
     ExecutorError::new(-32603, "Not a directory (os error 20)")
 }
 async fn missing_fs_path(native: &str) -> ExecutorError {
-    match tokio::fs::metadata(native).await {
+    match crate::exec::fs::metadata(native).await {
         Err(error) if error.kind() == io::ErrorKind::NotADirectory => not_a_directory(),
         _ => ExecutorError::not_found(),
     }
@@ -770,7 +808,7 @@ pub(super) async fn authorize_external_directory(
     if inside_roots(&active.roots(), resolved).await {
         return Ok(None);
     }
-    let is_directory = tokio::fs::metadata(resolved)
+    let is_directory = crate::exec::fs::metadata(resolved)
         .await
         .map(|metadata| metadata.is_dir())
         .unwrap_or(false);
@@ -1152,7 +1190,7 @@ pub(super) struct ProcState {
     active: Option<Arc<ActiveScope>>,
     recording: Option<Arc<dyn ProcessRecording>>,
     pid: Option<u32>,
-    stdin: Option<Arc<tokio::sync::Mutex<Option<tokio::process::ChildStdin>>>>,
+    stdin: Option<Arc<maitake_sync::Mutex<Option<compio::process::ChildStdin>>>>,
     spawned: bool,
     accepted: VecDeque<(LosslessString, String)>,
     chunks: VecDeque<StdioChunk>,
@@ -1168,8 +1206,8 @@ pub(super) struct ProcState {
     sandbox_denied: bool,
     exited_notified: bool,
     closed_notified: bool,
-    timeout_task: Option<tokio::task::JoinHandle<()>>,
-    kill_task: Option<tokio::task::JoinHandle<()>>,
+    timeout_task: Option<crate::exec::TaskHandle<()>>,
+    kill_task: Option<crate::exec::TaskHandle<()>>,
     grant: Option<Grant>,
     network_proxy: Option<Arc<NetworkProxyHandle>>,
     network_shutdown: Option<Signal>,
@@ -1182,23 +1220,23 @@ pub(super) struct ProcEntry {
     process_id: LosslessString,
     session_id: String,
     state: Mutex<ProcState>,
-    changed: Notify,
+    changed: WaitQueue,
     done: watch::Sender<bool>,
 }
 
-type ScopeInitialization = Arc<tokio::sync::OnceCell<Result<Arc<ActiveScope>, ExecutorError>>>;
+type ScopeInitialization = Arc<async_lock::OnceCell<Result<Arc<ActiveScope>, ExecutorError>>>;
 
 pub(super) struct Inner {
     pub(super) options: ExecutorOptions,
     access: ExecutorAccess,
     pub(super) closed: AtomicBool,
-    notifiers: Mutex<HashMap<String, mpsc::UnboundedSender<(String, PValue)>>>,
+    notifiers: Mutex<HashMap<String, mpsc::Sender<(String, PValue)>>>,
     callers: Mutex<HashMap<String, SessionCall>>,
     pub(super) processes: Mutex<HashMap<LosslessString, Arc<ProcEntry>>>,
     shell_snapshots: ShellSnapshotCache,
     credential_brokers: Arc<Mutex<CredentialBrokerCache>>,
     library_bridge: LibraryBridge,
-    scopes: tokio::sync::Mutex<HashMap<LosslessString, ScopeInitialization>>,
+    scopes: maitake_sync::Mutex<HashMap<LosslessString, ScopeInitialization>>,
     scope_list: Mutex<Vec<Arc<ActiveScope>>>,
     bindings: Mutex<HashMap<String, Option<LosslessString>>>,
     scope_ids: AtomicU64,
@@ -1298,7 +1336,7 @@ impl Executor {
             ),
             credential_brokers: Arc::new(Mutex::new(CredentialBrokerCache::new())),
             library_bridge: LibraryBridge::new(),
-            scopes: tokio::sync::Mutex::new(HashMap::new()),
+            scopes: maitake_sync::Mutex::new(HashMap::new()),
             scope_list: Mutex::new(vec![]),
             bindings: Mutex::new(HashMap::new()),
             scope_ids: AtomicU64::new(0),
@@ -1382,12 +1420,13 @@ impl Executor {
             .as_ref()
             .map_or_else(uuid_v4, |generate| generate());
         if let Some(notify) = ctx.notify {
-            let (sender, mut receiver) = mpsc::unbounded_channel::<(String, PValue)>();
-            tokio::spawn(async move {
-                while let Some((method, params)) = receiver.recv().await {
+            let (sender, receiver) = mpsc::unbounded::<(String, PValue)>();
+            crate::exec::spawn(async move {
+                while let Ok((method, params)) = receiver.recv().await {
                     notify(method, params).await;
                 }
-            });
+            })
+            .detach();
             self.0
                 .notifiers
                 .lock()
@@ -1429,7 +1468,7 @@ impl Executor {
             .unwrap_or_else(|error| error.into_inner())
             .get(session_id)
         {
-            let _ = sender.send((method.to_owned(), params));
+            let _ = sender.try_send((method.to_owned(), params));
         }
     }
     fn session_call(&self, session_id: &str) -> SessionCall {
@@ -1498,7 +1537,7 @@ impl Executor {
             let mut scopes = self.0.scopes.lock().await;
             scopes
                 .entry(key.clone())
-                .or_insert_with(|| Arc::new(tokio::sync::OnceCell::new()))
+                .or_insert_with(|| Arc::new(async_lock::OnceCell::new()))
                 .clone()
         };
         let executor = self.clone();
@@ -1638,10 +1677,10 @@ impl Executor {
     }
     fn clear_timers(entry: &ProcEntry) {
         let mut state = Self::lock(entry);
-        if let Some(task) = state.timeout_task.take() {
+        if let Some(mut task) = state.timeout_task.take() {
             task.abort();
         }
-        if let Some(task) = state.kill_task.take() {
+        if let Some(mut task) = state.kill_task.take() {
             task.abort();
         }
     }
@@ -1656,8 +1695,8 @@ impl Executor {
             return;
         }
         let watched = entry.clone();
-        state.kill_task = Some(tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_secs(3)).await;
+        state.kill_task = Some(crate::exec::spawn(async move {
+            crate::exec::sleep(Duration::from_secs(3)).await;
             let mut state = Executor::lock(&watched);
             state.kill_task = None;
             if let Some(pid) = state.pid
@@ -1744,7 +1783,7 @@ impl Executor {
         );
         let executor = self.clone();
         let entry = entry.clone();
-        tokio::spawn(async move { executor.settle_grant(&entry).await });
+        crate::exec::spawn(async move { executor.settle_grant(&entry).await }).detach();
     }
 
     fn on_data(&self, entry: &Arc<ProcEntry>, stream: OutputStream, raw: &[u8], settled: bool) {
@@ -1793,7 +1832,7 @@ impl Executor {
                 ],
             );
         }
-        entry.changed.notify_waiters();
+        entry.changed.wake_all();
     }
 
     pub async fn start_process(
@@ -1862,7 +1901,7 @@ impl Executor {
                 release_failed: false,
                 done_resolved: false,
             }),
-            changed: Notify::new(),
+            changed: WaitQueue::new(),
             done,
         });
         {
@@ -1966,7 +2005,7 @@ impl Executor {
                         processes.remove(&params.process_id);
                     }
                 }
-                entry.changed.notify_waiters();
+                entry.changed.wake_all();
                 Err(error)
             }
         }
@@ -2053,14 +2092,14 @@ impl Executor {
         }
         let executor = self.clone();
         let settle = entry.clone();
-        tokio::spawn(async move { executor.settle_grant(&settle).await });
+        crate::exec::spawn(async move { executor.settle_grant(&settle).await }).detach();
         Self::finish_entry(entry);
-        entry.changed.notify_waiters();
+        entry.changed.wake_all();
         let executor = self.clone();
         let session_id = entry.session_id.clone();
         let process_id = params.process_id.clone();
-        tokio::spawn(async move {
-            tokio::task::yield_now().await;
+        crate::exec::spawn(async move {
+            crate::exec::yield_now().await;
             for (seq, stream, bytes) in emitted {
                 executor.process_event(
                     &session_id,
@@ -2095,7 +2134,8 @@ impl Executor {
                 &process_id,
                 vec![("seq", PValue::Number((exited_seq + 1) as f64))],
             );
-        });
+        })
+        .detach();
         self.prune_exited();
         Ok(ExecResult {
             process_id: params.process_id.clone(),
@@ -2149,7 +2189,7 @@ impl Executor {
             let resolved = policy::real_path(&native_cwd)
                 .await
                 .map_err(|_| ExecutorError::new(-32603, "Failed to start process"))?;
-            if !tokio::fs::metadata(&resolved)
+            if !crate::exec::fs::metadata(&resolved)
                 .await
                 .is_ok_and(|metadata| metadata.is_dir())
             {
@@ -2624,7 +2664,7 @@ impl Executor {
             .iter()
             .map(|(key, value)| (os_text(key), os_text(value)))
             .collect::<Vec<_>>();
-        let mut command = tokio::process::Command::new(&native_argv[0]);
+        let mut command = compio::process::Command::new(&native_argv[0]);
         command
             .args(&native_argv[1..])
             .current_dir(&resolved_cwd)
@@ -2639,14 +2679,17 @@ impl Executor {
         }
         #[cfg(windows)]
         command.creation_flags(0x0800_0000);
-        command
+        let _ = command
             .stdin(if params.pipe_stdin {
                 std::process::Stdio::piped()
             } else {
                 std::process::Stdio::null()
             })
+            .unwrap()
             .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped());
+            .unwrap()
+            .stderr(std::process::Stdio::piped())
+            .unwrap();
         #[cfg(unix)]
         if let Some(fd) = &snapshot_fd {
             use std::os::fd::AsRawFd;
@@ -2672,7 +2715,7 @@ impl Executor {
             .map_err(|_| ExecutorError::new(-32603, "Failed to start process"))?;
         drop(snapshot_fd);
         Self::release_snapshot(entry);
-        let pid = child.id().unwrap_or(0);
+        let pid = child.id();
         let stdout = child.stdout.take();
         let stderr = child.stderr.take();
         let stdin = child.stdin.take();
@@ -2680,7 +2723,7 @@ impl Executor {
             let mut state = Self::lock(entry);
             state.pid = Some(pid);
             state.spawned = true;
-            state.stdin = Some(Arc::new(tokio::sync::Mutex::new(stdin)));
+            state.stdin = Some(Arc::new(maitake_sync::Mutex::new(stdin)));
             if stdout.is_none() {
                 state.stdout_ended = true;
             }
@@ -2692,8 +2735,8 @@ impl Executor {
             let watched = entry.clone();
             let executor = self.clone();
             let timeout = Duration::from_millis(self.0.timeout_ms);
-            Self::lock(entry).timeout_task = Some(tokio::spawn(async move {
-                tokio::time::sleep(timeout).await;
+            Self::lock(entry).timeout_task = Some(crate::exec::spawn(async move {
+                crate::exec::sleep(timeout).await;
                 executor.terminate_graceful(&watched);
             }));
         }
@@ -2750,20 +2793,23 @@ impl Executor {
     fn supervise(
         &self,
         entry: Arc<ProcEntry>,
-        mut child: tokio::process::Child,
-        stdout: Option<tokio::process::ChildStdout>,
-        stderr: Option<tokio::process::ChildStderr>,
+        child: compio::process::Child,
+        stdout: Option<compio::process::ChildStdout>,
+        stderr: Option<compio::process::ChildStderr>,
     ) {
         let executor = self.clone();
         async fn pump(
             executor: Executor,
             entry: Arc<ProcEntry>,
             stream: OutputStream,
-            mut reader: impl tokio::io::AsyncRead + Unpin,
+            mut reader: impl AsyncRead,
         ) {
-            let mut buffer = vec![0u8; CHUNK_SPLIT_SIZE];
+            let mut buffer = Vec::with_capacity(CHUNK_SPLIT_SIZE);
             loop {
-                match reader.read(&mut buffer).await {
+                buffer.clear();
+                let compio::BufResult(res, returned) = reader.read(buffer).await;
+                buffer = returned;
+                match res {
                     Ok(0) | Err(_) => break,
                     Ok(count) => executor.on_data(&entry, stream, &buffer[..count], false),
                 }
@@ -2782,9 +2828,9 @@ impl Executor {
             }
             executor.maybe_emit_exited(&entry);
         }
-        tokio::spawn(async move {
+        crate::exec::spawn_local(async move {
             let out_task = stdout.map(|reader| {
-                tokio::spawn(pump(
+                crate::exec::spawn_local(pump(
                     executor.clone(),
                     entry.clone(),
                     OutputStream::Stdout,
@@ -2792,7 +2838,7 @@ impl Executor {
                 ))
             });
             let err_task = stderr.map(|reader| {
-                tokio::spawn(pump(
+                crate::exec::spawn_local(pump(
                     executor.clone(),
                     entry.clone(),
                     OutputStream::Stderr,
@@ -2826,7 +2872,7 @@ impl Executor {
             }
             Executor::clear_timers(&entry);
             executor.maybe_emit_exited(&entry);
-            entry.changed.notify_waiters();
+            entry.changed.wake_all();
             executor.prune_exited();
             if let Some(task) = out_task {
                 let _ = task.await;
@@ -2863,10 +2909,11 @@ impl Executor {
                     vec![("seq", PValue::Number(seq as f64))],
                 );
             }
-            entry.changed.notify_waiters();
+            entry.changed.wake_all();
             executor.settle_grant(&entry).await;
             Executor::finish_entry(&entry);
-        });
+        })
+        .detach();
     }
 
     async fn library_read(
@@ -2901,7 +2948,7 @@ impl Executor {
         run_with_grant(opened.grant, async {
             const LIMIT: u64 = 20 * 1024 * 1024;
             let path = resolved.clone();
-            let outcome = tokio::task::spawn_blocking(
+            let outcome = crate::exec::spawn_blocking(
                 move || -> io::Result<Option<(Vec<u8>, std::fs::Metadata)>> {
                     use std::io::Read;
                     let mut options = std::fs::OpenOptions::new();
@@ -2933,7 +2980,7 @@ impl Executor {
             let canonical = policy::real_path(&resolved)
                 .await
                 .map_err(|error| map_fs_error(&error))?;
-            let after = tokio::fs::metadata(&canonical)
+            let after = crate::exec::fs::metadata(&canonical)
                 .await
                 .map_err(|error| map_fs_error(&error))?;
             let state = Self::lock(entry);
@@ -3030,15 +3077,19 @@ impl Executor {
                 && !wait.is_zero()
                 && !ctx.signal.is_cancelled();
             if waiting {
-                let notified = entry.changed.notified();
-                tokio::pin!(notified);
-                notified.as_mut().enable();
+                let notified = entry.changed.wait();
+                futures_util::pin_mut!(notified);
+                let _ = notified.as_mut().subscribe();
                 let (again, _) = filter(&Self::lock(&entry));
                 if again.is_empty() {
-                    tokio::select! {
-                        _ = &mut notified => {}
-                        _ = tokio::time::sleep(wait) => {}
-                        _ = ctx.signal.cancelled() => {}
+                    let mut notified = notified.fuse();
+                    let sleep = crate::exec::sleep(wait).fuse();
+                    let cancelled = ctx.signal.cancelled().fuse();
+                    futures_util::pin_mut!(sleep, cancelled);
+                    futures_util::select! {
+                        _ = notified => {}
+                        _ = sleep => {}
+                        _ = cancelled => {}
                     }
                 }
                 let (refreshed, refreshed_next) = filter(&Self::lock(&entry));
@@ -3125,11 +3176,23 @@ impl Executor {
                 return Ok(WriteStatus::StdinClosed);
             };
             let mut guard = stdin.lock().await;
-            let Some(writer) = guard.as_mut() else {
+            let Some(mut writer) = guard.take() else {
                 return Ok(WriteStatus::StdinClosed);
             };
-            if writer.write_all(&params.chunk).await.is_err() || writer.flush().await.is_err() {
-                return Ok(WriteStatus::StdinClosed);
+            let chunk = params.chunk.clone();
+            let written = crate::exec::spawn_local(async move {
+                let res = match writer.write_all(chunk).await.0 {
+                    Ok(()) => writer.flush().await,
+                    Err(error) => Err(error),
+                };
+                (writer, res)
+            })
+            .await;
+            match written {
+                Ok((writer, Ok(()))) => {
+                    *guard = Some(writer);
+                }
+                _ => return Ok(WriteStatus::StdinClosed),
             }
             drop(guard);
             let mut state = Self::lock(&entry);
@@ -3210,10 +3273,10 @@ impl Executor {
         file_contents(resolved).await
     }
     pub(super) async fn path_metadata(resolved: &str) -> Result<FsMetadata, ExecutorError> {
-        let stat = tokio::fs::metadata(resolved)
+        let stat = crate::exec::fs::metadata(resolved)
             .await
             .map_err(|error| map_fs_error(&error))?;
-        let lstat = tokio::fs::symlink_metadata(resolved)
+        let lstat = crate::exec::fs::symlink_metadata(resolved)
             .await
             .map_err(|error| map_fs_error(&error))?;
         let millis = |time: io::Result<std::time::SystemTime>| {
@@ -3233,22 +3296,15 @@ impl Executor {
     pub(super) async fn directory_entries(
         resolved: &str,
     ) -> Result<Vec<FsDirectoryEntry>, ExecutorError> {
-        let mut reader = tokio::fs::read_dir(resolved)
+        let dir_entries = crate::exec::fs::read_dir_entries(resolved)
             .await
             .map_err(|error| map_fs_error(&error))?;
         let mut entries = vec![];
-        while let Some(entry) = reader
-            .next_entry()
-            .await
-            .map_err(|error| map_fs_error(&error))?
-        {
+        for entry in dir_entries {
             if entries.len() >= MAX_FS_DIR_ENTRIES {
                 break;
             }
-            let kind = entry
-                .file_type()
-                .await
-                .map_err(|error| map_fs_error(&error))?;
+            let kind = entry.file_type().map_err(|error| map_fs_error(&error))?;
             entries.push(FsDirectoryEntry {
                 file_name: entry.file_name().to_string_lossy().into_owned(),
                 is_directory: kind.is_dir(),
@@ -3295,10 +3351,10 @@ impl Executor {
     }
 
     pub(super) async fn previous_content(target: &str) -> Option<Vec<u8>> {
-        match tokio::fs::metadata(target).await {
+        match crate::exec::fs::metadata(target).await {
             Err(_) => Some(vec![]),
             Ok(metadata) if !metadata.is_file() || metadata.len() > CONTENT_CAPTURE_BYTES => None,
-            Ok(_) => tokio::fs::read(target).await.ok(),
+            Ok(_) => crate::exec::fs::read(target).await.ok(),
         }
     }
 
@@ -3324,11 +3380,11 @@ impl Executor {
         run_with_grant(opened.grant, async {
             let before = Self::previous_content(&resolved).await;
             if let Some(parent) = std::path::Path::new(&resolved).parent() {
-                tokio::fs::create_dir_all(parent)
+                crate::exec::fs::create_dir_all(parent)
                     .await
                     .map_err(|error| map_fs_error(&error))?;
             }
-            tokio::fs::write(&resolved, &params.data)
+            crate::exec::fs::write(&resolved, &params.data)
                 .await
                 .map_err(|error| map_fs_error(&error))?;
             let length = params.data.len() as u64;
@@ -3464,15 +3520,15 @@ impl Executor {
             (parent, target, grant)
         };
         run_with_grant(grant, async {
-            match tokio::fs::symlink_metadata(&target).await {
+            match crate::exec::fs::symlink_metadata(&target).await {
                 Ok(_) => return Ok(CreateDirectoryResult::Existing),
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {}
                 Err(error) => return Err(map_fs_error(&error)),
             }
-            tokio::fs::create_dir_all(&parent)
+            crate::exec::fs::create_dir_all(&parent)
                 .await
                 .map_err(|error| map_fs_error(&error))?;
-            if let Err(error) = tokio::fs::create_dir(&target).await {
+            if let Err(error) = crate::exec::fs::create_dir(&target).await {
                 if error.kind() == io::ErrorKind::AlreadyExists {
                     return Ok(CreateDirectoryResult::Existing);
                 }
@@ -3529,14 +3585,14 @@ impl Executor {
                 state.pid.is_none() && state.exited
             };
             Self::clear_timers(entry);
-            entry.changed.notify_waiters();
+            entry.changed.wake_all();
             if finish {
                 Self::finish_entry(entry);
             }
         }
         for entry in &entries {
             let mut receiver = entry.done.subscribe();
-            while !*receiver.borrow() {
+            while !*receiver.borrow_and_update() {
                 if receiver.changed().await.is_err() {
                     break;
                 }
@@ -3585,7 +3641,7 @@ impl Executor {
 }
 
 pub(crate) async fn file_contents(resolved: &str) -> Result<Vec<u8>, ExecutorError> {
-    let metadata = tokio::fs::metadata(resolved)
+    let metadata = crate::exec::fs::metadata(resolved)
         .await
         .map_err(|error| map_fs_error(&error))?;
     if !metadata.is_file() {
@@ -3594,7 +3650,7 @@ pub(crate) async fn file_contents(resolved: &str) -> Result<Vec<u8>, ExecutorErr
     if metadata.len() > MAX_FS_READ_BYTES {
         return Err(ExecutorError::new(-32602, "file exceeds max read size"));
     }
-    let data = tokio::fs::read(resolved)
+    let data = crate::exec::fs::read(resolved)
         .await
         .map_err(|error| map_fs_error(&error))?;
     if data.len() as u64 > MAX_FS_READ_BYTES {

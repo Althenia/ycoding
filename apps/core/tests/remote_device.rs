@@ -15,7 +15,11 @@ use ycoding_core::remote::{CredentialState, Device, EnrollError, Enrollment, Err
 const CODE: &str = "ABCD-EFGH-JKLM-NPQR-STUV";
 const NOW: u64 = 1_800_000_000_000;
 
-type Hold = (String, Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>);
+type Hold = (
+    String,
+    Arc<maitake_sync::WaitQueue>,
+    Arc<maitake_sync::WaitQueue>,
+);
 
 #[derive(Default)]
 struct Relay {
@@ -32,12 +36,15 @@ struct Relay {
 impl Relay {
     async fn start() -> (Arc<Self>, String) {
         let relay = Arc::new(Self::default());
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let listener = compio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let origin = format!("http://{}", listener.local_addr().unwrap());
         let router = Router::new()
             .route("/api/devices/{operation}", post(handle))
             .with_state(relay.clone());
-        tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        ycoding_core::exec::spawn_local(async move {
+            cyper_axum::serve(listener, router).await.unwrap()
+        })
+        .detach();
         (relay, origin)
     }
 
@@ -92,8 +99,8 @@ async fn handle(
     if let Some((stage, entered, release)) = held
         && stage == operation
     {
-        entered.notify_one();
-        release.notified().await;
+        entered.wake();
+        let _ = release.wait().await;
     }
     if let Some(status) = relay.failures.lock().unwrap().get(&operation).copied() {
         return (status, "{}".into());
@@ -225,7 +232,7 @@ impl Write for Logs {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn enrollment_sends_the_relay_request_shape_and_persists_a_private_identity() {
     logs();
     let (relay, origin) = Relay::start().await;
@@ -307,7 +314,7 @@ async fn enrollment_sends_the_relay_request_shape_and_persists_a_private_identit
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn an_identity_written_by_the_typescript_cli_is_read_and_reported() {
     logs();
     let state = state("typescript");
@@ -344,7 +351,7 @@ async fn an_identity_written_by_the_typescript_cli_is_read_and_reported() {
     assert_eq!(expired.credential_expires_at, Some(NOW + 1));
 }
 
-#[tokio::test]
+#[compio::test]
 async fn enrollment_failures_map_to_declared_codes_without_side_effects() {
     logs();
     let (relay, origin) = Relay::start().await;
@@ -420,7 +427,7 @@ async fn enrollment_failures_map_to_declared_codes_without_side_effects() {
 }
 
 #[cfg(unix)]
-#[tokio::test]
+#[compio::test]
 async fn local_persistence_failure_after_relay_enrollment_reports_the_redacted_device() {
     logs();
     use std::os::unix::fs::PermissionsExt;
@@ -442,7 +449,7 @@ async fn local_persistence_failure_after_relay_enrollment_reports_the_redacted_d
 }
 
 #[cfg(unix)]
-#[tokio::test]
+#[compio::test]
 async fn shared_mode_and_symbolic_links_are_refused() {
     logs();
     use std::os::unix::fs::PermissionsExt;
@@ -492,7 +499,7 @@ async fn shared_mode_and_symbolic_links_are_refused() {
     assert_eq!(device.summary(NOW).await, Err(Error::Store));
 }
 
-#[tokio::test]
+#[compio::test]
 async fn credentials_sign_a_challenge_then_refresh_before_the_deadline_and_rotate() {
     logs();
     let (relay, origin) = Relay::start().await;
@@ -557,7 +564,7 @@ async fn credentials_sign_a_challenge_then_refresh_before_the_deadline_and_rotat
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn relay_revocation_is_terminal_and_reported_until_a_new_enrollment() {
     logs();
     let (relay, origin) = Relay::start().await;
@@ -587,7 +594,7 @@ async fn relay_revocation_is_terminal_and_reported_until_a_new_enrollment() {
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn consumed_refresh_recovers_once_with_the_enrolled_key_and_preserves_identity() {
     let (relay, origin) = Relay::start().await;
     let state = state("refresh-recovery");
@@ -625,7 +632,7 @@ async fn consumed_refresh_recovers_once_with_the_enrolled_key_and_preserves_iden
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn definitive_or_uncertain_refresh_failures_do_not_start_key_recovery() {
     for status in [
         StatusCode::FORBIDDEN,
@@ -660,7 +667,7 @@ async fn definitive_or_uncertain_refresh_failures_do_not_start_key_recovery() {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn recovery_rejection_is_terminal_without_a_second_challenge_or_persistence() {
     for stage in ["challenge", "token"] {
         for status in [
@@ -694,7 +701,7 @@ async fn recovery_rejection_is_terminal_without_a_second_challenge_or_persistenc
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn canceled_authentication_cannot_continue_recovery_or_persist_late_tokens() {
     for stage in ["refresh", "token"] {
         let (relay, origin) = Relay::start().await;
@@ -711,17 +718,18 @@ async fn canceled_authentication_cannot_continue_recovery_or_persist_late_tokens
             .lock()
             .unwrap()
             .insert("refresh".into(), StatusCode::UNAUTHORIZED);
-        let entered = Arc::new(tokio::sync::Notify::new());
-        let release = Arc::new(tokio::sync::Notify::new());
+        let entered = Arc::new(maitake_sync::WaitQueue::new());
+        let release = Arc::new(maitake_sync::WaitQueue::new());
         *relay.held.lock().unwrap() = Some((stage.into(), entered.clone(), release.clone()));
-        let attempt = tokio::spawn(async move { device.access(NOW).await.map(|_| ()) });
-        tokio::time::timeout(std::time::Duration::from_secs(5), entered.notified())
+        let mut attempt =
+            ycoding_core::exec::spawn(async move { device.access(NOW).await.map(|_| ()) });
+        let _ = ycoding_core::exec::timeout(std::time::Duration::from_secs(5), entered.wait())
             .await
             .unwrap();
 
         attempt.abort();
         assert!(attempt.await.unwrap_err().is_cancelled());
-        release.notify_one();
+        release.wake();
 
         let expected = if stage == "refresh" {
             vec!["refresh"]
@@ -733,7 +741,7 @@ async fn canceled_authentication_cannot_continue_recovery_or_persist_late_tokens
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn results_errors_and_logs_never_contain_secrets() {
     logs();
     let (relay, origin) = Relay::start().await;

@@ -594,7 +594,7 @@ fn incident_operations_carry_the_released_roles_scopes_and_errors() {
     }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn reports_group_filter_and_page_backend_wide_for_local_and_remote_callers() {
     let fixture = Fixture::new().await;
     let base = fixture.base;
@@ -809,7 +809,7 @@ async fn reports_group_filter_and_page_backend_wide_for_local_and_remote_callers
     fixture.close().await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn recent_lists_one_model_newest_first_within_its_limits() {
     let fixture = Fixture::new().await;
     let base = fixture.base;
@@ -963,7 +963,7 @@ async fn recent_lists_one_model_newest_first_within_its_limits() {
     fixture.close().await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn local_guidance_follows_the_location_capability_and_clear_keeps_a_monotonic_watermark() {
     let fixture = Fixture::new().await;
     let at = now() - HOUR;
@@ -1074,7 +1074,7 @@ async fn local_guidance_follows_the_location_capability_and_clear_keeps_a_monoto
     fixture.close().await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn remote_guidance_uses_the_verified_session_location_and_rejects_caller_placement() {
     let fixture = Fixture::new().await;
     let at = now() - HOUR;
@@ -1159,7 +1159,7 @@ async fn remote_guidance_uses_the_verified_session_location_and_rejects_caller_p
     fixture.close().await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn family_guardrail_status_preserves_reviewed_session_provenance_for_local_and_remote_reads()
 {
     let fixture = Fixture::new().await;

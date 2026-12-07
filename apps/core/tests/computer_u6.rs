@@ -133,7 +133,7 @@ impl Invoke for Native {
     fn invoke<'a>(
         &'a self,
         request: Request,
-        _signal: tokio::sync::watch::Receiver<bool>,
+        _signal: see::sync::Receiver<bool>,
     ) -> computer::Future<'a, Result<Success, NativeError>> {
         Box::pin(async move {
             self.requests.lock().unwrap().push(request.encode());
@@ -213,7 +213,7 @@ async fn execute(
     boundary::execute(service, policy, &context(call), input).await
 }
 
-#[tokio::test]
+#[compio::test]
 async fn u6_boundary_blocks_forbidden_apps_and_never_saves_elevated_approvals() {
     let directory = temp_directory("policy");
     let native = Arc::new(Native::default());
@@ -248,7 +248,7 @@ async fn u6_boundary_blocks_forbidden_apps_and_never_saves_elevated_approvals() 
     std::fs::remove_dir_all(&directory).unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn u6_observe_returns_the_ax_diff_and_history_records_only_claimed_desktop_calls() {
     let directory = temp_directory("observe");
     let native = Arc::new(Native::default());
@@ -331,7 +331,7 @@ async fn u6_observe_returns_the_ax_diff_and_history_records_only_claimed_desktop
     std::fs::remove_dir_all(&directory).unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn u6_key_chords_and_paste_reach_the_native_request() {
     let directory = temp_directory("keys");
     let native = Arc::new(Native::default());

@@ -1,17 +1,15 @@
 use super::{Options, Record, config, format::Redactor, nanos};
-use reqwest::{
-    Client, Url,
-    header::{HeaderMap, HeaderName, HeaderValue},
-};
+use http::header::{HeaderMap, HeaderName, HeaderValue};
 use serde_json::{Value, json};
 use std::{
     str::FromStr,
     time::{Duration, Instant},
 };
 use tracing::Level;
+use url::Url;
 
 pub(super) struct Exporter {
-    client: Client,
+    client: crate::exec::HttpClient,
     endpoint: String,
     headers: HeaderMap,
     resource: Value,
@@ -60,11 +58,7 @@ impl Exporter {
             ("service.instance.id".into(), run.into()),
         ]);
         Some(Self {
-            client: Client::builder()
-                .timeout(Duration::from_secs(3))
-                .redirect(reqwest::redirect::Policy::none())
-                .build()
-                .ok()?,
+            client: crate::exec::HttpClient::no_redirect(),
             endpoint: endpoint.clone(),
             headers,
             resource: json!({"attributes":attributes(resource.into_iter().map(|(key,value)| {
@@ -119,14 +113,24 @@ impl Exporter {
         }
     }
     async fn export(&self, signal: &str, body: Value) -> bool {
-        self.client
+        let Ok(request) = self
+            .client
             .post(format!("{}/v1/{signal}", self.endpoint))
-            .headers(self.headers.clone())
-            .header("content-type", "application/json")
-            .body(body.to_string())
-            .send()
-            .await
-            .is_ok_and(|response| response.status().is_success())
+            .and_then(|req| {
+                req.headers(self.headers.clone())
+                    .header("content-type", "application/json")
+            })
+        else {
+            return false;
+        };
+        crate::exec::timeout(
+            Duration::from_secs(3),
+            request.body(body.to_string()).send(),
+        )
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .is_some_and(|response| response.status().is_success())
     }
 }
 

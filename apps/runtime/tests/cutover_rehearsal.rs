@@ -304,12 +304,12 @@ fn walk(base: &Path, path: &Path, entries: &mut BTreeMap<String, Entry>) {
 }
 
 async fn bounded<F: std::future::Future>(future: F) -> F::Output {
-    tokio::time::timeout(Duration::from_secs(120), future)
+    ycoding_core::exec::timeout(Duration::from_secs(120), future)
         .await
         .expect("cutover rehearsal exceeded its time bound")
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn daily_start_opens_native_beta_stores_and_later_starts_keep_beta_writes_unmerged() {
     bounded(async {
         let rehearsal = Rehearsal::new();
@@ -351,7 +351,7 @@ async fn daily_start_opens_native_beta_stores_and_later_starts_keep_beta_writes_
     .await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn a_corrupt_stable_meeting_source_does_not_affect_the_daily_start() {
     bounded(async {
         let rehearsal = Rehearsal::new();
@@ -388,7 +388,7 @@ async fn a_corrupt_stable_meeting_source_does_not_affect_the_daily_start() {
     .await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn a_corrupt_stable_core_source_does_not_stop_the_daily_start() {
     bounded(async {
         let rehearsal = Rehearsal::new();

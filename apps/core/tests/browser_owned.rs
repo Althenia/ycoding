@@ -9,11 +9,11 @@ use ycoding_schema::{
     DomainDecode, JsonValue, browser, parse_json, session_id::SessionId, stringify_json,
 };
 
-struct Extension(tokio::sync::mpsc::UnboundedSender<Value>);
+struct Extension(async_channel::Sender<Value>);
 impl Transport for Extension {
     fn send(&self, value: JsonValue) -> bool {
         self.0
-            .send(serde_json::from_str(&stringify_json(&value)).unwrap())
+            .try_send(serde_json::from_str(&stringify_json(&value)).unwrap())
             .is_ok()
     }
     fn close(&self, _code: u16, _reason: &str) {}
@@ -26,8 +26,8 @@ fn receive(bridge: &Bridge, value: Value) {
         .receive(protocol::decode_client(value.to_string().as_bytes()).unwrap())
         .unwrap();
 }
-fn setup() -> (Arc<Bridge>, tokio::sync::mpsc::UnboundedReceiver<Value>) {
-    let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
+fn setup() -> (Arc<Bridge>, async_channel::Receiver<Value>) {
+    let (sender, receiver) = async_channel::unbounded();
     (
         Bridge::new(
             decode(json!(1)),
@@ -52,13 +52,13 @@ fn share_profile(bridge: &Bridge, id: &str) {
 
 async fn observe_profile(
     bridge: &Arc<Bridge>,
-    frames: &mut tokio::sync::mpsc::UnboundedReceiver<Value>,
+    frames: &async_channel::Receiver<Value>,
     session: &str,
     id: &str,
     call: &str,
 ) -> Value {
     let input = decode(json!({"sessionID":session,"tabID":id,"generation":1,"callID":call}));
-    let task = tokio::spawn({
+    let task = ycoding_core::exec::spawn({
         let bridge = bridge.clone();
         async move { bridge.observe(input).await }
     });
@@ -90,10 +90,10 @@ fn group_action(kind: &str, ids: Value) -> Value {
     action
 }
 
-#[tokio::test]
+#[compio::test]
 async fn group_actions_claim_every_member_or_none_and_updates_clear_group_identity() {
     for kind in ["group", "ungroup", "group_control"] {
-        let (bridge, mut frames) = setup();
+        let (bridge, frames) = setup();
         receive(&bridge, json!({"type":"profile_access","enabled":true}));
         for id in ["btab_first", "btab_second", "btab_third"] {
             share_profile(&bridge, id);
@@ -107,9 +107,9 @@ async fn group_actions_claim_every_member_or_none_and_updates_clear_group_identi
                 .iter()
                 .all(|tab| tab.group_id.unwrap().get() == 0)
         );
-        observe_profile(&bridge, &mut frames, "ses_owner", "btab_first", "first").await;
+        observe_profile(&bridge, &frames, "ses_owner", "btab_first", "first").await;
         let observed =
-            observe_profile(&bridge, &mut frames, "ses_other", "btab_second", "second").await;
+            observe_profile(&bridge, &frames, "ses_other", "btab_second", "second").await;
         assert_eq!(observed["controlTabIDs"], json!(["btab_second"]));
         let input: browser::ActionInput = decode(json!({"sessionID":"ses_owner",
             "tabID":"btab_first","generation":1,"documentGeneration":1,
@@ -127,7 +127,7 @@ async fn group_actions_claim_every_member_or_none_and_updates_clear_group_identi
             .find(|tab| tab.id == decode(json!("btab_third")))
             .unwrap();
         assert_eq!(unclaimed.lease, None);
-        let release = tokio::spawn({
+        let release = ycoding_core::exec::spawn({
             let bridge = bridge.clone();
             async move {
                 bridge
@@ -145,7 +145,7 @@ async fn group_actions_claim_every_member_or_none_and_updates_clear_group_identi
             "tabID":"btab_second","generation":1}),
         );
         release.await.unwrap().unwrap();
-        let grouping = tokio::spawn({
+        let grouping = ycoding_core::exec::spawn({
             let bridge = bridge.clone();
             async move { bridge.action(input).await }
         });
@@ -194,14 +194,14 @@ async fn group_actions_claim_every_member_or_none_and_updates_clear_group_identi
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn invalid_group_membership_and_failed_send_leave_unclaimed_members_free() {
     for kind in ["group", "ungroup", "group_control"] {
-        let (bridge, mut frames) = setup();
+        let (bridge, frames) = setup();
         receive(&bridge, json!({"type":"profile_access","enabled":true}));
         share_profile(&bridge, "btab_first");
         share_profile(&bridge, "btab_second");
-        observe_profile(&bridge, &mut frames, "ses_owner", "btab_first", "observe").await;
+        observe_profile(&bridge, &frames, "ses_owner", "btab_first", "observe").await;
         for ids in [
             json!(["btab_first", "btab_first"]),
             json!(["btab_second"]),
@@ -245,13 +245,13 @@ async fn invalid_group_membership_and_failed_send_leave_unclaimed_members_free()
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn an_extension_rejected_open_is_invalid_without_exposing_page_content_or_replaying() {
-    let (bridge, mut frames) = setup();
+    let (bridge, frames) = setup();
     let input: browser::OpenInput = decode(
         json!({"sessionID":"ses_owner","generation":1,"url":"https://example.test/redirect","callID":"rejected-open"}),
     );
-    let opening = tokio::spawn({
+    let opening = ycoding_core::exec::spawn({
         let bridge = bridge.clone();
         let input = input.clone();
         async move { bridge.open(input).await }
@@ -281,13 +281,13 @@ async fn an_extension_rejected_open_is_invalid_without_exposing_page_content_or_
     assert!(frames.try_recv().is_err());
 }
 
-#[tokio::test]
+#[compio::test]
 async fn fenced_open_and_close_are_session_owned_and_never_reuse_call_identity() {
-    let (bridge, mut frames) = setup();
+    let (bridge, frames) = setup();
     let open: browser::OpenInput = decode(
         json!({"sessionID":"ses_owner","generation":1,"url":"https://example.test/form","callID":"create"}),
     );
-    let task = tokio::spawn({
+    let task = ycoding_core::exec::spawn({
         let bridge = bridge.clone();
         let input = open.clone();
         async move { bridge.open(input).await }
@@ -314,7 +314,7 @@ async fn fenced_open_and_close_are_session_owned_and_never_reuse_call_identity()
     let close: browser::CloseInput = decode(
         json!({"sessionID":"ses_owner","tabID":frame["tabID"],"generation":1,"callID":"close"}),
     );
-    let task = tokio::spawn({
+    let task = ycoding_core::exec::spawn({
         let bridge = bridge.clone();
         let input = close.clone();
         async move { bridge.close(input).await }
@@ -336,16 +336,16 @@ async fn fenced_open_and_close_are_session_owned_and_never_reuse_call_identity()
     assert!(frames.try_recv().is_err());
 }
 
-#[tokio::test]
+#[compio::test]
 async fn profile_relinquish_retains_the_lease_until_ack_then_invalidates_refs() {
-    let (bridge, mut frames) = setup();
+    let (bridge, frames) = setup();
     receive(&bridge, json!({"type":"profile_access","enabled":true}));
     receive(
         &bridge,
         json!({"type":"shared","mode":"profile","tabID":"btab_profile","title":"Profile","url":"https://example.test/","documentGeneration":1,"active":true}),
     );
     let session = SessionId::new("ses_owner").unwrap();
-    let observing = tokio::spawn({
+    let observing = ycoding_core::exec::spawn({
         let bridge = bridge.clone();
         async move {
             bridge.observe(decode(json!({"sessionID":"ses_owner","tabID":"btab_profile","generation":1,"callID":"observe"}))).await
@@ -360,7 +360,7 @@ async fn profile_relinquish_retains_the_lease_until_ack_then_invalidates_refs() 
     let input: browser::ReleaseInput = decode(
         json!({"sessionID":"ses_owner","tabID":"btab_profile","generation":1,"callID":"release"}),
     );
-    let releasing = tokio::spawn({
+    let releasing = ycoding_core::exec::spawn({
         let bridge = bridge.clone();
         let input = input.clone();
         async move { bridge.release(input).await }

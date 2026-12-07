@@ -156,19 +156,19 @@ fn assert_pair(events: &[&Event], outcome: &str) -> String {
     run
 }
 
-#[tokio::test]
+#[compio::test]
 async fn harness_pairs_each_run_even_when_preparation_fails() {
     let root = Root::new();
     let store = file_store(&root);
     let service = Service::new(store.client());
-    let (endpoint, mut requests, server) = server(vec![TEXT, TEXT]).await;
+    let (endpoint, requests, server) = server(vec![TEXT, TEXT]).await;
     let harness = Arc::new(Harness::default());
     let runner = enabled(local(&store, &endpoint, registry()), harness.clone());
     let coordinator = Coordinator::new(Arc::new(runner));
     let id = session::Id::new(SESSION).unwrap();
     for name in ["first", "second"] {
         admit(&service, SESSION, name, INPUT, "steer").await;
-        tokio::time::timeout(Duration::from_secs(10), coordinator.run(&id))
+        ycoding_core::exec::timeout(Duration::from_secs(10), coordinator.run(&id))
             .await
             .unwrap()
             .unwrap();
@@ -205,14 +205,14 @@ async fn harness_pairs_each_run_even_when_preparation_fails() {
     assert_eq!(std::iter::from_fn(|| requests.try_recv().ok()).count(), 2);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn interrupted_harness_run_keeps_its_after_event() {
     let root = Root::new();
     let store = file_store(&root);
     let service = Service::new(store.client());
     admit(&service, SESSION, "interrupted", INPUT, "steer").await;
-    let (release, held) = tokio::sync::oneshot::channel();
-    let (endpoint, mut requests, server) = server_replies(vec![Reply::Held(held, TEXT)]).await;
+    let (release, held) = futures_channel::oneshot::channel();
+    let (endpoint, requests, server) = server_replies(vec![Reply::Held(held, TEXT)]).await;
     let runner = enabled(
         local(&store, &endpoint, registry()),
         Arc::new(Harness::default()),
@@ -220,8 +220,8 @@ async fn interrupted_harness_run_keeps_its_after_event() {
     let coordinator = Coordinator::new(Arc::new(runner));
     let id = session::Id::new(SESSION).unwrap();
     let (running, active_id) = (coordinator.clone(), id.clone());
-    let task = tokio::spawn(async move { running.run(&active_id).await });
-    tokio::time::timeout(Duration::from_secs(10), requests.recv())
+    let task = ycoding_core::exec::spawn(async move { running.run(&active_id).await });
+    ycoding_core::exec::timeout(Duration::from_secs(10), requests.recv())
         .await
         .unwrap()
         .unwrap();
@@ -245,16 +245,16 @@ async fn interrupted_harness_run_keeps_its_after_event() {
     assert!(requests.try_recv().is_err());
 }
 
-#[tokio::test]
+#[compio::test]
 async fn opted_out_runner_emits_no_harness_lifecycle_events() {
     let root = Root::new();
     let store = file_store(&root);
     let service = Service::new(store.client());
     admit(&service, SESSION, "off", INPUT, "steer").await;
-    let (endpoint, mut requests, server) = server(vec![TEXT]).await;
+    let (endpoint, requests, server) = server(vec![TEXT]).await;
     let coordinator = Coordinator::new(Arc::new(local(&store, &endpoint, registry())));
     let id = session::Id::new(SESSION).unwrap();
-    tokio::time::timeout(Duration::from_secs(10), coordinator.run(&id))
+    ycoding_core::exec::timeout(Duration::from_secs(10), coordinator.run(&id))
         .await
         .unwrap()
         .unwrap();
@@ -269,13 +269,13 @@ async fn opted_out_runner_emits_no_harness_lifecycle_events() {
     assert_eq!(std::iter::from_fn(|| requests.try_recv().ok()).count(), 1);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn failed_harness_run_records_a_bounded_failure() {
     let root = Root::new();
     let store = file_store(&root);
     let service = Service::new(store.client());
     admit(&service, SESSION, "failed", INPUT, "steer").await;
-    let (endpoint, mut requests, server) = server(vec![MALFORMED]).await;
+    let (endpoint, requests, server) = server(vec![MALFORMED]).await;
     let runner = enabled(
         local(&store, &endpoint, registry()),
         Arc::new(Harness::default()),
@@ -283,7 +283,7 @@ async fn failed_harness_run_records_a_bounded_failure() {
     let coordinator = Coordinator::new(Arc::new(runner));
     let id = session::Id::new(SESSION).unwrap();
     assert!(
-        tokio::time::timeout(Duration::from_secs(10), coordinator.run(&id))
+        ycoding_core::exec::timeout(Duration::from_secs(10), coordinator.run(&id))
             .await
             .unwrap()
             .is_err()

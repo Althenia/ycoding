@@ -1,5 +1,7 @@
 use super::*;
 use crate::filesystem_fixture;
+use compio_ws::tungstenite::{Message as Frame, client::IntoClientRequest};
+use maitake_sync::WaitQueue;
 use std::{
     collections::{BTreeSet, VecDeque},
     future::pending,
@@ -7,8 +9,7 @@ use std::{
     sync::atomic::{AtomicUsize, Ordering},
     time::{Duration, Instant},
 };
-use tokio::{sync::Notify, time::timeout};
-use tokio_tungstenite::tungstenite::{Message as Frame, client::IntoClientRequest, http};
+use ycoding_core::exec::timeout;
 use ycoding_core::{
     process::guardrails::Settings as Guardrails,
     resources::agent,
@@ -35,8 +36,8 @@ impl execution::Locations for NoSessionRunners {
 
 #[derive(Default)]
 struct Peer {
-    connected: Notify,
-    pending_received: Notify,
+    connected: WaitQueue,
+    pending_received: WaitQueue,
     writes: Mutex<Vec<JsonValue>>,
 }
 
@@ -95,10 +96,10 @@ impl conversation::Socket for DurableSocket {
                 return Some(Ok(message));
             }
             if std::mem::take(&mut self.connected) {
-                self.peer.connected.notify_one();
+                self.peer.connected.wake();
             }
             if std::mem::take(&mut self.approval_queued) {
-                self.peer.pending_received.notify_one();
+                self.peer.pending_received.wake();
             }
             pending().await
         })
@@ -124,7 +125,7 @@ fn upstream(
         });
         Box::pin(async { Ok(socket) })
     });
-    let rest: conversation::RestDriver = Arc::new(move |_, request| {
+    let rest: conversation::RestDriver = Arc::new(move |client, request| {
         assert_eq!(request.method(), "GET");
         assert_eq!(request.url().scheme(), "https");
         assert_eq!(request.url().host_str(), Some("chatgpt.com"));
@@ -142,9 +143,39 @@ fn upstream(
             path => panic!("unexpected REST path {path}"),
         };
         calls.fetch_add(1, Ordering::Relaxed);
-        Box::pin(async move { Ok(http::Response::new(body).into()) })
+        Box::pin(async move { synthetic_response(client, 200, body).await })
     });
     (connect, rest)
+}
+
+async fn synthetic_response(
+    client: cyper::Client,
+    status: u16,
+    body: &'static str,
+) -> Result<cyper::Response, cyper::Error> {
+    use compio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
+    let address = compio::runtime::spawn(async move {
+        let listener = compio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind synthetic rest listener");
+        let address = listener.local_addr().expect("synthetic rest address");
+        compio::runtime::spawn(async move {
+            if let Ok((mut stream, _)) = listener.accept().await {
+                let _ = stream.read(Vec::with_capacity(4096)).await;
+                let response = format!(
+                    "HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(response.into_bytes()).await;
+                let _ = stream.shutdown().await;
+            }
+        })
+        .detach();
+        address
+    })
+    .await
+    .expect("synthetic rest listener task");
+    client.get(format!("http://{address}/"))?.send().await
 }
 
 type Wire = ycoding_moq::Carrier;
@@ -322,10 +353,7 @@ fn authenticated_dots_respond_settles_once_and_rejects_stale_replay() {
         );
         return;
     }
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()
-        .unwrap();
+    let runtime = compio::runtime::Runtime::new().unwrap();
     let joined = crate::ProductionOwner::scope(&runtime, |owner| {
         runtime.block_on(async {
             timeout(Duration::from_secs(15), stale_replay(owner))
@@ -465,9 +493,9 @@ async fn stale_replay(owner: crate::Handle) {
     )
     .unwrap();
     dots.access.set(true, 0).await.unwrap();
-    peer.connected.notified().await;
+    let _ = peer.connected.wait().await;
     core.dots = Some(dots.clone());
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let listener = compio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let server = crate::serve(
         listener,
         crate::Services {
@@ -499,7 +527,7 @@ async fn stale_replay(owner: crate::Handle) {
     };
     let _: v5::DotsThreadRequestsResult =
         success(local.call("dots.thread.requests", &pending).await);
-    peer.pending_received.notified().await;
+    let _ = peer.pending_received.wait().await;
     let approval: v5::DotsThreadRequestsResult =
         success(local.call("dots.thread.requests", &pending).await);
     assert_eq!(approval.data.requests.items.len(), 1);

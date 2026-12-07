@@ -58,7 +58,7 @@ fn fuzzy_queries_use_ecmascript_trim_not_unicode_white_space() {
 }
 
 #[cfg(unix)]
-#[tokio::test]
+#[compio::test]
 async fn process_running_tracks_exit_without_waiting_for_output_drain() {
     let mut child = process::spawn(Command::new(
         "/bin/sh",
@@ -66,7 +66,7 @@ async fn process_running_tracks_exit_without_waiting_for_output_drain() {
     ))
     .await
     .unwrap();
-    let mut output = child.take_output().unwrap();
+    let output = child.take_output().unwrap();
     assert!(child.is_running());
     child.write(b"done\n".to_vec()).await.unwrap();
     assert_eq!(output.recv().await.unwrap().bytes, b"done");
@@ -76,7 +76,7 @@ async fn process_running_tracks_exit_without_waiting_for_output_drain() {
 }
 
 #[cfg(unix)]
-#[tokio::test]
+#[compio::test]
 async fn graceful_shutdown_without_escalation_returns_while_term_resistant_child_lives() {
     let mut child = process::spawn(Command::new(
         "/bin/sh",
@@ -87,9 +87,9 @@ async fn graceful_shutdown_without_escalation_returns_while_term_resistant_child
     ))
     .await
     .unwrap();
-    let mut output = child.take_output().unwrap();
+    let output = child.take_output().unwrap();
     assert_eq!(output.recv().await.unwrap().bytes, b"READY");
-    let started = tokio::time::Instant::now();
+    let started = std::time::Instant::now();
     assert!(
         child
             .shutdown_gracefully(Duration::from_millis(100))
@@ -110,7 +110,7 @@ async fn graceful_shutdown_without_escalation_returns_while_term_resistant_child
 }
 
 #[cfg(unix)]
-#[tokio::test]
+#[compio::test]
 async fn exited_root_can_be_released_while_descendant_holds_output_open() {
     let mut child = process::spawn(Command::new(
         "/bin/sh",
@@ -120,11 +120,11 @@ async fn exited_root_can_be_released_while_descendant_holds_output_open() {
     .unwrap();
     let pid = child.pid();
     let control = child.control();
-    let mut output = child.take_output().unwrap();
+    let output = child.take_output().unwrap();
     assert_eq!(output.recv().await.unwrap().bytes, b"READY");
-    tokio::time::timeout(Duration::from_secs(2), async {
+    ycoding_core::exec::timeout(Duration::from_secs(2), async {
         while control.is_running() {
-            tokio::task::yield_now().await;
+            ycoding_core::exec::yield_now().await;
         }
     })
     .await
@@ -136,19 +136,19 @@ async fn exited_root_can_be_released_while_descendant_holds_output_open() {
             .unwrap()
             .is_none()
     );
-    let released = tokio::time::timeout(Duration::from_millis(200), child.release()).await;
+    let released = ycoding_core::exec::timeout(Duration::from_millis(200), child.release()).await;
     unsafe {
         libc::kill(-(pid as i32), libc::SIGKILL);
     }
-    tokio::time::timeout(Duration::from_secs(2), async {
-        while output.recv().await.is_some() {}
+    ycoding_core::exec::timeout(Duration::from_secs(2), async {
+        while output.recv().await.is_ok() {}
     })
     .await
     .unwrap();
     released.unwrap().unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn code_mode_default_collation_matches_bun_pairs_including_canonical_equivalence() {
     use ycoding_core::tools::code_mode::{
         Cancellation, ExecutionLimits, Runtime, ToolDescription, ToolFailure, ToolFuture, ToolHost,

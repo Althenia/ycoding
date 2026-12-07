@@ -44,7 +44,7 @@ struct Fake {
     readiness: Mutex<Option<(u16, String)>>,
     environment: Mutex<Option<(u16, String)>>,
     changes: Mutex<VecDeque<Change>>,
-    held_disconnect: Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
+    held_disconnect: Mutex<Option<futures_channel::oneshot::Receiver<()>>>,
 }
 
 impl Fake {
@@ -274,7 +274,7 @@ fn outcome(status: &ComputerStatus) -> (ComputerState, Option<ComputerProblem>) 
 const READY: &str = r#"{"environment_id":"executor-synthetic","status":"connected"}"#;
 const ENVIRONMENT: &str = r#"{"environmentId":"env_cloud_1","status":"offline","capabilities":[{"type":"remote_desktop","status":"ready"}]}"#;
 
-#[tokio::test]
+#[compio::test]
 async fn scoped_consent_attaches_only_the_ready_local_executor_without_replacement() {
     let (fixture, fake, control) = arrange().await;
     *fake.attached.lock().unwrap() = false;
@@ -309,7 +309,7 @@ async fn scoped_consent_attaches_only_the_ready_local_executor_without_replaceme
     assert!(fake.requests(Method::Delete).is_empty());
 }
 
-#[tokio::test]
+#[compio::test]
 async fn scoped_consent_does_not_replay_an_unconfirmed_attachment_after_controller_replacement() {
     let (fixture, fake, first) = arrange().await;
     *fake.attached.lock().unwrap() = false;
@@ -328,7 +328,7 @@ async fn scoped_consent_does_not_replay_an_unconfirmed_attachment_after_controll
     assert_eq!(fake.requests(Method::Post).len(), 1);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn scoped_consent_retires_uncertain_claim_after_positive_confirmation_or_detach() {
     for confirm_by_detach in [false, true] {
         let (fixture, fake, first) = arrange().await;
@@ -381,7 +381,7 @@ async fn scoped_consent_retires_uncertain_claim_after_positive_confirmation_or_d
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn status_reads_cloud_readiness_task_usability_and_the_dot_environment_for_the_listed_row() {
     let (_fixture, fake, control) = arrange().await;
     *fake.usable.lock().unwrap() = Some("true".into());
@@ -417,7 +417,7 @@ async fn status_reads_cloud_readiness_task_usability_and_the_dot_environment_for
     assert_eq!(gets.len(), 5);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn status_reports_false_task_usability_an_offline_readiness_and_an_empty_environment() {
     let (_fixture, fake, control) = arrange().await;
     *fake.attached.lock().unwrap() = false;
@@ -439,7 +439,7 @@ async fn status_reports_false_task_usability_an_offline_readiness_and_an_empty_e
     assert!(environment.capabilities.is_empty());
 }
 
-#[tokio::test]
+#[compio::test]
 async fn readiness_is_omitted_unless_the_response_names_this_executor_with_a_known_status() {
     for reply in [
         Some((200, r#"{"environment_id":"other","status":"connected"}"#)),
@@ -463,7 +463,7 @@ async fn readiness_is_omitted_unless_the_response_names_this_executor_with_a_kno
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn task_usability_is_omitted_unless_can_use_for_tasks_is_a_boolean() {
     for value in [r#""true""#, "1", "null"] {
         let (_fixture, fake, control) = arrange().await;
@@ -472,7 +472,7 @@ async fn task_usability_is_omitted_unless_can_use_for_tasks_is_a_boolean() {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn the_dot_environment_is_omitted_unless_it_decodes_strictly() {
     let too_many = format!(
         r#"{{"environmentId":"e","status":"offline","capabilities":[{}]}}"#,
@@ -499,7 +499,7 @@ async fn the_dot_environment_is_omitted_unless_it_decodes_strictly() {
     assert_eq!(control.computer().await.dot_environment, None);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn supplementary_status_is_not_read_for_an_unlisted_executor_or_a_failed_list() {
     for (listed, list_status) in [(false, 200), (true, 503)] {
         let (_fixture, fake, control) = arrange().await;
@@ -514,7 +514,7 @@ async fn supplementary_status_is_not_read_for_an_unlisted_executor_or_a_failed_l
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn detach_posts_disconnect_once_with_the_thread_query_and_returns_the_re_read_state() {
     let (_fixture, fake, control) = arrange().await;
     let status = control.detach(detach(None)).await;
@@ -535,7 +535,7 @@ async fn detach_posts_disconnect_once_with_the_thread_query_and_returns_the_re_r
     assert_eq!(fake.requests(Method::Post).len(), 1);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn an_attached_computer_that_cannot_be_disconnected_is_reported_without_posting() {
     for can_disconnect in [Some(false), None] {
         let (_fixture, fake, control) = arrange().await;
@@ -558,7 +558,7 @@ async fn an_attached_computer_that_cannot_be_disconnected_is_reported_without_po
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn detach_does_not_post_when_already_detached_unlisted_or_unreadable() {
     for (attached, listed, list_status, expected) in [
         (false, true, 200, (ComputerState::Detached, None)),
@@ -574,7 +574,7 @@ async fn detach_does_not_post_when_already_detached_unlisted_or_unreadable() {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_stale_target_receipt_reports_target_changed_without_posting_and_the_exact_receipt_is_accepted()
  {
     let (_fixture, fake, control) = arrange().await;
@@ -595,7 +595,7 @@ async fn a_stale_target_receipt_reports_target_changed_without_posting_and_the_e
     assert_eq!(fake.requests(Method::Post).len(), 1);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_refused_detach_is_not_retried_and_reports_the_re_read_state() {
     let (_fixture, fake, control) = arrange().await;
     fake.queue(Some(409), false);
@@ -606,7 +606,7 @@ async fn a_refused_detach_is_not_retried_and_reports_the_re_read_state() {
     assert_eq!(fake.requests(Method::Post).len(), 1);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn only_the_re_read_is_trusted_after_an_uncertain_or_unconfirmed_detach() {
     for reply in [None, Some(500), Some(408), Some(429), Some(204)] {
         let (_fixture, fake, control) = arrange().await;
@@ -626,10 +626,11 @@ async fn only_the_re_read_is_trusted_after_an_uncertain_or_unconfirmed_detach() 
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn concurrent_detaches_share_one_post_and_attach_never_shares_with_detach() {
     let (_fixture, fake, control) = arrange().await;
-    let (first, second) = tokio::join!(control.detach(detach(None)), control.detach(detach(None)));
+    let (first, second) =
+        futures_util::join!(control.detach(detach(None)), control.detach(detach(None)));
     assert_eq!(first.state, ComputerState::Detached);
     assert_eq!(second, first);
     assert_eq!(fake.requests(Method::Post).len(), 1);
@@ -638,11 +639,11 @@ async fn concurrent_detaches_share_one_post_and_attach_never_shares_with_detach(
     // pre-detach state under every scheduling order. An attach that joined the
     // detach flight would wait on that disconnect and time out instead.
     let (_fixture, fake, control) = arrange().await;
-    let (release, held) = tokio::sync::oneshot::channel();
+    let (release, held) = futures_channel::oneshot::channel();
     *fake.held_disconnect.lock().unwrap() = Some(held);
-    let (attached, detached) = tokio::join!(
+    let (attached, detached) = futures_util::join!(
         async {
-            let attached = tokio::time::timeout(
+            let attached = ycoding_core::exec::timeout(
                 Duration::from_secs(10),
                 control.attach(ComputerAttach {
                     replace_others: false,
@@ -663,7 +664,7 @@ async fn concurrent_detaches_share_one_post_and_attach_never_shares_with_detach(
     assert!(posts[0].path.ends_with("/disconnect"));
 }
 
-#[tokio::test]
+#[compio::test]
 async fn remove_deletes_only_this_executor_once_and_marks_the_enrollment_removed_after_the_row_disappears()
  {
     let (fixture, fake, control) = arrange().await;
@@ -693,7 +694,7 @@ async fn remove_deletes_only_this_executor_once_and_marks_the_enrollment_removed
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_computer_that_cannot_be_deleted_is_reported_without_deleting() {
     for attached in [true, false] {
         for can_delete in [Some(false), None] {
@@ -719,7 +720,7 @@ async fn a_computer_that_cannot_be_deleted_is_reported_without_deleting() {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn remove_does_not_delete_when_unlisted_unreadable_or_for_a_stale_target_receipt() {
     for (listed, list_status, expected) in [
         (false, 200, unavailable(ComputerProblem::NotListed)),
@@ -743,7 +744,7 @@ async fn remove_does_not_delete_when_unlisted_unreadable_or_for_a_stale_target_r
     assert!(fake.requests(Method::Delete).is_empty());
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_refused_removal_is_not_retried_and_keeps_the_enrollment_when_the_row_is_still_listed() {
     let (fixture, fake, control) = arrange().await;
     fake.queue(Some(409), false);
@@ -755,7 +756,7 @@ async fn a_refused_removal_is_not_retried_and_keeps_the_enrollment_when_the_row_
     assert!(stored(&fixture).contains(r#""status":"completed""#));
 }
 
-#[tokio::test]
+#[compio::test]
 async fn only_the_re_read_is_trusted_after_an_uncertain_or_unconfirmed_removal() {
     for reply in [None, Some(500), Some(408), Some(429), Some(204)] {
         let (fixture, fake, control) = arrange().await;
@@ -777,16 +778,17 @@ async fn only_the_re_read_is_trusted_after_an_uncertain_or_unconfirmed_removal()
     assert!(stored(&fixture).contains(r#""status":"removed""#));
 }
 
-#[tokio::test]
+#[compio::test]
 async fn concurrent_removals_share_one_delete() {
     let (_fixture, fake, control) = arrange().await;
-    let (first, second) = tokio::join!(control.remove(remove(None)), control.remove(remove(None)));
+    let (first, second) =
+        futures_util::join!(control.remove(remove(None)), control.remove(remove(None)));
     assert_eq!(first.state, ComputerState::Removed);
     assert_eq!(second, first);
     assert_eq!(fake.requests(Method::Delete).len(), 1);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn detach_and_removal_without_an_enrollment_never_call_chatgpt() {
     let fixture = HostFixture::new().await;
     let fake = Fake::new();

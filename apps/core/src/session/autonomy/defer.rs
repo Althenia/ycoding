@@ -3,13 +3,13 @@ use crate::{
     platform::keep_awake,
     session::{family, key, pending, projector, store},
 };
+use maitake_sync::{OwnedMutexGuard, blocking::DefaultMutex};
 use std::{
     collections::BTreeMap,
     future::Future,
     ops::Bound,
     sync::{Arc, Mutex, OnceLock, Weak},
 };
-use tokio::sync::OwnedMutexGuard;
 use ycoding_schema::{
     JsonValue, LosslessString, ObjectEncoder, session, stringify_json, usage_anchor,
 };
@@ -30,7 +30,7 @@ pub enum Origin {
     Runtime,
 }
 
-type Locks = BTreeMap<(&'static str, LosslessString), Weak<tokio::sync::Mutex<()>>>;
+type Locks = BTreeMap<(&'static str, LosslessString), Weak<maitake_sync::Mutex<()>>>;
 
 struct Shared {
     locks: Mutex<Locks>,
@@ -38,7 +38,11 @@ struct Shared {
 }
 
 impl Shared {
-    async fn lock(&self, kind: &'static str, id: &LosslessString) -> OwnedMutexGuard<()> {
+    async fn lock(
+        &self,
+        kind: &'static str,
+        id: &LosslessString,
+    ) -> OwnedMutexGuard<(), DefaultMutex> {
         let lock = {
             let mut locks = self.locks.lock().unwrap_or_else(|error| error.into_inner());
             locks.retain(|_, lock| lock.strong_count() > 0);
@@ -46,7 +50,7 @@ impl Shared {
             match locks.get(&key).and_then(Weak::upgrade) {
                 Some(lock) => lock,
                 None => {
-                    let lock = Arc::new(tokio::sync::Mutex::new(()));
+                    let lock = Arc::new(maitake_sync::Mutex::new(()));
                     locks.insert(key, Arc::downgrade(&lock));
                     lock
                 }
@@ -87,7 +91,7 @@ fn shared(client: &Client) -> Arc<Shared> {
     shared
 }
 
-pub(crate) async fn inbox(client: &Client, id: &session::Id) -> OwnedMutexGuard<()> {
+pub(crate) async fn inbox(client: &Client, id: &session::Id) -> OwnedMutexGuard<(), DefaultMutex> {
     shared(client).lock("inbox", id.as_lossless()).await
 }
 
@@ -102,8 +106,12 @@ pub(crate) async fn release_removed(client: &Client, removed: &[LosslessString])
 async fn detached<T: Send + 'static>(
     future: impl Future<Output = Result<T, Error>> + Send + 'static,
 ) -> Result<T, Error> {
-    tokio::spawn(future)
-        .await
+    let (tx, rx) = futures_channel::oneshot::channel();
+    crate::exec::spawn(async move {
+        let _ = tx.send(future.await);
+    })
+    .detach();
+    rx.await
         .map_err(|_| ycoding_store::Error::Rejected("autonomy task failed"))?
 }
 
@@ -164,7 +172,7 @@ impl Service {
         let awake = shared(&self.client).awake();
         let has_awake = awake.is_some();
         let client = self.client.clone();
-        let rows = tokio::task::spawn_blocking(
+        let rows = crate::exec::spawn_blocking(
             move || -> Result<Vec<RehydrateRow>, ycoding_store::Error> {
                 let snapshot = client.snapshot()?;
                 let mut after = None;

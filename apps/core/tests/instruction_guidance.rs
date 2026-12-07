@@ -21,7 +21,7 @@ fn configuration(content: &str) -> std::sync::Arc<ycoding_core::resources::confi
     )
 }
 
-#[tokio::test]
+#[compio::test]
 async fn builtin_tool_dependencies_follow_agent_ceiling_and_codemode() {
     use std::sync::Arc;
     use ycoding_core::{
@@ -183,7 +183,7 @@ async fn builtin_tool_dependencies_follow_agent_ceiling_and_codemode() {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn memory_off_removes_all_memory_guidance() {
     use std::sync::Arc;
     use ycoding_core::{
@@ -342,7 +342,7 @@ fn reference_guidance_includes_described_even_hidden_sources_and_preserves_ts_ma
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn git_worktree_guidance_names_the_managed_data_path_and_repo_key() {
     use ycoding_core::instructions::{Observation, builtins};
     let sources = builtins::load(
@@ -406,7 +406,7 @@ fn standalone_builtin_sources_omit_host_only_instructions() {
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn builtin_guidance_preserves_current_content_and_environment_boundaries() {
     use ycoding_core::instructions::{Observation, builtins};
     use ycoding_schema::{DomainEncode, JsonValue};
@@ -460,7 +460,7 @@ Put new ad-hoc agent scratch files, logs, snapshots and patches in a unique per-
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn built_in_decision_guidance_directs_agentic_work_without_user_instructions() {
     use ycoding_core::instructions::{Observation, builtins};
     use ycoding_schema::JsonValue;

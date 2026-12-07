@@ -1,5 +1,9 @@
 use super::{unavailable, view_consumers::ViewConsumers};
 use crate::dispatch::Failure;
+use futures_channel::oneshot;
+use futures_util::FutureExt as _;
+use maitake_sync::WaitQueue;
+use see::sync as watch;
 use std::{
     future::Future,
     sync::{
@@ -8,15 +12,56 @@ use std::{
     },
     thread::JoinHandle,
 };
-use tokio::{
-    runtime::Handle,
-    sync::{oneshot, watch},
-};
+
+type CompositionJob = Box<dyn FnOnce() + Send + 'static>;
+
+#[derive(Clone)]
+struct CompositionHandle {
+    jobs: async_channel::Sender<CompositionJob>,
+}
+
+impl CompositionHandle {
+    fn block_on<F>(&self, future: F) -> Result<F::Output, Failure>
+    where
+        F: Future + Send,
+        F::Output: Send,
+    {
+        let (done_tx, done_rx) = std::sync::mpsc::sync_channel::<()>(1);
+        let mut outcome: Option<std::thread::Result<F::Output>> = None;
+        let outcome_ptr = (&mut outcome as *mut Option<std::thread::Result<F::Output>>) as usize;
+        let boxed: std::pin::Pin<Box<dyn Future<Output = ()> + Send + '_>> = Box::pin(async move {
+            let value = std::panic::AssertUnwindSafe(future).catch_unwind().await;
+            unsafe {
+                *(outcome_ptr as *mut Option<std::thread::Result<F::Output>>) = Some(value);
+            }
+        });
+        let erased: std::pin::Pin<Box<dyn Future<Output = ()> + Send + 'static>> =
+            unsafe { std::mem::transmute(boxed) };
+        let job: CompositionJob = Box::new(move || {
+            compio::runtime::spawn(async move {
+                erased.await;
+                let _ = done_tx.send(());
+            })
+            .detach();
+        });
+        if self.jobs.try_send(job).is_err() {
+            return Err(unavailable("composition runtime"));
+        }
+        match done_rx.recv() {
+            Ok(()) => match outcome {
+                Some(Ok(value)) => Ok(value),
+                Some(Err(_)) => Err(unavailable("composition task")),
+                None => Err(unavailable("composition runtime")),
+            },
+            Err(_) => Err(unavailable("composition runtime")),
+        }
+    }
+}
 
 type Owner = (oneshot::Sender<()>, JoinHandle<Result<(), Failure>>);
 
 pub(super) struct Composition {
-    handle: Handle,
+    handle: CompositionHandle,
     closed: AtomicBool,
     owner: Mutex<Option<Owner>>,
     reports: Arc<Mutex<Option<Maintainer>>>,
@@ -39,7 +84,7 @@ pub(super) struct Wake {
     mirror: std::sync::mpsc::SyncSender<()>,
     presentations: std::sync::mpsc::SyncSender<()>,
     stopped: Arc<AtomicBool>,
-    shutdown: Arc<tokio::sync::Notify>,
+    shutdown: Arc<WaitQueue>,
 }
 
 impl Wake {
@@ -103,20 +148,20 @@ impl Composition {
             mirror,
             presentations,
             stopped: Arc::new(AtomicBool::new(false)),
-            shutdown: Arc::default(),
+            shutdown: Arc::new(WaitQueue::new()),
         };
         let inputs = Arc::new(Mutex::new(None));
         let maintainers = Arc::new(Mutex::new(None));
         let source = inputs.clone();
         let owners = maintainers.clone();
         let signal = wake.clone();
+        let (jobs_tx, jobs_rx) = async_channel::unbounded::<CompositionJob>();
+        let handle = CompositionHandle { jobs: jobs_tx };
+        let worker_handle = handle.clone();
         let task = std::thread::Builder::new()
             .name("ycoding-composition".into())
             .spawn(move || {
-                let runtime = tokio::runtime::Builder::new_multi_thread()
-                    .worker_threads(2)
-                    .enable_all()
-                    .build();
+                let runtime = compio::runtime::Runtime::new();
                 match runtime {
                     Ok(runtime) => {
                         if let Some(reports) = reports {
@@ -126,14 +171,24 @@ impl Composition {
                                     source,
                                     signal,
                                     (incoming, mirror_incoming, presentation_incoming),
-                                    runtime.handle().clone(),
+                                    worker_handle.clone(),
                                 );
                         }
-                        if ready.send(Ok(runtime.handle().clone())).is_err() {
+                        if ready.send(Ok(())).is_err() {
                             return Ok(());
                         }
-                        runtime.block_on(async {
-                            let _ = stopped.await;
+                        runtime.block_on(async move {
+                            let mut stopped = std::pin::pin!(stopped.fuse());
+                            loop {
+                                let mut next = std::pin::pin!(jobs_rx.recv().fuse());
+                                futures_util::select! {
+                                    _ = stopped => break,
+                                    job = next => match job {
+                                        Ok(job) => job(),
+                                        Err(_) => break,
+                                    },
+                                }
+                            }
                         });
                     }
                     Err(_) => {
@@ -148,7 +203,7 @@ impl Composition {
                 Ok(())
             })
             .map_err(|_| unavailable("composition runtime"))?;
-        let handle = receiver
+        receiver
             .recv()
             .map_err(|_| unavailable("composition runtime"))??;
         Ok(Self {
@@ -180,7 +235,7 @@ impl Composition {
             .consumers
             .lock()
             .unwrap_or_else(PoisonError::into_inner) =
-            ViewConsumers::start(client.clone(), self.ready.clone(), self.handle.clone());
+            ViewConsumers::start(client.clone(), self.ready.clone());
         let wake = self.wake.clone();
         client.observe_commits(move |_| wake.notify());
         let wake = self.wake.clone();
@@ -201,7 +256,7 @@ impl Composition {
                     })
                 })
             {
-                quota_published.send_replace(());
+                quota_published.send_modify(|_| {});
             }
         });
         self.wake.notify();
@@ -252,17 +307,13 @@ impl Composition {
         if self.closed.load(Ordering::Acquire) {
             return Err(unavailable("composition runtime"));
         }
-        std::thread::scope(|scope| {
-            scope
-                .spawn(|| self.handle.block_on(future))
-                .join()
-                .map_err(|_| unavailable("composition task"))?
-        })
+        self.handle.block_on(future)?
     }
 
     pub fn close(&self) -> Result<(), Failure> {
         let reports = self.stop_reports();
         self.closed.store(true, Ordering::Release);
+        self.handle.jobs.close();
         let owner = self
             .owner
             .lock()
@@ -285,7 +336,7 @@ struct Maintainer {
 impl Maintainer {
     fn stop(&mut self) -> Result<(), Failure> {
         self.wake.stopped.store(true, Ordering::Release);
-        self.wake.shutdown.notify_waiters();
+        self.wake.shutdown.wake_all();
         let _ = self.wake.sender.try_send(());
         let _ = self.wake.mirror.try_send(());
         let _ = self.wake.presentations.try_send(());
@@ -310,7 +361,7 @@ fn start_analytics(
     inputs: Arc<Mutex<Option<Inputs>>>,
     wake: Wake,
     incoming: (Receiver, Receiver, Receiver),
-    runtime: Handle,
+    runtime: CompositionHandle,
 ) -> Option<Maintainer> {
     let signal = wake.clone();
     match std::thread::Builder::new()
@@ -335,7 +386,7 @@ fn maintain(
     inputs: Arc<Mutex<Option<Inputs>>>,
     wake: Wake,
     (incoming, mirror_incoming, presentation_incoming): (Receiver, Receiver, Receiver),
-    runtime: Handle,
+    runtime: CompositionHandle,
 ) {
     let Reports {
         client,
@@ -343,18 +394,24 @@ fn maintain(
         ready,
     } = reports;
     if let Some(mut ready) = ready {
-        let admitted = runtime.block_on(async {
-            let stopped = wake.shutdown.notified();
-            tokio::pin!(stopped);
-            stopped.as_mut().enable();
-            if wake.stopped.load(Ordering::Acquire) {
-                return false;
-            }
-            tokio::select! {
-                _ = stopped => false,
-                ready = ready.wait_for(|ready| *ready) => ready.is_ok(),
-            }
-        });
+        let admitted = runtime
+            .block_on(async {
+                let mut stopped = std::pin::pin!(wake.shutdown.wait());
+                let _ = stopped.as_mut().subscribe();
+                if wake.stopped.load(Ordering::Acquire) {
+                    return false;
+                }
+                let waited = {
+                    let ready_wait = std::pin::pin!(ready.wait_for(|ready| *ready));
+                    match futures_util::future::select(stopped, ready_wait).await {
+                        futures_util::future::Either::Left(_) => Some(false),
+                        futures_util::future::Either::Right((Ok(_), _)) => Some(true),
+                        futures_util::future::Either::Right((Err(_), _)) => None,
+                    }
+                };
+                waited.unwrap_or_else(|| *ready.borrow_and_update())
+            })
+            .unwrap_or(false);
         if !admitted {
             return;
         }
@@ -464,7 +521,7 @@ fn maintain_usage(
     inputs: Arc<Mutex<Option<Inputs>>>,
     wake: &Wake,
     incoming: Receiver,
-    runtime: Handle,
+    runtime: CompositionHandle,
 ) {
     let mut capacity_blocked = false;
     let mut retry_at = None;
@@ -612,19 +669,29 @@ fn maintain_usage(
                                 break;
                             }
                         };
-                        let published = runtime.block_on(async {
-                            let stopped = wake.shutdown.notified();
-                            tokio::pin!(stopped);
-                            stopped.as_mut().enable();
-                            if wake.stopped.load(Ordering::Acquire) {
-                                return None;
-                            }
-                            tokio::select! { biased;
-                                _ = stopped => None,
-                                result = source.quota.publish(&source.views, &reference,
-                                    composed.generation, &providers, now) => Some(result),
-                            }
-                        });
+                        let published = runtime
+                            .block_on(async {
+                                let mut stopped = std::pin::pin!(wake.shutdown.wait());
+                                let _ = stopped.as_mut().subscribe();
+                                if wake.stopped.load(Ordering::Acquire) {
+                                    return None;
+                                }
+                                let publish = std::pin::pin!(source.quota.publish(
+                                    &source.views,
+                                    &reference,
+                                    composed.generation,
+                                    &providers,
+                                    now
+                                ));
+                                match futures_util::future::select(stopped, publish).await {
+                                    futures_util::future::Either::Left(_) => None,
+                                    futures_util::future::Either::Right((result, _)) => {
+                                        Some(result)
+                                    }
+                                }
+                            })
+                            .ok()
+                            .flatten();
                         match published {
                             None => break,
                             Some(Ok(true)) => {}
@@ -723,7 +790,7 @@ mod tests {
             mirror,
             presentations,
             stopped: Arc::new(AtomicBool::new(false)),
-            shutdown: Arc::new(tokio::sync::Notify::new()),
+            shutdown: Arc::new(WaitQueue::new()),
         };
         let (result, finished) = std::sync::mpsc::channel();
         let worker_wake = wake.clone();
@@ -758,14 +825,14 @@ mod tests {
         ));
     }
 
-    #[tokio::test(flavor = "current_thread")]
+    #[compio::test]
     async fn synchronous_acquisition_keeps_async_owners_alive_and_joins_them() {
         let runtime = Arc::new(Composition::start().unwrap());
         let (release, released) = oneshot::channel();
         let (finished, done) = oneshot::channel();
         let worker = runtime
             .run(async {
-                Ok(tokio::spawn(async {
+                Ok(ycoding_core::exec::spawn(async {
                     released.await.unwrap();
                     finished.send(()).unwrap();
                 }))

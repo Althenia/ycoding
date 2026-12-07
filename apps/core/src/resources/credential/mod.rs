@@ -1,3 +1,5 @@
+use crate::exec::TaskHandle;
+use see::sync as watch;
 use std::{
     collections::BTreeMap,
     fmt,
@@ -5,7 +7,6 @@ use std::{
     ops::Bound,
     sync::{Arc, Mutex},
 };
-use tokio::{sync::watch, task::JoinHandle};
 use ycoding_schema::{LosslessString, credential};
 use ycoding_store::{
     Client, KeyPart, TableSpec, Write,
@@ -136,7 +137,7 @@ type RefreshResult = Result<Option<Info>, Error>;
 struct Refreshes {
     closed: bool,
     pending: BTreeMap<RefreshKey, watch::Receiver<Option<RefreshResult>>>,
-    tasks: Vec<JoinHandle<()>>,
+    tasks: Vec<TaskHandle<()>>,
 }
 struct Inner {
     store: Client,
@@ -563,7 +564,7 @@ impl Service {
                 let (sender, receiver) = watch::channel(None);
                 state.pending.insert(key.clone(), receiver.clone());
                 let service = self.clone();
-                state.tasks.push(tokio::spawn(async move {
+                state.tasks.push(crate::exec::spawn(async move {
                     let id = expected.id().clone();
                     let result = service.perform_refresh(expected, now, refresh).await;
                     match &result {
@@ -571,7 +572,7 @@ impl Service {
                         Err(error) => service.record_failure(&id, Some(error.to_string())),
                         Ok(None) => (),
                     }
-                    sender.send_replace(Some(result.clone()));
+                    let _ = sender.send_replace(Some(result.clone()));
                     if result != Err(Error::UnknownOutcome)
                         && let Ok(mut state) = service.0.refreshes.lock()
                     {
@@ -585,10 +586,12 @@ impl Service {
             if let Some(result) = receiver.borrow_and_update().clone() {
                 return result;
             }
-            receiver
-                .changed()
-                .await
-                .map_err(|_| Error::UnknownOutcome)?;
+            if receiver.changed().await.is_err() {
+                return receiver
+                    .borrow_and_update()
+                    .clone()
+                    .unwrap_or(Err(Error::UnknownOutcome));
+            }
         }
     }
     async fn perform_refresh(
@@ -668,13 +671,15 @@ impl Service {
         Ok(None)
     }
     pub async fn shutdown(&self) -> Result<(), Error> {
-        let tasks = {
+        let mut tasks = {
             let mut state = self.0.refreshes.lock().map_err(|_| Error::Closed)?;
             state.closed = true;
             std::mem::take(&mut state.tasks)
         };
-        for task in &tasks {
-            task.abort();
+        for task in &mut tasks {
+            if !task.is_finished() {
+                task.abort();
+            }
         }
         let mut failed = false;
         for task in tasks {

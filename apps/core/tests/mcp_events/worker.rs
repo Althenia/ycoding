@@ -4,7 +4,7 @@ use std::time::Duration;
 use ycoding_core::{event_feed::Feed, mcp_events::Cancellation};
 
 async fn wait_for_deliveries(fixture: &Fixture, count: usize, timeout: Duration) -> bool {
-    tokio::time::timeout(timeout, async {
+    ycoding_core::exec::timeout(timeout, async {
         loop {
             if fixture.callback.deliveries().len() >= count
                 && fixture
@@ -16,14 +16,14 @@ async fn wait_for_deliveries(fixture: &Fixture, count: usize, timeout: Duration)
             {
                 return;
             }
-            tokio::task::yield_now().await;
+            ycoding_core::exec::yield_now().await;
         }
     })
     .await
     .is_ok()
 }
 
-#[tokio::test]
+#[compio::test]
 async fn worker_wakes_for_captured_and_replayed_events_after_becoming_idle() {
     let fixture = Fixture::new();
     let initial = fixture.subscribe("session.completed").await;
@@ -54,12 +54,12 @@ async fn worker_wakes_for_captured_and_replayed_events_after_becoming_idle() {
         .subscribe(context(), decode(replay), Cancellation::default())
         .await
         .unwrap();
-    let replayed = tokio::time::timeout(Duration::from_secs(3), async {
+    let replayed = ycoding_core::exec::timeout(Duration::from_secs(3), async {
         loop {
             if fixture.callback.deliveries().len() >= 4 {
                 break;
             }
-            tokio::task::yield_now().await;
+            ycoding_core::exec::yield_now().await;
         }
     })
     .await
@@ -68,7 +68,7 @@ async fn worker_wakes_for_captured_and_replayed_events_after_becoming_idle() {
     fixture.service.shutdown().await.unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn worker_drains_more_than_one_dispatch_batch_at_startup() {
     let fixture = Fixture::new();
     fixture.subscribe("session.completed").await;

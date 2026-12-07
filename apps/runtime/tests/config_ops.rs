@@ -3,6 +3,7 @@ mod production_owner;
 
 mod support;
 
+use compio::net::TcpListener;
 use prost::Message;
 use std::{
     fs,
@@ -16,7 +17,6 @@ use support::{
     Client, text, units,
     wire::{ask, location_scope, query, refuse},
 };
-use tokio::net::TcpListener;
 use ycoding_core::{
     resources::{
         catalog::models_dev,
@@ -112,7 +112,7 @@ fn mcp(directory: &str, name: &str) -> v5::McpConfigureRequest {
 fn typed_operations_write_reload_register_and_report_partial_failures_without_secrets() {
     production_owner::run(|host| {
         Box::pin(async move {
-            tokio::time::timeout(Duration::from_secs(90), flow(host))
+            ycoding_core::exec::timeout(Duration::from_secs(90), flow(host))
                 .await
                 .unwrap();
         })
@@ -760,7 +760,7 @@ async fn flow(host: &production_owner::Host) {
 fn retired_runpod_endpoint_and_kept_provider_plugins_are_enforced() {
     production_owner::run(|host| {
         Box::pin(async move {
-            tokio::time::timeout(Duration::from_secs(90), async {
+            ycoding_core::exec::timeout(Duration::from_secs(90), async {
                 let root = std::env::temp_dir()
                     .join(format!("runtime-config-ops-retired-{}", std::process::id()));
                 let _ = fs::remove_dir_all(&root);
@@ -898,7 +898,7 @@ fn retired_runpod_endpoint_and_kept_provider_plugins_are_enforced() {
 }
 
 async fn prepare_package_cache(roots: config::Roots) -> String {
-    tokio::task::spawn_blocking(move || {
+    ycoding_core::exec::spawn_blocking(move || {
         let source = roots.tmp.join("frontend-fixture"); fs::create_dir_all(&source).unwrap();
         fs::write(source.join("package.json"), r#"{"name":"@fixture/presentation","version":"1.2.3","exports":{"./tui":"./tui.js"},"scripts":{"postinstall":"touch SHOULD_NOT_RUN"}}"#).unwrap();
         fs::write(source.join("tui.js"), "export default 'production fixture'\n").unwrap();

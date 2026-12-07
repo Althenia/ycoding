@@ -1,18 +1,18 @@
 use super::{cdp, chrome_process::error, isolated::ExecutorError};
+use crate::exec::{JoinSet, TaskHandle};
+use futures_channel::oneshot;
+use futures_util::FutureExt;
+use see::sync as watch;
 use serde_json::{Value, json};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     path::Path,
+    pin::pin,
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicUsize, Ordering},
     },
-    time::Duration,
-};
-use tokio::{
-    sync::{broadcast, oneshot, watch},
-    task::{JoinHandle, JoinSet},
-    time::Instant,
+    time::{Duration, Instant},
 };
 use url::Url;
 use ycoding_schema::{JsonValue, browser};
@@ -68,7 +68,7 @@ impl Safety {
         };
         self.set_paused(true);
         if fatal {
-            self.fatal.send_replace(true);
+            let _ = self.fatal.send_replace(true);
         }
         first
     }
@@ -90,12 +90,12 @@ pub(super) struct Guard {
     pub(super) browser_context_id: String,
     pub(super) page: Arc<Shared>,
     safety: Arc<Safety>,
-    handler: Option<JoinHandle<()>>,
+    handler: Option<TaskHandle<()>>,
 }
 impl Guard {
     pub(super) async fn stop(&mut self) {
         self.safety.closing.store(true, Ordering::Release);
-        if let Some(handler) = self.handler.take() {
+        if let Some(mut handler) = self.handler.take() {
             handler.abort();
             let _ = handler.await;
         }
@@ -103,7 +103,7 @@ impl Guard {
 }
 impl Drop for Guard {
     fn drop(&mut self) {
-        if let Some(handler) = self.handler.take() {
+        if let Some(mut handler) = self.handler.take() {
             handler.abort();
         }
     }
@@ -137,7 +137,7 @@ pub(super) async fn configure(settings: Settings<'_>) -> Result<Guard, ExecutorE
         None,
     )
     .await?;
-    tokio::try_join!(
+    futures_util::try_join!(
         link.deny_permission("clipboard-read", &origin, &browser_context_id),
         link.deny_permission("clipboard-write", &origin, &browser_context_id),
     )?;
@@ -158,7 +158,7 @@ pub(super) async fn configure(settings: Settings<'_>) -> Result<Guard, ExecutorE
         .await?;
     let session_id = identifier(&attached, "sessionId")?;
     let session = Some(session_id.as_str());
-    tokio::try_join!(
+    futures_util::try_join!(
         link.call("Page.enable", json!({}), session),
         link.call("Inspector.enable", json!({}), session),
         link.call("DOM.enable", json!({}), session),
@@ -214,7 +214,7 @@ pub(super) async fn configure(settings: Settings<'_>) -> Result<Guard, ExecutorE
         browser_context_id,
         page: shared.clone(),
         safety: settings.safety.clone(),
-        handler: Some(tokio::spawn(handle_events(shared.clone(), events))),
+        handler: Some(crate::exec::spawn(handle_events(shared.clone(), events))),
     };
     let session = Some(session_id.as_str());
     link.call(
@@ -350,9 +350,11 @@ impl Link<'_> {
     }
     async fn pause(&self, duration: Duration) -> Result<(), ExecutorError> {
         let mut cancel = self.cancel.clone();
-        tokio::select! {
-            () = tokio::time::sleep(duration) => Ok(()),
-            _ = cancel.wait_for(|cancelled| *cancelled) => Err(error("Isolated Chrome startup was canceled")),
+        let mut delay = pin!(crate::exec::sleep(duration).fuse());
+        let mut cancelled = pin!(cancel.wait_for(|cancelled| *cancelled).fuse());
+        futures_util::select! {
+            () = delay => Ok(()),
+            _ = cancelled => Err(error("Isolated Chrome startup was canceled")),
         }
     }
     async fn deny_permission(
@@ -445,25 +447,44 @@ pub(super) struct Shared {
     inflight: watch::Sender<usize>,
 }
 
-async fn handle_events(shared: Arc<Shared>, mut events: broadcast::Receiver<cdp::Event>) {
+async fn handle_events(shared: Arc<Shared>, mut events: async_broadcast::Receiver<cdp::Event>) {
+    enum Step {
+        Event(Result<cdp::Event, async_broadcast::RecvError>),
+        Joined,
+    }
     let mut contained = JoinSet::new();
     loop {
-        tokio::select! {
-            received = events.recv() => match received {
-                Ok(event) => {
-                    if shared.safety.closing.load(Ordering::Acquire) {
-                        continue;
-                    }
-                    if shared.dispatch(event, &mut contained).await.is_err() {
-                        shared.safety.fail("A browser safety guard failed", true);
+        let step = {
+            let mut recv = pin!(events.recv().fuse());
+            let mut next = pin!(
+                async {
+                    if contained.is_empty() {
+                        std::future::pending::<Option<Result<(), crate::exec::TaskError>>>().await
+                    } else {
+                        contained.join_next().await
                     }
                 }
-                Err(broadcast::error::RecvError::Lagged(_)) => {
+                .fuse()
+            );
+            futures_util::select! {
+                received = recv => Step::Event(received),
+                _ = next => Step::Joined,
+            }
+        };
+        match step {
+            Step::Event(Ok(event)) => {
+                if shared.safety.closing.load(Ordering::Acquire) {
+                    continue;
+                }
+                if shared.dispatch(event, &mut contained).await.is_err() {
                     shared.safety.fail("A browser safety guard failed", true);
                 }
-                Err(broadcast::error::RecvError::Closed) => break,
-            },
-            Some(_) = contained.join_next(), if !contained.is_empty() => {}
+            }
+            Step::Event(Err(async_broadcast::RecvError::Overflowed(_))) => {
+                shared.safety.fail("A browser safety guard failed", true);
+            }
+            Step::Event(Err(async_broadcast::RecvError::Closed)) => break,
+            Step::Joined => {}
         }
     }
 }
@@ -823,7 +844,7 @@ impl Shared {
             .await?;
             self.command("Runtime.runIfWaitingForDebugger", json!({}), session)
                 .await?;
-            let _ = tokio::time::timeout(POPUP_HOLD, first_request).await;
+            let _ = crate::exec::timeout(POPUP_HOLD, first_request).await;
             self.close_exactly(popup_target).await
         }
         .await;
@@ -846,7 +867,7 @@ impl Shared {
         let outcome = async {
             self.command("Target.closeTarget", json!({"targetId": target_id}), None)
                 .await?;
-            tokio::time::timeout(self.destruction_timeout, acknowledged)
+            crate::exec::timeout(self.destruction_timeout, acknowledged)
                 .await
                 .map_err(|_| ())?
                 .map_err(|_| ())

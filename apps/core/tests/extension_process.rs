@@ -52,7 +52,7 @@ fn input() -> JsonValue {
     JsonValue::Object(JsonObject::new())
 }
 
-#[tokio::test]
+#[compio::test]
 async fn real_child_tool_materializes_direct_and_code_mode_validates_bounds_and_reports_progress() {
     let fixture = ToolFixture::new();
     let registry = fixture.registry();
@@ -67,7 +67,7 @@ async fn real_child_tool_materializes_direct_and_code_mode_validates_bounds_and_
         ["demo_echo", "execute"]
     );
     let mut context = fixture.context();
-    let (send, mut progress) = tokio::sync::mpsc::channel(1);
+    let (send, progress) = async_channel::bounded(1);
     context.progress = Some(Arc::new(move |update| {
         let send = send.clone();
         Box::pin(async move {
@@ -88,7 +88,7 @@ async fn real_child_tool_materializes_direct_and_code_mode_validates_bounds_and_
         !settled.output_paths.is_empty(),
         "normal output-store bounding must retain large child output"
     );
-    assert!(progress.recv().await.is_some());
+    assert!(progress.recv().await.is_ok());
     let pid = extension.pid();
     extension.shutdown().await;
     assert!(!ycoding_core::platform::process::is_alive(pid).unwrap());
@@ -101,7 +101,7 @@ async fn real_child_tool_materializes_direct_and_code_mode_validates_bounds_and_
     fixture.cleanup();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn startup_negotiation_and_framing_fail_before_registration() {
     for (mode, expected) in [
         ("mismatch", Error::Negotiation),
@@ -133,7 +133,7 @@ async fn startup_negotiation_and_framing_fail_before_registration() {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn crash_timeout_stale_duplicate_and_unknown_settlement_never_replay() {
     for mode in [
         "crash",
@@ -184,7 +184,7 @@ async fn crash_timeout_stale_duplicate_and_unknown_settlement_never_replay() {
         ]
         .contains(&mode)
         {
-            tokio::time::timeout(Duration::from_secs(2), extension.closed())
+            ycoding_core::exec::timeout(Duration::from_secs(2), extension.closed())
                 .await
                 .unwrap();
             assert!(registry.materialize(&[]).definitions.is_empty());
@@ -202,12 +202,12 @@ async fn crash_timeout_stale_duplicate_and_unknown_settlement_never_replay() {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn unsolicited_frames_and_dropped_calls_revoke_and_reap() {
     let fixture = ToolFixture::new();
     let registry = fixture.registry();
     let extension = start(&fixture, "unsolicited", &registry).await.unwrap();
-    tokio::time::timeout(Duration::from_secs(2), extension.closed())
+    ycoding_core::exec::timeout(Duration::from_secs(2), extension.closed())
         .await
         .unwrap();
     assert!(!ycoding_core::platform::process::is_alive(extension.pid()).unwrap());
@@ -219,19 +219,20 @@ async fn unsolicited_frames_and_dropped_calls_revoke_and_reap() {
     let extension = start(&fixture, "cancel_ignore", &registry).await.unwrap();
     let materialized = registry.materialize(&[]);
     let mut context = fixture.context();
-    let (send, mut started) = tokio::sync::mpsc::channel(1);
+    let (send, started) = async_channel::bounded(1);
     context.progress = Some(Arc::new(move |update| {
         let send = send.clone();
         Box::pin(async move {
             send.send(update).await.unwrap();
         })
     }));
-    let invoke =
-        tokio::spawn(async move { materialized.invoke("demo_echo", input(), context).await });
+    let mut invoke = ycoding_core::exec::spawn(async move {
+        materialized.invoke("demo_echo", input(), context).await
+    });
     started.recv().await.unwrap();
     invoke.abort();
     assert!(invoke.await.unwrap_err().is_cancelled());
-    tokio::time::timeout(Duration::from_secs(2), extension.closed())
+    ycoding_core::exec::timeout(Duration::from_secs(2), extension.closed())
         .await
         .unwrap();
     assert!(!ycoding_core::platform::process::is_alive(extension.pid()).unwrap());
@@ -280,7 +281,7 @@ fn resolved_configuration_rejects_obsolete_keys_and_invalid_launchers() {
     fixture.cleanup();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn cancellation_settles_after_cleanup_or_forced_reaping_and_replacement_revokes_held_tools() {
     for mode in ["cancel", "cancel_ignore"] {
         let fixture = ToolFixture::new();
@@ -288,7 +289,7 @@ async fn cancellation_settles_after_cleanup_or_forced_reaping_and_replacement_re
         let extension = start(&fixture, mode, &registry).await.unwrap();
         let materialized = registry.materialize(&[]);
         let mut context = fixture.context();
-        let (send, mut started) = tokio::sync::mpsc::channel(1);
+        let (send, started) = async_channel::bounded(1);
         context.progress = Some(Arc::new(move |update| {
             let send = send.clone();
             Box::pin(async move {
@@ -296,8 +297,9 @@ async fn cancellation_settles_after_cleanup_or_forced_reaping_and_replacement_re
             })
         }));
         let cancellation = context.cancellation.clone();
-        let invoke =
-            tokio::spawn(async move { materialized.invoke("demo_echo", input(), context).await });
+        let invoke = ycoding_core::exec::spawn(async move {
+            materialized.invoke("demo_echo", input(), context).await
+        });
         started.recv().await.unwrap();
         cancellation.cancel();
         assert!(matches!(
@@ -371,7 +373,7 @@ async fn cancellation_settles_after_cleanup_or_forced_reaping_and_replacement_re
     fixture.cleanup();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn captured_leaf_authority_diagnostics_and_bounded_stop() {
     let fixture = ToolFixture::new();
     let registry = fixture.registry();
@@ -445,7 +447,7 @@ async fn captured_leaf_authority_diagnostics_and_bounded_stop() {
     let registry = fixture.registry();
     let extension = start(&fixture, "shutdown_ignore", &registry).await.unwrap();
     let pid = extension.pid();
-    tokio::time::timeout(Duration::from_secs(2), extension.shutdown())
+    ycoding_core::exec::timeout(Duration::from_secs(2), extension.shutdown())
         .await
         .unwrap();
     assert!(!ycoding_core::platform::process::is_alive(pid).unwrap());

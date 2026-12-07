@@ -76,7 +76,7 @@ fn unstamped(content: String) -> String {
         .collect()
 }
 
-#[tokio::test]
+#[compio::test]
 async fn readonly_missing_storage_exact_retries_and_digest_fence() {
     let f = Fixture::new(Limits::default());
     let status = f.store.status(Scope::Repository).unwrap();
@@ -123,7 +123,7 @@ async fn readonly_missing_storage_exact_retries_and_digest_fence() {
     ));
     let one = note("One");
     let two = note("Two");
-    let (a, b) = tokio::join!(
+    let (a, b) = futures_util::join!(
         f.store.write(
             Scope::Repository,
             "build/rules",
@@ -174,7 +174,7 @@ async fn readonly_missing_storage_exact_retries_and_digest_fence() {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn reserved_ids_and_bad_frontmatter_leave_no_storage() {
     let f = Fixture::new(Limits::default());
     for id in [
@@ -206,7 +206,7 @@ async fn reserved_ids_and_bad_frontmatter_leave_no_storage() {
     assert!(!f.store.status(Scope::Repository).unwrap().root.exists());
 }
 
-#[tokio::test]
+#[compio::test]
 async fn trash_receipts_restore_no_overwrite_and_purge_digest_fence() {
     let f = Fixture::new(Limits::default());
     let content = format!("\u{feff}{}", note("Lifecycle sentinel café\nSecond line"));
@@ -289,7 +289,7 @@ async fn trash_receipts_restore_no_overwrite_and_purge_digest_fence() {
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn vacuum_defaults_to_readonly_preview_and_binds_obsolete_bytes() {
     let f = Fixture::new(Limits::default());
     assert!(
@@ -336,7 +336,7 @@ async fn vacuum_defaults_to_readonly_preview_and_binds_obsolete_bytes() {
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn lexical_ranking_filters_unicode_and_paging_match_ts() {
     use ycoding_core::resources::memory::Search;
     let f = Fixture::new(Limits::default());
@@ -424,7 +424,7 @@ async fn lexical_ranking_filters_unicode_and_paging_match_ts() {
     assert!(f.store.list(Scope::Repository, Some(101), None).is_err());
 }
 
-#[tokio::test]
+#[compio::test]
 async fn graph_is_offline_escaped_deterministic_and_excludes_trash() {
     let f = Fixture::new(Limits::default());
     let repository = f
@@ -491,7 +491,7 @@ async fn graph_is_offline_escaped_deterministic_and_excludes_trash() {
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn knowledge_graph_and_repository_qualified_links_share_identity() {
     let f = Fixture::new(Limits::default());
     f.store
@@ -541,7 +541,7 @@ async fn knowledge_graph_and_repository_qualified_links_share_identity() {
     assert_eq!(f.store.list(Scope::Knowledge, None, None).unwrap().total, 2);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn capacity_counts_invalid_files_and_derived_failure_is_not_failed_commit() {
     let content = note("café");
     let f = Fixture::new(Limits::default());
@@ -592,7 +592,7 @@ async fn capacity_counts_invalid_files_and_derived_failure_is_not_failed_commit(
     assert!(root.join("index.md").exists());
 }
 
-#[tokio::test]
+#[compio::test]
 async fn bounded_trash_preserves_bytes_and_refuses_incomplete_inventory() {
     let f = Fixture::new(Limits {
         max_concepts: 4,
@@ -647,7 +647,7 @@ async fn bounded_trash_preserves_bytes_and_refuses_incomplete_inventory() {
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn duplicate_receipts_do_not_charge_capacity_and_tampering_blocks_restore() {
     let f = Fixture::new(Limits {
         max_concepts: 1,
@@ -697,7 +697,7 @@ async fn duplicate_receipts_do_not_charge_capacity_and_tampering_blocks_restore(
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn cancelling_a_waiting_writer_releases_lock_and_never_commits() {
     use std::future::Future;
     let f = Fixture::new(Limits::default());
@@ -722,7 +722,7 @@ async fn cancelling_a_waiting_writer_releases_lock_and_never_commits() {
         let write = f
             .store
             .write(Scope::Repository, "cancelled", &content, None, false);
-        tokio::pin!(write);
+        futures_util::pin_mut!(write);
         std::future::poll_fn(|cx| {
             assert!(write.as_mut().poll(cx).is_pending());
             std::task::Poll::Ready(())
@@ -786,7 +786,7 @@ fn optional_metadata_defects_never_reject_a_concept() {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn typed_boundary_denies_mutations_and_releases_reservations_on_failure() {
     use std::{
         cell::{Cell, RefCell},
@@ -993,7 +993,7 @@ async fn typed_boundary_denies_mutations_and_releases_reservations_on_failure() 
     assert_eq!(policy.actions.borrow().len(), before);
 }
 
-#[tokio::test]
+#[compio::test]
 #[cfg(unix)]
 async fn symlink_paths_and_invalid_utf8_are_never_followed_or_repaired_by_reads() {
     use std::os::unix::fs::symlink;
@@ -1031,7 +1031,7 @@ async fn symlink_paths_and_invalid_utf8_are_never_followed_or_repaired_by_reads(
     assert!(!root.join("index.md").exists());
 }
 
-#[tokio::test]
+#[compio::test]
 async fn disabled_outside_git_relative_and_home_roots_do_not_create_storage() {
     let f = Fixture::new(Limits::default());
     let knowledge = Service::new(Options {
@@ -1107,7 +1107,7 @@ async fn disabled_outside_git_relative_and_home_roots_do_not_create_storage() {
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn approval_root_fence_and_live_disabled_configuration_preserve_saved_bytes() {
     use std::path::Path;
     use ycoding_core::resources::memory::boundary::{

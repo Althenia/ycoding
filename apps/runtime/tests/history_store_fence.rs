@@ -39,7 +39,7 @@ fn request(id: &str) -> Vec<u8> {
     .encode_to_vec()
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn fenced_store_is_unavailable_not_empty_and_reopening_preserves_history() {
     let root = std::env::var_os("YCODING_TEST_TASK_DIR")
         .map(std::path::PathBuf::from)

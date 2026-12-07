@@ -8,7 +8,7 @@ fn exact_budget_zero_and_cursor_edges() {
     assert_eq!(page("éa".as_bytes(), 1, 1, true).output, "�");
 }
 
-#[tokio::test]
+#[compio::test]
 async fn file_snapshot_holds_live_append_and_flushes_only_complete_capture() {
     use std::{
         fs,
