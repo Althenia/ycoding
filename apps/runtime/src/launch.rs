@@ -801,17 +801,21 @@ fn run_started(
     parent: Option<Arc<ycoding_core::extension::ParentOwner>>,
 ) -> Result<(), LaunchError> {
     let started = Instant::now();
-    // A managed owner takes the election lease before the store lease and
-    // releases the store first, so a held store without a held election lease
-    // belongs to a private or foreground runtime that this service cannot wait
-    // out. A held election lease means a managed owner is starting or retiring;
-    // admission waits for it.
+    // A managed owner takes this channel's election lease before the store
+    // lease and releases the store first, so a held election lease means an
+    // owner of this channel is starting or retiring and admission waits for it.
+    // Otherwise another channel's service or a private runtime owns the store:
+    // yield, and record why so the launching client fails at once instead of
+    // waiting for a registration that cannot appear.
     if config.mode == Mode::Service
         && let Storage::File(storage) = &config.storage
         && lease_held(&storage.lease)
         && !lease_held(&service_lease_path(&config))
     {
-        return Err(LaunchError::Message(STORE_OWNED.into()));
+        if let Some(file) = &config.startup_error_file {
+            write_private(file, STORE_OWNED.as_bytes())?;
+        }
+        return Ok(());
     }
     let mut managed = if config.mode == Mode::Service {
         match runtime.block_on(ManagedLaunch::admit(&config))? {
@@ -881,15 +885,29 @@ fn run_bootstrap(
         }
     };
     if let Some(lease) = &lease {
-        let failure = match lease.try_lock() {
-            Ok(()) => None,
-            Err(std::fs::TryLockError::WouldBlock) => {
-                Some(BootFailure::Refused(message(STORE_OWNED)))
+        match lease.try_lock() {
+            Ok(()) => {}
+            Err(std::fs::TryLockError::WouldBlock) if managed.is_some() => {
+                return match managed.as_mut() {
+                    Some(managed) => {
+                        let recorded = managed.record_failure(config, &message(STORE_OWNED));
+                        let closed = runtime.block_on(managed.close_http());
+                        launch_results([recorded, closed])
+                    }
+                    None => Ok(()),
+                };
             }
-            Err(error) => Some(BootFailure::Retained(message(error))),
-        };
-        if let Some(failure) = failure {
-            return runtime.block_on(boot_failure(config, managed.as_mut(), failure));
+            Err(error) => {
+                let error = match error {
+                    std::fs::TryLockError::WouldBlock => message(STORE_OWNED),
+                    error => message(error),
+                };
+                return runtime.block_on(boot_failure(
+                    config,
+                    managed.as_mut(),
+                    BootFailure::Retained(error),
+                ));
+            }
         }
     }
     let mut diagnostics = match ycoding_core::observability::install_with_nonpersistent_fallback(
@@ -1562,31 +1580,112 @@ async fn bind(config: &LaunchConfig) -> io::Result<TcpListener> {
 
 struct Signals {
     triggered: futures_channel::oneshot::Receiver<()>,
+    #[cfg(unix)]
+    _handlers: unix_signals::Handlers,
+    #[cfg(not(unix))]
     _task: TaskHandle<()>,
 }
 
+#[cfg(unix)]
+fn shutdown_signals() -> io::Result<Signals> {
+    let (tx, rx) = futures_channel::oneshot::channel();
+    let handlers = unix_signals::install(move || {
+        let _ = tx.send(());
+    })?;
+    Ok(Signals {
+        triggered: rx,
+        _handlers: handlers,
+    })
+}
+
+#[cfg(not(unix))]
 fn shutdown_signals() -> io::Result<Signals> {
     let (tx, rx) = futures_channel::oneshot::channel();
     let task = ycoding_core::exec::spawn(async move {
-        #[cfg(unix)]
-        {
-            let mut interrupt = std::pin::pin!(compio::signal::ctrl_c().fuse());
-            let mut terminate = std::pin::pin!(compio::signal::unix::signal(libc::SIGTERM).fuse());
-            futures_util::select! {
-                _ = interrupt => {}
-                _ = terminate => {}
-            }
-        }
-        #[cfg(not(unix))]
-        {
-            let _ = compio::signal::ctrl_c().await;
-        }
+        let _ = compio::signal::ctrl_c().await;
         let _ = tx.send(());
     });
     Ok(Signals {
         triggered: rx,
         _task: task,
     })
+}
+
+/// SIGINT and SIGTERM delivery through a self-pipe.
+///
+/// The kernel may run a handler on a thread that `std` is still spawning.
+/// `compio::signal` wakes a task from its handler, and that wake reads the
+/// thread identity through `std::thread::current()`, which makes `std` abort
+/// the process with "current thread handle already set during thread spawn".
+/// This handler only calls `write(2)`; a dedicated thread does the rest.
+#[cfg(unix)]
+mod unix_signals {
+    use std::{
+        io::{self, Read as _},
+        os::fd::IntoRawFd as _,
+        sync::atomic::{AtomicI32, Ordering},
+    };
+
+    const SIGNALS: [libc::c_int; 2] = [libc::SIGINT, libc::SIGTERM];
+    static WRITER: AtomicI32 = AtomicI32::new(-1);
+
+    extern "C" fn record(_: libc::c_int) {
+        let fd = WRITER.load(Ordering::Relaxed);
+        if fd >= 0 {
+            // A full pipe already holds a pending notification.
+            let _ = unsafe { libc::write(fd, [1u8].as_ptr().cast(), 1) };
+        }
+    }
+
+    /// Restores default delivery when dropped, as `compio::signal` did when
+    /// its listener ended, so a second signal during shutdown still ends the
+    /// process.
+    pub(super) struct Handlers;
+
+    impl Drop for Handlers {
+        fn drop(&mut self) {
+            for signal in SIGNALS {
+                unsafe { libc::signal(signal, libc::SIG_DFL) };
+            }
+            // The write end stays open: closing it could let a handler that
+            // already loaded the descriptor write into a reused one.
+            WRITER.store(-1, Ordering::Relaxed);
+        }
+    }
+
+    pub(super) fn install(notify: impl FnOnce() + Send + 'static) -> io::Result<Handlers> {
+        let (mut reader, writer) = io::pipe()?;
+        let writer = writer.into_raw_fd();
+        let flags = unsafe { libc::fcntl(writer, libc::F_GETFL) };
+        if flags < 0 || unsafe { libc::fcntl(writer, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0
+        {
+            let error = io::Error::last_os_error();
+            unsafe { libc::close(writer) };
+            return Err(error);
+        }
+        std::thread::Builder::new()
+            .name("ycoding-signals".into())
+            .spawn(move || {
+                if reader.read(&mut [0u8]).is_ok_and(|read| read == 1) {
+                    notify();
+                }
+            })
+            .inspect_err(|_| unsafe {
+                libc::close(writer);
+            })?;
+        WRITER.store(writer, Ordering::Relaxed);
+        let handlers = Handlers;
+        for signal in SIGNALS {
+            let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
+            action.sa_sigaction = record as extern "C" fn(libc::c_int) as libc::sighandler_t;
+            action.sa_flags = libc::SA_RESTART;
+            unsafe { libc::sigemptyset(&mut action.sa_mask) };
+            if unsafe { libc::sigaction(signal, &action, std::ptr::null_mut()) } != 0 {
+                return Err(io::Error::last_os_error());
+            }
+        }
+        Ok(handlers)
+    }
 }
 
 async fn wait_for_shutdown(mode: Mode, stop: Arc<WaitQueue>, signals: Signals) {

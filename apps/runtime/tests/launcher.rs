@@ -666,7 +666,7 @@ fn managed_contender_waits_for_a_retiring_owner_that_still_holds_the_store() {
 }
 
 #[test]
-fn managed_service_refuses_promptly_when_a_private_runtime_owns_the_store() {
+fn managed_service_yields_with_a_recorded_reason_when_a_private_runtime_owns_the_store() {
     let directory = Directory::new();
     let mut private = Runtime::spawn(
         directory.isolated("test-v1", "local"),
@@ -679,7 +679,7 @@ fn managed_service_refuses_promptly_when_a_private_runtime_owns_the_store() {
     let started = std::time::Instant::now();
     let mut service = Runtime::spawn(command, &["serve", "--service", "--port", "0"]);
     let status = service.wait();
-    assert!(!status.success(), "{status}");
+    assert!(status.success(), "{status}");
     assert!(started.elapsed() < std::time::Duration::from_secs(10));
     assert!(
         std::fs::read_to_string(&error_file)

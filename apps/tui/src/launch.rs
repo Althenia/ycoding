@@ -475,6 +475,13 @@ mod unix {
                     }
                     if let Some(status) = status {
                         if status.success() {
+                            // A yield with a recorded reason (another runtime
+                            // owns the store) cannot succeed on retry.
+                            if let Some(detail) = error_file.detail() {
+                                return Err(io::Error::other(format!(
+                                    "the managed runtime did not start: {detail}"
+                                )));
+                            }
                             return Err(io::Error::new(
                                 io::ErrorKind::WouldBlock,
                                 "managed runtime yielded before registration appeared",
@@ -1396,6 +1403,45 @@ mod unix {
             assert!(
                 marker.is_file(),
                 "a stale registration did not start a runtime"
+            );
+        }
+
+        #[compio::test]
+        async fn managed_yield_with_a_recorded_reason_fails_without_retrying() {
+            let root =
+                std::env::temp_dir().join(format!("ycoding-tui-yield-{}", random_hex().unwrap()));
+            fs::create_dir(&root).unwrap();
+            struct Cleanup(PathBuf);
+            impl Drop for Cleanup {
+                fn drop(&mut self) {
+                    let _ = fs::remove_dir_all(&self.0);
+                }
+            }
+            let _cleanup = Cleanup(root.clone());
+            let runtime = root.join("ycoding-runtime");
+            fs::write(
+                &runtime,
+                "#!/bin/sh\n\
+                 printf 'Another runtime owns the selected store.' > \"$YCODING_SERVICE_STARTUP_ERROR_FILE\"\n\
+                 exit 0\n",
+            )
+            .unwrap();
+            fs::set_permissions(&runtime, fs::Permissions::from_mode(0o700)).unwrap();
+            let managed = Managed {
+                registration: root.join("service.json"),
+                bundle: Bundle {
+                    runtime,
+                    frontend: root.join("ycoding-tui"),
+                },
+                initial: true,
+            };
+            let error = managed.start(None).await.err().unwrap();
+            assert_ne!(error.kind(), io::ErrorKind::WouldBlock, "{error}");
+            assert!(
+                error
+                    .to_string()
+                    .contains("Another runtime owns the selected store"),
+                "{error}"
             );
         }
 
