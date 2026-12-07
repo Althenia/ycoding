@@ -158,10 +158,6 @@ test("keeps branch pushes out of CI while retaining pull requests and manual run
     expect(events).toHaveProperty("pull_request")
     expect(events).toHaveProperty("workflow_dispatch")
   }
-  const warmEvents = workflowEvents("warm-rust-cache")
-  expect(warmEvents).not.toHaveProperty("push")
-  expect(warmEvents).toHaveProperty("schedule")
-  expect(warmEvents).toHaveProperty("workflow_dispatch")
   expect(workflowEvents("release").push).toEqual({
     tags: ["v*", "desktop-v*", "web-v*"],
     branches: ["main"],

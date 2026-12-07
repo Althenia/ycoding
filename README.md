@@ -124,7 +124,7 @@ The two executables land in `target/debug`. `ycoding-tui` starts the `ycoding-ru
 
 ## Shared Rust compile cache
 
-Local builds and GitHub Actions share compiled crates through [`sccache`](https://github.com/mozilla/sccache) 0.21.0 and the private Cloudflare R2 bucket `ycoding-rust-cache`. Objects expire 30 days after creation, and `warm-rust-cache.yml` rebuilds every four days to refresh them. Entries are keyed by compiler version, target, flags and sources, so only macOS ARM64 builds with the same Rust `1.100.0` toolchain reuse each other's output.
+Local builds and GitHub Actions share compiled crates through [`sccache`](https://github.com/mozilla/sccache) 0.21.0 and the private Cloudflare R2 bucket `ycoding-rust-cache`. Objects expire 30 days after creation. Entries are keyed by compiler version, target, flags and sources, so only macOS ARM64 builds with the same Rust `1.100.0` toolchain reuse each other's output.
 
 ### Local setup
 
@@ -140,7 +140,7 @@ The script is idempotent. It installs `sccache` with Homebrew when missing, writ
 
 ### CI behavior
 
-`.github/actions/setup-rust` enables `sccache` only when the job passes the R2 endpoint and a key pair, so forks and runs without secrets compile normally. Jobs that run test code (`test.yml`, release verification) use a bucket-scoped read-only token and `SCCACHE_S3_RW_MODE=READ_ONLY`. `warm-rust-cache.yml` and the Apple Silicon release build use the read-write token. Actions caches hold only the Cargo registry, never `target`. A missing or unreachable bucket costs cache misses, not failed builds.
+`.github/actions/setup-rust` enables `sccache` only when the job passes the R2 endpoint and a key pair, so forks and runs without secrets compile normally. Jobs that run test code (`test.yml`, release verification) use a bucket-scoped read-only token and `SCCACHE_S3_RW_MODE=READ_ONLY`. The Apple Silicon release build uses the read-write token. Actions caches hold only the Cargo registry, never `target`. A missing or unreachable bucket costs cache misses, not failed builds.
 
 ### Statistics and troubleshooting
 

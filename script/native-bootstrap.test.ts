@@ -60,7 +60,7 @@ test("sccache is enabled only from complete R2 credentials, pinned, and never re
   for (const line of ["RUSTC_WRAPPER=sccache", "SCCACHE_BUCKET=ycoding-rust-cache", "SCCACHE_REGION=auto", "SCCACHE_SKIP_CACHE_CHECK=1", "SCCACHE_BASEDIRS=$CARGO_HOME/registry/src"])
     expect(enable?.run).toContain(line)
   expect(enable?.run).toContain("if ! sccache --version")
-  for (const file of ["test.yml", "release.yml", "warm-rust-cache.yml"]) {
+  for (const file of ["test.yml", "release.yml"]) {
     const workflow = readFileSync(path.join(root, ".github/workflows", file), "utf8")
     const calls = workflow.split("\n").flatMap((line, index, lines) => (/uses: \.\/\.github\/actions\/setup-rust$/.test(line) ? [lines.slice(index, index + 9).join("\n")] : []))
     for (const call of calls.filter((call) => !call.includes("install-protoc: \"false\""))) {
@@ -69,35 +69,9 @@ test("sccache is enabled only from complete R2 credentials, pinned, and never re
       const prefix = readOnly ? "SCCACHE_R2_READ_" : "SCCACHE_R2_"
       expect(call).toContain("sccache-access-key-id: ${{ secrets." + prefix + "ACCESS_KEY_ID }}")
       expect(call).toContain("sccache-secret-access-key: ${{ secrets." + prefix + "SECRET_ACCESS_KEY }}")
-      if (file !== "release.yml" && file !== "warm-rust-cache.yml") expect(readOnly).toBe(true)
+      if (file === "test.yml") expect(readOnly).toBe(true)
     }
   }
-})
-
-test("warm-rust-cache seeds default-branch caches on schedule or manual dispatch without secrets or branch pushes", () => {
-  const content = readFileSync(path.join(root, ".github/workflows/warm-rust-cache.yml"), "utf8")
-  const parsed = Bun.YAML.parse(content) as {
-    on: Record<string, unknown>
-    permissions: Record<string, string>
-    jobs: { warm: { if: string; strategy: { matrix: { target: Array<{ name: string; os: string; cache_profile: string }> } }; steps: Array<{ name?: string; if?: string; uses?: string }> } }
-  }
-  expect(parsed.on).not.toHaveProperty("push")
-  expect(parsed.on).toHaveProperty("schedule")
-  expect(parsed.on).toHaveProperty("workflow_dispatch")
-  expect(parsed.permissions).toEqual({ contents: "read" })
-  expect(content.replace(/secrets\.SCCACHE_R2_(ACCESS_KEY_ID|SECRET_ACCESS_KEY)/g, "")).not.toContain("secrets.")
-  expect(parsed.jobs.warm.if).toBe("github.ref == format('refs/heads/{0}', github.event.repository.default_branch)")
-  expect(parsed.jobs.warm.strategy.matrix.target.map((entry) => `${entry.os}:${entry.cache_profile}`)).toEqual([
-    "ubuntu-24.04:pr-release",
-    "windows-2025:pr-release",
-    "ubuntu-24.04:linux-debug",
-    "macos-26:desktop-macos-1.100.0",
-    "macos-26:release",
-  ])
-  const warmStep = parsed.jobs.warm.steps.find((step) => step.name === "Warm compiler cache")
-  expect(warmStep?.if).toBeUndefined()
-  const uses = [...content.matchAll(/^\s+uses: (\S+)/gm)].map((match) => match[1]!)
-  for (const action of uses) expect(action.startsWith("./") || /^[\w.-]+\/[\w.-]+@[0-9a-f]{40}$/.test(action), action).toBe(true)
 })
 
 test("Rust notices commands remain available", () => {
