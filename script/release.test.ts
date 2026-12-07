@@ -746,7 +746,8 @@ test("release packaging pins the release profile through the environment so loca
   const warm = await Bun.file(path.join(import.meta.dir, "sccache-warm.sh")).text()
   for (const [name, value] of Object.entries(env!)) expect(warm).toContain(`export ${name}=${value}`)
   expect(warm).toContain("export CARGO_INCREMENTAL=0")
-  expect(warm).toContain('export SCCACHE_BASEDIRS="$root:$cargo_home/registry/src:$HOME"')
+  expect(warm).toContain('export SCCACHE_BASEDIRS="$cargo_home/registry/src:${RUSTUP_HOME:-$HOME/.rustup}"')
+  expect(warm).not.toMatch(/SCCACHE_BASEDIRS="[^"]*\$root/)
   expect(warm).toContain("-p ycoding-runtime --bin ycoding-runtime --bin ycoding-chrome-host -p ycoding-tui --bin ycoding-tui")
 })
 

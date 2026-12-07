@@ -60,7 +60,9 @@ test("sccache is enabled only from complete R2 credentials, pinned, and never re
   for (const line of ["RUSTC_WRAPPER=sccache", "SCCACHE_BUCKET=ycoding-rust-cache", "SCCACHE_REGION=auto", "SCCACHE_SKIP_CACHE_CHECK=1", "SCCACHE_BASEDIRS=$basedirs"])
     expect(enable?.run).toContain(line)
   expect(enable?.run).toContain('basedirs="$CARGO_HOME/registry/src"')
-  expect(enable?.run).toContain('basedirs="$GITHUB_WORKSPACE:$basedirs:$HOME"')
+  expect(enable?.run).toContain('basedirs="$basedirs:${RUSTUP_HOME:-$HOME/.rustup}"')
+  expect(enable?.run).not.toContain("$GITHUB_WORKSPACE")
+  expect(enable?.run).not.toMatch(/basedirs="[^"]*\$HOME(?:"|:)/)
   expect(enable?.run).toContain("if ! sccache --version")
   for (const file of ["test.yml", "release.yml"]) {
     const workflow = readFileSync(path.join(root, ".github/workflows", file), "utf8")

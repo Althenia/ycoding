@@ -137,7 +137,7 @@ runs:
           exit 0
         fi
         basedirs="$CARGO_HOME/registry/src"
-        if [ "$RUNNER_OS" != Windows ]; then basedirs="$GITHUB_WORKSPACE:$basedirs:$HOME"; fi
+        if [ "$RUNNER_OS" != Windows ]; then basedirs="$basedirs:${RUSTUP_HOME:-$HOME/.rustup}"; fi
         {
           echo "RUSTC_WRAPPER=sccache"
           echo "SCCACHE_BUCKET=ycoding-rust-cache"

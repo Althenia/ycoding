@@ -20,7 +20,7 @@ export CARGO_INCREMENTAL=0
 export CARGO_PROFILE_RELEASE_OPT_LEVEL=1
 export CARGO_PROFILE_RELEASE_LTO=false
 export CARGO_PROFILE_RELEASE_CODEGEN_UNITS=256
-export SCCACHE_BASEDIRS="$root:$cargo_home/registry/src:$HOME"
+export SCCACHE_BASEDIRS="$cargo_home/registry/src:${RUSTUP_HOME:-$HOME/.rustup}"
 export SCCACHE_SKIP_CACHE_CHECK=1
 
 sccache --zero-stats >/dev/null
