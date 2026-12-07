@@ -510,9 +510,11 @@ async fn tracks_resubscribe_only_failed_index_or_session_track_and_sync_live_ses
 
     let (delivered, ses_pubs) = futures_util::join!(next(&native), async {
         let first = timeout(GUARD, requests.recv()).await.unwrap().unwrap();
+        let first_track = first.track().to_owned();
+        let first_pub = first.accept(1);
         let second = timeout(GUARD, requests.recv()).await.unwrap().unwrap();
-        let tracks = [first.track().to_owned(), second.track().to_owned()];
-        (tracks, first.accept(1), second.accept(1))
+        let tracks = [first_track, second.track().to_owned()];
+        (tracks, first_pub, second.accept(1))
     });
     let Ok(Some(ClientEvent::Event(raw))) = delivered else {
         panic!("expected IndexNotice event, got {delivered:?}");
