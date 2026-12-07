@@ -416,7 +416,8 @@ jobs:
           codesign --verify --strict -R "$requirement" "$RUNNER_TEMP/release-runtime/ycoding-runtime"
           digest=$(shasum -a 256 < "$RUNNER_TEMP/release-runtime/receipt.json" | cut -d' ' -f1)
           printf 'receipt-sha256=%s\n' "$digest" >> "$GITHUB_OUTPUT"
-          host="$RUNNER_TEMP/release-runtime/ycoding-chrome-host"
+          mkdir -p "$RUNNER_TEMP/chrome-host"
+          host="$RUNNER_TEMP/chrome-host/ycoding-chrome-host"
           install -m 755 "$RUNNER_TEMP/ycoding-chrome-host" "$host"
           codesign --sign 9dd524184b0db949ffac7f0ada0ae860ac7f5f85 --force --timestamp=none --identifier app.ycoding.chrome-host "$host"
           codesign --verify --strict -R "=identifier \"app.ycoding.chrome-host\" and certificate leaf = H\"9dd524184b0db949ffac7f0ada0ae860ac7f5f85\"" "$host"
@@ -427,7 +428,7 @@ jobs:
           name: release-runtime-darwin-arm64-${{ github.run_attempt }}
           path: |
             ${{ runner.temp }}/release-runtime/ycoding-runtime
-            ${{ runner.temp }}/release-runtime/ycoding-chrome-host
+            ${{ runner.temp }}/chrome-host/ycoding-chrome-host
             ${{ runner.temp }}/release-runtime/receipt.json
           compression-level: 0
           if-no-files-found: error
@@ -447,7 +448,7 @@ jobs:
           RECEIPT_PROFILE=release RECEIPT_TARGET=darwin-arm64 \
             bash script/runtime-receipt.sh verify "$RUNNER_TEMP/release-runtime" "$staging/ycoding-runtime"
           codesign --verify --strict -R "=identifier \"app.ycoding.runtime\" and certificate leaf = H\"$YCODING_MACOS_SIGNING_SHA1\"" "$staging/ycoding-runtime"
-          install -m 755 "$RUNNER_TEMP/release-runtime/ycoding-chrome-host" "$staging/ycoding-chrome-host"
+          install -m 755 "$RUNNER_TEMP/chrome-host/ycoding-chrome-host" "$staging/ycoding-chrome-host"
           codesign --verify --strict -R "=identifier \"app.ycoding.chrome-host\" and certificate leaf = H\"$YCODING_MACOS_SIGNING_SHA1\"" "$staging/ycoding-chrome-host"
           bun script/chrome-extension.ts "$staging"
           bun script/build-interaction-macos.ts "$GITHUB_WORKSPACE/$staging/YCoding Interaction.app" "$YCODING_MACOS_SIGNING_SHA1"
@@ -468,7 +469,7 @@ jobs:
           executable="$(bun script/release-archive.ts executable darwin-arm64 "$RELEASE_VERSION")"
           cmp "$payload/$executable" dist/release-bin/darwin-arm64/ycoding
           cmp "$payload/ycoding-runtime" "$RUNNER_TEMP/release-runtime/ycoding-runtime"
-          cmp "$payload/ycoding-chrome-host" "$RUNNER_TEMP/release-runtime/ycoding-chrome-host"
+          cmp "$payload/ycoding-chrome-host" "$RUNNER_TEMP/chrome-host/ycoding-chrome-host"
           codesign --verify --strict -R "=identifier \"app.ycoding.cli\" and certificate leaf = H\"$YCODING_MACOS_SIGNING_SHA1\"" "$payload/$executable"
           codesign --verify --strict -R "=identifier \"app.ycoding.runtime\" and certificate leaf = H\"$YCODING_MACOS_SIGNING_SHA1\"" "$payload/ycoding-runtime"
           codesign --verify --strict -R "=identifier \"app.ycoding.chrome-host\" and certificate leaf = H\"$YCODING_MACOS_SIGNING_SHA1\"" "$payload/ycoding-chrome-host"

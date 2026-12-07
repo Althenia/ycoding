@@ -851,8 +851,9 @@ test("both Darwin packagers and the artifact receive the same signed runtime fro
   expect(upload).toContain("name: release-runtime-darwin-arm64-${{ github.run_attempt }}")
   expect(upload).toContain("if-no-files-found: error")
   expect(jobStep(darwinJob, "Upload Apple Silicon release runtime").with?.path).toBe(
-    "${{ runner.temp }}/release-runtime/ycoding-runtime\n${{ runner.temp }}/release-runtime/ycoding-chrome-host\n${{ runner.temp }}/release-runtime/receipt.json\n",
+    "${{ runner.temp }}/release-runtime/ycoding-runtime\n${{ runner.temp }}/chrome-host/ycoding-chrome-host\n${{ runner.temp }}/release-runtime/receipt.json\n",
   )
+  expect(darwinStep("Sign and stage Apple Silicon release runtime")).not.toMatch(/release-runtime\/ycoding-chrome-host/)
   const order = prerequisites.map((name) => darwinBuild.indexOf(`- name: ${name}\n`))
   expect(order).toEqual([...order].sort((a, b) => a - b))
   const producer = darwinBuild.slice(0, order[4])
@@ -867,7 +868,7 @@ test("both Darwin packagers and the artifact receive the same signed runtime fro
   expect(darwinStep("Stage native executables")).toContain(String.raw`codesign --verify --strict -R "=identifier \"app.ycoding.runtime\" and certificate leaf = H\"$YCODING_MACOS_SIGNING_SHA1\"" "$staging/ycoding-runtime"`)
   expect(darwinStep("Build desktop app")).toContain("YCODING_RELEASE_RUNTIME_DIR: ${{ runner.temp }}/release-runtime\n")
   expect(darwinStep("Verify packaged macOS signatures")).toContain('cmp "$payload/ycoding-runtime" "$RUNNER_TEMP/release-runtime/ycoding-runtime"')
-  expect(darwinStep("Verify packaged macOS signatures")).toContain('cmp "$payload/ycoding-chrome-host" "$RUNNER_TEMP/release-runtime/ycoding-chrome-host"')
+  expect(darwinStep("Verify packaged macOS signatures")).toContain('cmp "$payload/ycoding-chrome-host" "$RUNNER_TEMP/chrome-host/ycoding-chrome-host"')
   expect(darwinStep("Stage native executables")).toContain(String.raw`codesign --verify --strict -R "=identifier \"app.ycoding.chrome-host\" and certificate leaf = H\"$YCODING_MACOS_SIGNING_SHA1\"" "$staging/ycoding-chrome-host"`)
   expect(darwinStep("Verify archived Desktop signatures")).toContain('cmp "$runtime" "$RUNNER_TEMP/release-runtime/ycoding-runtime"')
 })
