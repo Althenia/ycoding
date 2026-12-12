@@ -279,15 +279,20 @@ pub(super) fn state_mark(label: impl Into<SharedString>, ink: u32, dot: u32) -> 
 
 pub(super) fn status_dot(tone: Tone, palette: ShellPalette, animate: bool, id: &str) -> AnyElement {
     let running = matches!(tone, Tone::Running);
-    let dot = div().size(px(8.)).rounded_full().bg(rgb(if running {
+    let dot = div().size(px(8.)).rounded_full();
+    let color = if running {
         palette.accent_graphic
     } else {
         palette.tertiary_ink
-    }));
+    };
     if animate && running {
-        super::motion::breathe(dot, ElementId::Name(format!("breathe-{id}").into()))
+        super::motion::breathe(
+            dot,
+            ElementId::Name(format!("breathe-{id}").into()),
+            Some(color),
+        )
     } else {
-        dot.into_any_element()
+        dot.bg(rgb(color)).into_any_element()
     }
 }
 
@@ -362,11 +367,11 @@ pub(super) fn wordmark(palette: ShellPalette) -> Stateful<Div> {
 }
 
 pub(super) fn status_dot_colored(color: u32, breathe: bool) -> AnyElement {
-    let dot = div().flex_none().size(px(7.)).rounded_full().bg(rgb(color));
+    let dot = div().flex_none().size(px(7.)).rounded_full();
     if breathe {
-        super::motion::breathe(dot, ElementId::Name("top-bar-activity".into()))
+        super::motion::breathe(dot, ElementId::Name("top-bar-activity".into()), Some(color))
     } else {
-        dot.into_any_element()
+        dot.bg(rgb(color)).into_any_element()
     }
 }
 
@@ -752,8 +757,9 @@ impl Desktop {
                 .child(status_dot_colored(
                     dot,
                     animate
-                        && session
-                            .is_some_and(|row| row.status_known && row.running && !row.waiting),
+                        && connected
+                        && !attention
+                        && session.is_some_and(|row| row.status_known && row.running),
                 ))
                 .child(
                     div()
@@ -1486,7 +1492,12 @@ impl Desktop {
         };
         let glyph = match tone {
             Tone::Waiting => icon(Icon::Hand, 14., palette.warning_graphic).into_any_element(),
-            _ => status_dot(tone, palette, animate, &row.id),
+            _ => status_dot(
+                tone,
+                palette,
+                animate && actionable.is_some() && row.status_known,
+                &row.id,
+            ),
         };
         let title = view::safe_text(&row.title);
         let group = SharedString::from(format!("switcher-row-{}", row.id));

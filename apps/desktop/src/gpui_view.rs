@@ -1178,7 +1178,7 @@ pub(crate) fn transcript_loading(
         .text_size(px(14.))
         .text_color(rgb(palette.secondary_ink))
         .child(if animate {
-            crate::gpui_host::motion::breathe(dot, "transcript-progress".into())
+            crate::gpui_host::motion::breathe(dot, "transcript-progress".into(), None)
         } else {
             dot.into_any_element()
         })

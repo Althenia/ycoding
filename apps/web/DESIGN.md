@@ -955,7 +955,7 @@ Sheets use `radius-sheet` (8px). The composer uses `radius-composer` (12px). Con
 
 ## Motion
 
-Durations are `instant` 80ms, `quick` 140ms, `base` 220ms and `trace` 1760ms. The toast countdown uses `dur-toast` (6000ms), matching `toastDuration`. The trace duration drives a running sheet's status mark and the live typing mark. Working borders and wires follow the individual agent (W24); the processing glow (4.5s sweep) and the `Working` shimmer (2.4s) run only while the Session runs (W39). Spatial motion explains a change of place: opening and closing disclosures, panels sliding in, and scrolling to a column. Under reduced motion and the animations-off preference, spatial motion becomes instant, loops stop and the glow holds a static gradient.
+Durations are `instant` 80ms, `quick` 140ms, `base` 220ms and `trace` 1760ms. The toast countdown uses `dur-toast` (6000ms), matching `toastDuration`. A working Board agent, a running Timeline card and the active Session’s processing indicator pair the breathing 6px dot with one small cobalt ring that expands and fades over `trace` without moving the status text (R14, W24). This echo appears only for a visible, active view and stops for idle or waiting marks, reduced motion, Animations off and forced colors. The live typing mark also uses `trace`. Working borders and wires follow the individual agent (W24); the processing glow (4.5s sweep) and the `Working` shimmer (2.4s) run only while the Session runs (W39). Spatial motion explains a change of place: opening and closing disclosures, panels sliding in, and scrolling to a column. Under reduced motion and the animations-off preference, spatial motion becomes instant, loops stop and the glow holds a static gradient.
 
 ## Icons
 

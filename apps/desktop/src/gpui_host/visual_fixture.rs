@@ -1269,7 +1269,7 @@ pub fn capture_frames(
             if let Some((count, frame_ms)) = frames {
                 for index in 0..count {
                     motion::set_clock(Some(Duration::from_secs_f64(index as f64 * frame_ms / 1000.)));
-                    let _ = window.update(cx, |root, window, cx| {
+                    let updated = window.update(cx, |root, _, cx| {
                         if let Some(desktop) = root.0.as_mut()
                             && scene.palette_open()
                         {
@@ -1277,11 +1277,15 @@ pub fn capture_frames(
                                 PALETTE_QUERIES[index * PALETTE_QUERIES.len() / count].into(),
                             );
                         }
-                        window.refresh();
                         cx.notify();
                     });
-                    cx.background_executor().timer(Duration::from_millis(60)).await;
-                    let image = window.update(cx, |_, window, _| window.render_to_image());
+                    let image = updated.and_then(|()| {
+                        cx.update_window(window.into(), |_, window, cx| {
+                            window.refresh();
+                            window.draw(cx).clear(cx);
+                            window.render_to_image()
+                        })
+                    });
                     let saved = match image {
                         Ok(Ok(image)) => image
                             .save(output.join(format!("frame-{index:03}.png")))

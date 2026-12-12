@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::{cell::Cell, collections::HashSet};
 
 use gpui::{Bounds, Pixels, SharedString, Stateful, canvas as drawing, point};
 
@@ -12,6 +12,7 @@ pub(super) mod living;
 mod timeline;
 
 type Geometry = Rc<RefCell<HashMap<String, Bounds<Pixels>>>>;
+type BoardPulse = Rc<Cell<f32>>;
 
 impl Desktop {
     pub(super) fn atelier_workspace(&self) -> bool {
@@ -291,6 +292,7 @@ impl Desktop {
                         && input.session == Some(row.id.as_str())
                 });
             let working = working_agents(&board, &input, main_working, live_children);
+            let pulse = (wide && animate && !working.is_empty()).then(|| Rc::new(Cell::new(0.)));
             let jump = self.atelier_gate_jump(&gate_keys, palette);
             let dock = if self.decision_dock_open() {
                 self.decision_dock(palette, window, cx)
@@ -335,7 +337,7 @@ impl Desktop {
                     (if newest_group { dock.take() } else { None }, gate_key),
                     palette,
                     preview,
-                    (&geometry, &working),
+                    (&geometry, &working, pulse.as_ref()),
                 );
                 groups.push(
                     column()
@@ -420,7 +422,8 @@ impl Desktop {
                         .map(|link| Wire::new(link, &working))
                         .collect(),
                     palette,
-                    gpui_view::frame_motion(),
+                    animate,
+                    pulse,
                 )
             });
             return desk
@@ -916,10 +919,10 @@ impl Desktop {
         gate: (Option<AnyElement>, Option<&RequestKey>),
         palette: ShellPalette,
         mut preview: Option<AnyElement>,
-        paint: (&Geometry, &HashSet<&str>),
+        paint: (&Geometry, &HashSet<&str>, Option<&BoardPulse>),
     ) -> Div {
         let (mut gate, key) = gate;
-        let (geometry, working) = paint;
+        let (geometry, working, pulse) = paint;
         let wide = columns.wired();
         let scale = if wide {
             f32::from(self.atelier_zoom) / 100.
@@ -1024,7 +1027,15 @@ impl Desktop {
                 );
                 for placed in entries {
                     let focus = &self.atelier_sheets[&placed.id];
-                    let card = sheet_body(&placed.sheet, unit, child_count, palette, scale);
+                    let is_working = working.contains(placed.id.as_str());
+                    let card = sheet_body(
+                        &placed.sheet,
+                        unit,
+                        child_count,
+                        palette,
+                        scale,
+                        pulse.filter(|_| is_working),
+                    );
                     let action = match &placed.sheet {
                         Sheet::Gate(raised) => self.state.connection.revision().map(|revision| {
                             Action::OpenRequest(RequestKey {
@@ -1055,7 +1066,6 @@ impl Desktop {
                         && matches!(&placed.sheet, Sheet::Gate(raised)
                             if key.is_some_and(|key| key.id == raised.key && key.owner_session_id == raised.owner));
                     let gate_sheet = matches!(placed.sheet, Sheet::Gate(_));
-                    let is_working = working.contains(placed.id.as_str());
                     let mut paper = column()
                         .id(selector.clone())
                         .scene_probe(&selector)
@@ -1412,6 +1422,7 @@ fn sheet_body(
     child_count: usize,
     palette: ShellPalette,
     scale: f32,
+    pulse: Option<&BoardPulse>,
 ) -> Div {
     let text = |label: &str| {
         div()
@@ -1440,7 +1451,14 @@ fn sheet_body(
             .font_weight(gpui::FontWeight::SEMIBOLD)
             .text_color(rgb(ink))
             .text_size(px(11. * scale))
-            .child(div().size(px(6.)).rounded_full().bg(rgb(graphic)))
+            .child({
+                let dot = div().size(px(6.)).rounded_full();
+                if let Some(phase) = pulse.cloned() {
+                    motion::running_dot(dot, graphic, move || phase.get())
+                } else {
+                    dot.bg(rgb(graphic))
+                }
+            })
             .child(view::safe_text(label))
     };
     let pill = |value: Status| match value {
@@ -2219,6 +2237,7 @@ fn flowing_wires(
     links: Rc<[Wire]>,
     palette: ShellPalette,
     animate: bool,
+    pulse: Option<BoardPulse>,
 ) -> AnyElement {
     if !animate || links.is_empty() {
         return wires(geometry, links, palette, CALM).into_any_element();
@@ -2247,6 +2266,10 @@ fn flowing_wires(
         wires(geometry.clone(), links.clone(), palette, CALM),
         gpui::ElementId::Name("atelier-board-wires".into()),
         move |delta| {
+            if let Some(phase) = &pulse {
+                let steps = super::motion::PULSE_PERIOD.as_secs_f32() * 15.;
+                phase.set((delta * steps).floor() / steps);
+            }
             wires(
                 geometry.clone(),
                 links.clone(),
@@ -2286,9 +2309,8 @@ mod tests {
         assert!(!pulses(&[], true));
     }
 
-    #[test]
-    fn board_wires_loop_for_reported_work_without_a_pending_gate() {
-        let units = atelier::units(
+    fn running_units() -> Vec<atelier::Unit> {
+        atelier::units(
             &[ui::Message {
                 id: "prompt".into(),
                 created: 1,
@@ -2300,7 +2322,86 @@ mod tests {
                 parts: Vec::new(),
             }],
             true,
-        );
+        )
+    }
+
+    #[gpui::test]
+    fn running_board_dot_echo_expands_and_fades_without_a_second_loop(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        struct Agent(atelier::Unit, Rc<Cell<Option<f32>>>);
+
+        impl Render for Agent {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let palette = presentation::shell_palette("dark", true);
+                motion::begin_frame();
+                let pulse = self.1.get().map(|delta| Rc::new(Cell::new(delta)));
+                div().w(px(300.)).p_4().child(sheet_body(
+                    &Sheet::Agent,
+                    &self.0,
+                    0,
+                    palette,
+                    1.,
+                    pulse.as_ref(),
+                ))
+            }
+        }
+
+        let unit = running_units().pop().unwrap();
+        let phase = Rc::new(Cell::new(None));
+        let (_, cx) = cx.add_window_view(|_, _| Agent(unit, phase.clone()));
+        let mut sample = |delta| {
+            cx.update(|window, cx| {
+                phase.set(delta);
+                window.refresh();
+                window.draw(cx).clear(cx);
+                let scale = window.scale_factor();
+                let quads = window.painted_quads();
+                let dot = quads
+                    .iter()
+                    .find(|q| {
+                        q.bounds.size.width.0 == 6. * scale && q.bounds.size.height.0 == 6. * scale
+                    })
+                    .expect("the Board retains its 6pt status dot");
+                let echo_top_strips = quads
+                    .iter()
+                    .filter(|q| {
+                        q.border_widths.top.0 == scale
+                            && q.bounds.center() == dot.bounds.center()
+                            && q.content_mask.bounds.origin == q.bounds.origin
+                    })
+                    .collect::<Vec<_>>();
+                assert_eq!(motion::running(), 0, "reuse the wire pulse");
+                assert_eq!(
+                    echo_top_strips.len(),
+                    usize::from(delta.is_some_and(|phase| phase > 0. && phase < 1.)),
+                    "only a running Board dot paints an outward echo"
+                );
+                (
+                    dot.bounds,
+                    echo_top_strips
+                        .first()
+                        .map(|q| (q.bounds.size.width.0 / scale, q.border_color.a)),
+                )
+            })
+        };
+        let (bounds, Some((early, bright))) = sample(Some(0.2)) else {
+            panic!("missing early echo")
+        };
+        let (later, Some((late, faint))) = sample(Some(0.8)) else {
+            panic!("missing late echo")
+        };
+        assert_eq!(bounds, later);
+        assert!(6. < early && early < late && late <= 16.);
+        assert!(bright > faint && faint > 0.);
+        for still in [None, Some(0.), Some(1.)] {
+            assert_eq!(sample(still), (bounds, None));
+        }
+    }
+
+    #[test]
+    fn board_wires_loop_for_reported_work_without_a_pending_gate() {
+        let units = running_units();
         let children = [
             ("child", "running"),
             ("starting", "starting"),

@@ -896,6 +896,19 @@ body:has(.app) {
 }
 .conversation-pane:has([data-live]) .request:not(.board-sheet .request, .transcript .request, :focus-within) { animation: gate-breathe var(--yc-dur-breathe) ease-in-out infinite; }
 :root[data-animations="off"] .request { animation: none !important; }
+.sheet-status__dot, .top-bar__activity-dot { position: relative; }
+.sheet-status__dot::after, .top-bar__activity-dot::after {
+  position: absolute;
+  inset: 0;
+  border: var(--yc-border-width) solid var(--yc-accent-graphic);
+  border-radius: inherit;
+  pointer-events: none;
+}
+@keyframes status-echo {
+  from { border-color: color-mix(in srgb, var(--yc-accent-graphic) 80%, transparent); transform: scale(1); }
+  to { border-color: transparent; transform: scale(2.6); }
+}
+
 @keyframes gate-breathe {
   0%, 100% { border-color: var(--yc-danger-graphic); box-shadow: var(--yc-elevation-raised), var(--yc-elevation-gate-glow-peak); }
   50% { border-color: color-mix(in srgb, var(--yc-danger-graphic) 72%, var(--yc-plane-sheet)); box-shadow: var(--yc-elevation-raised), var(--yc-elevation-gate-glow-low); }

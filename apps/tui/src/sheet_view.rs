@@ -768,7 +768,9 @@ fn minimap(board: &Board, unit: usize, focus: Option<&Key>, pinned: bool, width:
         rows = rows.drain(first..first + 4).collect();
     }
     if let Some(column) = board.columns.iter().find(|column| column.unit == unit) {
-        rows.push(Row::text("", TEXT));
+        if rows.len() == 1 {
+            rows.push(Row::text("", TEXT));
+        }
         let sheets = column
             .sheets
             .iter()

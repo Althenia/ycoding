@@ -1,8 +1,8 @@
 use std::{cell::Cell, time::Duration};
 
 use gpui::{
-    Animation, AnimationExt as _, AnyElement, Div, ElementId, IntoElement, Styled as _,
-    ease_out_quint, pulsating_between,
+    Animation, AnimationExt as _, AnyElement, Div, ElementId, IntoElement, ParentElement as _,
+    Styled as _, ease_out_quint, pulsating_between, px,
 };
 
 pub(crate) const QUICK: Duration = Duration::from_millis(140);
@@ -86,17 +86,50 @@ pub(crate) fn count() {
     RUNNING.set(RUNNING.get() + 1);
 }
 
-pub(crate) fn breathe(dot: Div, id: ElementId) -> AnyElement {
-    count();
-    dot.with_animation(
-        id,
-        Animation::new(Duration::from_millis(1760))
-            .repeat()
-            .with_max_fps(15.)
-            .with_easing(pulsating_between(0.45, 1.)),
-        |element, delta| element.opacity(delta),
+pub(super) fn running_dot(dot: Div, color: u32, phase: impl Fn() -> f32 + 'static) -> Div {
+    dot.relative().child(
+        gpui::canvas(
+            |_, _, _| (),
+            move |bounds, (), window, _| {
+                let delta = phase();
+                let radius = bounds.size.width / 2.;
+                let reach = px(5. * delta);
+                let opacity = pulsating_between(0.45, 1.)(delta);
+                window.paint_quad(gpui::quad(
+                    bounds.dilate(reach),
+                    radius + reach,
+                    gpui::transparent_black(),
+                    px(1.),
+                    super::shell::alpha(color, 0.65 * (1. - delta) * (delta * 6.).min(1.)),
+                    gpui::BorderStyle::Solid,
+                ));
+                window.paint_quad(gpui::quad(
+                    bounds,
+                    radius,
+                    super::shell::alpha(color, opacity),
+                    px(0.),
+                    gpui::transparent_black(),
+                    gpui::BorderStyle::Solid,
+                ));
+            },
+        )
+        .absolute()
+        .inset_0(),
     )
-    .into_any_element()
+}
+
+pub(crate) fn breathe(dot: Div, id: ElementId, running: Option<u32>) -> AnyElement {
+    count();
+    let period = Duration::from_millis(1760);
+    let frame = move |dot: Div, delta| match running {
+        Some(color) => running_dot(dot, color, move || delta),
+        None => dot.opacity(pulsating_between(0.45, 1.)(delta)),
+    };
+    if let Some(delta) = loop_delta(period) {
+        return frame(dot, delta).into_any_element();
+    }
+    dot.with_animation(id, Animation::new(period).repeat().with_max_fps(15.), frame)
+        .into_any_element()
 }
 
 pub(crate) fn enter(

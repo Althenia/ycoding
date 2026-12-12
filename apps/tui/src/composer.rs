@@ -2567,7 +2567,7 @@ mod tests {
             .iter()
             .position(|line| line.text.contains("▸ worker"))
             .unwrap();
-        assert_eq!(row_index, crate::atelier::bar_rows(40) + 1);
+        assert_eq!(row_index, crate::atelier::session_header_rows(&app, 40) + 1);
         assert!(rendered.lines[row_index - 1].text.trim().is_empty());
         assert!(rendered.lines[row_index + 1].text.trim().is_empty());
         let buffer = &crate::testing::draw(&rendered, true);

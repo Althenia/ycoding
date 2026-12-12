@@ -3702,8 +3702,9 @@ impl App {
         } else if let Some(point) = view::transcript_point(self, size, (row, col), false) {
             return self.transcript_down(size, (row, col), point, now);
         } else {
+            let top = crate::atelier::session_header_rows(self, size.1);
             (
-                3..3 + view::chat_rows(self, size),
+                top..top + view::chat_rows(self, size),
                 view::transcript_columns(self, size),
                 false,
             )
@@ -4430,13 +4431,18 @@ impl App {
                     return Action::None;
                 }
                 if matches!(self.modal, Modal::None) {
+                    let header = crate::atelier::session_header_rows(self, dimensions.1);
+                    let body = header
+                        ..dimensions
+                            .1
+                            .saturating_sub(crate::atelier::bar_rows(dimensions.1));
                     let rail = crate::rail::placement(self, dimensions.0).filter(|placement| {
                         col >= dimensions
                             .0
                             .saturating_sub(crate::rail::columns(*placement, dimensions.0))
-                            && (3..dimensions.1.saturating_sub(3)).contains(&row)
+                            && body.contains(&row)
                     });
-                    if rail.is_none() && row >= 3 + view::chat_rows(self, dimensions) {
+                    if rail.is_none() && row >= header + view::chat_rows(self, dimensions) {
                         return Action::None;
                     }
                     let multiplier = if self.settings.scroll_acceleration() {
@@ -4482,7 +4488,7 @@ impl App {
                     }
                     if let Some(placement) = rail {
                         let cols = crate::rail::columns(placement, dimensions.0);
-                        let rows = dimensions.1.saturating_sub(6);
+                        let rows = body.len();
                         let max =
                             crate::rail::render(self, cols, crate::rail::width(dimensions.0), rows)
                                 .max_scroll;
@@ -14383,7 +14389,8 @@ mod tests {
         let size = (120, 36);
         let columns = view::transcript_columns(&app, size);
         let frame = view::frame(&app, size);
-        let row = (3..3 + view::chat_rows(&app, size))
+        let top = crate::atelier::session_header_rows(&app, size.1);
+        let row = (top..top + view::chat_rows(&app, size))
             .find(|row| {
                 frame
                     .lines
@@ -14414,7 +14421,7 @@ mod tests {
             size,
         );
         let selected = app.selection_text(size);
-        let allowed = frame.lines[3..3 + view::chat_rows(&app, size)]
+        let allowed = frame.lines[top..top + view::chat_rows(&app, size)]
             .iter()
             .map(|line| line.text.as_str())
             .collect::<Vec<_>>()

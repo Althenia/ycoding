@@ -76,6 +76,13 @@
 @keyframes sheet-breathe { 50% { opacity:.6; transform:scale(.82); box-shadow:0 0 0 4px color-mix(in srgb, var(--yc-accent-graphic) 22%, transparent); } }
 :root[data-animations="off"] :is(.sheet-status__dot, .board-sheet__pulse, .canvas__wire-path, .canvas__wire-glow, .canvas__wire-halo, .canvas__wire-spark, .canvas__arrowhead path, .board-sheet[data-kind="gate"], .needs-you, .canvas__wire[data-leaving]) { animation:none !important; }
 
+@media (prefers-reduced-motion: no-preference) and (forced-colors: none) {
+  :root[data-motion="on"]:not([data-animations="off"]) :is(.canvas[data-visible] .board-sheet[data-working], .timeline-view[data-live] .swimlanes__card[data-state="running"]) .sheet-status[data-status="running"] > .sheet-status__dot:not([inert] *)::after {
+    content:"";
+    animation:status-echo var(--yc-dur-trace) var(--yc-ease-standard) infinite;
+  }
+}
+
 .timeline-view__empty { padding:var(--yc-space-6) var(--yc-gutter); color:var(--yc-ink-secondary); }
 
 .conversation-pane[data-session-view="timeline"] > .requests { inline-size:min(100% - 2 * var(--yc-gutter), 48rem); margin-inline:auto; }

@@ -1,6 +1,6 @@
 use crate::style::Color;
 use crate::{
-    atelier::bar_rows,
+    atelier::{bar_rows, session_header_rows},
     chrome,
     launch::VERSION,
     palette::Command,
@@ -2897,16 +2897,17 @@ pub(crate) fn rail_hit(
 ) -> Option<crate::rail::Target> {
     let placement = crate::rail::placement(app, size.0)?;
     let cols = crate::rail::columns(placement, size.0);
+    let header = session_header_rows(app, size.1);
     if !(size.0 - cols..size.0).contains(&col)
-        || !(bar_rows(size.1)..size.1.saturating_sub(bar_rows(size.1))).contains(&row)
+        || !(header..size.1.saturating_sub(bar_rows(size.1))).contains(&row)
     {
         return None;
     }
-    let rows = size.1.saturating_sub(2 * bar_rows(size.1));
+    let rows = size.1.saturating_sub(header + bar_rows(size.1));
     let rail = crate::rail::render(app, cols, crate::rail::width(size.0), rows);
     rail.targets
         .into_iter()
-        .find(|(target_row, _)| *target_row + bar_rows(size.1) == row)
+        .find(|(target_row, _)| *target_row + header == row)
         .map(|(_, target)| target)
 }
 
@@ -2968,7 +2969,7 @@ pub(crate) fn decision_dock_budget(
         crate::rail::placement(app, width).filter(|_| app.sheets.view == crate::sheet::View::Focus);
     let rail_cols = placement.map_or(0, |placement| crate::rail::columns(placement, width));
     let bottom = height - bar_rows(height) - docked_composer_rows(height);
-    let body = bottom - bar_rows(height);
+    let body = bottom - session_header_rows(app, height);
     let height =
         crate::review_dialog::MAX_ROWS.min((body * 2 / 3).max(body.saturating_sub(1).min(7)));
     Some(DecisionDock {
@@ -3022,6 +3023,7 @@ impl SessionGeometry {
                 },
             )
         };
+        let header_rows = session_header_rows(app, height);
         let footer_start = height.saturating_sub(bar_rows(height));
         let (mut picker, picker_caret) = if dock.is_some() {
             (Vec::new(), None)
@@ -3073,14 +3075,14 @@ impl SessionGeometry {
             Some(dock) if docked_composer_rows(height) == 0 => dock.top,
             _ => footer_start
                 .saturating_sub(body_rows + 4)
-                .max(bar_rows(height) + picker.len())
+                .max(header_rows + picker.len())
                 .min(footer_start.saturating_sub(1))
-                .max(bar_rows(height)),
+                .max(header_rows),
         };
         Self {
-            header_rows: bar_rows(height),
+            header_rows,
             sibling_rows: if (!answering || height >= 21)
-                && rule >= bar_rows(height) + picker.len() + 3
+                && rule >= header_rows + picker.len() + 3
                 && crate::composer::siblings(app, text_width).is_some()
             {
                 3
@@ -3294,7 +3296,7 @@ pub(crate) fn chrome_selection_plane(
     }
     let landing = app.id.is_none() && !app.has_local_submissions() && height >= 10;
     let (header, footer) = if landing || height >= 14 {
-        (bar_rows(height), bar_rows(height))
+        (session_header_rows(app, height), bar_rows(height))
     } else {
         (2, 1)
     };
@@ -3623,13 +3625,13 @@ impl BoardLayout {
         } else {
             draft_rows(height, draft.len())
         };
-        let bar = bar_rows(height);
+        let header = session_header_rows(app, height);
         let card = if deciding {
             docked_composer_rows(height)
         } else {
             crate::atelier::CARD_ROWS + rows
         };
-        let top = height.saturating_sub(bar + card).max(bar);
+        let top = height.saturating_sub(bar_rows(height) + card).max(header);
         let (panel, panel_cursor) = if deciding {
             let dialog = crate::review_dialog::layout(app, (width, height))
                 .dialog
@@ -3639,7 +3641,7 @@ impl BoardLayout {
                 dialog.cursor.map(|(x, y)| (x as u16, y as u16)),
             )
         } else if crate::composer::visible(app).is_some() {
-            let available = top - bar;
+            let available = top - header;
             let (mut lines, cursor) =
                 crate::composer::panel(app, width, available + 7, app.presentation_time());
             lines.truncate(available);
@@ -3661,7 +3663,7 @@ impl BoardLayout {
             top..top
         };
         Self {
-            region: bar..tray.start.saturating_sub(panel.len()),
+            region: header..tray.start.saturating_sub(panel.len()),
             panel,
             panel_cursor,
             tray,
@@ -5012,11 +5014,12 @@ mod tests {
                 "missing {text}"
             );
         }
+        let header = session_header_rows(&app, size.1);
         let rail = crate::rail::render(
             &app,
             cols,
             crate::rail::width(size.0),
-            size.1 - bar_rows(size.1) - bar_rows(size.1),
+            size.1 - header - bar_rows(size.1),
         );
         let mut output = Vec::new();
         output.extend(crate::ui::ansi(&frame));
@@ -5048,14 +5051,14 @@ mod tests {
             for col in 0..cols {
                 let actual = screen
                     .screen()
-                    .cell((bar_rows(size.1) + row) as u16, (main + col) as u16)
+                    .cell((header + row) as u16, (main + col) as u16)
                     .unwrap();
                 let wanted = expected.screen().cell(row as u16, col as u16).unwrap();
                 assert_eq!(
                     (actual.contents(), actual.bgcolor(), actual.fgcolor()),
                     (wanted.contents(), wanted.bgcolor(), wanted.fgcolor()),
                     "row {} col {col}",
-                    bar_rows(size.1) + row
+                    header + row
                 );
             }
         }
@@ -5085,27 +5088,23 @@ mod tests {
         app.todos = (0..10)
             .map(|i| json!({"content":format!("Review sample path {i}"),"status":"pending"}))
             .collect();
+        let header = session_header_rows(&app, size.1);
         let right = crate::rail::render(
             &app,
             cols,
             crate::rail::width(size.0),
-            size.1 - bar_rows(size.1) - bar_rows(size.1),
+            size.1 - header - bar_rows(size.1),
         );
         let verify = |frame: Frame| {
             for (offset, expected) in right.lines.iter().enumerate() {
-                let line = &frame.lines[bar_rows(size.1) + offset];
+                let line = &frame.lines[header + offset];
                 let cells = terminal::cells(line, size.0);
-                assert_eq!(
-                    cells[main].1,
-                    "│",
-                    "separator on row {}",
-                    bar_rows(size.1) + offset
-                );
+                assert_eq!(cells[main].1, "│", "separator on row {}", header + offset);
                 assert_eq!(
                     &cells[main..],
                     terminal::cells(expected, cols),
                     "right pane on row {}",
-                    bar_rows(size.1) + offset
+                    header + offset
                 );
             }
         };
@@ -5254,7 +5253,7 @@ mod tests {
             json!({"id":"tool","type":"assistant","content":[{"type":"tool","id":"t","name":"write","state":{"status":"completed","input":{}}}]}),
         ];
         let before = frame(&app, (110, 40));
-        app.transcript.clock = Some(10_080);
+        app.transcript.clock = Some(10_000 + crate::ink::STEP_MS);
         let after = frame(&app, (110, 40));
         assert_ne!(before, after);
         assert_eq!(app.transcript_layout.borrow().constructed, 4);

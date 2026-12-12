@@ -81,6 +81,12 @@
 .top-bar__activity[data-tone="danger"] .top-bar__activity-dot { background: var(--yc-danger-graphic); }
 :root[data-motion="on"]:not([data-animations="off"]) .top-bar__activity[data-tone="accent"] .top-bar__activity-dot { animation: top-bar-breathe var(--yc-dur-breathe) var(--yc-ease-standard) infinite; }
 @keyframes top-bar-breathe { 50% { opacity: 0.45; } }
+@media (min-width: 480px) and (prefers-reduced-motion: no-preference) and (forced-colors: none) {
+  :root[data-motion="on"]:not([data-animations="off"]) .app--selected:has(:is(.canvas[data-visible], .timeline-view[data-live], .transcript-navigation[data-live]):not([inert] *)) .top-bar__activity[data-tone="accent"] > .top-bar__activity-dot::after {
+    content: "";
+    animation: status-echo var(--yc-dur-trace) var(--yc-ease-standard) infinite;
+  }
+}
 
 .top-bar__mode { flex: none; min-block-size: var(--yc-control-h-dense); padding: 0; border: 0; border-radius: 0; background: transparent; color: var(--yc-success-ink); font: inherit; white-space: nowrap; }
 .top-bar__mode[data-execution="full_access"] { color: var(--yc-warning-ink); }

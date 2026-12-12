@@ -210,7 +210,7 @@ fn signal_tabs_keep_the_draft_and_track_keyboard_focus() {
         for (key, label) in [('1', "BOARD"), ('3', "TIMELINE"), ('2', "FOCUS")] {
             app.edit(Key::Char(key), size);
             let grid = crate::testing::grid(&view::frame(&app, size));
-            let y = 0;
+            let y = usize::from(size.1 >= 32);
             let row = &grid.rows()[y];
             let x = terminal::cell_width(&row[..row.find(label).unwrap()]);
             let tab = &grid.row(y)[x];
@@ -890,9 +890,9 @@ fn focus_uses_the_full_width_with_the_rail_on_demand() {
     let rows = crate::testing::grid(&view::frame(&app, size)).rows();
     let joined = rows.join("\n");
     assert!(rows.iter().all(|row| terminal::cell_width(row) <= size.0));
-    assert!(rows[0].starts_with(" YCoding   "), "{joined}");
+    assert!(rows[1].starts_with(" YCoding   "), "{joined}");
     assert!(
-        rows[0].trim_end().ends_with("SANDBOXED") && terminal::cell_width(rows[0].trim_end()) > 180,
+        rows[1].trim_end().ends_with("SANDBOXED") && terminal::cell_width(rows[1].trim_end()) > 180,
         "the top bar spans the terminal:\n{joined}"
     );
     let draft = rows
@@ -1337,10 +1337,8 @@ fn atelier_scenes_render_and_capture() {
                     rows.iter().all(|row| terminal::cell_width(row) <= size.0),
                     "a row overflows",
                 );
-                let bar = usize::from(!matches!(
-                    *kind,
-                    "board" | "focus" | "timeline" | "live" | "gates" | "models" | "sessions"
-                ));
+                let bar = 1;
+                check(rows[0].trim().is_empty(), "blank chrome above the wordmark");
                 check(
                     rows[bar].contains("SANDBOXED")
                         && rows[bar].starts_with(" YCoding   ")
@@ -1571,14 +1569,12 @@ fn pending_gates_wear_a_breathing_bar_and_a_soft_title_band_without_a_frame() {
     let record = crate::sheet_view::painted::take();
     let plain_later = render(&live, 4);
     let gate = plain[wire(&plain)].fg;
+    let origin = view::board_rows(&app, size).start as isize;
     let tops = record
         .sheets
         .iter()
         .filter_map(|(x, y, ..)| {
-            let at = (
-                u16::try_from(*x).ok()?,
-                u16::try_from(*y + crate::atelier::bar_rows(plain.height) as isize).ok()?,
-            );
+            let at = (u16::try_from(*x).ok()?, u16::try_from(*y + origin).ok()?);
             plain.cell(at).filter(|cell| cell.fg != gate)?;
             Some(at)
         })
@@ -1823,13 +1819,11 @@ fn box_wires_read_as_dashes_marching_toward_an_arrowhead_on_their_gate() {
         record.paths.iter().flatten().all(|(_, row)| *row >= 2),
         "the caption row is outside the wire plane"
     );
+    let origin = view::board_rows(&at_time(&boxed, 1_000), size).start as isize;
     let glyph = |grid: &crate::testing::Grid, cell: (usize, isize)| {
-        grid.cell((
-            cell.0 as u16,
-            (cell.1 + crate::atelier::bar_rows(grid.height) as isize) as u16,
-        ))
-        .map(|cell| cell.symbol().to_owned())
-        .unwrap_or_default()
+        grid.cell((cell.0 as u16, (cell.1 + origin) as u16))
+            .map(|cell| cell.symbol().to_owned())
+            .unwrap_or_default()
     };
     let mut checked = 0;
     for step in 0..3u64 {
@@ -3238,7 +3232,7 @@ fn timeline_lanes_fork_run_in_parallel_and_merge_back_for_the_studio() {
     for row in &rows {
         assert!(terminal::cell_width(row) <= 160);
     }
-    let ribbon = rows[crate::atelier::bar_rows(rows.len()) + 2].clone();
+    let ribbon = rows[crate::atelier::session_header_rows(&app, rows.len()) + 2].clone();
     assert!(
         ribbon.contains('━') && ribbon.contains('◆'),
         "ribbon with the waiting unit: {ribbon}"
@@ -3567,7 +3561,7 @@ fn focus_sets_each_prompt_as_an_unnumbered_pull_quote() {
         .position(|row| row.contains("▌ Clear the stale benchmark"))
         .expect("the prompt as a quote");
     assert!(
-        wide[quote].starts_with("   ▌"),
+        wide[quote].starts_with(" ╎ ▌"),
         "the live dashed spine starts below the USER node: {}",
         wide[quote]
     );
@@ -3651,18 +3645,24 @@ fn tall_session_chrome_pads_the_outer_edges() {
             let frame = view::frame(&app, (width, height));
             let pad = usize::from(height >= 32);
             assert_eq!(frame.lines.len(), height);
-            assert!(frame.lines[0].text.contains("BOARD"));
-            assert!(frame.lines[0].text.contains("FULL ACCESS"));
+            assert!(frame.lines[pad].text.contains("BOARD"));
+            assert!(frame.lines[pad].text.contains("FULL ACCESS"));
             let footer = &frame.lines[height - 1 - pad].text;
             assert!(footer.contains("Full Access"), "{footer}");
             assert!(footer.contains("commands"));
-            assert!(frame.lines[0].text.starts_with(" YCoding   "));
-            assert!(frame.lines[1].text.chars().all(|c| matches!(c, ' ' | '▔')));
+            assert!(frame.lines[pad].text.starts_with(" YCoding   "));
+            assert!(
+                frame.lines[pad + 1]
+                    .text
+                    .chars()
+                    .all(|c| matches!(c, ' ' | '▔'))
+            );
             if pad > 0 {
-                assert!(frame.lines[2].text.contains("Session:"));
+                assert!(frame.lines[0].text.trim().is_empty());
+                assert!(frame.lines[3].text.contains("Session:"));
                 assert!(frame.lines[height - 1].text.trim().is_empty());
             }
-            for y in [1, height - 2 - pad] {
+            for y in [pad + 1, height - 2 - pad] {
                 let expected = if pad > 0 {
                     crate::chrome::CHROME
                 } else {
@@ -3675,6 +3675,61 @@ fn tall_session_chrome_pads_the_outer_edges() {
                     );
                 }
             }
+        }
+    }
+}
+
+#[test]
+fn running_tab_signal_traverses_the_rule_without_moving_controls() {
+    use crate::atelier::{Intent, at, top_bar};
+    for size in [(80, 24), (200, 58)] {
+        let row = usize::from(size.1 >= 32);
+        let mut app = fixture();
+        for (view, label) in [
+            (View::Board, "BOARD"),
+            (View::Focus, "FOCUS"),
+            (View::Timeline, "TIMELINE"),
+        ] {
+            app.sheets.view = view;
+            app.transcript.running = true;
+            let draw = |app: &App, tick| {
+                let (lines, spots) = top_bar(app, size, tick, None);
+                let text = &lines[row].text;
+                let start = terminal::cell_width(&text[..text.find(label).unwrap()]);
+                assert_eq!(at(&spots, row, start), Some(&Intent::View(view)));
+                assert!(at(&spots, row + 1, start).is_none());
+                if row == 1 {
+                    assert!(lines[0].mark.is_none() && lines[1].mark.is_some());
+                    assert!(matches!(at(&spots, 3, 12), Some(Intent::Run(_))));
+                }
+                let cells = terminal::cells(&lines[row + 1], size.0);
+                let edge = &cells[start..start + label.len()];
+                assert_eq!(lines[row + 1].text.trim(), "▔".repeat(label.len()));
+                edge.iter()
+                    .map(|(style, _)| style.foreground_color)
+                    .collect::<Vec<_>>()
+            };
+            let still = vec![Some(crate::chrome::ACTIVE); label.len()];
+            for tick in 0..label.len() {
+                let mut expected = still.clone();
+                expected[tick] = Some(crate::chrome::TEXT);
+                if tick > 0 {
+                    expected[tick - 1] = Some(crate::chrome::INFO);
+                }
+                assert_eq!(draw(&app, tick), expected);
+            }
+            app.transcript.running = false;
+            assert_eq!(draw(&app, 1), still);
+            app.transcript.running = true;
+            app.transcript.still = true;
+            assert_eq!(draw(&app, 1), still);
+            app.transcript.still = false;
+            app.online = false;
+            assert_eq!(draw(&app, 1), still);
+            app.online = true;
+            app.settings.update(&["animations"], json!(false)).unwrap();
+            assert_eq!(draw(&app, 1), still);
+            app.settings.update(&["animations"], json!(true)).unwrap();
         }
     }
 }
@@ -3919,7 +3974,7 @@ fn the_top_bar_is_one_row_over_a_desk_row_at_every_width_and_view() {
         }
         for (name, app) in &screens {
             let rows = crate::testing::grid(&view::frame(app, size)).rows();
-            let header = usize::from(*name == "landing");
+            let header = 1;
             assert!(
                 rows[header].starts_with(" Y"),
                 "{name} {width}: {}",
@@ -4638,17 +4693,17 @@ fn signal_structure_board_stays_aligned_through_resize() {
                 continue;
             }
             assert!(
-                rows[2].contains("Session:") && rows[2].contains(&format!("{}×{}", size.0, size.1)),
+                rows[3].contains("Session:") && rows[3].contains(&format!("{}×{}", size.0, size.1)),
                 "{}",
-                rows[2]
+                rows[3]
             );
             let cols = ["01 PROMPT", "02 AGENTS", "03 ARTIFACTS", "04 GATE"]
-                .map(|name| terminal::cell_width(rows[4].split_once(name).expect(name).0));
+                .map(|name| terminal::cell_width(rows[5].split_once(name).expect(name).0));
             assert_eq!(cols[1] - cols[0], cols[2] - cols[1]);
             assert_eq!(cols[2] - cols[1], cols[3] - cols[2]);
-            assert!(rows[4].contains("1 pending"));
-            assert!(rows[4].contains("1 run"));
-            assert!(rows[5..9].iter().any(|row| row.contains("APPROVAL GATE")));
+            assert!(rows[5].contains("1 pending"));
+            assert!(rows[5].contains("1 run"));
+            assert!(rows[6..10].iter().any(|row| row.contains("APPROVAL GATE")));
         }
     }
 }
@@ -4800,9 +4855,9 @@ fn signal_event_evidence_belongs_to_the_cursor() {
     app.sheets.focus = Some(crate::sheet::Key::Prompt("u2".into()));
     let rows = the_timeline_text(&app, size);
     assert!(
-        rows[4].contains("03 DIFF") && rows[4].contains("2 files"),
+        rows[5].contains("03 DIFF") && rows[5].contains("2 files"),
         "{}",
-        rows[4]
+        rows[5]
     );
 }
 

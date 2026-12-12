@@ -196,6 +196,11 @@ pub(crate) fn bar_rows(height: usize) -> usize {
     2 + usize::from(height >= 32)
 }
 
+pub(crate) fn session_header_rows(app: &App, height: usize) -> usize {
+    let rows = bar_rows(height);
+    rows + usize::from(app.id.is_some() && rows == 3)
+}
+
 fn inner_padding(height: usize) -> Color {
     if bar_rows(height) == 3 {
         CHROME
@@ -214,7 +219,7 @@ pub(crate) fn top_bar(
     let switcher = Some(Intent::Run(Command::Sessions));
     let session = app.id.is_some();
     let tabbed = session && page.is_none();
-    let strip = tabbed && bar_rows(height) == 3;
+    let strip = page.is_none() && session_header_rows(app, height) > bar_rows(height);
     let mut tabs: Vec<Seg> = Vec::new();
     let mut active: Option<Range<usize>> = None;
     if tabbed {
@@ -391,7 +396,7 @@ pub(crate) fn top_bar(
     ));
     spans.extend(right);
     let mut spots = Vec::new();
-    let pad = if strip { 0 } else { bar_rows(height) - 2 };
+    let pad = bar_rows(height) - 2;
     let cells = lay(spans, 0, pad, &mut spots);
     let background = inner_padding(height);
     let mut rule = Vec::new();
@@ -400,12 +405,19 @@ pub(crate) fn top_bar(
             style(TEXT, background, false),
             " ".repeat(start + cols.start),
         ));
-        rule.push((
-            style(chrome::ACTIVE, background, false),
-            "▔".repeat(cols.len()),
-        ));
+        let running =
+            status.spinner.is_some() && app.settings.animations() && !app.transcript.still;
+        let head = tick % (cols.len() + 2);
+        for offset in 0..cols.len() {
+            let ink = match (running, head.checked_sub(offset)) {
+                (true, Some(0)) => TEXT,
+                (true, Some(1)) => INFO,
+                _ => chrome::ACTIVE,
+            };
+            rule.push((style(ink, background, false), "▔".into()));
+        }
     }
-    let mut lines = Vec::with_capacity(bar_rows(height));
+    let mut lines = Vec::with_capacity(bar_rows(height) + usize::from(strip));
     if pad > 0 {
         lines.push(chrome::line(Vec::new(), width, CHROME));
     }
@@ -439,7 +451,11 @@ pub(crate) fn top_bar(
             ));
             context.push(seg(dimensions, style(LABEL, bg, false), None));
         }
-        lines.push(chrome::line(lay(context, 0, 2, &mut spots), width, bg));
+        lines.push(chrome::line(
+            lay(context, 0, lines.len(), &mut spots),
+            width,
+            bg,
+        ));
     }
     (lines, spots)
 }

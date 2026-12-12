@@ -71,7 +71,7 @@ describe("Atelier motion runs only where something is active (R14)", () => {
     expect(looping.length).toBeGreaterThan(0)
     for (const rule of looping) {
       expect(rule.header).toMatch(/sheet-status|board-sheet__pulse|canvas__wire|canvas__arrowhead|needs-you|board-sheet\[data-(?:kind="gate"|working)\]|top-bar__activity-dot|running-sessions__item\[data-running\]/)
-      expect(rule.declarations.animation).toMatch(/var\(--yc-dur-(breathe|flow)\)/)
+      expect(rule.declarations.animation).toMatch(rule.declarations.animation?.startsWith("status-echo ") ? /var\(--yc-dur-trace\)/ : /var\(--yc-dur-(breathe|flow)\)/)
     }
     const timeline = (await ui("timeline.css")).rules
     const timelineLoops = timeline.filter((rule) => (rule.declarations.animation ?? "").includes("infinite"))
@@ -87,6 +87,37 @@ describe("Atelier motion runs only where something is active (R14)", () => {
     expect(off?.header).toContain(".sheet-status__dot")
     const timelineOff = timeline.find((rule) => rule.header.includes('[data-animations="off"]'))
     for (const part of [".swimlanes__tip", ".swimlanes__glow", ".swimlanes__gate", ".swimlanes__card"]) expect(timelineOff?.header).toContain(part)
+  })
+
+  test("running status echoes expand and fade only on visible work without changing compact geometry", async () => {
+    const remote = await readStylesheet("remote.css")
+    const board = await ui("board.css")
+    const bar = await ui("top-bar.css")
+    const frames = remote.rules.filter((rule) => rule.conditions.includes("@keyframes status-echo"))
+    expect(frames.map((rule) => rule.declarations)).toEqual([
+      { "border-color": "color-mix(in srgb, var(--yc-accent-graphic) 80%, transparent)", transform: "scale(1)" },
+      { "border-color": "transparent", transform: "scale(2.6)" },
+    ])
+    for (const dot of [".sheet-status__dot", ".top-bar__activity-dot"]) {
+      expect(base(remote.rules, dot).position).toBe("relative")
+      const ring = base(remote.rules, `${dot}::after`)
+      expect(ring).toEqual({ position: "absolute", inset: "0", border: "var(--yc-border-width) solid var(--yc-accent-graphic)", "border-radius": "inherit", "pointer-events": "none" })
+    }
+    const echoes = [...board.rules, ...bar.rules].filter((rule) => rule.declarations.animation?.startsWith("status-echo"))
+    expect(echoes).toHaveLength(2)
+    for (const echo of echoes) {
+      expect(echo.declarations).toEqual({ content: '""', animation: "status-echo var(--yc-dur-trace) var(--yc-ease-standard) infinite" })
+      expect(echo.conditions.join(" ")).toContain("(prefers-reduced-motion: no-preference) and (forced-colors: none)")
+      expect(echo.header).toStartWith(':root[data-motion="on"]:not([data-animations="off"])')
+      expect(echo.header).toContain(":not([inert] *)")
+    }
+    expect(echoes[0]?.header).toContain('.canvas[data-visible] .board-sheet[data-working]')
+    expect(echoes[0]?.header).toContain('.timeline-view[data-live] .swimlanes__card[data-state="running"]')
+    expect(echoes[0]?.header).toContain('.sheet-status[data-status="running"] > .sheet-status__dot')
+    expect(echoes[1]?.header).toContain('.app--selected:has(')
+    expect(echoes[1]?.header).toContain('.canvas[data-visible], .timeline-view[data-live], .transcript-navigation[data-live]')
+    expect(echoes[1]?.header).toEndWith('.top-bar__activity[data-tone="accent"] > .top-bar__activity-dot::after')
+    expect(echoes[1]?.conditions.join(" ")).toContain("(min-width: 480px)")
   })
 
   test("entry animation is gated on a freshly mounted view, scales travel by the motion token and holds no loop", async () => {
