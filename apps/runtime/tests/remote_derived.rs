@@ -2628,3 +2628,50 @@ async fn dots_computer_operations_are_served_to_relay_callers_and_reach_the_serv
     harness.close().await;
     fixture.close().await;
 }
+
+#[compio::test]
+async fn family_shell_list_resolves_independent_locations_concurrently() {
+    use std::{
+        sync::{Condvar, Mutex},
+        time::Duration,
+    };
+    let fixture = Fixture::new().await;
+    let mut environment = fixture.environment(true);
+    let core = Arc::get_mut(&mut environment)
+        .unwrap()
+        .services
+        .core
+        .as_mut()
+        .unwrap();
+    let resolve = core.platform.take().unwrap();
+    let gate = Arc::new((Mutex::new(BTreeSet::new()), Condvar::new()));
+    let paired = Arc::new(AtomicBool::new(true));
+    let observed = paired.clone();
+    core.platform = Some(Arc::new(move |location| {
+        let (seen, ready) = &*gate;
+        let mut ids = seen.lock().unwrap();
+        ids.insert(location.directory.as_lossless().clone());
+        ready.notify_all();
+        let (ids, _) = ready
+            .wait_timeout_while(ids, Duration::from_secs(2), |ids| ids.len() < 2)
+            .unwrap();
+        observed.fetch_and(ids.len() == 2, Ordering::SeqCst);
+        drop(ids);
+        resolve(location)
+    }));
+    let mut harness = Harness::new(environment).await;
+    let list: v5::SessionTeamShellListResult = harness
+        .ask(
+            NAMES[14],
+            session_scope(&fixture.root),
+            v5::SessionTeamShellListRequest {},
+        )
+        .await;
+    harness.close().await;
+    fixture.close().await;
+    assert!(list.data.items.is_empty());
+    assert!(
+        paired.load(Ordering::SeqCst),
+        "one Location held up resolution of its sibling"
+    );
+}

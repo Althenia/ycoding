@@ -50,11 +50,16 @@ pub(super) fn validate_sources(sources: &[Source]) -> Result<(), Error> {
     Ok(())
 }
 
+pub(super) struct Inbox {
+    pub(super) receiver: mpsc::Receiver<Command>,
+    pub(super) shutdown: super::Shutdown,
+}
+
 pub(super) fn run(
     store: crate::Client,
     root: PathBuf,
     sources: &'static [Source],
-    receiver: mpsc::Receiver<Command>,
+    inbox: Inbox,
     wake_pending: std::sync::Arc<AtomicBool>,
     storage_exhausted: std::sync::Arc<AtomicBool>,
     mut options: Options,
@@ -79,7 +84,18 @@ pub(super) fn run(
         let _ = worker.ensure_root();
     }
     let mut operations_worker = options.start_operations(&worker, watchdog.as_ref());
-    while let Ok(command) = receiver.recv() {
+    while let Ok(command) = inbox.receiver.recv() {
+        {
+            let mut dispatch = inbox
+                .shutdown
+                .0
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            if dispatch.sender.is_none() {
+                break;
+            }
+            dispatch.active = Some(command.cancellation.clone());
+        }
         let cancellation = &command.cancellation;
         let deadline = command.deadline;
         match command.request {
@@ -125,6 +141,13 @@ pub(super) fn run(
                 let _ = reply.send(result);
             }
         }
+        inbox
+            .shutdown
+            .0
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .active
+            .take();
         if operations_worker.is_none() {
             operations_worker = options.start_operations(&worker, watchdog.as_ref());
         }
@@ -684,7 +707,8 @@ impl Worker {
             super::INTENT_LIMIT + 1,
         )?;
         if !complete_boundary(&captured, &intents)?
-            || (checkpoint.order < captured.order && intents.is_empty())
+            || (checkpoint.order < captured.order
+                && !intents.iter().any(|intent| intent.order == captured.order))
         {
             return Ok(None);
         }
@@ -943,7 +967,7 @@ impl Worker {
                 return Err(Error::Invalid);
             }
             if native.order < current.order {
-                if intents.is_empty() {
+                if !intents.iter().any(|intent| intent.order == current.order) {
                     return Err(Error::Invalid);
                 }
                 cancellation.enter(Phase::ActivationApply, None, deadline)?;

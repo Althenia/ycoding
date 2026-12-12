@@ -29,7 +29,7 @@ pub async fn read(
     let input = usage_dashboard::Input::decode(&json(input)?)
         .map_err(|_| Failure::Invalid("Invalid Usage dashboard input".into()))?;
     let refresh = input.refresh.unwrap_or(false);
-    let mut data = ycoding_core::exec::spawn_blocking(move || {
+    let mut data = ycoding_core::exec::spawn_read_blocking(move || {
         service.read(usage_dashboard::Quota::Preparing, &input)
     })
     .await
@@ -42,7 +42,11 @@ pub async fn read(
             ready.quota = quota;
         }
     }
-    Ok(v5::UsageDashboardResult { data: wire(&data)? })
+    ycoding_core::exec::spawn_read_blocking(move || {
+        Ok(v5::UsageDashboardResult { data: wire(&data)? })
+    })
+    .await
+    .map_err(|_| unavailable())?
 }
 
 fn accounting_matches(revision: &LosslessString, selected: Option<&LosslessString>) -> bool {

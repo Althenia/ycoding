@@ -58,6 +58,21 @@ fn fact(id: &str, time: i64) -> UsageAnalyticsRequest {
     }
 }
 
+fn legacy_fact_bytes(row: &UsageAnalyticsRequest) -> Vec<u8> {
+    let legacy = UsageAnalyticsRequest {
+        usage_reported: None,
+        outcome: None,
+        ..row.clone()
+    };
+    let mut bytes = common::unwrap_framed(&UsageAnalyticsRequestTable::encode(&legacy).unwrap());
+    assert_eq!(bytes[0], 3);
+    assert_eq!(bytes.pop(), Some(0));
+    assert_eq!(bytes.pop(), Some(0));
+    bytes[0] = 1;
+    assert_eq!(UsageAnalyticsRequestTable::decode(&bytes).unwrap(), legacy);
+    bytes
+}
+
 struct Fixture {
     engine: Option<Engine>,
     store: Option<Store>,
@@ -462,6 +477,66 @@ fn native_cell_values_survive_public_number_overflow_and_return_after_removal() 
 }
 
 #[test]
+fn unrepresentable_usage_bucket_rolls_back_without_fencing_other_views() {
+    use std::ops::Bound;
+    use ycoding_store::{usage_cells, workspace_view};
+
+    let store = Store::disposable(
+        Options::core(),
+        native::catalog(DatabaseKind::Core),
+        Metadata::new([53; 16], 1),
+    )
+    .unwrap();
+    store
+        .submit(|tx| {
+            UsageAnalyticsRequestTable::insert(tx, &fact("valid", 1))?;
+            let mut poison = fact("poison", 2);
+            poison.time_created = i64::MIN;
+            UsageAnalyticsRequestTable::insert(tx, &poison)
+        })
+        .unwrap()
+        .wait()
+        .unwrap();
+    let failed = usage_cells::consume(&store);
+    assert!(
+        !store.is_fenced(),
+        "derived bucket overflow fenced the canonical writer"
+    );
+    assert!(failed.is_err());
+    let snapshot = store.snapshot().unwrap();
+    assert_eq!(usage_cells::position(&snapshot).unwrap().cursor, 0);
+    assert!(
+        snapshot
+            .scan::<usage_cells::CellTable>(Bound::Unbounded, Bound::Unbounded, 1)
+            .unwrap()
+            .is_empty()
+    );
+    drop(snapshot);
+    assert_eq!(workspace_view::consume(&store).unwrap().position.cursor, 2);
+    store
+        .submit(|tx| UsageAnalyticsRequestTable::put(tx, &fact("poison", 2)))
+        .unwrap()
+        .wait()
+        .unwrap();
+    let caught_up = usage_cells::consume(&store).unwrap();
+    assert_eq!(caught_up.position.cursor, 3);
+    assert_eq!(caught_up.position.behind(), 0);
+    let cells = store
+        .snapshot()
+        .unwrap()
+        .scan::<usage_cells::CellTable>(Bound::Unbounded, Bound::Unbounded, 10)
+        .unwrap();
+    assert_eq!(cells.len(), 4);
+    assert_eq!(cells.iter().filter(|cell| cell.span == 1).count(), 2);
+    assert!(
+        cells
+            .iter()
+            .all(|cell| cell.counts[0] == if cell.span == 1 { 1 } else { 2 })
+    );
+    store.shutdown().unwrap();
+}
+
+#[test]
 fn counter_overflow_fails_the_consumer_batch_and_keeps_cells_and_cursor() {
     let fixture = Fixture::new();
     let mut first = fact("fact_large", 100);
@@ -771,10 +846,7 @@ fn legacy_backfill_is_bounded_resumable_and_handles_writes_behind_its_cursor() {
         for index in 0..10_001 {
             let row = fact(&format!("fact-{index:05}"), index);
             let primary = UsageAnalyticsRequestTable::primary_key(&row);
-            let mut bytes =
-                common::unwrap_framed(&UsageAnalyticsRequestTable::encode(&row).unwrap());
-            assert_eq!(bytes.pop(), Some(0));
-            bytes[0] = 1;
+            let bytes = legacy_fact_bytes(&row);
             write
                 .open_table(TableDefinition::<&[u8], &[u8]>::new(
                     UsageAnalyticsRequestTable::NAME,
@@ -916,10 +988,7 @@ fn seed_legacy_backend_facts(fixture: &mut Fixture, identity: u8, count: i64) ->
         for index in 0..count {
             let row = fact(&format!("fact-{index:05}"), index);
             let primary = UsageAnalyticsRequestTable::primary_key(&row);
-            let mut bytes =
-                common::unwrap_framed(&UsageAnalyticsRequestTable::encode(&row).unwrap());
-            assert_eq!(bytes.pop(), Some(0));
-            bytes[0] = 1;
+            let bytes = legacy_fact_bytes(&row);
             write
                 .open_table(TableDefinition::<&[u8], &[u8]>::new(
                     UsageAnalyticsRequestTable::NAME,

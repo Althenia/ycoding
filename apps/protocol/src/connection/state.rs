@@ -185,6 +185,9 @@ pub struct Connection {
     requests: BTreeMap<String, Pending>,
     incoming: BTreeMap<String, Pending>,
     next_request: u64,
+    pending_cancels: usize,
+    deferred_cancels: VecDeque<String>,
+    read_streak: u8,
     subscriptions: BTreeMap<String, Subscription>,
     awaiting_subscription: BTreeMap<String, Pending>,
     abandoned: VecDeque<Abandoned>,
@@ -313,6 +316,13 @@ enum SubscriptionRegistration {
     Ending,
 }
 
+pub fn mutation_lane(scope: &v5::Scope) -> Option<&str> {
+    match &scope.target {
+        Some(v5::scope::Target::Session(id)) => Some(id),
+        _ => None,
+    }
+}
+
 impl Connection {
     pub fn is_closed(&self) -> bool {
         self.phase == Phase::Closed
@@ -330,7 +340,12 @@ impl Connection {
             Some(v5::result::Outcome::AssetMetadata(metadata)) => metadata.metadata.payload.len(),
             None => 0,
         };
+        self.can_fit_normal(payload, bytes)
+    }
+
+    pub fn can_fit_normal(&self, payload: usize, bytes: u64) -> bool {
         bytes > 0
+            && bytes <= self.reservation.borrow().limit()
             && bytes <= self.frame_cap(self.config.local_role)
             && bytes <= self.send[0].available() + self.send[0].outstanding_bytes()
             && bytes <= self.config.budgets.normal_queue_bytes
@@ -689,7 +704,7 @@ impl Connection {
         self.time(now_ms)?;
         let descriptor = self.descriptor(operation_id)?;
         self.request_contract(descriptor, &scope, &payload, self.config.local_role)?;
-        if self.requests.len() + self.awaiting_subscription.len()
+        if self.requests.len() + self.awaiting_subscription.len() + self.pending_cancels
             >= limits::PENDING_REQUESTS as usize
         {
             return Err(ProtocolError::Limit);
@@ -736,6 +751,7 @@ impl Connection {
             self.enqueue_control(v5::control::Kind::Cancel(v5::Cancel {
                 target: Some(v5::cancel::Target::RequestId(request_id.into())),
             }))?;
+            self.pending_cancels += 1;
         }
         if let Some(pending) = self.requests.remove(request_id) {
             self.release(pending.asset_charge)?;
@@ -1227,16 +1243,12 @@ impl Connection {
                 self.release(transfer.start.byte_count + transfer.asset_charge)?;
             }
             self.requests.remove(&request_id);
-            let mut decisions = if self.tiny_room(TINY_DATA_HEADROOM, limits::TINY_FRAME_BYTES) {
-                match self.enqueue_control(v5::control::Kind::Cancel(v5::Cancel {
-                    target: Some(v5::cancel::Target::TransferId(transfer_id.into())),
-                })) {
-                    Ok(()) => Vec::new(),
-                    Err(error) => self.close(error),
-                }
-            } else {
-                Vec::new()
-            };
+            self.pending_cancels += 1;
+            self.deferred_cancels.push_back(transfer_id.to_owned());
+            let mut decisions = Vec::new();
+            if let Err(error) = self.flush_transfer_cancels() {
+                decisions.extend(self.close(error));
+            }
             decisions.push(Decision::Settled {
                 request_id,
                 outcome: Outcome::Unknown,
@@ -1517,6 +1529,9 @@ impl Connection {
             requests: BTreeMap::new(),
             incoming: BTreeMap::new(),
             next_request: 1,
+            pending_cancels: 0,
+            deferred_cancels: VecDeque::new(),
+            read_streak: 0,
             subscriptions: BTreeMap::new(),
             awaiting_subscription: BTreeMap::new(),
             abandoned: VecDeque::new(),
@@ -1799,6 +1814,9 @@ impl Connection {
         if matches!(self.phase, Phase::Established | Phase::Confirm)
             && self.tiny_room(TINY_DATA_HEADROOM, limits::TINY_FRAME_BYTES)
         {
+            if !self.deferred_cancels.is_empty() {
+                include(self.now);
+            }
             let (deferred, paced) = self.credit_deferred();
             let mut consider_credit = |receive: &ReceiveLedger, threshold: u64| {
                 if receive.pending_bytes > 0 {
@@ -1848,6 +1866,21 @@ impl Connection {
         }
     }
 
+    fn flush_transfer_cancels(&mut self) -> Result<(), ProtocolError> {
+        while !self.deferred_cancels.is_empty()
+            && self.tiny_room(TINY_DATA_HEADROOM, limits::TINY_FRAME_BYTES)
+        {
+            let id = self
+                .deferred_cancels
+                .pop_front()
+                .ok_or(ProtocolError::Unknown)?;
+            self.enqueue_control(v5::control::Kind::Cancel(v5::Cancel {
+                target: Some(v5::cancel::Target::TransferId(id)),
+            }))?;
+        }
+        Ok(())
+    }
+
     fn advance_inner(&mut self) -> Result<Vec<Decision>, ProtocolError> {
         if !matches!(self.phase, Phase::Established | Phase::Confirm) {
             return Ok(Vec::new());
@@ -1863,6 +1896,7 @@ impl Connection {
             self.enqueue_control(v5::control::Kind::Pong(v5::Pong { id }))?;
             self.pending_pong = None;
         }
+        self.flush_transfer_cancels()?;
         for index in 0..3 {
             let threshold = self.credit_threshold(index, false);
             let receive = &self.receive[index];
@@ -2018,6 +2052,26 @@ impl Connection {
                     .bytes
                     .retain(|ordinal, _| *ordinal > credit.consumed_through);
             }
+        }
+        let operation = match &frame.body {
+            Some(v5::frame::Body::Request(request)) => Some(request.operation_id),
+            Some(v5::frame::Body::Result(result)) => Some(result.operation_id),
+            Some(v5::frame::Body::Control(v5::Control {
+                kind: Some(v5::control::Kind::Cancel(_)),
+            })) => {
+                self.pending_cancels -= 1;
+                None
+            }
+            _ => None,
+        };
+        if let Some(operation) = operation
+            && let Ok(descriptor) = self.descriptor(operation)
+        {
+            self.read_streak = if descriptor.mutation == v5::MutationClass::Read as i32 {
+                self.read_streak.saturating_add(1)
+            } else {
+                0
+            };
         }
         if let Some(v5::frame::Body::Request(request)) = &frame.body
             && let Some(pending) = self.requests.get_mut(&request.request_id)
@@ -2649,6 +2703,52 @@ impl Connection {
         Ok(freed)
     }
 
+    pub fn consume_dynamic_events(
+        &mut self,
+        track_id: &str,
+        through: u64,
+        bytes: u64,
+        now: u64,
+    ) -> Result<(), ProtocolError> {
+        self.time(now)?;
+        if !self.config.tracks || track_id.is_empty() || through == 0 || bytes == 0 {
+            return Err(ProtocolError::Malformed);
+        }
+        let ledger = self
+            .track_receive
+            .entry(track_id.to_owned())
+            .or_default()
+            .ledgers[1]
+            .get_or_insert_with(ReceiveLedger::default);
+        if ledger.last == 0 && through > ledger.consumed {
+            ledger.consumed = through;
+            ledger.pending_bytes = ledger.pending_bytes.saturating_add(bytes);
+            ledger.pending_since.get_or_insert(now);
+        }
+        Ok(())
+    }
+
+    pub fn retire_dynamic_events(&mut self, track_id: &str) -> Result<(), ProtocolError> {
+        if !self.track_receive.get(track_id).is_some_and(|track| {
+            track.ledgers[1]
+                .as_ref()
+                .is_some_and(|ledger| ledger.last == 0)
+        }) {
+            return Ok(());
+        }
+        self.track_receive.remove(track_id);
+        let mut released = 0;
+        self.queues[3].retain(|queued| {
+            if matches!(&queued.frame.body, Some(v5::frame::Body::Control(v5::Control { kind: Some(v5::control::Kind::Credit(credit)) })) if credit.track_id.as_deref() == Some(track_id) && credit.ledger == v5::LedgerClass::Event as i32) {
+                released += queued.bytes;
+                return false;
+            }
+            true
+        });
+        self.queued_bytes[3] -= released;
+        self.release(released)
+    }
+
     pub fn consume_track(
         &mut self,
         track_id: &str,
@@ -2706,6 +2806,31 @@ impl Connection {
                     ticket,
                     consumed: false,
                 });
+            }
+        }
+        if let Some(id) = track_id.strip_prefix("bulk/") {
+            if let Some(transfer) = self.outgoing_transfers.remove(id) {
+                self.incoming.remove(&transfer.start.request_id);
+            }
+            if self
+                .transfers
+                .get(id)
+                .is_some_and(|transfer| !transfer.complete)
+                && let Some(transfer) = self.transfers.remove(id)
+            {
+                if self.config.local_role != v5::PeerRole::Relay {
+                    released += transfer.start.byte_count + transfer.asset_charge;
+                }
+                let request_id = transfer.start.request_id;
+                if let Some(request) = self.requests.remove(&request_id) {
+                    released += request.asset_charge;
+                    self.pending_cancels += 1;
+                    self.deferred_cancels.push_back(id.to_owned());
+                    decisions.push(Decision::Settled {
+                        request_id,
+                        outcome: Outcome::Unknown,
+                    });
+                }
             }
         }
         if let Some(track) = self.track_send.remove(track_id) {
@@ -2842,6 +2967,14 @@ impl Connection {
             .bytes
             .get(&ordinal)
             .is_some_and(|record| !record.consumed)
+    }
+
+    pub fn event_delivery_limits(&self) -> (u64, u64, u64) {
+        (
+            self.class_window_cap(1),
+            self.track_window_cap(1),
+            self.config.budgets.delivery_timeout_ms,
+        )
     }
 
     fn class_window_cap(&self, class: usize) -> u64 {
@@ -3643,6 +3776,13 @@ impl Connection {
             _ => None,
         };
         self.queue_order = order;
+        if !self.config.tracks && self.queued_bytes[class] == 0 {
+            match class {
+                1 => self.event_rotation = None,
+                2 => self.bulk_rotation = None,
+                _ => {}
+            }
+        }
         self.queued_bytes[class] += bytes;
         self.queues[class].push_back(Queued {
             frame,
@@ -3662,22 +3802,29 @@ impl Connection {
         if self.eligible(3, 0) {
             return Some((3, 0));
         }
-        if let Some(first) = (0..self.queues[0].len()).find(|&position| self.eligible(0, position))
-            && self.queued_mutation(first) == Some(v5::MutationClass::Mutation as i32)
-            && let Some(read) = (first + 1..self.queues[0].len()).find(|&position| {
-                self.queued_mutation(position) == Some(v5::MutationClass::Read as i32)
-                    && self.eligible(0, position)
-            })
-        {
-            return Some((0, read));
+        let mut first = None;
+        for (position, item) in self.queues[0].iter().enumerate() {
+            if item.priority != 0 || !self.eligible(0, position) {
+                continue;
+            }
+            let Some(mutation) = self.queued_mutation(position) else {
+                return Some((0, first.unwrap_or(position)));
+            };
+            if mutation == v5::MutationClass::Mutation as i32
+                && matches!(&item.frame.body, Some(v5::frame::Body::Request(request)) if mutation_lane(&request.scope).is_none())
+            {
+                return Some((0, first.unwrap_or(position)));
+            }
+            if (mutation == v5::MutationClass::Read as i32) == (self.read_streak < 4) {
+                return Some((0, position));
+            }
+            first.get_or_insert(position);
+        }
+        if let Some(first) = first {
+            return Some((0, first));
         }
         if self.config.tracks {
             return self.select_tracks();
-        }
-        if let Some(position) =
-            (0..self.queues[0].len()).find(|position| self.eligible(0, *position))
-        {
-            return Some((0, position));
         }
         let event = self.rotated(1, self.event_rotation.as_deref());
         let bulk = self.rotated(2, self.bulk_rotation.as_deref());
@@ -3702,14 +3849,6 @@ impl Connection {
     }
 
     fn select_tracks(&self) -> Option<(usize, usize)> {
-        if self.eligible(3, 0) {
-            return Some((3, 0));
-        }
-        if let Some(position) = (0..self.queues[0].len())
-            .find(|position| self.queues[0][*position].priority == 0 && self.eligible(0, *position))
-        {
-            return Some((0, position));
-        }
         for priority in 1u8..=3u8 {
             let classes: &[usize] = if priority == 3 { &[0, 2] } else { &[1] };
             let mut heads: BTreeMap<&str, (u64, usize, usize)> = BTreeMap::new();
@@ -3811,6 +3950,14 @@ impl Connection {
                 return false;
             }
             match &queued.frame.body {
+                Some(v5::frame::Body::Request(request)) if self.queued_mutation(position) == Some(v5::MutationClass::Mutation as i32) => {
+                    let lane = mutation_lane(&request.scope);
+                    !self.queues[0].iter().enumerate().any(|(index, earlier)| {
+                        earlier.order < queued.order
+                            && matches!(&earlier.frame.body, Some(v5::frame::Body::Request(other)) if mutation_lane(&other.scope) == lane)
+                            && self.queued_mutation(index) == Some(v5::MutationClass::Mutation as i32)
+                    })
+                }
                 Some(v5::frame::Body::StreamEnd(end)) => {
                     self.stream_end_ready(&end.subscription_id, queued.order)
                 }
@@ -3873,20 +4020,26 @@ impl Connection {
     }
 
     fn rotated(&self, class: usize, previous: Option<&str>) -> Option<usize> {
-        let mut seen = BTreeSet::new();
-        let eligible = (0..self.queues[class].len())
-            .filter(|position| {
-                let Some(owner) = self.owner(class, *position) else {
-                    return false;
-                };
-                seen.insert(owner) && self.eligible(class, *position)
-            })
-            .collect::<Vec<_>>();
-        eligible
-            .iter()
-            .copied()
-            .find(|position| self.owner(class, *position).as_deref() != previous)
-            .or_else(|| eligible.first().copied())
+        let mut heads = BTreeMap::new();
+        for position in 0..self.queues[class].len() {
+            if let Some(owner) = self.owner(class, position) {
+                heads.entry(owner).or_insert(position);
+            }
+        }
+        let ready = heads
+            .into_iter()
+            .filter(|(_, position)| self.eligible(class, *position));
+        let Some(previous) = previous else {
+            return ready.map(|(_, position)| position).min();
+        };
+        let mut first = None;
+        for (owner, position) in ready {
+            if owner.as_str() > previous {
+                return Some(position);
+            }
+            first.get_or_insert(position);
+        }
+        first
     }
 
     fn descriptor(&self, operation_id: u32) -> Result<&v5::OperationDescriptor, ProtocolError> {
@@ -4128,8 +4281,7 @@ impl Connection {
         {
             return Err(ProtocolError::Limit);
         }
-        if incoming
-            && self.config.local_role != v5::PeerRole::Relay
+        if (!incoming || self.config.local_role != v5::PeerRole::Relay)
             && transfers
                 .values()
                 .map(|transfer| transfer.start.byte_count)
@@ -4348,6 +4500,8 @@ impl Connection {
         self.queues.iter_mut().for_each(VecDeque::clear);
         self.queued_bytes = [0; 4];
         self.pending_pong = None;
+        self.pending_cancels = 0;
+        self.deferred_cancels.clear();
         self.send = std::array::from_fn(|_| Ledger::new(0));
         self.receive = std::array::from_fn(|_| ReceiveLedger::default());
         self.track_send.clear();

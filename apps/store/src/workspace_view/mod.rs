@@ -264,6 +264,16 @@ fn apply(tx: &mut Write<'_>, fact: &Fact) -> Result<bool, Error> {
 }
 
 pub fn consume(client: &Client) -> Result<facts::Consumed, Error> {
+    {
+        let snapshot = client.snapshot()?;
+        let position = position(&snapshot)?;
+        if position.cursor == position.high_water && !rebuilding(&snapshot)? {
+            return Ok(facts::Consumed {
+                position,
+                changed: false,
+            });
+        }
+    }
     client
         .submit_background(|tx| {
             let state = match tx.get::<facts::BackfillTable>(CONSUMER.as_bytes())? {

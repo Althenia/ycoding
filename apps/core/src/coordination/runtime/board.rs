@@ -1,4 +1,5 @@
 use super::*;
+use crate::session::cow_btree::CowBTreeMap;
 use ycoding_schema::event::Id as EventId;
 use ycoding_store::session as store;
 
@@ -20,28 +21,103 @@ struct Assignment {
     dispatched: bool,
 }
 
+type BoardRows = (
+    c::Board,
+    Scope,
+    Vec<(session::Id, Vec<session::Id>)>,
+    c::Revision,
+);
+
 struct Journal {
     tasks: Vec<Assignment>,
-    handoffs: Vec<c::BoardHandoff>,
 }
 
 impl Runtime {
     pub async fn board(&self, group_id: &c::GroupId) -> Result<c::Board, Error> {
+        let id = group_id.clone();
+        let (mut board, scope, families, revision) = self
+            .read_project(move |runtime| runtime.board_rows(&id))
+            .await?;
+        let reviews = stream::iter(families)
+            .map(|(id, descendants)| {
+                let scope = &scope;
+                async move {
+                    let pending = self
+                        .pending_of(scope, &scope.master_session_id, &id, descendants.clone())
+                        .await?;
+                    Ok::<_, Error>((id, descendants, pending))
+                }
+            })
+            .buffered(8)
+            .try_collect::<Vec<_>>()
+            .await?;
+        self.check_revision(group_id, revision).await?;
+        let mut waiting = BTreeSet::new();
+        let mut reviewing = BTreeSet::new();
+        for (id, descendants, pending) in reviews {
+            for item in pending {
+                if item
+                    .summary
+                    .request_session_id
+                    .as_ref()
+                    .is_some_and(|requester| !descendants.contains(requester))
+                {
+                    continue;
+                }
+                waiting.insert(
+                    item.summary
+                        .request_session_id
+                        .as_ref()
+                        .unwrap_or(&id)
+                        .clone(),
+                );
+                reviewing.insert(id.clone());
+                board.reviews.push(c::BoardReview {
+                    session_id: id.clone(),
+                    request: item.summary,
+                });
+            }
+        }
+        for node in &mut board.nodes {
+            if waiting.contains(&node.session_id) {
+                node.state = c::BoardNodeState::Waiting;
+            }
+        }
+        for task in &mut board.tasks {
+            if matches!(task.state, c::TaskState::Running | c::TaskState::Queued)
+                && reviewing.contains(&task.session_id)
+            {
+                task.state = c::TaskState::Waiting;
+            }
+        }
+        Ok(board)
+    }
+
+    fn board_rows(&self, group_id: &c::GroupId) -> Result<BoardRows, Error> {
         let group = self.0.coordination.get(group_id)?;
         let scope = scope(&group);
+        let index = self.0.sessions.index_snapshot()?;
+        let journal = index
+            .boards
+            .0
+            .get(group_id.as_lossless())
+            .and_then(Option::as_deref)
+            .ok_or_else(|| Error::refused("Project Board projection unavailable"))?;
         let snapshot = self.0.coordination.client().snapshot()?;
-        let journal = journal(&snapshot, group_id)?;
         let members = ycoding_store::coordination::members(&snapshot, group_id.as_lossless())?;
         let owners = members
             .iter()
             .filter_map(|row| row.owner_session_id.as_ref())
             .collect::<BTreeSet<_>>();
-        let running = self.running(&scope)?;
         let mut nodes = Vec::new();
-        let mut reviews = Vec::new();
-        let mut waiting = BTreeSet::new();
+        let mut families = Vec::new();
+        let previous_owners = journal
+            .handoffs
+            .values()
+            .filter_map(|handoff| handoff.to_session_id.as_ref())
+            .collect::<BTreeSet<_>>();
         for id in std::iter::once(&group.master_session_id).chain(&group.member_session_ids) {
-            let Some(session) = self.0.sessions.get(id)? else {
+            let Some(session) = index.get(id.as_lossless()).map(|entry| entry.info.clone()) else {
                 continue;
             };
             let is_master = id == &group.master_session_id;
@@ -64,7 +140,10 @@ impl Runtime {
                         if !seen.insert(child_id.clone()) {
                             continue;
                         }
-                        let Some(child) = self.0.sessions.get(&child_id)? else {
+                        let Some(child) = index
+                            .get(child_id.as_lossless())
+                            .map(|entry| entry.info.clone())
+                        else {
                             continue;
                         };
                         if child.parent_id.as_ref() != Some(&parent)
@@ -75,9 +154,7 @@ impl Runtime {
                         let supervisor = parent == group.master_session_id
                             && (owners.contains(&task.session_id)
                                 || task.state.as_str() == Some("supervising")
-                                || journal.handoffs.iter().any(|handoff| {
-                                    handoff.to_session_id.as_ref() == Some(&child_id)
-                                }));
+                                || previous_owners.contains(&child_id));
                         children.push(c::BoardNode {
                             session_id: child_id.clone(),
                             parent_session_id: Some(parent.clone()),
@@ -104,33 +181,7 @@ impl Runtime {
                 .iter()
                 .map(|child| child.session_id.clone())
                 .collect::<Vec<_>>();
-            for pending in self
-                .pending_of(&scope, &scope.master_session_id, id, descendants)
-                .await?
-            {
-                if pending
-                    .summary
-                    .request_session_id
-                    .as_ref()
-                    .is_some_and(|requester| {
-                        !children.iter().any(|node| node.session_id == *requester)
-                    })
-                {
-                    continue;
-                }
-                waiting.insert(
-                    pending
-                        .summary
-                        .request_session_id
-                        .as_ref()
-                        .unwrap_or(id)
-                        .clone(),
-                );
-                reviews.push(c::BoardReview {
-                    session_id: id.clone(),
-                    request: pending.summary,
-                });
-            }
+            families.push((id.clone(), descendants));
             let owner = members
                 .iter()
                 .find(|row| row.session_id == *id.as_lossless())
@@ -147,7 +198,7 @@ impl Runtime {
                     c::BoardRole::Member
                 },
                 title: session.title,
-                state: if running.contains(id.as_lossless()) {
+                state: if index.activity.running.contains(id.as_lossless()) {
                     c::BoardNodeState::Running
                 } else if self.last_failed(id)? {
                     c::BoardNodeState::Failed
@@ -161,9 +212,6 @@ impl Runtime {
         }
         let visible: BTreeSet<_> = nodes.iter().map(|node| node.session_id.clone()).collect();
         for node in &mut nodes {
-            if waiting.contains(&node.session_id) {
-                node.state = c::BoardNodeState::Waiting;
-            }
             if node.role == c::BoardRole::Member
                 && node
                     .parent_session_id
@@ -173,14 +221,15 @@ impl Runtime {
                 node.parent_session_id = Some(group.master_session_id.clone());
             }
         }
-        let completed = completed(&journal.tasks);
+        let completed = journal
+            .tasks
+            .values()
+            .filter(|(task, _)| task.state == c::TaskState::Completed)
+            .map(|(task, _)| &task.task_id)
+            .collect::<BTreeSet<_>>();
         let mut tasks = Vec::with_capacity(journal.tasks.len());
-        for Assignment {
-            mut task,
-            dispatched,
-            ..
-        } in journal.tasks
-        {
+        for (task, dispatched) in journal.tasks.values() {
+            let mut task = task.as_ref().clone();
             if !terminal(task.state) {
                 task.state = if task
                     .depends_on_task_ids
@@ -188,12 +237,11 @@ impl Runtime {
                     .any(|id| !completed.contains(id))
                 {
                     c::TaskState::Blocked
-                } else if reviews
-                    .iter()
-                    .any(|review| review.session_id == task.session_id)
+                } else if *dispatched
+                    && snapshot
+                        .get::<MessageTable>(&key(task.task_id.as_lossless()))?
+                        .is_some()
                 {
-                    c::TaskState::Waiting
-                } else if dispatched && self.0.sessions.message(&task.task_id)?.is_some() {
                     c::TaskState::Running
                 } else {
                     c::TaskState::Queued
@@ -201,13 +249,22 @@ impl Runtime {
             }
             tasks.push(task);
         }
-        Ok(c::Board {
-            group_id: group_id.clone(),
-            nodes,
-            tasks,
-            handoffs: journal.handoffs,
-            reviews,
-        })
+        Ok((
+            c::Board {
+                group_id: group_id.clone(),
+                nodes,
+                tasks,
+                handoffs: journal
+                    .handoffs
+                    .values()
+                    .map(|entry| entry.as_ref().clone())
+                    .collect(),
+                reviews: Vec::new(),
+            },
+            scope,
+            families,
+            group.revision,
+        ))
     }
 
     pub(super) fn registered_task(&self, id: &session_message::Id) -> Result<bool, Error> {
@@ -648,70 +705,178 @@ impl Runtime {
     }
 }
 
-fn journal(snapshot: &Snapshot, group: &c::GroupId) -> Result<Journal, Error> {
-    let mut journal = Journal {
-        tasks: Vec::new(),
-        handoffs: Vec::new(),
-    };
-    let mut owners = BTreeMap::new();
-    let mut positions = BTreeMap::new();
-    let prefix = key(group.as_lossless());
-    let mut after = None;
-    loop {
-        let page = snapshot
-            .index_range::<EventTable>("event_aggregate_seq_idx", range(&prefix, after.as_ref()))?;
-        let Some(last) = page.last() else { break };
-        after = Some(last.cursor.clone());
-        for entry in page {
-            let event = entry.record;
-            let path = JsonPath::default();
-            match event.type_.as_str() {
-                Some(RECORDED) => {
-                    let object = ObjectDecoder::new(&event.data, &path)?;
-                    let task: c::BoardTask = object.field("task")?;
-                    positions.insert(task.task_id.clone(), journal.tasks.len());
-                    journal.tasks.push(Assignment {
-                        task,
-                        text: object.field("text")?,
-                        delivery: object.optional("delivery")?,
-                        model: object.optional("model")?,
-                        dispatched: false,
-                    });
+#[derive(Clone, Default)]
+pub(crate) struct Boards(CowBTreeMap<LosslessString, Option<Arc<BoardView>>>);
+
+#[derive(Clone, Default)]
+struct BoardView {
+    tasks: CowBTreeMap<i64, (Arc<c::BoardTask>, bool)>,
+    positions: CowBTreeMap<session_message::Id, i64>,
+    owners: BTreeMap<session::Id, Option<session::Id>>,
+    handoffs: CowBTreeMap<i64, Arc<c::BoardHandoff>>,
+    last: Option<i64>,
+}
+
+impl Boards {
+    pub(crate) fn tracks(kind: &str) -> bool {
+        matches!(
+            kind,
+            "coordination.group.created.2"
+                | RECORDED
+                | DISPATCHED
+                | SETTLED
+                | "coordination.member.owner.changed.1"
+                | "coordination.group.changed.1"
+                | "coordination.group.deleted.1"
+        )
+    }
+
+    pub(crate) fn load(
+        &mut self,
+        snapshot: &Snapshot,
+        id: &LosslessString,
+    ) -> Result<(), ycoding_store::Error> {
+        let mut view = BoardView::default();
+        match view.load(snapshot, id, |_| Ok(())) {
+            Ok(()) => {
+                self.0.insert(id.clone(), Some(Arc::new(view)));
+            }
+            Err(Error::Store(error)) => return Err(error),
+            Err(_) => self.fail(id),
+        }
+        Ok(())
+    }
+
+    fn fail(&mut self, id: &LosslessString) {
+        tracing::error!("Project Board event could not be projected");
+        self.0.insert(id.clone(), None);
+    }
+
+    pub(crate) fn observe(&mut self, event: &Event) {
+        let group = &event.aggregate_id;
+        if event.type_.as_str() == Some("coordination.group.deleted.1") {
+            self.0.remove(group);
+            return;
+        }
+        if !self.0.contains_key(group) {
+            self.0.insert(group.clone(), Some(Arc::default()));
+        }
+        if let Some(Some(board)) = self.0.get_mut(group)
+            && Arc::make_mut(board).apply(event).is_err()
+        {
+            self.fail(group);
+        }
+    }
+}
+
+impl BoardView {
+    fn load(
+        &mut self,
+        snapshot: &Snapshot,
+        group: &LosslessString,
+        mut input: impl FnMut(&Event) -> Result<(), Error>,
+    ) -> Result<(), Error> {
+        let prefix = key(group);
+        let mut after = None;
+        loop {
+            let page = snapshot.index_range::<EventTable>(
+                "event_aggregate_seq_idx",
+                range(&prefix, after.as_ref()),
+            )?;
+            let Some(last) = page.last() else {
+                return Ok(());
+            };
+            after = Some(last.cursor.clone());
+            for entry in page {
+                if entry.record.type_.as_str() == Some(RECORDED) {
+                    input(&entry.record)?;
                 }
-                Some(DISPATCHED | SETTLED) => {
-                    let object = ObjectDecoder::new(&event.data, &path)?;
-                    let id: session_message::Id = object.field("taskID")?;
-                    if let Some(position) = positions.get(&id) {
-                        let entry = &mut journal.tasks[*position];
-                        if event.type_.as_str() == Some(DISPATCHED) {
-                            entry.dispatched = true;
-                        } else {
-                            entry.task.state = object.field("state")?;
-                            entry.task.result = object.optional("result")?;
-                        }
+                self.apply(&entry.record)?;
+            }
+        }
+    }
+
+    fn apply(&mut self, event: &Event) -> Result<(), Error> {
+        if self.last.is_some_and(|seq| seq >= event.seq) {
+            return Ok(());
+        }
+        let path = JsonPath::default();
+        match event.type_.as_str() {
+            Some(RECORDED) => {
+                let object = ObjectDecoder::new(&event.data, &path)?;
+                let task: c::BoardTask = object.field("task")?;
+                self.positions.insert(task.task_id.clone(), event.seq);
+                self.tasks.insert(event.seq, (Arc::new(task), false));
+            }
+            Some(DISPATCHED | SETTLED) => {
+                let object = ObjectDecoder::new(&event.data, &path)?;
+                let id: session_message::Id = object.field("taskID")?;
+                if let Some(position) = self.positions.get(&id)
+                    && let Some((task, dispatched)) = self.tasks.get_mut(position)
+                {
+                    if event.type_.as_str() == Some(DISPATCHED) {
+                        *dispatched = true;
+                    } else {
+                        let task = Arc::make_mut(task);
+                        task.state = object.field("state")?;
+                        task.result = object.optional("result")?;
                     }
                 }
-                Some("coordination.member.owner.changed.1") => {
-                    let change = c::OwnerChangedData::decode(&event.data)?;
-                    let previous = owners
-                        .insert(change.session_id.clone(), change.owner_session_id.clone())
-                        .flatten();
-                    journal.handoffs.push(c::BoardHandoff {
+            }
+            Some("coordination.member.owner.changed.1") => {
+                let change = c::OwnerChangedData::decode(&event.data)?;
+                let previous = self
+                    .owners
+                    .insert(change.session_id.clone(), change.owner_session_id.clone())
+                    .flatten();
+                self.handoffs.insert(
+                    event.seq,
+                    Arc::new(c::BoardHandoff {
                         session_id: change.session_id,
                         from_session_id: previous,
                         to_session_id: change.owner_session_id,
                         time: NonNegativeInt::new(event.created)?,
-                    });
-                }
-                Some("coordination.group.changed.1") => {
-                    let current = c::Snapshot::decode(&event.data)?;
-                    owners.retain(|id, _| current.member_session_ids.contains(id));
-                }
-                _ => {}
+                    }),
+                );
             }
+            Some("coordination.group.changed.1") => {
+                let current = c::Snapshot::decode(&event.data)?;
+                self.owners
+                    .retain(|id, _| current.member_session_ids.contains(id));
+            }
+            _ => {}
         }
+        self.last = Some(event.seq);
+        Ok(())
     }
-    Ok(journal)
+}
+
+fn journal(snapshot: &Snapshot, group: &c::GroupId) -> Result<Journal, Error> {
+    let mut view = BoardView::default();
+    let mut inputs = Vec::new();
+    view.load(snapshot, group.as_lossless(), |event| {
+        let path = JsonPath::default();
+        let object = ObjectDecoder::new(&event.data, &path)?;
+        inputs.push((
+            object.field("text")?,
+            object.optional("delivery")?,
+            object.optional("model")?,
+        ));
+        Ok(())
+    })?;
+    let tasks = view
+        .tasks
+        .values()
+        .zip(inputs)
+        .map(|((task, dispatched), (text, delivery, model))| Assignment {
+            task: task.as_ref().clone(),
+            dispatched: *dispatched,
+            text,
+            delivery,
+            model,
+        })
+        .collect();
+    Ok(Journal { tasks })
 }
 
 fn range<'a>(prefix: &'a [u8], after: Option<&'a ycoding_store::IndexCursor>) -> IndexQuery<'a> {

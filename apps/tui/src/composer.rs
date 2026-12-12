@@ -341,7 +341,7 @@ fn review_key(app: &mut App, key: &Key) -> Option<Next> {
     }
 }
 
-fn parent(app: &App) -> Option<String> {
+pub(crate) fn parent(app: &App) -> Option<String> {
     field(app.session_info(), "parentID")
         .map(str::to_owned)
         .or_else(|| app.id.clone())

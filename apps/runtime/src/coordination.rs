@@ -11,6 +11,7 @@ use std::sync::{
     Arc, Mutex, PoisonError,
     atomic::{AtomicU64, Ordering},
 };
+use std::time::{Duration, Instant};
 use ycoding_core::exec::TaskHandle;
 use ycoding_core::{
     coordination::{
@@ -546,10 +547,11 @@ impl Worker {
                 }
                 true
             });
-            drain_durable_facts(&runtime, &stopped).await;
         }
-        let task =
-            ycoding_core::exec::spawn(drive(runtime, feed, subscriber, notify, stopped, durable));
+        let retry = durable && drain_durable_facts(&runtime, &stopped).await.is_err();
+        let task = ycoding_core::exec::spawn(drive(
+            runtime, feed, subscriber, notify, stopped, durable, retry,
+        ));
         Ok(Self {
             stop,
             task: Mutex::new(Some(task)),
@@ -600,11 +602,11 @@ async fn ensure_durable_consumer(
     }
 }
 
-async fn drain_durable_facts(runtime: &Runtime, stopped: &watch::Receiver<bool>) {
+async fn drain_durable_facts(runtime: &Runtime, stopped: &watch::Receiver<bool>) -> Result<(), ()> {
     use ycoding_core::ycoding_store::{Error as StoreError, analytics::facts};
     loop {
         if *stopped.borrow() {
-            return;
+            return Ok(());
         }
         let client = runtime.client().clone();
         let read = ycoding_core::exec::spawn_blocking(move || {
@@ -620,10 +622,10 @@ async fn drain_durable_facts(runtime: &Runtime, stopped: &watch::Receiver<bool>)
         .await;
         let (batch, floor) = match read {
             Ok(Ok(value)) => value,
-            Ok(Err(StoreError::UnregisteredTable(_))) => return,
+            Ok(Err(StoreError::UnregisteredTable(_))) => return Ok(()),
             Ok(Err(_)) | Err(_) => {
                 tracing::error!("Project durable fact read failed");
-                return;
+                return Err(());
             }
         };
         if batch.behind_floor {
@@ -634,17 +636,17 @@ async fn drain_durable_facts(runtime: &Runtime, stopped: &watch::Receiver<bool>)
                 "Project durable cursor fell behind retained fact floor"
             );
         }
-        let target = if batch.behind_floor {
-            batch.last_sequence.max(floor)
-        } else {
-            batch.last_sequence
-        };
-        if target <= batch.position.cursor {
-            return;
+        if batch.behind_floor && runtime.recover().await.is_err() {
+            tracing::error!("Project recovery below retained floor failed");
+            return Err(());
         }
-        for (_, event) in batch.events {
+        let mut target = batch.last_sequence;
+        if target <= batch.position.cursor {
+            return Ok(());
+        }
+        for (sequence, event) in batch.events {
             if *stopped.borrow() {
-                return;
+                return Ok(());
             }
             if event
                 .type_
@@ -652,7 +654,15 @@ async fn drain_durable_facts(runtime: &Runtime, stopped: &watch::Receiver<bool>)
                 .is_some_and(|kind| HANDLED_EVENTS.contains(&kind))
                 && runtime.handle(&Payload::Durable(event)).await.is_err()
             {
-                tracing::error!("Project notification handling failed");
+                tracing::error!(
+                    sequence,
+                    "Project notification handling failed; retaining fact for retry"
+                );
+                target = sequence - 1;
+                if target == batch.position.cursor {
+                    return Err(());
+                }
+                break;
             }
         }
         let client = runtime.client().clone();
@@ -662,11 +672,14 @@ async fn drain_durable_facts(runtime: &Runtime, stopped: &watch::Receiver<bool>)
         .await
         {
             Ok(Ok(())) => {}
-            Ok(Err(StoreError::UnregisteredTable(_))) => return,
+            Ok(Err(StoreError::UnregisteredTable(_))) => return Ok(()),
             Ok(Err(_)) | Err(_) => {
                 tracing::error!("Project durable cursor advance failed");
-                return;
+                return Err(());
             }
+        }
+        if target != batch.last_sequence {
+            return Err(());
         }
         ycoding_core::exec::yield_now().await;
     }
@@ -679,13 +692,28 @@ async fn drive(
     notify: Arc<WaitQueue>,
     stopped: watch::Receiver<bool>,
     durable: bool,
+    retry: bool,
 ) {
+    const MIN_RETRY: Duration = Duration::from_millis(250);
+    let mut backoff = MIN_RETRY;
+    let mut retry_at = retry.then(|| Instant::now() + backoff);
     loop {
         if *stopped.borrow() {
             return;
         }
         let stopped_wait = std::pin::pin!(stopped.changed());
-        let notify_wait = std::pin::pin!(notify.wait());
+        let deadline = retry_at;
+        let notify_wait = std::pin::pin!(async {
+            if let Some(deadline) = deadline {
+                let _ = ycoding_core::exec::timeout(
+                    deadline.saturating_duration_since(Instant::now()),
+                    notify.wait(),
+                )
+                .await;
+            } else {
+                let _ = notify.wait().await;
+            }
+        });
         if matches!(
             futures_util::future::select(stopped_wait, notify_wait).await,
             futures_util::future::Either::Left(_)
@@ -720,8 +748,17 @@ async fn drive(
                 }
             }
         }
-        if durable && !*stopped.borrow() {
-            drain_durable_facts(&runtime, &stopped).await;
+        if durable
+            && !*stopped.borrow()
+            && retry_at.is_none_or(|deadline| Instant::now() >= deadline)
+        {
+            if drain_durable_facts(&runtime, &stopped).await.is_err() {
+                retry_at = Some(Instant::now() + backoff);
+                backoff = (backoff * 2).min(Duration::from_secs(30));
+            } else {
+                retry_at = None;
+                backoff = MIN_RETRY;
+            }
         }
         if overflowed && !*stopped.borrow() && runtime.recover().await.is_err() {
             tracing::error!("Project notification recovery failed");

@@ -1,14 +1,10 @@
-use super::{key, store::Service};
+use super::{cow_btree::CowBTreeMap, key, store::Service};
 use maitake_sync::WaitQueue;
-use std::{
-    collections::HashMap,
-    sync::{Arc, Weak},
-};
+use std::sync::{Arc, Weak};
 use ycoding_schema::LosslessString;
 use ycoding_store::{
     Error, Snapshot, TableSpec,
     analytics::facts::{BackfillTable, CursorTable},
-    project::ProjectTable,
     usage_cells,
     workspace_view::{self, View},
 };
@@ -45,24 +41,23 @@ impl Service {
         &self,
         sessions_only: bool,
     ) -> Result<Result<Vec<View>, Readiness>, Error> {
-        Ok(self.pipeline.workspaces().await?.map(|views| {
-            if sessions_only {
-                views.views_sessions_only.as_ref().clone()
-            } else {
-                views.views_all.as_ref().clone()
-            }
-        }))
+        if let Some(views) = self.pipeline.workspaces()? {
+            return Ok(views.map(|views| views.list(sessions_only)));
+        }
+        let service = self.clone();
+        super::read_pipeline::read_rows(move || service.workspaces_when_ready(sessions_only)).await
     }
 
     pub async fn workspace_when_ready_staged_async(
         &self,
         id: &LosslessString,
     ) -> Result<Result<Option<View>, Readiness>, Error> {
-        Ok(self
-            .pipeline
-            .workspaces()
-            .await?
-            .map(|views| views.by_id.get(id).cloned()))
+        if let Some(views) = self.pipeline.workspaces()? {
+            return Ok(views.map(|views| views.by_id.get(id).map(|view| view.as_ref().clone())));
+        }
+        let service = self.clone();
+        let id = id.clone();
+        super::read_pipeline::read_rows(move || service.workspace_when_ready(&id)).await
     }
 
     pub fn views_current(&self) -> Result<bool, Error> {
@@ -115,20 +110,11 @@ impl Service {
     }
 
     pub fn project_recorded(&self, id: &LosslessString) -> Result<bool, Error> {
-        Ok(self
-            .client
-            .snapshot()?
-            .get::<ProjectTable>(&key(id))?
-            .is_some())
+        Ok(self.index_snapshot()?.projects.recorded(id))
     }
 
     pub async fn project_recorded_staged_async(&self, id: &LosslessString) -> Result<bool, Error> {
-        Ok(self
-            .pipeline
-            .projects()
-            .await?
-            .recorded_projects
-            .contains(id))
+        self.project_recorded(id)
     }
 }
 
@@ -147,23 +133,95 @@ pub(super) fn readiness_in(snapshot: &Snapshot) -> Result<Readiness, Error> {
     )
 }
 
+type Order = (
+    LosslessString,
+    LosslessString,
+    Option<LosslessString>,
+    LosslessString,
+);
+
+#[derive(Clone, Default)]
 pub(super) struct StagedViews {
-    pub views_all: Arc<Vec<View>>,
-    pub views_sessions_only: Arc<Vec<View>>,
-    pub by_id: Arc<HashMap<LosslessString, View>>,
+    by_id: CowBTreeMap<LosslessString, Arc<View>>,
+    with_sessions: CowBTreeMap<Order, Arc<View>>,
+}
+
+fn order(view: &View) -> Order {
+    (
+        view.project_id.clone(),
+        view.directory.clone(),
+        view.workspace_id.clone(),
+        view.id.clone(),
+    )
 }
 
 impl StagedViews {
+    fn list(&self, sessions_only: bool) -> Vec<View> {
+        if sessions_only {
+            return self
+                .with_sessions
+                .values()
+                .map(|row| row.as_ref().clone())
+                .collect();
+        }
+        self.by_id
+            .values()
+            .map(|row| row.as_ref().clone())
+            .collect()
+    }
+
+    fn insert(&mut self, view: View) {
+        let view = Arc::new(view);
+        if view.sessions > 0 {
+            self.with_sessions.insert(order(&view), view.clone());
+        }
+        self.by_id.insert(view.id.clone(), view);
+    }
+
     pub(super) fn load(snapshot: &Snapshot) -> Result<Self, Error> {
-        let all = workspace_view::list(snapshot, false)?;
-        let by_id = all
-            .iter()
-            .map(|view| (view.id.clone(), view.clone()))
-            .collect();
-        Ok(Self {
-            views_all: Arc::new(all),
-            views_sessions_only: Arc::new(workspace_view::list(snapshot, true)?),
-            by_id: Arc::new(by_id),
-        })
+        let mut result = Self::default();
+        let mut after = None;
+        loop {
+            let lower = after
+                .as_deref()
+                .map_or(std::ops::Bound::Unbounded, std::ops::Bound::Excluded);
+            let page = snapshot.scan::<workspace_view::ViewTable>(
+                lower,
+                std::ops::Bound::Unbounded,
+                256,
+            )?;
+            let Some(last) = page.last() else {
+                return Ok(result);
+            };
+            after = Some(key(&last.id));
+            let done = page.len() < 256;
+            for view in page {
+                result.insert(view);
+            }
+            if done {
+                return Ok(result);
+            }
+        }
+    }
+
+    pub(super) fn update(
+        &self,
+        snapshot: &Snapshot,
+        keys: &std::collections::HashSet<Vec<u8>>,
+    ) -> Result<Self, Error> {
+        let mut next = self.clone();
+        for primary in keys {
+            let id = super::index::decode_string_key(primary)
+                .ok_or(Error::Rejected("invalid workspace key"))?;
+            if let Some(old) = next.by_id.remove(&id)
+                && old.sessions > 0
+            {
+                next.with_sessions.remove(&order(&old));
+            }
+            if let Some(row) = snapshot.get::<workspace_view::ViewTable>(primary)? {
+                next.insert(row);
+            }
+        }
+        Ok(next)
     }
 }

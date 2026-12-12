@@ -945,7 +945,7 @@ struct State {
     incoming_bidi: VecDeque<u64>,
     incoming_uni: VecDeque<u64>,
     control_out: VecDeque<Bytes>,
-    last_served_stream_id: u64,
+    last_served_stream_id: [u64; 256],
 
     local_close: Option<(u32, String)>,
     peer_closed: bool,
@@ -992,7 +992,7 @@ impl State {
             incoming_bidi: VecDeque::new(),
             incoming_uni: VecDeque::new(),
             control_out: VecDeque::new(),
-            last_served_stream_id: u64::MAX,
+            last_served_stream_id: [u64::MAX; 256],
             local_close: None,
             peer_closed: false,
             closed_error: None,
@@ -1701,10 +1701,10 @@ impl State {
                 let Some(id) = self.pick_next_send_stream(remaining_space) else {
                     break;
                 };
-                self.last_served_stream_id = id;
                 let conn_room = self.peer_max_data.saturating_sub(self.conn_sent_data) as usize;
                 let mut remove = false;
                 if let Some(stream) = self.send_streams.get_mut(&id) {
+                    self.last_served_stream_id[usize::from(stream.priority)] = id;
                     if stream.queue.is_empty() && stream.fin_requested && !stream.fin_sent {
                         record.put_u8(
                             FRAME_STREAM_FIRST as u8
@@ -1786,7 +1786,6 @@ impl State {
 
     fn pick_next_send_stream(&self, remaining_space: usize) -> Option<u64> {
         let conn_room = self.peer_max_data.saturating_sub(self.conn_sent_data);
-        let last = self.last_served_stream_id;
         let mut best: Option<(u8, bool, u64)> = None;
         for (&id, stream) in &self.send_streams {
             if stream.send_reset.is_some() || stream.fin_sent {
@@ -1807,6 +1806,7 @@ impl State {
             if !sendable {
                 continue;
             }
+            let last = self.last_served_stream_id[usize::from(stream.priority)];
             let candidate = (stream.priority, id > last, id);
             match best {
                 None => best = Some(candidate),
@@ -2389,6 +2389,37 @@ mod tests {
         assert_eq!(state.peer_initial_uni, STREAM_WINDOW);
         assert_eq!(state.peer_max_streams_bidi, BIDI_WINDOW);
         assert_eq!(state.peer_max_streams_uni, UNI_WINDOW);
+    }
+
+    #[test]
+    fn transport_audit_control_traffic_cannot_restart_equal_priority_rotation() {
+        let mut state = State::new(Side::Initiator);
+        state.handle_record(encode_parameters()).unwrap();
+        for (id, priority) in [(2, 255), (6, 254), (10, 254)] {
+            let mut stream = SendStreamState::new(STREAM_WINDOW);
+            stream.priority = priority;
+            if id != 2 {
+                stream.queued_bytes = MAX_RECORD_BYTES * 8;
+                stream
+                    .queue
+                    .push_back(Bytes::from(vec![1; stream.queued_bytes]));
+            }
+            state.send_streams.insert(id, stream);
+        }
+        for _ in 0..8 {
+            let control = state.send_streams.get_mut(&2).unwrap();
+            control.queue.push_back(Bytes::from_static(b"control"));
+            control.queued_bytes += 7;
+            let record = state.build_next_record().unwrap();
+            assert!(record.len() <= MAX_RECORD_BYTES);
+            assert_eq!(state.send_streams[&2].queued_bytes, 0);
+        }
+        for id in [6, 10] {
+            assert!(
+                state.send_streams[&id].send_offset > 0,
+                "stream {id} starved"
+            );
+        }
     }
 
     #[test]

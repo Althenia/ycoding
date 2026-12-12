@@ -70,7 +70,8 @@ async fn status(relay: &mut Relay, generation: usize, attention: &[&str]) -> v5:
 }
 
 #[compio::test]
-async fn connector_serves_an_independent_rpc_while_status_is_loading_a_location() {
+async fn connector_publishes_running_status_and_serves_an_independent_rpc_without_loading_a_location()
+ {
     use ycoding_core::{event_feed::Data, exec::timeout, ycoding_schema::session_status_event};
 
     let _serial = SERIAL.lock().await;
@@ -81,11 +82,12 @@ async fn connector_serves_an_independent_rpc_while_status_is_loading_a_location(
     let core = configured.core.as_mut().unwrap();
     let mut configuration = support::configuration();
     let (entered, started) = async_channel::bounded(1);
-    let (release, gate) = async_channel::bounded(1);
+    let running = core
+        .sessions
+        .live_source(ycoding_core::session::index::Live::Running);
     configuration.helpers = Some(Arc::new(move |info| {
         if info.directory.as_lossless().as_str() == Some(directory) {
             let _ = entered.try_send(());
-            let _ = gate.recv_blocking();
         }
         None
     }));
@@ -127,6 +129,7 @@ async fn connector_serves_an_independent_rpc_while_status_is_loading_a_location(
         })
         .await;
 
+    running.publish([id.as_lossless().clone()].into());
     feed.emit(
         Data::SessionStatus(Box::new(session_status_event::StatusData {
             session_id: id,
@@ -135,10 +138,9 @@ async fn connector_serves_an_independent_rpc_while_status_is_loading_a_location(
         None,
     )
     .unwrap();
-    timeout(Duration::from_secs(3), started.recv())
-        .await
-        .unwrap()
-        .unwrap();
+    timeout(Duration::from_secs(3),relay.matching(opening.generation, |frame| {
+        matches!(&frame.body, Some(v5::frame::Body::Control(v5::Control { kind: Some(v5::control::Kind::Status(status)) })) if status.running.iter().any(|id| id == "ses_connector_status_blocked"))
+    })).await.unwrap();
     let request = opening
         .request(
             support::operation("keepAwake.get").operation_id,
@@ -156,7 +158,10 @@ async fn connector_serves_an_independent_rpc_while_status_is_loading_a_location(
         }),
     )
     .await;
-    let _ = release.try_send(());
+    assert!(
+        started.is_empty(),
+        "status publication booted an idle Location"
+    );
     assert!(matches!(
         frame.unwrap().body,
         Some(v5::frame::Body::Result(v5::Result {

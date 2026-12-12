@@ -8,8 +8,8 @@ mod tests {
     };
     use ycoding_store::{
         Metadata, Options, Store, native,
-        project::{Directory, Project},
-        session::{self as rows, Document, MessageTable},
+        project::{Directory, DirectoryTable, Project, ProjectTable},
+        session::{self as rows, Document, MessageTable, SessionTable, TaskTable},
         workspace_view,
     };
 
@@ -391,6 +391,217 @@ mod tests {
     }
 
     #[compio::test]
+    async fn workspace_reads_use_committed_rows_without_repairing_failed_staging() {
+        let store = store();
+        let service = Service::new(store.client());
+        service.pipeline.sync().await.unwrap();
+        let id = service.workspaces(true).unwrap().remove(0).id;
+        let pins = std::iter::repeat_with(|| store.snapshot())
+            .map_while(Result::ok)
+            .collect::<Vec<_>>();
+        let primary = super::super::key(&id);
+        assert!(
+            store
+                .submit(move |tx| tx.delete::<ViewTable>(&primary))
+                .unwrap()
+                .await
+                .unwrap()
+        );
+        assert!(matches!(
+            service.pipeline.sync().await,
+            Err(Error::SnapshotLimit)
+        ));
+        drop(pins);
+        let before = service.pipeline.state.committed_gen.load(Ordering::Acquire);
+        assert!(
+            service
+                .workspace_when_ready_staged_async(&id)
+                .await
+                .unwrap()
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            service
+                .workspaces_when_ready_staged_async(true)
+                .await
+                .unwrap()
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            service.pipeline.state.committed_gen.load(Ordering::Acquire),
+            before
+        );
+        store.shutdown().unwrap();
+    }
+
+    #[compio::test]
+    async fn unrelated_checkpoint_does_not_fence_workspace_reads() {
+        let store = store();
+        let pipeline = ReadPipeline::for_client(&store.client());
+        pipeline.sync().await.unwrap();
+        let before = pipeline.state.workspace_gen.load(Ordering::Acquire);
+        let views = pipeline.workspaces().unwrap().unwrap().unwrap();
+        ycoding_store::analytics::facts::ensure_consumer(&store.client(), "unrelated").unwrap();
+        assert_eq!(pipeline.state.workspace_gen.load(Ordering::Acquire), before);
+        assert!(Arc::ptr_eq(
+            &views,
+            &pipeline.workspaces().unwrap().unwrap().unwrap()
+        ));
+        store.shutdown().unwrap();
+    }
+
+    #[compio::test]
+    async fn stale_cache_fill_cannot_resurrect_a_deleted_todo() {
+        let store = store();
+        let pipeline = ReadPipeline::for_client(&store.client());
+        let id = session::Id::new("ses_one").unwrap();
+        let todo = rows::Todo {
+            session_id: id.as_lossless().clone(),
+            content: "obsolete".into(),
+            status: "pending".into(),
+            priority: "medium".into(),
+            position: 0,
+            time_created: 2,
+            time_updated: 2,
+        };
+        let key = TodoTable::primary_key(&todo);
+        store
+            .submit(move |tx| TodoTable::put(tx, &todo))
+            .unwrap()
+            .await
+            .unwrap();
+        pipeline.sync().await.unwrap();
+        let previous = pipeline.state.todos.slot(&id);
+        let stale = Service::todos_in(&store.snapshot().unwrap(), &id).unwrap();
+        assert_eq!(stale.len(), 1);
+        store
+            .submit(move |tx| tx.delete::<TodoTable>(&key))
+            .unwrap()
+            .await
+            .unwrap();
+        let _ = previous.value.try_set(Arc::new(stale));
+        assert!(!Arc::ptr_eq(&previous, &pipeline.state.todos.slot(&id)));
+        assert!(pipeline.todos(&id).await.unwrap().is_empty());
+        store.shutdown().unwrap();
+    }
+
+    #[compio::test]
+    async fn cold_reads_do_not_enqueue_projection_work() {
+        let store = store();
+        let service = Service::new(store.client());
+        let id = session::Id::new("ses_one").unwrap();
+        service.pipeline.sync().await.unwrap();
+        let generation = || service.pipeline.state.committed_gen.load(Ordering::Acquire);
+        let before = generation();
+        assert!(
+            service
+                .pending_list_staged_async(&id)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(service.todos_staged_async(&id).await.unwrap().is_empty());
+        assert_eq!(generation(), before, "a query scheduled a projection batch");
+        store.shutdown().unwrap();
+    }
+
+    #[compio::test]
+    async fn cold_family_reads_use_the_published_index_without_a_store_permit() {
+        let store = store();
+        let sessions = Service::new(store.client());
+        let id = session::Id::new("ses_one").unwrap();
+        let children = orchestration::Service::new(sessions.clone(), Arc::new(IdleExecution));
+        let reviews = review::Service::new(sessions.clone(), Arc::new(IdleExecution));
+        sessions.pipeline.sync().await.unwrap();
+        let pins = std::iter::repeat_with(|| store.snapshot())
+            .map_while(Result::ok)
+            .collect::<Vec<_>>();
+        assert!(reviews.list_staged_async(&id).await.unwrap().is_empty());
+        assert!(
+            children
+                .page_staged_async(&id, None, None)
+                .await
+                .unwrap()
+                .data
+                .is_empty()
+        );
+        drop(pins);
+        store.shutdown().unwrap();
+    }
+
+    #[compio::test]
+    #[ignore = "matched Session switching benchmark"]
+    async fn switching_prepared_session_views() {
+        let store = store();
+        let sessions = Service::new(store.client());
+        let children = orchestration::Service::new(sessions.clone(), Arc::new(IdleExecution));
+        let reviews = review::Service::new(sessions.clone(), Arc::new(IdleExecution));
+        let ids: Vec<_> = (0..128)
+            .map(|i| session::Id::new(format!("ses_switch_{i}")).unwrap())
+            .collect();
+        let seed = ids.clone();
+        store
+            .submit(move |tx| {
+                for id in seed {
+                    let row = crate::test_support::record(id.as_lossless().as_str().unwrap());
+                    SessionTable::insert(tx, &row)?;
+                    TodoTable::put(
+                        tx,
+                        &rows::Todo {
+                            session_id: row.id,
+                            content: "Review".into(),
+                            status: "pending".into(),
+                            priority: "medium".into(),
+                            position: 0,
+                            time_created: 2,
+                            time_updated: 2,
+                        },
+                    )?;
+                }
+                Ok(())
+            })
+            .unwrap()
+            .await
+            .unwrap();
+        sessions.pipeline.sync().await.unwrap();
+        for width in [1, 32, 128] {
+            let mut samples = Vec::new();
+            let start = std::time::Instant::now();
+            for i in 0..1024 {
+                let id = &ids[i % width];
+                let now = std::time::Instant::now();
+                assert!(
+                    sessions
+                        .pending_list_staged_async(id)
+                        .await
+                        .unwrap()
+                        .is_empty()
+                );
+                assert_eq!(sessions.todos_staged_async(id).await.unwrap().len(), 1);
+                assert!(reviews.list_staged_async(id).await.unwrap().is_empty());
+                assert!(
+                    children
+                        .page_staged_async(id, None, None)
+                        .await
+                        .unwrap()
+                        .data
+                        .is_empty()
+                );
+                samples.push(now.elapsed().as_nanos());
+            }
+            let rate = 1024.0 / start.elapsed().as_secs_f64();
+            samples.sort_unstable();
+            println!(
+                "switch_ns width={width} n=1024 p50={} p95={} p99={} max={} switches_per_s={rate:.1}",
+                samples[511], samples[972], samples[1013], samples[1023]
+            );
+        }
+        store.shutdown().unwrap();
+    }
+
+    #[compio::test]
     async fn closing_an_idle_store_stops_the_worker() {
         let store = store();
         let pipeline = ReadPipeline::for_client(&store.client());
@@ -408,16 +619,14 @@ mod tests {
 }
 use super::{
     cow_btree::CowBTreeMap,
-    index::{SessionIndex, SessionIndexSnapshot},
-    key,
-    project::{ProjectSource, StagedProjects},
-    review::StagedReviews,
+    index::SessionIndex,
     store::Service,
     todo::Todo,
     workspace_view::{Readiness, StagedViews, readiness_in},
 };
 use arc_swap::{ArcSwap, ArcSwapOption};
-use maitake_sync::{Semaphore, WaitQueue};
+use async_lock::OnceCell;
+use maitake_sync::WaitQueue;
 use std::{
     collections::{HashMap, HashSet},
     fmt,
@@ -429,17 +638,13 @@ use std::{
     task::{Context, Poll, Wake, Waker},
     thread::{self, JoinHandle},
 };
-use ycoding_schema::{
-    LosslessString, session,
-    session_orchestration::{Summary, Task},
-};
+use ycoding_schema::{LosslessString, session};
 use ycoding_store::{
     Client, Error, Snapshot, TableSpec, WeakClient,
     analytics::facts::{BackfillTable, CursorTable, FactTable},
-    project::{DirectoryTable, ProjectTable},
+    analytics::operations::{self, Metric, Outcome},
     session::{
-        Event, EventTable, Pending, PendingTable, SessionTable, TaskTable, TodoTable,
-        TranscriptRebuildTable, TranscriptRetirementTable,
+        Pending, PendingTable, TodoTable, TranscriptRebuildTable, TranscriptRetirementTable,
     },
     workspace_view::ViewTable,
 };
@@ -449,7 +654,6 @@ const MAX_DIRTY_KEYS: usize = 4096;
 
 type Registry = Vec<(WeakClient, Weak<ReadPipeline>)>;
 type Prepared<T> = Result<Arc<T>, SharedError>;
-type Requests<T> = HashMap<session::Id, Weak<OnceLock<Prepared<T>>>>;
 type Cached<T> = HashMap<session::Id, Arc<CacheEntry<T>>>;
 
 pub struct ReadPipeline {
@@ -461,34 +665,23 @@ struct State {
     client: WeakClient,
     dirty: Mutex<DirtyState>,
     changed: Condvar,
-    durable: Condvar,
-    committed: WaitQueue,
     worker_lifetime: Mutex<()>,
     ready_wait: WaitQueue,
     committed_gen: AtomicU64,
     index: Arc<SessionIndex>,
-    previous: ArcSwapOption<Owners>,
-    fences: ArcSwap<Fences>,
+    previous: ArcSwapOption<CowBTreeMap<LosslessString, LosslessString>>,
     workspace_gen: AtomicU64,
     staged_gen: AtomicU64,
     failure: ArcSwapOption<Failure>,
-    projects: ArcSwapOption<Prepared<StagedProjects>>,
     workspaces: ArcSwapOption<WorkspaceState>,
-    pending: Cache<Vec<Pending>>,
-    todos: Cache<Vec<Todo>>,
-    reviews: Cache<Option<StagedReviews>>,
-    orchestration: Cache<Option<StagedOrchestrationPage>>,
+    pending: Cache<Pending>,
+    todos: Cache<Todo>,
     transcript_cache: super::transcript::Cache,
 }
 
 struct WorkspaceState {
     readiness: Result<Readiness, SharedError>,
     views: Option<Prepared<StagedViews>>,
-}
-
-pub(super) struct StagedOrchestrationPage {
-    pub(super) entries: Vec<((u8, i64, i64, String), Task)>,
-    pub(super) summary: Summary,
 }
 
 #[derive(Clone, Debug)]
@@ -533,151 +726,15 @@ struct DirtyState {
     stopped: bool,
     transcript_maintenance: bool,
     maintenance_ready: bool,
-    commit_position: u64,
-    batch: Batch,
-}
-
-#[derive(Default)]
-struct Batch {
     changes: Changes,
-    pending: Requests<Vec<Pending>>,
-    todos: Requests<Vec<Todo>>,
-    reviews: Requests<Option<StagedReviews>>,
-    orchestration: Requests<Option<StagedOrchestrationPage>>,
 }
 
 #[derive(Default)]
 struct Changes {
-    projects: bool,
-    views: bool,
+    views: Keys,
     readiness: bool,
-    sessions: Keys,
     pending: Keys,
     todos: Keys,
-    tasks: Keys,
-    events: Keys,
-    review_sessions: HashSet<LosslessString>,
-}
-
-struct Owners {
-    pending: CowBTreeMap<LosslessString, LosslessString>,
-    tasks: CowBTreeMap<LosslessString, LosslessString>,
-    roots: CowBTreeMap<LosslessString, LosslessString>,
-}
-
-impl Owners {
-    fn from_index(index: Arc<SessionIndexSnapshot>) -> Arc<Self> {
-        Arc::new(Self {
-            pending: index.status.pending_by_id.clone(),
-            tasks: index.status.task_parents.clone(),
-            roots: index.sessions.root_by_id.clone(),
-        })
-    }
-}
-
-#[derive(Clone, Default)]
-struct Fences {
-    projects: u64,
-    inventory: u64,
-    pending: Fence,
-    todos: Fence,
-    family: Fence,
-}
-
-#[derive(Clone, Default)]
-struct Fence {
-    all: u64,
-    owners: CowBTreeMap<LosslessString, u64>,
-}
-
-impl Fence {
-    fn target(&self, id: &LosslessString) -> u64 {
-        self.owners.get(id).copied().unwrap_or(0).max(self.all)
-    }
-
-    fn mark(&mut self, id: &LosslessString, generation: u64) {
-        if self.owners.len() >= MAX_DIRTY_KEYS {
-            self.all = generation;
-            self.owners = CowBTreeMap::new();
-        } else if self.all < generation {
-            self.owners.insert(id.clone(), generation);
-        }
-    }
-}
-
-impl Fences {
-    fn observe(
-        &mut self,
-        changes: &Changes,
-        previous: Option<&Owners>,
-        current: Option<&Owners>,
-        generation: u64,
-    ) {
-        if changes.projects {
-            self.projects = generation;
-        }
-        if changes.projects || changes.sessions.all || !changes.sessions.keys.is_empty() {
-            self.inventory = generation;
-        }
-        if changes.todos.all {
-            self.todos.all = generation;
-        }
-        for primary in &changes.todos.keys {
-            if let Some(id) = first_string(primary) {
-                self.todos.mark(&id, generation);
-            } else {
-                self.todos.all = generation;
-            }
-        }
-        let incomplete = previous.is_none() || current.is_none();
-        if changes.pending.all || (incomplete && !changes.pending.keys.is_empty()) {
-            self.pending.all = generation;
-        }
-        for primary in &changes.pending.keys {
-            let mut found = false;
-            if let Some(id) = first_string(primary) {
-                for index in [previous, current].into_iter().flatten() {
-                    if let Some(owner) = index.pending.get(&id) {
-                        self.pending.mark(owner, generation);
-                        found = true;
-                    }
-                }
-            }
-            if !found {
-                self.pending.all = generation;
-            }
-        }
-        if changes.tasks.all
-            || changes.sessions.all
-            || changes.events.all
-            || !changes.events.keys.is_empty()
-        {
-            self.family.all = generation;
-            return;
-        }
-        for id in changes
-            .sessions
-            .keys
-            .iter()
-            .chain(&changes.tasks.keys)
-            .filter_map(|key| first_string(key))
-            .chain(changes.review_sessions.iter().cloned())
-        {
-            if incomplete {
-                self.family.all = generation;
-                break;
-            }
-            self.family.mark(&id, generation);
-            for index in [previous, current].into_iter().flatten() {
-                if let Some(root) = index.roots.get(&id) {
-                    self.family.mark(root, generation);
-                }
-                if let Some(parent) = index.tasks.get(&id) {
-                    self.family.mark(parent, generation);
-                }
-            }
-        }
-    }
 }
 
 #[derive(Default)]
@@ -724,140 +781,199 @@ impl Keys {
 
 impl Changes {
     fn merge_into(self, target: &mut Self) {
-        target.projects |= self.projects;
-        target.views |= self.views;
+        self.views.merge_into(&mut target.views);
         target.readiness |= self.readiness;
-        self.sessions.merge_into(&mut target.sessions);
     }
 
-    fn observe(
-        &mut self,
-        tables: &[&'static str],
-        keys: &[(&'static str, Vec<u8>)],
-        events: &[Event],
-    ) {
-        self.projects |=
-            tables.contains(&ProjectTable::NAME) || tables.contains(&DirectoryTable::NAME);
-        self.sessions.observe(SessionTable::NAME, tables, keys);
+    fn observe(&mut self, tables: &[&'static str], keys: &[(&'static str, Vec<u8>)]) {
         self.pending.observe(PendingTable::NAME, tables, keys);
         self.todos.observe(TodoTable::NAME, tables, keys);
-        self.tasks.observe(TaskTable::NAME, tables, keys);
-        self.events.observe(EventTable::NAME, tables, keys);
-        for event in events {
-            self.events.keys.remove(&key(&event.id));
-            if event.type_.as_str().is_some_and(is_review) {
-                if self.review_sessions.len() == MAX_DIRTY_KEYS {
-                    self.events.all = true;
-                    break;
-                }
-                self.review_sessions.insert(event.aggregate_id.clone());
-            }
-        }
     }
 }
 
-fn is_review(type_: &str) -> bool {
-    type_.starts_with("session.review.")
-}
+const MAX_ENTRY_BYTES: usize = 256 * 1024;
 
 struct Cache<T> {
     entries: ArcSwap<Cached<T>>,
     clock: AtomicU64,
-    misses: Semaphore,
+    load: fn(&Snapshot, &session::Id) -> Result<Vec<T>, Error>,
+    weight: fn(&T) -> usize,
 }
 
+#[derive(Default)]
 struct CacheEntry<T> {
-    value: Prepared<T>,
-    last_access: Arc<AtomicU64>,
+    value: OnceCell<Arc<Vec<T>>>,
+    last_access: AtomicU64,
 }
 
-type CompletedEntry<T> = (Arc<OnceLock<Prepared<T>>>, Prepared<T>);
-
-struct CacheUpdate<T> {
-    entries: Cached<T>,
-    completed: Vec<CompletedEntry<T>>,
-}
-
-impl<T> Default for Cache<T> {
-    fn default() -> Self {
+impl<T: Send + Sync + 'static> Cache<T> {
+    fn new(
+        load: fn(&Snapshot, &session::Id) -> Result<Vec<T>, Error>,
+        weight: fn(&T) -> usize,
+    ) -> Self {
         Self {
             entries: ArcSwap::default(),
             clock: AtomicU64::default(),
-            misses: Semaphore::new(CACHE_CAPACITY),
+            load,
+            weight,
         }
+    }
+
+    fn vacant(&self) -> Arc<CacheEntry<T>> {
+        Arc::new(CacheEntry {
+            value: OnceCell::new(),
+            last_access: AtomicU64::new(self.clock.fetch_add(1, Ordering::Relaxed)),
+        })
+    }
+
+    fn slot(&self, id: &session::Id) -> Arc<CacheEntry<T>> {
+        let mut current = self.entries.load_full();
+        loop {
+            if let Some(entry) = current.get(id) {
+                entry.last_access.fetch_max(
+                    self.clock.fetch_add(1, Ordering::Relaxed),
+                    Ordering::Relaxed,
+                );
+                return entry.clone();
+            }
+            let mut next = (*current).clone();
+            if next.len() >= CACHE_CAPACITY
+                && let Some(oldest) = next
+                    .iter()
+                    .min_by_key(|(_, entry)| entry.last_access.load(Ordering::Relaxed))
+                    .map(|(key, _)| key.clone())
+            {
+                next.remove(&oldest);
+            }
+            let slot = self.vacant();
+            next.insert(id.clone(), slot.clone());
+            let previous = self.entries.compare_and_swap(&current, Arc::new(next));
+            if Arc::ptr_eq(&previous, &current) {
+                if current.len() >= CACHE_CAPACITY {
+                    operations::record(Metric::SessionViewCacheEviction, 1, Outcome::Ok);
+                }
+                return slot;
+            }
+            current = arc_swap::Guard::into_inner(previous);
+        }
+    }
+
+    fn invalidate(&self, keys: &HashSet<LosslessString>, all: bool) {
+        if !all && keys.is_empty() {
+            return;
+        }
+        self.entries.rcu(|current| {
+            let mut next = None;
+            for id in current
+                .keys()
+                .filter(|id| all || keys.contains(id.as_lossless()))
+            {
+                next.get_or_insert_with(|| current.as_ref().clone())
+                    .insert(id.clone(), self.vacant());
+            }
+            next.map_or_else(|| current.clone(), Arc::new)
+        });
+    }
+
+    fn fits(&self, rows: &[T]) -> bool {
+        let weight = std::mem::size_of_val(rows) + rows.iter().map(self.weight).sum::<usize>();
+        let fits = weight <= MAX_ENTRY_BYTES;
+        operations::record(
+            Metric::SessionViewCachedBytes,
+            weight as u64,
+            if fits { Outcome::Ok } else { Outcome::Busy },
+        );
+        fits
+    }
+
+    fn warm(&self, entries: &Cached<T>, snapshot: &Snapshot) {
+        for (id, entry) in entries {
+            if !entry.value.is_initialized()
+                && let Ok(rows) = (self.load)(snapshot, id)
+                && self.fits(&rows)
+            {
+                let _ = entry.value.try_set(Arc::new(rows));
+            }
+        }
+    }
+
+    async fn read(&self, client: &WeakClient, id: &session::Id) -> Result<Arc<Vec<T>>, Error> {
+        client.ensure_open()?;
+        let slot = self.slot(id);
+        operations::record(
+            Metric::SessionViewCacheHit,
+            u64::from(slot.value.is_initialized()),
+            Outcome::Ok,
+        );
+        if let Some(rows) = slot.value.get() {
+            return Ok(rows.clone());
+        }
+        let load = self.load;
+        let rows = slot
+            .value
+            .get_or_try_init(|| async {
+                let client = client.upgrade().ok_or(Error::Closed)?;
+                let owner = id.clone();
+                let rows = read_rows(move || {
+                    if !operations::recording() {
+                        return load(&client.snapshot()?, &owner);
+                    }
+                    let statement = client.read_statement(usize::MAX);
+                    let result = load(&statement.client().snapshot()?, &owner);
+                    operations::record(
+                        Metric::SessionViewStoreRows,
+                        statement.usage().rows as u64,
+                        if result.is_ok() {
+                            Outcome::Ok
+                        } else {
+                            Outcome::Failed
+                        },
+                    );
+                    result
+                })
+                .await?;
+                if !self.fits(&rows) {
+                    self.entries.rcu(|current| {
+                        if current
+                            .get(id)
+                            .is_some_and(|entry| Arc::ptr_eq(entry, &slot))
+                        {
+                            let mut next = current.as_ref().clone();
+                            next.remove(id);
+                            return Arc::new(next);
+                        }
+                        current.clone()
+                    });
+                }
+                Ok::<_, Error>(Arc::new(rows))
+            })
+            .await?;
+        client.ensure_open()?;
+        Ok(rows.clone())
     }
 }
 
-impl<T> Cache<T> {
-    fn get(&self, id: &session::Id) -> Option<Prepared<T>> {
-        let entries = self.entries.load();
-        let entry = entries.get(id)?;
-        entry.last_access.fetch_max(
-            self.clock.fetch_add(1, Ordering::Relaxed),
-            Ordering::Relaxed,
-        );
-        Some(entry.value.clone())
-    }
+pub(super) async fn read_rows<T: Send + 'static>(
+    work: impl FnOnce() -> Result<T, Error> + Send + 'static,
+) -> Result<T, Error> {
+    crate::exec::spawn_read_blocking(work)
+        .await
+        .map_err(|error| {
+            if error.is_overloaded() {
+                Error::QueueFull
+            } else {
+                Error::Closed
+            }
+        })?
+}
 
-    fn stage(
-        &self,
-        mut requests: Requests<T>,
-        fence: &Fence,
-        staged: u64,
-        mut load: impl FnMut(&session::Id) -> Result<T, Error>,
-    ) -> Option<CacheUpdate<T>> {
-        requests.retain(|_, request| request.strong_count() != 0);
-        let previous = self.entries.load();
-        let mut updated = None;
-        let mut completed = Vec::with_capacity(requests.len());
-        let mut store = |id: session::Id, value: Prepared<T>, last_access: Arc<AtomicU64>| {
-            let entries = updated.get_or_insert_with(|| (**previous).clone());
-            entries.insert(id, Arc::new(CacheEntry { value, last_access }));
-            while entries.len() > CACHE_CAPACITY {
-                let oldest = entries
-                    .iter()
-                    .min_by_key(|(_, entry)| entry.last_access.load(Ordering::Relaxed))
-                    .map(|(id, _)| id.clone())
-                    .expect("nonempty cache");
-                entries.remove(&oldest);
-            }
-        };
-        for (id, entry) in previous.iter() {
-            if fence.target(id.as_lossless()) > staged {
-                let value = load(id).map(Arc::new).map_err(Into::into);
-                if let Some(request) = requests.remove(id).and_then(|request| request.upgrade()) {
-                    completed.push((request, value.clone()));
-                }
-                store(id.clone(), value, entry.last_access.clone());
-            }
-        }
-        for (id, request) in requests {
-            let Some(request) = request.upgrade() else {
-                continue;
-            };
-            let value = match previous.get(&id) {
-                Some(entry) => entry.value.clone(),
-                None => load(&id).map(Arc::new).map_err(Into::into),
-            };
-            completed.push((request, value.clone()));
-            store(
-                id,
-                value,
-                Arc::new(AtomicU64::new(self.clock.fetch_add(1, Ordering::Relaxed))),
-            );
-        }
-        let entries = updated?;
-        Some(CacheUpdate { entries, completed })
-    }
-
-    fn publish(&self, update: Option<CacheUpdate<T>>) {
-        if let Some(update) = update {
-            self.entries.store(Arc::new(update.entries));
-            for (request, result) in update.completed {
-                let _ = request.set(result);
-            }
-        }
-    }
+fn pending_owners(
+    index: &SessionIndex,
+) -> Option<Arc<CowBTreeMap<LosslessString, LosslessString>>> {
+    index
+        .snapshot()
+        .ok()
+        .map(|snapshot| Arc::new(snapshot.status.pending_by_id.clone()))
 }
 
 impl ReadPipeline {
@@ -879,42 +995,44 @@ impl ReadPipeline {
 
         let index = SessionIndex::for_client(client);
         let state = Arc::new(State {
-            previous: ArcSwapOption::from(index.snapshot().ok().map(Owners::from_index)),
+            previous: ArcSwapOption::from(pending_owners(&index)),
             index,
             client: client.downgrade(),
             dirty: Mutex::new(DirtyState {
                 transcript_maintenance: true,
-                batch: Batch {
-                    changes: Changes {
-                        projects: true,
-                        views: true,
-                        readiness: true,
-                        ..Changes::default()
+                changes: Changes {
+                    views: Keys {
+                        all: true,
+                        ..Keys::default()
                     },
-                    ..Batch::default()
+                    readiness: true,
+                    ..Changes::default()
                 },
                 ..DirtyState::default()
             }),
             changed: Condvar::new(),
-            durable: Condvar::new(),
-            committed: WaitQueue::new(),
             worker_lifetime: Mutex::new(()),
             ready_wait: WaitQueue::new(),
             committed_gen: AtomicU64::new(1),
-            fences: ArcSwap::default(),
             workspace_gen: AtomicU64::new(1),
             staged_gen: AtomicU64::new(0),
             failure: ArcSwapOption::empty(),
-            projects: ArcSwapOption::empty(),
             workspaces: ArcSwapOption::empty(),
-            pending: Cache::default(),
-            todos: Cache::default(),
-            reviews: Cache::default(),
-            orchestration: Cache::default(),
+            pending: Cache::new(Service::pending_list_in, |row| {
+                (row.id.len()
+                    + row.session_id.len()
+                    + row.type_.len()
+                    + row.delivery.as_ref().map_or(0, LosslessString::len))
+                    * 3
+                    + crate::event_feed::json_bytes(&row.data)
+            }),
+            todos: Cache::new(Service::todos_in, |row| {
+                (row.content.len() + row.status.len() + row.priority.len()) * 3
+            }),
             transcript_cache: super::transcript::Cache::default(),
         });
         let observer = Arc::downgrade(&state);
-        client.observe_projections(move |tables, keys, events, position| {
+        client.observe_projections(move |tables, keys, _, position| {
             let Some(state) = observer.upgrade() else {
                 return false;
             };
@@ -927,36 +1045,69 @@ impl ReadPipeline {
             }) {
                 state.schedule_transcript_maintenance();
             }
-            if tables.iter().any(|name| {
-                matches!(
-                    *name,
-                    ProjectTable::NAME
-                        | DirectoryTable::NAME
-                        | SessionTable::NAME
-                        | PendingTable::NAME
-                        | TodoTable::NAME
-                        | TaskTable::NAME
-                        | EventTable::NAME
-                )
-            }) {
-                let mut changes = Changes::default();
-                changes.observe(tables, keys, events);
-                let current = state.index.snapshot().ok().map(Owners::from_index);
-                let previous = state.previous.swap(current.clone());
+            let readiness = tables.contains(&ViewTable::NAME)
+                || tables.contains(&FactTable::NAME)
+                || tables.contains(&BackfillTable::NAME)
+                || keys.iter().any(|(table, primary)| {
+                    *table == CursorTable::NAME
+                        && first_string(primary)
+                            .and_then(|name| name.to_utf8().ok())
+                            .is_none_or(|name| {
+                                matches!(
+                                    name.as_str(),
+                                    ycoding_store::workspace_view::CONSUMER | "usage_fact.retired"
+                                )
+                            })
+                });
+            if readiness
+                || tables
+                    .iter()
+                    .any(|name| matches!(*name, PendingTable::NAME | TodoTable::NAME))
+            {
+                let mut changes = Changes {
+                    readiness,
+                    ..Changes::default()
+                };
+                changes.observe(tables, keys);
+                changes.views.observe(ViewTable::NAME, tables, keys);
+                if tables.contains(&TodoTable::NAME) {
+                    let mut all = changes.todos.all;
+                    let mut owners = HashSet::new();
+                    for raw in &changes.todos.keys {
+                        if let Some(owner) = first_string(raw) {
+                            owners.insert(owner);
+                        } else {
+                            all = true;
+                            break;
+                        }
+                    }
+                    state.todos.invalidate(&owners, all);
+                }
+                if tables.contains(&PendingTable::NAME) {
+                    let current = pending_owners(&state.index);
+                    let previous = state.previous.swap(current.clone());
+                    let mut all = changes.pending.all || previous.is_none() || current.is_none();
+                    let mut owners = HashSet::new();
+                    for raw in &changes.pending.keys {
+                        let mut found = false;
+                        if let Some(input) = first_string(raw) {
+                            for index in [previous.as_ref(), current.as_ref()].into_iter().flatten()
+                            {
+                                if let Some(owner) = index.get(&input) {
+                                    owners.insert(owner.clone());
+                                    found = true;
+                                }
+                            }
+                        }
+                        all |= !found;
+                    }
+                    state.pending.invalidate(&owners, all);
+                }
                 state.enqueue(|batch, generation| {
-                    let mut fences = if state.staged_gen.load(Ordering::Acquire) == generation - 1 {
-                        Fences::default()
-                    } else {
-                        (**state.fences.load()).clone()
-                    };
-                    fences.observe(
-                        &changes,
-                        previous.as_deref(),
-                        current.as_deref(),
-                        generation,
-                    );
-                    state.fences.store(Arc::new(fences));
-                    changes.merge_into(&mut batch.changes);
+                    if readiness {
+                        state.workspace_gen.store(generation, Ordering::Release);
+                    }
+                    changes.merge_into(batch);
                 });
             }
             true
@@ -964,22 +1115,6 @@ impl ReadPipeline {
         state
             .transcript_cache
             .observe(client.projection_position(), &[], &[]);
-        let observer = Arc::downgrade(&state);
-        client.observe_commits(move |tables| {
-            let Some(state) = observer.upgrade() else {
-                return false;
-            };
-            let views = tables.contains(&ViewTable::NAME);
-            let readiness = views
-                || tables.iter().any(|name| {
-                    matches!(
-                        *name,
-                        CursorTable::NAME | BackfillTable::NAME | FactTable::NAME
-                    )
-                });
-            state.commit(views, readiness);
-            true
-        });
         let observer = Arc::downgrade(&state);
         client.observe_shutdown(move || {
             if let Some(state) = observer.upgrade() {
@@ -1048,32 +1183,12 @@ impl ReadPipeline {
             .await
     }
 
-    pub(super) async fn projects(&self) -> Result<Arc<StagedProjects>, Error> {
-        let target = self.state.fences.load().projects.max(1);
-        self.sync_through(target).await?;
-        self.prepared_projects()
-    }
-
-    pub(super) async fn inventory(&self) -> Result<Arc<StagedProjects>, Error> {
-        let target = self.state.fences.load().inventory.max(1);
-        self.sync_through(target).await?;
-        self.prepared_projects()
-    }
-
-    fn prepared_projects(&self) -> Result<Arc<StagedProjects>, Error> {
-        self.state
-            .projects
-            .load()
-            .as_ref()
-            .ok_or(Error::Closed)?
-            .as_ref()
-            .clone()
-            .map_err(|error| error.error())
-    }
-
-    pub(super) async fn workspaces(&self) -> Result<Result<Arc<StagedViews>, Readiness>, Error> {
-        self.sync_through(self.state.workspace_gen.load(Ordering::Acquire))
-            .await?;
+    pub(super) fn workspaces(&self) -> Result<Option<Result<Arc<StagedViews>, Readiness>>, Error> {
+        self.state.client.ensure_open()?;
+        let target = self.state.workspace_gen.load(Ordering::Acquire);
+        if self.state.staged_gen.load(Ordering::Acquire) < target {
+            return Ok(None);
+        }
         let workspaces = self.state.workspaces.load();
         let workspaces = workspaces.as_ref().ok_or(Error::Closed)?;
         match workspaces
@@ -1082,154 +1197,43 @@ impl ReadPipeline {
             .copied()
             .map_err(SharedError::error)?
         {
-            Readiness::Ready => Ok(Ok(workspaces
+            Readiness::Ready => Ok(Some(Ok(workspaces
                 .views
                 .as_ref()
                 .ok_or(Error::Closed)?
                 .as_ref()
                 .map(Arc::clone)
-                .map_err(SharedError::error)?)),
-            readiness => Ok(Err(readiness)),
+                .map_err(SharedError::error)?))),
+            readiness => Ok(Some(Err(readiness))),
         }
     }
 
     pub(super) async fn pending(&self, id: &session::Id) -> Result<Arc<Vec<Pending>>, Error> {
-        self.cached(
-            id,
-            &self.state.pending,
-            |fences| &fences.pending,
-            |batch| &mut batch.pending,
-        )
-        .await
+        self.state.pending.read(&self.state.client, id).await
     }
 
     pub(super) async fn todos(&self, id: &session::Id) -> Result<Arc<Vec<Todo>>, Error> {
-        self.cached(
-            id,
-            &self.state.todos,
-            |fences| &fences.todos,
-            |batch| &mut batch.todos,
-        )
-        .await
-    }
-
-    pub(super) async fn reviews(
-        &self,
-        id: &session::Id,
-    ) -> Result<Arc<Option<StagedReviews>>, Error> {
-        self.cached(
-            id,
-            &self.state.reviews,
-            |fences| &fences.family,
-            |batch| &mut batch.reviews,
-        )
-        .await
-    }
-
-    pub(super) async fn orchestration(
-        &self,
-        id: &session::Id,
-    ) -> Result<Arc<Option<StagedOrchestrationPage>>, Error> {
-        self.cached(
-            id,
-            &self.state.orchestration,
-            |fences| &fences.family,
-            |batch| &mut batch.orchestration,
-        )
-        .await
+        self.state.todos.read(&self.state.client, id).await
     }
 
     pub(super) async fn read_transcript<T: Send + 'static>(
         &self,
         read: impl FnOnce(Snapshot) -> Result<T, Error> + Send + 'static,
     ) -> Result<T, Error> {
-        let mut read = read;
-        loop {
-            let mut commit = pin!(self.state.committed.wait());
-            let subscribed = commit.as_mut().subscribe();
-            let client = self.state.client.upgrade().ok_or(Error::Closed)?;
-            let result = crate::exec::spawn_read_blocking(move || {
-                let snapshot = client.transcript_snapshot()?;
-                if snapshot.versions(&[]).is_none() {
-                    return Ok(Err(read));
-                }
-                read(snapshot).map(Ok)
-            })
-            .await
-            .map_err(|error| {
-                if error.is_overloaded() {
-                    Error::QueueFull
-                } else {
-                    Error::Closed
-                }
-            })??;
-            match result {
-                Ok(value) => return Ok(value),
-                Err(unstarted) => read = unstarted,
-            }
-            if subscribed.is_pending() {
-                commit.await.map_err(|_| Error::Closed)?;
-            } else if matches!(subscribed, Poll::Ready(Err(_))) {
-                return Err(Error::Closed);
-            }
-        }
+        let client = self.state.client.upgrade().ok_or(Error::Closed)?;
+        read_rows(move || read(client.transcript_snapshot()?)).await
     }
 
     pub(super) fn transcript_snapshot(&self) -> Result<Snapshot, Error> {
-        self.state.durable_snapshot(true)
+        self.state
+            .client
+            .upgrade()
+            .ok_or(Error::Closed)?
+            .transcript_snapshot()
     }
 
     pub(super) fn transcript_cache(&self) -> &super::transcript::Cache {
         &self.state.transcript_cache
-    }
-
-    async fn cached<T>(
-        &self,
-        id: &session::Id,
-        cache: &Cache<T>,
-        fence: fn(&Fences) -> &Fence,
-        requests: fn(&mut Batch) -> &mut Requests<T>,
-    ) -> Result<Arc<T>, Error> {
-        let target = fence(&self.state.fences.load()).target(id.as_lossless());
-        self.sync_through(target).await?;
-        if let Some(value) = cache.get(id) {
-            return value.map_err(|error| error.error());
-        }
-        let _slot = cache.misses.acquire(1).await.map_err(|_| Error::Closed)?;
-        if let Some(value) = cache.get(id) {
-            return value.map_err(|error| error.error());
-        }
-        self.request(id, requests).await
-    }
-
-    async fn request<T>(
-        &self,
-        id: &session::Id,
-        requests: fn(&mut Batch) -> &mut Requests<T>,
-    ) -> Result<Arc<T>, Error> {
-        let state = &self.state;
-        let mut request = None;
-        let target = state.enqueue(|batch, _| {
-            let entries = requests(batch);
-            if entries.len() >= CACHE_CAPACITY {
-                entries.retain(|_, entry| entry.strong_count() != 0);
-            }
-            let entry = entries.entry(id.clone()).or_default();
-            request = Some(entry.upgrade().unwrap_or_else(|| {
-                let result = Arc::new(OnceLock::new());
-                *entry = Arc::downgrade(&result);
-                result
-            }));
-        });
-        let request = request.ok_or(Error::Closed)?;
-        state
-            .wait_for(
-                |staged| (staged >= target).then(|| request.get()).flatten(),
-                target,
-            )
-            .await?
-            .clone()
-            .map_err(|error| error.error())
     }
 }
 
@@ -1262,13 +1266,13 @@ impl Wake for State {
 }
 
 impl State {
-    fn enqueue(&self, apply: impl FnOnce(&mut Batch, u64)) -> u64 {
+    fn enqueue(&self, apply: impl FnOnce(&mut Changes, u64)) -> u64 {
         let mut dirty = self.dirty.lock().unwrap_or_else(PoisonError::into_inner);
         if dirty.stopped {
             return self.committed_gen.load(Ordering::Relaxed);
         }
         apply(
-            &mut dirty.batch,
+            &mut dirty.changes,
             self.committed_gen.load(Ordering::Relaxed) + 1,
         );
         self.changed.notify_one();
@@ -1291,24 +1295,6 @@ impl State {
             return Ok(target + 1);
         }
         Ok(target)
-    }
-
-    fn commit(&self, views: bool, readiness: bool) {
-        let mut dirty = self.dirty.lock().unwrap_or_else(PoisonError::into_inner);
-        if dirty.stopped {
-            return;
-        }
-        dirty.commit_position += 1;
-        if readiness {
-            dirty.batch.changes.views |= views;
-            dirty.batch.changes.readiness = true;
-            let generation = self.committed_gen.fetch_add(1, Ordering::Release) + 1;
-            self.workspace_gen.store(generation, Ordering::Release);
-            self.changed.notify_one();
-        }
-        drop(dirty);
-        self.durable.notify_all();
-        self.committed.wake_all();
     }
 
     async fn wait_for<T>(
@@ -1344,39 +1330,7 @@ impl State {
             .unwrap_or_else(PoisonError::into_inner)
             .stopped = true;
         self.changed.notify_one();
-        self.durable.notify_all();
         self.ready_wait.close();
-        self.committed.close();
-    }
-
-    fn durable_snapshot(&self, transcript: bool) -> Result<Snapshot, Error> {
-        loop {
-            let position = self
-                .dirty
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .commit_position;
-            let client = self.client.upgrade().ok_or(Error::Closed)?;
-            let snapshot = if transcript {
-                client.transcript_snapshot()?
-            } else {
-                client.snapshot()?
-            };
-            if snapshot.versions(&[]).is_some() {
-                return Ok(snapshot);
-            }
-            drop(snapshot);
-            let dirty = self.dirty.lock().unwrap_or_else(PoisonError::into_inner);
-            let dirty = self
-                .durable
-                .wait_while(dirty, |dirty| {
-                    !dirty.stopped && dirty.commit_position == position
-                })
-                .unwrap_or_else(PoisonError::into_inner);
-            if dirty.stopped {
-                return Err(Error::Closed);
-            }
-        }
     }
 
     fn schedule_transcript_maintenance(&self) {
@@ -1390,11 +1344,10 @@ impl State {
     fn run(self: &Arc<Self>) {
         let waker = Waker::from(self.clone());
         let mut work = None;
-        let mut source = None;
         let mut deferred = Changes::default();
         let mut processed = 0;
         loop {
-            let (mut batch, generation, fences, maintenance) = {
+            let (mut changes, generation, maintenance) = {
                 let dirty = self.dirty.lock().unwrap_or_else(PoisonError::into_inner);
                 let mut dirty = self
                     .changed
@@ -1409,9 +1362,8 @@ impl State {
                     return;
                 }
                 (
-                    std::mem::take(&mut dirty.batch),
+                    std::mem::take(&mut dirty.changes),
                     self.committed_gen.load(Ordering::Relaxed),
-                    self.fences.load_full(),
                     if work.is_some() {
                         std::mem::take(&mut dirty.maintenance_ready)
                     } else {
@@ -1445,22 +1397,31 @@ impl State {
             if generation == processed {
                 continue;
             }
-            std::mem::take(&mut deferred).merge_into(&mut batch.changes);
+            std::mem::take(&mut deferred).merge_into(&mut changes);
             processed = generation;
             let recovery = self.index.staging_during_recovery();
-            let snapshot = match self.durable_snapshot(false) {
+            let pending = self.pending.entries.load_full();
+            let todos = self.todos.entries.load_full();
+            let Some(client) = self.client.upgrade() else {
+                return;
+            };
+            let snapshot = match client.snapshot() {
                 Ok(snapshot) => snapshot,
                 Err(Error::Closed | Error::WriterFenced) => return,
                 Err(error) => {
-                    deferred = batch.changes;
+                    deferred = changes;
                     self.fail(generation, error);
                     continue;
                 }
             };
-            let publication = self.stage(&snapshot, &mut source, batch, &fences);
+            self.pending.warm(&pending, &snapshot);
+            self.todos.warm(&todos, &snapshot);
+            let workspaces = self.stage(&snapshot, changes);
             drop(snapshot);
             drop(recovery);
-            self.publish(publication, source.as_ref());
+            if let Some(workspaces) = workspaces {
+                self.workspaces.store(Some(Arc::new(workspaces)));
+            }
             self.staged_gen.store(generation, Ordering::Release);
             self.ready_wait.wake_all();
         }
@@ -1475,138 +1436,40 @@ impl State {
     }
 }
 
-struct Publication {
-    projects: Option<Result<bool, SharedError>>,
-    workspaces: Option<WorkspaceState>,
-    pending: Option<CacheUpdate<Vec<Pending>>>,
-    todos: Option<CacheUpdate<Vec<Todo>>>,
-    reviews: Option<CacheUpdate<Option<StagedReviews>>>,
-    orchestration: Option<CacheUpdate<Option<StagedOrchestrationPage>>>,
-}
-
 impl State {
-    fn stage(
-        &self,
-        snapshot: &Snapshot,
-        source: &mut Option<ProjectSource>,
-        batch: Batch,
-        fences: &Fences,
-    ) -> Publication {
-        let changes = batch.changes;
-        let projects = Self::update_project_sources(snapshot, source, &changes);
-        let workspaces = (changes.readiness || changes.views).then(|| {
+    fn stage(&self, snapshot: &Snapshot, changes: Changes) -> Option<WorkspaceState> {
+        changes.readiness.then(|| {
             let readiness = readiness_in(snapshot).map_err(SharedError::from);
             let previous = self.workspaces.load();
             let views = previous
                 .as_ref()
                 .and_then(|previous| previous.views.clone());
+            let modified = changes.views.all || !changes.views.keys.is_empty();
             let views = if readiness
                 .as_ref()
                 .is_ok_and(|ready| *ready == Readiness::Ready)
             {
-                if changes.views || views.as_ref().is_none_or(Result::is_err) {
-                    Some(
+                match views {
+                    Some(Ok(previous)) if !modified => Some(Ok(previous)),
+                    Some(Ok(previous)) if !changes.views.all => Some(
+                        previous
+                            .update(snapshot, &changes.views.keys)
+                            .map(Arc::new)
+                            .map_err(Into::into),
+                    ),
+                    _ => Some(
                         StagedViews::load(snapshot)
                             .map(Arc::new)
                             .map_err(Into::into),
-                    )
-                } else {
-                    views
+                    ),
                 }
-            } else if changes.views {
+            } else if modified {
                 None
             } else {
                 views
             };
             WorkspaceState { readiness, views }
-        });
-
-        let staged = self.staged_gen.load(Ordering::Acquire);
-        let pending = self
-            .pending
-            .stage(batch.pending, &fences.pending, staged, |id| {
-                Service::pending_list_in(snapshot, id)
-            });
-        let todos = self.todos.stage(batch.todos, &fences.todos, staged, |id| {
-            Service::todos_in(snapshot, id)
-        });
-        let reviews = self
-            .reviews
-            .stage(batch.reviews, &fences.family, staged, |id| {
-                StagedReviews::load(snapshot, id)
-            });
-        let orchestration =
-            self.orchestration
-                .stage(batch.orchestration, &fences.family, staged, |id| {
-                    StagedOrchestrationPage::load_presented(snapshot, id)
-                });
-
-        Publication {
-            projects,
-            workspaces,
-            pending,
-            todos,
-            reviews,
-            orchestration,
-        }
-    }
-
-    fn update_project_sources(
-        snapshot: &Snapshot,
-        source: &mut Option<ProjectSource>,
-        changes: &Changes,
-    ) -> Option<Result<bool, SharedError>> {
-        let new = source.is_none() || changes.sessions.all;
-        if !new && !changes.projects && changes.sessions.keys.is_empty() {
-            return None;
-        }
-        let result: Result<Option<bool>, Error> = (|| {
-            if new {
-                *source = Some(ProjectSource::load(snapshot)?);
-            }
-            let source = source.as_mut().expect("project sources loaded");
-            let mut changed = new || changes.projects;
-            if !new {
-                if changes.projects {
-                    source.load_projects(snapshot)?;
-                }
-                for key in &changes.sessions.keys {
-                    changed |= source.update_session(snapshot, key)?;
-                }
-            }
-            Ok(changed.then_some(!changes.projects && !new))
-        })();
-        match result {
-            Ok(projection) => projection.map(Ok),
-            Err(error) => {
-                *source = None;
-                Some(Err(error.into()))
-            }
-        }
-    }
-
-    fn publish(&self, publication: Publication, source: Option<&ProjectSource>) {
-        if let Some(projects) = publication.projects {
-            let projects = projects.and_then(|reuse| {
-                let previous = self.projects.load();
-                let previous = previous
-                    .as_ref()
-                    .and_then(|result| result.as_ref().as_ref().ok());
-                source
-                    .expect("project sources loaded")
-                    .stage(previous.filter(|_| reuse).map(Arc::as_ref))
-                    .map(Arc::new)
-                    .map_err(Into::into)
-            });
-            self.projects.store(Some(Arc::new(projects)));
-        }
-        if let Some(workspaces) = publication.workspaces {
-            self.workspaces.store(Some(Arc::new(workspaces)));
-        }
-        self.pending.publish(publication.pending);
-        self.todos.publish(publication.todos);
-        self.reviews.publish(publication.reviews);
-        self.orchestration.publish(publication.orchestration);
+        })
     }
 }
 

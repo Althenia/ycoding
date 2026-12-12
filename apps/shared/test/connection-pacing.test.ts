@@ -18,6 +18,7 @@ import {
   ScopeSchema,
   session_attachment_read_RequestSchema,
   session_attachment_read_ResultSchema,
+  session_interrupt_RequestSchema,
   session_todo_list_RequestSchema,
   session_todo_list_ResultSchema,
   TypedPayloadSchema,
@@ -574,3 +575,115 @@ test("max bulk transfer coalesces credits without hitting tiny rate stall", () =
     expect(state.bulkCredits).toBeLessThan(Math.floor((defaultBudgets.tinyRate * 3) / 4))
   }
 })
+
+const transportRead = operations.find((item) => item.diagnosticName === "session.todo.list")!
+const transportWrite = operations.find((item) => item.diagnosticName === "session.interrupt")!
+const transportScope = create(ScopeSchema, { target: { case: "session", value: "ses_flow" } })
+const transportQuery = encodeStrict(
+  session_todo_list_RequestSchema,
+  create(session_todo_list_RequestSchema, { params: { sessionID: encodeLossless("ses_flow") } }),
+)
+const transportInterrupt = encodeStrict(
+  session_interrupt_RequestSchema,
+  create(session_interrupt_RequestSchema, { params: { sessionID: encodeLossless("ses_flow") } }),
+)
+
+for (const tracks of [false, true]) {
+  test(`transport audit: retain each wire slot until Cancel handoff under Tiny pressure (tracks=${tracks})`, () => {
+    const pair = makePair(0, tracks, 4)
+    const ids = Array.from({ length: 5 }, () =>
+      pair.client.request(transportRead.operationId, transportScope, transportQuery, 512, 1).requestID!,
+    )
+    const requests = drain(pair.client, pair.relay, 1).sent
+    expect(requests).toHaveLength(ids.length)
+    for (const request of requests) pair.relay.consume(LedgerClass.NORMAL, request.deliveryOrdinal, 1)
+    for (const id of ids)
+      expect(pair.client.cancel(id, 2)).toContainEqual({ type: "settled", requestID: id, status: "unknown" })
+    const token = pair.client.prepareHandoff(2)!
+    expect(token.frame.body).toMatchObject({ case: "control", value: { kind: { case: "cancel" } } })
+    pair.client.abortPrepared(token)
+    expect(pair.client.requestSlots).toBe(defaultBudgets.pendingRequests - ids.length)
+    const cancellations = [3, 4, 5, 6].flatMap((now) => {
+      const sent = drain(pair.client, pair.relay, now)
+      drain(pair.relay, pair.client, now)
+      return sent.decisions.flatMap((item) => (item.type === "cancelled" ? [item.requestID] : []))
+    })
+    expect(cancellations).toEqual(ids)
+    expect(pair.client.requestSlots).toBe(defaultBudgets.pendingRequests)
+    expect(pair.relay.state).toBe("established")
+  })
+
+  test(`transport audit: initial read preference has a bound and preserves write order (tracks=${tracks})`, () => {
+    const pair = makePair(0, tracks)
+    const writes = [1, 2].map(() =>
+      pair.client.request(transportWrite.operationId, transportScope, transportInterrupt, 512, 1).requestID!,
+    )
+    const reads = Array.from({ length: 12 }, () =>
+      pair.client.request(transportRead.operationId, transportScope, transportQuery, 512, 1).requestID!,
+    )
+    const dispatched = drain(pair.client, pair.relay, 2).decisions.flatMap((item) =>
+      item.type === "dispatch" ? [item.requestID] : [],
+    )
+    expect(dispatched[0]).toBe(reads[0])
+    expect(dispatched.filter((id) => writes.includes(id))).toEqual(writes)
+    expect(dispatched.indexOf(writes[0]!)).toBeLessThanOrEqual(4)
+    expect(dispatched.indexOf(writes[1]!)).toBeLessThanOrEqual(9)
+  })
+}
+
+test("transport audit: resetting a partial bulk track settles its request and releases both owners", () => {
+  const pair = makePair(0, true)
+  const id = pair.client.request(transportRead.operationId, transportScope, transportQuery, 512, 1).requestID!
+  const request = drain(pair.client, pair.relay, 1).sent[0]!
+  pair.relay.consume(LedgerClass.NORMAL, request.deliveryOrdinal, 1)
+  const start = create(BulkStartSchema, {
+    requestId: id,
+    transferId: "partial",
+    operationId: transportRead.operationId,
+    typeName: transportRead.resultType,
+    contentKind: ContentKind.TYPED_MESSAGE,
+    byteCount: 64n,
+    chunkCount: 1,
+  })
+  expect(pair.relay.enqueue({ case: "bulkStart", value: start }, 512, 1)).toEqual([])
+  drain(pair.relay, pair.client, 1)
+  expect(pair.client.bulkRetainedBytes).toBe(64)
+  expect(pair.client.resetTrack("bulk/partial", 2)).toContainEqual({ type: "settled", requestID: id, status: "unknown" })
+  expect(pair.client.bulkRetainedBytes).toBe(0)
+  expect(pair.client.resetTrack("bulk/partial", 2)).toEqual([])
+  pair.relay.resetTrack("bulk/partial", 2)
+  expect(pair.relay.outgoingTransferBytes("partial")).toBeUndefined()
+  exchange(pair.client, pair.relay, 3)
+  expect(pair.client.requestSlots).toBe(defaultBudgets.pendingRequests)
+  expect(pair.relay.state).toBe("established")
+})
+
+for (const tracks of [false, true]) {
+  test(`transport audit: bulk declarations respect the aggregate assembly cap (tracks=${tracks})`, () => {
+    const pair = makePair(0, tracks)
+    const ids = [1, 2].map(() =>
+      pair.client.request(transportRead.operationId, transportScope, transportQuery, 512, 1).requestID!,
+    )
+    for (const request of drain(pair.client, pair.relay, 1).sent)
+      pair.relay.consume(LedgerClass.NORMAL, request.deliveryOrdinal, 1)
+    for (const [index, id] of ids.entries()) {
+      const length = defaultBudgets.messageBytes / 2 + index
+      const start = create(BulkStartSchema, {
+        requestId: id,
+        transferId: `bulk-${index}`,
+        operationId: transportRead.operationId,
+        typeName: transportRead.resultType,
+        contentKind: ContentKind.TYPED_MESSAGE,
+        byteCount: BigInt(length),
+        chunkCount: Math.ceil(length / defaultBudgets.pieceBytes),
+      })
+      expect(pair.relay.enqueue({ case: "bulkStart", value: start }, 512, 1)).toEqual([])
+    }
+    expect(handoff(pair.relay, 2)?.body).toMatchObject({ case: "bulkStart", value: { transferId: "bulk-0" } })
+    expect(handoff(pair.relay, 2)).toBeUndefined()
+    pair.client.cancel(ids[0]!, 3)
+    drain(pair.client, pair.relay, 3)
+    expect(handoff(pair.relay, 3)?.body).toMatchObject({ case: "bulkStart", value: { transferId: "bulk-1" } })
+    expect(pair.relay.state).toBe("established")
+  })
+}

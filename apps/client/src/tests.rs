@@ -1234,6 +1234,48 @@ async fn stalled_subscription_exhausts_only_its_own_byte_slice() {
 }
 
 #[compio::test]
+async fn transport_audit_dynamic_durable_consumption_returns_track_credit_on_control() {
+    let (client, mut peer) = boot_with_digest(SOURCE, SOURCE, false).await;
+    let client = client.unwrap();
+    assert!(client.supports_tracks());
+    assert_eq!(peer.receive().await, vec![Decision::Established]);
+    peer.flush().await;
+    let requests = peer.socket.take_track_requests().unwrap();
+    let (mut live, track, publisher) = accepted(client.subscribe_session(SESSION), &requests).await;
+    assert_eq!(track, format!("session/{SESSION}/live"));
+    for ordinal in 1..=2 {
+        assert!(publisher.send(track_event_frame(
+            &format!("track:{track}"),
+            session_scope(),
+            Some(ordinal),
+            vec![durable_text_ended_record(SESSION, ordinal, 16)],
+        )));
+        let event = timeout(GUARD, live.next()).await.unwrap().unwrap().unwrap();
+        assert_eq!(
+            wire::field(&event, "id"),
+            Some(&wire::text(&format!("evt-{SESSION}-{ordinal}")))
+        );
+        let incoming = timeout(GUARD, peer.socket.recv())
+            .await
+            .expect("delivered durable frame never returned v5 track credit");
+        let Incoming::Frame(bytes) = incoming else {
+            panic!("control carrier ended instead of returning credit")
+        };
+        let frame = decode_strict::<v5::Frame>(&bytes).unwrap();
+        assert_eq!(frame.ledger, Some(v5::LedgerClass::Tiny as i32));
+        let Some(v5::frame::Body::Control(v5::Control {
+            kind: Some(v5::control::Kind::Credit(credit)),
+        })) = frame.body
+        else {
+            panic!("expected event credit on the ordered control track")
+        };
+        assert_eq!(credit.track_id.as_deref(), Some(track.as_str()));
+        assert_eq!(credit.ledger, v5::LedgerClass::Event as i32);
+        assert_eq!(credit.consumed_through, ordinal);
+    }
+}
+
+#[compio::test]
 async fn tracks_publish_done_ends_only_affected_track_while_rpc_and_sibling_deliver() {
     let (client, mut peer) = boot(SOURCE, SOURCE).await;
     let client = client.unwrap();

@@ -1,7 +1,7 @@
 use super::{Item, Payload, Queue, Scope};
 use std::{
     collections::{HashMap, HashSet},
-    sync::{Arc, atomic::Ordering},
+    sync::Arc,
 };
 use ycoding_schema::LosslessString;
 
@@ -80,16 +80,6 @@ impl Routes {
 }
 
 impl Registry {
-    pub(super) fn prune(&mut self) {
-        let inactive = self
-            .entries
-            .iter()
-            .filter_map(|(id, entry)| (!entry.queue.active.load(Ordering::Acquire)).then_some(*id))
-            .collect::<Vec<_>>();
-        for id in inactive {
-            self.remove(id);
-        }
-    }
     pub(super) fn len(&self) -> usize {
         self.entries.len()
     }

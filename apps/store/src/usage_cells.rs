@@ -806,7 +806,11 @@ fn update(
                 contribution: Cell {
                     family: family.clone(),
                     span,
-                    bucket: projection.time.div_euclid(span) * span,
+                    bucket: projection
+                        .time
+                        .div_euclid(span)
+                        .checked_mul(span)
+                        .ok_or(Error::Rejected("usage bucket out of range"))?,
                     dimensions: projection.dimensions.clone(),
                     counts: projection.counts.clone(),
                     amounts: projection.amounts.clone(),
@@ -864,6 +868,16 @@ pub fn consume(client: &crate::Client) -> Result<analytics::facts::Consumed, Err
             position: position(&client.snapshot()?)?,
             changed: false,
         });
+    }
+    {
+        let snapshot = client.snapshot()?;
+        let position = position(&snapshot)?;
+        if position.cursor == position.high_water && !recovering(&snapshot)? {
+            return Ok(analytics::facts::Consumed {
+                position,
+                changed: false,
+            });
+        }
     }
     let result = client
         .submit_background(|tx| {

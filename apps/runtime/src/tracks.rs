@@ -6,7 +6,11 @@ use crate::{
 use maitake_sync::WaitQueue;
 use prost::{Message, Name};
 use see::sync as watch;
-use std::{collections::HashMap, sync::Arc};
+use std::{
+    collections::{HashMap, VecDeque},
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
 use ycoding_core::ycoding_store::analytics::operations::{self, Metric, Outcome};
 use ycoding_core::{
     event_feed::{Data, Item, Payload, Scope},
@@ -497,7 +501,14 @@ fn build_index_notice(item: &Item) -> Option<(String, i64, v5::IndexNotice, Opti
                 }
                 "session.task.updated.1" => {
                     notice.kind = Kind::IndexNoticeTask as i32;
-                    if let Some(status) = json_string(&event.data, "status") {
+                    let change = match &event.data {
+                        JsonValue::Object(fields) => fields.get(&LosslessString::from("change")),
+                        _ => None,
+                    };
+                    if let Some(status) = change
+                        .and_then(|change| json_string(change, "type"))
+                        .or_else(|| json_string(&event.data, "status"))
+                    {
                         notice.task_completed = Some(matches!(
                             status.as_str(),
                             "completed" | "failed" | "cancelled" | "interrupted" | "lost"
@@ -921,19 +932,283 @@ async fn end_event_delivery(publisher: TrackPublisher, code: PublishDoneCode, re
     }
 }
 
+pub(crate) fn dynamic_credit(frame: &v5::Frame) -> Option<v5::Credit> {
+    match &frame.body {
+        Some(v5::frame::Body::Control(v5::Control {
+            kind: Some(v5::control::Kind::Credit(credit)),
+        })) if credit.track_id.is_some() => Some(credit.clone()),
+        _ => None,
+    }
+}
+
+struct TrackWindow {
+    name: String,
+    updated: watch::Sender<()>,
+    through: u64,
+    last: u64,
+    bytes: u64,
+    handed: VecDeque<(u64, u64, Instant)>,
+}
+
+struct CreditPool {
+    windows: Mutex<HashMap<u64, TrackWindow>>,
+    changed: watch::Sender<()>,
+}
+
+pub(crate) struct DynamicTracks {
+    pool: Arc<CreditPool>,
+    next: u64,
+}
+
+impl Default for DynamicTracks {
+    fn default() -> Self {
+        Self {
+            pool: Arc::new(CreditPool {
+                windows: Mutex::default(),
+                changed: watch::channel(()).0,
+            }),
+            next: 0,
+        }
+    }
+}
+
+impl DynamicTracks {
+    pub(crate) fn open(
+        &mut self,
+        name: &str,
+        machine: &ycoding_protocol::connection::Connection,
+        stop: watch::Receiver<bool>,
+    ) -> Delivery {
+        self.open_with_limits(name, machine.event_delivery_limits(), stop)
+    }
+
+    fn open_with_limits(
+        &mut self,
+        name: &str,
+        (aggregate, window, timeout): (u64, u64, u64),
+        stop: watch::Receiver<bool>,
+    ) -> Delivery {
+        let id = self.next;
+        self.next = self.next.wrapping_add(1);
+        let (updated, receipt) = watch::channel(());
+        self.pool.windows.lock().unwrap().insert(
+            id,
+            TrackWindow {
+                name: name.to_owned(),
+                updated,
+                through: 0,
+                last: 0,
+                bytes: 0,
+                handed: VecDeque::new(),
+            },
+        );
+        Delivery {
+            pool: self.pool.clone(),
+            changed: self.pool.changed.subscribe(),
+            receipt,
+            stop,
+            id,
+            aggregate,
+            window,
+            timeout: Duration::from_millis(timeout),
+            next: 1,
+        }
+    }
+
+    pub(crate) fn credit(&self, credit: &v5::Credit) {
+        let Some(name) = &credit.track_id else { return };
+        if credit.ledger != v5::LedgerClass::Event as i32 || credit.transfer_id.is_some() {
+            return;
+        }
+        let mut windows = self.pool.windows.lock().unwrap();
+        let mut matching = windows.values_mut().filter(|entry| &entry.name == name);
+        let Some(entry) = matching.next() else { return };
+        let through = credit.consumed_through;
+        if matching.next().is_some() || through <= entry.through || through > entry.last {
+            return;
+        }
+        entry.through = through;
+        while entry
+            .handed
+            .front()
+            .is_some_and(|(ordinal, ..)| *ordinal <= through)
+        {
+            entry.bytes -= entry.handed.pop_front().unwrap().1;
+        }
+        let () = entry.updated.send_replace(());
+        drop(windows);
+        let () = self.pool.changed.send_replace(());
+    }
+}
+
+pub(crate) struct Delivery {
+    pool: Arc<CreditPool>,
+    changed: watch::Receiver<()>,
+    receipt: watch::Receiver<()>,
+    stop: watch::Receiver<bool>,
+    id: u64,
+    aggregate: u64,
+    window: u64,
+    timeout: Duration,
+    next: u64,
+}
+
+impl Drop for Delivery {
+    fn drop(&mut self) {
+        self.pool.windows.lock().unwrap().remove(&self.id);
+        let () = self.pool.changed.send_replace(());
+    }
+}
+
+enum Wait {
+    Closed,
+    Stopped,
+    Expired,
+    Woke,
+}
+
+impl Delivery {
+    fn deadline(&self) -> Option<Instant> {
+        let windows = self.pool.windows.lock().unwrap();
+        let entry = &windows[&self.id];
+        if entry.through == 0 {
+            return None;
+        }
+        entry.handed.front()?.2.checked_add(self.timeout)
+    }
+
+    fn reserve(&self, bytes: u64) -> bool {
+        let mut windows = self.pool.windows.lock().unwrap();
+        let charged = windows
+            .values()
+            .filter(|entry| entry.through > 0)
+            .map(|entry| entry.bytes)
+            .sum::<u64>();
+        let entry = windows.get_mut(&self.id).unwrap();
+        if entry.through != 0
+            && (entry
+                .handed
+                .front()
+                .is_some_and(|(ordinal, ..)| *ordinal > entry.through.saturating_add(1))
+                || bytes > self.window.saturating_sub(entry.bytes)
+                || bytes > self.aggregate.saturating_sub(charged))
+        {
+            return false;
+        }
+        entry.bytes += bytes;
+        entry.handed.push_back((self.next, bytes, Instant::now()));
+        while entry.through == 0 && entry.bytes > self.window && entry.handed.len() > 1 {
+            entry.bytes -= entry.handed.pop_front().unwrap().1;
+        }
+        true
+    }
+
+    async fn wait(
+        &mut self,
+        publisher: &TrackPublisher,
+        wake: Option<&WaitQueue>,
+        deadline: Option<Instant>,
+    ) -> Wait {
+        use futures_util::FutureExt as _;
+        let mut signal = std::pin::pin!(
+            async {
+                if let Some(wake) = wake {
+                    let _ = wake.wait().await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            }
+            .fuse()
+        );
+        let mut timer = std::pin::pin!(
+            async {
+                if let Some(at) = deadline {
+                    ycoding_core::exec::sleep_until(at).await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            }
+            .fuse()
+        );
+        let mut stopped = std::pin::pin!(self.stop.wait_for(|stopped| *stopped).fuse());
+        let mut closed = std::pin::pin!(publisher.closed().fuse());
+        let updates = if wake.is_some() {
+            &mut self.receipt
+        } else {
+            &mut self.changed
+        };
+        let mut changed = std::pin::pin!(
+            async {
+                if updates.changed().await.is_err() {
+                    return Wait::Closed;
+                }
+                updates.mark_unchanged();
+                Wait::Woke
+            }
+            .fuse()
+        );
+        futures_util::select_biased! {
+            _ = closed => Wait::Closed,
+            _ = stopped => Wait::Stopped,
+            update = changed => update,
+            _ = timer => Wait::Expired,
+            _ = signal => Wait::Woke,
+        }
+    }
+
+    async fn send(&mut self, publisher: &TrackPublisher, bytes: Vec<u8>) -> bool {
+        let until = Instant::now().checked_add(self.timeout);
+        loop {
+            let deadline = self.deadline().or(until);
+            if deadline.is_some_and(|at| at <= Instant::now()) || *self.stop.borrow() {
+                return false;
+            }
+            if self.reserve(bytes.len() as u64) {
+                break;
+            }
+            if !matches!(self.wait(publisher, None, deadline).await, Wait::Woke) {
+                return false;
+            }
+        }
+        use futures_util::FutureExt as _;
+        let Some(deadline) = self.deadline().or(until) else {
+            return false;
+        };
+        let mut send = std::pin::pin!(
+            ycoding_core::exec::timeout_at(deadline, publisher.send_wait(bytes)).fuse()
+        );
+        let mut stopped = std::pin::pin!(self.stop.wait_for(|stop| *stop).fuse());
+        futures_util::select_biased! {
+            _ = stopped => return false,
+            sent = send => if !matches!(sent, Ok(true)) { return false },
+        }
+        self.pool
+            .windows
+            .lock()
+            .unwrap()
+            .get_mut(&self.id)
+            .unwrap()
+            .last = self.next;
+        self.next += 1;
+        true
+    }
+}
+
 async fn publish_event(
     publisher: &TrackPublisher,
     mut frame: v5::Frame,
-    next_ordinal: &mut u64,
+    delivery: &mut Delivery,
 ) -> Result<(), (PublishDoneCode, &'static str)> {
     let backpressure = (PublishDoneCode::TooFarBehind, "track backpressure");
     let connection_key = frame
         .connection_epoch
         .as_deref()
         .map_or(0, crate::wire_trace::connection_key);
-    frame.delivery_ordinal = Some(*next_ordinal);
-    if let Some(bytes) = bounded_frame(&frame) {
-        if !publisher.send_wait(bytes).await {
+    frame.delivery_ordinal = Some(delivery.next);
+    let fits_window = frame.encoded_len() as u64 <= delivery.window
+        || delivery.pool.windows.lock().unwrap()[&delivery.id].through == 0;
+    if fits_window && let Some(bytes) = bounded_frame(&frame) {
+        if !delivery.send(publisher, bytes).await {
             if !publisher.is_closed() {
                 operations::record_keyed(
                     Metric::MoqTrackBackpressure,
@@ -944,7 +1219,6 @@ async fn publish_event(
             }
             return Err(backpressure);
         }
-        *next_ordinal += 1;
         return Ok(());
     }
     let encoded_frame_bytes = frame.encoded_len();
@@ -993,12 +1267,12 @@ async fn publish_event(
                 },
             });
         }
-        frame.delivery_ordinal = Some(*next_ordinal);
+        frame.delivery_ordinal = Some(delivery.next);
         let bytes = bounded_frame(&frame).ok_or((
             PublishDoneCode::InternalError,
             "event fragment exceeds frame bound",
         ))?;
-        if !publisher.send_wait(bytes).await {
+        if !delivery.send(publisher, bytes).await {
             if !publisher.is_closed() {
                 operations::record_keyed(
                     Metric::MoqTrackBackpressure,
@@ -1009,7 +1283,6 @@ async fn publish_event(
             }
             return Err(backpressure);
         }
-        *next_ordinal += 1;
     }
     operations::record_keyed(Metric::MoqEventFragmented, 1, Outcome::Ok, connection_key);
     Ok(())
@@ -1069,7 +1342,7 @@ pub(crate) async fn run_session_live_track(
     connection_epoch: String,
     source_epoch: String,
     remote_owner: Option<session::Info>,
-    mut stop: watch::Receiver<bool>,
+    mut delivery: Delivery,
 ) {
     let session_text = convert::readable(session_id.as_lossless());
     let track_name = format!("session/{session_text}/live");
@@ -1094,11 +1367,10 @@ pub(crate) async fn run_session_live_track(
     // The feed subscription exists before SUBSCRIBE_OK, so a snapshot read after the client sees
     // the track accepted covers every event the track does not deliver.
     let publisher = request.accept(1);
-    let mut next_ordinal = 1u64;
     let mut subgroups: HashMap<LiveLane, SubgroupPublisher> = HashMap::new();
 
     loop {
-        if *stop.borrow() {
+        if *delivery.stop.borrow() {
             for (_, delta) in subgroups.drain() {
                 delta.finish();
             }
@@ -1167,7 +1439,7 @@ pub(crate) async fn run_session_live_track(
                                 record,
                             );
                             if let Err((code, reason)) =
-                                publish_event(&publisher, frame, &mut next_ordinal).await
+                                publish_event(&publisher, frame, &mut delivery).await
                             {
                                 tracing::info!(
                                     connection = %connection_epoch,
@@ -1261,23 +1533,14 @@ pub(crate) async fn run_session_live_track(
                 }
             }
         }
-        enum Wait {
-            Closed,
-            Stopped,
-            Woke,
-        }
-        let wait = {
-            use futures_util::FutureExt as _;
-            let mut closed = std::pin::pin!(publisher.closed().fuse());
-            let mut stopped = std::pin::pin!(stop.wait_for(|stopped| *stopped).fuse());
-            let mut woke = std::pin::pin!(wake.wait().fuse());
-            futures_util::select! {
-                _ = closed => Wait::Closed,
-                _ = stopped => Wait::Stopped,
-                _ = woke => Wait::Woke,
+        match delivery
+            .wait(&publisher, Some(&wake), delivery.deadline())
+            .await
+        {
+            Wait::Expired => {
+                publisher.end(PublishDoneCode::TooFarBehind, "track credit expired");
+                return;
             }
-        };
-        match wait {
             Wait::Closed => return,
             Wait::Stopped => {
                 for (_, delta) in subgroups.drain() {
@@ -1297,7 +1560,7 @@ pub(crate) async fn run_index_track(
     connection_epoch: String,
     source_epoch: String,
     remote: bool,
-    mut stop: watch::Receiver<bool>,
+    mut delivery: Delivery,
 ) {
     let sub_id = "track:index";
     let scope = v5::Scope {
@@ -1312,10 +1575,9 @@ pub(crate) async fn run_index_track(
         publisher.end(PublishDoneCode::InternalError, "subscriber unavailable");
         return;
     };
-    let mut next_ordinal = 1u64;
 
     loop {
-        if *stop.borrow() {
+        if *delivery.stop.borrow() {
             publisher.end(PublishDoneCode::GoingAway, "connection closing");
             return;
         }
@@ -1336,7 +1598,7 @@ pub(crate) async fn run_index_track(
                         record,
                     );
                     if let Err((code, reason)) =
-                        publish_event(&publisher, frame, &mut next_ordinal).await
+                        publish_event(&publisher, frame, &mut delivery).await
                     {
                         tracing::info!(
                             connection = %connection_epoch,
@@ -1366,23 +1628,14 @@ pub(crate) async fn run_index_track(
                 }
             }
         }
-        enum Wait {
-            Closed,
-            Stopped,
-            Woke,
-        }
-        let wait = {
-            use futures_util::FutureExt as _;
-            let mut closed = std::pin::pin!(publisher.closed().fuse());
-            let mut stopped = std::pin::pin!(stop.wait_for(|stopped| *stopped).fuse());
-            let mut woke = std::pin::pin!(wake.wait().fuse());
-            futures_util::select! {
-                _ = closed => Wait::Closed,
-                _ = stopped => Wait::Stopped,
-                _ = woke => Wait::Woke,
+        match delivery
+            .wait(&publisher, Some(&wake), delivery.deadline())
+            .await
+        {
+            Wait::Expired => {
+                publisher.end(PublishDoneCode::TooFarBehind, "track credit expired");
+                return;
             }
-        };
-        match wait {
             Wait::Closed => return,
             Wait::Stopped => {
                 publisher.end(PublishDoneCode::GoingAway, "connection closing");
@@ -1404,7 +1657,7 @@ pub(crate) async fn run_session_log_track(
     connection_epoch: String,
     source_epoch: String,
     remote_owner: Option<session::Info>,
-    stop: watch::Receiver<bool>,
+    delivery: Delivery,
 ) {
     run_session_log_track_with_subscribe(
         publisher,
@@ -1416,7 +1669,7 @@ pub(crate) async fn run_session_log_track(
         connection_epoch,
         source_epoch,
         remote_owner,
-        stop,
+        delivery,
         |core, session_id, notify| {
             core.events.subscribe_durable_only(
                 Scope::Session(session_id.clone()),
@@ -1439,7 +1692,7 @@ async fn run_session_log_track_with_subscribe<S>(
     connection_epoch: String,
     source_epoch: String,
     remote_owner: Option<session::Info>,
-    mut stop: watch::Receiver<bool>,
+    mut delivery: Delivery,
     subscribe: S,
 ) where
     S: Fn(
@@ -1467,13 +1720,12 @@ async fn run_session_log_track_with_subscribe<S>(
     } else {
         None
     };
-    let mut next_ordinal = 1u64;
     let mut last_created_ms = 0i64;
     let mut dirty = true;
     let mut hydrated = false;
 
     loop {
-        if *stop.borrow() {
+        if *delivery.stop.borrow() {
             publisher.end(PublishDoneCode::GoingAway, "connection closing");
             return;
         }
@@ -1567,7 +1819,7 @@ async fn run_session_log_track_with_subscribe<S>(
                         event_record,
                     );
                     if let Err((code, reason)) =
-                        publish_event(&publisher, frame, &mut next_ordinal).await
+                        publish_event(&publisher, frame, &mut delivery).await
                     {
                         tracing::info!(
                             connection = %connection_epoch,
@@ -1608,7 +1860,7 @@ async fn run_session_log_track_with_subscribe<S>(
                         synced_record,
                     );
                     if let Err((code, reason)) =
-                        publish_event(&publisher, frame, &mut next_ordinal).await
+                        publish_event(&publisher, frame, &mut delivery).await
                     {
                         tracing::info!(
                             connection = %connection_epoch,
@@ -1659,23 +1911,14 @@ async fn run_session_log_track_with_subscribe<S>(
         if dirty {
             continue;
         }
-        enum Wait {
-            Closed,
-            Stopped,
-            Woke,
-        }
-        let wait = {
-            use futures_util::FutureExt as _;
-            let mut closed = std::pin::pin!(publisher.closed().fuse());
-            let mut stopped = std::pin::pin!(stop.wait_for(|stopped| *stopped).fuse());
-            let mut woke = std::pin::pin!(wake.wait().fuse());
-            futures_util::select! {
-                _ = closed => Wait::Closed,
-                _ = stopped => Wait::Stopped,
-                _ = woke => Wait::Woke,
+        match delivery
+            .wait(&publisher, Some(&wake), delivery.deadline())
+            .await
+        {
+            Wait::Expired => {
+                publisher.end(PublishDoneCode::TooFarBehind, "track credit expired");
+                return;
             }
-        };
-        match wait {
             Wait::Closed => return,
             Wait::Stopped => {
                 publisher.end(PublishDoneCode::GoingAway, "connection closing");
@@ -2049,6 +2292,49 @@ mod tests {
     }
 
     #[test]
+    fn task_index_uses_the_encoded_change_without_forwarding_content() {
+        use ycoding_core::ycoding_schema::session_orchestration::{Change, Progress};
+
+        let (core, _store) = test_core();
+        let progress = Change::Progressed {
+            progress: Progress {
+                text: "private progress".into(),
+                time: NonNegativeInt::new(1).unwrap(),
+            },
+        };
+        let lost = Change::Lost {
+            excerpt: Some("private excerpt".into()),
+        };
+        for (change, detail, terminal) in [
+            (progress, "progressed", false),
+            (Change::CancelRequested, "cancel_requested", false),
+            (Change::Cancelled, "cancelled", true),
+            (Change::Completed { excerpt: None }, "completed", true),
+            (lost, "lost", true),
+        ] {
+            let task = durable_item(
+                "session.task.updated.1",
+                ObjectEncoder::new()
+                    .field("sessionID", &LosslessString::from("ses_1"))
+                    .field("change", &change)
+                    .finish(),
+            );
+            for remote in [false, true] {
+                let record = index_notice(&task, &core, remote).unwrap();
+                assert!(validate_binary("ycoding.v5.IndexNotice", &record.event.payload).is_ok());
+                let notice = v5::IndexNotice::decode(record.event.payload.as_slice()).unwrap();
+                assert_eq!(notice.session_id.as_deref(), Some("ses_1"));
+                assert_eq!(notice.durable_seq, Some(7));
+                assert_eq!(notice.detail.as_deref(), Some(detail));
+                assert_eq!(notice.task_completed, Some(terminal));
+                assert!(notice.secondary_detail.is_none());
+                assert!(notice.title.is_none());
+                assert!(notice.directory.is_none());
+            }
+        }
+    }
+
+    #[test]
     fn index_notice_treats_lost_task_status_as_terminal() {
         let (core, _store) = test_core();
         for (status, expected_completed) in [
@@ -2289,7 +2575,15 @@ mod tests {
             "conn-test".into(),
             "source-test".into(),
             None,
-            stop_rx,
+            DynamicTracks::default().open_with_limits(
+                "test",
+                (
+                    limits::EVENT_WINDOW_BYTES,
+                    limits::EVENT_WINDOW_BYTES,
+                    limits::DELIVERY_TIMEOUT_MS,
+                ),
+                stop_rx,
+            ),
             |_, _, _| Err(ycoding_core::event_feed::ResumeError::Ahead { latest: 0 }),
         ));
 

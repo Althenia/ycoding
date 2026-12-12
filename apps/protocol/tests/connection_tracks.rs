@@ -718,6 +718,308 @@ fn per_track_independent_windows_and_ordinals() {
     assert_eq!(frame_b2.delivery_ordinal, Some(2));
 }
 
+fn queue_stop(client: &mut Connection, reserved: u64, now: u64) -> String {
+    client
+        .request(
+            3009,
+            session_scope("ses_a"),
+            v5::BrowserStopRequest {
+                params: v5::BrowserStopRequestParams {
+                    session_id: text("ses_a"),
+                },
+            }
+            .encode_to_vec(),
+            reserved,
+            now,
+        )
+        .unwrap()
+}
+
+#[test]
+fn transport_audit_read_preference_cannot_starve_an_eligible_mutation() {
+    for tracks in [false, true] {
+        let (mut client, mut server) = establish_pair(Budgets::default(), tracks);
+        let write = queue_stop(&mut client, 128, 4);
+        let mut observed = false;
+        for now in 5..21 {
+            client
+                .request(3039, machine_scope(), Vec::new(), 128, now)
+                .unwrap();
+            let (frame, _, _) = handoff_one(&mut client, now).unwrap();
+            let decisions = deliver(&mut server, frame, now);
+            let [Decision::Request(request)] = decisions.as_slice() else {
+                panic!("expected one dispatched request")
+            };
+            if now == 5 {
+                assert_eq!(
+                    request.operation_id, 3039,
+                    "keep the initial read preference"
+                );
+            }
+            if request.request_id == write {
+                observed = true;
+                break;
+            }
+        }
+        assert!(observed, "16 consecutive reads bypassed a ready mutation");
+    }
+}
+
+#[test]
+fn transport_audit_only_independent_work_may_pass_a_window_blocked_mutation() {
+    for tracks in [false, true] {
+        let budgets = Budgets {
+            normal_window_bytes: 1024,
+            ..Budgets::default()
+        };
+        let (mut client, mut server) = establish_pair(budgets, tracks);
+        client
+            .request(3039, machine_scope(), vec![], 128, 4)
+            .unwrap();
+        let (first, _, _) = handoff_one(&mut client, 4).unwrap();
+        let ordinal = first.delivery_ordinal.unwrap();
+        deliver(&mut server, first, 4);
+        server.consume(v5::LedgerClass::Normal, ordinal, 4).unwrap();
+        let earlier = queue_stop(&mut client, 1024, 5);
+        let later = queue_stop(&mut client, 128, 5);
+        let read = client
+            .request(3039, machine_scope(), vec![], 128, 5)
+            .unwrap();
+        let (sibling, _, _) = handoff_one(&mut client, 5).unwrap();
+        let ordinal = sibling.delivery_ordinal.unwrap();
+        assert!(matches!(
+            deliver(&mut server, sibling, 5).as_slice(),
+            [Decision::Request(request)] if request.request_id == read
+        ));
+        server.consume(v5::LedgerClass::Normal, ordinal, 5).unwrap();
+        assert!(
+            handoff_one(&mut client, 5).is_none(),
+            "later mutation passed an older mutation for the same Session"
+        );
+        let (credit, _, _) = handoff_one(&mut server, 40).unwrap();
+        deliver(&mut client, credit, 40);
+        for expected in [earlier, later] {
+            let (frame, _, _) = handoff_one(&mut client, 40).unwrap();
+            assert!(matches!(
+                deliver(&mut server, frame, 40).as_slice(),
+                [Decision::Request(request)] if request.request_id == expected
+            ));
+        }
+    }
+}
+
+#[test]
+fn transport_audit_rate_blocked_cancel_cannot_lend_an_occupied_peer_slot() {
+    for tracks in [false, true] {
+        let budgets = Budgets {
+            tiny_rate: 1,
+            rate_window_ms: 100,
+            ..Budgets::default()
+        };
+        let (mut client, mut server) = establish_pair(budgets, tracks);
+        let mut ids = Vec::new();
+        for _ in 0..ycoding_protocol::limits::PENDING_REQUESTS {
+            ids.push(
+                client
+                    .request(3039, machine_scope(), vec![], 128, 4)
+                    .unwrap(),
+            );
+            let (frame, _, _) = handoff_one(&mut client, 4).unwrap();
+            assert!(matches!(
+                deliver(&mut server, frame, 4).as_slice(),
+                [Decision::Request(_)]
+            ));
+        }
+        assert_eq!(server.stats().pending_requests, ids.len());
+        let cancelled = &ids[0];
+        assert!(matches!(
+            client.cancel_request(cancelled, 5).unwrap().as_slice(),
+            [Decision::Settled { request_id, outcome: Outcome::Unknown }] if request_id == cancelled
+        ));
+        let replacement = client.request(3039, machine_scope(), vec![], 128, 5);
+        assert!(
+            handoff_one(&mut client, 5).is_none(),
+            "replacement would reach the full peer before the paced Cancel"
+        );
+        let (cancel, _, _) = handoff_one(&mut client, 130).unwrap();
+        assert!(matches!(
+            deliver(&mut server, cancel, 130).as_slice(),
+            [Decision::CancelWork { target: v5::cancel::Target::RequestId(id), .. }] if id == cancelled
+        ));
+        let replacement = match replacement {
+            Ok(id) => id,
+            Err(ProtocolError::Limit) => client
+                .request(3039, machine_scope(), vec![], 128, 130)
+                .unwrap(),
+            Err(error) => panic!("unexpected replacement error: {error:?}"),
+        };
+        let (frame, _, _) = handoff_one(&mut client, 130).unwrap();
+        assert!(matches!(
+            deliver(&mut server, frame, 130).as_slice(),
+            [Decision::Request(request)] if request.request_id == replacement
+        ));
+        assert_eq!(server.stats().pending_requests, ids.len());
+        assert!(!server.is_closed());
+    }
+}
+
+#[test]
+fn transport_audit_three_ready_legacy_sessions_each_get_a_turn() {
+    let budgets = Budgets {
+        interactive_coalesce_ms: 0,
+        ..Budgets::default()
+    };
+    let (mut client, mut server) = establish_pair(budgets, false);
+    for session in ["ses_a", "ses_b", "ses_c"] {
+        subscribe_session(&mut client, &mut server, session, session, 10);
+    }
+    drain_controls(&mut client, &mut server, 45);
+    for session in ["ses_a", "ses_b", "ses_c"] {
+        for seq in 1..=3 {
+            let mut record = durable_event(&format!("{session}-{seq}"), seq);
+            record.durable.as_mut().unwrap().aggregate_id = session.into();
+            server
+                .enqueue_event(
+                    record,
+                    EventMetadata {
+                        subscription_id: session.into(),
+                        scope: session_scope(session),
+                        source_epoch: "source".into(),
+                        message_id: None,
+                        priority: v5::PriorityMode::Interactive,
+                    },
+                    50,
+                )
+                .unwrap();
+        }
+    }
+    for _ in 0..3 {
+        let mut seen = BTreeSet::new();
+        for _ in 0..3 {
+            let (frame, _, _) = handoff_one(&mut server, 50).unwrap();
+            let Some(v5::frame::Body::EventBatch(batch)) = frame.body else {
+                panic!("expected ready event batch")
+            };
+            seen.insert(batch.subscription_id);
+        }
+        assert_eq!(seen.len(), 3, "a hot pair monopolized the legacy rotation");
+    }
+}
+
+fn declared_bulk(
+    client: &mut Connection,
+    server: &mut Connection,
+    transfer: &str,
+    length: u64,
+) -> v5::BulkStart {
+    let request_id = client
+        .request(3039, machine_scope(), vec![], 128, 4)
+        .unwrap();
+    let (frame, _, _) = handoff_one(client, 4).unwrap();
+    let ordinal = frame.delivery_ordinal.unwrap();
+    assert!(matches!(
+        deliver(server, frame, 4).as_slice(),
+        [Decision::Request(request)] if request.request_id == request_id
+    ));
+    server.consume(v5::LedgerClass::Normal, ordinal, 4).unwrap();
+    v5::BulkStart {
+        request_id,
+        transfer_id: transfer.into(),
+        operation_id: 3039,
+        type_name: v5::ServerGetResult::full_name(),
+        content_kind: v5::ContentKind::TypedMessage as i32,
+        byte_count: length,
+        chunk_count: length.div_ceil(ycoding_protocol::limits::BULK_PIECE_BYTES) as u32,
+    }
+}
+
+#[test]
+fn transport_audit_bulk_sender_respects_the_receivers_aggregate_assembly_limit() {
+    let cap = ycoding_protocol::limits::BULK_MESSAGE_BYTES;
+    for tracks in [false, true] {
+        let (mut client, mut server) = establish_pair(Budgets::default(), tracks);
+        let first = declared_bulk(&mut client, &mut server, "first", cap / 2);
+        let second = declared_bulk(&mut client, &mut server, "second", cap / 2 + 1);
+        let first_id = first.request_id.clone();
+        server
+            .enqueue(v5::frame::Body::BulkStart(first), 256, 5)
+            .unwrap();
+        let (sent, _, _) = handoff_one(&mut server, 5).unwrap();
+        assert!(matches!(sent.body, Some(v5::frame::Body::BulkStart(_))));
+        let body = v5::frame::Body::BulkStart(second);
+        let queued = server.enqueue(body.clone(), 256, 5);
+        assert!(matches!(queued, Ok(()) | Err(ProtocolError::Limit)));
+        assert!(
+            handoff_one(&mut server, 5).is_none(),
+            "two legal declarations would exceed the peer's assembly cap by one byte"
+        );
+        client.cancel_request(&first_id, 6).unwrap();
+        let (cancel, _, _) = handoff_one(&mut client, 6).unwrap();
+        deliver(&mut server, cancel, 6);
+        if queued.is_err() {
+            server.enqueue(body, 256, 6).unwrap();
+        }
+        let (sent, _, _) = handoff_one(&mut server, 6).unwrap();
+        assert!(matches!(
+            sent.body,
+            Some(v5::frame::Body::BulkStart(start)) if start.transfer_id == "second"
+        ));
+    }
+}
+
+#[test]
+fn transport_audit_stalled_bulk_releases_sender_slot_and_preserves_sibling() {
+    let budgets = Budgets {
+        delivery_timeout_ms: 50,
+        credit_delay_ms: 100,
+        ..Budgets::default()
+    };
+    let (mut client, mut server) = establish_pair(budgets, true);
+    let first = declared_bulk(&mut client, &mut server, "slow", 1024);
+    let second = declared_bulk(&mut client, &mut server, "other", 1024);
+    server
+        .enqueue(v5::frame::Body::BulkStart(first), 256, 5)
+        .unwrap();
+    let (_, track, _) = handoff_one(&mut server, 5).unwrap();
+    assert_eq!(track.as_deref(), Some("bulk/slow"));
+    server
+        .enqueue(v5::frame::Body::BulkStart(second), 256, 6)
+        .unwrap();
+    assert!(matches!(
+        server.advance(55).as_slice(),
+        [Decision::TrackStalled { track_id }] if track_id == "bulk/slow"
+    ));
+    server.reset_track("bulk/slow", 55);
+    assert!(!server.is_closed());
+    assert_eq!(server.stats().pending_requests, 1);
+    assert_eq!(server.outgoing_transfer_bytes("slow"), None);
+    assert_eq!(server.outgoing_transfer_bytes("other"), Some(0));
+    let (_, track, _) = handoff_one(&mut server, 55).unwrap();
+    assert_eq!(track.as_deref(), Some("bulk/other"));
+}
+
+#[test]
+fn transport_audit_reset_of_partial_bulk_settles_once_and_refunds_assembly() {
+    let (mut client, mut server) = establish_pair(Budgets::default(), true);
+    let start = declared_bulk(&mut client, &mut server, "partial", 1024);
+    let id = start.request_id.clone();
+    server
+        .enqueue(v5::frame::Body::BulkStart(start), 256, 5)
+        .unwrap();
+    let (frame, _, _) = handoff_one(&mut server, 5).unwrap();
+    deliver(&mut client, frame, 5);
+    assert_eq!(client.stats().reassembly_reserved_bytes, 1024);
+    let decisions = client.reset_track("bulk/partial", 6);
+    assert_eq!(client.stats().reassembly_reserved_bytes, 0);
+    assert_eq!(client.stats().pending_requests, 0);
+    assert!(matches!(
+        decisions.as_slice(),
+        [Decision::Settled { request_id, outcome: Outcome::Unknown }] if request_id == &id
+    ));
+    assert!(client.reset_track("bulk/partial", 7).is_empty());
+    assert!(!client.is_closed());
+}
+
 #[test]
 fn priority_and_round_robin_scheduling() {
     let budgets = Budgets {

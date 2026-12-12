@@ -129,6 +129,7 @@ pub(super) struct Wake {
     presentations: std::sync::mpsc::SyncSender<()>,
     stopped: Arc<AtomicBool>,
     shutdown: Arc<WaitQueue>,
+    analytics: Arc<std::sync::OnceLock<ycoding_core::ycoding_store::analytics::Shutdown>>,
 }
 
 impl Wake {
@@ -264,6 +265,7 @@ impl Composition {
             presentations,
             stopped: Arc::new(AtomicBool::new(false)),
             shutdown: Arc::new(WaitQueue::new()),
+            analytics: Arc::default(),
         };
         let inputs = Arc::new(Mutex::new(None));
         let maintainers = Arc::new(Mutex::new(None));
@@ -401,6 +403,9 @@ impl Composition {
     /// the blocking pool, in the same order as `close`.
     pub async fn stop_reports(&self) -> Result<(), Failure> {
         self.wake.stopped.store(true, Ordering::Release);
+        if let Some(signal) = self.wake.analytics.get() {
+            signal.stop();
+        }
         let consumers = self
             .consumers
             .lock()
@@ -427,6 +432,9 @@ impl Composition {
 
     fn stop_reports_now(&self) -> Result<(), Failure> {
         self.wake.stopped.store(true, Ordering::Release);
+        if let Some(signal) = self.wake.analytics.get() {
+            signal.stop();
+        }
         if let Some(mut consumers) = self
             .consumers
             .lock()
@@ -507,6 +515,9 @@ fn contained<T>(stage: &'static str, work: impl FnOnce() -> T) -> Option<T> {
 impl Maintainer {
     fn stop(&mut self) -> Result<(), Failure> {
         self.wake.stopped.store(true, Ordering::Release);
+        if let Some(signal) = self.wake.analytics.get() {
+            signal.stop();
+        }
         self.wake.shutdown.wake_all();
         let _ = self.wake.sender.try_send(());
         let _ = self.wake.mirror.try_send(());
@@ -629,6 +640,10 @@ fn maintain(
             }
         }
     };
+    let _ = wake.analytics.set(engine.shutdown_signal());
+    if wake.stopped.load(Ordering::Acquire) {
+        return;
+    }
     let handle = engine.handle();
     use ycoding_core::ycoding_store::{
         analytics::{
@@ -685,6 +700,9 @@ fn maintain(
                     .maintain()
                     .map(|maintenance| (Some(maintenance), false))
             });
+            if wake.stopped.load(Ordering::Acquire) {
+                break;
+            }
             if matches!(&result, Some(Ok((Some(Maintenance::Pending), _))))
                 || !matches!(&result, Some(Ok(_)))
             {
@@ -1112,6 +1130,7 @@ mod tests {
             presentations,
             stopped: Arc::new(AtomicBool::new(false)),
             shutdown: Arc::new(WaitQueue::new()),
+            analytics: Arc::default(),
         };
         let (result, finished) = std::sync::mpsc::channel();
         let worker_wake = wake.clone();

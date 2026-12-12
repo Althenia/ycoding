@@ -1,5 +1,6 @@
 mod board;
 mod types;
+pub(crate) use board::Boards;
 pub use board::TaskOptions;
 pub use types::{
     AnswerInput, AssignInput, AttachInput, AttachResult, AuthorizeLocation, CreateContext,
@@ -18,10 +19,11 @@ use crate::{
     event_feed::{self, Payload},
     job,
     session::{
-        autonomy, execution, family, orchestration, outstanding, pending,
+        autonomy, execution, family, index::ActivityPartition, orchestration, pending,
         projector::random_event_id, prompt_cache, review_fold, step_boundary, store,
     },
 };
+use futures_util::{StreamExt, TryStreamExt, stream};
 use ring::digest;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -205,17 +207,67 @@ impl Runtime {
     pub async fn settings(&self) -> Result<c::Settings, Error> {
         self.0.decisions.settings().await
     }
-    pub async fn get(&self, id: &c::GroupId) -> Result<c::Info, Error> {
-        let group = self.0.coordination.get(id)?;
-        let scope = scope(&group);
-        let running = self.running(&scope)?;
-        let master = self
-            .participant(&scope, &group.master_session_id, &running)
+    async fn read_project<T: Send + 'static>(
+        &self,
+        work: impl FnOnce(&Self) -> Result<T, Error> + Send + 'static,
+    ) -> Result<T, Error> {
+        let runtime = self.clone();
+        crate::exec::spawn_read_blocking(move || work(&runtime))
+            .await
+            .map_err(|_| Error::refused("Project read unavailable"))?
+    }
+
+    async fn check_revision(&self, id: &c::GroupId, revision: c::Revision) -> Result<(), Error> {
+        let id = id.clone();
+        self.read_project(move |runtime| {
+            let snapshot = runtime.client().snapshot()?;
+            let row = snapshot
+                .get::<ycoding_store::coordination::GroupTable>(&key(id.as_lossless()))?
+                .ok_or_else(super::error::not_found)?;
+            if row.revision != revision.get() {
+                return Err(super::error::conflict().into());
+            }
+            Ok(())
+        })
+        .await
+    }
+
+    async fn participants(
+        &self,
+        scope: &Scope,
+        include_master: bool,
+        revision: c::Revision,
+    ) -> Result<Vec<c::Participant>, Error> {
+        let activity = self.0.sessions.index_snapshot()?.activity.clone();
+        let shared = Arc::new(scope.clone());
+        let ids = include_master
+            .then_some(&scope.master_session_id)
+            .into_iter()
+            .chain(&scope.member_session_ids)
+            .cloned()
+            .collect::<Vec<_>>();
+        let members = stream::iter(ids)
+            .map(|id| {
+                let scope = shared.clone();
+                let activity = activity.clone();
+                async move { self.participant(scope, &id, activity).await }
+            })
+            .buffered(8)
+            .try_collect()
             .await?;
-        let mut members = Vec::with_capacity(group.member_session_ids.len());
-        for id in &group.member_session_ids {
-            members.push(self.participant(&scope, id, &running).await?);
-        }
+        self.check_revision(&scope.group_id, revision).await?;
+        Ok(members)
+    }
+
+    pub async fn get(&self, id: &c::GroupId) -> Result<c::Info, Error> {
+        let id = id.clone();
+        let group = self
+            .read_project(move |runtime| runtime.0.coordination.get(&id))
+            .await?;
+        let mut members = self
+            .participants(&scope(&group), true, group.revision)
+            .await?;
+        let master = members.remove(0);
         Ok(c::Info {
             id: group.id,
             name: group.name,
@@ -229,9 +281,8 @@ impl Runtime {
         })
     }
     pub async fn summaries(&self) -> Result<Vec<c::GroupSummary>, Error> {
-        self.0
-            .coordination
-            .list()?
+        self.read_project(|runtime| runtime.0.coordination.list())
+            .await?
             .into_iter()
             .map(|group| {
                 Ok(c::GroupSummary {
@@ -249,13 +300,19 @@ impl Runtime {
             .collect()
     }
     pub async fn roster(&self, caller: &session::Id) -> Result<Roster, Error> {
-        let scope = self.scope_for(caller)?;
-        let group = self.0.coordination.get(&scope.group_id)?;
-        let running = self.running(&scope)?;
-        let mut members = Vec::with_capacity(scope.member_session_ids.len());
-        for id in &scope.member_session_ids {
-            members.push(self.participant(&scope, id, &running).await?);
-        }
+        let caller = caller.clone();
+        let group = self
+            .read_project(move |runtime| {
+                let access = runtime.scope_for(&caller)?;
+                let group = runtime.0.coordination.get(&access.group_id)?;
+                if access != scope(&group) {
+                    return Err(super::error::conflict().into());
+                }
+                Ok(group)
+            })
+            .await?;
+        let scope = scope(&group);
+        let members = self.participants(&scope, false, group.revision).await?;
         Ok(Roster {
             project: RosterProject {
                 id: scope.group_id,
@@ -368,10 +425,12 @@ impl Runtime {
             return Ok(Some(waiting_message(target, &waiting)));
         }
         if let Nullable::Value(limit) = current.settings.concurrency {
-            let running = self.running(current)?;
+            let index = self.0.sessions.index_snapshot()?;
             let mut busy = BTreeSet::new();
             for id in &current.member_session_ids {
-                if running.contains(id.as_lossless()) || self.0.sessions.has_pending(id)? {
+                if index.activity.running.contains(id.as_lossless())
+                    || self.0.sessions.has_pending(id)?
+                {
                     busy.insert(id);
                 }
             }
@@ -1673,35 +1732,15 @@ impl Runtime {
             .await
     }
     fn descendants_of(&self, member: &session::Id) -> Result<Vec<session::Id>, Error> {
-        let snapshot = self.0.coordination.client().snapshot()?;
-        let mut seen = BTreeSet::from([member.as_lossless().clone()]);
-        let mut queue = vec![member.as_lossless().clone()];
+        let index = self.0.sessions.index_snapshot()?;
+        let mut seen = BTreeSet::from([member.clone()]);
+        let mut queue = vec![member.clone()];
         let mut found = Vec::new();
         while let Some(parent) = queue.pop() {
-            let prefix = key(&parent);
-            let mut after = None;
-            loop {
-                let page = snapshot.index_range::<SessionTable>(
-                    "session_parent_idx",
-                    IndexQuery {
-                        lower: Bound::Unbounded,
-                        upper: Bound::Unbounded,
-                        prefix: Some(&prefix),
-                        order: IndexOrder::Ascending,
-                        after: after.as_ref(),
-                        limit: 128,
-                    },
-                )?;
-                let Some(last) = page.last() else {
-                    break;
-                };
-                after = Some(last.cursor.clone());
-                for entry in page {
-                    if entry.record.time_archived.is_none() && seen.insert(entry.record.id.clone())
-                    {
-                        found.push(session::Id::new(entry.record.id.clone())?);
-                        queue.push(entry.record.id);
-                    }
+            for child in index.children_of(parent.as_lossless()) {
+                if !child.archived && seen.insert(child.info.id.clone()) {
+                    found.push(child.info.id.clone());
+                    queue.push(child.info.id.clone());
                 }
             }
         }
@@ -1709,126 +1748,138 @@ impl Runtime {
     }
     async fn participant(
         &self,
-        scope: &Scope,
+        scope: Arc<Scope>,
         id: &session::Id,
-        running: &BTreeSet<LosslessString>,
+        activity: Arc<ActivityPartition>,
     ) -> Result<c::Participant, Error> {
-        let row = self.0.sessions.get(id)?;
-        let own = self.pending(scope, &scope.master_session_id, id).await?;
         let descendants = if id == &scope.master_session_id {
-            vec![]
+            Vec::new()
         } else {
-            self.descendants_of(id)?
-        };
-        let family = if descendants.is_empty() {
-            own.clone()
-        } else {
-            self.pending_of(scope, &scope.master_session_id, id, descendants.clone())
+            let id = id.clone();
+            self.read_project(move |runtime| runtime.descendants_of(&id))
                 .await?
         };
-        let mut pending = family
-            .into_iter()
-            .take(c::MAX_PENDING)
-            .map(|pending| pending.summary)
-            .collect::<Vec<_>>();
-        pending.extend(
-            self.child_questions(&descendants, c::MAX_PENDING - pending.len())?
-                .into_iter()
-                .map(|(question, _)| question),
-        );
-        let state = if !own.is_empty() {
-            c::MemberState::Waiting
-        } else if running.contains(id.as_lossless()) {
-            c::MemberState::Running
-        } else if self.last_failed(id)? {
-            c::MemberState::Failed
+        let own = self.pending(&scope, &scope.master_session_id, id);
+        let (waiting, family) = if descendants.is_empty() {
+            let items = own.await?;
+            (!items.is_empty(), items)
         } else {
-            c::MemberState::Idle
+            let (own, items) = futures_util::try_join!(
+                own,
+                self.pending_of(&scope, &scope.master_session_id, id, descendants.clone())
+            )?;
+            (!own.is_empty(), items)
         };
-        let sender = self
-            .0
-            .senders
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .get(id)
-            .cloned();
-        let driver = match sender {
-            Some(sender)
-                if sender != scope.master_session_id
-                    && running.contains(sender.as_lossless())
-                    && self
+
+        let id = id.clone();
+
+        self.read_project(move |runtime| {
+            let id = &id;
+            let scope = &scope;
+            let row = runtime.0.sessions.get(id)?;
+            let mut pending = family
+                .into_iter()
+                .take(c::MAX_PENDING)
+                .map(|pending| pending.summary)
+                .collect::<Vec<_>>();
+            pending.extend(
+                runtime
+                    .child_questions(&descendants, c::MAX_PENDING - pending.len())?
+                    .into_iter()
+                    .map(|(question, _)| question),
+            );
+            let state = if waiting {
+                c::MemberState::Waiting
+            } else if activity.running.contains(id.as_lossless()) {
+                c::MemberState::Running
+            } else if runtime.last_failed(id)? {
+                c::MemberState::Failed
+            } else {
+                c::MemberState::Idle
+            };
+            let sender = runtime
+                .0
+                .senders
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .get(id)
+                .cloned();
+            let driver = match sender {
+                Some(sender)
+                    if sender != scope.master_session_id
+                        && activity.running.contains(sender.as_lossless())
+                        && runtime
+                            .0
+                            .coordination
+                            .scope_of(&sender)?
+                            .is_some_and(|current| current.group_id == scope.group_id) =>
+                {
+                    runtime
                         .0
-                        .coordination
-                        .scope_of(&sender)?
-                        .is_some_and(|current| current.group_id == scope.group_id) =>
-            {
-                self.0
-                    .sessions
-                    .get(&sender)?
-                    .map(|row| c::ParticipantSession {
-                        session_id: sender,
-                        title: row.title,
-                    })
-            }
-            _ => None,
-        };
-        let newest = self
-            .0
-            .coordination
-            .client()
-            .snapshot()?
-            .index_range::<EventTable>(
-                "event_aggregate_seq_idx",
-                IndexQuery {
-                    lower: Bound::Unbounded,
-                    upper: Bound::Unbounded,
-                    prefix: Some(&key(id.as_lossless())),
-                    order: IndexOrder::Descending,
-                    after: None,
-                    limit: 1,
-                },
-            )?
-            .pop()
-            .map_or(0, |entry| entry.record.created);
-        let (title, location, last_activity) = match row {
-            Some(row) => (
-                row.title,
-                row.location,
-                NonNegativeInt::new(row.time.updated.epoch_millis().max(newest))?,
-            ),
-            None => (
-                "".into(),
-                ycoding_schema::location::Ref {
-                    directory: ycoding_schema::schema::AbsolutePath::new("/")?,
-                    workspace_id: None,
-                },
-                NonNegativeInt::new(0)?,
-            ),
-        };
-        Ok(c::Participant {
-            session_id: id.clone(),
-            title,
-            location,
-            state,
-            last_activity,
-            pending,
-            driven_by: driver,
-            owner: self.owner_of(scope, id)?,
+                        .sessions
+                        .get(&sender)?
+                        .map(|row| c::ParticipantSession {
+                            session_id: sender,
+                            title: row.title,
+                        })
+                }
+                _ => None,
+            };
+            let newest = runtime
+                .0
+                .coordination
+                .client()
+                .snapshot()?
+                .index_range::<EventTable>(
+                    "event_aggregate_seq_idx",
+                    IndexQuery {
+                        lower: Bound::Unbounded,
+                        upper: Bound::Unbounded,
+                        prefix: Some(&key(id.as_lossless())),
+                        order: IndexOrder::Descending,
+                        after: None,
+                        limit: 1,
+                    },
+                )?
+                .pop()
+                .map_or(0, |entry| entry.record.created);
+            let (title, location, last_activity) = match row {
+                Some(row) => (
+                    row.title,
+                    row.location,
+                    NonNegativeInt::new(row.time.updated.epoch_millis().max(newest))?,
+                ),
+                None => (
+                    "".into(),
+                    ycoding_schema::location::Ref {
+                        directory: ycoding_schema::schema::AbsolutePath::new("/")?,
+                        workspace_id: None,
+                    },
+                    NonNegativeInt::new(0)?,
+                ),
+            };
+            Ok(c::Participant {
+                session_id: id.clone(),
+                title,
+                location,
+                state,
+                last_activity,
+                pending,
+                driven_by: driver,
+                owner: runtime.owner_of(scope, id)?,
+            })
         })
+        .await
     }
     async fn state_of(&self, scope: &Scope, id: &session::Id) -> Result<c::MemberState, Error> {
         Ok(self
-            .participant(scope, id, &self.running(scope)?)
+            .participant(
+                Arc::new(scope.clone()),
+                id,
+                self.0.sessions.index_snapshot()?.activity.clone(),
+            )
             .await?
             .state)
-    }
-    fn running(&self, scope: &Scope) -> Result<BTreeSet<LosslessString>, Error> {
-        Ok(outstanding::running_in(
-            &self.0.coordination.client().snapshot()?,
-            std::iter::once(&scope.master_session_id).chain(&scope.member_session_ids),
-            &self.0.jobs,
-            self.0.execution.active(),
-        )?)
     }
     fn owner_of(
         &self,
@@ -2377,29 +2428,28 @@ impl Runtime {
         descendants: &[session::Id],
         limit: usize,
     ) -> Result<Vec<(c::PendingRequest, i64)>, Error> {
-        let snapshot = self.0.coordination.client().snapshot()?;
+        let snapshot = self.0.sessions.index_snapshot()?;
         let mut questions = Vec::new();
         for id in descendants {
             if questions.len() == limit {
                 break;
             }
-            let Some(task) = snapshot.get::<TaskTable>(&key(id.as_lossless()))? else {
+            let Some(task) = snapshot.task(id.as_lossless()) else {
                 continue;
             };
-            let Some(request_id) = task.question_id else {
+            let Some(question) = task
+                .question
+                .as_ref()
+                .filter(|_| task.state == ycoding_schema::session_orchestration::State::Waiting)
+            else {
                 continue;
             };
-            if task.state.as_str() != Some("waiting")
-                || task.question.is_none()
-                || task.question_time.is_none()
-            {
-                continue;
-            }
+            let request_id = question.id.0.clone();
             let fingerprint = prompt_cache::sha256(&prompt_cache::canonical_json(
                 &ObjectEncoder::new()
                     .field("sessionID", id)
                     .field("questionID", &request_id)
-                    .field("revision", &(task.revision as f64))
+                    .field("revision", &(task.revision.get() as f64))
                     .finish(),
             ));
             questions.push((
@@ -2410,7 +2460,7 @@ impl Runtime {
                     fingerprint: fingerprint.as_str().into(),
                     summary: "Managed child question; the parent Session owns the reply".into(),
                 },
-                task.revision,
+                task.revision.get(),
             ));
         }
         Ok(questions)

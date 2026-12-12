@@ -310,6 +310,109 @@ fn native_rows_and_checkpoint_rollback_together_then_lost_ack_reconciles_on_reop
 }
 
 #[test]
+fn maintenance_rebuilds_when_only_the_latest_delete_intent_is_missing() {
+    let _serial = SERIAL.lock().unwrap_or_else(|error| error.into_inner());
+    let (root, store, _worker) = setup();
+    let engine = Engine::start(store.client(), root.0.join("derived"), SOURCES).unwrap();
+    put(&store, 1, 10);
+    engine.rebuild().unwrap();
+    assert_eq!(
+        engine.report(queries()).unwrap()[0],
+        vec![vec![Value::BigInt(10)]]
+    );
+    put(&store, 2, 20);
+    remove(&store, 1);
+    let generation = store
+        .submit(|tx| {
+            let mut state = tx.get::<DeliveryTable>(&[])?.unwrap();
+            let intents = tx.scan::<IntentTable>(Bound::Unbounded, Bound::Unbounded, BATCH_SIZE)?;
+            assert_eq!(intents.len(), 2);
+            let last = intents
+                .iter()
+                .find(|intent| intent.order == state.order)
+                .unwrap();
+            assert!(last.delete);
+            assert!(tx.delete::<IntentTable>(&IntentTable::primary_key(last))?);
+            state.intents -= 1;
+            state.bytes -= last.entry_bytes()?;
+            tx.put::<DeliveryTable>(&state)?;
+            Ok(state.generation)
+        })
+        .unwrap()
+        .wait()
+        .unwrap();
+    assert!((0..8).any(|_| engine.maintain().unwrap() == crate::analytics::Maintenance::Complete));
+    let state = store
+        .snapshot()
+        .unwrap()
+        .get::<DeliveryTable>(&[])
+        .unwrap()
+        .unwrap();
+    assert_eq!(state.applied, state.order);
+    assert_eq!(state.intents, 0);
+    assert_eq!(
+        engine.report(queries()).unwrap()[0],
+        vec![vec![Value::BigInt(20)]]
+    );
+    assert!(state.generation > generation);
+    engine.shutdown().unwrap();
+    store.shutdown().unwrap();
+}
+
+#[test]
+fn shutdown_cancels_active_derivation_before_join_and_settles_queued_receipts() {
+    use std::{sync::mpsc, time::Duration};
+    let _serial = SERIAL.lock().unwrap_or_else(|error| error.into_inner());
+    let (root, store, worker) = setup();
+    drop(worker);
+    let engine = Engine::start(store.client(), root.0.join("derived"), SOURCES).unwrap();
+    let (started, reached) = mpsc::channel();
+    let (release, barrier) = mpsc::channel();
+    *PAGE_BARRIER.lock().unwrap() = Some((started, barrier));
+    let (reply, active) = mpsc::sync_channel(1);
+    let cancellation = Cancellation::default();
+    engine
+        .send(crate::analytics::Command {
+            request: crate::analytics::Request::Operation(Operation::Rebuild, Some(reply)),
+            cancellation: cancellation.clone(),
+            deadline: Instant::now() + REPORT_DEADLINE,
+        })
+        .unwrap();
+    reached.recv_timeout(Duration::from_secs(20)).unwrap();
+    let (reply, queued) = mpsc::sync_channel(1);
+    engine
+        .send(crate::analytics::Command {
+            request: crate::analytics::Request::Maintain(reply),
+            cancellation: Cancellation::default(),
+            deadline: Instant::now() + REPORT_DEADLINE,
+        })
+        .unwrap();
+    let gate = std::thread::spawn(move || {
+        let state = cancellation.0.state.lock().unwrap();
+        let (state, _) = cancellation
+            .0
+            .changed
+            .wait_timeout_while(state, Duration::from_secs(3), |state| !state.cancelled)
+            .unwrap();
+        let cancelled = state.cancelled;
+        drop(state);
+        release.send(()).unwrap();
+        cancelled
+    });
+    engine.shutdown().unwrap();
+    assert!(
+        gate.join().unwrap(),
+        "shutdown waited for an uncancelled worker"
+    );
+    assert!(matches!(active.try_recv(), Ok(Err(Error::Cancelled))));
+    assert!(matches!(
+        queued.try_recv(),
+        Err(mpsc::TryRecvError::Disconnected) | Ok(Err(Error::Closed | Error::Cancelled))
+    ));
+    store.shutdown().unwrap();
+}
+
+#[test]
 fn analytics_queue_deadline_and_cancellation_bounds_leave_canonical_work_available() {
     let _serial = SERIAL.lock().unwrap_or_else(|error| error.into_inner());
     let (root, store, worker) = setup();

@@ -260,6 +260,27 @@ impl Driver {
         });
     }
 
+    pub(super) fn cancel_pending_streams(&mut self, request_id: &str) {
+        let subscriptions = &self.shared.environment.subscriptions;
+        self.streams.retain(|stream| {
+            if !stream.result_handed && stream.request_id == request_id {
+                subscriptions.remove(&self.epoch, &stream.sub_id);
+                return false;
+            }
+            true
+        });
+        self.subs.retain(|sub| {
+            if !sub.result_handed && sub.request_id == request_id {
+                subscriptions.remove(&self.epoch, &sub.sub_id);
+                return false;
+            }
+            true
+        });
+        if !self.subs.iter().any(|sub| sub.follow) {
+            self.follow = None;
+        }
+    }
+
     pub(super) fn note_stream_handed(&mut self, request_id: &str) {
         for stream in self
             .streams

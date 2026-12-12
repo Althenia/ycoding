@@ -90,13 +90,13 @@ pub fn owns_question(
         return Ok(false);
     }
     Ok(owned(
-        &fold(snapshot, &[session_id.as_lossless().clone()])?,
+        fold(snapshot, &[session_id.as_lossless().clone()])?.iter(),
         question_id,
     ))
 }
 
-fn owned(items: &[Folded], question_id: &QuestionId) -> bool {
-    items.iter().any(|item| {
+fn owned<'a>(mut items: impl Iterator<Item = &'a Folded>, question_id: &QuestionId) -> bool {
+    items.any(|item| {
         item.withdrawn.is_none()
             && matches!(item.deferral.kind, Kind::SubagentQuestion | Kind::Recovery)
             && matches!(&item.deferral.origin, Origin::Question { question_id: origin } if origin == question_id)
@@ -109,16 +109,27 @@ pub fn present_task(snapshot: &Snapshot, task: &mut Task) -> Result<(), Error> {
         return Ok(());
     }
     let items = fold(snapshot, &[task.session_id.as_lossless().clone()])?;
-    if let Some(question) = task.question.as_mut().filter(|_| waiting) {
-        question.deferred = owned(&items, &question.id).then_some(true);
-    }
-    task.stopped_recovery = items
-        .iter()
-        .rfind(|item| item.is_stopped_recovery())
-        .map(|item| StoppedRecovery {
-            item_id: item.item_id.clone(),
-        });
+    present_indexed(items.iter(), task);
     Ok(())
+}
+
+pub(super) fn present_indexed<'a>(
+    mut items: impl DoubleEndedIterator<Item = &'a Folded> + Clone,
+    task: &mut Task,
+) {
+    if task.state == State::Waiting
+        && let Some(question) = task.question.as_mut()
+    {
+        question.deferred = owned(items.clone(), &question.id).then_some(true);
+    } else if task.state != State::Lost {
+        return;
+    }
+    task.stopped_recovery =
+        items
+            .rfind(|item| item.is_stopped_recovery())
+            .map(|item| StoppedRecovery {
+                item_id: item.item_id.clone(),
+            });
 }
 
 pub fn stopped_recovery(

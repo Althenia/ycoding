@@ -475,10 +475,10 @@ pub fn ensure_consumer(client: &Client, name: &'static str) -> Result<Position, 
 
 pub fn advance_consumer_tx(tx: &mut Write<'_>, name: &str, sequence: i64) -> Result<(), Error> {
     if name == RETIRED {
-        return Err(Error::Rejected("reserved consumer cursor name"));
+        return Err(tx.reject(Error::Rejected("reserved consumer cursor name")));
     }
-    if sequence < 0 {
-        return Err(Error::Rejected("invalid consumer cursor sequence"));
+    if sequence < 0 || sequence > high_water(tx)? {
+        return Err(tx.reject(Error::Rejected("invalid consumer cursor sequence")));
     }
     let current = cursor(tx, name)?;
     if sequence > current {
@@ -494,7 +494,11 @@ pub fn advance_consumer(client: &Client, name: &'static str, sequence: i64) -> R
     if sequence < 0 {
         return Err(Error::Rejected("invalid consumer cursor sequence"));
     }
-    if position(&client.snapshot()?, name)?.cursor >= sequence {
+    let position = position(&client.snapshot()?, name)?;
+    if sequence > position.high_water {
+        return Err(Error::Rejected("invalid consumer cursor sequence"));
+    }
+    if position.cursor >= sequence {
         return Ok(());
     }
     client
@@ -516,11 +520,21 @@ pub fn read_event_batch(
     batch: usize,
 ) -> Result<EventBatch, Error> {
     let position = position(snapshot, name)?;
-    let behind_floor = position.cursor < retained_floor(snapshot)?;
-    let facts = page(snapshot, position.cursor, batch)?;
-    let mut last_sequence = position.cursor;
+    let floor = retained_floor(snapshot)?;
+    let behind_floor = position.cursor < floor;
+    let mut last_sequence = position.cursor.max(floor);
+    if last_sequence > position.high_water {
+        return Err(Error::Incompatible("usage fact cursor exceeds high water"));
+    }
+    let facts = page(snapshot, last_sequence, batch)?;
+    let exhausted = facts.len() < batch;
     let mut events = Vec::new();
     for fact in facts {
+        if last_sequence.checked_add(1) != Some(fact.sequence)
+            || fact.sequence > position.high_water
+        {
+            return Err(Error::Incompatible("usage fact journal gap"));
+        }
         last_sequence = fact.sequence;
         if fact.change == Change::Put
             && fact.kind.as_str() == Some(session::EventTable::NAME)
@@ -528,6 +542,11 @@ pub fn read_event_batch(
         {
             events.push((fact.sequence, event));
         }
+    }
+    if exhausted && last_sequence != position.high_water {
+        return Err(Error::Incompatible(
+            "usage fact journal high water mismatch",
+        ));
     }
     Ok(EventBatch {
         events,

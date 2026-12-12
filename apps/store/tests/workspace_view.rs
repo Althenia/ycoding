@@ -454,6 +454,116 @@ fn cold_workspace_recovers_a_retired_prefix_and_post_reset_writes() {
 }
 
 #[test]
+fn caught_up_views_do_not_need_background_writer_capacity() {
+    use std::{sync::mpsc, time::Duration};
+    use ycoding_store::{Error, usage_cells};
+
+    let store = Store::disposable(
+        Options {
+            queue_capacity: 1,
+            ..Options::core()
+        },
+        native::catalog(DatabaseKind::Core),
+        Metadata::new([72; 16], 1),
+    )
+    .unwrap();
+    seed(&store);
+    catch_up(&store);
+    assert_eq!(usage_cells::consume(&store).unwrap().position.behind(), 0);
+    assert!((0..4).any(|_| usage_cells::maintain(&store).unwrap()));
+    let (entered, parked) = mpsc::sync_channel(1);
+    let (release, gate) = mpsc::sync_channel(1);
+    let blocker = store
+        .submit(move |_| {
+            entered.send(()).unwrap();
+            gate.recv_timeout(Duration::from_secs(10))
+                .map_err(|_| Error::Rejected("writer gate expired"))
+        })
+        .unwrap();
+    parked.recv_timeout(Duration::from_secs(5)).unwrap();
+    let queued = store.submit_background(|_| Ok(())).unwrap();
+    assert!(matches!(
+        store.submit_background(|_| Ok(())),
+        Err(Error::QueueFull)
+    ));
+    let workspace = workspace_view::consume(&store);
+    let usage = usage_cells::consume(&store);
+    release.send(()).unwrap();
+    blocker.wait().unwrap();
+    queued.wait().unwrap();
+    store.shutdown().unwrap();
+
+    for result in [workspace, usage] {
+        let consumed = result.expect("caught-up view queued a write");
+        assert!(!consumed.changed);
+        assert_eq!(consumed.position.cursor, 3);
+        assert_eq!(consumed.position.behind(), 0);
+    }
+}
+
+#[test]
+fn event_consumer_cannot_checkpoint_past_a_missing_journal_fact() {
+    let root = Root::new("event-gap");
+    let store = create(&root);
+    let name = "test_events";
+    facts::ensure_consumer(&store, name).unwrap();
+    seed(&store);
+    let batch = facts::read_event_batch(&store.snapshot().unwrap(), name, 64).unwrap();
+    assert!(batch.events.is_empty());
+    assert_eq!(batch.last_sequence, 3);
+    assert!(
+        store
+            .submit(|tx| tx.delete::<facts::FactTable>(&tuple_key(&[KeyPart::I64(2)])))
+            .unwrap()
+            .wait()
+            .unwrap()
+    );
+    let snapshot = store.snapshot().unwrap();
+    assert_eq!(facts::retained_floor(&snapshot).unwrap(), 0);
+    assert!(matches!(
+        facts::read_event_batch(&snapshot, name, 64),
+        Err(ycoding_store::Error::Incompatible(_))
+    ));
+    assert_eq!(facts::position(&snapshot, name).unwrap().cursor, 0);
+    drop(snapshot);
+    store.shutdown().unwrap();
+}
+
+#[test]
+fn future_consumer_checkpoint_rejects_the_whole_transaction() {
+    let root = Root::new("future-cursor");
+    let store = create(&root);
+    let name = "test_events";
+    seed(&store);
+    let initial = facts::ensure_consumer(&store, name).unwrap();
+    facts::advance_consumer(&store, name, initial.high_water).unwrap();
+    let before = facts::position(&store.snapshot().unwrap(), name).unwrap();
+    let result = store
+        .submit(move |tx| {
+            project::ProjectTable::insert(tx, &project_row("prj_new", "/new", None))?;
+            let _ = facts::advance_consumer_tx(tx, name, before.high_water + 2);
+            Ok(())
+        })
+        .unwrap()
+        .wait();
+    assert!(
+        result.is_err(),
+        "future checkpoint and sibling mutation committed"
+    );
+    assert_eq!(
+        facts::position(&store.snapshot().unwrap(), name).unwrap(),
+        before
+    );
+    assert!(facts::advance_consumer(&store, name, before.high_water + 1).is_err());
+    facts::advance_consumer(&store, name, before.high_water).unwrap();
+    assert_eq!(
+        facts::position(&store.snapshot().unwrap(), name).unwrap(),
+        before
+    );
+    store.shutdown().unwrap();
+}
+
+#[test]
 fn retirement_uses_both_durable_cursors_and_respects_snapshots_and_backup() {
     use ycoding_store::{TableSpec, backup, usage_cells};
     let journal_bytes = |rows: &[facts::Fact]| {

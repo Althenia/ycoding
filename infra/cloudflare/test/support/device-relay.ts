@@ -67,6 +67,7 @@ async function device(db: Database) {
   let offline: Awaited<ReturnType<RelayDeps["loadOfflineCheck"]>>
   let confirmations = 0
   let disconnected = false
+  let heldRead: { sessionID: string; wait: () => Promise<void> } | undefined
   let deviceActive = false
   let autoResponse: WebSocketRequestResponsePair | undefined
   const ctx = {
@@ -103,6 +104,11 @@ async function device(db: Database) {
     },
     DB: { prepare: (query: string) => ({ bind: (name: string) => ({ first: async () => {
       if (disconnected) { confirmations++; if (!deviceActive) return null }
+      if (query.includes("FROM browser_session") && heldRead?.sessionID === name) {
+        const read = heldRead
+        heldRead = undefined
+        await read.wait()
+      }
       if (query.includes("FROM browser_session"))
         return { id: name, user_id: "owner", created_at: Date.now(), expires_at: Date.now() + 7_200_000, revoked_at: null }
       return { id: "device", user_id: "owner", name: "Device", alias: null, public_key_jwk: publicKey,
@@ -312,6 +318,12 @@ async function device(db: Database) {
     alarms: () => alarms,
     alarmWrites: () => alarmWrites,
     inbound: () => inbound,
+    holdNextBrowserRead(sessionID: string) {
+      const entered = Promise.withResolvers<void>()
+      const release = Promise.withResolvers<void>()
+      heldRead = { sessionID, wait: () => { entered.resolve(); return release.promise } }
+      return { entered: entered.promise, release: release.resolve }
+    },
     confirmations: () => confirmations,
     async advance(ms: number) {
       const end = Date.now() + ms

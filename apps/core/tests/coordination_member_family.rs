@@ -685,6 +685,14 @@ async fn phase_recovered_child_question(family: &Family, runtimes: &Runtimes) {
 #[compio::test]
 async fn detaching_member_ignores_settled_external_subagent_notification_without_assistant_fields()
 {
+    if std::env::var_os("YCODING_TEST_ISOLATED_DETACH").is_none() {
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "detaching_member_ignores_settled_external_subagent_notification_without_assistant_fields"])
+            .env("YCODING_TEST_ISOLATED_DETACH", "1")
+            .status().unwrap();
+        assert!(status.success());
+        return;
+    }
     let family = family().await;
     let runtimes = runtime(&family);
     let member_id = family

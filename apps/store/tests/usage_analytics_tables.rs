@@ -96,17 +96,27 @@ fn optional_outcomes_roundtrip_and_legacy_rows_stay_unreported() {
         );
         row.outcome = outcome.map(Into::into);
         let bytes = resources::UsageAnalyticsRequestTable::encode(&row).unwrap();
-        assert_eq!(bytes[0] & !0x80, 2);
+        assert_eq!(bytes[0] & !0x80, 3);
         assert_eq!(
             resources::UsageAnalyticsRequestTable::decode(&bytes).unwrap(),
             row
         );
+        let mut unreported = row.clone();
+        unreported.usage_reported = None;
+        let mut legacy = common::unwrap_framed(
+            &resources::UsageAnalyticsRequestTable::encode(&unreported).unwrap(),
+        );
+        assert_eq!(legacy.pop(), Some(0));
+        legacy[0] = 2;
+        assert_eq!(
+            resources::UsageAnalyticsRequestTable::decode(&legacy).unwrap(),
+            unreported
+        );
         if outcome.is_none() {
-            let mut legacy = common::unwrap_framed(&bytes);
             legacy[0] = 1;
             assert_eq!(legacy.pop(), Some(0));
             let decoded = resources::UsageAnalyticsRequestTable::decode(&legacy).unwrap();
-            assert_eq!(decoded, row);
+            assert_eq!(decoded, unreported);
             assert!(decoded.outcome.is_none());
         }
         insert(&store, vec![row]);
@@ -411,13 +421,15 @@ fn session_request_task_and_compaction_rows_keep_an_optional_anchor_and_sessions
                 &tables::Task {
                     session_id: "ses_two".into(),
                     parent_id: "ses_one".into(),
-                    parent_assistant_message_id: Some("assistant".into()),
+                    parent_assistant_message_id: Some("msg_assistant".into()),
                     tool_call_id: Some("call".into()),
                     source: Some(Document::from_domain(
                         &ycoding_schema::tool_invocation::Source::Assistant(
                             ycoding_schema::tool_invocation::AssistantSource {
-                                message_id: ycoding_schema::session_message::Id::new("assistant")
-                                    .unwrap(),
+                                message_id: ycoding_schema::session_message::Id::new(
+                                    "msg_assistant",
+                                )
+                                .unwrap(),
                                 call_id: "call".into(),
                             },
                         ),

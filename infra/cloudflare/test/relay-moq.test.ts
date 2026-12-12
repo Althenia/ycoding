@@ -417,6 +417,82 @@ test("relay negotiates all four dual-namespace combinations seamlessly", async (
   }
 })
 
+test.each(["byte cap", "stall deadline"] as const)("delta %s resets only the slow browser subgroup", async (pressure) => {
+  await withDevice(async (d) => {
+    const agent = d.peer("agent", "device", operations, "tracks")
+    const healthy = d.peer("client", "healthy", operations, "tracks")
+    const slow = d.peer("client", "slow", operations, "tracks")
+    for (const peer of [agent, healthy, slow]) await peer.open(120_000)
+    const track = "session/ses_delta/live"
+    const healthyID = await healthy.subscribeTrack(track)
+    await agent.exchange()
+    const upstream = agent.trackEvents.find((event) => event.type === "subscribe" && event.track === track)
+    if (upstream?.type !== "subscribe") throw new Error("Missing upstream subscribe")
+    await agent.acceptTrack(upstream.requestID)
+    await healthy.exchange()
+    const slowID = await slow.subscribeTrack(track)
+    await slow.exchange()
+    expect(slow.trackEvents).toContainEqual(expect.objectContaining({ type: "subscribeOk", requestID: slowID, track }))
+
+    const text = encodeLossless("x".repeat(60_000))
+    const scope = create(ScopeSchema, { target: { case: "session", value: "ses_delta" } })
+    const count = pressure === "byte cap" ? 60 : 36
+    const deltaFrame = (index: number) => {
+      const eventId = `evt_delta_${index}`
+      const payload = encodeStrict(PublicEventSchema, create(PublicEventSchema, {
+        kind: { case: "sessionTextDelta", value: {
+          id: encodeLossless(eventId), created: 1, type: 1,
+          data: { sessionID: encodeLossless("ses_delta"), assistantMessageID: encodeLossless("msg_1"), ordinal: 0n, delta: text },
+        } },
+      }))
+      return encodeStrict(FrameSchema, create(FrameSchema, {
+        revision: 5, ledger: LedgerClass.EVENT,
+        body: { case: "eventBatch", value: {
+          subscriptionId: "sub_delta", scope, sourceEpoch: "epoch",
+          events: [{ eventId, createdMs: 1n, event: { typeName: PublicEventSchema.typeName, payload } }],
+        } },
+      }))
+    }
+    for (let index = 0; index < count; index++) {
+      await agent.sendOnTrack(upstream.requestID, deltaFrame(index), { subgroup: 7, priority: 2 })
+      await healthy.exchange()
+      await agent.exchange()
+    }
+    if (pressure === "stall deadline") await d.advance(defaultBudgets.deliveryTimeoutMs / 2 + 50)
+    await slow.settle()
+    expect(healthy.trackFrames.filter((frame) => frame.requestID === healthyID && frame.subgroup === 7)).toHaveLength(count)
+    expect(healthy.trackEvents.filter((event) => event.type === "subgroupReset")).toEqual([])
+    expect(slow.trackEvents.filter((event) => event.type === "publishDone")).toEqual([])
+    expect(slow.trackEvents).toContainEqual(expect.objectContaining({
+      type: "subgroupReset", requestID: slowID, track, subgroup: 7, code: MOQ_RESET_DELIVERY_TIMEOUT,
+    }))
+    const delivered = slow.trackFrames.length
+    await agent.sendOnTrack(upstream.requestID, deltaFrame(count), { subgroup: 7, priority: 2 })
+    await agent.sendOnTrack(upstream.requestID, deltaFrame(count + 1), { subgroup: 8, priority: 2 })
+    await slow.exchange()
+    await healthy.exchange()
+    expect(slow.trackFrames.slice(delivered).map((frame) => frame.subgroup)).toEqual([8])
+    expect(healthy.trackFrames.slice(count).map((frame) => frame.subgroup)).toEqual([7, 8])
+    await agent.finishSubgroup(upstream.requestID, 7)
+    for (const ordinal of [1n, 2n]) {
+      const durable = sampleEventFrame("ses_delta", "sub_delta", "epoch", `evt_${ordinal}`, ordinal)
+      await agent.sendOnTrack(upstream.requestID, durable, { subgroup: 0, priority: 1 })
+      for (const peer of [healthy, slow]) {
+        await peer.exchange()
+        const frame = peer.trackFrames.at(-1)
+        expect(frame?.track).toBe(track)
+        expect(frame?.subgroup).toBe(0)
+        expect(frame?.bytes).toEqual(durable)
+        expect(peer.connection.state).toBe("established")
+      }
+    }
+    await agent.exchange()
+    expect(agent.trackEvents.filter((event) => event.type === "subscribe")).toHaveLength(1)
+    expect(agent.trackEvents.filter((event) => event.type === "unsubscribe")).toEqual([])
+    expect(d.closed).toEqual([])
+  })
+})
+
 test("two browsers share one upstream session track with zero payload retention and clean ref-counted unsubscribe", async () => {
   await withDevice(async (d) => {
     const agent = d.peer("agent", "device", operations, "tracks")
@@ -920,6 +996,53 @@ test("a session.log result the relay declines for a missing backend epoch keeps 
     await agent.send(result(take(agent, "dispatch", "session.list"), encodeStrict(session_list_ResultSchema, create(session_list_ResultSchema, { data: { data: { items: [] }, cursor: {} } }))))
     await browser.settle(2)
     expect(browser.decisions).toContainEqual(expect.objectContaining({ type: "settled", requestID: listed, status: "success" }))
+  })
+})
+
+test("a retired fan-out cannot prune a same-name replacement during browser authorization", async () => {
+  await withDevice(async (d) => {
+    const agent = d.peer("agent", "device", operations, "tracks")
+    const browser = d.peer("client", "watcher", operations, "tracks")
+    await agent.open(60_000)
+    await browser.open(60_000)
+    const track = "session/ses_rejoin/live"
+    const first = await browser.subscribeTrack(track)
+    await agent.exchange()
+    const original = agent.trackEvents.find((event) => event.type === "subscribe" && event.track === track)
+    if (original?.type !== "subscribe") throw new Error("Missing first upstream subscribe")
+    await agent.acceptTrack(original.requestID)
+    await browser.exchange()
+    expect(browser.trackEvents).toContainEqual(expect.objectContaining({ type: "subscribeOk", requestID: first, track }))
+
+    const gate = d.holdNextBrowserRead("watcher")
+    const stale = sampleEventFrame("ses_rejoin", "sub_old", "epoch", "evt_stale", 1n)
+    const delivery = agent.sendOnTrack(original.requestID, stale)
+    const replacement = async () => {
+      try {
+        await gate.entered
+        await browser.unsubscribeTrack(first)
+        return await browser.subscribeTrack(track)
+      } finally {
+        gate.release()
+        await delivery
+      }
+    }
+    const second = await replacement()
+    await agent.exchange()
+    const next = agent.trackEvents.find((event) => event.type === "subscribe" && event.track === track && event.requestID !== original.requestID)
+    if (next?.type !== "subscribe") throw new Error("Missing replacement upstream subscribe")
+    await agent.acceptTrack(next.requestID)
+    await browser.exchange()
+    expect(browser.trackEvents).toContainEqual(expect.objectContaining({ type: "subscribeOk", requestID: second, track }))
+    const fresh = sampleEventFrame("ses_rejoin", "sub_new", "epoch", "evt_fresh", 1n)
+    await agent.sendOnTrack(next.requestID, fresh)
+    await browser.exchange()
+    expect(browser.trackFrames.map((frame) => [frame.requestID, frame.bytes])).toEqual([[second, fresh]])
+    await browser.unsubscribeTrack(second)
+    await agent.exchange()
+    expect(agent.trackEvents.filter((event) => event.type === "unsubscribe").map((event) => event.requestID))
+      .toEqual([original.requestID, next.requestID])
+    expect(d.closed).toEqual([])
   })
 })
 

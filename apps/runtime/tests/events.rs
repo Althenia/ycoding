@@ -118,6 +118,12 @@ async fn until(client: &mut Client, mut done: impl FnMut(&Client) -> bool) {
     }
 }
 
+async fn location_baseline(session: &str) -> usize {
+    let id = ycoding_core::ycoding_schema::session::Id::new(session).unwrap();
+    world().core.locations.session_async(&id).await.unwrap();
+    world().core.events.subscribers()
+}
+
 async fn subscribers_settle_at(expected: usize) {
     let deadline = Instant::now() + Duration::from_secs(10);
     while world().core.events.subscribers() != expected {
@@ -249,7 +255,7 @@ async fn unsubscribe_ends_the_stream_and_releases_the_feed_subscriber() {
     let _serial = SERIAL.lock().await;
     bounded(async {
         let server = start(services(LocalAuth::disabled(), true), standard().unwrap()).await;
-        let baseline = world().core.events.subscribers();
+        let baseline = location_baseline("ses_auto").await;
         let mut client = Client::open(server.address(), &[]).await.unwrap();
         let id = client
             .send("event.subscribe", global(), subscribe_request(global()))
@@ -290,7 +296,7 @@ async fn disconnect_releases_the_feed_subscriber_and_a_reconnect_resumes_from_th
     let _serial = SERIAL.lock().await;
     bounded(async {
         let server = start(services(LocalAuth::disabled(), true), standard().unwrap()).await;
-        let baseline = world().core.events.subscribers();
+        let baseline = location_baseline("ses_interrupt").await;
         let mut client = Client::open(server.address(), &[]).await.unwrap();
         let id = client
             .send("event.subscribe", global(), subscribe_request(global()))
@@ -478,7 +484,7 @@ async fn log_follow_is_driven_by_the_feed_and_releases_it_on_disconnect() {
     let _serial = SERIAL.lock().await;
     bounded(async {
         let server = start(services(LocalAuth::disabled(), true), standard().unwrap()).await;
-        let baseline = world().core.events.subscribers();
+        let baseline = location_baseline("ses_files").await;
         let mut client = Client::open(server.address(), &[]).await.unwrap();
         let log = client
             .send(
@@ -566,7 +572,7 @@ async fn an_overflowing_subscription_ends_alone_and_resumes_from_the_durable_cur
             ..Budgets::default()
         };
         let server = start(configured, standard().unwrap()).await;
-        let baseline = world().core.events.subscribers();
+        let baseline = location_baseline(SESSION).await;
         let mut slow = Client::open_with(
             server.address(),
             &[],

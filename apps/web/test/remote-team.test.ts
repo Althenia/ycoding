@@ -72,6 +72,31 @@ describe("remote team facts", () => {
     } finally { await h.stop() }
   })
 
+  test("family shell invalidations share one pending read and a single trailing refresh", async () => {
+    const gate = Promise.withResolvers<RelayHandlerOutcome>()
+    const h = await setup(() => ({ ok: true, value: { data: [], summary: { total: 0, active: 0, running: 0, waiting: 0 }, cursor: {} } }), undefined, (request) => {
+      if (request.operation !== "session.team.shell.list") return "default"
+      expect(request.sessionID).toBe("ses_a")
+      return reads() === 1 ? gate.promise : { ok: true, value: { data: [
+        { id: "sh_latest", ownerID: "ses_a", command: "fixture", status: "running", startedAt: 2 },
+      ] } }
+    })
+    const reads = () => h.sent.filter((operation) => operation === "session.team.shell.list").length
+    try {
+      h.store.watchTeam(true)
+      await h.store.selectSession("ses_a")
+      await waitFor(() => h.relay.requests.some((request) => request.operation === "session.team.shell.list"))
+      h.relay.pushStatus(["ses_a"], [])
+      h.relay.pushStatus([], [])
+      h.relay.pushStatus(["ses_barrier"], [])
+      await waitFor(() => h.store.state().sessionStatus?.running.has("ses_barrier") === true)
+      expect(reads()).toBe(1)
+      gate.resolve({ ok: true, value: { data: [] } })
+      await waitFor(() => h.store.state().team?.shells[0]?.id === "sh_latest")
+      expect(reads()).toBe(2)
+    } finally { gate.resolve("default"); await h.stop() }
+  })
+
   test("an inventory invalidation reconciles family shell deletions without a running-status transition", async () => {
     let live = true
     const h = await setup(() => ({ ok: true, value: { data: [], summary: { total: 0, active: 0, running: 0, waiting: 0 }, cursor: {} } }), undefined, (request) => {
@@ -443,10 +468,42 @@ describe("remote team facts", () => {
     } finally { await test.stop() }
   }, 12_000)
 
+  test("idle Office is quiet and only its root wakes a coalesced activity read", async () => {
+    const clock = createRemoteStoreClock()
+    const gate = Promise.withResolvers<RelayHandlerOutcome>()
+    const idle = { ok: true, value: { data: [{ sessionID: "ses_a", executing: false }] } } as const
+    const h = await setup(() => ({ ok: true, value: { data: [], summary: { total: 0, active: 0, running: 0, waiting: 0 }, cursor: {} } }), undefined,
+      (request) => request.operation !== "session.family.activity" ? "default" : count("session.family.activity") === 2 ? gate.promise : idle, clock)
+    const count = (operation: string) => h.sent.filter((name) => name === operation).length
+    try {
+      h.store.watchTeam(true)
+      h.store.watchFamilyActivity(true)
+      await h.store.selectSession("ses_a")
+      await waitFor(() => h.store.state().familyActivity?.status === "ready" && h.store.state().team?.shellStatus === "ready")
+      await clock.advanceBy(60_000)
+      expect(count("session.family.activity")).toBe(1)
+      h.relay.pushStatus(["ses_other"], [])
+      await waitFor(() => h.store.state().sessionStatus?.running.has("ses_other") === true)
+      expect(count("session.team.shell.list")).toBe(1)
+      expect(count("session.family.activity")).toBe(1)
+      h.relay.pushStatus(["ses_a"], [])
+      await waitFor(() => h.relay.requests.filter((request) => request.operation === "session.family.activity").length === 2)
+      h.relay.pushStatus([], [])
+      h.relay.pushStatus(["ses_a"], [])
+      h.relay.pushStatus(["ses_barrier"], [])
+      await waitFor(() => h.store.state().sessionStatus?.running.has("ses_barrier") === true)
+      expect(count("session.family.activity")).toBe(2)
+      gate.resolve({ ok: true, value: { data: [{ sessionID: "ses_a", executing: true }] } })
+      await waitFor(() => count("session.family.activity") === 3 && h.store.state().familyActivity?.members[0]?.executing === false)
+      await clock.advanceBy(60_000)
+      expect(count("session.family.activity")).toBe(3)
+    } finally { gate.resolve(idle); await h.stop() }
+  })
+
   test("disconnect cancels the Office activity refresh", async () => {
     const clock = createRemoteStoreClock()
     const test = await setup(() => ({ ok: true, value: { data: [], summary: { total: 0, active: 0, running: 0, waiting: 0 }, cursor: {} } }), undefined,
-      (request) => request.operation === "session.family.activity" ? { ok: true, value: { data: [{ sessionID: "ses_a", executing: false }] } } : "default", clock)
+      (request) => request.operation === "session.family.activity" ? { ok: true, value: { data: [{ sessionID: "ses_a", executing: true }] } } : "default", clock)
     try {
       test.store.watchTeam(true)
       test.store.watchFamilyActivity(true)

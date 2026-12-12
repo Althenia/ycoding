@@ -6,7 +6,7 @@ use std::{
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
-        mpsc::{self, RecvTimeoutError, SyncSender, TryRecvError},
+        mpsc::{self, Receiver, SyncSender},
     },
     thread::JoinHandle,
     time::{Duration, Instant},
@@ -15,7 +15,7 @@ use ycoding_core::session::index::SessionIndex;
 use ycoding_core::ycoding_store::{
     Client, Error, TableSpec,
     analytics::{
-        facts::{self, Consumed, Retirement},
+        facts::{self, Retirement},
         operations::{self, Metric, Outcome},
     },
     usage_cells, workspace_view,
@@ -24,12 +24,32 @@ use ycoding_core::ycoding_store::{
 const IDLE: Duration = Duration::from_secs(30);
 const RETRY: Duration = Duration::from_secs(1);
 
-type Consume = fn(&Client) -> Result<Consumed, Error>;
-type Retired = mpsc::Receiver<Result<Retirement, Error>>;
+#[derive(Clone, Copy)]
+enum Lane {
+    Workspace,
+    Usage,
+    Recovery,
+    Retirement,
+}
+
+impl Lane {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Workspace => workspace_view::CONSUMER,
+            Self::Usage => usage_cells::CONSUMER,
+            Self::Recovery => "session_index_recovery",
+            Self::Retirement => "journal_retirement",
+        }
+    }
+}
 
 pub(super) struct ViewConsumers {
     stopped: Arc<AtomicBool>,
     shutdown: Arc<WaitQueue>,
+    workers: Vec<Running>,
+}
+
+struct Running {
     wake: SyncSender<()>,
     task: Option<JoinHandle<()>>,
     _probe: ProbeGuard,
@@ -37,13 +57,34 @@ pub(super) struct ViewConsumers {
 
 impl ViewConsumers {
     pub(super) fn start(client: Client, ready: Option<watch::Receiver<bool>>) -> Self {
-        let stopped = Arc::new(AtomicBool::new(false));
-        let shutdown = Arc::new(WaitQueue::new());
-        let cursor_advanced = Arc::new(AtomicBool::new(false));
+        let mut consumers = Self {
+            stopped: Arc::new(AtomicBool::new(false)),
+            shutdown: Arc::new(WaitQueue::new()),
+            workers: Vec::new(),
+        };
+        let index = SessionIndex::for_client(&client);
+        for lane in [
+            Lane::Workspace,
+            Lane::Usage,
+            Lane::Recovery,
+            Lane::Retirement,
+        ] {
+            consumers.start_lane(lane, client.clone(), index.clone(), ready.clone());
+        }
+        consumers
+    }
+
+    fn start_lane(
+        &mut self,
+        lane: Lane,
+        client: Client,
+        session_index: Arc<SessionIndex>,
+        ready: Option<watch::Receiver<bool>>,
+    ) {
         let heartbeat = Heartbeat::new();
         let exited = Tripwire::new();
         heartbeat.idle();
-        let probe = crate::liveness::register_probe("view_consumers", {
+        let probe = crate::liveness::register_probe(lane.name(), {
             let heartbeat = heartbeat.clone();
             let exited = exited.clone();
             Arc::new(move |bound| {
@@ -56,40 +97,46 @@ impl ViewConsumers {
         });
         let (wake, incoming) = mpsc::sync_channel(1);
         let signal = wake.clone();
-        let live = stopped.clone();
-        let cursor_flag = cursor_advanced.clone();
-        client.observe_commits(move |tables| {
-            let cursor = tables.contains(&facts::CursorTable::NAME);
-            if cursor {
-                cursor_flag.store(true, Ordering::Release);
-            }
-            if cursor
-                || tables.contains(&facts::FactTable::NAME)
-                || tables.contains(&facts::BackfillTable::NAME)
-            {
+        let live = self.stopped.clone();
+        match lane {
+            Lane::Recovery => session_index.on_degraded(move || {
                 let _ = signal.try_send(());
-            }
-            !live.load(Ordering::Acquire)
-        });
-        let session_index = SessionIndex::for_client(&client);
-        let signal = wake.clone();
-        let live = stopped.clone();
-        session_index.on_degraded(move || {
-            let _ = signal.try_send(());
-            !live.load(Ordering::Acquire)
-        });
+                !live.load(Ordering::Acquire)
+            }),
+            _ => client.observe_commits(move |tables| {
+                if live.load(Ordering::Acquire) {
+                    return false;
+                }
+                let relevant = match lane {
+                    Lane::Workspace | Lane::Usage => {
+                        tables.contains(&facts::FactTable::NAME)
+                            && tables.contains(
+                                &ycoding_core::ycoding_store::resources::SequenceTable::NAME,
+                            )
+                    }
+                    Lane::Retirement => {
+                        tables.contains(&facts::CursorTable::NAME)
+                            || tables.contains(&facts::BackfillTable::NAME)
+                    }
+                    Lane::Recovery => false,
+                };
+                if relevant {
+                    let _ = signal.try_send(());
+                }
+                true
+            }),
+        }
         let worker = Worker {
+            lane,
             client,
             session_index,
-            stopped: stopped.clone(),
-            shutdown: shutdown.clone(),
-            cursor_advanced,
-            signal: wake.clone(),
+            stopped: self.stopped.clone(),
+            shutdown: self.shutdown.clone(),
             heartbeat,
         };
         let failed = exited.clone();
         let task = std::thread::Builder::new()
-            .name("ycoding-view-consumers".into())
+            .name(format!("ycoding-{}", lane.name()))
             .spawn(
                 move || match catch_unwind(AssertUnwindSafe(|| worker.run(incoming, ready))) {
                     Ok(Ok(())) => {}
@@ -111,22 +158,23 @@ impl ViewConsumers {
                 None
             }
         };
-        let _ = wake.try_send(());
-        Self {
-            stopped,
-            shutdown,
+        self.workers.push(Running {
             wake,
             task,
             _probe: probe,
-        }
+        });
     }
 
     pub(super) fn stop(&mut self) {
         self.stopped.store(true, Ordering::Release);
         self.shutdown.wake_all();
-        let _ = self.wake.try_send(());
-        if let Some(task) = self.task.take() {
-            let _ = task.join();
+        for worker in &self.workers {
+            let _ = worker.wake.try_send(());
+        }
+        for worker in &mut self.workers {
+            if let Some(task) = worker.task.take() {
+                let _ = task.join();
+            }
         }
     }
 }
@@ -142,18 +190,8 @@ struct Worker {
     session_index: Arc<SessionIndex>,
     stopped: Arc<AtomicBool>,
     shutdown: Arc<WaitQueue>,
-    cursor_advanced: Arc<AtomicBool>,
-    signal: SyncSender<()>,
+    lane: Lane,
     heartbeat: Arc<Heartbeat>,
-}
-
-#[derive(Default)]
-struct Pass {
-    maintenance: Option<Instant>,
-    blocked_until: Option<Instant>,
-    retired_since_log: usize,
-    retire_again: bool,
-    retiring: Option<Retired>,
 }
 
 impl Worker {
@@ -190,86 +228,59 @@ impl Worker {
         if !self.admitted(ready)? {
             return Ok(());
         }
-        let mut pass = Pass::default();
         let mut backoff = RETRY;
         while !self.stopped.load(Ordering::Acquire) {
             self.heartbeat.beat();
-            let wait = match catch_unwind(AssertUnwindSafe(|| self.step(&mut pass))) {
-                Ok(None) => {
+            let start = Instant::now();
+            let result = catch_unwind(AssertUnwindSafe(|| self.step()))
+                .unwrap_or(Err(Error::Rejected("view worker panicked")));
+            self.heartbeat.idle();
+            match result {
+                Ok(Next::More) => {
                     backoff = RETRY;
                     continue;
                 }
-                Ok(Some(wait)) => {
+                Ok(Next::Park) => {
                     backoff = RETRY;
-                    wait
+                    if incoming.recv().is_err() {
+                        break;
+                    }
                 }
-                Err(_) => {
-                    tracing::error!(
-                        backoff_ms = backoff.as_millis() as u64,
-                        "view consumer iteration panicked; retrying"
+                Ok(Next::Blocked) => self.delay(&incoming, IDLE),
+                Err(error) => {
+                    operations::record(
+                        Metric::ProjectionWorkMicros,
+                        start.elapsed().as_micros() as u64,
+                        Outcome::Failed,
                     );
-                    let wait = backoff;
+                    tracing::error!(consumer = self.lane.name(), retry_ms = backoff.as_millis() as u64, %error, "view worker failed; retaining checkpoint");
+                    self.delay(&incoming, backoff);
                     backoff = (backoff * 2).min(IDLE);
-                    wait
                 }
-            };
-            self.heartbeat.idle();
-            if matches!(
-                incoming.recv_timeout(wait),
-                Err(RecvTimeoutError::Disconnected)
-            ) {
-                break;
             }
-        }
-        self.heartbeat.idle();
-        if let Some(retiring) = pass.retiring.take()
-            && retiring.recv_timeout(IDLE).is_err()
-        {
-            tracing::warn!("change journal retirement still running at shutdown");
         }
         Ok(())
     }
 
-    /// One consumer pass. Returns `None` to run again at once, or how long to wait for a wake.
-    fn step(&self, pass: &mut Pass) -> Option<Duration> {
-        let consumers: [(&str, Consume); 2] = [
-            (workspace_view::CONSUMER, workspace_view::consume),
-            (usage_cells::CONSUMER, usage_cells::consume),
-        ];
-        let mut behind = false;
-        let mut advanced = false;
-        let mut failed = false;
-        for (name, consume) in &consumers {
-            let started = Instant::now();
-            match consume(&self.client) {
-                Ok(consumed) => {
-                    let lag = consumed.position.behind().max(0) as u64;
-                    operations::record(Metric::ProjectionLag, lag, Outcome::Ok);
-                    if consumed.changed || lag > 0 {
-                        operations::record(
-                            Metric::ProjectionWorkMicros,
-                            started.elapsed().as_micros() as u64,
-                            Outcome::Ok,
-                        );
-                    }
-                    advanced |= consumed.changed;
-                    behind |= consumed.changed || lag > 0;
-                }
-                Err(error) => {
-                    operations::record(
-                        Metric::ProjectionWorkMicros,
-                        started.elapsed().as_micros() as u64,
-                        Outcome::Failed,
-                    );
-                    failed = true;
-                    tracing::error!("view consumer {name} failed ({error:?})");
-                }
+    fn delay(&self, incoming: &Receiver<()>, duration: Duration) {
+        let until = Instant::now() + duration;
+        while !self.stopped.load(Ordering::Acquire) {
+            let Some(remaining) = until.checked_duration_since(Instant::now()) else {
+                break;
+            };
+            if incoming.recv_timeout(remaining).is_err() {
+                break;
             }
         }
-        if self.session_index.is_degraded() {
-            let started = Instant::now();
-            match self.session_index.recover_if_needed(&self.client) {
-                Ok(true) => {
+    }
+
+    fn step(&self) -> Result<Next, Error> {
+        let started = Instant::now();
+        let consumed = match self.lane {
+            Lane::Workspace => workspace_view::consume(&self.client)?,
+            Lane::Usage => usage_cells::consume(&self.client)?,
+            Lane::Recovery => {
+                if self.session_index.recover_if_needed(&self.client)? {
                     operations::record(
                         Metric::ProjectionWorkMicros,
                         started.elapsed().as_micros() as u64,
@@ -277,117 +288,46 @@ impl Worker {
                     );
                     tracing::info!("session index projection recovered");
                 }
-                Ok(false) => {}
-                Err(error) => {
-                    failed = true;
-                    operations::record(
-                        Metric::ProjectionWorkMicros,
-                        started.elapsed().as_micros() as u64,
-                        Outcome::Failed,
-                    );
-                    tracing::error!(%error, "session index projection recovery failed");
-                }
+                return Ok(Next::Park);
             }
-        }
-        if let Some(retiring) = &pass.retiring {
-            match retiring.try_recv() {
-                Ok(result) => {
-                    pass.retiring = None;
-                    settle_retirement(pass, result);
-                }
-                Err(TryRecvError::Empty) => {}
-                Err(TryRecvError::Disconnected) => {
-                    pass.retiring = None;
-                    settle_retirement(
-                        pass,
-                        Err(Error::Rejected(
-                            "change journal retirement ended without a result",
-                        )),
-                    );
-                }
+            Lane::Retirement => {
+                return Ok(
+                    match facts::retire_batch(
+                        &self.client,
+                        crate::ids::now_millis(),
+                        ycoding_core::session::history_pruning::free_bytes,
+                    )? {
+                        Retirement::Retired(_) => Next::More,
+                        Retirement::Idle => Next::Park,
+                        Retirement::Blocked { notice } => {
+                            if let Some(reason) = notice {
+                                tracing::warn!(%reason, "change journal retirement paused");
+                            }
+                            Next::Blocked
+                        }
+                    },
+                );
             }
-        }
-        let now = Instant::now();
-        let cursor_moved = self.cursor_advanced.swap(false, Ordering::AcqRel);
-        let can_retire = pass.blocked_until.is_none_or(|until| now >= until);
-        let due = pass
-            .maintenance
-            .is_none_or(|maintenance| now >= maintenance);
-        if pass.retiring.is_none()
-            && can_retire
-            && (advanced || cursor_moved || due || pass.retire_again)
-        {
-            pass.blocked_until = None;
-            pass.retire_again = false;
-            self.retire(pass);
-        }
-        if behind && !failed {
-            return None;
-        }
-        Some(if failed { RETRY } else { IDLE })
-    }
-
-    /// Runs one retirement batch on the blocking pool. Retirement may take the one-time pruning
-    /// backup, so it never holds this thread: the projections keep advancing meanwhile and the
-    /// finished batch wakes the next pass.
-    fn retire(&self, pass: &mut Pass) {
-        let (settled, retired) = mpsc::sync_channel(1);
-        let client = self.client.clone();
-        let signal = self.signal.clone();
-        let dispatched = ycoding_core::exec::try_spawn_blocking(move || {
-            let _ = settled.send(facts::retire_batch(
-                &client,
-                crate::ids::now_millis(),
-                ycoding_core::session::history_pruning::free_bytes,
-            ));
-            let _ = signal.try_send(());
-        });
-        match dispatched {
-            Ok(handle) => {
-                handle.detach();
-                pass.retiring = Some(retired);
-            }
-            Err(error) => {
-                tracing::warn!(%error, "change journal retirement could not be dispatched");
-                let next = Instant::now() + RETRY;
-                pass.blocked_until = Some(next);
-                pass.maintenance = Some(next);
-            }
+        };
+        let lag = consumed.position.behind().max(0) as u64;
+        operations::record(Metric::ProjectionLag, lag, Outcome::Ok);
+        if consumed.changed || lag > 0 {
+            operations::record(
+                Metric::ProjectionWorkMicros,
+                started.elapsed().as_micros() as u64,
+                Outcome::Ok,
+            );
+            Ok(Next::More)
+        } else {
+            Ok(Next::Park)
         }
     }
 }
 
-fn settle_retirement(pass: &mut Pass, result: Result<Retirement, Error>) {
-    match result {
-        Ok(Retirement::Retired(count)) => {
-            pass.retired_since_log = pass.retired_since_log.saturating_add(count);
-            pass.retire_again = true;
-        }
-        Ok(Retirement::Idle) => {
-            if pass.retired_since_log > 0 {
-                tracing::debug!(
-                    retired = pass.retired_since_log,
-                    "change journal facts retired"
-                );
-                pass.retired_since_log = 0;
-            }
-            pass.maintenance = Some(Instant::now() + IDLE);
-        }
-        Ok(Retirement::Blocked { notice }) => {
-            if let Some(reason) = notice {
-                tracing::warn!(%reason, "change journal retirement paused");
-            }
-            let next = Instant::now() + IDLE;
-            pass.blocked_until = Some(next);
-            pass.maintenance = Some(next);
-        }
-        Err(error) => {
-            tracing::error!(%error, "change journal retirement failed");
-            let next = Instant::now() + RETRY;
-            pass.blocked_until = Some(next);
-            pass.maintenance = Some(next);
-        }
-    }
+enum Next {
+    More,
+    Park,
+    Blocked,
 }
 
 #[cfg(test)]
@@ -419,6 +359,75 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn workspace_advances_while_usage_validation_is_parked() {
+        use std::sync::mpsc;
+        use ycoding_core::ycoding_store::TableSpec;
+
+        let dir = TempDir::new("independent-views");
+        let file = dir.0.join("core.redb");
+        let catalog = native::catalog(native::DatabaseKind::Core);
+        Store::initialize(&file, Options::core(), catalog, Metadata::new([22; 16], 1))
+            .unwrap()
+            .shutdown()
+            .unwrap();
+        let store = Store::open(&file, Options::core(), catalog).unwrap();
+        facts::ensure_consumer(&store, "test_pin").unwrap();
+        let (entered, parked) = mpsc::sync_channel(1);
+        let (release, gate) = mpsc::sync_channel(1);
+        let _subscription = usage_cells::on_validated(&store, move || {
+            entered.send(()).unwrap();
+            let _ = gate.recv_timeout(Duration::from_secs(15));
+        });
+        let (published, observed) = mpsc::sync_channel(1);
+        store.observe_commits(move |tables| {
+            if tables.contains(&workspace_view::ViewTable::NAME) {
+                let _ = published.try_send(());
+                return false;
+            }
+            true
+        });
+        let mut consumers = ViewConsumers::start(store.client(), None);
+        parked.recv_timeout(Duration::from_secs(5)).unwrap();
+        store
+            .submit(|tx| {
+                project::ProjectTable::insert(
+                    tx,
+                    &project::Project {
+                        id: "prj_independent".into(),
+                        worktree: "/synthetic/independent".into(),
+                        vcs: None,
+                        name: None,
+                        icon_url: None,
+                        icon_url_override: None,
+                        icon_color: None,
+                        time_created: 1,
+                        time_updated: 1,
+                        time_initialized: None,
+                        sandboxes: vec![],
+                        commands: None,
+                    },
+                )
+            })
+            .unwrap()
+            .wait()
+            .unwrap();
+        let progress = observed.recv_timeout(Duration::from_secs(3));
+        let snapshot = store.snapshot().unwrap();
+        let position = workspace_view::position(&snapshot).unwrap();
+        let rows = workspace_view::list(&snapshot, false).unwrap();
+        drop(snapshot);
+        release.send(()).unwrap();
+        consumers.stop();
+        store.shutdown().unwrap();
+
+        progress.expect("workspace commit waited for unrelated usage validation");
+        assert!(position.high_water > 0);
+        assert_eq!(position.cursor, position.high_water);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].project_id.as_str(), Some("prj_independent"));
     }
 
     #[compio::test]

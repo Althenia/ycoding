@@ -457,6 +457,14 @@ impl Fixture {
                 _ => Err("unexpected Location".into()),
             }
         }));
+        let resolve = core.platform.clone().unwrap();
+        core.configuration = Some(Arc::new(move |info| {
+            let location = ycoding_core::ycoding_schema::location::Ref {
+                directory: info.directory.clone(),
+                workspace_id: info.workspace_id.clone(),
+            };
+            Ok(resolve(&location)?.config.clone())
+        }));
         Arc::new(Environment {
             services: Services {
                 identity: Identity {

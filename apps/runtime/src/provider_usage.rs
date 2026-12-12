@@ -173,7 +173,7 @@ async fn resolve(
     // and the analytics root, so it leaves the `compio` worker.
     let quota = usage.quota.clone();
     let generation = usage.generation;
-    let published = ycoding_core::exec::spawn_blocking(move || {
+    let published = ycoding_core::exec::spawn_read_blocking(move || {
         if refresh {
             quota.request_refresh(&reference, generation)?;
         }

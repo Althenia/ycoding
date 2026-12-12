@@ -5305,13 +5305,13 @@ fn index_invalidation(event: &Value, index_kind: &str, selected: Option<&str>) -
                 .and_then(Value::as_bool)
                 .unwrap_or(false)
                 || !matches!(detail, Some("progressed" | "backgrounded"));
-            let chat = selected.is_some()
-                && (selected == session || selected == parent || selected == root || task_changed);
+            let related = selected.is_some()
+                && (selected == session || selected == parent || selected == root);
             Reads {
                 transcript: false,
                 rail: true,
-                chat,
-                page: chat,
+                chat: related && task_changed,
+                page: related,
                 directories: false,
                 transcript_history: false,
             }
@@ -13235,6 +13235,46 @@ mod workspace_page_tests {
                 "unexpected provenance {forbidden:?} in {joined:?}"
             );
         }
+    }
+
+    #[test]
+    fn task_index_does_not_reload_an_unrelated_selected_conversation() {
+        let task = json!({
+            "kind": "INDEX_NOTICE_TASK",
+            "session_id": "ses_child",
+            "parent_id": "ses_parent",
+            "root_session_id": "ses_root",
+            "event_type": "session.task.updated.1",
+            "detail": "lost",
+            "task_completed": true
+        });
+        let other = invalidation(Some(&task), Some("ses_other"));
+        assert!(other.rail);
+        assert!(!other.chat);
+        assert!(!other.transcript);
+        assert!(!other.transcript_history);
+        for id in ["ses_child", "ses_parent", "ses_root"] {
+            assert!(invalidation(Some(&task), Some(id)).chat);
+        }
+    }
+
+    #[test]
+    fn task_progress_refreshes_the_team_without_reading_conversation_history() {
+        let task = json!({
+            "kind": "INDEX_NOTICE_TASK",
+            "session_id": "ses_child",
+            "parent_id": "ses_parent",
+            "root_session_id": "ses_root",
+            "detail": "progressed",
+            "task_completed": false
+        });
+        let reads = invalidation(Some(&task), Some("ses_root"));
+        assert!(reads.page);
+        assert!(!reads.chat);
+        assert!(!reads.transcript_history);
+        let unrelated = invalidation(Some(&task), Some("ses_other"));
+        assert!(!unrelated.page);
+        assert!(!unrelated.chat);
     }
 
     #[test]

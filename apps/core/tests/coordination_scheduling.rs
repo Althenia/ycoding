@@ -87,3 +87,69 @@ async fn concurrent_project_sends() {
     }
     fixture.execution.shutdown().await.unwrap();
 }
+
+#[compio::test]
+async fn board_handoffs_are_published_without_replaying_the_group_history() {
+    use ycoding_core::coordination::Service;
+    use ycoding_schema::{DomainEncode, coordination::OwnerChangedData};
+    use ycoding_store::session::{NewEvent, append};
+    let mut fixture = support::fixture(["ses_alpha"]).await;
+    let group = fixture.group.clone();
+    let id = group.id.clone();
+    fixture
+        .store
+        .submit(move |tx| {
+            for seq in 0..128 {
+                let mut child = support::record::record(&format!("ses_idle_{seq}"));
+                child.parent_id = Some("ses_master".into());
+                SessionTable::insert(tx, &child)?;
+            }
+            for seq in 0..256 {
+                let data = OwnerChangedData {
+                    group_id: group.id.clone(),
+                    revision: group.revision,
+                    session_id: support::id("ses_alpha"),
+                    owner_session_id: (seq % 2 == 0).then(|| support::id("ses_master")),
+                    reason: None,
+                };
+                append(
+                    tx,
+                    &NewEvent {
+                        id: format!("evt_owner_{seq}").into(),
+                        aggregate_id: group.id.as_lossless().clone(),
+                        created: seq + 1,
+                        type_: "coordination.member.owner.changed.1".into(),
+                        data: data.encode(),
+                    },
+                    None,
+                )?;
+            }
+            Ok(())
+        })
+        .unwrap()
+        .await
+        .unwrap();
+    let statement = fixture.store.read_statement(usize::MAX);
+    fixture.coordination = Service::new(statement.client().clone(), fixture.feed.clone());
+    let runtime = fixture.runtime();
+    let before = statement.usage().rows;
+    for _ in 0..2 {
+        let board = runtime.board(&id).await.unwrap();
+        assert_eq!(board.handoffs.len(), 256);
+        assert_eq!(
+            board.handoffs[255].from_session_id,
+            Some(support::id("ses_master"))
+        );
+        assert_eq!(board.handoffs[255].to_session_id, None);
+    }
+    let reads = statement.usage().rows - before;
+    *fixture.waits.1.lock().unwrap() = Some(Arc::new(Barrier::new(2)));
+    let info = ycoding_core::exec::timeout(Duration::from_secs(2), runtime.get(&id)).await;
+    fixture.execution.shutdown().await.unwrap();
+    assert!(reads < 64, "two Board reads loaded {reads} rows");
+    let info = info
+        .expect("master and member should make progress independently")
+        .unwrap();
+    assert_eq!(info.master.session_id, support::id("ses_master"));
+    assert_eq!(info.members[0].session_id, support::id("ses_alpha"));
+}

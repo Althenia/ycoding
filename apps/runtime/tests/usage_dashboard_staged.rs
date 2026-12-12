@@ -110,10 +110,20 @@ async fn web_dashboard_local_and_utc_reports_prepare_from_synthetic_usage() {
         .unwrap();
     core.platform_default_location = Some(location);
     core.provider_usage = Some(Arc::new(|_| Err("Synthetic quota failure".into())));
+    let isolated = Arc::new(AtomicUsize::new(0));
+    let observed = isolated.clone();
     core.usage_dashboard = Some(usage_dashboard::Service::new(
         views,
         core.generation.clone(),
-        Arc::new(|| (1_790_000_000_000, 0)),
+        Arc::new(move || {
+            if std::thread::current()
+                .name()
+                .is_some_and(|name| name.starts_with("ycoding-read-blocking-"))
+            {
+                observed.fetch_add(1, Ordering::Relaxed);
+            }
+            (1_790_000_000_000, 0)
+        }),
     ));
     let environment = Arc::new(Environment {
         services: configured,
@@ -214,6 +224,11 @@ async fn web_dashboard_local_and_utc_reports_prepare_from_synthetic_usage() {
             }
         }
     }
+    assert_eq!(
+        isolated.load(Ordering::Relaxed),
+        4,
+        "dashboard queries shared command worker capacity"
+    );
 }
 
 #[compio::test]

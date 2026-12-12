@@ -1,16 +1,14 @@
-use super::store::Service;
-use std::{
-    cmp::Ordering,
-    collections::{BTreeMap, HashMap, HashSet},
-    ops::Bound,
-    path::Path,
-    sync::Arc,
+use super::{
+    cow_btree::{CowBTreeMap, CowBTreeSet},
+    index::{SessionEntry, SessionKey},
+    store::Service,
 };
+use std::{cmp::Reverse, collections::BTreeSet, ops::Bound, path::Path, sync::Arc};
 use ycoding_schema::{
     DomainDecode, JsonValue, LosslessString, project as contract, schema::NonNegativeInt,
 };
 use ycoding_store::{
-    Error, KeyPart, Snapshot,
+    Error, KeyPart,
     project::{Directory, DirectoryTable, Project, ProjectTable},
     session::{self, SessionTable},
     tuple_key,
@@ -27,6 +25,29 @@ pub struct InventoryPage {
     pub next: Option<contract::InventoryAnchor>,
 }
 
+type Place = (LosslessString, LosslessString);
+type InventoryKey = (SessionKey, SessionKey, SessionKey);
+type ListingKey = (Reverse<i64>, SessionKey);
+
+#[derive(Clone, Default)]
+pub(super) struct ProjectIndex {
+    projects: CowBTreeMap<LosslessString, Arc<Project>>,
+    order: CowBTreeMap<ListingKey, Arc<Project>>,
+    directories: CowBTreeMap<LosslessString, CowBTreeMap<ListingKey, Arc<Directory>>>,
+    directory_keys: CowBTreeMap<Vec<u8>, Place>,
+    places: CowBTreeMap<LosslessString, CowBTreeMap<LosslessString, Activity>>,
+    candidates: CowBTreeMap<InventoryKey, Arc<InventoryCandidate>>,
+    search: CowBTreeMap<u32, CowBTreeSet<InventoryKey>>,
+}
+
+#[derive(Clone, Default)]
+struct Activity {
+    directory: Option<Arc<Directory>>,
+    times: CowBTreeMap<i64, u64>,
+    count: u64,
+}
+
+#[derive(Clone)]
 struct InventoryCandidate {
     project_id: LosslessString,
     project_name: Option<LosslessString>,
@@ -39,316 +60,293 @@ struct InventoryCandidate {
     search_name: Option<String>,
 }
 
+fn ordered(value: &LosslessString) -> SessionKey {
+    SessionKey::new(value.clone(), text(value))
+}
+
+impl InventoryCandidate {
+    fn grams(&self) -> BTreeSet<u32> {
+        std::iter::once(self.search_directory.as_str())
+            .chain(self.search_name.as_deref())
+            .flat_map(|s| (1..=3).flat_map(move |width| grams(s.as_bytes(), width)))
+            .collect()
+    }
+}
+
+impl ProjectIndex {
+    pub(super) fn recorded(&self, id: &LosslessString) -> bool {
+        self.projects.contains_key(id)
+    }
+
+    pub(super) fn project(&mut self, id: &LosslessString, row: Option<Project>) {
+        let previous = self.projects.remove(id);
+        let moved = previous.as_ref().map(|p| (&p.worktree, &p.name))
+            != row.as_ref().map(|p| (&p.worktree, &p.name));
+        if let Some(old) = previous {
+            self.order.remove(&(Reverse(old.time_updated), ordered(id)));
+            if moved && let Some(places) = self.places.get(id).cloned() {
+                for dir in places.keys() {
+                    self.remove_candidate(&(ordered(&old.worktree), ordered(id), ordered(dir)));
+                }
+            }
+        }
+        if let Some(project) = row {
+            let project = Arc::new(project);
+            self.order.insert(
+                (Reverse(project.time_updated), ordered(id)),
+                project.clone(),
+            );
+            self.projects.insert(id.clone(), project);
+            if moved && let Some(places) = self.places.get(id).cloned() {
+                for dir in places.keys() {
+                    self.refresh(id, dir);
+                }
+            }
+        }
+    }
+
+    pub(super) fn directory(&mut self, key: &[u8], row: Option<Directory>) {
+        if let Some((id, dir)) = self.directory_keys.remove(key) {
+            if let Some(old) = self.activity(&id, &dir).directory.take()
+                && let Some(dirs) = self.directories.get_mut(&id)
+            {
+                dirs.remove(&(Reverse(old.time_created), ordered(&dir)));
+                if dirs.is_empty() {
+                    self.directories.remove(&id);
+                }
+            }
+            if row.is_none() {
+                self.refresh(&id, &dir);
+            }
+        }
+        if let Some(row) = row {
+            let id = row.project_id.clone();
+            let dir = row.directory.clone();
+            let row = Arc::new(row);
+            self.directory_keys
+                .insert(key.to_vec(), (id.clone(), dir.clone()));
+            self.activity(&id, &dir).directory = Some(row.clone());
+            let mut dirs = self.directories.remove(&id).unwrap_or_default();
+            dirs.insert((Reverse(row.time_created), ordered(&dir)), row);
+            self.directories.insert(id.clone(), dirs);
+            self.refresh(&id, &dir);
+        }
+    }
+
+    fn activity(&mut self, id: &LosslessString, dir: &LosslessString) -> &mut Activity {
+        if !self.places.contains_key(id) {
+            self.places.insert(id.clone(), CowBTreeMap::new());
+        }
+        let places = self.places.get_mut(id).expect("project places");
+        if !places.contains_key(dir) {
+            places.insert(dir.clone(), Activity::default());
+        }
+        places.get_mut(dir).expect("directory activity")
+    }
+
+    pub(super) fn session(&mut self, old: Option<&SessionEntry>, new: Option<&SessionEntry>) {
+        fn place(entry: &SessionEntry) -> (&LosslessString, &LosslessString, i64) {
+            (
+                entry.info.project_id.as_lossless(),
+                entry.info.location.directory.as_lossless(),
+                entry.updated,
+            )
+        }
+        let old = old.map(place);
+        let new = new.map(place);
+        if old == new {
+            return;
+        }
+        if let Some((id, dir, time)) = old {
+            let state = self.activity(id, dir);
+            state.count -= 1;
+            let n = state.times.get_mut(&time).expect("indexed session time");
+            *n -= 1;
+            if *n == 0 {
+                state.times.remove(&time);
+            }
+            if !new.is_some_and(|(p, d, _)| id == p && dir == d) {
+                self.refresh(id, dir);
+            }
+        }
+        if let Some((id, dir, time)) = new {
+            let state = self.activity(id, dir);
+            state.count += 1;
+            if let Some(n) = state.times.get_mut(&time) {
+                *n += 1;
+            } else {
+                state.times.insert(time, 1);
+            }
+            self.refresh(id, dir);
+        }
+    }
+
+    fn remove_candidate(&mut self, key: &InventoryKey) {
+        if let Some(candidate) = self.candidates.remove(key) {
+            for gram in candidate.grams() {
+                if let Some(items) = self.search.get_mut(&gram) {
+                    items.remove(key);
+                    if items.is_empty() {
+                        self.search.remove(&gram);
+                    }
+                }
+            }
+        }
+    }
+
+    fn refresh(&mut self, id: &LosslessString, dir: &LosslessString) {
+        let Some(places) = self.places.get(id) else {
+            return;
+        };
+        let Some(state) = places.get(dir) else { return };
+        let key = self
+            .projects
+            .get(id)
+            .map(|p| (ordered(&p.worktree), ordered(id), ordered(dir)));
+        if state.count == 0 && state.directory.is_none() {
+            let places = self.places.get_mut(id).expect("project places");
+            places.remove(dir);
+            if places.is_empty() {
+                self.places.remove(id);
+            }
+            if let Some(key) = key {
+                self.remove_candidate(&key);
+            }
+            return;
+        }
+        let Some(key) = key else { return };
+        let project = self.projects.get(id).expect("recorded project");
+        let row = state.directory.as_deref();
+        let time_active = state
+            .times
+            .last_key_value()
+            .map_or(0, |(time, _)| *time)
+            .max(row.map_or(0, |d| d.time_created));
+        let strategy = row.and_then(|d| d.strategy.clone());
+        if let Some(candidate) = self.candidates.get_mut(&key) {
+            let candidate = Arc::make_mut(candidate);
+            candidate.strategy = strategy;
+            candidate.sessions = state.count;
+            candidate.time_active = time_active;
+            return;
+        }
+        let candidate = InventoryCandidate {
+            project_id: id.clone(),
+            project_name: project.name.clone(),
+            project_worktree: project.worktree.clone(),
+            directory: dir.clone(),
+            strategy,
+            sessions: state.count,
+            time_active,
+            search_directory: key.2.text().to_ascii_lowercase(),
+            search_name: project
+                .name
+                .as_ref()
+                .map(|name| text(name).to_ascii_lowercase()),
+        };
+        for gram in candidate.grams() {
+            if let Some(items) = self.search.get_mut(&gram) {
+                items.insert(key.clone());
+            } else {
+                let mut items = CowBTreeSet::new();
+                items.insert(key.clone());
+                self.search.insert(gram, items);
+            }
+        }
+        self.candidates.insert(key, Arc::new(candidate));
+    }
+
+    fn page(&self, query: &InventoryQuery) -> Result<InventoryPage, Error> {
+        let after = query.after.as_ref().map(|a| {
+            (
+                ordered(a.project_worktree.as_lossless()),
+                ordered(a.project_id.as_lossless()),
+                ordered(a.directory.as_lossless()),
+            )
+        });
+        let bounds = (
+            after.as_ref().map_or(Bound::Unbounded, Bound::Excluded),
+            Bound::Unbounded,
+        );
+        let search = query
+            .search
+            .as_ref()
+            .map(|s| text(s).trim().to_ascii_lowercase())
+            .unwrap_or_default();
+        if search.is_empty() {
+            return inventory_page(
+                self.candidates.range(bounds).map(|(_, v)| v.as_ref()),
+                query,
+            );
+        }
+        let empty = CowBTreeSet::new();
+        let postings = grams(search.as_bytes(), search.len().min(3))
+            .map(|gram| self.search.get(&gram).unwrap_or(&empty))
+            .min_by_key(|rows| rows.len())
+            .unwrap_or(&empty);
+        inventory_page(
+            postings
+                .range(bounds)
+                .filter_map(|key| self.candidates.get(key))
+                .map(Arc::as_ref)
+                .filter(|c| {
+                    c.search_directory.contains(&search)
+                        || c.search_name
+                            .as_ref()
+                            .is_some_and(|name| name.contains(&search))
+                }),
+            query,
+        )
+    }
+}
+
 impl Service {
     pub fn project_list(&self) -> Result<Vec<contract::Info>, Error> {
-        let mut rows = self.client.snapshot()?.scan::<ProjectTable>(
-            Bound::Unbounded,
-            Bound::Unbounded,
-            usize::MAX,
-        )?;
-        rows.sort_by(|left, right| {
-            right
-                .time_updated
-                .cmp(&left.time_updated)
-                .then_with(|| text_order(&left.id, &right.id))
-        });
-        rows.iter().map(project_info).collect()
+        self.index_snapshot()?
+            .projects
+            .order
+            .values()
+            .map(|p| project_info(p))
+            .collect()
     }
-
     pub fn project_directories(
         &self,
-        project_id: &LosslessString,
+        id: &LosslessString,
     ) -> Result<Vec<contract::Directory>, Error> {
-        let mut rows = self
-            .client
-            .snapshot()?
-            .scan::<DirectoryTable>(Bound::Unbounded, Bound::Unbounded, usize::MAX)?
+        self.index_snapshot()?
+            .projects
+            .directories
+            .get(id)
             .into_iter()
-            .filter(|row| row.project_id == *project_id)
-            .collect::<Vec<_>>();
-        rows.sort_by(|left, right| {
-            right
-                .time_created
-                .cmp(&left.time_created)
-                .then_with(|| text_order(&left.directory, &right.directory))
-        });
-        rows.iter().map(project_directory).collect()
+            .flat_map(|dirs| dirs.values())
+            .map(|dir| project_directory(dir))
+            .collect()
     }
-
     pub fn project_inventory(&self, query: &InventoryQuery) -> Result<InventoryPage, Error> {
-        let snapshot = self.client.snapshot()?;
-        let source = ProjectSource::load(&snapshot)?;
-        drop(snapshot);
-        Ok(check_availability(inventory_page(
-            &source.candidates(),
-            None,
-            query,
-        )?))
+        Ok(check_availability(
+            self.index_snapshot()?.projects.page(query)?,
+        ))
     }
-
     pub async fn project_list_staged_async(&self) -> Result<Vec<contract::Info>, Error> {
-        Ok(self.pipeline.projects().await?.projects.as_ref().clone())
+        self.project_list()
     }
-
     pub async fn project_directories_staged_async(
         &self,
-        project_id: &LosslessString,
+        id: &LosslessString,
     ) -> Result<Vec<contract::Directory>, Error> {
-        Ok(self
-            .pipeline
-            .projects()
-            .await?
-            .directories_by_project
-            .get(project_id)
-            .cloned()
-            .unwrap_or_default())
+        self.project_directories(id)
     }
-
     pub async fn project_inventory_staged_async(
         &self,
         query: &InventoryQuery,
     ) -> Result<InventoryPage, Error> {
-        let projects = self.pipeline.inventory().await?;
-        let page = inventory_page(
-            &projects.inventory_candidates,
-            Some(&projects.inventory_search),
-            query,
-        )?;
+        let page = self.index_snapshot()?.projects.page(query)?;
         if page.data.is_empty() {
             return Ok(page);
         }
         crate::exec::spawn_read_blocking(move || check_availability(page))
             .await
             .map_err(|_| Error::Closed)
-    }
-}
-
-type Place = (LosslessString, LosslessString);
-type SessionPlace = (Place, i64);
-type SearchIndex = HashMap<u32, Vec<usize>>;
-
-pub(super) struct ProjectSource {
-    projects: Vec<Project>,
-    directories: Vec<Directory>,
-    sessions: HashMap<Vec<u8>, SessionPlace>,
-    activity: HashMap<Place, (u64, BTreeMap<i64, u64>)>,
-}
-
-pub(super) struct StagedProjects {
-    pub projects: Arc<Vec<contract::Info>>,
-    pub directories_by_project: Arc<HashMap<LosslessString, Vec<contract::Directory>>>,
-    inventory_candidates: Arc<Vec<InventoryCandidate>>,
-    inventory_search: Arc<SearchIndex>,
-    pub recorded_projects: Arc<HashSet<LosslessString>>,
-}
-
-impl ProjectSource {
-    pub(super) fn load(snapshot: &Snapshot) -> Result<Self, Error> {
-        let mut source = Self {
-            projects: Vec::new(),
-            directories: Vec::new(),
-            sessions: HashMap::new(),
-            activity: HashMap::new(),
-        };
-        source.load_projects(snapshot)?;
-        for row in snapshot.scan::<SessionTable>(Bound::Unbounded, Bound::Unbounded, usize::MAX)? {
-            source.set_session(
-                super::key(&row.id),
-                Some(((row.project_id, row.directory), row.time_updated)),
-            );
-        }
-        Ok(source)
-    }
-
-    pub(super) fn load_projects(&mut self, snapshot: &Snapshot) -> Result<(), Error> {
-        let mut projects =
-            snapshot.scan::<ProjectTable>(Bound::Unbounded, Bound::Unbounded, usize::MAX)?;
-        let mut directories =
-            snapshot.scan::<DirectoryTable>(Bound::Unbounded, Bound::Unbounded, usize::MAX)?;
-        projects.sort_by(|left, right| {
-            right
-                .time_updated
-                .cmp(&left.time_updated)
-                .then_with(|| text_order(&left.id, &right.id))
-        });
-        directories.sort_by(|left, right| {
-            right
-                .time_created
-                .cmp(&left.time_created)
-                .then_with(|| text_order(&left.directory, &right.directory))
-        });
-        self.projects = projects;
-        self.directories = directories;
-        Ok(())
-    }
-
-    pub(super) fn update_session(
-        &mut self,
-        snapshot: &Snapshot,
-        key: &[u8],
-    ) -> Result<bool, Error> {
-        let place = snapshot
-            .get::<SessionTable>(key)?
-            .map(|row| ((row.project_id, row.directory), row.time_updated));
-        Ok(self.set_session(key.to_vec(), place))
-    }
-
-    fn set_session(&mut self, key: Vec<u8>, place: Option<SessionPlace>) -> bool {
-        if self.sessions.get(&key) == place.as_ref() {
-            return false;
-        }
-        if let Some((previous, time)) = self.sessions.remove(&key)
-            && let Some((count, times)) = self.activity.get_mut(&previous)
-        {
-            *count -= 1;
-            if *count == 0 {
-                self.activity.remove(&previous);
-            } else if let std::collections::btree_map::Entry::Occupied(mut frequency) =
-                times.entry(time)
-            {
-                *frequency.get_mut() -= 1;
-                if *frequency.get() == 0 {
-                    frequency.remove();
-                }
-            }
-        }
-        if let Some((place, time)) = place {
-            let (count, times) = self.activity.entry(place.clone()).or_default();
-            *count += 1;
-            *times.entry(time).or_default() += 1;
-            self.sessions.insert(key, (place, time));
-        }
-        true
-    }
-
-    pub(super) fn stage(&self, previous: Option<&StagedProjects>) -> Result<StagedProjects, Error> {
-        let (projects, directories_by_project, recorded_projects) = if let Some(previous) = previous
-        {
-            (
-                previous.projects.clone(),
-                previous.directories_by_project.clone(),
-                previous.recorded_projects.clone(),
-            )
-        } else {
-            let projects = self
-                .projects
-                .iter()
-                .map(project_info)
-                .collect::<Result<_, _>>()?;
-            let mut directories = HashMap::<_, Vec<_>>::new();
-            for row in &self.directories {
-                directories
-                    .entry(row.project_id.clone())
-                    .or_default()
-                    .push(project_directory(row)?);
-            }
-            let recorded = self.projects.iter().map(|row| row.id.clone()).collect();
-            (
-                Arc::new(projects),
-                Arc::new(directories),
-                Arc::new(recorded),
-            )
-        };
-        let candidates = self.candidates();
-        let inventory_search =
-            previous
-                .filter(|previous| {
-                    previous.inventory_candidates.len() == candidates.len()
-                        && previous.inventory_candidates.iter().zip(&candidates).all(
-                            |(old, new)| {
-                                old.search_directory == new.search_directory
-                                    && old.search_name == new.search_name
-                            },
-                        )
-                })
-                .map_or_else(
-                    || Arc::new(search_index(&candidates)),
-                    |previous| previous.inventory_search.clone(),
-                );
-        Ok(StagedProjects {
-            projects,
-            directories_by_project,
-            recorded_projects,
-            inventory_candidates: Arc::new(candidates),
-            inventory_search,
-        })
-    }
-
-    fn candidates(&self) -> Vec<InventoryCandidate> {
-        let projects = self
-            .projects
-            .iter()
-            .map(|project| (project.id.clone(), project))
-            .collect::<HashMap<_, _>>();
-        let mut candidates = Vec::<InventoryCandidate>::new();
-        let mut indexes = HashMap::<(LosslessString, LosslessString), usize>::new();
-        for (project_id, directory, strategy, time_active, sessions) in self
-            .directories
-            .iter()
-            .map(|row| {
-                (
-                    row.project_id.clone(),
-                    row.directory.clone(),
-                    row.strategy.clone(),
-                    row.time_created,
-                    0,
-                )
-            })
-            .chain(
-                self.activity
-                    .iter()
-                    .filter_map(|((project, directory), (count, times))| {
-                        Some((
-                            project.clone(),
-                            directory.clone(),
-                            None,
-                            *times.last_key_value()?.0,
-                            *count,
-                        ))
-                    }),
-            )
-        {
-            let Some(project) = projects.get(&project_id) else {
-                continue;
-            };
-            let key = (project_id.clone(), directory.clone());
-            if let Some(index) = indexes.get(&key) {
-                let candidate = &mut candidates[*index];
-                if strategy.as_ref().is_some_and(|strategy| {
-                    candidate
-                        .strategy
-                        .as_ref()
-                        .is_none_or(|current| text_order(current, strategy).is_lt())
-                }) {
-                    candidate.strategy = strategy;
-                }
-                candidate.sessions += sessions;
-                candidate.time_active = candidate.time_active.max(time_active);
-                continue;
-            }
-            indexes.insert(key, candidates.len());
-            candidates.push(InventoryCandidate {
-                project_id,
-                project_name: project.name.clone(),
-                project_worktree: project.worktree.clone(),
-                search_directory: text(&directory).to_ascii_lowercase(),
-                search_name: project
-                    .name
-                    .as_ref()
-                    .map(|name| text(name).to_ascii_lowercase()),
-                directory,
-                strategy,
-                sessions,
-                time_active,
-            });
-        }
-
-        candidates.sort_by(|left, right| {
-            text_order(&left.project_worktree, &right.project_worktree)
-                .then_with(|| text_order(&left.project_id, &right.project_id))
-                .then_with(|| text_order(&left.directory, &right.directory))
-        });
-        candidates
     }
 }
 
@@ -360,64 +358,10 @@ fn grams(bytes: &[u8], width: usize) -> impl Iterator<Item = u32> + '_ {
     })
 }
 
-fn search_index(candidates: &[InventoryCandidate]) -> SearchIndex {
-    let mut index = SearchIndex::new();
-    for (position, candidate) in candidates.iter().enumerate() {
-        for text in std::iter::once(candidate.search_directory.as_str())
-            .chain(candidate.search_name.as_deref())
-        {
-            for gram in (1..=3).flat_map(|width| grams(text.as_bytes(), width)) {
-                let positions = index.entry(gram).or_default();
-                if positions.last() != Some(&position) {
-                    positions.push(position);
-                }
-            }
-        }
-    }
-    index
-}
-
-fn inventory_page(
-    candidates: &[InventoryCandidate],
-    index: Option<&SearchIndex>,
+fn inventory_page<'a>(
+    mut candidates: impl Iterator<Item = &'a InventoryCandidate>,
     query: &InventoryQuery,
 ) -> Result<InventoryPage, Error> {
-    let start = query.after.as_ref().map_or(0, |anchor| {
-        candidates.partition_point(|candidate| {
-            text_order(
-                &candidate.project_worktree,
-                anchor.project_worktree.as_lossless(),
-            )
-            .then_with(|| text_order(&candidate.project_id, anchor.project_id.as_lossless()))
-            .then_with(|| text_order(&candidate.directory, anchor.directory.as_lossless()))
-                != Ordering::Greater
-        })
-    });
-    let search = query
-        .search
-        .as_ref()
-        .filter(|search| !search.is_empty())
-        .map(|search| text(search).trim().to_ascii_lowercase());
-    let postings = index
-        .zip(search.as_deref().filter(|search| !search.is_empty()))
-        .map(|(index, search)| {
-            let positions = grams(search.as_bytes(), search.len().min(3))
-                .map(|gram| index.get(&gram).map_or(&[][..], Vec::as_slice))
-                .min_by_key(|positions| positions.len())
-                .unwrap_or_default();
-            &positions[positions.partition_point(|position| *position < start)..]
-        });
-    let mut candidates = (0..postings.map_or(candidates.len() - start, <[usize]>::len))
-        .map(|offset| &candidates[postings.map_or(start + offset, |positions| positions[offset])])
-        .filter(|candidate| {
-            search.as_ref().is_none_or(|search| {
-                candidate.search_directory.contains(search)
-                    || candidate
-                        .search_name
-                        .as_ref()
-                        .is_some_and(|name| name.contains(search))
-            })
-        });
     let page = candidates.by_ref().take(query.limit).collect::<Vec<_>>();
     let has_more = candidates.next().is_some();
     let next = if has_more {
@@ -539,16 +483,6 @@ impl Service {
             })?
             .await
     }
-}
-
-fn text_order(left: &LosslessString, right: &LosslessString) -> Ordering {
-    char::decode_utf16(left.code_units())
-        .map(|character| character.unwrap_or(char::REPLACEMENT_CHARACTER))
-        .cmp(
-            char::decode_utf16(right.code_units())
-                .map(|character| character.unwrap_or(char::REPLACEMENT_CHARACTER)),
-        )
-        .then_with(|| left.cmp(right))
 }
 
 fn project_info(row: &Project) -> Result<contract::Info, Error> {

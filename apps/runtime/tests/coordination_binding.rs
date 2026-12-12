@@ -95,8 +95,14 @@ impl Fixture {
                         commands: None,
                     },
                 )?;
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_millis() as i64;
                 for id in ["ses_bind_master", "ses_bind_member", "ses_bind_other"] {
                     let mut row = support::record(id);
+                    row.time_created = now;
+                    row.time_updated = now;
                     row.directory = path.clone().into();
                     SessionTable::insert(tx, &row)?;
                 }
@@ -616,6 +622,70 @@ fn production_worker_catches_up_durable_events_committed_while_stopped_from_curs
             assert!(after.cursor >= during.high_water);
 
             core.shutdown().await.unwrap();
+        })
+    });
+}
+
+#[test]
+fn durable_coordination_stops_before_a_failed_handler_and_keeps_the_successful_prefix() {
+    if isolated(
+        "durable_coordination_stops_before_a_failed_handler_and_keeps_the_successful_prefix",
+    ) {
+        return;
+    }
+    production_owner::run(|host| {
+        Box::pin(async move {
+            use ycoding_core::ycoding_store::analytics::facts;
+            let fixture = Fixture::open(host, "{}").await;
+            let store = &fixture._store;
+            store
+                .submit(|tx| {
+                    for (id, data) in [
+                        (
+                            "evt_valid",
+                            r#"{"sessionID":"ses_bind_master","reason":"user"}"#,
+                        ),
+                        ("evt_invalid", "{}"),
+                        (
+                            "evt_later",
+                            r#"{"sessionID":"ses_bind_member","reason":"user"}"#,
+                        ),
+                    ] {
+                        append(
+                            tx,
+                            &NewEvent {
+                                id: id.into(),
+                                aggregate_id: "ses_bind_master".into(),
+                                created: 2,
+                                type_: "session.execution.interrupted.1".into(),
+                                data: parse_json(data).unwrap(),
+                            },
+                            None,
+                        )?;
+                    }
+                    Ok(())
+                })
+                .unwrap()
+                .await
+                .unwrap();
+            let expected = facts::position(&store.snapshot().unwrap(), "coordination")
+                .unwrap()
+                .high_water
+                - 2;
+            let position = ycoding_core::exec::timeout(Duration::from_secs(4), async {
+                loop {
+                    let position =
+                        facts::position(&store.snapshot().unwrap(), "coordination").unwrap();
+                    if position.cursor >= expected {
+                        break position;
+                    }
+                    ycoding_core::exec::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+            fixture.finish().await;
+            assert_eq!(position.cursor, expected);
         })
     });
 }

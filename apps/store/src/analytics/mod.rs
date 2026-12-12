@@ -628,6 +628,14 @@ impl Engine {
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
             .map_err(|_| Error::Busy)?;
         let (sender, receiver) = mpsc::sync_channel(256);
+        let shutdown = Shutdown(Arc::new(Mutex::new(Dispatch {
+            sender: Some(sender),
+            active: None,
+        })));
+        let inbox = worker::Inbox {
+            receiver,
+            shutdown: shutdown.clone(),
+        };
         let owned_store = store.clone();
         let wake_pending = Arc::new(AtomicBool::new(false));
         let worker_wake_pending = wake_pending.clone();
@@ -647,7 +655,7 @@ impl Engine {
                     owned_store,
                     root,
                     sources,
-                    receiver,
+                    inbox,
                     worker_wake_pending,
                     worker_storage_exhausted,
                     options,
@@ -662,7 +670,7 @@ impl Engine {
         let handle = Handle(Arc::new(Shared {
             store,
             writer: writer.thread().id(),
-            sender: Mutex::new(Some(sender)),
+            shutdown,
             presentations: Mutex::default(),
             usage: Mutex::default(),
             root: publication_root,
@@ -680,6 +688,9 @@ impl Engine {
             _owner: PhantomData,
         })
     }
+    pub fn shutdown_signal(&self) -> Shutdown {
+        self.handle.0.shutdown.clone()
+    }
     pub fn shutdown(mut self) -> Result<(), Error> {
         self.join()
     }
@@ -687,6 +698,7 @@ impl Engine {
         if self.writer.is_none() {
             return Ok(());
         }
+        self.handle.0.shutdown.stop();
         self.handle
             .0
             .presentations
@@ -699,12 +711,6 @@ impl Engine {
             .usage
             .lock()
             .unwrap_or_else(|error| error.into_inner()) = usage::Stage::default();
-        self.handle
-            .0
-            .sender
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .take();
         let result = self.writer.take().map_or(Ok(()), |writer| {
             writer.join().map_err(|_| Error::Unavailable)
         });
@@ -732,10 +738,32 @@ impl Link {
         self.0.upgrade().map(Handle).ok_or(Error::Unavailable)
     }
 }
+#[derive(Default)]
+struct Dispatch {
+    sender: Option<mpsc::SyncSender<Command>>,
+    active: Option<Cancellation>,
+}
+
+#[derive(Clone)]
+pub struct Shutdown(Arc<Mutex<Dispatch>>);
+
+impl Shutdown {
+    pub fn stop(&self) {
+        let active = {
+            let mut dispatch = self.0.lock().unwrap_or_else(|error| error.into_inner());
+            dispatch.sender.take();
+            dispatch.active.take()
+        };
+        if let Some(active) = active {
+            active.cancel();
+        }
+    }
+}
+
 struct Shared {
     store: crate::Client,
     writer: std::thread::ThreadId,
-    sender: Mutex<Option<mpsc::SyncSender<Command>>>,
+    shutdown: Shutdown,
     presentations: Mutex<Presentations>,
     usage: Mutex<usage::Stage>,
     root: std::path::PathBuf,
@@ -1661,12 +1689,13 @@ impl Handle {
         if thread::current().id() == self.0.writer {
             return Err(Error::Busy);
         }
-        let sender = self
+        let dispatch = self
             .0
-            .sender
+            .shutdown
+            .0
             .lock()
             .unwrap_or_else(|error| error.into_inner());
-        let sender = sender.as_ref().ok_or(Error::Closed)?;
+        let sender = dispatch.sender.as_ref().ok_or(Error::Closed)?;
         command
             .cancellation
             .enter(Phase::Queue, None, command.deadline)?;
@@ -1911,7 +1940,7 @@ mod presentation_tests {
         Handle(Arc::new(Shared {
             store,
             writer: thread::current().id(),
-            sender: Mutex::new(None),
+            shutdown: Shutdown(Arc::default()),
             presentations: Mutex::default(),
             usage: Mutex::default(),
             root,

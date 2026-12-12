@@ -1,7 +1,7 @@
 mod ceiling;
 mod identity;
 mod notifier;
-mod page;
+pub(super) mod page;
 mod preflight;
 mod projection;
 mod recovery;

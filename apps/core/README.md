@@ -435,7 +435,7 @@ bounds, configuration, failure categories, and lifecycle rules.
 From the repository root, run real-child and wire checks with:
 
 ```sh
-CARGO_BUILD_JOBS=3 ~/.cache/ycoding/cargo-gate.sh cargo test --locked --manifest-path Cargo.toml -p ycoding-core --test extension_auth --test extension_activation --test extension_contract --test extension_families --test extension_mcp --test extension_process --test extension_providers --test extension_session --test extension_wire
+cargo test --locked --manifest-path Cargo.toml -p ycoding-core --test extension_auth --test extension_activation --test extension_contract --test extension_families --test extension_mcp --test extension_process --test extension_providers --test extension_session --test extension_wire
 ```
 
 ## MCP
@@ -1476,7 +1476,7 @@ only provider responses and its retry clock are stand-ins.
 From the repository root, run the focused checks through the shared Cargo gate:
 
 ```sh
-CARGO_BUILD_JOBS=4 ~/.cache/ycoding/cargo-gate.sh cargo test --locked -p ycoding-core --test 'session_*'
+cargo test --locked -p ycoding-core --test 'session_*'
 ```
 
 ### Session live state
@@ -3770,7 +3770,7 @@ The focused offline boundaries use local `file://` Git remotes, subprocess-isola
 PATH values and loopback HTTP stand-ins:
 
 ```sh
-CARGO_BUILD_JOBS=3 ~/.cache/ycoding/cargo-gate.sh cargo test --locked --offline -p ycoding-core --test repository_cache --test ripgrep_binary --test reference_parity --test discovery_repository --test git_parity
+cargo test --locked --offline -p ycoding-core --test repository_cache --test ripgrep_binary --test reference_parity --test discovery_repository --test git_parity
 ```
 
 ## Event feed
@@ -3792,7 +3792,8 @@ a cursor beyond `watermark()`. Positions do not survive a process restart.
 `Scope::Global` receives everything; `Scope::Session(id)` receives that Session's
 durable events and ephemeral events tagged with it. A `Subscriber` holds at most
 `SUBSCRIBER_CAPACITY` items and 32 MiB of buffered bytes (the feed ring is likewise
-bounded by `RETAINED_ITEMS` and 32 MiB); a subscriber that falls further behind is
+bounded by `RETAINED_ITEMS` and 32 MiB). The weight is computed once, and a single
+item cannot exceed the byte budget. A reliable subscriber that falls further behind is
 removed and `next()` reports `Overflow`, without blocking publishers or other
 subscribers. `subscribe_with_watermark_lossy` drops streaming deltas under pressure to
 protect durable events; `subscribe_durable_only` delivers durable items only; and

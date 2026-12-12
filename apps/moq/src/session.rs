@@ -37,6 +37,7 @@ const OUTGOING_QUEUE_CAP: usize = 16_384;
 const COMMAND_QUEUE_CAP: usize = 256;
 const TRACK_REQUEST_QUEUE_CAP: usize = 256;
 const CONTROL_WRITE_CAP: usize = 512;
+const CONTROL_WRITE_HEADROOM: usize = 4;
 const DECISION_QUEUE_CAP: usize = 256;
 const INTERNAL_EVENT_CAP: usize = 512;
 const UNI_EVENT_CAP: usize = 256;
@@ -45,20 +46,6 @@ pub(crate) struct Control<S: TransportSession> {
     send: S::SendStream,
     reader: Reader<S::RecvStream>,
     peer_max: u64,
-}
-
-pub(crate) enum SessionCmd {
-    Subscribe {
-        local_id: u64,
-        track: String,
-        durable: async_channel::Sender<TrackEvent>,
-        delta: async_channel::Sender<TrackEvent>,
-        status: async_channel::Sender<TrackEvent>,
-        accepted: oneshot::Sender<()>,
-    },
-    Unsubscribe {
-        local_id: u64,
-    },
 }
 
 pub(crate) enum TrackDecision {
@@ -283,8 +270,10 @@ fn spawn<S: TransportSession>(
     ready: oneshot::Sender<Result<Mapping, Incoming>>,
 ) -> Carrier {
     let (outgoing, queued) = async_channel::bounded(OUTGOING_QUEUE_CAP);
+    let (resume, resumed) = async_channel::bounded(1);
     let (deliver, incoming) = async_channel::bounded(2);
     let (commands_tx, commands_rx) = async_channel::bounded(COMMAND_QUEUE_CAP);
+    let (reap, reaper) = async_channel::bounded(1);
     let (track_requests_tx, track_requests_rx) = async_channel::bounded(TRACK_REQUEST_QUEUE_CAP);
     let (close, requested) = oneshot::channel();
     let task = compio::runtime::spawn(Box::pin(drive(Drive {
@@ -297,18 +286,21 @@ fn spawn<S: TransportSession>(
         held_namespace,
         ready,
         queued,
+        resume,
         deliver,
         commands: commands_rx,
+        reaper,
         track_requests: track_requests_tx,
         requested,
     })));
     Carrier {
         mapping: initial_mapping.unwrap_or(Mapping::Legacy),
         outgoing: Some(outgoing),
+        resumed,
         incoming,
         commands: Some(commands_tx),
         track_requests: Some(track_requests_rx),
-        next_local_sub: AtomicU64::new(1),
+        reap,
         close: Some(close),
         task: Some(task),
     }
@@ -324,8 +316,10 @@ struct Drive<S: TransportSession> {
     held_namespace: Option<(S::SendStream, S::RecvStream)>,
     ready: oneshot::Sender<Result<Mapping, Incoming>>,
     queued: async_channel::Receiver<Bytes>,
+    resume: async_channel::Sender<()>,
     deliver: async_channel::Sender<Incoming>,
-    commands: async_channel::Receiver<SessionCmd>,
+    commands: async_channel::Receiver<QueuedSubscribe>,
+    reaper: async_channel::Receiver<()>,
     track_requests: async_channel::Sender<TrackRequest>,
     requested: oneshot::Receiver<(u16, String, oneshot::Sender<()>)>,
 }
@@ -341,6 +335,7 @@ enum Stop {
 struct PeerRequestWindow {
     granted: u64,
     next: u64,
+    pending: bool,
 }
 
 struct PeerRequests {
@@ -359,6 +354,7 @@ impl PeerRequests {
             parity,
             window: Mutex::new(PeerRequestWindow {
                 granted: wire::REQUEST_LIMIT,
+                pending: false,
                 next: 0,
             }),
             writes,
@@ -388,8 +384,13 @@ impl PeerRequests {
         if next_granted <= window.granted {
             return;
         }
-        window.granted = next_granted;
-        let _ = self.writes.try_send(wire::max_request_id(next_granted));
+        window.pending = self
+            .writes
+            .try_send(wire::max_request_id(next_granted))
+            .is_err();
+        if !window.pending {
+            window.granted = next_granted;
+        }
     }
 }
 
@@ -429,13 +430,12 @@ enum InternalEvent {
     },
 }
 
-struct QueuedSubscribe {
-    local_id: u64,
-    track: String,
-    durable: async_channel::Sender<TrackEvent>,
-    delta: async_channel::Sender<TrackEvent>,
-    status: async_channel::Sender<TrackEvent>,
-    accepted: oneshot::Sender<()>,
+pub(crate) struct QueuedSubscribe {
+    pub track: String,
+    pub durable: async_channel::Sender<TrackEvent>,
+    pub delta: async_channel::Sender<TrackEvent>,
+    pub status: async_channel::Sender<TrackEvent>,
+    pub accepted: oneshot::Sender<()>,
 }
 
 #[derive(Default)]
@@ -462,7 +462,6 @@ impl TaskSet {
 }
 
 struct OutgoingSub {
-    local_id: u64,
     alias: Option<u64>,
     durable: async_channel::Sender<TrackEvent>,
     delta: async_channel::Sender<TrackEvent>,
@@ -507,7 +506,6 @@ struct Driver<S: TransportSession> {
     internal_tx: async_channel::Sender<InternalEvent>,
     tasks: TaskSet,
     queued_subscribes: VecDeque<QueuedSubscribe>,
-    local_to_req: HashMap<u64, u64>,
     outgoing_subs: HashMap<u64, OutgoingSub>,
     alias_to_req: HashMap<u64, u64>,
     pending_aliases: VecDeque<(SubgroupHeader, Reader<S::RecvStream>)>,
@@ -806,7 +804,6 @@ impl<S: TransportSession> Driver<S> {
             return Err(Malformed);
         }
         if let Some(mut sub) = self.outgoing_subs.remove(&req_id) {
-            self.local_to_req.remove(&sub.local_id);
             if let Some(alias) = sub.alias {
                 self.alias_to_req.remove(&alias);
                 self.record_closed_alias(alias);
@@ -832,7 +829,6 @@ impl<S: TransportSession> Driver<S> {
         };
         if immediate {
             if let Some(mut sub) = self.outgoing_subs.remove(&req_id) {
-                self.local_to_req.remove(&sub.local_id);
                 if let Some(alias) = sub.alias {
                     self.alias_to_req.remove(&alias);
                     self.record_closed_alias(alias);
@@ -884,57 +880,32 @@ impl<S: TransportSession> Driver<S> {
         Ok(())
     }
 
-    fn handle_session_cmd(&mut self, cmd: SessionCmd) -> Result<(), Malformed> {
-        match cmd {
-            SessionCmd::Subscribe {
-                local_id,
-                track,
-                durable,
-                delta,
-                status,
-                accepted,
-            } => {
-                self.queued_subscribes.push_back(QueuedSubscribe {
-                    local_id,
-                    track,
-                    durable,
-                    delta,
-                    status,
-                    accepted,
-                });
-                self.drain_queued_subscribes()?;
+    fn control_ready(&self) -> bool {
+        self.writes.len() < CONTROL_WRITE_CAP - CONTROL_WRITE_HEADROOM
+    }
+
+    fn reap_receivers(&mut self) -> bool {
+        self.queued_subscribes
+            .retain(|queued| !queued.durable.is_closed());
+        let dropped = self
+            .outgoing_subs
+            .iter()
+            .filter_map(|(&id, sub)| sub.durable.is_closed().then_some(id))
+            .collect::<Vec<_>>();
+        for id in dropped {
+            if !self.control_ready() {
+                return false;
             }
-            SessionCmd::Unsubscribe { local_id } => {
-                if let Some(pos) = self
-                    .queued_subscribes
-                    .iter()
-                    .position(|queued| queued.local_id == local_id)
-                {
-                    self.queued_subscribes.remove(pos);
-                    return Ok(());
-                }
-                if let Some(req_id) = self.local_to_req.remove(&local_id)
-                    && let Some(mut sub) = self.outgoing_subs.remove(&req_id)
-                {
-                    if let Some(alias) = sub.alias {
-                        self.alias_to_req.remove(&alias);
-                        self.record_closed_alias(alias);
-                    } else {
-                        self.record_unsubscribed_req(req_id);
-                    }
-                    sub.abort_all();
-                    let _ = self.write(wire::unsubscribe(req_id));
-                }
-            }
+            self.fault_dynamic_track(id);
         }
-        Ok(())
+        true
     }
 
     fn drain_queued_subscribes(&mut self) -> Result<(), Malformed> {
         if self.mapping != Some(Mapping::Tracks) {
             return Ok(());
         }
-        while !self.queued_subscribes.is_empty() {
+        while !self.queued_subscribes.is_empty() && self.control_ready() {
             if self.next_request_id >= self.peer_max {
                 if self.blocked_sent_for != Some(self.peer_max) {
                     self.blocked_sent_for = Some(self.peer_max);
@@ -943,13 +914,14 @@ impl<S: TransportSession> Driver<S> {
                 break;
             }
             let queued = self.queued_subscribes.pop_front().unwrap();
+            if queued.durable.is_closed() {
+                continue;
+            }
             let req_id = self.next_request_id;
             self.next_request_id += 2;
-            self.local_to_req.insert(queued.local_id, req_id);
             self.outgoing_subs.insert(
                 req_id,
                 OutgoingSub {
-                    local_id: queued.local_id,
                     alias: None,
                     durable: queued.durable,
                     delta: queued.delta,
@@ -1169,7 +1141,6 @@ impl<S: TransportSession> Driver<S> {
 
     fn fault_dynamic_track(&mut self, req_id: u64) {
         if let Some(mut sub) = self.outgoing_subs.remove(&req_id) {
-            self.local_to_req.remove(&sub.local_id);
             if let Some(alias) = sub.alias {
                 self.alias_to_req.remove(&alias);
                 self.record_closed_alias(alias);
@@ -1251,7 +1222,6 @@ impl<S: TransportSession> Driver<S> {
 
     fn finalize_pending_done(&mut self, req_id: u64) {
         if let Some(mut sub) = self.outgoing_subs.remove(&req_id) {
-            self.local_to_req.remove(&sub.local_id);
             if let Some(alias) = sub.alias {
                 self.alias_to_req.remove(&alias);
                 self.record_closed_alias(alias);
@@ -1296,8 +1266,10 @@ async fn drive<S: TransportSession>(drive: Drive<S>) {
         held_namespace: _held_namespace,
         ready,
         queued,
+        resume,
         deliver,
         commands,
+        reaper,
         track_requests,
         requested,
     } = drive;
@@ -1336,7 +1308,6 @@ async fn drive<S: TransportSession>(drive: Drive<S>) {
         internal_tx,
         tasks: TaskSet::default(),
         queued_subscribes: VecDeque::new(),
-        local_to_req: HashMap::new(),
         outgoing_subs: HashMap::new(),
         alias_to_req: HashMap::new(),
         pending_aliases: VecDeque::new(),
@@ -1358,9 +1329,20 @@ async fn drive<S: TransportSession>(drive: Drive<S>) {
     let Control { send, reader, .. } = control;
     let (ctrl_tx, ctrl_rx) = async_channel::bounded(8);
     let mut ctrl_reader = Box::pin(read_control_messages(reader, ctrl_tx).fuse());
-    let mut writer = Box::pin(write_control(send, pending_writes).fuse());
-    let mut publish =
-        Box::pin(publish_control(session.clone(), subscription, &queued, closed, drained).fuse());
+    let (resume_control, control_ready) = async_channel::bounded(1);
+    let mut writer =
+        Box::pin(write_control(send, pending_writes, peer_requests.clone(), resume_control).fuse());
+    let mut publish = Box::pin(
+        publish_control(
+            session.clone(),
+            subscription,
+            &queued,
+            resume,
+            closed,
+            drained,
+        )
+        .fuse(),
+    );
     let mut namespaces =
         Box::pin(accept_namespaces(session.clone(), peer_requests, options.allow_tracks).fuse());
     let mut uni_acceptor = Box::pin(accept_unis(session.clone(), uni_tx).fuse());
@@ -1373,29 +1355,38 @@ async fn drive<S: TransportSession>(drive: Drive<S>) {
     let mut commands_open = true;
     let mut decisions_open = true;
     let mut internals_open = true;
+    let mut reap = false;
 
     let (stop, control_receive_done) = loop {
-        let ctrl_fut = if ctrl_open {
+        if reap && driver.control_ready() {
+            reap = !driver.reap_receivers();
+        }
+        if driver.drain_queued_subscribes().is_err() {
+            break (Stop::Transport, false);
+        }
+        let ready = driver.control_ready();
+        let ctrl_fut = if ctrl_open && ready {
             ctrl_rx.recv().fuse()
         } else {
             Fuse::terminated()
         };
-        let uni_fut = if unis_open {
+        let uni_fut = if unis_open && ready {
             unis.recv().fuse()
         } else {
             Fuse::terminated()
         };
-        let cmd_fut = if commands_open {
-            commands.recv().fuse()
-        } else {
-            Fuse::terminated()
-        };
-        let decision_fut = if decisions_open {
+        let cmd_fut =
+            if commands_open && ready && driver.queued_subscribes.len() < COMMAND_QUEUE_CAP {
+                commands.recv().fuse()
+            } else {
+                Fuse::terminated()
+            };
+        let decision_fut = if decisions_open && ready {
             decisions.recv().fuse()
         } else {
             Fuse::terminated()
         };
-        let internal_fut = if internals_open {
+        let internal_fut = if internals_open && ready {
             internals.recv().fuse()
         } else {
             Fuse::terminated()
@@ -1425,10 +1416,15 @@ async fn drive<S: TransportSession>(drive: Drive<S>) {
                 }
                 Err(_) => unis_open = false,
             },
+            signal = reaper.recv().fuse() => {
+                if signal.is_err() { return; }
+                reap = true;
+            },
+            _ = control_ready.recv().fuse() => {},
             cmd = cmd_fut => match cmd {
                 Ok(cmd) => {
-                    if driver.handle_session_cmd(cmd).is_err() {
-                        break (Stop::Failed, false);
+                    if !cmd.durable.is_closed() {
+                        driver.queued_subscribes.push_back(cmd);
                     }
                 }
                 Err(_) => commands_open = false,
@@ -1524,10 +1520,23 @@ fn closed_with<E: TransportError>(error: &E) -> Incoming {
 async fn write_control<W: TransportSendStream>(
     mut send: W,
     writes: async_channel::Receiver<Bytes>,
+    requests: Arc<PeerRequests>,
+    resume: async_channel::Sender<()>,
 ) -> Stop {
     while let Ok(message) = writes.recv().await {
-        if let Err(error) = send.write_all(&message).await {
-            return transport_stop(error);
+        if writes.len() >= CONTROL_WRITE_CAP - CONTROL_WRITE_HEADROOM - 1 {
+            let _ = resume.try_send(());
+        }
+        {
+            let mut window = requests.window.lock().unwrap();
+            if window.pending {
+                requests.grant_locked(&mut window, true);
+            }
+        }
+        match timeout(DELIVERY_TIMEOUT, send.write_all(&message)).await {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => return transport_stop(error),
+            Err(_) => return Stop::Transport,
         }
     }
     pending().await
@@ -1537,6 +1546,7 @@ async fn publish_control<S: TransportSession>(
     session: S,
     subscription: oneshot::Receiver<()>,
     queued: &async_channel::Receiver<Bytes>,
+    resume: async_channel::Sender<()>,
     mut closing: see::sync::Receiver<bool>,
     drained: oneshot::Sender<bool>,
 ) -> Stop {
@@ -1564,6 +1574,9 @@ async fn publish_control<S: TransportSession>(
         return transport_stop(error);
     }
     while let Ok(mut frame) = queued.recv().await {
+        if queued.len() >= OUTGOING_QUEUE_CAP - 1 {
+            let _ = resume.try_send(());
+        }
         let mut batch = BytesMut::with_capacity((frame.len() + 10).min(WRITE_BYTES + 10));
         let mut objects = 0;
         let separate_payload = loop {
@@ -2104,34 +2117,41 @@ async fn read_dynamic_subgroup<R: TransportRecvStream>(
         match next_object(&mut reader, extensions, cap).await {
             Ok(Some(payload)) => {
                 activity.fetch_add(1, Ordering::Release);
-                if deliver
-                    .send(TrackEvent::Frame { subgroup, payload })
-                    .await
-                    .is_err()
-                {
-                    return SubgroupOutcome::Ended;
+                let event = TrackEvent::Frame { subgroup, payload };
+                if subgroup == 0 {
+                    if deliver.send(event).await.is_err() {
+                        return SubgroupOutcome::Ended;
+                    }
+                } else if deliver.try_send(event).is_err() {
+                    return SubgroupOutcome::Reset;
                 }
                 activity.fetch_add(1, Ordering::Release);
             }
             Ok(None) => {
                 drop(reader);
                 if subgroup >= 1 {
-                    let _ = deliver.send(TrackEvent::SubgroupEnded { subgroup }).await;
+                    let _ = deliver.try_send(TrackEvent::SubgroupEnded { subgroup });
                 }
                 return SubgroupOutcome::Ended;
             }
             Err(ObjectError::StreamReset(code)) => {
                 drop(reader);
-                let _ = deliver
-                    .send(TrackEvent::SubgroupReset { subgroup, code })
-                    .await;
+                let event = TrackEvent::SubgroupReset { subgroup, code };
+                if subgroup == 0 {
+                    let _ = deliver.send(event).await;
+                } else {
+                    let _ = deliver.try_send(event);
+                }
                 return SubgroupOutcome::Reset;
             }
             Err(ObjectError::Oversized(length)) => {
                 drop(reader);
-                let _ = deliver
-                    .send(TrackEvent::Oversized { subgroup, length })
-                    .await;
+                let event = TrackEvent::Oversized { subgroup, length };
+                if subgroup == 0 {
+                    let _ = deliver.send(event).await;
+                } else {
+                    let _ = deliver.try_send(event);
+                }
                 return SubgroupOutcome::Oversized;
             }
             Err(ObjectError::Malformed) => {
@@ -2456,6 +2476,54 @@ mod tests {
         async fn closed(&self) -> Self::Error {
             pending().await
         }
+    }
+
+    #[test]
+    fn transport_audit_request_window_grant_survives_full_control_queue() {
+        let (writes, queued) = async_channel::bounded(1);
+        let prior = wire::subscribe_ok(0, CONTROL_ALIAS);
+        writes.try_send(prior.clone()).unwrap();
+        let requests = PeerRequests::new(Side::Responder, writes);
+        let last = wire::REQUEST_LIMIT / 2;
+        for id in (0..=last).step_by(2) {
+            requests.accept(id).unwrap();
+        }
+        assert_eq!(queued.try_recv().unwrap(), prior);
+        requests.grant_blocked();
+        assert_eq!(
+            queued.try_recv().ok(),
+            Some(wire::max_request_id(last + 2 + wire::REQUEST_LIMIT)),
+            "REQUESTS_BLOCKED must recover the grant that could not enter the writer"
+        );
+    }
+
+    #[compio::test]
+    async fn transport_audit_saturated_delta_queue_cannot_hold_reset_settlement() {
+        let (tx, rx) = async_channel::bounded(1);
+        tx.try_send(TrackEvent::Frame {
+            subgroup: 1,
+            payload: Bytes::from_static(b"delta"),
+        })
+        .unwrap();
+        let outcome = read_dynamic_subgroup(
+            Reader::new(ResetRecvStream {
+                reset_code: RESET_DELIVERY_TIMEOUT,
+            }),
+            2,
+            false,
+            1024,
+            tx,
+            Arc::new(AtomicU64::new(0)),
+        )
+        .now_or_never();
+        assert!(
+            matches!(outcome, Some(SubgroupOutcome::Reset)),
+            "droppable queue pressure prevents the stream from being counted as settled"
+        );
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(TrackEvent::Frame { subgroup: 1, .. })
+        ));
     }
 
     #[compio::test]

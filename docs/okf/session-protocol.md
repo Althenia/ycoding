@@ -33,15 +33,18 @@ sources:
   resource: repo:///specs/desktop.md#chat-workspace
 generated:
   by: agent:ycoding
-  at: '2026-12-12T05:04:29Z'
+  at: '2026-12-12T13:41:34Z'
 verified: []
 ---
+
 
 ## Operations
 
 A YCoding client sends `session.prompt` with text, attachments and a delivery of `steer` or `queue`.[^arch-doc] Every YCoding operation other than the runtime's eight HTTP routes is a v5 operation whose descriptor lists the peer roles that may call it.[^arch-doc]
 
 `session.get` reads the prepared Session index without a Location boot. Unavailable service is distinct from Session absence or invalid input, and availability reads have a handler deadline independent of worker liveness.[^spec-session]
+
+The connector’s status control and `session.status` use the same bounded root sets from one published Session index revision. Live request kinds and open reviews determine attention without loading Locations or enumerating idle Sessions.[^arch-doc]
 
 ## Admission, Promotion and Consumption
 
@@ -53,7 +56,7 @@ YCoding durable outcomes such as `session.tool.called`, `session.tool.success`, 
 
 ## Subscriptions
 
-YCoding event routing has two scopes, `Global` and one Session, and `event.subscribe` starts at the current feed position and replays nothing.[^arch-doc] The YCoding event feed keeps the last 4,096 items (capped at 32 MiB) in a ring, delivers via per-subscriber item- and byte-bounded queues (4,096 items, 32 MiB) without blocking publishers, uses `subscribe_with_watermark_lossy` on live tracks and `subscribe_durable_only` on `session.log` follow tracks, and pairs with durable-position CQRS consumers (`consumer_cursor` and durable outboxes woken by the feed or store commits, including periodic wakes every 64 `usage_fact` commits on type-filtered consumers so fact retirement never stalls) so background projections lose no facts across crashes.[^arch-doc] When any track or stream queue overflows or cannot encode an item, the runtime ends only that track with `PUBLISH_DONE` `TOO_FAR_BEHIND` or `INTERNAL_ERROR` (or that legacy stream with `StreamEnd`), the connection and every other track or subscription stay open, and the client resynchronizes.[^arch-doc]
+YCoding event routing has two scopes, `Global` and one Session, and `event.subscribe` starts at the current feed position and replays nothing.[^arch-doc] The YCoding event feed keeps the last 4,096 items (capped at 32 MiB) in a ring, applies the byte limit even to a single item, delivers via per-subscriber item- and byte-bounded queues (4,096 items, 32 MiB) without blocking publishers, uses `subscribe_with_watermark_lossy` on live tracks and `subscribe_durable_only` on `session.log` follow tracks, and pairs with durable-position CQRS consumers (`consumer_cursor` and durable outboxes woken by the feed or store commits, including wakes every 64 `usage_fact` commits for type-filtered consumers; a failed handler retains the failed fact for retry) so background projections lose no facts across crashes.[^arch-doc] When any track or stream queue overflows or cannot encode an item, the runtime ends only that track with `PUBLISH_DONE` `TOO_FAR_BEHIND` or `INTERNAL_ERROR` (or that legacy stream with `StreamEnd`), the connection and every other track or subscription stay open, and the client resynchronizes.[^arch-doc]
 
 ## Snapshots and Logs
 

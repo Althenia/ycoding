@@ -72,6 +72,15 @@ labels!(Metric {
     TranscriptReplacementReclaimedBytes => "transcript_replacement_reclaimed_bytes",
     TranscriptConditionalMatch => "transcript_conditional_match",
     TranscriptSegmentNoPayload => "transcript_segment_no_payload",
+    SessionViewCacheHit => "session_view_cache_hit",
+    SessionViewCacheEviction => "session_view_cache_eviction",
+    SessionViewCachedBytes => "session_view_cached_bytes",
+    SessionViewStoreRows => "session_view_store_rows",
+    EventPublicationMicros => "event_publication_micros",
+    EventSubscriberLagMicros => "event_subscriber_lag_micros",
+    EventSubscriberDepth => "event_subscriber_depth",
+    EventSubscriberOverflow => "event_subscriber_overflow",
+    StoreCommitOverlap => "store_commit_overlap",
     ProjectionLag => "projection_lag",
     ProjectionWorkMicros => "projection_work_micros",
     StoreReadMicros => "store_read_micros",
@@ -297,6 +306,7 @@ impl Metric {
             | Self::TranscriptSnapshotBytes
             | Self::HarnessGuidanceBytes
             | Self::RuntimeRssBytes
+            | Self::SessionViewCachedBytes
             | Self::StoreBytes
             | Self::AnalyticsDatabaseBytes
             | Self::AnalyticsWalBytes
@@ -321,6 +331,8 @@ impl Metric {
             | Self::BlockingQueueWaitMicros
             | Self::RpcReadMicros
             | Self::RpcWriteMicros
+            | Self::EventPublicationMicros
+            | Self::EventSubscriberLagMicros
             | Self::ProjectionWorkMicros
             | Self::StoreReadMicros
             | Self::StoreWriteMicros
@@ -367,6 +379,12 @@ impl Metric {
             | Self::ModelFallback
             | Self::MoqTransport
             | Self::RemoteConnection
+            | Self::SessionViewCacheHit
+            | Self::SessionViewCacheEviction
+            | Self::SessionViewStoreRows
+            | Self::EventSubscriberDepth
+            | Self::EventSubscriberOverflow
+            | Self::StoreCommitOverlap
             | Self::ProjectionLag
             | Self::AgentTask
             | Self::AutonomyDecision
@@ -424,10 +442,19 @@ impl Metric {
             | Self::TranscriptSnapshotSerializeMicros
             | Self::TranscriptSnapshotBytes
             | Self::ProjectionLag
+            | Self::SessionViewCacheHit
+            | Self::SessionViewCacheEviction
+            | Self::SessionViewCachedBytes
+            | Self::SessionViewStoreRows
+            | Self::EventPublicationMicros
+            | Self::EventSubscriberLagMicros
+            | Self::EventSubscriberDepth
+            | Self::EventSubscriberOverflow
             | Self::ProjectionWorkMicros => IncidentClass::Projection,
-            Self::StoreReadMicros | Self::StoreWriteMicros | Self::StoreBytes => {
-                IncidentClass::Store
-            }
+            Self::StoreCommitOverlap
+            | Self::StoreReadMicros
+            | Self::StoreWriteMicros
+            | Self::StoreBytes => IncidentClass::Store,
             Self::RecallQueryEmbeddingMicros
             | Self::RecallSemanticScoringMicros
             | Self::RecallSemanticEligibleDocuments
@@ -515,6 +542,10 @@ pub struct Regression {
 }
 
 static CAPTURE: RwLock<Option<Arc<Capture>>> = RwLock::new(None);
+
+pub fn recording() -> bool {
+    CAPTURE.try_read().is_ok_and(|capture| capture.is_some())
+}
 
 pub fn latest() -> Option<Arc<Report>> {
     let capture = CAPTURE.try_read().ok()?.as_ref()?.clone();

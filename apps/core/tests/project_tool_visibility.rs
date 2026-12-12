@@ -331,18 +331,22 @@ fn provider_tool_call(
 
     let mut parser = request.model.route.protocol.parser(request);
     let item = json!({"type":"function_call","id":"item_project","call_id":call_id,"name":"project","arguments":arguments});
-    ["response.output_item.added", "response.output_item.done"]
-        .into_iter()
-        .flat_map(|kind| {
-            parser
-                .push(&parse_json(&json!({"type":kind,"item":item}).to_string()).unwrap())
-                .unwrap()
-        })
-        .find_map(|event| match event {
-            Event::ToolCall(call) => Some(call),
-            _ => None,
-        })
-        .unwrap()
+    [
+        json!({"type":"response.output_item.added","item":item}),
+        json!({"type":"response.output_item.done","item":item}),
+        json!({"type":"response.completed","response":{"status":"completed","output":[item]}}),
+    ]
+    .into_iter()
+    .flat_map(|frame| {
+        parser
+            .push(&parse_json(&frame.to_string()).unwrap())
+            .unwrap()
+    })
+    .find_map(|event| match event {
+        Event::ToolCall(call) => Some(call),
+        _ => None,
+    })
+    .unwrap()
 }
 
 #[compio::test]

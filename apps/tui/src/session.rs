@@ -3009,6 +3009,12 @@ impl App {
 
     fn project_event(&mut self, event: &Value) -> ProjectReads {
         let kind = wire::field(event, "type").unwrap_or_default();
+        if kind == "session.task.updated"
+            && let Some(parent) = wire::field(&event["data"], "parentID")
+            && crate::composer::parent(self).as_deref() == Some(parent)
+        {
+            self.composer.dirty = true;
+        }
         if kind == "coordination.subagent.request.blocked" {
             if self.rail_blockers.remember(event)
                 && let Some(swarm) = &mut self.rail_swarm
@@ -12268,6 +12274,7 @@ fn normalize_index_notice(notice: &Value, epoch: &str) -> Value {
             change.insert("type".into(), json!(status));
         }
         if let Some(parent) = wire::field(notice, "parent_id") {
+            data.insert("parentID".into(), json!(parent));
             change.insert("parentID".into(), json!(parent));
         }
         if !change.is_empty() {
@@ -22821,6 +22828,38 @@ mod tests {
 
         app.home("/other".into());
         assert!(app.mcp.is_empty());
+    }
+
+    #[test]
+    fn task_index_refreshes_only_the_owning_parent_without_inventing_a_question() {
+        let mut app = swarm_app();
+        app.composer.dirty = false;
+        let task = |parent: &str, action: &str| {
+            normalize_index_notice(
+                &json!({
+                    "kind": "INDEX_NOTICE_TASK",
+                    "event_type": "session.task.updated.1",
+                    "session_id": "ses_scout",
+                    "parent_id": parent,
+                    "detail": action,
+                    "durable_seq": 5
+                }),
+                "epoch_1",
+            )
+        };
+        app.project_event(&task("ses_other", "question_asked"));
+        assert!(!app.composer.dirty);
+        let question = task("ses_lead", "question_asked");
+        app.project_event(&question);
+        assert!(app.composer.dirty);
+        assert_eq!(question["data"]["parentID"], "ses_lead");
+        assert_eq!(question["data"]["change"]["parentID"], "ses_lead");
+        assert!(app.decisions.is_empty());
+        let board = &app.rail_swarm.as_ref().unwrap().data;
+        assert_eq!(board["nodes"][1]["state"], "waiting");
+        app.project_event(&task("ses_lead", "lost"));
+        let board = &app.rail_swarm.as_ref().unwrap().data;
+        assert_eq!(board["nodes"][1]["state"], "lost");
     }
 
     #[test]

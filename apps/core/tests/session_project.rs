@@ -296,3 +296,66 @@ async fn inventory_ports_recorded_session_counts_availability_search_and_forget_
     assert_eq!(service.project_inventory(&query(50)).unwrap().data.len(), 3);
     std::fs::remove_dir_all(root).unwrap();
 }
+
+#[compio::test]
+async fn project_reads_share_the_committed_index_without_snapshot_permits() {
+    let (store, service) = setup();
+    store
+        .submit(|tx| {
+            ProjectTable::insert(tx, &project("prj_one", "/root"))?;
+            DirectoryTable::insert(tx, &directory("prj_one", "/root", 1))?;
+            let mut row = support::record("ses_one");
+            row.directory = "/root".into();
+            row.time_updated = 9;
+            SessionTable::insert(tx, &row)
+        })
+        .unwrap()
+        .await
+        .unwrap();
+    let pins = std::iter::repeat_with(|| store.snapshot())
+        .map_while(Result::ok)
+        .collect::<Vec<_>>();
+    let id = "prj_one".into();
+    assert!(service.project_recorded(&id).unwrap());
+    assert_eq!(service.project_directories(&id).unwrap().len(), 1);
+    assert_eq!(service.project_list().unwrap().len(), 1);
+    let page = service.project_inventory(&query(1)).unwrap();
+    assert_eq!(page.data[0].time_active.get(), 9);
+    assert_eq!(page.data[0].sessions.get(), 1);
+    assert_eq!(
+        service
+            .project_inventory_staged_async(&query(1))
+            .await
+            .unwrap()
+            .data,
+        page.data
+    );
+    drop(pins);
+    store
+        .submit(|tx| {
+            let mut row = support::record("ses_one");
+            row.directory = "/next".into();
+            SessionTable::put(tx, &row)?;
+            let mut renamed = project("prj_one", "/renamed");
+            renamed.name = Some("New Search".into());
+            ProjectTable::put(tx, &renamed)
+        })
+        .unwrap()
+        .await
+        .unwrap();
+    let mut input = query(2);
+    input.search = Some("new search".into());
+    let page = service
+        .project_inventory_staged_async(&input)
+        .await
+        .unwrap();
+    assert_eq!(
+        page.data
+            .iter()
+            .map(|item| item.sessions.get())
+            .collect::<Vec<_>>(),
+        [1, 0]
+    );
+    input.search = Some("prj_one".into());
+    assert!(service.project_inventory(&input).unwrap().data.is_empty());
+}

@@ -194,9 +194,10 @@ pub struct Carrier {
     mapping: Mapping,
     outgoing: Option<async_channel::Sender<Bytes>>,
     incoming: async_channel::Receiver<Incoming>,
-    commands: Option<async_channel::Sender<session::SessionCmd>>,
+    resumed: async_channel::Receiver<()>,
+    commands: Option<async_channel::Sender<session::QueuedSubscribe>>,
     track_requests: Option<async_channel::Receiver<TrackRequest>>,
-    next_local_sub: AtomicU64,
+    reap: async_channel::Sender<()>,
     close: Option<oneshot::Sender<(u16, String, oneshot::Sender<()>)>>,
     task: Option<JoinHandle<()>>,
 }
@@ -210,10 +211,27 @@ impl Carrier {
         let Some(outgoing) = &self.outgoing else {
             return false;
         };
-        // A terminated session reports its reason through `recv`, so sending stays accepted.
-        match outgoing.try_send(frame.into()) {
-            Ok(()) | Err(async_channel::TrySendError::Closed(_)) => true,
-            Err(async_channel::TrySendError::Full(_)) => false,
+        outgoing.try_send(frame.into()).is_ok()
+    }
+
+    pub fn send_capacity(&self) -> usize {
+        self.outgoing
+            .as_ref()
+            .filter(|sender| !sender.is_closed())
+            .map_or(0, |sender| {
+                sender
+                    .capacity()
+                    .unwrap_or(usize::MAX)
+                    .saturating_sub(sender.len())
+            })
+    }
+
+    pub fn send_resumed(&self) -> impl Future<Output = ()> + use<> {
+        let resumed = self.resumed.clone();
+        async move {
+            if resumed.recv().await.is_err() {
+                std::future::pending().await
+            }
         }
     }
 
@@ -246,14 +264,12 @@ impl Carrier {
         let Some(commands) = &self.commands else {
             return Err(Error::Closed(None));
         };
-        let local_id = self.next_local_sub.fetch_add(1, Ordering::Relaxed);
         let (durable_tx, durable_rx) = async_channel::bounded(64);
         let (delta_tx, delta_rx) = async_channel::bounded(64);
         let (status_tx, status_rx) = async_channel::bounded(STATUS_QUEUE_CAP);
         let (accepted_tx, accepted_rx) = oneshot::channel();
         commands
-            .try_send(session::SessionCmd::Subscribe {
-                local_id,
+            .try_send(session::QueuedSubscribe {
                 track,
                 durable: durable_tx,
                 delta: delta_tx,
@@ -267,7 +283,6 @@ impl Carrier {
                 async_channel::TrySendError::Closed(_) => Error::Closed(None),
             })?;
         Ok(TrackReceiver {
-            local_id,
             durable: durable_rx,
             delta: delta_rx,
             status: status_rx,
@@ -277,7 +292,7 @@ impl Carrier {
             durable_closed: false,
             delta_closed: false,
             status_closed: false,
-            commands: Some(commands.clone()),
+            reap: Some(self.reap.clone()),
         })
     }
 
@@ -540,7 +555,6 @@ impl Drop for SubgroupPublisher {
 }
 
 pub struct TrackReceiver {
-    local_id: u64,
     durable: async_channel::Receiver<TrackEvent>,
     delta: async_channel::Receiver<TrackEvent>,
     status: async_channel::Receiver<TrackEvent>,
@@ -550,7 +564,7 @@ pub struct TrackReceiver {
     durable_closed: bool,
     delta_closed: bool,
     status_closed: bool,
-    commands: Option<async_channel::Sender<session::SessionCmd>>,
+    reap: Option<async_channel::Sender<()>>,
 }
 
 impl TrackReceiver {
@@ -580,13 +594,13 @@ impl TrackReceiver {
                 return Some(event);
             }
             self.finished = true;
-            self.commands = None;
+            self.reap = None;
             return Some(terminal);
         }
         loop {
             if self.durable_closed && self.delta_closed && self.status_closed {
                 self.finished = true;
-                self.commands = None;
+                self.reap = None;
                 return None;
             }
             let durable = if self.durable_closed {
@@ -628,7 +642,7 @@ impl TrackReceiver {
                             return Some(delta);
                         }
                         self.finished = true;
-                        self.commands = None;
+                        self.reap = None;
                         return Some(event);
                     }
                     Err(_) => self.status_closed = true,
@@ -639,28 +653,23 @@ impl TrackReceiver {
                 },
                 complete => {
                     self.finished = true;
-                    self.commands = None;
+                    self.reap = None;
                     return None;
                 }
             }
         }
     }
 
-    pub fn unsubscribe(mut self) {
-        if let Some(commands) = self.commands.take() {
-            let _ = commands.try_send(session::SessionCmd::Unsubscribe {
-                local_id: self.local_id,
-            });
-        }
+    pub fn unsubscribe(self) {
+        drop(self);
     }
 }
 
 impl Drop for TrackReceiver {
     fn drop(&mut self) {
-        if let Some(commands) = self.commands.take() {
-            let _ = commands.try_send(session::SessionCmd::Unsubscribe {
-                local_id: self.local_id,
-            });
+        if let Some(reap) = self.reap.take() {
+            self.durable.close();
+            let _ = reap.try_send(());
         }
     }
 }

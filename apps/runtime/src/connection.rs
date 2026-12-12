@@ -232,7 +232,7 @@ struct Driver {
     close: Option<Close>,
     pending_completions: VecDeque<(String, Settled, bool)>,
     transfers: VecDeque<Transfer>,
-    active_transfers: BTreeSet<String>,
+    active_transfers: HashMap<String, (String, usize)>,
     next_transfer: u64,
     pending_logs: HashMap<String, PendingLog>,
     subs: Vec<LiveSub>,
@@ -241,6 +241,7 @@ struct Driver {
     follow: Option<Subscriber>,
     wake: Arc<WaitQueue>,
     track_stop: watch::Sender<bool>,
+    dynamic_tracks: crate::tracks::DynamicTracks,
     bound_tracks: HashMap<String, TrackPublisher>,
 }
 
@@ -300,7 +301,7 @@ pub(crate) async fn run(
         close: None,
         pending_completions: VecDeque::new(),
         transfers: VecDeque::new(),
-        active_transfers: BTreeSet::new(),
+        active_transfers: HashMap::new(),
         next_transfer: 1,
         pending_logs: HashMap::new(),
         subs: Vec::new(),
@@ -309,11 +310,17 @@ pub(crate) async fn run(
         follow: None,
         wake: Arc::new(WaitQueue::new()),
         track_stop,
+        dynamic_tracks: crate::tracks::DynamicTracks::default(),
         bound_tracks: HashMap::new(),
     };
     let wake = driver.wake.clone();
     loop {
-        for frame in driver.pump() {
+        let capacity = carrier.send_capacity().min(32);
+        let frames = driver.pump_up_to(capacity);
+        if frames.len() == 32 {
+            wake.wake();
+        }
+        for frame in frames {
             let stopped = if stop.pending() {
                 v5::Frame::decode(frame.as_slice())
                     .ok()
@@ -365,6 +372,7 @@ pub(crate) async fn run(
             Shutdown,
         }
         let event = {
+            let mut resumed = std::pin::pin!(carrier.send_resumed().fuse());
             let mut incoming = std::pin::pin!(carrier.recv().fuse());
             let pending = driver.pending_completions.len();
             let pending_writes = driver
@@ -407,6 +415,7 @@ pub(crate) async fn run(
                 request = track => Event::Track(request),
                 _ = page => Event::StreamRead,
                 _ = woke => Event::Wake,
+                _ = resumed => Event::Wake,
                 _ = timer => Event::Timer,
                 _ = halted => Event::Shutdown,
             }
@@ -477,9 +486,18 @@ impl Driver {
         self.started.elapsed().as_millis() as u64
     }
 
+    #[cfg(test)]
     fn pump(&mut self) -> Vec<Vec<u8>> {
+        self.pump_up_to(usize::MAX)
+    }
+
+    fn pump_up_to(&mut self, capacity: usize) -> Vec<Vec<u8>> {
         let mut frames = Vec::new();
-        while self.close.is_none() {
+        if capacity == 0 {
+            let decisions = self.connection.advance(self.now());
+            self.apply(decisions, None);
+        }
+        while self.close.is_none() && frames.len() < capacity {
             self.feed_completions();
             self.feed_transfers();
             self.feed_subs();
@@ -551,8 +569,16 @@ impl Driver {
             self.peer_contract = Some(crate::wire_trace::contract(&hello.contract_digest));
         }
         let ordinal = frame.delivery_ordinal;
+        let credit = crate::tracks::dynamic_credit(&frame);
         match self.connection.accept_incoming(&token, frame, now) {
-            Ok(decisions) => self.apply(decisions, ordinal),
+            Ok(decisions) => {
+                if !self.connection.is_closed()
+                    && let Some(credit) = credit
+                {
+                    self.dynamic_tracks.credit(&credit);
+                }
+                self.apply(decisions, ordinal)
+            }
             Err(error) => self.fail(error),
         }
     }
@@ -667,9 +693,13 @@ impl Driver {
                     request.reject(REQUEST_ERROR_DOES_NOT_EXIST, "core unavailable");
                     return;
                 };
-                let publisher = request.accept(1);
                 let epoch = self.epoch.clone();
-                let stop = self.track_stop.subscribe();
+                let stop = self.dynamic_tracks.open(
+                    request.track(),
+                    &self.connection,
+                    self.track_stop.subscribe(),
+                );
+                let publisher = request.accept(1);
                 spawn_read_stream(crate::tracks::run_index_track(
                     publisher,
                     core,
@@ -690,7 +720,11 @@ impl Driver {
                     return;
                 };
                 let epoch = self.epoch.clone();
-                let stop = self.track_stop.subscribe();
+                let stop = self.dynamic_tracks.open(
+                    request.track(),
+                    &self.connection,
+                    self.track_stop.subscribe(),
+                );
                 spawn_read_stream(async move {
                     let Some(request) = admit_session_track(request, &core, &id).await else {
                         return;
@@ -736,7 +770,11 @@ impl Driver {
                         (sub.initial_after, sub.follow)
                     });
                 let epoch = self.epoch.clone();
-                let stop = self.track_stop.subscribe();
+                let stop = self.dynamic_tracks.open(
+                    request.track(),
+                    &self.connection,
+                    self.track_stop.subscribe(),
+                );
                 match bound {
                     Some((after, follow)) => {
                         let publisher = request.accept(1);
@@ -783,7 +821,7 @@ impl Driver {
                     .transfers
                     .iter()
                     .any(|transfer| transfer.transfer_id == transfer_id)
-                    || self.active_transfers.contains(&transfer_id);
+                    || self.active_transfers.contains_key(&transfer_id);
                 if !known {
                     request.reject(REQUEST_ERROR_DOES_NOT_EXIST, "transfer not found");
                     return;
@@ -816,10 +854,7 @@ impl Driver {
         let mutation = descriptor.mutation == v5::MutationClass::Mutation as i32;
         let serialized = mutation && descriptor.diagnostic_name != "native.mcp.call";
         let trace = Trace::start(descriptor);
-        let lane = match &request.scope.target {
-            Some(v5::scope::Target::Session(id)) => Some(id.clone()),
-            _ => None,
-        };
+        let lane = ycoding_protocol::connection::mutation_lane(&request.scope).map(str::to_owned);
         let request_id = request.request_id.clone();
         let cancelled = Arc::new(AtomicBool::new(false));
         let (slots, completions) = if mutation {
@@ -897,20 +932,19 @@ impl Driver {
     }
 
     fn cancel(&mut self, target: &v5::cancel::Target, _mutation: bool) {
-        let mut removed = Vec::new();
-        self.transfers.retain(|transfer| {
-            let keep = match target {
-                v5::cancel::Target::RequestId(id) => &transfer.bulk.request_id != id,
-                v5::cancel::Target::TransferId(id) => &transfer.transfer_id != id,
-            };
-            if !keep {
-                removed.push(transfer.transfer_id.clone());
-            }
-            keep
-        });
-        if let v5::cancel::Target::TransferId(id) = target {
-            removed.push(id.clone());
-        }
+        let removed = self
+            .active_transfers
+            .iter()
+            .filter_map(|(transfer_id, (request_id, _))| {
+                let matches = match target {
+                    v5::cancel::Target::RequestId(id) => request_id == id,
+                    v5::cancel::Target::TransferId(id) => transfer_id == id,
+                };
+                matches.then(|| transfer_id.clone())
+            })
+            .collect::<Vec<_>>();
+        self.transfers
+            .retain(|transfer| !removed.contains(&transfer.transfer_id));
         for transfer_id in removed {
             self.active_transfers.remove(&transfer_id);
             if let Some(publisher) = self.bound_tracks.remove(&format!("bulk/{transfer_id}")) {
@@ -922,6 +956,7 @@ impl Driver {
         };
         self.pending_logs.remove(request_id);
         self.pending_events.remove(request_id);
+        self.cancel_pending_streams(request_id);
         self.pending_completions
             .retain(|(id, _, _)| id != request_id);
         let Some(inflight) = self.inflight.remove(request_id) else {
@@ -949,6 +984,36 @@ impl Driver {
         let Some(settled) = settled else {
             return self.fail(ProtocolError::Direction);
         };
+        let settled = if let Settled::Bulk(bulk) | Settled::Asset { bulk, .. } = &settled
+            && self
+                .active_transfers
+                .values()
+                .map(|(_, bytes)| *bytes)
+                .chain(self.pending_completions.iter().filter_map(
+                    |(_, response, _)| match response {
+                        Settled::Bulk(bulk) | Settled::Asset { bulk, .. } => Some(bulk.body.len()),
+                        Settled::Result(_) => None,
+                    },
+                ))
+                .sum::<usize>()
+                .saturating_add(bulk.body.len())
+                > limits::BULK_MESSAGE_BYTES as usize
+        {
+            let Some(descriptor) = self.shared.dispatcher.descriptor(bulk.operation_id) else {
+                return self.fail(ProtocolError::Direction);
+            };
+            Settled::Result(v5::Result {
+                request_id: request_id.clone(),
+                operation_id: bulk.operation_id,
+                settlement: descriptor.settlement,
+                outcome: Some(v5::result::Outcome::Error(
+                    Failure::Unavailable("bulk transfer backlog is full".into())
+                        .payload(descriptor),
+                )),
+            })
+        } else {
+            settled
+        };
         self.pending_completions
             .push_back((request_id, settled, inflight.mutation));
         self.feed_completions();
@@ -957,7 +1022,10 @@ impl Driver {
     fn push_transfer(&mut self, bulk: Bulk) {
         let transfer_id = format!("t{}", self.next_transfer);
         self.next_transfer += 1;
-        self.active_transfers.insert(transfer_id.clone());
+        self.active_transfers.insert(
+            transfer_id.clone(),
+            (bulk.request_id.clone(), bulk.body.len()),
+        );
         self.transfers.push_back(Transfer {
             bulk,
             transfer_id,
@@ -1050,73 +1118,78 @@ impl Driver {
     }
 
     fn feed_transfers(&mut self) {
-        let mut position = 0;
-        while position < self.transfers.len() && self.close.is_none() {
-            match self.advance_transfer(position) {
-                Progress::Blocked | Progress::Live => position += 1,
+        let mut idle = 0;
+        while idle < self.transfers.len() && self.close.is_none() {
+            match self.advance_transfer() {
+                Progress::Blocked => idle += 1,
+                Progress::Live => idle = 0,
                 Progress::Done => {
-                    self.transfers.remove(position);
+                    self.transfers.pop_front();
+                    idle = 0;
+                    continue;
                 }
                 Progress::Failed(error) => self.fail(error),
+            }
+            if !self.transfers.is_empty() {
+                self.transfers.rotate_left(1);
             }
         }
     }
 
-    fn advance_transfer(&mut self, position: usize) -> Progress {
+    fn advance_transfer(&mut self) -> Progress {
         let piece_bytes = limits::BULK_PIECE_BYTES as usize;
-        loop {
-            let now = self.now();
-            let transfer = &self.transfers[position];
-            let length = transfer.bulk.body.len();
-            let (ledger, body) = if !transfer.started {
-                (
-                    v5::LedgerClass::Normal,
-                    v5::frame::Body::BulkStart(v5::BulkStart {
-                        request_id: transfer.bulk.request_id.clone(),
-                        transfer_id: transfer.transfer_id.clone(),
-                        operation_id: transfer.bulk.operation_id,
-                        type_name: transfer.bulk.type_name.clone(),
-                        content_kind: transfer.bulk.content_kind as i32,
-                        byte_count: length as u64,
-                        chunk_count: length.div_ceil(piece_bytes) as u32,
-                    }),
-                )
-            } else if transfer.offset < length {
-                let end = (transfer.offset + piece_bytes).min(length);
-                (
-                    v5::LedgerClass::Bulk,
-                    v5::frame::Body::BulkPiece(v5::BulkPiece {
-                        transfer_id: transfer.transfer_id.clone(),
-                        index: transfer.index,
-                        offset: transfer.offset as u64,
-                        data: transfer.bulk.body[transfer.offset..end].to_vec(),
-                    }),
-                )
-            } else {
-                (
-                    v5::LedgerClass::Normal,
-                    v5::frame::Body::BulkEnd(v5::BulkEnd {
-                        transfer_id: transfer.transfer_id.clone(),
-                        byte_count: length as u64,
-                        outcome: Some(v5::bulk_end::Outcome::Success(v5::Empty {})),
-                    }),
-                )
-            };
-            let ending = matches!(body, v5::frame::Body::BulkEnd(_));
-            let reserved = self.reserve(ledger, body.clone());
-            match self.connection.enqueue(body, reserved, now) {
-                Ok(()) if ending => return Progress::Done,
-                Ok(()) => {
-                    let transfer = &mut self.transfers[position];
-                    if transfer.started {
-                        transfer.offset = (transfer.offset + piece_bytes).min(length);
-                        transfer.index += 1;
-                    }
-                    transfer.started = true;
+        let now = self.now();
+        let transfer = &self.transfers[0];
+        let length = transfer.bulk.body.len();
+        let (ledger, body) = if !transfer.started {
+            (
+                v5::LedgerClass::Normal,
+                v5::frame::Body::BulkStart(v5::BulkStart {
+                    request_id: transfer.bulk.request_id.clone(),
+                    transfer_id: transfer.transfer_id.clone(),
+                    operation_id: transfer.bulk.operation_id,
+                    type_name: transfer.bulk.type_name.clone(),
+                    content_kind: transfer.bulk.content_kind as i32,
+                    byte_count: length as u64,
+                    chunk_count: length.div_ceil(piece_bytes) as u32,
+                }),
+            )
+        } else if transfer.offset < length {
+            let end = (transfer.offset + piece_bytes).min(length);
+            (
+                v5::LedgerClass::Bulk,
+                v5::frame::Body::BulkPiece(v5::BulkPiece {
+                    transfer_id: transfer.transfer_id.clone(),
+                    index: transfer.index,
+                    offset: transfer.offset as u64,
+                    data: transfer.bulk.body[transfer.offset..end].to_vec(),
+                }),
+            )
+        } else {
+            (
+                v5::LedgerClass::Normal,
+                v5::frame::Body::BulkEnd(v5::BulkEnd {
+                    transfer_id: transfer.transfer_id.clone(),
+                    byte_count: length as u64,
+                    outcome: Some(v5::bulk_end::Outcome::Success(v5::Empty {})),
+                }),
+            )
+        };
+        let ending = matches!(body, v5::frame::Body::BulkEnd(_));
+        let reserved = self.reserve(ledger, body.clone());
+        match self.connection.enqueue(body, reserved, now) {
+            Ok(()) if ending => Progress::Done,
+            Ok(()) => {
+                let transfer = &mut self.transfers[0];
+                if transfer.started {
+                    transfer.offset = (transfer.offset + piece_bytes).min(length);
+                    transfer.index += 1;
                 }
-                Err(ProtocolError::Limit) => return Progress::Blocked,
-                Err(error) => return Progress::Failed(error),
+                transfer.started = true;
+                Progress::Live
             }
+            Err(ProtocolError::Limit) => Progress::Blocked,
+            Err(error) => Progress::Failed(error),
         }
     }
 
@@ -1817,7 +1890,7 @@ mod tests {
                 close: None,
                 pending_completions: VecDeque::new(),
                 transfers: VecDeque::new(),
-                active_transfers: BTreeSet::new(),
+                active_transfers: HashMap::new(),
                 next_transfer: 1,
                 pending_logs: HashMap::new(),
                 subs: Vec::new(),
@@ -1826,6 +1899,7 @@ mod tests {
                 follow: None,
                 wake: Arc::new(WaitQueue::new()),
                 track_stop,
+                dynamic_tracks: crate::tracks::DynamicTracks::default(),
                 bound_tracks: HashMap::new(),
             };
             Self {
@@ -2099,6 +2173,124 @@ mod tests {
         assert!(records[0].contains("error_type=\"ycoding.v5.SessionNotFoundError\""));
         assert!(!output.contains("ses_hidden"));
         assert!(!output.contains("server.get"));
+    }
+
+    #[compio::test]
+    async fn transport_audit_cancel_before_result_handoff_releases_armed_event_interest() {
+        let mut harness = Harness::new(Budgets::default(), Budgets::default());
+        harness.seed_session("ses_cancel_event").await;
+        let baseline = harness.core().events.subscribers();
+        for _ in 0..3 {
+            let id = harness.send_request(
+                "event.subscribe",
+                global_scope(),
+                v5::EventSubscribeRequest {
+                    scope: session_scope("ses_cancel_event"),
+                }
+                .encode_to_vec(),
+            );
+            let (done, settled) = harness.results.recv().await.unwrap();
+            assert_eq!(done, id);
+            let sub = subscription_id_from_event_result(&settled);
+            harness.driver.complete(done, settled);
+            harness
+                .client
+                .cancel_request(&id, harness.driver.now())
+                .unwrap();
+            harness.flush_client_to_driver();
+            let frames = harness.driver.pump();
+            assert!(!frames.iter().any(|bytes| matches!(
+                decode_strict::<v5::Frame>(bytes).unwrap().body,
+                Some(v5::frame::Body::Result(result)) if result.request_id == id
+            )));
+            assert!(harness.driver.close.is_none());
+            assert_eq!(harness.core().events.subscribers(), baseline);
+            assert!(harness.driver.streams.is_empty());
+            assert_eq!(
+                harness
+                    .driver
+                    .shared
+                    .environment
+                    .subscriptions
+                    .ended(&harness.driver.epoch, &sub),
+                None
+            );
+        }
+    }
+
+    async fn complete_bulk(harness: &mut Harness, items: usize) -> String {
+        let id = harness.send_request("server.get", machine_scope(), Vec::new());
+        let (done, _) = harness.results.recv().await.unwrap();
+        assert_eq!(done, id);
+        let body = v5::ServerGetResult {
+            urls: v5::ServerGetResultUrls {
+                items: vec![convert::text(&"x".repeat(1024)); items],
+            },
+        }
+        .encode_to_vec();
+        assert!(body.len() as u64 > limits::INLINE_BODY_BYTES);
+        let bulk = Bulk {
+            request_id: id.clone(),
+            operation_id: harness
+                .driver
+                .shared
+                .dispatcher
+                .operation_id("server.get")
+                .unwrap(),
+            type_name: v5::ServerGetResult::full_name(),
+            body,
+            content_kind: v5::ContentKind::TypedMessage,
+        };
+        harness.driver.complete(done, Some(Settled::Bulk(bulk)));
+        id
+    }
+
+    #[compio::test]
+    async fn transport_audit_local_cancel_after_end_enqueue_releases_transfer_owner() {
+        let mut harness = Harness::new(Budgets::default(), Budgets::default());
+        for _ in 0..3 {
+            let id = complete_bulk(&mut harness, 80).await;
+            harness.driver.feed_transfers();
+            assert!(harness.driver.connection.stats().queued_bytes[2] > 0);
+            harness
+                .client
+                .cancel_request(&id, harness.driver.now())
+                .unwrap();
+            harness.flush_client_to_driver();
+            assert_eq!(harness.driver.connection.stats().queued_bytes[2], 0);
+            assert_eq!(harness.driver.connection.stats().pending_requests, 0);
+            assert!(harness.driver.active_transfers.is_empty());
+            assert!(harness.driver.transfers.is_empty());
+            assert!(harness.driver.close.is_none());
+        }
+    }
+
+    #[compio::test]
+    async fn transport_audit_two_ready_local_transfers_share_the_first_bulk_window() {
+        let mut harness = Harness::new(Budgets::default(), Budgets::default());
+        complete_bulk(&mut harness, 1024).await;
+        complete_bulk(&mut harness, 80).await;
+        let frames = harness.driver.pump();
+        let mut starts = BTreeSet::new();
+        let mut pieces = BTreeSet::new();
+        for bytes in frames {
+            match decode_strict::<v5::Frame>(&bytes).unwrap().body {
+                Some(v5::frame::Body::BulkStart(start)) => {
+                    starts.insert(start.transfer_id);
+                }
+                Some(v5::frame::Body::BulkPiece(piece)) => {
+                    assert!(starts.contains(&piece.transfer_id));
+                    pieces.insert(piece.transfer_id);
+                }
+                _ => {}
+            }
+        }
+        assert!(harness.driver.close.is_none());
+        assert_eq!(starts.len(), 2);
+        assert_eq!(
+            pieces, starts,
+            "the earlier body monopolized the first window"
+        );
     }
 
     #[compio::test]

@@ -5,6 +5,7 @@ use super::{
     list::{Background, LikePattern, Order, Parent, Query, Scope},
     review_fold::{self, Folded},
 };
+use crate::coordination::runtime::Boards;
 use arc_swap::ArcSwapOption;
 use std::{
     cmp::Ordering,
@@ -18,6 +19,7 @@ use std::{
 use ycoding_schema::{LosslessString, session, session_review};
 use ycoding_store::{
     Client, Error, IndexOrder, IndexQuery, KeyPart, Snapshot, TableSpec, WeakClient,
+    project::{DirectoryTable, ProjectTable},
     resources::{Shell, ShellTable},
     session::{
         Event, EventTable, NotificationTable, PendingTable, Session, SessionTable, Task, TaskTable,
@@ -29,7 +31,9 @@ const PAGE: usize = 128;
 const EXECUTION_STARTED: &str = "session.execution.started.1";
 const EXECUTION_FAILED: &str = "session.execution.failed.1";
 const RESTART_LOST_PREFIX: &str = "evt_task_restart_lost_";
-const PROJECTED_TABLES: [&str; 5] = [
+const PROJECTED_TABLES: [&str; 7] = [
+    ProjectTable::NAME,
+    DirectoryTable::NAME,
     SessionTable::NAME,
     TaskTable::NAME,
     PendingTable::NAME,
@@ -406,22 +410,22 @@ struct SessionReviews {
 }
 
 impl SessionReviews {
-    fn from_items(items: BTreeMap<session_review::Id, Folded>, last_seq: i64) -> Self {
+    fn from_items(mut items: BTreeMap<session_review::Id, Folded>, last_seq: i64) -> Self {
+        items.retain(|_, item| {
+            item.is_open()
+                || item.is_stopped_recovery()
+                || (item.withdrawn.is_none()
+                    && matches!(
+                        item.deferral.kind,
+                        session_review::Kind::SubagentQuestion | session_review::Kind::Recovery
+                    ))
+        });
         let open_count = items.values().filter(|item| item.is_open()).count();
         Self {
             items,
             last_seq,
             open_count,
         }
-    }
-
-    fn apply_event(&mut self, session_id: &session::Id, event: &Event) {
-        if event.seq <= self.last_seq {
-            return;
-        }
-        review_fold::apply(&mut self.items, session_id, event);
-        self.last_seq = event.seq;
-        self.open_count = self.items.values().filter(|item| item.is_open()).count();
     }
 }
 
@@ -647,7 +651,6 @@ pub struct StatusPartition {
     pub durable_running: CowBTreeSet<LosslessString>,
     pub durable_waiting: CowBTreeSet<LosslessString>,
     execution_markers: CowBTreeMap<LosslessString, ExecutionMarker>,
-    pub(super) task_parents: CowBTreeMap<LosslessString, LosslessString>,
     pub(super) pending_by_id: CowBTreeMap<LosslessString, LosslessString>,
     pending_ids_by_session: CowBTreeMap<LosslessString, CowBTreeSet<LosslessString>>,
     lost_shell_records: CowBTreeMap<LosslessString, LostShellRecord>,
@@ -872,6 +875,13 @@ pub struct ReviewsPartition {
 }
 
 impl ReviewsPartition {
+    fn items(&self, id: &LosslessString) -> impl DoubleEndedIterator<Item = &Folded> + Clone {
+        self.reviews_by_session
+            .get(id)
+            .into_iter()
+            .flat_map(|reviews| reviews.items.values())
+    }
+
     fn insert_open_item_for_root(
         &mut self,
         root: &LosslessString,
@@ -1024,6 +1034,8 @@ pub enum Live {
     Owed,
     /// A pending permission, question, guardrail or Form request.
     Waiting,
+    Permission,
+    Question,
 }
 
 #[derive(Default)]
@@ -1067,6 +1079,8 @@ pub struct ActivityPartition {
     pub running_roots: CowBTreeSet<LosslessString>,
     pub running_roots_by_active: CowBTreeSet<ActiveTimeKey>,
     pub waiting_roots: CowBTreeSet<LosslessString>,
+    pub permission_roots: CowBTreeSet<LosslessString>,
+    pub question_roots: CowBTreeSet<LosslessString>,
     pub waiting_roots_by_active: CowBTreeSet<ActiveTimeKey>,
     pub owed_roots: CowBTreeSet<LosslessString>,
     pub lost_roots: CowBTreeSet<LosslessString>,
@@ -1104,10 +1118,18 @@ impl ActivityPartition {
         for id in activity.owed.iter().filter_map(root) {
             activity.owed_roots.insert(id);
         }
+        for id in live.seeds(Live::Permission).filter_map(root) {
+            activity.permission_roots.insert(id);
+        }
+        for id in live.seeds(Live::Question).filter_map(root) {
+            activity.question_roots.insert(id);
+        }
         for (id, key) in reviews
             .roots_with_open_reviews
             .iter()
             .chain(live.seeds(Live::Waiting))
+            .chain(activity.permission_roots.iter())
+            .chain(activity.question_roots.iter())
             .filter_map(keyed)
         {
             activity.waiting_roots.insert(id);
@@ -1203,6 +1225,9 @@ pub struct SessionIndexSnapshot {
     pub orders: Arc<OrdersPartition>,
     pub status: Arc<StatusPartition>,
     pub reviews: Arc<ReviewsPartition>,
+    pub(super) tasks: super::orchestration::page::TaskIndex,
+    pub(crate) boards: Boards,
+    pub(super) projects: super::project::ProjectIndex,
     pub completed: Arc<CowBTreeSet<LosslessString>>,
     pub revisions: Arc<ScopedRevisions>,
     pub activity: Arc<ActivityPartition>,
@@ -1219,6 +1244,13 @@ impl SessionIndexSnapshot {
 
     pub fn get(&self, id: &LosslessString) -> Option<&Arc<SessionEntry>> {
         self.sessions.by_id.get(id)
+    }
+
+    pub(crate) fn task(
+        &self,
+        id: &LosslessString,
+    ) -> Option<&ycoding_schema::session_orchestration::Task> {
+        self.tasks.get(id)
     }
 
     pub fn root_id_of(&self, id: &LosslessString) -> Option<&LosslessString> {
@@ -1540,6 +1572,9 @@ struct CatalogSupport {
     pending: bool,
     event: bool,
     shell: bool,
+    group: bool,
+    projects: bool,
+    directories: bool,
 }
 
 impl CatalogSupport {
@@ -1552,6 +1587,9 @@ impl CatalogSupport {
             pending: has(PendingTable::NAME),
             event: has(EventTable::NAME),
             shell: has(ShellTable::NAME),
+            group: has(ycoding_store::coordination::GroupTable::NAME),
+            projects: has(ProjectTable::NAME),
+            directories: has(DirectoryTable::NAME),
         }
     }
 }
@@ -1957,6 +1995,19 @@ impl SessionIndex {
         let mut reviews = ReviewsPartition::default();
         let mut revisions = ScopedRevisions::default();
         let mut completed = CowBTreeSet::new();
+        let mut projects = super::project::ProjectIndex::default();
+        if self.support.projects {
+            visit::<ProjectTable>(&db_snap, |row| {
+                projects.project(&row.id.clone(), Some(row));
+                Ok(())
+            })?;
+        }
+        if self.support.directories {
+            visit::<DirectoryTable>(&db_snap, |row| {
+                projects.directory(&DirectoryTable::primary_key(&row), Some(row));
+                Ok(())
+            })?;
+        }
 
         if self.support.session {
             visit::<SessionTable>(&db_snap, |row| {
@@ -1972,6 +2023,7 @@ impl SessionIndex {
                 if entry.goal_active {
                     status.active_goal_sessions.insert(id.clone());
                 }
+                projects.session(None, Some(&entry));
                 orders.insert(&entry);
                 revisions
                     .project_active_revision
@@ -1992,25 +2044,6 @@ impl SessionIndex {
                 Ok(())
             })?;
             sessions.rebuild_all_roots();
-        }
-
-        if self.support.task {
-            visit::<TaskTable>(&db_snap, |task| {
-                status
-                    .task_parents
-                    .insert(task.session_id.clone(), task.parent_id.clone());
-                if is_active_task(&task) {
-                    status.active_tasks.insert(
-                        task.session_id.clone(),
-                        ActiveTask {
-                            session_id: task.session_id,
-                            parent_id: task.parent_id,
-                            state: task.state,
-                        },
-                    );
-                }
-                Ok(())
-            })?;
         }
 
         if self.support.pending {
@@ -2077,6 +2110,34 @@ impl SessionIndex {
             }
         }
 
+        let mut tasks = super::orchestration::page::TaskIndex::default();
+        if self.support.task {
+            visit::<TaskTable>(&db_snap, |task| {
+                tasks.put(
+                    &task,
+                    sessions.by_id.get(&task.session_id),
+                    reviews.items(&task.session_id),
+                )?;
+                if is_active_task(&task) {
+                    status.active_tasks.insert(
+                        task.session_id.clone(),
+                        ActiveTask {
+                            session_id: task.session_id,
+                            parent_id: task.parent_id,
+                            state: task.state,
+                        },
+                    );
+                }
+                Ok(())
+            })?;
+        }
+
+        let mut boards = Boards::default();
+        if self.support.group && self.support.event {
+            visit::<ycoding_store::coordination::GroupTable>(&db_snap, |row| {
+                boards.load(&db_snap, &row.id)
+            })?;
+        }
         drop(db_snap);
         status.recompute_lost_sessions();
         status.recompute_durable_outstanding(&sessions);
@@ -2089,6 +2150,9 @@ impl SessionIndex {
             orders: Arc::new(orders),
             status: Arc::new(status),
             reviews: Arc::new(reviews),
+            tasks,
+            boards,
+            projects,
             completed: Arc::new(completed),
             revisions: Arc::new(revisions),
             activity: Arc::default(),
@@ -2110,7 +2174,17 @@ impl SessionIndex {
         };
 
         let mut session_keys = BTreeSet::<&[u8]>::new();
-        let mut task_keys = BTreeSet::<&[u8]>::new();
+        let mut task_keys = BTreeSet::<Vec<u8>>::new();
+        for event in events {
+            if event
+                .type_
+                .as_str()
+                .is_some_and(review_fold::is_review_event)
+                && existing.tasks.get(&event.aggregate_id).is_some()
+            {
+                task_keys.insert(key(&event.aggregate_id));
+            }
+        }
         let mut pending_keys = BTreeSet::<&[u8]>::new();
         let mut notification_keys = BTreeSet::<&[u8]>::new();
         let mut shell_keys = BTreeSet::<&[u8]>::new();
@@ -2118,7 +2192,7 @@ impl SessionIndex {
             if *table == SessionTable::NAME {
                 session_keys.insert(raw_key.as_slice());
             } else if *table == TaskTable::NAME {
-                task_keys.insert(raw_key.as_slice());
+                task_keys.insert(raw_key.clone());
             } else if *table == PendingTable::NAME {
                 pending_keys.insert(raw_key.as_slice());
             } else if *table == NotificationTable::NAME {
@@ -2128,7 +2202,12 @@ impl SessionIndex {
             }
         }
 
-        let has_key_updates = !session_keys.is_empty()
+        let project_keys = changed_keys
+            .iter()
+            .filter(|(name, _)| matches!(*name, ProjectTable::NAME | DirectoryTable::NAME))
+            .collect::<BTreeSet<_>>();
+        let has_key_updates = !project_keys.is_empty()
+            || !session_keys.is_empty()
             || !task_keys.is_empty()
             || !pending_keys.is_empty()
             || !notification_keys.is_empty()
@@ -2141,6 +2220,17 @@ impl SessionIndex {
 
         let mut next = (*existing).clone();
         next.revision = existing.revision.saturating_add(1);
+        for (table, raw) in project_keys {
+            let snapshot = db_snap.as_ref().expect("snapshot for project key");
+            if *table == ProjectTable::NAME {
+                let id = decode_string_key(raw).ok_or(Error::Rejected("invalid project key"))?;
+                next.projects
+                    .project(&id, snapshot.get::<ProjectTable>(raw)?);
+            } else {
+                next.projects
+                    .directory(raw, snapshot.get::<DirectoryTable>(raw)?);
+            }
+        }
 
         let mut touched = Touched::default();
         let mut roots_changed = false;
@@ -2170,8 +2260,16 @@ impl SessionIndex {
                         if old.as_ref().is_some_and(|o| o.same_content(&entry)) {
                             continue;
                         }
+                        next.projects.session(old.as_deref(), Some(&entry));
                         let old_root = next.sessions.root_by_id.get(&sid).cloned();
 
+                        if next.tasks.get(&sid).is_some()
+                            && old.as_ref().is_none_or(|prior| {
+                                prior.pinned != entry.pinned || prior.info.model != entry.info.model
+                            })
+                        {
+                            task_keys.insert(raw_key.to_owned());
+                        }
                         let order_keys_changed =
                             old.as_ref().is_none_or(|o| o.order_keys_differ(&entry));
                         let order_rev_changed =
@@ -2258,7 +2356,12 @@ impl SessionIndex {
                         }
                     }
                     None => {
+                        next.projects
+                            .session(next.sessions.by_id.get(&sid).map(Arc::as_ref), None);
                         let old_root = next.sessions.root_by_id.get(&sid).cloned();
+                        if next.tasks.get(&sid).is_some() {
+                            task_keys.insert(raw_key.to_owned());
+                        }
                         let old = if next.sessions.by_id.contains_key(&sid) {
                             let sessions = Arc::make_mut(&mut next.sessions);
                             let removed = sessions.by_id.remove(&sid);
@@ -2377,52 +2480,6 @@ impl SessionIndex {
             }
         }
 
-        if !task_keys.is_empty() && self.support.task {
-            let db_snap = db_snap.as_ref().expect("db snapshot opened for key lookup");
-            for raw_key in task_keys {
-                let Some(sid) = decode_string_key(raw_key) else {
-                    continue;
-                };
-                let row = db_snap.get::<TaskTable>(raw_key)?;
-                let owners = &mut Arc::make_mut(&mut next.status).task_parents;
-                if let Some(task) = &row {
-                    owners.insert(sid.clone(), task.parent_id.clone());
-                } else {
-                    owners.remove(&sid);
-                }
-                let terminal = is_terminal_task(row.as_ref());
-                match row {
-                    Some(task) if is_active_task(&task) => {
-                        Arc::make_mut(&mut next.status).active_tasks.insert(
-                            sid.clone(),
-                            ActiveTask {
-                                session_id: task.session_id,
-                                parent_id: task.parent_id,
-                                state: task.state,
-                            },
-                        );
-                        durable_outstanding_dirty = true;
-                    }
-                    _ => {
-                        if next.status.active_tasks.contains_key(&sid) {
-                            Arc::make_mut(&mut next.status).active_tasks.remove(&sid);
-                            durable_outstanding_dirty = true;
-                        }
-                    }
-                }
-                if let Some(shell_ids) = next.status.lost_shells_by_session.get(&sid) {
-                    let shell_ids: Vec<LosslessString> = shell_ids.iter().cloned().collect();
-                    let status = Arc::make_mut(&mut next.status);
-                    for shell_id in shell_ids {
-                        if let Some(rec) = status.lost_shell_records.get_mut(&shell_id) {
-                            rec.task_terminal = terminal;
-                        }
-                    }
-                    lost_shell_sids_dirty.insert(sid);
-                }
-            }
-        }
-
         if !pending_keys.is_empty() && self.support.pending {
             let db_snap = db_snap.as_ref().expect("db snapshot opened for key lookup");
             for raw_key in pending_keys {
@@ -2533,7 +2590,6 @@ impl SessionIndex {
             }
         }
 
-        drop(db_snap);
         for (sid, old_root, old_rev) in sids_for_review_sync {
             Arc::make_mut(&mut next.reviews).sync_session(
                 &next.sessions,
@@ -2543,6 +2599,7 @@ impl SessionIndex {
             );
         }
 
+        let mut review_events = BTreeMap::<session::Id, Vec<&Event>>::new();
         for event in events {
             if is_restart_lost_event(event) {
                 let matched: Vec<(LosslessString, LosslessString)> = next
@@ -2567,37 +2624,17 @@ impl SessionIndex {
             let Some(event_type) = event.type_.as_str() else {
                 continue;
             };
+            if self.support.group && Boards::tracks(event_type) {
+                next.boards.observe(event);
+                continue;
+            }
             if !next.sessions.by_id.contains_key(&event.aggregate_id) {
                 continue;
             }
             if review_fold::is_review_event(event_type)
                 && let Ok(session_id) = session::Id::new(event.aggregate_id.clone())
             {
-                let reviews = Arc::make_mut(&mut next.reviews);
-                let old_rev = reviews.reviews_by_session.get(&event.aggregate_id).cloned();
-                let mut updated = old_rev
-                    .as_deref()
-                    .cloned()
-                    .unwrap_or_else(|| SessionReviews {
-                        items: BTreeMap::new(),
-                        last_seq: -1,
-                        open_count: 0,
-                    });
-                updated.apply_event(&session_id, event);
-                if updated.items.is_empty() {
-                    reviews.reviews_by_session.remove(&event.aggregate_id);
-                } else {
-                    reviews
-                        .reviews_by_session
-                        .insert(event.aggregate_id.clone(), Arc::new(updated));
-                }
-                let root = next.sessions.root_by_id.get(&event.aggregate_id);
-                reviews.sync_session(
-                    &next.sessions,
-                    &event.aggregate_id,
-                    root,
-                    old_rev.as_deref(),
-                );
+                review_events.entry(session_id).or_default().push(event);
             } else if event_type == COMPLETED {
                 if !next.completed.contains(&event.aggregate_id) {
                     Arc::make_mut(&mut next.completed).insert(event.aggregate_id.clone());
@@ -2645,6 +2682,79 @@ impl SessionIndex {
             }
         }
 
+        for (session_id, events) in review_events {
+            let sid = session_id.as_lossless();
+            let reviews = Arc::make_mut(&mut next.reviews);
+            let previous = reviews.reviews_by_session.get(sid).cloned();
+            let mut items = previous
+                .as_ref()
+                .map(|old| old.items.clone())
+                .unwrap_or_default();
+            let mut last = previous.as_ref().map_or(-1, |old| old.last_seq);
+            for event in events {
+                if event.seq > last {
+                    review_fold::apply(&mut items, &session_id, event);
+                    last = event.seq;
+                }
+            }
+            let updated = SessionReviews::from_items(items, last);
+            reviews
+                .reviews_by_session
+                .insert(sid.clone(), Arc::new(updated));
+            let root = next.sessions.root_by_id.get(sid);
+            reviews.sync_session(&next.sessions, sid, root, previous.as_deref());
+        }
+
+        if !task_keys.is_empty() && self.support.task {
+            let db_snap = db_snap.as_ref().expect("db snapshot opened for key lookup");
+            for raw_key in task_keys {
+                let Some(sid) = decode_string_key(&raw_key) else {
+                    continue;
+                };
+                let row = db_snap.get::<TaskTable>(&raw_key)?;
+                if let Some(task) = &row {
+                    next.tasks.put(
+                        task,
+                        next.sessions.by_id.get(&sid),
+                        next.reviews.items(&sid),
+                    )?;
+                } else {
+                    next.tasks.remove(&sid);
+                }
+                let terminal = is_terminal_task(row.as_ref());
+                match row {
+                    Some(task) if is_active_task(&task) => {
+                        Arc::make_mut(&mut next.status).active_tasks.insert(
+                            sid.clone(),
+                            ActiveTask {
+                                session_id: task.session_id,
+                                parent_id: task.parent_id,
+                                state: task.state,
+                            },
+                        );
+                        durable_outstanding_dirty = true;
+                    }
+                    _ => {
+                        if next.status.active_tasks.contains_key(&sid) {
+                            Arc::make_mut(&mut next.status).active_tasks.remove(&sid);
+                            durable_outstanding_dirty = true;
+                        }
+                    }
+                }
+                if let Some(shell_ids) = next.status.lost_shells_by_session.get(&sid) {
+                    let shell_ids: Vec<LosslessString> = shell_ids.iter().cloned().collect();
+                    let status = Arc::make_mut(&mut next.status);
+                    for shell_id in shell_ids {
+                        if let Some(rec) = status.lost_shell_records.get_mut(&shell_id) {
+                            rec.task_terminal = terminal;
+                        }
+                    }
+                    lost_shell_sids_dirty.insert(sid);
+                }
+            }
+        }
+
+        drop(db_snap);
         if !roots_for_failed_recompute.is_empty() {
             let status = Arc::make_mut(&mut next.status);
             for root in &roots_for_failed_recompute {
@@ -2699,7 +2809,8 @@ fn is_indexed_event(event: &Event) -> bool {
     let Some(event_type) = event.type_.as_str() else {
         return false;
     };
-    review_fold::is_review_event(event_type)
+    Boards::tracks(event_type)
+        || review_fold::is_review_event(event_type)
         || event_type == EXECUTION_STARTED
         || event_type == EXECUTION_FAILED
         || event_type == COMPLETED
@@ -2850,7 +2961,7 @@ fn visit<T: TableSpec>(
     }
 }
 
-fn decode_string_key(bytes: &[u8]) -> Option<LosslessString> {
+pub(super) fn decode_string_key(bytes: &[u8]) -> Option<LosslessString> {
     let mut rest = bytes.strip_prefix(&[4])?;
     let mut raw = Vec::new();
     loop {

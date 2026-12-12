@@ -31,6 +31,7 @@ type Harness = {
 }
 
 async function harness(options: {
+  mode?: "legacy" | "tracks"
   snapshot?: (sessionID: string) => unknown
   handler?: (request: { operation: string; input?: Readonly<Record<string, unknown>>; sessionID?: string }) => RelayHandlerResult
   messages?: Record<string, readonly unknown[]>
@@ -39,6 +40,7 @@ async function harness(options: {
   onRequestTiming?: (timing: RemoteRequestTiming) => void
 } = {}): Promise<Harness> {
   const relay = await startRelayDouble({
+    mode: options.mode,
     advertisedSessions: ["ses_a"],
     activeSessions: options.activeSessions,
     snapshot: options.snapshot,
@@ -309,6 +311,70 @@ describe("windowed history", () => {
       await test.runUntil(() => test.store.state().view?.messages.some((entry) => entry.id === "msg_9") === true)
       expect(snapshots).toBeGreaterThanOrEqual(3)
     } finally { gate.resolve(); await test.stop() }
+  })
+
+  test.each(["legacy", "tracks"] as const)("a %s gap while pending inputs settle repairs the same live selection", async (mode) => {
+    const gate = Promise.withResolvers<void>()
+    let pendingReads = 0
+    let snapshots = 0
+    const h = await harness({ mode, handler: async (request) => {
+      if (request.operation === "session.snapshot") {
+        expect(request.sessionID).toBe("ses_a")
+        snapshots += 1
+        return { ok: true, value: page("ses_a", snapshots >= 3 ? [message("msg_9")] : [], undefined, snapshots >= 3 ? 9 : 1) }
+      }
+      if (request.operation === "session.pending.list") {
+        expect(request.sessionID).toBe("ses_a")
+        pendingReads += 1
+        if (pendingReads === 2) await gate.promise
+        return { ok: true, value: { data: [] } }
+      }
+      return "default" as const
+    } })
+    try {
+      await h.store.load()
+      await h.runUntil(() => h.store.state().sessions.length > 0)
+      await h.store.selectSession("ses_a")
+      const connections = h.relay.connections
+      expect(h.relay.requests.filter((request) => request.operation === "event.subscribe")).toHaveLength(mode === "legacy" ? 1 : 0)
+      const reload = h.store.reloadMessages()
+      await waitFor(() => pendingReads === 2)
+      expect(snapshots).toBe(2)
+      h.relay.pushResync("ses_a")
+      h.relay.pushResync("ses_a")
+      h.relay.pushStatus(["ses_barrier"], [])
+      await waitFor(() => h.store.state().sessionStatus?.running.has("ses_barrier") === true)
+      gate.resolve()
+      await reload
+      expect(snapshots).toBe(3)
+      expect(h.store.state().view?.watermark).toBe(9)
+      expect(h.store.state().view?.messages.map((entry) => entry.id)).toEqual(["msg_9"])
+      expect(h.relay.connections).toBe(connections)
+    } finally { gate.resolve(); await h.stop() }
+  })
+
+  test("switching selection cancels obsolete state reads on the wire after the head arrives", async () => {
+    const held = new Map<string, () => boolean>()
+    const operations = ["session.permission.list", "session.guardrail.request.list", "session.pending.list", "session.todo.list"]
+    const h = await harness({ mode: "tracks", handler: (request) => {
+      if (request.sessionID !== "ses_a" || !operations.includes(request.operation)) return "default"
+      return { wire: (peer, dispatch) => {
+        held.set(request.operation, () => peer.cancelled.has(dispatch.requestID))
+      } }
+    } })
+    try {
+      await h.store.load()
+      await h.runUntil(() => h.store.state().sessions.length > 0)
+      const previous = h.store.selectSession("ses_a")
+      await waitFor(() => held.size === operations.length && h.store.state().live?.verified === true)
+      const connections = h.relay.connections
+      await h.store.selectSession("ses_b")
+      expect(h.store.state().view?.id).toBe("ses_b")
+      expect(h.store.state().live?.verified).toBe(true)
+      expect(operations.filter((operation) => !held.get(operation)?.())).toEqual([])
+      await previous
+      expect(h.relay.connections).toBe(connections)
+    } finally { await h.stop() }
   })
 
   test("refuses a first window without a durable watermark", async () => {

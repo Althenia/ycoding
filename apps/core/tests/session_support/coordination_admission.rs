@@ -46,7 +46,10 @@ pub async fn quiesce(execution: &Execution, session: &session::Id) {
 }
 
 #[derive(Default)]
-pub struct Waits(pub Mutex<Vec<Pending>>);
+pub struct Waits(
+    pub Mutex<Vec<Pending>>,
+    pub Mutex<Option<Arc<async_lock::Barrier>>>,
+);
 
 struct Gates(Arc<Waits>);
 
@@ -60,7 +63,13 @@ impl Decisions for Gates {
         } else {
             vec![]
         };
-        Box::pin(async move { Ok(items) })
+        let barrier = self.0.1.lock().unwrap().clone();
+        Box::pin(async move {
+            if let Some(barrier) = barrier {
+                barrier.wait().await;
+            }
+            Ok(items)
+        })
     }
     fn evaluate(&self, _: EvaluateInput) -> Future<'_, DecisionResult> {
         Box::pin(async { Err(coordination::Error::refused("outside this fixture")) })

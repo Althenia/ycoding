@@ -464,12 +464,13 @@ struct Driver {
     work: BTreeMap<String, Work>,
     responses: VecDeque<Response>,
     transfers: VecDeque<Transfer>,
-    active_transfers: BTreeSet<String>,
+    active_transfers: BTreeMap<String, (String, usize)>,
     next_transfer: u64,
     established: bool,
     events: events::Interests,
     notifications: notifications::Notifications,
     track_stop: watch::Sender<bool>,
+    dynamic_tracks: crate::tracks::DynamicTracks,
     bound_tracks: BTreeMap<String, TrackPublisher>,
 }
 
@@ -758,12 +759,13 @@ async fn connect(
         work: BTreeMap::new(),
         responses: VecDeque::new(),
         transfers: VecDeque::new(),
-        active_transfers: BTreeSet::new(),
+        active_transfers: BTreeMap::new(),
         next_transfer: 1,
         established: false,
         events: events::Interests::new(environment.clone(), tasks.pacing.wake.clone()),
         notifications: notifications::Notifications::new(),
         track_stop,
+        dynamic_tracks: crate::tracks::DynamicTracks::default(),
         bound_tracks: BTreeMap::new(),
     };
     let wake = tasks.pacing.wake.clone();
@@ -885,7 +887,15 @@ async fn connect(
         driver.feed_responses(&dispatcher)?;
         driver.feed_transfers()?;
         let mut sent = false;
-        if let Some(prepared) = driver.machine.prepare_handoff(driver.now()) {
+        if carrier.send_capacity() == 0 {
+            for decision in driver.machine.advance(driver.now()) {
+                match decision {
+                    Decision::TrackStalled { track_id } => driver.stall_track(&track_id)?,
+                    Decision::Closed(close) => return Err(driver.protocol_close(close.category)),
+                    _ => {}
+                }
+            }
+        } else if let Some(prepared) = driver.machine.prepare_handoff(driver.now()) {
             let track_id = prepared.track_id().map(str::to_owned);
             let end_track = matches!(
                 prepared.frame().body,
@@ -1034,6 +1044,7 @@ async fn connect(
                 .fuse()
             );
             let mut completed_wait = std::pin::pin!(results.recv().fuse());
+            let mut resumed = std::pin::pin!(carrier.send_resumed().fuse());
             let mut incoming_wait = std::pin::pin!(carrier.recv().fuse());
             let mut notification = std::pin::pin!(driver.notifications.finished().fuse());
             let mut legacy_read = std::pin::pin!(driver.events.read_ready().fuse());
@@ -1042,6 +1053,7 @@ async fn connect(
                 _ = renew_at => Event::StartRenew,
                 renewed = renewed => Event::Renewed(renewed),
                 _ = wake_wait => Event::Woken,
+                _ = resumed => Event::Woken,
                 request = track_wait => Event::Track(request),
                 changed = quota_wait => Event::QuotaChanged(changed),
                 _ = timer => Event::Timer,
@@ -1223,10 +1235,16 @@ async fn connect(
                         .as_deref()
                         .map(|digest| &digest[..digest.len().min(12)]);
                     let ordinal = frame.delivery_ordinal;
+                    let credit = crate::tracks::dynamic_credit(&frame);
                     let decisions = driver
                         .machine
                         .accept_incoming(&token, frame, driver.now())
                         .map_err(protocol_error)?;
+                    if !driver.machine.is_closed()
+                        && let Some(credit) = credit
+                    {
+                        driver.dynamic_tracks.credit(&credit);
+                    }
                     for decision in decisions {
                         match decision {
                             Decision::Established => {
@@ -1755,15 +1773,15 @@ impl Driver {
             Settled::Asset { metadata, bulk } => (bulk, Some(metadata)),
         };
         let queued: usize = self
-            .transfers
-            .iter()
-            .map(|transfer| &transfer.bulk)
+            .active_transfers
+            .values()
+            .map(|(_, bytes)| *bytes)
             .chain(
                 self.responses
                     .iter()
-                    .filter_map(|response| response.bulk.as_ref()),
+                    .filter_map(|response| response.bulk.as_ref())
+                    .map(|bulk| bulk.body.len()),
             )
-            .map(|bulk| bulk.body.len())
             .sum();
         if queued + bulk.body.len() > limits::BULK_MESSAGE_BYTES as usize {
             let descriptor = dispatcher
@@ -1797,7 +1815,8 @@ impl Driver {
     fn push_transfer(&mut self, bulk: Bulk) -> Result<(), Error> {
         let id = format!("connector-{}", self.next_transfer);
         self.next_transfer = self.next_transfer.checked_add(1).ok_or(Error::Transport)?;
-        self.active_transfers.insert(id.clone());
+        self.active_transfers
+            .insert(id.clone(), (bulk.request_id.clone(), bulk.body.len()));
         self.transfers.push_back(Transfer {
             bulk,
             id,
@@ -1814,20 +1833,19 @@ impl Driver {
                 .retain(|response| response.result.request_id != *id);
             self.forget_deferred(id);
         }
-        let mut removed = Vec::new();
-        self.transfers.retain(|transfer| {
-            let keep = match target {
-                v5::cancel::Target::RequestId(id) => &transfer.bulk.request_id != id,
-                v5::cancel::Target::TransferId(id) => &transfer.id != id,
-            };
-            if !keep {
-                removed.push(transfer.id.clone());
-            }
-            keep
-        });
-        if let v5::cancel::Target::TransferId(id) = target {
-            removed.push(id.clone());
-        }
+        let removed = self
+            .active_transfers
+            .iter()
+            .filter_map(|(transfer_id, (request_id, _))| {
+                let matches = match target {
+                    v5::cancel::Target::RequestId(id) => request_id == id,
+                    v5::cancel::Target::TransferId(id) => transfer_id == id,
+                };
+                matches.then(|| transfer_id.clone())
+            })
+            .collect::<Vec<_>>();
+        self.transfers
+            .retain(|transfer| !removed.contains(&transfer.id));
         for transfer_id in removed {
             self.active_transfers.remove(&transfer_id);
             if let Some(publisher) = self.bound_tracks.remove(&format!("bulk/{transfer_id}")) {
@@ -1890,7 +1908,9 @@ impl Driver {
             .source_epoch
             .clone();
         let epoch = self.epoch.clone();
-        let stop = self.track_stop.subscribe();
+        let stop =
+            self.dynamic_tracks
+                .open(request.track(), &self.machine, self.track_stop.subscribe());
         let core = core.clone();
         match track {
             crate::tracks::TrackName::Index => {
@@ -1965,7 +1985,7 @@ impl Driver {
                     .transfers
                     .iter()
                     .any(|transfer| transfer.id == transfer_id)
-                    || self.active_transfers.contains(&transfer_id);
+                    || self.active_transfers.contains_key(&transfer_id);
                 if !known {
                     request.reject(REQUEST_ERROR_DOES_NOT_EXIST, "transfer not found");
                     return;
@@ -1978,6 +1998,7 @@ impl Driver {
     }
 
     fn feed_transfers(&mut self) -> Result<(), Error> {
+        let mut rotate = 0;
         let mut position = 0;
         while position < self.transfers.len() {
             let transfer = &self.transfers[position];
@@ -2037,11 +2058,13 @@ impl Driver {
                     }
                     transfer.started = true;
                     position += 1;
+                    rotate = position;
                 }
                 Err(ProtocolError::Limit) => position += 1,
                 Err(error) => return Err(protocol_error(error)),
             }
         }
+        self.transfers.rotate_left(rotate);
         Ok(())
     }
 }

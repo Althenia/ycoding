@@ -65,8 +65,7 @@ Wire conversion preserves complete model/default selection metadata, optional va
 
 The replacement extension contract exposes loaded IDs through `plugin.list`; do not execute npm plugin entrypoints to populate it.
 
-`session.status` omits Sessions deleted between inventory listing and lifecycle
-reads. Store and lifecycle decoding failures still fail the read.
+`session.status` uses a single published Session index revision and rejects a recovering index or an oversized status instead of returning a partial result.
 
 ```sh
 cargo test --locked -p ycoding-runtime --test catalog_ops
@@ -162,7 +161,7 @@ cargo test --locked -p ycoding-runtime --test connector --test connector_events 
 
 ### Connector notifications
 
-Each connection publishes the v5 `Status` and `Completions` controls from fresh runtime state. Status derives running, outstanding, lost and failed root families from Core's outstanding read, coalesces changes at 250 ms, and suppresses unchanged frames. Permission, question, form and family guardrail reads use cached Locations and Locations marked by active Sessions or request events; unrelated idle Session directories are not resolved. Pending requests in cached Locations remain visible after reconnect even when their Sessions are idle. Request attention, failed roots and lost roots merge into the bounded attention set, with sanitized root titles and permission-before-question-before-review need precedence. Request and lost attention take precedence over the failed marker.
+Each connection publishes the v5 `Status` and `Completions` controls from fresh runtime state. Status uses the same bounded Session index projection as `session.status`, coalesces changes at 250 ms, and suppresses unchanged frames. The index retains the highest-priority pending need for each family through live sources and open reviews. A reconnect reads pending needs even for idle Sessions without resolving or loading their Locations. Request attention, failed roots and lost roots merge into the bounded attention set, with sanitized root titles and permission-before-question-before-review need precedence. Request and lost attention take precedence over the failed marker.
 
 Completion synchronization replays root-only pages of at most 200 durable receipts in Session-ID order, with `more` marking continuation. A receipt observed during the baseline restarts replay; after baseline settlement, live `session.work.completed.1` receipts are forwarded individually. Read and enqueue failures defer retry on the same connection. Reconnect replays the baseline and current status without replaying mutations.
 

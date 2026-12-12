@@ -1059,6 +1059,7 @@ mod tests {
 
     struct Fixture {
         driver: Driver,
+        relay: Connection,
         feed: Feed,
         _store: Store,
     }
@@ -1182,12 +1183,13 @@ mod tests {
             work: BTreeMap::new(),
             responses: VecDeque::new(),
             transfers: VecDeque::new(),
-            active_transfers: BTreeSet::new(),
+            active_transfers: BTreeMap::new(),
             next_transfer: 1,
             established: true,
             events: Interests::new(environment, Arc::new(maitake_sync::WaitQueue::new())),
             notifications: super::super::notifications::Notifications::new(),
             track_stop,
+            dynamic_tracks: crate::tracks::DynamicTracks::default(),
             bound_tracks: BTreeMap::new(),
         };
         driver.events.observer = Some(
@@ -1209,6 +1211,7 @@ mod tests {
         driver.events.ready.insert("sub_b".into());
         Fixture {
             driver,
+            relay,
             feed,
             _store: store,
         }
@@ -1280,6 +1283,86 @@ mod tests {
             interactive_coalesce_ms: 0,
             ..Budgets::default()
         }
+    }
+
+    #[test]
+    fn transport_audit_connector_cancel_after_end_enqueue_releases_transfer_owner() {
+        if !isolated("transport_audit_connector_cancel_after_end_enqueue_releases_transfer_owner") {
+            return;
+        }
+        let mut fixture = fixture(budgets(), true);
+        let relay = &mut fixture.relay;
+        let driver = &mut fixture.driver;
+        let op = ycoding_protocol::OPERATIONS
+            .iter()
+            .find(|op| op.diagnostic_name == "workspace.list")
+            .unwrap();
+        let id = relay
+            .request(
+                op.operation_id,
+                v5::Scope {
+                    target: Some(v5::scope::Target::Machine(v5::Empty {})),
+                },
+                v5::WorkspaceListRequest {
+                    payload: Default::default(),
+                }
+                .encode_to_vec(),
+                256,
+                0,
+            )
+            .unwrap();
+        transfer(relay, &mut driver.machine);
+        assert_eq!(driver.machine.stats().pending_requests, 1);
+        let body = v5::WorkspaceListResult {
+            data: v5::WorkspaceListResultData {
+                items: (0..100)
+                    .map(|i| v5::ConnectorWorkspace {
+                        id: convert::text(&format!("wsp_{i}")),
+                        project_id: convert::text("prj_fixture"),
+                        directory: convert::text("/fixture"),
+                        workspace_id: None,
+                        name: Some(convert::text(&"x".repeat(800))),
+                    })
+                    .collect(),
+            },
+        }
+        .encode_to_vec();
+        let pieces = body
+            .len()
+            .div_ceil(ycoding_protocol::limits::BULK_PIECE_BYTES as usize);
+        assert!(pieces > 1);
+        driver
+            .push_transfer(crate::Bulk {
+                request_id: id.clone(),
+                operation_id: op.operation_id,
+                type_name: op.result_type.clone(),
+                body,
+                content_kind: v5::ContentKind::TypedMessage,
+            })
+            .unwrap();
+        for _ in 0..pieces + 2 {
+            driver.feed_transfers().unwrap();
+        }
+        assert!(driver.machine.stats().queued_bytes[2] > 0);
+        let now = driver.now();
+        relay.cancel_request(&id, now).unwrap();
+        let prepared = relay.prepare_handoff(now).unwrap();
+        let frame = prepared.frame().clone();
+        let bytes = frame.encoded_len() as u64;
+        relay.handoff(prepared, bytes, now).unwrap();
+        let token = driver.machine.admit_incoming(bytes).unwrap();
+        let decisions = driver.machine.accept_incoming(&token, frame, now).unwrap();
+        let [ycoding_protocol::connection::Decision::CancelWork { target, .. }] =
+            decisions.as_slice()
+        else {
+            panic!("expected cancellation of the relay request")
+        };
+        driver.cancel(target);
+        assert_eq!(driver.machine.stats().pending_requests, 0);
+        assert_eq!(driver.machine.stats().queued_bytes[2], 0);
+        assert!(driver.transfers.is_empty());
+        assert!(driver.active_transfers.is_empty());
+        assert!(!driver.machine.is_closed());
     }
 
     #[test]

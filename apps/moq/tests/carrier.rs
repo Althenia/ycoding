@@ -863,6 +863,57 @@ async fn exercise_repeated_publish_done_and_sliding_max_request_id(
     expect_frames(&mut initiator, 1000..1001, 64).await;
 }
 
+async fn saturated_unsubscribe(mut initiator: Carrier, mut responder: Carrier) {
+    let requests = responder.take_track_requests().unwrap();
+    let mut stable = initiator.subscribe_track("session/stable/live").unwrap();
+    let request = timeout(WAIT, requests.recv()).await.unwrap().unwrap();
+    assert_eq!(request.track(), "session/stable/live");
+    let sibling = request.accept(1);
+    let mut idle = initiator.subscribe_track("session/idle/live").unwrap();
+    let request = timeout(WAIT, requests.recv()).await.unwrap().unwrap();
+    assert_eq!(request.track(), "session/idle/live");
+    let publisher = request.accept(1);
+    timeout(WAIT, idle.take_accepted().unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    let mut pending = Vec::new();
+    for id in 0..512 {
+        match initiator.subscribe_track(format!("session/burst-{id}/live")) {
+            Ok(rx) => pending.push(rx),
+            Err(Error::Transport(_)) => break,
+            Err(error) => panic!("unexpected subscription failure: {error:?}"),
+        }
+    }
+    assert!(!pending.is_empty() && pending.len() < 512);
+    drop(idle);
+    let closed = timeout(WAIT, publisher.closed()).await;
+    assert!(sibling.send(frame(1, 64)));
+    assert_eq!(
+        next_track_event(&mut stable).await,
+        TrackEvent::Frame {
+            subgroup: 0,
+            payload: frame(1, 64).into(),
+        }
+    );
+    assert!(responder.send(frame(2, 32)));
+    expect_frames(&mut initiator, 2..3, 32).await;
+    assert!(closed.is_ok(), "an idle publisher never saw UNSUBSCRIBE");
+    drop(pending);
+}
+
+#[compio::test]
+async fn transport_audit_qmux_drop_during_subscription_burst_reaches_publisher() {
+    let (initiator, responder) = websocket_pair(limits::SERVER_FRAME_BYTES).await;
+    saturated_unsubscribe(initiator, responder).await;
+}
+
+#[compio::test]
+async fn transport_audit_webtransport_drop_during_subscription_burst_reaches_publisher() {
+    let (initiator, responder) = webtransport_pair(limits::SERVER_FRAME_BYTES).await;
+    saturated_unsubscribe(initiator, responder).await;
+}
+
 #[compio::test]
 async fn repeated_publish_done_exceeds_initial_request_window_while_sibling_delivers() {
     let (initiator, responder) = webtransport_pair(limits::SERVER_FRAME_BYTES).await;

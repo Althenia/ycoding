@@ -11,6 +11,7 @@ use std::{
 use ycoding_schema::{JsonObject, LosslessString, location, session};
 use ycoding_store::{
     Client, IndexOrder, IndexQuery, KeyPart, Snapshot,
+    analytics::operations::{self, Metric, Outcome},
     session::{self as tables, Event, EventTable},
     tuple_key,
 };
@@ -455,9 +456,24 @@ impl UsagePublisher {
     }
 }
 
+#[derive(Clone)]
+struct Buffered {
+    item: Arc<Item>,
+    published: Instant,
+    bytes: usize,
+    streaming: bool,
+}
+
+impl std::ops::Deref for Buffered {
+    type Target = Item;
+    fn deref(&self) -> &Item {
+        &self.item
+    }
+}
+
 struct State {
     latest: u64,
-    ring: VecDeque<Arc<Item>>,
+    ring: VecDeque<Buffered>,
     ring_bytes: usize,
     entries: routing::Registry,
     next_entry: u64,
@@ -473,7 +489,7 @@ struct Queue {
 }
 
 struct Backlog {
-    items: VecDeque<Arc<Item>>,
+    items: VecDeque<Buffered>,
     streaming_count: usize,
     queued_bytes: usize,
     overflowed: bool,
@@ -566,9 +582,7 @@ impl Feed {
     }
 
     pub fn subscribers(&self) -> usize {
-        let mut state = lock(&self.0.state);
-        state.entries.prune();
-        state.entries.len()
+        lock(&self.0.state).entries.len()
     }
 
     pub fn publish(&self, event: Ephemeral) {
@@ -711,7 +725,6 @@ impl Feed {
         };
         let _publication = lock(&self.0.publication);
         let mut state = lock(&self.0.state);
-        state.entries.prune();
         let mut items = VecDeque::new();
         let mut streaming_count = 0usize;
         let mut queued_bytes = 0usize;
@@ -740,12 +753,12 @@ impl Feed {
                 .cloned()
                 .collect();
             for item in &items {
-                if streaming(item) {
+                if item.streaming {
                     streaming_count += 1;
                 }
-                queued_bytes = queued_bytes.saturating_add(estimate_item_bytes(item));
+                queued_bytes = queued_bytes.saturating_add(item.bytes);
             }
-            if items.len() > capacity || (items.len() > 1 && queued_bytes > max_bytes) {
+            if items.len() > capacity || queued_bytes > max_bytes {
                 return Err(ResumeError::Gap { oldest });
             }
         }
@@ -779,28 +792,34 @@ impl Feed {
     }
 
     fn publish_all(&self, payloads: impl IntoIterator<Item = Payload>) {
+        let started = Instant::now();
         let _publication = lock(&self.0.publication);
         let mut woken = Vec::new();
         for payload in payloads {
-            let (item, item_bytes, item_is_streaming, queues) = {
+            let mut event = Item {
+                position: 0,
+                payload,
+            };
+            let item_bytes = estimate_item_bytes(&event);
+            let item_is_streaming = streaming(&event);
+            let (item, queues) = {
                 let mut state = lock(&self.0.state);
                 state.latest += 1;
-                let item = Arc::new(Item {
-                    position: state.latest,
-                    payload,
-                });
-                let item_bytes = estimate_item_bytes(&item);
-                let item_is_streaming = streaming(&item);
+                event.position = state.latest;
+                let item = Buffered {
+                    item: Arc::new(event),
+                    published: Instant::now(),
+                    bytes: item_bytes,
+                    streaming: item_is_streaming,
+                };
                 if self.0.retained > 0 {
                     state.ring.push_back(item.clone());
                     state.ring_bytes = state.ring_bytes.saturating_add(item_bytes);
                     while state.ring.len() > self.0.retained
-                        || (state.ring.len() > 1 && state.ring_bytes > self.0.max_ring_bytes)
+                        || state.ring_bytes > self.0.max_ring_bytes
                     {
                         if let Some(evicted) = state.ring.pop_front() {
-                            state.ring_bytes = state
-                                .ring_bytes
-                                .saturating_sub(estimate_item_bytes(&evicted));
+                            state.ring_bytes = state.ring_bytes.saturating_sub(evicted.bytes);
                         }
                     }
                 }
@@ -814,7 +833,7 @@ impl Feed {
                         }
                     }
                 }
-                (item, item_bytes, item_is_streaming, queues)
+                (item, queues)
             };
             for (id, queue) in queues {
                 if !queue.active.load(Ordering::Acquire) {
@@ -822,8 +841,7 @@ impl Feed {
                 }
                 let over_limit = |backlog: &Backlog| -> bool {
                     backlog.items.len() >= queue.capacity
-                        || (!backlog.items.is_empty()
-                            && backlog.queued_bytes.saturating_add(item_bytes) > queue.max_bytes)
+                        || backlog.queued_bytes.saturating_add(item_bytes) > queue.max_bytes
                 };
                 let overflowed = {
                     let mut backlog = lock(&queue.state);
@@ -833,23 +851,19 @@ impl Feed {
                         }
                         while over_limit(&backlog) && backlog.streaming_count > 0 {
                             let Some(index) =
-                                backlog.items.iter().position(|queued| streaming(queued))
+                                backlog.items.iter().position(|queued| queued.streaming)
                             else {
                                 backlog.streaming_count = 0;
                                 break;
                             };
                             if let Some(removed) = backlog.items.remove(index) {
                                 backlog.streaming_count -= 1;
-                                backlog.queued_bytes = backlog
-                                    .queued_bytes
-                                    .saturating_sub(estimate_item_bytes(&removed));
+                                backlog.queued_bytes =
+                                    backlog.queued_bytes.saturating_sub(removed.bytes);
                             }
                         }
                     }
-                    let fits = backlog.items.len() < queue.capacity
-                        && (backlog.items.is_empty()
-                            || backlog.queued_bytes.saturating_add(item_bytes) <= queue.max_bytes);
-                    if fits {
+                    if !over_limit(&backlog) {
                         if backlog.wake_position.is_none() {
                             backlog.wake_position = Some(item.position);
                             woken.push((id, queue.clone(), item.position));
@@ -871,11 +885,18 @@ impl Feed {
                     }
                 };
                 if overflowed {
+                    operations::record(Metric::EventSubscriberOverflow, 1, Outcome::Busy);
                     queue.active.store(false, Ordering::Release);
+                    lock(&self.0.state).entries.remove(id);
                 }
             }
         }
         drop(_publication);
+        operations::record(
+            Metric::EventPublicationMicros,
+            started.elapsed().as_micros() as u64,
+            Outcome::Ok,
+        );
         for (id, queue, position) in woken {
             wake::notify(id, &queue, position);
         }
@@ -949,17 +970,27 @@ impl Subscriber {
         }
         let item = backlog.items.pop_front();
         if let Some(ref item) = item {
-            if streaming(item) {
+            if item.streaming {
                 backlog.streaming_count = backlog.streaming_count.saturating_sub(1);
             }
-            backlog.queued_bytes = backlog
-                .queued_bytes
-                .saturating_sub(estimate_item_bytes(item));
+            backlog.queued_bytes = backlog.queued_bytes.saturating_sub(item.bytes);
         }
         if backlog.items.is_empty() {
             backlog.wake_position = None;
         }
-        Ok(item)
+        let depth = backlog.items.len();
+        drop(backlog);
+        if let Some(item) = &item
+            && operations::recording()
+        {
+            operations::record(Metric::EventSubscriberDepth, depth as u64, Outcome::Ok);
+            operations::record(
+                Metric::EventSubscriberLagMicros,
+                item.published.elapsed().as_micros() as u64,
+                Outcome::Ok,
+            );
+        }
+        Ok(item.map(|buffered| buffered.item))
     }
 }
 
@@ -987,12 +1018,19 @@ fn streaming(item: &Item) -> bool {
     )
 }
 
-fn json_bytes(value: &ycoding_schema::JsonValue) -> usize {
+fn string_bytes(value: &LosslessString) -> usize {
+    value.as_str().map_or_else(
+        || value.as_utf16_units().map_or(0, std::mem::size_of_val),
+        str::len,
+    )
+}
+
+pub(crate) fn json_bytes(value: &ycoding_schema::JsonValue) -> usize {
     match value {
         ycoding_schema::JsonValue::Null
         | ycoding_schema::JsonValue::Bool(_)
         | ycoding_schema::JsonValue::Number(_) => 8,
-        ycoding_schema::JsonValue::String(s) => s.len(),
+        ycoding_schema::JsonValue::String(s) => string_bytes(s),
         ycoding_schema::JsonValue::Array(items) => items.iter().map(json_bytes).sum::<usize>() + 24,
         ycoding_schema::JsonValue::Object(obj) => json_object_bytes(obj),
     }
@@ -1000,7 +1038,7 @@ fn json_bytes(value: &ycoding_schema::JsonValue) -> usize {
 
 fn json_object_bytes(obj: &JsonObject) -> usize {
     obj.iter()
-        .map(|(k, v)| k.len() + json_bytes(v) + 16)
+        .map(|(k, v)| string_bytes(k) + json_bytes(v) + 16)
         .sum::<usize>()
         + 24
 }
@@ -1009,36 +1047,38 @@ fn estimate_item_bytes(item: &Item) -> usize {
     let base = std::mem::size_of::<Item>();
     match &item.payload {
         Payload::Durable(event) => {
-            base + event.id.len()
-                + event.aggregate_id.len()
-                + event.type_.len()
+            base + string_bytes(&event.id)
+                + string_bytes(&event.aggregate_id)
+                + string_bytes(&event.type_)
                 + json_bytes(&event.data)
         }
         Payload::Ephemeral(event) => {
             let meta = event.metadata.as_ref().map_or(0, json_object_bytes);
             let data = match &event.data {
-                Data::SessionTextDelta(d) | Data::SessionReasoningDelta(d) => d.delta.len(),
-                Data::SessionToolInputDelta(d) => d.delta.len() + d.call_id.len(),
+                Data::SessionTextDelta(d) | Data::SessionReasoningDelta(d) => {
+                    string_bytes(&d.delta)
+                }
+                Data::SessionToolInputDelta(d) => string_bytes(&d.delta) + string_bytes(&d.call_id),
                 Data::SessionToolProgress(d) => {
-                    d.call_id.len()
+                    string_bytes(&d.call_id)
                         + json_object_bytes(&d.structured)
                         + d.content
                             .iter()
                             .map(|c| match c {
-                                ycoding_schema::llm::ToolContent::Text(t) => t.text.len(),
+                                ycoding_schema::llm::ToolContent::Text(t) => string_bytes(&t.text),
                                 ycoding_schema::llm::ToolContent::File(f) => {
-                                    f.uri.len()
-                                        + f.mime.len()
-                                        + f.name.as_ref().map_or(0, LosslessString::len)
+                                    string_bytes(&f.uri)
+                                        + string_bytes(&f.mime)
+                                        + f.name.as_ref().map_or(0, string_bytes)
                                 }
                             })
                             .sum::<usize>()
                 }
-                Data::SessionCompactionDelta(d) => d.text.len(),
-                Data::SessionPredictionUpdated(d) => d.text.len(),
+                Data::SessionCompactionDelta(d) => string_bytes(&d.text),
+                Data::SessionPredictionUpdated(d) => string_bytes(&d.text),
                 _ => 128,
             };
-            base + event.id.len() + meta + data
+            base + string_bytes(&event.id) + meta + data
         }
     }
 }
@@ -1279,6 +1319,43 @@ mod tests {
         }
         assert_eq!(durable_items.len(), 1);
         store.shutdown().unwrap();
+    }
+
+    #[test]
+    fn one_oversized_event_cannot_bypass_the_ring_or_subscriber_budget() {
+        let store = disposable_store();
+        let feed = Feed::attach_internal(&store.client(), 10, 10, 512, 512, UsagePublisher::new());
+        let strict = feed
+            .subscribe_durable_only(Scope::Global, None, || {})
+            .unwrap();
+        store
+            .submit(|tx| {
+                ycoding_store::session::append(
+                    tx,
+                    &NewEvent {
+                        id: "evt_oversized".into(),
+                        aggregate_id: "ses_large".into(),
+                        created: 1,
+                        type_: "session.execution.started.1".into(),
+                        data: ycoding_schema::JsonValue::String("a".repeat(4096).into()),
+                    },
+                    None,
+                )
+                .map(drop)
+            })
+            .unwrap()
+            .wait()
+            .unwrap();
+        assert!(strict.next().is_err());
+        assert_eq!(lock(&feed.0.state).ring_bytes, 0);
+        assert!(matches!(
+            feed.subscribe(Scope::Global, Some(0), || {}),
+            Err(ResumeError::Gap { .. })
+        ));
+        let (_, recovery) = feed
+            .subscribe_durable_session(session::Id::new("ses_large").unwrap(), || {})
+            .unwrap();
+        assert_eq!(recovery.page(-1, 1).unwrap().len(), 1);
     }
 
     #[test]

@@ -149,9 +149,11 @@ fn test_065_coupled_domain_commit_at_65536_work_units_is_atomic() {
                     purges: vec![],
                     purge_all: false,
                 })?;
-                // Seven explicit operations, plus four units for each usage_fact
-                // appended by the Event and Session puts.
-                for _ in 0..(65_536_usize - 15).checked_add_signed(delta).unwrap() {
+                let explicit = 7;
+                let journal = 2 * 4;
+                let transcript = 2 + 2;
+                let cost = explicit + journal + transcript;
+                for _ in 0..(65_536_usize - cost).checked_add_signed(delta).unwrap() {
                     tx.get::<session::PendingTable>(&tuple_key(&[KeyPart::String(
                         &"absent".into(),
                     )]))?;

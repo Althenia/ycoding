@@ -654,3 +654,42 @@ async fn an_unresolvable_helper_model_answers_unavailable_before_any_memory_acce
     })
     .await;
 }
+
+#[compio::test]
+async fn watcher_filters_unrelated_traffic_and_recovers_from_a_gap_without_repeating_inference() {
+    use ycoding_core::event_feed::{Data, Feed};
+    use ycoding_schema::{installation_event, session_status_event};
+    let f = ready(Options::default()).await;
+    let mut dependencies = f.dependencies.clone();
+    let feed = Feed::attach_with(&f.store.client(), 1, 1);
+    dependencies.feed = feed.clone();
+    let service = prediction::Service::new(dependencies, f.autonomy.clone());
+    let unrelated = Data::InstallationUpdated(Box::new(installation_event::VersionData {
+        version: "test".into(),
+    }));
+    for _ in 0..8 {
+        feed.emit(unrelated.clone(), None).unwrap();
+    }
+    assert_eq!(
+        feed.subscribers(),
+        1,
+        "unrelated events saturated the watcher"
+    );
+    assert!(within(service.request(&f.id, plain())).await.is_some());
+    let busy = Data::SessionStatus(Box::new(session_status_event::StatusData {
+        session_id: f.id.clone(),
+        status: session_status_event::Info::Busy,
+    }));
+    for _ in 0..2 {
+        feed.emit(busy.clone(), None).unwrap();
+    }
+    assert_eq!(feed.subscribers(), 0);
+    within(async {
+        while feed.subscribers() != 1 || service.current(&f.id).is_some() {
+            ycoding_core::exec::yield_now().await;
+        }
+    })
+    .await;
+    assert_eq!(f.provider.seen().len(), 1);
+    service.shutdown();
+}

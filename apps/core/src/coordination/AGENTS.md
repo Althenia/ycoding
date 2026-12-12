@@ -16,13 +16,14 @@ It does not own Session execution (`../session`), subagent tasks (`../session/or
 | --- | --- |
 | `service.rs` | `Service`, `Role` (`Master`, `Supervisor`, `Executor`), `Access`, pause and activation. |
 | `authority.rs` | Coordinator scope lookup through ancestors and `execution_rules`. |
-| `runtime.rs`, `runtime/board.rs`, `runtime/types.rs` | Control operations, send gate, ownership fence, notification routing; task journal and dispatch; types. |
+| `runtime.rs`, `runtime/board.rs`, `runtime/types.rs` | Control operations, send gate, ownership fence, notification routing; task journal, incremental Board view and dispatch; types. |
 | `decisions.rs`, `decision_context.rs`, `instructions.rs` | Routine eligibility and escalation records; decision context; role instructions. |
 
 ## Rules
 
 - Every Session in the Master's family is a coordinator: `execution_rules` denies its `edit` and every `shell` command `read_only_shell` does not recognize, before configured rules and every autonomy mode. Members and their descendants keep normal rules.
 - A live owner is the Master or an unarchived managed subagent the current Master launched whose task is not `cancelling`, `cancelled`, `failed` or `lost`; a stale owner is released and its items go to the Master. Controls, transfers and delivery share one process-local ownership fence.
+- Board and roster queries read running state from `SessionIndex`, release store snapshots before waiting for decisions, preserve participant order and recheck the group revision before returning.
 - Notifications reach only the member's live recorded owner. Unowned routine events write to no transcript and wake nobody; material items escalate to the Master as `project_escalation` input.
 - A plain `send` is refused at once when the member has a pending request, the Project is inactive or the concurrency limit is full. Only `taskTitle` or `dependsOnTaskIDs` queues a Board task. There are no lease controls.
 - `answer` settles a routine request in every autonomy mode, but a deny, a ceiling and an explicit-decision or hard request still need their own authority. Failed answers escalate owner, then Master, then the human, with at most four recorded reasons.

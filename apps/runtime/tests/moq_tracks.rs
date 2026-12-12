@@ -189,6 +189,170 @@ async fn append_batch_renames(session_id: &str, prefix: &str, count: usize) {
 }
 
 #[compio::test]
+async fn transport_audit_dynamic_live_respects_explicit_credit_and_scopes_timeout() {
+    let _serial = SERIAL.lock().await;
+    let slow = "ses_credit_slow";
+    let other = "ses_credit_sibling";
+    insert_session(slow, "/project", None).await;
+    insert_session(other, "/project", None).await;
+    let mut configured = services(LocalAuth::disabled(), true);
+    configured.budgets.delivery_timeout_ms = 1000;
+    configured.core.as_mut().unwrap().events = Feed::attach(&world().store);
+    let server = start(configured, standard().unwrap()).await;
+    let window = 4096;
+    let mut client = Client::open_with(
+        server.address(),
+        &[],
+        Budgets {
+            event_window_bytes: window,
+            ..Budgets::default()
+        },
+    )
+    .await
+    .unwrap();
+    let mut stalled = client
+        .socket
+        .carrier
+        .subscribe_track(format!("session/{slow}/live"))
+        .unwrap();
+    let mut sibling = client
+        .socket
+        .carrier
+        .subscribe_track(format!("session/{other}/live"))
+        .unwrap();
+    for receiver in [&mut stalled, &mut sibling] {
+        timeout(WAIT, receiver.take_accepted().unwrap())
+            .await
+            .unwrap()
+            .unwrap();
+    }
+    append_rename(slow, "evt_credit_start", "first").await;
+    let TrackEvent::Frame {
+        subgroup: 0,
+        payload,
+    } = next_track_event(&mut stalled).await
+    else {
+        panic!("expected first durable event")
+    };
+    let (first, _) = decode_batch(&payload);
+    assert_eq!(first.delivery_ordinal, Some(1));
+    let credit = v5::Frame {
+        revision: limits::REVISION as u32,
+        connection_epoch: Some(client.epoch.clone()),
+        ledger: Some(v5::LedgerClass::Tiny as i32),
+        delivery_ordinal: Some(2),
+        tiny_consumed_through: Some(0),
+        body: Some(v5::frame::Body::Control(v5::Control {
+            kind: Some(v5::control::Kind::Credit(v5::Credit {
+                ledger: v5::LedgerClass::Event as i32,
+                consumed_through: 1,
+                track_id: Some(format!("session/{slow}/live")),
+                transfer_id: None,
+            })),
+        })),
+    };
+    assert!(client.socket.carrier.send(credit.encode_to_vec()));
+    let ping = v5::Frame {
+        delivery_ordinal: Some(3),
+        body: Some(v5::frame::Body::Control(v5::Control {
+            kind: Some(v5::control::Kind::Ping(v5::Ping { id: 2 })),
+        })),
+        ..credit
+    };
+    assert!(client.socket.carrier.send(ping.encode_to_vec()));
+    timeout(WAIT, async {
+        loop {
+            let ycoding_moq::Incoming::Frame(bytes) = client.socket.carrier.recv().await else {
+                panic!("carrier ended during credit fence")
+            };
+            let frame = decode_strict::<v5::Frame>(&bytes).unwrap();
+            if matches!(
+                frame.body,
+                Some(v5::frame::Body::Control(v5::Control {
+                    kind: Some(v5::control::Kind::Pong(v5::Pong { id: 2 }))
+                }))
+            ) {
+                assert_eq!(frame.tiny_consumed_through, Some(3));
+                break;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    append_batch_renames(slow, "evt_credit_slow", 64).await;
+    let mut bytes = 0;
+    let mut ordinal = 1;
+    timeout(WAIT, async {
+        loop {
+            match stalled.recv().await.unwrap() {
+                TrackEvent::Frame {
+                    subgroup: 0,
+                    payload,
+                } => {
+                    ordinal += 1;
+                    let (frame, batch) = decode_batch(&payload);
+                    assert_eq!(batch.scope, session_scope(slow));
+                    assert_eq!(frame.delivery_ordinal, Some(ordinal));
+                    bytes += payload.len() as u64;
+                    assert!(
+                        bytes <= window,
+                        "MoQ reads are not v5 delivery credit: {bytes} > {window}"
+                    );
+                }
+                TrackEvent::SubgroupReset { subgroup: 0, .. } => {}
+                TrackEvent::Done {
+                    code: PublishDoneStatus::Known(PublishDoneCode::TooFarBehind),
+                    ..
+                } => break,
+                event => panic!("unexpected stall result: {event:?}"),
+            }
+        }
+    })
+    .await
+    .expect("an uncredited track must terminate independently");
+    assert!(ordinal > 1);
+    append_rename(other, "evt_credit_sibling", "healthy").await;
+    let TrackEvent::Frame {
+        subgroup: 0,
+        payload,
+    } = next_track_event(&mut sibling).await
+    else {
+        panic!("stalled track took down its sibling")
+    };
+    assert_eq!(
+        decode_batch(&payload).1.events[0].event_id,
+        "evt_credit_sibling"
+    );
+    let health_id = client.send("health.get", machine(), Vec::new()).await;
+    timeout(WAIT, async {
+        loop {
+            let ycoding_moq::Incoming::Frame(bytes) = client.socket.carrier.recv().await else {
+                panic!("stalled track took down control")
+            };
+            let frame = decode_strict::<v5::Frame>(&bytes).unwrap();
+            if let Some(v5::frame::Body::Result(result)) = frame.body
+                && result.request_id == health_id
+            {
+                let Some(v5::result::Outcome::Success(health)) = result.outcome else {
+                    panic!("health failed")
+                };
+                assert!(
+                    v5::HealthGetResult::decode(health.payload.as_slice())
+                        .unwrap()
+                        .data
+                        .healthy
+                );
+                break;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    drop((stalled, sibling, client));
+    server.shutdown().await.unwrap();
+}
+
+#[compio::test]
 async fn sibling_session_track_continues_across_repeated_internal_error_and_overflow_faults() {
     let _serial = SERIAL.lock().await;
     insert_session("ses_tracks_a", "/project", None).await;

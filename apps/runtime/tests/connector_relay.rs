@@ -177,6 +177,9 @@ async fn real_workerd_enrollment_snapshot_events_and_release_are_driven_by_the_r
         .await
         .unwrap();
     let feed = world().core.events.clone();
+    let root = session::Id::new("ses_real_connector").unwrap();
+    let (_, location) = world().core.locations.session_async(&root).await.unwrap();
+    let baseline = feed.subscribers();
     let mut services = services(LocalAuth::disabled(), true);
     services.core.as_mut().unwrap().events = feed.clone();
     let environment = Arc::new(Environment {
@@ -209,7 +212,7 @@ async fn real_workerd_enrollment_snapshot_events_and_release_are_driven_by_the_r
     assert_eq!(control.status().state, State::On);
     // The connection holds quota pacing, notification and coordination
     // invalidation subscribers; the shared event observer is the fourth.
-    assert_eq!(feed.subscribers(), 4);
+    assert_eq!(feed.subscribers(), baseline + 4);
     for index in 0..3 {
         emit(&feed, "ses_real_connector", index);
     }
@@ -228,15 +231,13 @@ async fn real_workerd_enrollment_snapshot_events_and_release_are_driven_by_the_r
     );
     harness.send("{}");
     harness.phase("released-one");
-    assert_eq!(feed.subscribers(), 4);
+    assert_eq!(feed.subscribers(), baseline + 4);
     emit(&feed, "ses_real_connector", 3);
     harness.send("{}");
     harness.phase("released-all");
-    assert_eq!(feed.subscribers(), 3);
+    assert_eq!(feed.subscribers(), baseline + 3);
     harness.send("{}");
     harness.phase("notifications-ready");
-    let root = session::Id::new("ses_real_connector").unwrap();
-    let (_, location) = world().core.locations.session(&root).unwrap();
     let form = form::Info::decode(&parse_json(r#"{"id":"frm_connector_status","sessionID":"ses_real_connector","title":"Runtime approval","fields":[{"key":"approve","type":"boolean"}]}"#).unwrap()).unwrap();
     location.forms.create(form.clone()).unwrap();
     harness.send("{}");
@@ -306,5 +307,5 @@ async fn real_workerd_enrollment_snapshot_events_and_release_are_driven_by_the_r
         "real relay harness failed; inspect worker.log"
     );
     connector.shutdown().await.unwrap();
-    assert_eq!(feed.subscribers(), 0);
+    assert_eq!(feed.subscribers(), baseline);
 }

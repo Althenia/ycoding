@@ -173,22 +173,22 @@ impl Cache {
         model: &model::Ref,
         boundary_assistant: Option<&LosslessString>,
     ) -> Result<Option<GenerationSpeedHistory>, Error> {
-        let selected = LosslessString::from(stringify_json(&model.encode()));
-        let version = snapshot
-            .table_version::<RequestTable>()
-            .ok_or(Error::UnregisteredTable(RequestTable::NAME))?;
-        let key = tuple_key(&[
-            KeyPart::String(id.as_lossless()),
-            KeyPart::String(&selected),
-            boundary_assistant.map_or(KeyPart::Null, KeyPart::String),
-            KeyPart::U64(version),
-        ]);
-        if let Some(speed) = self
-            .speed
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .get(&key)
-            .cloned()
+        let key = snapshot.table_version::<RequestTable>().map(|version| {
+            let selected = LosslessString::from(stringify_json(&model.encode()));
+            tuple_key(&[
+                KeyPart::String(id.as_lossless()),
+                KeyPart::String(&selected),
+                boundary_assistant.map_or(KeyPart::Null, KeyPart::String),
+                KeyPart::U64(version),
+            ])
+        });
+        if let Some(key) = &key
+            && let Some(speed) = self
+                .speed
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .get(key)
+                .cloned()
         {
             return Ok(Some(speed));
         }
@@ -199,7 +199,7 @@ impl Cache {
         let mut rows = super::provider_request::recent_steps_in(snapshot, id, Some(model), before)?;
         rows.push((model.clone(), None));
         let speed = super::diagnostics::generation_speed(&rows);
-        if let Some(speed) = &speed {
+        if let (Some(key), Some(speed)) = (key, &speed) {
             let mut cache = self.speed.lock().unwrap_or_else(|error| error.into_inner());
             if cache.len() >= 128 {
                 cache.pop_first();

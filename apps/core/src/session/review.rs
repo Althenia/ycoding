@@ -561,55 +561,40 @@ impl Service {
 
     pub fn list(&self, session_id: &session::Id) -> Result<Vec<Item>, Error> {
         let index = self.sessions.index_snapshot()?;
-        if let Some(root) = index.root_id_of(session_id.as_lossless()) {
-            let Some(open) = index.open_reviews_for_root_map(root) else {
-                return Ok(Vec::new());
+        let root = index
+            .root_id_of(session_id.as_lossless())
+            .ok_or_else(|| Error::SessionNotFound(session_id.clone()))?;
+        let Some(open) = index.open_reviews_for_root_map(root) else {
+            return Ok(Vec::new());
+        };
+        let root =
+            session::Id::new(root.clone()).map_err(|error| StoreError::Record(Box::new(error)))?;
+        let mut items = Vec::with_capacity(open.len());
+        for folded in open.values() {
+            let owner = folded.session_id.as_lossless();
+            let Some(entry) = index.get(owner).filter(|entry| !entry.archived) else {
+                continue;
             };
-            if open.is_empty() {
-                return Ok(Vec::new());
-            }
-            let snapshot = self.sessions.client.snapshot()?;
-            let mut items = Vec::with_capacity(open.len());
-            for folded in open.values() {
-                let Some(entry) = index.get(folded.session_id.as_lossless()) else {
-                    continue;
-                };
-                if entry.archived {
-                    continue;
-                }
-                let owner = key(folded.session_id.as_lossless());
-                let child = snapshot
-                    .get::<TaskTable>(&owner)?
-                    .map(|task| (task.agent, task.description));
-                items.push(item_of(folded, root, entry.info.title.clone(), child)?);
-            }
-            return Ok(items);
+            items.push(Item {
+                deferral: folded.deferral.clone(),
+                session_id: folded.session_id.clone(),
+                root_session_id: root.clone(),
+                session_title: entry.info.title.clone(),
+                created: ycoding_schema::schema::NonNegativeInt::new(folded.created)
+                    .map_err(|error| StoreError::Record(Box::new(error)))?,
+                child: index
+                    .task(owner)
+                    .map(|task| ycoding_schema::session_review::Child {
+                        agent: task.agent.clone(),
+                        description: task.description.clone(),
+                    }),
+            });
         }
-        Ok(
-            StagedReviews::load(&self.sessions.client.snapshot()?, session_id)?
-                .ok_or_else(|| Error::SessionNotFound(session_id.clone()))?
-                .items,
-        )
+        Ok(items)
     }
 
     pub async fn list_staged_async(&self, session_id: &session::Id) -> Result<Vec<Item>, Error> {
-        let root = self
-            .sessions
-            .root_id_of(session_id.as_lossless())?
-            .map(session::Id::new)
-            .transpose()
-            .map_err(|error| StoreError::Record(Box::new(error)))?;
-        let staged = self
-            .sessions
-            .pipeline
-            .reviews(root.as_ref().unwrap_or(session_id))
-            .await?;
-        Ok(staged
-            .as_ref()
-            .as_ref()
-            .ok_or_else(|| Error::SessionNotFound(session_id.clone()))?
-            .items
-            .clone())
+        self.list(session_id)
     }
 
     pub(crate) fn pending_snapshots(
@@ -1734,36 +1719,6 @@ struct View {
     root: LosslessString,
     members: Vec<LosslessString>,
     folded: Vec<Folded>,
-}
-
-pub(super) struct StagedReviews {
-    pub(super) items: Vec<Item>,
-}
-
-impl StagedReviews {
-    pub(super) fn load(
-        snapshot: &Snapshot,
-        session_id: &session::Id,
-    ) -> Result<Option<Self>, StoreError> {
-        let Some(view) = view(snapshot, session_id)? else {
-            return Ok(None);
-        };
-        let mut items = Vec::new();
-        for folded in view.folded.iter().filter(|item| item.is_open()) {
-            let owner = key(folded.session_id.as_lossless());
-            let Some(row) = snapshot.get::<SessionTable>(&owner)? else {
-                continue;
-            };
-            if row.time_archived.is_some() {
-                continue;
-            }
-            let child = snapshot
-                .get::<TaskTable>(&owner)?
-                .map(|task| (task.agent, task.description));
-            items.push(item_of(folded, &view.root, row.title, child)?);
-        }
-        Ok(Some(Self { items }))
-    }
 }
 
 fn view(snapshot: &Snapshot, session_id: &session::Id) -> Result<Option<View>, StoreError> {

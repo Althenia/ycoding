@@ -9,6 +9,7 @@ use maitake_sync::{Semaphore, WaitQueue, semaphore::OwnedPermit};
 use prost::{Message as _, Name as _};
 use see::sync as watch;
 use std::{
+    cell::Cell,
     collections::{BTreeSet, HashMap, VecDeque},
     future::pending,
     rc::Rc,
@@ -482,6 +483,7 @@ struct Stream {
 struct TrackEntry {
     track_id: String,
     cancel: oneshot::Sender<Error>,
+    receipt: Rc<Cell<(u64, u64)>>,
 }
 
 struct Driver {
@@ -494,6 +496,8 @@ struct Driver {
     pending: HashMap<String, Pending>,
     read_backlog: VecDeque<Command>,
     write_backlog: VecDeque<Command>,
+    read_streak: u8,
+    wake: Arc<WaitQueue>,
     streams: HashMap<String, Stream>,
     tracks: HashMap<u64, TrackEntry>,
     next_track: u64,
@@ -595,6 +599,8 @@ async fn run(
         pending: HashMap::new(),
         read_backlog: VecDeque::new(),
         write_backlog: VecDeque::new(),
+        read_streak: 0,
+        wake: wake.clone(),
         streams: HashMap::new(),
         tracks: HashMap::new(),
         next_track: 0,
@@ -645,11 +651,13 @@ impl Driver {
         self.connection.start(0).map_err(Error::Protocol)?;
         loop {
             loop {
-                for command in std::iter::from_fn(|| read_commands.try_recv().ok()).take(REQUESTS) {
-                    match command {
-                        DriverCommand::Request(command) => self.admit(command),
-                        DriverCommand::SubscribeTrack { track, kind, reply } => {
-                            self.subscribe_track(carrier, track, kind, reply);
+                for commands in [read_commands, write_commands] {
+                    for command in std::iter::from_fn(|| commands.try_recv().ok()).take(REQUESTS) {
+                        match command {
+                            DriverCommand::Request(command) => self.admit(command),
+                            DriverCommand::SubscribeTrack { track, kind, reply } => {
+                                self.subscribe_track(carrier, track, kind, reply);
+                            }
                         }
                     }
                 }
@@ -688,6 +696,7 @@ impl Driver {
             let event = {
                 let read_command = read_commands.recv().fuse();
                 let write_command = write_commands.recv().fuse();
+                let resumed = carrier.send_resumed().fuse();
                 let incoming = carrier.recv().fuse();
                 let woken = wake.wait().fuse();
                 let deadline = async {
@@ -698,12 +707,20 @@ impl Driver {
                     }
                 }
                 .fuse();
-                pin_mut!(read_command, write_command, incoming, woken, deadline);
+                pin_mut!(
+                    read_command,
+                    write_command,
+                    incoming,
+                    woken,
+                    deadline,
+                    resumed
+                );
                 futures_util::select! {
                     command = read_command => Event::Command(command),
                     incoming = incoming => Event::Incoming(incoming),
                     command = write_command => Event::Command(command),
                     _ = woken => Event::Wake,
+                    _ = resumed => Event::Wake,
                     _ = deadline => Event::Timer,
                 }
             };
@@ -774,25 +791,38 @@ impl Driver {
 
     fn drain_backlog(&mut self) -> bool {
         let mut admitted = false;
-
-        loop {
-            let read = !self.read_backlog.is_empty();
-            if !read && self.pending.values().filter(|item| !item.read).count() >= LANE_CAPACITY {
-                break;
-            }
-            let backlog = if read {
-                &mut self.read_backlog
+        let mut blocked = BTreeSet::new();
+        let mut deferred = VecDeque::new();
+        let mut reads = self.read_backlog.len();
+        let mut writes = self.write_backlog.len();
+        let mut write_slots =
+            LANE_CAPACITY.saturating_sub(self.pending.values().filter(|item| !item.read).count());
+        while reads > 0 || (writes > 0 && write_slots > 0) {
+            let read = reads > 0 && (writes == 0 || write_slots == 0 || self.read_streak < 4);
+            let mut command = if read {
+                reads -= 1;
+                self.read_backlog.pop_front().unwrap()
             } else {
-                &mut self.write_backlog
-            };
-            let Some(mut command) = backlog.pop_front() else {
-                break;
+                writes -= 1;
+                self.write_backlog.pop_front().unwrap()
             };
             if command.reply.abandoned(&command.sent) {
                 continue;
             }
+            let lane = ycoding_protocol::connection::mutation_lane(&command.request.scope)
+                .map(str::to_owned);
+            if !read && blocked.contains(&lane) {
+                deferred.push_back(command);
+                continue;
+            }
             match self.enqueue(&command.request) {
                 Ok(id) => {
+                    if read {
+                        self.read_streak = self.read_streak.saturating_add(1);
+                    } else {
+                        self.read_streak = 0;
+                        write_slots -= 1;
+                    }
                     self.pending.insert(
                         id,
                         Pending {
@@ -805,17 +835,27 @@ impl Driver {
                     );
                     admitted = true;
                 }
-                Err(ProtocolError::Limit) if !self.pending.is_empty() => {
+                Err(ProtocolError::Limit)
+                    if self.connection_epoch.as_deref().is_some_and(|epoch| {
+                        self.connection.can_fit_normal(
+                            command.request.payload.len(),
+                            command.request.reserve(epoch),
+                        )
+                    }) =>
+                {
                     if read {
-                        &mut self.read_backlog
+                        self.read_backlog.push_back(command);
                     } else {
-                        &mut self.write_backlog
+                        blocked.insert(lane);
+                        deferred.push_back(command);
                     }
-                    .push_front(command);
-                    break;
                 }
                 Err(error) => command.reply.reject(Error::RequestRejected(error)),
             }
+        }
+        if !deferred.is_empty() {
+            deferred.append(&mut self.write_backlog);
+            self.write_backlog = deferred;
         }
         admitted
     }
@@ -830,7 +870,6 @@ impl Driver {
         if reply.is_canceled() {
             return;
         }
-        self.tracks.retain(|_, entry| !entry.cancel.is_canceled());
         let Some(connection_epoch) = self.connection_epoch.clone() else {
             let _ = reply.send(Err(Error::Protocol(ProtocolError::Epoch)));
             return;
@@ -888,14 +927,18 @@ impl Driver {
         }
         let track_key = self.next_track;
         self.next_track = self.next_track.wrapping_add(1);
+        let receipt = Rc::new(Cell::new((0, 0)));
         self.tracks.insert(
             track_key,
             TrackEntry {
+                receipt: receipt.clone(),
                 track_id: track,
                 cancel: cancel_tx,
             },
         );
         compio::runtime::spawn(run_track(TrackTask {
+            receipt,
+            wake: self.wake.clone(),
             receiver,
             kind,
             durable_tx,
@@ -911,7 +954,33 @@ impl Driver {
     }
 
     fn cancel_abandoned(&mut self) -> Result<(), Error> {
-        self.tracks.retain(|_, entry| !entry.cancel.is_canceled());
+        let now = self.now();
+        let mut retired = Vec::new();
+        self.tracks.retain(|_, entry| {
+            if entry.cancel.is_canceled() {
+                retired.push(entry.track_id.clone());
+                return false;
+            }
+            true
+        });
+        for name in retired {
+            self.connection
+                .retire_dynamic_events(&name)
+                .map_err(Error::Protocol)?;
+        }
+        for entry in self.tracks.values() {
+            let (through, bytes) = entry.receipt.take();
+            if bytes != 0
+                && !self
+                    .tracks
+                    .values()
+                    .any(|other| other.track_id == entry.track_id && !std::ptr::eq(other, entry))
+            {
+                self.connection
+                    .consume_dynamic_events(&entry.track_id, through, bytes, now)
+                    .map_err(Error::Protocol)?;
+            }
+        }
         self.read_backlog
             .retain(|command| !command.reply.abandoned(&command.sent));
         self.write_backlog
@@ -1001,6 +1070,10 @@ impl Driver {
     fn flush(&mut self, carrier: &Carrier, stop: &Stop) -> Result<(), Error> {
         loop {
             let now = self.now();
+            if carrier.send_capacity() == 0 {
+                let decisions = self.connection.advance(now);
+                return self.apply(decisions, 0);
+            }
             let prepared = self.connection.prepare_handoff(now);
             let notifications = self.connection.take_decisions();
             self.apply(notifications, 0)?;
@@ -1031,13 +1104,13 @@ impl Driver {
                 .map_err(Error::Protocol)?;
             for decision in decisions {
                 if let Decision::Send(frame) = decision {
+                    if !carrier.send(bytes) {
+                        return Err(Error::Transport("MoQ send"));
+                    }
                     if let Some(v5::frame::Body::Request(request)) = &frame.body
                         && let Some(work) = self.pending.get(&request.request_id)
                     {
                         work.sent.store(true, Ordering::Release);
-                    }
-                    if !carrier.send(bytes) {
-                        return Err(Error::Transport("MoQ send"));
                     }
                     break;
                 }
@@ -1240,12 +1313,15 @@ impl Driver {
     }
 
     fn settle(&mut self, id: &str, outcome: Outcome) -> Result<(), Error> {
-        let Some(Pending { plan, reply, .. }) = self.pending.remove(id) else {
+        let Some(Pending {
+            plan, reply, sent, ..
+        }) = self.pending.remove(id)
+        else {
             return Ok(());
         };
         let result = match outcome {
             Outcome::Unsent => Err(Error::Unsent),
-            Outcome::Unknown => Err(Error::Unknown),
+            Outcome::Unknown => Err(send_disposition(&sent)),
             Outcome::Rejected(payload) => match wire::decode(&payload) {
                 Ok(domain) => Err(Error::Server {
                     type_name: payload.type_name,
@@ -1456,6 +1532,8 @@ impl Driver {
 }
 
 struct TrackTask {
+    receipt: Rc<Cell<(u64, u64)>>,
+    wake: Arc<WaitQueue>,
     receiver: TrackReceiver,
     kind: TrackKind,
     durable_tx: async_channel::Sender<Batch>,
@@ -1559,6 +1637,13 @@ fn assemble_event_batch(
 }
 
 async fn run_track(mut task: TrackTask) {
+    let _wake = WakeOnDrop(&task.wake);
+    let mut through = 0u64;
+    let credit = |ordinal: u64, bytes: usize| {
+        let accumulated = task.receipt.get().1.saturating_add(bytes as u64);
+        task.receipt.set((ordinal, accumulated));
+        task.wake.wake();
+    };
     let expected_scope = match &task.kind {
         TrackKind::Index => wire::scope(v5::scope::Target::Machine(v5::Empty {})),
         TrackKind::Session(session) => wire::scope(v5::scope::Target::Session(session.clone())),
@@ -1652,13 +1737,24 @@ async fn run_track(mut task: TrackTask) {
                                 Err(async_channel::TrySendError::Closed(_)) => return,
                             }
                         } else {
+                            if frame.ledger != Some(v5::LedgerClass::Event as i32)
+                                || frame.delivery_ordinal != through.checked_add(1)
+                                || through == u64::MAX
+                            {
+                                finish(Err(Error::ResyncRequired("event track delivery gap")));
+                                return;
+                            }
+                            through += 1;
                             let (batch, reassembled) = match assemble_event_batch(
                                 &mut fragment,
                                 batch,
                                 &task.fragment_budget,
                             ) {
                                 Ok(Some(complete)) => complete,
-                                Ok(None) => continue,
+                                Ok(None) => {
+                                    credit(through, frame_bytes);
+                                    continue;
+                                }
                                 Err(error) => {
                                     finish(Err(error));
                                     return;
@@ -1690,6 +1786,7 @@ async fn run_track(mut task: TrackTask) {
                                 }
                             };
                             if events.is_empty() {
+                                credit(through, frame_bytes);
                                 continue;
                             }
                             let batch = Batch {
@@ -1706,6 +1803,7 @@ async fn run_track(mut task: TrackTask) {
                             if !matches!(sent, Some(Ok(()))) {
                                 return;
                             }
+                            credit(through, frame_bytes);
                         }
                     }
                     Some(v5::frame::Body::StreamEnd(_)) if subgroup == 0 => {
@@ -1853,6 +1951,10 @@ mod budget_tests {
     use super::*;
 
     fn test_driver() -> Driver {
+        driver_with_budget(Budgets::default())
+    }
+
+    fn driver_with_budget(budgets: Budgets) -> Driver {
         fn config(role: v5::PeerRole, peer: v5::PeerRole) -> Config {
             Config {
                 local_role: role,
@@ -1876,12 +1978,9 @@ mod budget_tests {
                     .unwrap();
             }
         }
-        let mut client = Connection::new(
-            config(v5::PeerRole::LocalClient, v5::PeerRole::Server),
-            OPERATIONS.clone(),
-            0,
-        )
-        .unwrap();
+        let mut client_config = config(v5::PeerRole::LocalClient, v5::PeerRole::Server);
+        client_config.budgets = budgets;
+        let mut client = Connection::new(client_config, OPERATIONS.clone(), 0).unwrap();
         let mut server = Connection::new(
             config(v5::PeerRole::Server, v5::PeerRole::LocalClient),
             OPERATIONS.clone(),
@@ -1903,6 +2002,8 @@ mod budget_tests {
             pending: HashMap::new(),
             read_backlog: VecDeque::new(),
             write_backlog: VecDeque::new(),
+            read_streak: 0,
+            wake: Arc::new(WaitQueue::new()),
             streams: HashMap::new(),
             tracks: HashMap::new(),
             next_track: 0,
@@ -1935,6 +2036,81 @@ mod budget_tests {
             },
             answer,
         )
+    }
+
+    fn project_read() -> (Command, oneshot::Receiver<Result<Domain, Error>>) {
+        let (mut command, answer) = test_command("server.get");
+        command.request = Request::new(
+            "project.current",
+            Scope::Location(crate::Location {
+                directory: format!("/fixture/{}", "a".repeat(128)),
+                workspace_id: None,
+            }),
+            wire::object([("query", wire::object([]))]),
+            false,
+        )
+        .unwrap();
+        (command, answer)
+    }
+
+    #[test]
+    fn transport_audit_fitting_read_passes_a_temporarily_blocked_read() {
+        let (first, _first) = test_command("server.get");
+        let (large, _large) = project_read();
+        let (small, _small) = test_command("server.get");
+        let cap = large.request.reserve("epoch");
+        let small_bytes = small.request.reserve("epoch");
+        assert!(2 * small_bytes <= cap);
+        let mut driver = driver_with_budget(Budgets {
+            normal_queue_bytes: cap,
+            ..Budgets::default()
+        });
+        driver.admit(first);
+        assert!(driver.drain_backlog());
+        driver.admit(large);
+        driver.admit(small);
+        assert!(driver.drain_backlog(), "capacity for the sibling is idle");
+        assert_eq!(driver.connection.stats().queued_bytes[0], 2 * small_bytes);
+        assert_eq!(driver.read_backlog.len(), 1);
+        for expected in ["server.get", "server.get", "project.current"] {
+            let now = driver.now();
+            let prepared = driver.connection.prepare_handoff(now).unwrap();
+            let Some(v5::frame::Body::Request(request)) = &prepared.frame().body else {
+                panic!("expected a request")
+            };
+            let operation = OPERATIONS
+                .iter()
+                .find(|op| op.operation_id == request.operation_id);
+            assert_eq!(operation.unwrap().diagnostic_name, expected);
+            let size = prepared.frame().encoded_len() as u64;
+            driver.connection.handoff(prepared, size, now).unwrap();
+            driver.drain_backlog();
+        }
+        assert!(driver.read_backlog.is_empty());
+        assert_eq!(driver.connection.stats().pending_requests, 3);
+    }
+
+    #[test]
+    fn transport_audit_permanent_limit_does_not_wait_for_unrelated_settlement() {
+        let (first, _first) = test_command("server.get");
+        let (large, mut rejected) = project_read();
+        let (small, _small) = test_command("server.get");
+        let mut driver = driver_with_budget(Budgets {
+            normal_window_bytes: large.request.reserve("epoch") - 1,
+            ..Budgets::default()
+        });
+        driver.admit(first);
+        assert!(driver.drain_backlog());
+        driver.admit(large);
+        driver.admit(small);
+        driver.drain_backlog();
+        assert!(matches!(
+            rejected.try_recv(),
+            Ok(Some(Err(Error::RequestRejected(ProtocolError::Limit))))
+        ));
+        assert_eq!(driver.pending.len(), 2);
+        assert!(driver.read_backlog.is_empty());
+        assert!(!driver.connection.is_closed());
     }
 
     #[test]

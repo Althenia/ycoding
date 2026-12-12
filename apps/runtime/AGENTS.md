@@ -36,6 +36,8 @@ It does not own Session behavior, tools, permissions, guardrails, recall or pers
 
 ## Rules
 
+- Keep workspace, usage, index recovery and journal retirement independently wakeable. Signal every lane before joining. Checkpoint only successfully handled facts.
+
 - Normal workspace dependencies are `ycoding-core`, `ycoding-moq` and `ycoding-protocol`; `ycoding-client` is a dev-dependency. Reach schema, store and AI types through Core's re-exports (`ycoding_core::ycoding_schema`), not new edges. `script/rust-workspace-check.py` enforces this.
 - Register a handler only through `Dispatcher::handle` with the descriptor's request and result types; a mismatch or duplicate fails registration. A handler gets a `Core` through `Invocation` and calls its services; it never opens storage itself.
 - A remote request reaches a handler only when the descriptor lists both `RELAY` and `REMOTE_CLIENT`. Remote requests decode with the compatible decoder, which skips unknown fields but refuses reserved field numbers, cannot name a Location, and resolve it from the Session's stored placement ([remote transport](../../docs/architecture.md#remote-transport)).

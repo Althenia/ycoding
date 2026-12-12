@@ -255,6 +255,9 @@ export class Connection {
   private helloHanded = false
   private requestOrdinal = 0n
   private pending = new Map<string, Pending>()
+  private pendingCancels = 0
+  private deferredCancels: Frame["body"][] = []
+  private readStreak = 0
   private inbound = new Map<string, Pending>()
   private awaitingSubscription = new Map<string, Pending>()
   private abandoned = new Map<string, { scope: Scope; isLog: boolean }>()
@@ -374,7 +377,7 @@ export class Connection {
     return this.phase
   }
   get requestSlots() {
-    return Math.max(0, this.budgets.pendingRequests - this.pending.size - this.awaitingSubscription.size)
+    return Math.max(0, this.budgets.pendingRequests - this.pending.size - this.awaitingSubscription.size - this.pendingCancels)
   }
   get connectionEpoch() {
     return this.epoch
@@ -1235,6 +1238,10 @@ export class Connection {
       if (this.eventBulkBytes() + reserveBytes > this.budgets.relayPeerBytes) return this.close(FailureCategory.LIMIT)
     }
     if (!this.reservation.reserve(reserveBytes)) return this.close(FailureCategory.LIMIT)
+    if (!this.tracksEnabled && !records.length) {
+      if (kind === LedgerClass.EVENT) this.lastEvent = ""
+      if (kind === LedgerClass.BULK) this.lastBulk = ""
+    }
     this.queue.push({
       frame,
       order: ++this.queueOrder,
@@ -1266,7 +1273,7 @@ export class Connection {
       this.phase !== "established" ||
       !operation ||
       !this.validRequest(operation, scope, payload, this.options.role) ||
-      this.pending.size + this.awaitingSubscription.size >= this.budgets.pendingRequests ||
+      this.requestSlots === 0 ||
       this.requestOrdinal === (1n << 64n) - 1n
     )
       return {
@@ -1311,24 +1318,7 @@ export class Connection {
       this.reservation.release((transfer.data?.length ?? 0) + (transfer.assetCharge ?? 0))
       this.transfers.delete(transfer.start.transferId)
     })
-    if (pending.transmitted)
-      decisions.push(
-        ...this.queueFrame(
-          {
-            case: "control",
-            value: create(ControlSchema, {
-              kind: {
-                case: "cancel",
-                value: create(CancelSchema, { target: { case: "requestId", value: requestID } }),
-              },
-            }),
-          },
-          this.budgets.tinyFrameBytes,
-          now,
-          false,
-          true,
-        ),
-      )
+    if (pending.transmitted) decisions.push(...this.deferCancel({ case: "requestId", value: requestID }, now))
     if (declaration !== undefined)
       decisions.push(...this.consumeFor(declaration.trackID, LedgerClass.NORMAL, declaration.ordinal, now))
     return [...decisions, { type: "settled", requestID, status: pending.transmitted ? "unknown" : "unsent" }]
@@ -1353,23 +1343,7 @@ export class Connection {
       this.reservation.release((incoming.data?.length ?? 0) + (incoming.assetCharge ?? 0))
       this.transfers.delete(transferID)
       this.pending.delete(incoming.start.requestId)
-      decisions.push(
-        ...this.queueFrame(
-          {
-            case: "control",
-            value: create(ControlSchema, {
-              kind: {
-                case: "cancel",
-                value: create(CancelSchema, { target: { case: "transferId", value: transferID } }),
-              },
-            }),
-          },
-          this.budgets.tinyFrameBytes,
-          now,
-          false,
-          true,
-        ),
-      )
+      decisions.push(...this.deferCancel({ case: "transferId", value: transferID }, now))
       if (declaration !== undefined) decisions.push(...this.consumeFor(trackID, LedgerClass.NORMAL, declaration, now))
       return [
         ...decisions,
@@ -1499,6 +1473,9 @@ export class Connection {
     }
     if (!kind) this.reservation.release(token.reservedBytes)
     if (token.frame.body.case === "hello") this.helloHanded = true
+    if (token.frame.body.case === "control" && token.frame.body.value.kind.case === "cancel") this.pendingCancels--
+    const mutation = this.mutation(token.frame)
+    if (mutation !== undefined) this.readStreak = mutation === MutationClass.READ ? this.readStreak + 1 : 0
     if (token.frame.body.case === "control" && token.frame.body.value.kind.case === "ping") {
       this.outstandingPing = token.frame.body.value.kind.value.id
       this.lastPing = now
@@ -1534,11 +1511,12 @@ export class Connection {
       const pongDeadline = this.pongDeadline()
       if (pongDeadline !== undefined && now >= pongDeadline) return [...decisions, ...this.close(FailureCategory.LIMIT)]
       const pong = this.flushPong(now)
+      const cancels = this.flushCancels(now)
       const httpCredits = this.flushHttpCredits(now)
       const credits = this.flushCredits(now)
       const due = this.pingDue()
       const heartbeat = due !== undefined && now >= due ? this.ping(now) : []
-      return [...decisions, ...pong, ...httpCredits, ...credits, ...heartbeat]
+      return [...decisions, ...pong, ...cancels, ...httpCredits, ...credits, ...heartbeat]
     }
     return decisions
   }
@@ -1578,6 +1556,7 @@ export class Connection {
       if (probe !== undefined) deadline = Math.min(deadline, Math.max(probe, this.now))
       if (this.pendingPong !== undefined && this.hasTinyRoom(tinyPongHeadroom)) deadline = Math.min(deadline, this.now)
       if (this.hasTinyRoom(tinyDataHeadroom)) {
+        if (this.deferredCancels.length) deadline = Math.min(deadline, this.now)
         const credit = this.creditDeferred(this.now)
         const considerCredit = (ledger: Ledger, track: boolean) => {
           if (!ledger.grantBytes || ledger.consumed === ledger.grantSent) return
@@ -1613,6 +1592,7 @@ export class Connection {
       this.incoming.size ||
       this.notifications.length ||
       this.pending.size ||
+      this.pendingCancels ||
       this.inbound.size ||
       this.awaitingSubscription.size ||
       this.transfers.size ||
@@ -1861,6 +1841,8 @@ export class Connection {
       }),
     )
     this.pending.clear()
+    this.pendingCancels = 0
+    this.deferredCancels = []
     this.inbound.clear()
     this.awaitingSubscription.clear()
     this.reservation.release(this.bulkRetainedBytes)
@@ -1943,6 +1925,12 @@ export class Connection {
     if (!Number.isFinite(now) || now < this.now) throw new Error("monotonic time")
     this.now = now
     const decisions: Decision[] = []
+    if (trackID.startsWith("bulk/")) {
+      const id = trackID.slice(5)
+      const incoming = this.transfers.get(id)
+      if ((incoming && !incoming.complete) || this.outgoingTransfers.has(id))
+        decisions.push(...this.cancelTransfer(id, now))
+    }
     let released = 0
     this.queue = this.queue.filter((record) => {
       if (record.trackID !== trackID) return true
@@ -2702,6 +2690,24 @@ export class Connection {
     return this.options.role === PeerRole.RELAY ? undefined : this.lastPing + this.budgets.pingIntervalMs
   }
 
+  private deferCancel(target: { case: "requestId"; value: string } | { case: "transferId"; value: string }, now: number) {
+    this.pendingCancels++
+    this.deferredCancels.push({
+      case: "control",
+      value: create(ControlSchema, { kind: { case: "cancel", value: create(CancelSchema, { target }) } }),
+    })
+    return this.flushCancels(now)
+  }
+
+  private flushCancels(now: number) {
+    const decisions: Decision[] = []
+    while (this.deferredCancels.length && this.hasTinyRoom(tinyDataHeadroom)) {
+      const body = this.deferredCancels.shift()!
+      decisions.push(...this.queueFrame(body, this.budgets.tinyFrameBytes, now, false, true))
+    }
+    return decisions
+  }
+
   private flushPong(now: number): Decision[] {
     if (this.pendingPong === undefined || !this.hasTinyRoom(tinyPongHeadroom)) return []
     const before = this.queue.length
@@ -2824,10 +2830,35 @@ export class Connection {
     return decisions
   }
 
+  private mutation(frame: Frame) {
+    if (frame.body.case === "request") return this.pending.get(frame.body.value.requestId)?.operation.mutation
+    if (frame.body.case === "result") return this.inbound.get(frame.body.value.requestId)?.operation.mutation
+    return undefined
+  }
+
+  private mutationLane(frame: Frame) {
+    if (frame.body.case !== "request" || this.mutation(frame) !== MutationClass.MUTATION) return undefined
+    const target = frame.body.value.scope?.target
+    return target?.case === "session" ? target.value : null
+  }
+
   private pick(now: number) {
     const eligible = (record: Queued) => {
       const kind = this.classify(record.frame)
       if (!kind) return true
+      const lane = this.mutationLane(record.frame)
+      if (lane !== undefined && this.queue.some((earlier) => earlier.order < record.order && this.mutationLane(earlier.frame) === lane))
+        return false
+      if (record.frame.body.case === "bulkStart") {
+        const declared = [...this.outgoingTransfers.values()].reduce(
+          (bytes, transfer) => bytes + (transfer.startHanded === undefined ? 0n : transfer.start.byteCount),
+          0n,
+        )
+        if (declared + record.frame.body.value.byteCount > BigInt(this.budgets.messageBytes)) return false
+      }
+      if (record.frame.body.case === "bulkPiece" || record.frame.body.case === "bulkEnd") {
+        if (this.outgoingTransfers.get(record.frame.body.value.transferId)?.startHanded === undefined) return false
+      }
       if (record.frame.body.case === "streamEnd") {
         const subscription = this.sendingSubscriptions.get(record.frame.body.value.subscriptionId)!
         if (
@@ -2911,27 +2942,29 @@ export class Connection {
         return false
       return record.bytes <= this.sendWindows.get(kind)! - this.ledgers.get(kind)!.handedBytes - httpBulk
     }
-    if (this.tracksEnabled) return this.selectTracks(eligible)
     const tiny = this.queue.findIndex((record) => this.classify(record.frame) === LedgerClass.TINY && eligible(record))
     if (tiny >= 0) return tiny
-    const normal = this.queue.findIndex(
-      (record) =>
-        (this.classify(record.frame) === LedgerClass.NORMAL || !this.classify(record.frame)) && eligible(record),
-    )
-    if (normal >= 0) return normal
+    const normal = this.queue.findIndex((record) => {
+      const kind = this.classify(record.frame)
+      return (!kind || (kind === LedgerClass.NORMAL && record.priority === 0)) && eligible(record)
+    })
+    if (normal >= 0) {
+      const preferred = this.readStreak < 4 ? MutationClass.READ : MutationClass.MUTATION
+      for (const item of this.queue.slice(normal)) {
+        if (item.priority !== 0 || !eligible(item)) continue
+        const mutation = this.mutation(item.frame)
+        if (mutation === undefined || this.mutationLane(item.frame) === null) return normal
+        if (mutation === preferred) return this.queue.indexOf(item)
+      }
+      return normal
+    }
+    if (this.tracksEnabled) return this.selectTracks(eligible)
     const event = this.rotate(LedgerClass.EVENT, this.lastEvent, eligible)
     const bulk = this.rotate(LedgerClass.BULK, this.lastBulk, eligible)
     return event >= 0 && (bulk < 0 || this.eventRun < this.budgets.eventToBulkRatio) ? event : bulk
   }
 
   private selectTracks(eligible: (record: Queued) => boolean) {
-    const tiny = this.queue.findIndex((record) => this.classify(record.frame) === LedgerClass.TINY && eligible(record))
-    if (tiny >= 0) return tiny
-    const control = this.queue.findIndex((record) => {
-      const kind = this.classify(record.frame)
-      return (!kind || (kind === LedgerClass.NORMAL && record.priority === 0)) && eligible(record)
-    })
-    if (control >= 0) return control
     for (const priority of [1, 2, 3] as const) {
       const heads = new Map<string, { order: bigint; index: number }>()
       for (let index = 0; index < this.queue.length; index++) {
@@ -2955,17 +2988,16 @@ export class Connection {
   }
 
   private rotate(kind: LedgerClass, last: string, eligible: (record: Queued) => boolean) {
-    const keys = [
-      ...new Set(this.queue.filter((record) => this.classify(record.frame) === kind).map((record) => record.key)),
-    ]
-    const start = (keys.indexOf(last) + 1) % keys.length
-    for (const offset of keys.keys()) {
-      const key = keys[(start + offset) % keys.length]
-      const index = this.queue.findIndex((record) => this.classify(record.frame) === kind && record.key === key)
-      const record = this.queue[index]
-      if (record && eligible(record)) return index
+    const heads = new Map<string, number>()
+    for (const [index, record] of this.queue.entries()) {
+      if (this.classify(record.frame) !== kind || heads.has(record.key)) continue
+      heads.set(record.key, index)
     }
-    return -1
+    const ready = [...heads.entries()].filter(([, index]) => eligible(this.queue[index]!))
+    if (!ready.length) return -1
+    if (!last) return ready[0]![1]
+    ready.sort(([left], [right]) => (left < right ? -1 : left > right ? 1 : 0))
+    return (ready.find(([key]) => key > last) ?? ready[0]!)[1]
   }
 
   private classify(frame: Frame) {

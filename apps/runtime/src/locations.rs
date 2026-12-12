@@ -908,7 +908,7 @@ impl Locations {
             limit: self.0.configuration.guardrails.limits.reviews as usize,
         };
         let forms = Forms::new(authority, publisher).with_reviews(review);
-        forms.bind_live(self.0.sessions.live_source(Live::Waiting));
+        forms.bind_live(self.0.sessions.live_source(Live::Question));
         Ok(forms)
     }
 
@@ -1759,11 +1759,19 @@ impl Locations {
             reviews,
             loaded: 0,
         };
-        let waiting = || self.0.sessions.live_source(Live::Waiting);
-        services.permissions.bind_live(waiting());
-        services.questions.bind_live(waiting());
-        services.forms.bind_live(waiting());
-        services.guardrails.bind_live(waiting());
+        let sessions = &self.0.sessions;
+        services
+            .permissions
+            .bind_live(sessions.live_source(Live::Permission));
+        services
+            .questions
+            .bind_live(sessions.live_source(Live::Question));
+        services
+            .forms
+            .bind_live(sessions.live_source(Live::Question));
+        services
+            .guardrails
+            .bind_live(sessions.live_source(Live::Waiting));
         if let Some(prepared) = prepared {
             let composed = self
                 .0

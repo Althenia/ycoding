@@ -310,12 +310,14 @@ impl Service {
             return;
         }
         let wake = Arc::new(WaitQueue::new());
-        let signal = wake.clone();
-        let Ok((subscriber, _)) = self.0.dependencies.feed.subscribe_with_watermark_lossy(
-            FeedScope::Global,
-            None,
-            move || signal.wake(),
-        ) else {
+        let subscribe = |service: &Self, signal: Arc<WaitQueue>| {
+            service.0.dependencies.feed.subscribe_types(
+                FeedScope::Global,
+                &WATCHED_EVENTS,
+                move || signal.wake(),
+            )
+        };
+        let Ok(mut subscriber) = subscribe(self, wake.clone()) else {
             return;
         };
         let active = Arc::new(AtomicBool::new(true));
@@ -328,7 +330,19 @@ impl Service {
                     let item = match subscriber.next() {
                         Ok(Some(item)) => item,
                         Ok(None) => break,
-                        Err(_) => continue,
+                        Err(_) => {
+                            let Some(inner) = weak.upgrade() else {
+                                return;
+                            };
+                            let service = Self(inner);
+                            let Ok(next) = subscribe(&service, wake.clone()) else {
+                                return;
+                            };
+                            subscriber = next;
+                            service.invalidate_after_gap();
+                            crate::exec::yield_now().await;
+                            continue;
+                        }
                     };
                     let Some(inner) = weak.upgrade() else {
                         return;
@@ -479,6 +493,23 @@ impl Service {
         }
         if let Some(mut previous) = state.auto_tasks.insert(id, task) {
             previous.abort();
+        }
+    }
+
+    fn invalidate_after_gap(&self) {
+        self.0.active.cancel_all();
+        let (current, tasks) = {
+            let mut state = self.0.state.lock().unwrap_or_else(PoisonError::into_inner);
+            (
+                std::mem::take(&mut state.current),
+                std::mem::take(&mut state.auto_tasks),
+            )
+        };
+        for (_, mut task) in tasks {
+            task.abort();
+        }
+        for (id, previous) in current {
+            self.publish(&id, previous.source_message_id, "".into());
         }
     }
 
@@ -766,91 +797,89 @@ fn has_active_child(snapshot: &ycoding_store::Snapshot, parent: &session::Id) ->
     Some(false)
 }
 
+const RESET: &[&str] = &[
+    "session.deleted",
+    "session.archived",
+    "session.revert.committed",
+];
+const INVALIDATE: &[&str] = &[
+    "session.execution.failed",
+    "session.execution.interrupted",
+    "session.review.deferred",
+    "session.guardrail.escalated",
+    "permission.asked",
+    "question.asked",
+    "guardrail.asked",
+    "form.created",
+];
+const EVALUATE: &[&str] = &[
+    "session.execution.succeeded",
+    "session.work.completed",
+    "session.autonomy.updated",
+    "session.task.updated",
+    "session.review.decided",
+    "session.review.withdrawn",
+    "session.review.consumed",
+    "session.guardrail.decided",
+    "session.guardrail.dismissed",
+    "session.idle",
+    "permission.replied",
+    "permission.cancelled",
+    "question.replied",
+    "question.rejected",
+    "question.timed_out",
+    "guardrail.replied",
+    "guardrail.cancelled",
+    "guardrail.decided",
+    "form.replied",
+    "form.cancelled",
+    "form.timed_out",
+];
+
+static WATCHED_EVENTS: std::sync::LazyLock<Vec<&'static str>> = std::sync::LazyLock::new(|| {
+    ycoding_schema::durable_event_manifest::DURABLE
+        .iter()
+        .copied()
+        .chain(ycoding_schema::event_manifest::ALL.iter().copied())
+        .filter(|raw| {
+            let name = strip_version(raw);
+            name == "session.status"
+                || [CANCELLING_EVENTS, INVALIDATE, RESET, EVALUATE]
+                    .iter()
+                    .any(|set| set.contains(&name))
+        })
+        .collect()
+});
+
 fn classify_item(item: &Item) -> Option<EventAction> {
-    match &item.payload {
-        Payload::Durable(event) => {
-            let raw = event.type_.to_utf8().ok()?;
-            let name = strip_version(&raw);
-            let session = session::Id::new(event.aggregate_id.clone()).ok()?;
-            match name {
-                "session.deleted" | "session.archived" | "session.revert.committed" => {
-                    Some(EventAction::Invalidate {
-                        session,
-                        clear_attempted: true,
-                    })
-                }
-                "session.input.admitted"
-                | "session.execution.started"
-                | "session.execution.failed"
-                | "session.execution.interrupted"
-                | "session.step.started"
-                | "session.moved"
-                | "session.agent.selected"
-                | "session.model.selected"
-                | "session.revert.staged"
-                | "session.review.deferred"
-                | "session.guardrail.escalated" => Some(EventAction::Invalidate {
-                    session,
-                    clear_attempted: false,
-                }),
-                "session.execution.succeeded"
-                | "session.work.completed"
-                | "session.autonomy.updated"
-                | "session.task.updated"
-                | "session.review.decided"
-                | "session.review.withdrawn"
-                | "session.review.consumed"
-                | "session.guardrail.decided"
-                | "session.guardrail.dismissed" => Some(EventAction::Evaluate(session)),
-                _ => None,
+    let (session, name) = match &item.payload {
+        Payload::Durable(event) => (
+            session::Id::new(event.aggregate_id.clone()).ok()?,
+            strip_version(event.type_.as_str()?),
+        ),
+        Payload::Ephemeral(event) => {
+            let id = event.data.session().ok()??;
+            if let Data::SessionStatus(status) = &event.data {
+                return Some(match status.status {
+                    session_status_event::Info::Idle => EventAction::Evaluate(id),
+                    session_status_event::Info::Busy | session_status_event::Info::Retry(_) => {
+                        EventAction::Invalidate {
+                            session: id,
+                            clear_attempted: false,
+                        }
+                    }
+                });
             }
+            (id, event.data.name())
         }
-        Payload::Ephemeral(event) => match &event.data {
-            Data::SessionStatus(data) => match data.status {
-                session_status_event::Info::Idle => {
-                    Some(EventAction::Evaluate(data.session_id.clone()))
-                }
-                session_status_event::Info::Busy | session_status_event::Info::Retry(_) => {
-                    Some(EventAction::Invalidate {
-                        session: data.session_id.clone(),
-                        clear_attempted: false,
-                    })
-                }
-            },
-            Data::SessionIdle(data) => Some(EventAction::Evaluate(data.session_id.clone())),
-            Data::PermissionAsked(_)
-            | Data::QuestionAsked(_)
-            | Data::GuardrailAsked(_)
-            | Data::FormCreated(_) => {
-                event
-                    .data
-                    .session()
-                    .ok()
-                    .flatten()
-                    .map(|session| EventAction::Invalidate {
-                        session,
-                        clear_attempted: false,
-                    })
-            }
-            Data::PermissionReplied(_)
-            | Data::PermissionCancelled(_)
-            | Data::QuestionReplied(_)
-            | Data::QuestionRejected(_)
-            | Data::QuestionTimedOut(_)
-            | Data::GuardrailReplied(_)
-            | Data::GuardrailCancelled(_)
-            | Data::GuardrailDecided(_)
-            | Data::FormReplied(_)
-            | Data::FormCancelled(_)
-            | Data::FormTimedOut(_) => event
-                .data
-                .session()
-                .ok()
-                .flatten()
-                .map(EventAction::Evaluate),
-            _ => None,
-        },
+    };
+    if EVALUATE.contains(&name) {
+        return Some(EventAction::Evaluate(session));
     }
+    Some(EventAction::Invalidate {
+        session,
+        clear_attempted: RESET.contains(&name),
+    })
 }
 
 fn strip_version(versioned: &str) -> &str {

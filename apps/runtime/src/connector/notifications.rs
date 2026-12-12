@@ -1,14 +1,14 @@
 use super::{Driver, Error, protocol_error};
 use crate::{Core, convert};
 use std::{
-    collections::{BTreeMap, BTreeSet, VecDeque},
+    collections::{BTreeSet, VecDeque},
     task::Poll,
     time::{Duration, Instant},
 };
 use ycoding_core::{
     event_feed::{Item, Payload, SUBSCRIBER_CAPACITY},
     exec::TaskHandle,
-    session::{completion, list, outstanding},
+    session::{completion, outstanding},
     ycoding_schema::{LosslessString, session},
 };
 use ycoding_protocol::v5;
@@ -38,15 +38,23 @@ pub(super) const TYPES: &[&str] = &[
     "session.review.consumed.1",
     "permission.asked",
     "permission.replied",
+    "permission.cancelled",
+    "permission.deferred",
     "question.asked",
     "question.replied",
     "question.rejected",
+    "question.timed_out",
+    "question.deferred",
     "form.created",
     "form.replied",
     "form.cancelled",
+    "form.timed_out",
+    "form.deferred",
     "guardrail.asked",
     "guardrail.replied",
     "guardrail.decided",
+    "guardrail.cancelled",
+    "guardrail.deferred",
     "session.status",
     "session.idle",
     "shell.created",
@@ -59,11 +67,7 @@ pub(super) const COORDINATION_TYPES: &[&str] = &["coordination.updated"];
 pub(super) struct Notifications {
     last_status: Option<v5::Status>,
     due: Option<Instant>,
-    requests: BTreeSet<session::Id>,
-    pending_requests: BTreeSet<session::Id>,
-    failed: BTreeSet<LosslessString>,
-    failures_dirty: bool,
-    status_read: Option<TaskHandle<Result<StatusRead, Error>>>,
+    status_read: Option<TaskHandle<Result<v5::Status, Error>>>,
     initial_status: bool,
     baseline: bool,
     after: Option<session::Id>,
@@ -72,8 +76,6 @@ pub(super) struct Notifications {
     restart_baseline: bool,
     live: VecDeque<CompletionKey>,
 }
-
-type StatusRead = (v5::Status, BTreeSet<LosslessString>, BTreeSet<session::Id>);
 
 struct CompletionKey {
     session: LosslessString,
@@ -88,7 +90,7 @@ pub(super) struct CompletionRead {
 }
 
 pub(super) enum Finished {
-    Status(Result<StatusRead, Error>),
+    Status(Result<v5::Status, Error>),
     Completions(Result<CompletionRead, Error>),
 }
 
@@ -97,10 +99,6 @@ impl Notifications {
         Self {
             last_status: None,
             due: Some(Instant::now()),
-            requests: BTreeSet::new(),
-            pending_requests: BTreeSet::new(),
-            failed: BTreeSet::new(),
-            failures_dirty: true,
             status_read: None,
             initial_status: true,
             baseline: true,
@@ -125,24 +123,6 @@ impl Notifications {
             .min()
     }
 
-    fn changed(&mut self, item: &Item) {
-        self.due
-            .get_or_insert_with(|| Instant::now() + Duration::from_millis(250));
-        match &item.payload {
-            Payload::Ephemeral(event) => {
-                self.pending_requests.extend(event.session.clone());
-            }
-            Payload::Durable(event) => {
-                if matches!(
-                    event.type_.as_str(),
-                    Some("session.execution.started.1" | "session.execution.failed.1")
-                ) {
-                    self.failures_dirty = true;
-                }
-            }
-        }
-    }
-
     fn replay(&mut self) {
         self.baseline = true;
         self.after = None;
@@ -155,13 +135,10 @@ impl Notifications {
         let now = Instant::now();
         if self.status_read.is_none() && self.due.is_some_and(|due| due <= now) {
             self.due = None;
-            self.requests.append(&mut self.pending_requests);
-            let core = core.clone();
-            let failures_dirty = std::mem::take(&mut self.failures_dirty);
-            let failed = self.failed.clone();
-            let requests = self.requests.clone();
-            self.status_read = Some(ycoding_core::exec::spawn_blocking(move || {
-                compute_status(&core, failures_dirty, failed, &requests)
+            let sessions = core.sessions.clone();
+            self.status_read = Some(ycoding_core::exec::spawn_read_blocking(move || {
+                let index = sessions.index_snapshot().map_err(|_| Error::Transport)?;
+                compute_status(&index)
             }));
         }
         if self.initial_status || self.completion_read.is_some() || self.completion_due > now {
@@ -170,7 +147,7 @@ impl Notifications {
         if self.baseline {
             let core = core.clone();
             let after = self.after.clone();
-            self.completion_read = Some(ycoding_core::exec::spawn_blocking(move || {
+            self.completion_read = Some(ycoding_core::exec::spawn_read_blocking(move || {
                 completion_page(&core, after)
             }));
         } else if !self.live.is_empty() {
@@ -180,7 +157,7 @@ impl Notifications {
                 .min(v5::CollectionLimit::CompletionsItemsMaxCount as usize);
             let keys = self.live.drain(..count).collect::<Vec<_>>();
             let core = core.clone();
-            self.completion_read = Some(ycoding_core::exec::spawn_blocking(move || {
+            self.completion_read = Some(ycoding_core::exec::spawn_read_blocking(move || {
                 live_completions(&core, keys)
             }));
         }
@@ -210,199 +187,60 @@ impl Notifications {
 }
 
 fn compute_status(
-    core: &Core,
-    failures_dirty: bool,
-    mut stored_failed: BTreeSet<LosslessString>,
-    prior_requests: &BTreeSet<session::Id>,
-) -> Result<StatusRead, Error> {
-    let sessions = core
-        .sessions
-        .list(&list::Query::default())
-        .map_err(|_| Error::Transport)?
-        .into_iter()
-        .map(|info| {
-            Ok((
-                info.id
-                    .as_lossless()
-                    .to_utf8()
-                    .map_err(|_| Error::Transport)?,
-                info,
-            ))
-        })
-        .collect::<Result<BTreeMap<_, _>, Error>>()?;
-    let active = core.execution.active();
-    let work = outstanding::read(&core.sessions, failures_dirty).map_err(|_| Error::Transport)?;
-    if failures_dirty {
-        stored_failed = work.failed;
-    }
-    let roots = |ids: &BTreeSet<LosslessString>| {
-        ids.iter()
-            .filter_map(|id| root(id, &sessions))
-            .collect::<BTreeSet<_>>()
-    };
-    let running = roots(&work.running);
-    let owed = roots(&work.sessions)
-        .difference(&running)
-        .cloned()
-        .collect::<BTreeSet<_>>();
-    let lost = roots(&work.lost);
-    let failed = roots(&stored_failed);
-    let mut locations = core
-        .locations
-        .cached()
-        .into_iter()
-        .map(|key| (key, Vec::new()))
-        .collect::<BTreeMap<_, _>>();
-    for info in sessions.values() {
-        let key = (
-            info.location.directory.as_lossless().clone(),
-            info.location
-                .workspace_id
-                .as_ref()
-                .map(|id| id.as_lossless().clone()),
-        );
-        if let Some(members) = locations.get_mut(&key) {
-            members.push(&info.id);
-        }
-    }
-    for id in active.iter().chain(prior_requests.iter()) {
-        if let Some(info) = sessions.get(&id.as_lossless().to_utf8().map_err(|_| Error::Transport)?)
-        {
-            locations
-                .entry((
-                    info.location.directory.as_lossless().clone(),
-                    info.location
-                        .workspace_id
-                        .as_ref()
-                        .map(|id| id.as_lossless().clone()),
-                ))
-                .or_insert_with(Vec::new)
-                .push(id);
-        }
-    }
-    let mut needs = BTreeMap::new();
-    let mut requests = BTreeSet::new();
-    let mut record_need = |id: &LosslessString, kind: v5::AttentionNeed, track_location: bool| {
-        if let Some(root) = root(id, &sessions) {
-            if track_location && let Ok(id) = session::Id::new(id.clone()) {
-                requests.insert(id);
-            }
-            needs
-                .entry(root)
-                .and_modify(|current: &mut v5::AttentionNeed| {
-                    if (kind as i32) < (*current as i32) {
-                        *current = kind;
-                    }
-                })
-                .or_insert(kind);
-        }
-    };
-    for members in locations.values() {
-        if members.is_empty() {
-            continue;
-        }
-        let (_, services) = core
-            .locations
-            .session(members[0])
-            .map_err(|_| Error::Transport)?;
-        for services in core.locations.policy_sets(&services.info) {
-            for request in services.permissions.list() {
-                record_need(
-                    request.session_id.as_lossless(),
-                    v5::AttentionNeed::Permission,
-                    true,
-                );
-            }
-            for request in services.questions.list() {
-                record_need(
-                    request.session_id.as_lossless(),
-                    v5::AttentionNeed::Question,
-                    true,
-                );
-            }
-            let mut reviewed = BTreeSet::new();
-            for member in members {
-                if !root(member.as_lossless(), &sessions).is_some_and(|root| reviewed.insert(root))
-                {
-                    continue;
-                }
-                for request in services
-                    .guardrails
-                    .for_session(member)
-                    .map_err(|_| Error::Transport)?
-                {
-                    record_need(
-                        request.session_id.as_lossless(),
-                        v5::AttentionNeed::Review,
-                        true,
-                    );
-                }
-            }
-        }
-    }
-    for forms in core.locations.all_form_sets() {
-        for form in forms.list(None) {
-            record_need(&form.session_id, v5::AttentionNeed::Question, false);
-        }
-    }
-    for info in sessions.values().filter(|info| info.parent_id.is_none()) {
-        for item in core.reviews.list(&info.id).map_err(|_| Error::Transport)? {
-            record_need(
-                item.session_id.as_lossless(),
-                v5::AttentionNeed::Review,
-                true,
-            );
-        }
-    }
-    let attention = needs
-        .keys()
-        .cloned()
-        .chain(failed.iter().cloned())
-        .chain(lost.iter().cloned())
-        .collect::<BTreeSet<_>>();
-    let failed = failed
-        .into_iter()
-        .filter(|id| !needs.contains_key(id) && !lost.contains(id))
-        .collect::<BTreeSet<_>>();
-    let lost = lost
-        .into_iter()
-        .filter(|id| !needs.contains_key(id))
-        .collect::<BTreeSet<_>>();
-    let details = attention
+    index: &ycoding_core::session::index::SessionIndexSnapshot,
+) -> Result<v5::Status, Error> {
+    let roots = outstanding::roots(index, v5::CollectionLimit::StatusRunningMaxCount as usize)
+        .ok_or(Error::Transport)?;
+    let activity = &index.activity;
+    let details = roots
+        .attention
         .iter()
-        .filter_map(|id| {
-            let title = sessions
-                .get(id)
-                .and_then(|session| alert_title(&convert::readable(&session.title)));
-            let need = needs.get(id).map(|need| *need as i32);
+        .filter_map(|&id| {
+            let entry = index.get(id)?;
+            let title = alert_title(&entry.title_text);
+            let need = if activity.permission_roots.contains(id) {
+                Some(v5::AttentionNeed::Permission)
+            } else if activity.question_roots.contains(id) {
+                Some(v5::AttentionNeed::Question)
+            } else if activity.waiting_roots.contains(id) {
+                Some(v5::AttentionNeed::Review)
+            } else {
+                None
+            };
             (title.is_some() || need.is_some()).then(|| v5::AttentionDetail {
-                session_id: id.clone(),
+                session_id: entry.id_text.clone(),
                 title: title.map(|title| convert::text(&title)),
-                need,
+                need: need.map(|value| value as i32),
                 coordinator_session_ids: Vec::new(),
             })
         })
         .collect::<Vec<_>>();
-    let result = v5::Status {
-        running: bounded(running)?,
-        attention: bounded(attention)?,
-        outstanding: (!owed.is_empty())
-            .then(|| bounded(owed).map(|items| v5::IdentifierList { items }))
-            .transpose()?,
-        failed: (!failed.is_empty())
-            .then(|| bounded(failed).map(|items| v5::IdentifierList { items }))
-            .transpose()?,
-        lost: (!lost.is_empty())
-            .then(|| bounded(lost).map(|items| v5::IdentifierList { items }))
-            .transpose()?,
-        details: (!details.is_empty()).then_some(v5::AttentionList { items: details }),
+    let ids = |roots: Vec<&LosslessString>| -> Result<Vec<String>, Error> {
+        roots
+            .into_iter()
+            .map(|id| id.to_utf8().map_err(|_| Error::Transport))
+            .collect()
     };
-    Ok((result, stored_failed, requests))
+    let optional = |roots: Vec<&LosslessString>| {
+        (!roots.is_empty())
+            .then(|| ids(roots).map(|items| v5::IdentifierList { items }))
+            .transpose()
+    };
+    Ok(v5::Status {
+        running: ids(roots.running)?,
+        attention: ids(roots.attention)?,
+        outstanding: optional(roots.outstanding)?,
+        failed: optional(roots.failed)?,
+        lost: optional(roots.lost)?,
+        details: (!details.is_empty()).then_some(v5::AttentionList { items: details }),
+    })
 }
 
 impl Driver {
     pub(super) fn notification_event(&mut self, item: &Item) {
-        self.notifications.changed(item);
+        self.notifications
+            .due
+            .get_or_insert_with(|| Instant::now() + Duration::from_millis(250));
         if let Payload::Durable(event) = &item.payload
             && event.type_.as_str() == Some("session.work.completed.1")
         {
@@ -423,9 +261,7 @@ impl Driver {
     pub(super) fn notification_finished(&mut self, finished: Finished) {
         match finished {
             Finished::Status(result) => match result {
-                Ok((status, failed, requests)) => {
-                    self.notifications.failed = failed;
-                    self.notifications.requests = requests;
+                Ok(status) => {
                     if self.notifications.last_status.as_ref() == Some(&status) {
                         return;
                     }
@@ -441,7 +277,6 @@ impl Driver {
                 }
                 Err(error) => {
                     tracing::debug!(?error, "remote status read deferred");
-                    self.notifications.failures_dirty = true;
                     self.notifications
                         .due
                         .get_or_insert_with(|| Instant::now() + Duration::from_secs(1));
@@ -537,28 +372,6 @@ fn live_completions(core: &Core, keys: Vec<CompletionKey>) -> Result<CompletionR
     Ok(CompletionRead { items, next: None })
 }
 
-fn root(id: &LosslessString, sessions: &BTreeMap<String, session::Info>) -> Option<String> {
-    let mut current = id.to_utf8().ok()?;
-    let mut seen = BTreeSet::new();
-    loop {
-        if !seen.insert(current.clone()) {
-            return None;
-        }
-        let info = sessions.get(&current)?;
-        let Some(parent) = &info.parent_id else {
-            return Some(current);
-        };
-        current = parent.as_lossless().to_utf8().ok()?;
-    }
-}
-
-fn bounded(ids: BTreeSet<String>) -> Result<Vec<String>, Error> {
-    if ids.len() > v5::CollectionLimit::StatusRunningMaxCount as usize {
-        return Err(Error::Transport);
-    }
-    Ok(ids.into_iter().collect())
-}
-
 fn receipt(
     id: &LosslessString,
     seq: i64,
@@ -615,20 +428,22 @@ fn alert_title(value: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Error, alert_title, bounded};
+    use super::{Error, alert_title, compute_status};
 
-    #[test]
-    fn status_bounds_reject_overflow_instead_of_truncating() {
-        assert_eq!(
-            bounded((0..500).map(|id| format!("ses_{id:03}")).collect())
-                .unwrap()
-                .len(),
-            500
-        );
-        assert_eq!(
-            bounded((0..501).map(|id| format!("ses_{id:03}")).collect()),
-            Err(Error::Transport)
-        );
+    #[compio::test]
+    async fn status_bounds_reject_overflow_instead_of_truncating() {
+        let fixture = crate::production::tests::fixture("{}", "{}");
+        let sessions = fixture.sessions();
+        let mut index = (*sessions.index_snapshot().unwrap()).clone();
+        let activity = std::sync::Arc::make_mut(&mut index.activity);
+        for id in 0..500 {
+            activity.running_roots.insert(format!("ses_{id:03}").into());
+        }
+        assert_eq!(compute_status(&index).unwrap().running.len(), 500);
+        std::sync::Arc::make_mut(&mut index.activity)
+            .running_roots
+            .insert("ses_500".into());
+        assert_eq!(compute_status(&index), Err(Error::Transport));
     }
 
     #[test]

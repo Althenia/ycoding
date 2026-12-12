@@ -206,6 +206,11 @@ impl Drop for WriterExit {
 const TRANSACTION_WORK: usize = 65_536;
 const COMPACTION_CACHE_BYTES: usize = 512 * 1024 * 1024;
 const PROJECTION_KEY_TABLES: &[&str] = &[
+    crate::project::ProjectTable::NAME,
+    crate::project::DirectoryTable::NAME,
+    crate::analytics::facts::CursorTable::NAME,
+    crate::analytics::facts::BackfillTable::NAME,
+    crate::workspace_view::ViewTable::NAME,
     crate::session::SessionTable::NAME,
     crate::session::TaskTable::NAME,
     crate::session::NotificationTable::NAME,
@@ -411,6 +416,7 @@ struct WriteState {
     shutdown: ShutdownObservers,
     fenced: AtomicBool,
     stamp: Arc<Stamp>,
+    flushing: RwLock<Option<PublishedRead>>,
     committed_writes: AtomicU64,
     catalog: Catalog,
 }
@@ -530,6 +536,7 @@ impl Store {
             observers: Observers::default(),
             shutdown: ShutdownObservers::default(),
             fenced: AtomicBool::new(false),
+            flushing: RwLock::default(),
             stamp: Arc::new(Stamp {
                 epoch: AtomicU64::new(0),
                 projection_position: AtomicU64::new(0),
@@ -915,7 +922,7 @@ impl Client {
                 Ok((
                     value,
                     Snapshot {
-                        read,
+                        read: Arc::new(read),
                         usage_validated,
                         _permit: permit,
                         _database: Arc::clone(database),
@@ -1197,7 +1204,7 @@ impl Client {
         } else {
             0
         };
-        let result = self.open_snapshot(max - reserve);
+        let result = self.open_snapshot(max - reserve, false);
         operations::record(
             Metric::StoreReadMicros,
             start.elapsed().as_micros() as u64,
@@ -1208,7 +1215,7 @@ impl Client {
 
     pub fn transcript_snapshot(&self) -> Result<Snapshot, Error> {
         let start = Instant::now();
-        let result = self.open_snapshot(self.0.options.max_snapshots);
+        let result = self.open_snapshot(self.0.options.max_snapshots, true);
         operations::record(
             Metric::StoreReadMicros,
             start.elapsed().as_micros() as u64,
@@ -1217,7 +1224,7 @@ impl Client {
         result
     }
 
-    fn open_snapshot(&self, limit: usize) -> Result<Snapshot, Error> {
+    fn open_snapshot(&self, limit: usize, committed: bool) -> Result<Snapshot, Error> {
         self.0.ensure_open()?;
         let database = self
             .0
@@ -1233,7 +1240,28 @@ impl Client {
             .map_err(|_| Error::SnapshotLimit)?;
         let permit = SnapshotPermit(Arc::clone(&self.0.snapshots));
         let usage_validated = self.usage_validation().complete();
-        let (read, view) = stamped(database, &self.0.write.stamp)?;
+        let state = &self.0.write;
+        let (read, view) = if state.stamp.epoch.load(Ordering::SeqCst).is_multiple_of(2)
+            && let (read, Some(view)) = stamped(database, &state.stamp)?
+        {
+            (Arc::new(read), Some(view))
+        } else {
+            let flushing = state
+                .flushing
+                .read()
+                .unwrap_or_else(|error| error.into_inner());
+            self.0.ensure_open()?;
+            if let Some(published) = flushing.as_ref() {
+                operations::record(Metric::StoreCommitOverlap, 1, Outcome::Ok);
+                (
+                    published.read.clone(),
+                    committed.then(|| published.view.clone()),
+                )
+            } else {
+                let (read, view) = stamped(database, &state.stamp)?;
+                (Arc::new(read), view)
+            }
+        };
         Ok(Snapshot {
             read,
             usage_validated,
@@ -1434,7 +1462,7 @@ impl TableVersions {
 }
 
 fn stamped(
-    database: &Arc<Database>,
+    database: &Database,
     stamp: &Arc<Stamp>,
 ) -> Result<(ReadTransaction, Option<SnapshotView>), Error> {
     let before = stamp.epoch.load(Ordering::SeqCst);
@@ -1451,6 +1479,11 @@ fn stamped(
         projection_position,
     });
     Ok((read, view))
+}
+
+struct PublishedRead {
+    read: Arc<ReadTransaction>,
+    view: SnapshotView,
 }
 
 struct Changes {
@@ -1531,6 +1564,10 @@ impl WriteBatch<'_> {
 impl WriteState {
     fn fence(&self) {
         if !self.fenced.swap(true, Ordering::AcqRel) {
+            self.flushing
+                .write()
+                .unwrap_or_else(|error| error.into_inner())
+                .take();
             self.shutdown.fire();
         }
     }
@@ -1567,6 +1604,10 @@ impl WriteState {
             && !self.stamp.epoch.load(Ordering::SeqCst).is_multiple_of(2)
         {
             epoch_advance(&self.stamp.epoch);
+            self.flushing
+                .write()
+                .unwrap_or_else(|error| error.into_inner())
+                .take();
         }
     }
 
@@ -1632,6 +1673,17 @@ impl WriteState {
             Ok(Ok(value)) if !failed && dirty => {
                 transaction.set_quick_repair(true);
                 if self.stamp.epoch.load(Ordering::SeqCst).is_multiple_of(2) {
+                    if matches!(durability, Durability::None) {
+                        let (read, view) = stamped(database, &self.stamp)?;
+                        let mut flushing = self
+                            .flushing
+                            .write()
+                            .unwrap_or_else(|error| error.into_inner());
+                        *flushing = Some(PublishedRead {
+                            read: Arc::new(read),
+                            view: view.ok_or(Error::WriterFenced)?,
+                        });
+                    }
                     epoch_advance(&self.stamp.epoch);
                 }
                 transaction
@@ -2115,7 +2167,7 @@ impl Versions {
 
 pub struct Snapshot {
     pub(crate) usage_validated: bool,
-    pub(crate) read: ReadTransaction,
+    pub(crate) read: Arc<ReadTransaction>,
     _permit: SnapshotPermit,
     _database: Arc<Database>,
     catalog: Catalog,
@@ -3030,6 +3082,45 @@ mod tests {
     }
 
     #[test]
+    fn projection_wakes_distinguish_checkpoint_owners_and_backfill() {
+        use crate::analytics::facts::{self, Backfill, BackfillTable, CursorTable};
+        let store = Store::disposable(
+            Options::core(),
+            crate::native::catalog(crate::native::DatabaseKind::Core),
+            Metadata::new([7; 16], 1),
+        )
+        .unwrap();
+        let (send, receive) = mpsc::channel();
+        store
+            .client()
+            .observe_projections(move |_, keys, _, _| send.send(keys.to_vec()).is_ok());
+        store
+            .submit(|tx| {
+                facts::advance(tx, "fixture", 0)?;
+                tx.put::<BackfillTable>(&Backfill::default())
+            })
+            .unwrap()
+            .wait()
+            .unwrap();
+        let keys = receive.try_recv().unwrap();
+        assert!(keys.contains(&(
+            CursorTable::NAME,
+            crate::tuple_key(&[crate::KeyPart::String(&"fixture".into())])
+        )));
+        assert!(keys.contains(&(BackfillTable::NAME, vec![])));
+        store
+            .submit(|tx| {
+                facts::rewind(tx, "fixture")?;
+                tx.delete::<BackfillTable>(&[])
+            })
+            .unwrap()
+            .wait()
+            .unwrap();
+        assert_eq!(receive.try_recv().unwrap(), keys);
+        store.shutdown().unwrap();
+    }
+
+    #[test]
     fn group_commit_isolates_errors_and_flushes_before_publication() {
         assert_group_commit(false);
         assert_group_commit(true);
@@ -3212,7 +3303,19 @@ mod tests {
             rejected.wait_timeout(Duration::ZERO),
             Some(Err(Error::Rejected("test rollback")))
         ));
+        let ordinary = store
+            .snapshot()
+            .unwrap()
+            .get::<Stamp>(&Stamp::primary_key(&1))
+            .unwrap();
+        let during = store.client().transcript_snapshot().unwrap();
+        let visible = during.get::<Stamp>(&Stamp::primary_key(&1)).unwrap();
+        let position = during.projection_position();
+        drop(during);
         resume.send(()).unwrap();
+        assert_eq!(ordinary, None, "unflushed group leaked into a store read");
+        assert_eq!(visible, None, "unflushed group leaked into the transcript");
+        assert_eq!(position, Some(baseline_position));
 
         first.wait().unwrap();
         last.wait().unwrap();

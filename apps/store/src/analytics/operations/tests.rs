@@ -54,6 +54,25 @@ fn append(db: &mut history::History, samples: impl IntoIterator<Item = Sample>) 
 }
 
 #[test]
+fn cqrs_measurements_have_closed_labels_and_units() {
+    for (label, unit) in [
+        ("session_view_cache_hit", "count"),
+        ("session_view_cache_eviction", "count"),
+        ("session_view_cached_bytes", "bytes"),
+        ("session_view_store_rows", "count"),
+        ("event_publication_micros", "microseconds"),
+        ("event_subscriber_lag_micros", "microseconds"),
+        ("event_subscriber_depth", "count"),
+        ("event_subscriber_overflow", "count"),
+        ("store_commit_overlap", "count"),
+    ] {
+        let metric = Metric::parse(label).unwrap();
+        assert_eq!(metric.as_str(), label);
+        assert_eq!(metric.unit(), unit);
+    }
+}
+
+#[test]
 fn transcript_metrics_have_bounded_percentiles_and_fixed_labels() {
     let root = Root::new();
     let start = 10 * DAY_MS;

@@ -54,6 +54,7 @@ import {
   MOQ_REQUEST_ERROR_DOES_NOT_EXIST,
   MOQ_REQUEST_ERROR_NOT_SUPPORTED,
   MOQ_REQUEST_ERROR_UNAUTHORIZED,
+  MOQ_RESET_DELIVERY_TIMEOUT,
   type MoqActiveMode,
   type MoqTrackEvent,
   type MoqTrackFrame,
@@ -157,7 +158,7 @@ export type LiveTrackSnapshot = {
   readonly upstream:
     | { readonly mode: "tracks"; readonly agentRequestID: number }
     | { readonly mode: "legacy"; readonly subscriptionID: string; readonly epoch: string }
-  readonly browsers: [string, { readonly requestID: number }][]
+  readonly browsers: [string, { readonly requestID: number; readonly resetDeltas?: number[] }][]
 }
 export type DeviceSnapshot = {
   readonly sourceEpoch: string
@@ -221,9 +222,11 @@ export type RelayDeps = {
 type LiveTrackUpstream =
   | { readonly mode: "tracks"; readonly agentRequestID: number }
   | { readonly mode: "legacy"; readonly agentRequestID?: string; readonly subscriptionID?: string; readonly epoch?: string }
+const maxResetDeltasPerBrowserTrack = 16
 type LiveTrackBrowser = {
   readonly requestID: number
   stalledSince?: number
+  resetDeltas?: number[]
 }
 type LiveTrack = {
   readonly track: string
@@ -370,7 +373,7 @@ export function createRelay(deps: RelayDeps) {
     return false
   }
   function pruneLiveTrackIfEmpty(entry: LiveTrack) {
-    if (entry.pendingBrowsers.size > 0 || entry.browsers.size > 0) return
+    if (liveTracks.get(entry.track) !== entry || entry.pendingBrowsers.size > 0 || entry.browsers.size > 0) return
     if (entry.upstream?.mode === "tracks" && agent && alive(agent)) {
       deps.unsubscribeTrack?.(agent.identity.connectionID, entry.upstream.agentRequestID)
       decisions(agent, agent.connection.resetTrack(entry.track, deps.monotonic()))
@@ -1799,6 +1802,17 @@ export function createRelay(deps: RelayDeps) {
       if (!(await authorize(browser))) continue
       if (liveTrack.browsers.get(browserID) !== downstream) continue
       const pendingBefore = deps.trackPendingBytes?.(browserID, downstream.requestID) ?? 0
+      if (subgroup > 0) {
+        if (downstream.resetDeltas?.includes(subgroup) || (downstream.resetDeltas?.length ?? 0) >= maxResetDeltasPerBrowserTrack) continue
+        if (pendingBefore === 0) {
+          deps.sendTrack?.(browserID, downstream.requestID, bytes, { subgroup, priority })
+          if (!deps.trackPendingBytes?.(browserID, downstream.requestID)) continue
+        }
+        deps.resetSubgroup?.(browserID, downstream.requestID, subgroup, MOQ_RESET_DELIVERY_TIMEOUT)
+        downstream.resetDeltas ??= []
+        downstream.resetDeltas.push(subgroup)
+        continue
+      }
       if (pendingBefore + bytes.byteLength > maxQueued) {
         evictSlowTrackBrowser(liveTrack, browserID, downstream)
         continue
@@ -2717,6 +2731,10 @@ export function createRelay(deps: RelayDeps) {
       if (event.subgroup < 1 || !liveTrack || liveTrack.state !== "active") return
       for (const [browserID, active] of liveTrack.browsers) {
         if (!alivePeer(browserID)) continue
+        if (active.resetDeltas?.includes(event.subgroup)) {
+          active.resetDeltas = active.resetDeltas.filter((id) => id !== event.subgroup)
+          continue
+        }
         if (event.type === "subgroupReset")
           deps.resetSubgroup?.(browserID, active.requestID, event.subgroup, event.code)
         else deps.finishSubgroup?.(browserID, active.requestID, event.subgroup)
@@ -2803,12 +2821,15 @@ export function createRelay(deps: RelayDeps) {
               ? { mode: "legacy", subscriptionID: liveTrack.upstream.subscriptionID, epoch: liveTrack.upstream.epoch }
               : undefined
         if (!upstream) return undefined
-        const browsers: [string, { readonly requestID: number }][] = []
+        const browsers: LiveTrackSnapshot["browsers"] = []
         for (const [browserID, browser] of liveTrack.browsers) {
           const pending = deps.trackPendingBytes?.(browserID, browser.requestID) ?? 0
           if (pending === 0) browser.stalledSince = undefined
           if (pending > 0 || browser.stalledSince !== undefined) return undefined
-          browsers.push([browserID, { requestID: browser.requestID }])
+          browsers.push([browserID, {
+            requestID: browser.requestID,
+            ...(browser.resetDeltas?.length ? { resetDeltas: [...browser.resetDeltas] } : {}),
+          }])
         }
         savedLiveTracks.push({
           track: liveTrack.track,
@@ -2909,7 +2930,9 @@ export function createRelay(deps: RelayDeps) {
           state: "active",
           upstream: savedTrack.upstream,
           pendingBrowsers: new Map(),
-          browsers: new Map(savedTrack.browsers.map(([browserID, item]) => [browserID, { requestID: item.requestID }])),
+          browsers: new Map(savedTrack.browsers.map(([browserID, item]) => [browserID, {
+            requestID: item.requestID, resetDeltas: item.resetDeltas?.slice(),
+          }])),
         }
         liveTracks.set(savedTrack.track, liveTrack)
         if (savedTrack.upstream.mode === "tracks")

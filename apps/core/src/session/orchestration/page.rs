@@ -2,17 +2,15 @@ use super::{
     service::{Error, Service},
     view::task_from_row,
 };
-use crate::session::{key, read_pipeline::StagedOrchestrationPage, review_fold};
-use std::ops::Bound;
+use crate::session::{cow_btree::CowBTreeMap, index::SessionEntry, review_fold};
+use std::{ops::Bound, sync::Arc};
 use ycoding_schema::{
+    LosslessString,
     schema::NonNegativeInt,
     session,
     session_orchestration::{Direction, ListAnchor, ListRank, State, Summary, Task},
 };
-use ycoding_store::{
-    Error as StoreError, IndexOrder, IndexQuery, Snapshot,
-    session::{SessionTable, TaskTable},
-};
+use ycoding_store::Error as StoreError;
 
 const PAGE_SIZE: usize = 10;
 const PINNED_RANK: u8 = 5;
@@ -34,14 +32,18 @@ impl Service {
         limit: Option<usize>,
         cursor: Option<&ListAnchor>,
     ) -> Result<Listing, Error> {
-        let snapshot = self.sessions.client.snapshot()?;
-        let staged = StagedOrchestrationPage::load(&snapshot, parent_id)?
-            .ok_or_else(|| Error::SessionNotFound(parent_id.clone()))?;
-        let mut listing = staged.page(limit, cursor);
-        for task in &mut listing.data {
-            review_fold::present_task(&snapshot, task)?;
+        let snapshot = self.sessions.index_snapshot()?;
+        if snapshot.get(parent_id.as_lossless()).is_none() {
+            return Err(Error::SessionNotFound(parent_id.clone()));
         }
-        Ok(listing)
+        let empty = Children::default();
+        snapshot
+            .tasks
+            .by_parent
+            .get(parent_id.as_lossless())
+            .unwrap_or(&empty)
+            .page(limit, cursor)
+            .map_err(Into::into)
     }
 
     pub async fn page_staged_async(
@@ -50,118 +52,113 @@ impl Service {
         limit: Option<usize>,
         cursor: Option<&ListAnchor>,
     ) -> Result<Listing, Error> {
-        let staged = self.sessions.pipeline.orchestration(parent_id).await?;
-        Ok(staged
-            .as_ref()
-            .as_ref()
-            .ok_or_else(|| Error::SessionNotFound(parent_id.clone()))?
-            .page(limit, cursor))
+        self.page(parent_id, limit, cursor)
     }
 }
 
-impl StagedOrchestrationPage {
-    pub(crate) fn load(
-        snapshot: &Snapshot,
-        parent_id: &session::Id,
-    ) -> Result<Option<Self>, StoreError> {
-        if snapshot
-            .get::<SessionTable>(&key(parent_id.as_lossless()))?
-            .is_none()
-        {
-            return Ok(None);
-        }
-        let prefix = key(parent_id.as_lossless());
-        let mut after = None;
-        let mut children = Vec::new();
-        loop {
-            let page = snapshot.index_range::<TaskTable>(
-                "session_task_parent_state_updated_idx",
-                IndexQuery {
-                    lower: Bound::Unbounded,
-                    upper: Bound::Unbounded,
-                    prefix: Some(&prefix),
-                    order: IndexOrder::Ascending,
-                    after: after.as_ref(),
-                    limit: 128,
-                },
-            )?;
-            if page.is_empty() {
-                break;
+#[derive(Clone, Default)]
+pub(in crate::session) struct TaskIndex {
+    by_id: CowBTreeMap<LosslessString, Arc<Task>>,
+    by_parent: CowBTreeMap<LosslessString, Children>,
+}
+
+#[derive(Clone, Default)]
+struct Children {
+    entries: CowBTreeMap<OrderKey, Arc<Task>>,
+    active: i64,
+    running: i64,
+    waiting: i64,
+}
+
+impl TaskIndex {
+    pub(in crate::session) fn get(&self, id: &LosslessString) -> Option<&Task> {
+        self.by_id.get(id).map(Arc::as_ref)
+    }
+
+    pub(in crate::session) fn remove(&mut self, id: &LosslessString) {
+        if let Some(old) = self.by_id.remove(id) {
+            let parent = old.parent_id.as_lossless();
+            let children = self.by_parent.get_mut(parent).expect("indexed parent");
+            children.entries.remove(&order_key(&old));
+            children.count(&old.state, -1);
+            if children.entries.is_empty() {
+                self.by_parent.remove(parent);
             }
-            after = page.last().map(|entry| entry.cursor.clone());
-            children.extend(page.into_iter().map(|entry| entry.record));
         }
-        let mut entries = children
-            .iter()
-            .map(|row| {
-                let mut task = task_from_row(row)?;
-                let session = snapshot.get::<SessionTable>(&key(&row.session_id))?;
-                let model = session
-                    .as_ref()
-                    .and_then(|session| session.model.as_ref())
-                    .map(|model| model.domain())
-                    .transpose()?;
-                if let Some(model) = model {
-                    task.model = model;
-                }
-                task.pinned_at = session
-                    .and_then(|session| session.time_pinned)
-                    .map(non_negative)
-                    .transpose()?;
-                Ok((order_key(&task), task))
-            })
-            .collect::<Result<Vec<_>, StoreError>>()?;
-        entries.sort_by(|left, right| left.0.cmp(&right.0));
-        let count = |predicate: fn(&State) -> bool| {
-            non_negative(
-                entries
-                    .iter()
-                    .filter(|(_, task)| predicate(&task.state))
-                    .count() as i64,
-            )
-        };
-        let summary = Summary {
-            total: non_negative(entries.len() as i64)?,
-            active: count(|state| !super::view::is_terminal(state))?,
-            running: count(|state| *state == State::Running)?,
-            waiting: count(|state| *state == State::Waiting)?,
-        };
-        Ok(Some(Self { entries, summary }))
     }
 
-    pub(crate) fn load_presented(
-        snapshot: &Snapshot,
-        parent_id: &session::Id,
-    ) -> Result<Option<Self>, StoreError> {
-        let Some(mut staged) = Self::load(snapshot, parent_id)? else {
-            return Ok(None);
-        };
-        for (_, task) in &mut staged.entries {
-            review_fold::present_task(snapshot, task)?;
+    pub(in crate::session) fn put<'a>(
+        &mut self,
+        row: &ycoding_store::session::Task,
+        entry: Option<&Arc<SessionEntry>>,
+        items: impl DoubleEndedIterator<Item = &'a review_fold::Folded> + Clone,
+    ) -> Result<(), StoreError> {
+        let mut task = task_from_row(row)?;
+        if let Some(entry) = entry {
+            if let Some(model) = &entry.info.model {
+                task.model = model.clone();
+            }
+            task.pinned_at = entry.pinned.map(non_negative).transpose()?;
         }
-        Ok(Some(staged))
+        review_fold::present_indexed(items, &mut task);
+        if self.get(&row.session_id) == Some(&task) {
+            return Ok(());
+        }
+        self.remove(&row.session_id);
+        let task = Arc::new(task);
+        self.by_id.insert(row.session_id.clone(), task.clone());
+        if !self.by_parent.contains_key(&row.parent_id) {
+            self.by_parent
+                .insert(row.parent_id.clone(), Children::default());
+        }
+        let children = self
+            .by_parent
+            .get_mut(&row.parent_id)
+            .expect("indexed parent");
+        children.count(&task.state, 1);
+        children.entries.insert(order_key(&task), task);
+        Ok(())
+    }
+}
+
+impl Children {
+    fn count(&mut self, state: &State, delta: i64) {
+        self.active += i64::from(!super::view::is_terminal(state)) * delta;
+        self.running += i64::from(*state == State::Running) * delta;
+        self.waiting += i64::from(*state == State::Waiting) * delta;
     }
 
-    fn page(&self, limit: Option<usize>, cursor: Option<&ListAnchor>) -> Listing {
+    fn page(
+        &self,
+        limit: Option<usize>,
+        cursor: Option<&ListAnchor>,
+    ) -> Result<Listing, StoreError> {
         let limit = limit.unwrap_or(PAGE_SIZE).min(PAGE_SIZE);
         let backward = cursor.is_some_and(|anchor| anchor.direction == Direction::Previous);
         let anchor = cursor.map(anchor_key);
-        let (start, end, has_more) = if backward {
-            let end = self.entries.partition_point(|(key, _)| {
-                key < anchor.as_ref().expect("previous needs a cursor")
-            });
-            (end.saturating_sub(limit), end, end > limit)
-        } else {
-            let start = anchor.as_ref().map_or(0, |anchor| {
-                self.entries.partition_point(|(key, _)| key <= anchor)
-            });
-            let remaining = self.entries.len() - start;
-            (start, start + limit.min(remaining), remaining > limit)
+        let mut window = Vec::with_capacity(limit);
+        let mut collect = |task: &Arc<Task>| {
+            if window.len() == limit {
+                return true;
+            }
+            window.push(task.as_ref().clone());
+            false
         };
-        let window = self.entries[start..end]
-            .iter()
-            .map(|(_, task)| task.clone())
-            .collect::<Vec<_>>();
+        let has_more = if backward {
+            let end = anchor.expect("backward cursor");
+            let more = self
+                .entries
+                .range(..end)
+                .rev()
+                .any(|(_, task)| collect(task));
+            window.reverse();
+            more
+        } else {
+            let lower = anchor.map_or(Bound::Unbounded, Bound::Excluded);
+            self.entries
+                .range((lower, Bound::Unbounded))
+                .any(|(_, task)| collect(task))
+        };
         let previous = window
             .first()
             .filter(|_| if backward { has_more } else { cursor.is_some() })
@@ -170,12 +167,17 @@ impl StagedOrchestrationPage {
             .last()
             .filter(|_| if backward { cursor.is_some() } else { has_more })
             .map(|task| anchor_of(task, Direction::Next));
-        Listing {
+        Ok(Listing {
             data: window,
-            summary: self.summary.clone(),
+            summary: Summary {
+                total: non_negative(self.entries.len() as i64)?,
+                active: non_negative(self.active)?,
+                running: non_negative(self.running)?,
+                waiting: non_negative(self.waiting)?,
+            },
             previous,
             next,
-        }
+        })
     }
 }
 
