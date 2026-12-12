@@ -1,4 +1,6 @@
-import { For, Show, type JSX } from "solid-js"
+import { For, Show, createMemo, type JSX } from "solid-js"
+import { catalogKey } from "../catalog"
+import { effortLabel, footerModelName, modelSpeeds } from "./composer-logic"
 import { useRemote } from "../context"
 import { footerIdentity, footerStatus, type FooterItem } from "./status-footer-model"
 import { teamActivityLabel } from "./team-model"
@@ -48,12 +50,23 @@ export function StatusFooterTail(props: StatusFooterActions & { readonly context
 /** The status footer for routes where no Session composer hosts it (landing, management pages, Office). */
 export function StatusFooter(props: StatusFooterActions & { readonly session: boolean }): JSX.Element {
   const remote = useRemote()
+  const model = () => remote.state().selectedSessionInfo?.model ?? remote.state().view?.model
+  const speeds = createMemo(() => {
+    const sessionID = remote.state().activeSessionID
+    if (!sessionID || !props.session) return undefined
+    return modelSpeeds(remote.state().catalogs[catalogKey({ sessionID })]?.models ?? [], model())
+  })
+  const modelLabel = () => {
+    const selected = model()
+    if (!selected) return remote.state().selectedSessionInfo?.modelLabel
+    return [footerModelName(selected, speeds()?.base), selected.profile, selected.variant && effortLabel(selected.variant).toLowerCase()].filter(Boolean).join(" ")
+  }
   const identity = () => props.session ? footerIdentity(remote.state().view, {
     agent: remote.state().view?.agent ?? remote.state().selectedSessionInfo?.agent,
-    model: remote.state().selectedSessionInfo?.modelLabel,
+    model: modelLabel(),
   }) : []
   return <footer class="status-footer status-footer--standalone" aria-label="Session status">
-    <For each={identity()}>{(item) => <Show when={item.key === "model"} fallback={<Item item={item} />}><span class="status-footer__item" data-key="model" data-tone="label"><span class="status-footer__bolt" aria-hidden="true">ϟ</span> {item.text}</span></Show>}</For>
+    <For each={identity()}>{(item) => <Show when={item.key === "model"} fallback={<Item item={item} />}><span class="status-footer__item" data-key="model" data-tone="label"><span class="status-footer__bolt" data-tier={speeds()?.active ?? "standard"} aria-hidden="true">ϟ</span> {item.text}</span></Show>}</For>
     <StatusFooterTail context onUsage={props.onUsage} onTeam={props.session ? props.onTeam : undefined} teamExpanded={props.teamExpanded} />
   </footer>
 }

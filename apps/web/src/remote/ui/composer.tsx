@@ -13,7 +13,7 @@ import { contextWindowDisplay, generationSpeedDisplay } from "../projection"
 import { processingGlowActive } from "./status-footer-model"
 import { nextMessagePrediction, acceptNextMessagePrediction } from "../view-model"
 import type { ModelRefView } from "../projection"
-import { applyMention, autocompleteBound, effortLabel, modelSelection, modelSelectionKey, modelSpeeds, needsCatalogRead, optionsForTrigger, promptGenerateModes, queuedDraftDelivery, queuedPromptIndicator, reconcileMentions, sameModel, submission, suggestionTrigger, tokenKey, triggerAt, type MentionPart, type PromptGenerateMode } from "./composer-logic"
+import { applyMention, autocompleteBound, effortLabel, footerModelName, modelSelection, modelSelectionKey, modelSpeeds, needsCatalogRead, optionsForTrigger, promptGenerateModes, queuedDraftDelivery, queuedPromptIndicator, reconcileMentions, sameModel, submission, suggestionTrigger, tokenKey, triggerAt, type MentionPart, type PromptGenerateMode } from "./composer-logic"
 import { ComposerPicker } from "./composer-picker"
 import { attachmentCapacitySummary, attachmentIsImage, attachmentLimit, encodeAttachment, type ComposerAttachment } from "./composer-attachment"
 import { ModelControl } from "./model-control"
@@ -256,7 +256,9 @@ export function MiniComposer(props: {
   const modelPending = () => !modelChoice().blocked && current() !== undefined && selectedModel() !== undefined && model() !== undefined &&
     (forcedModelSwitches()[modelKey() ?? ""] !== undefined || !sameModel(selectedModel(), currentModel()))
   const diagnosticsModel = () => modelPending() ? selectedModel() : current()?.model ?? selectedModel()
-  const mobileLabel = () => `${primaryAgents().find((item) => item.id === selectedAgent())?.name ?? selectedAgent() ?? "Default agent"} · ${modelSpeeds(catalog()?.models ?? [], selectedModel())?.base.name ?? selectedModel()?.id ?? "Model"}${selectedModel()?.variant ? ` · ${effortLabel(selectedModel()!.variant!)}` : ""}${selectedModel()?.profile ? ` · profile ${selectedModel()?.profile}` : ""}`
+  const speeds = createMemo(() => modelSpeeds(catalog()?.models ?? [], selectedModel()))
+  const modelName = () => footerModelName(selectedModel(), speeds()?.base)
+  const mobileLabel = () => `${primaryAgents().find((item) => item.id === selectedAgent())?.name ?? selectedAgent() ?? "Default agent"} · ${modelName()}${selectedModel()?.variant ? ` · ${effortLabel(selectedModel()!.variant!)}` : ""}${selectedModel()?.profile ? ` · profile ${selectedModel()?.profile}` : ""}`
   const contextLabel = () => {
     const value = contextWindow()
     return value ? `${value.usedPercent}% used · ${value.leftPercent}% left` : ""
@@ -266,8 +268,8 @@ export function MiniComposer(props: {
     return value ? `Context window: ${[contextLabel(), value.tokens, value.provenance].filter(Boolean).join(", ")}` : ""
   }
   const agentName = () => primaryAgents().find((item) => item.id === selectedAgent())?.name ?? selectedAgent() ?? "Default agent"
-  const modelText = () => `${modelSpeeds(catalog()?.models ?? [], selectedModel())?.base.name ?? selectedModel()?.id ?? "Model"}${selectedModel()?.variant ? ` ${effortLabel(selectedModel()!.variant!).toLowerCase()}` : ""}`
-  const speedTier = () => modelSpeeds(catalog()?.models ?? [], selectedModel())?.active ?? "standard"
+  const modelText = () => `${modelName()}${selectedModel()?.variant ? ` ${effortLabel(selectedModel()!.variant!).toLowerCase()}` : ""}`
+  const speedTier = () => speeds()?.active ?? "standard"
   const glowWanted = () => props.glow === true && !collapsed() && processingGlowActive(activeView())
   const [glow, setGlow] = createSignal<"on" | "leaving">()
   createEffect(() => {
@@ -306,7 +308,8 @@ export function MiniComposer(props: {
     const viewport = window.visualViewport
     const region = inputWrap.closest<HTMLElement>(".workspace__scroll") ?? inputWrap.closest(".workspace__main")?.querySelector<HTMLElement>(":scope > .workspace__scroll")
     const top = Math.max(viewport?.offsetTop ?? 0, region?.getBoundingClientRect().top ?? 0)
-    setBound(autocompleteBound(inputWrap.getBoundingClientRect().top - top, viewport?.height ?? window.innerHeight, window.matchMedia("(max-width: 767px)").matches))
+    const card = inputWrap.closest(".composer__body") ?? inputWrap
+    setBound(autocompleteBound(card.getBoundingClientRect().top - top, viewport?.height ?? window.innerHeight, window.matchMedia("(max-width: 767px)").matches))
   }
   const pacedBound = createThrottler(measureBound, { wait: 50 })
   createEffect(() => {
@@ -333,11 +336,15 @@ export function MiniComposer(props: {
   createEffect(() => {
     if (!suggesting()) return
     measureBound()
+    const card = inputWrap?.closest(".composer__body")
+    const resize = new ResizeObserver(measureBound)
+    if (card) resize.observe(card)
     const viewport = window.visualViewport
     viewport?.addEventListener("resize", pacedBound.maybeExecute)
     viewport?.addEventListener("scroll", pacedBound.maybeExecute)
     window.addEventListener("resize", pacedBound.maybeExecute)
     onCleanup(() => {
+      resize.disconnect()
       viewport?.removeEventListener("resize", pacedBound.maybeExecute)
       viewport?.removeEventListener("scroll", pacedBound.maybeExecute)
       window.removeEventListener("resize", pacedBound.maybeExecute)
@@ -611,7 +618,7 @@ export function MiniComposer(props: {
     if (options().length && (event.key === "ArrowDown" || event.key === "ArrowUp")) {
       event.preventDefault()
       setActive((active() + (event.key === "ArrowDown" ? 1 : -1) + options().length) % options().length)
-      queueMicrotask(() => document.getElementById(`composer-option-${active()}`)?.scrollIntoView({ block: "nearest" }))
+      queueMicrotask(() => autocomplete?.querySelector('[aria-selected="true"]')?.scrollIntoView({ block: "nearest" }))
       return
     }
     if (options().length && (event.key === "Enter" || event.key === "Tab")) {

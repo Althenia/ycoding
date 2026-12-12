@@ -1,43 +1,13 @@
 import { For, Show, createSignal, onCleanup, onMount, type JSX } from "solid-js"
-import { formatPartDuration } from "../projection"
-import { relativeStamp, type RiverSegment, type Swimlanes, type TimelineLane, type TimelineNode } from "./timeline-model"
+import type { PromptUnit } from "./prompt-units"
+import { relativeStamp, type Swimlanes, type TimelineLane, type TimelineNode } from "./timeline-model"
 import "./timeline.css"
 
-const riverWord: Readonly<Record<RiverSegment["state"], string>> = { done: "Done", running: "Running", waiting: "Waiting on you", failed: "Failed", interrupted: "Interrupted" }
-const laneWord: Readonly<Record<TimelineNode["state"], string>> = { done: "Done", running: "Running", waiting: "Waiting on you", failed: "Failed" }
+const laneWord: Readonly<Record<TimelineNode["state"], string>> = { interrupted: "Interrupted", done: "Done", running: "Running", waiting: "Waiting on you", failed: "Failed" }
 const ROW = 64
 const COLUMN = 28
 const ORIGIN = 18
 const x = (column: number) => ORIGIN + column * COLUMN
-
-/**
- * The Timeline's ribbon: one continuous river of every resident unit, proportional to reported
- * durations, led by a control that pages older history. Arrow keys move the selection.
- */
-export function River(props: { readonly segments: readonly RiverSegment[]; readonly current?: number; readonly running: boolean; readonly onJump: (index: number) => void; readonly onOlder?: () => void; readonly olderLoading?: boolean; readonly olderHistory: boolean }): JSX.Element {
-  let track: HTMLOListElement | undefined
-  const move = (event: KeyboardEvent) => {
-    const step = event.key === "ArrowRight" ? 1 : event.key === "ArrowLeft" ? -1 : 0
-    if (step === 0 || props.current === undefined) return
-    const next = Math.max(0, Math.min(props.segments.length - 1, props.current + step))
-    event.preventDefault()
-    props.onJump(next)
-    queueMicrotask(() => track?.querySelectorAll<HTMLButtonElement>(".river__segment")[next]?.focus())
-  }
-  return <nav class="river" aria-label="Timeline">
-    <Show when={props.olderHistory}><button type="button" class="river__older" disabled={props.olderLoading} aria-label="Load older history" onClick={() => props.onOlder?.()}>{props.olderLoading ? "Loading…" : "Earlier"}</button></Show>
-    <ol ref={track} class="river__track" onKeyDown={move}>
-      <For each={props.segments}>{(segment) => <li class="river__item" style={{ "flex-grow": String(segment.weight) }}>
-        <button type="button" class="river__segment" data-state={segment.state} data-capped={segment.capped ? "" : undefined} aria-current={props.current === segment.index ? "step" : undefined} tabindex={props.current === undefined || props.current === segment.index ? 0 : -1}
-          aria-label={`${segment.label} · ${riverWord[segment.state]}`} onClick={() => props.onJump(segment.index)}>
-          <span class="river__fill" aria-hidden="true" />
-          <span class="river__tip" role="tooltip"><strong class="river__title">{segment.label}</strong><span>{[riverWord[segment.state], segment.duration === undefined ? undefined : formatPartDuration(segment.duration), segment.steps > 0 ? `${segment.steps} ${segment.steps === 1 ? "step" : "steps"}` : undefined].filter((part) => part !== undefined).join(" · ")}</span></span>
-        </button>
-      </li>}</For>
-    </ol>
-    <Show when={props.running}><span class="river__now" aria-hidden="true" /></Show>
-  </nav>
-}
 
 function lanePath(lane: TimelineLane, last: number, open: boolean, y: (row: number) => number): string {
   const lx = x(lane.column)
@@ -57,24 +27,24 @@ function NodeMark(props: { readonly node: TimelineNode; readonly cy: number }): 
     <Show when={props.node.kind === "gate"}><path class="swimlanes__gate" d={`M ${cx()} ${cy() - 8} L ${cx() + 8} ${cy()} L ${cx()} ${cy() + 8} L ${cx() - 8} ${cy()} Z`} /></Show>
     <Show when={props.node.kind === "artifact"}><rect class="swimlanes__artifact" x={cx() - 5} y={cy() - 5} width="10" height="10" rx="2" /></Show>
     <Show when={props.node.kind === "tool" || props.node.kind === "merge"}><circle class="swimlanes__ring" cx={cx()} cy={cy()} r="6" /></Show>
-    <Show when={props.node.kind === "reply" || props.node.kind === "fork"}><circle class="swimlanes__dot" cx={cx()} cy={cy()} r={props.node.kind === "fork" ? 5 : 4} /></Show>
+    <Show when={props.node.kind === "prompt" || props.node.kind === "reply" || props.node.kind === "fork"}><circle class="swimlanes__dot" cx={cx()} cy={cy()} r={props.node.kind === "reply" ? 4 : 5} /></Show>
   </g>
 }
 
 /**
- * The selected unit as a git-graph chronology: a relative time gutter, the root agent's thread,
+ * All resident units as a git-graph chronology: a relative time gutter, the root agent's thread,
  * subagent lanes that fork off and merge back, and one compact card per event hung off its node.
  * A pending gate's row opens into its decision card, so the graph measures each row's top.
  */
-export function SwimlaneGraph(props: { readonly lanes: Swimlanes; readonly onOpen: (node: TimelineNode) => void; readonly renderGate: (key: string) => JSX.Element }): JSX.Element {
+export function SwimlaneGraph(props: { readonly lanes: Swimlanes; readonly onOpen: (node: TimelineNode) => void; readonly renderGate: (key: string) => JSX.Element; readonly renderAttachments: (attachments: PromptUnit["attachments"]) => JSX.Element }): JSX.Element {
   let list: HTMLOListElement | undefined
   const [tops, setTops] = createSignal<readonly number[]>([])
   onMount(() => {
     const measure = () => {
       if (!list) return
-      const origin = list.getBoundingClientRect().top
-      const next = [...list.children].map((row) => row.getBoundingClientRect().top - origin)
-      const all = [...next, list.getBoundingClientRect().height]
+      const origin = list.offsetTop
+      const next = [...list.children].map(row => (row as HTMLElement).offsetTop - origin)
+      const all = [...next, list.offsetHeight]
       setTops((previous) => previous.length === all.length && previous.every((value, index) => Math.abs(value - all[index]!) < 0.5) ? previous : all)
     }
     const resize = new ResizeObserver(measure)
@@ -91,8 +61,8 @@ export function SwimlaneGraph(props: { readonly lanes: Swimlanes; readonly onOpe
   const width = () => ORIGIN * 2 + (columns() - 1) * COLUMN + 16
   const height = () => tops()[props.lanes.nodes.length] ?? props.lanes.nodes.length * ROW
   const openLane = (lane: TimelineLane) => !lane.merged && (lane.column === 0 ? props.lanes.running : lane.state === "running" || lane.state === "waiting")
-  return <section class="swimlanes" aria-label="Events of the selected unit" style={{ "--graph-width": `${width()}px`, "--row": `${ROW}px` }}>
-    <svg class="swimlanes__graph" width={width()} height={height() + ROW / 2} aria-hidden="true">
+  return <section class="swimlanes" aria-label="Timeline" style={{ "--graph-width": `${width()}px`, "--row": `${ROW}px` }}>
+    <svg class="swimlanes__graph" width={width()} height={height()} aria-hidden="true">
       <For each={props.lanes.lanes}>{(lane) => <g class="swimlanes__lane" data-lane={lane.column === 0 ? "root" : "child"} data-state={lane.state}>
         <path class="swimlanes__glow" d={lanePath(lane, last(), openLane(lane), y)} />
         <path class="swimlanes__thread" d={lanePath(lane, last(), openLane(lane), y)} />
@@ -111,9 +81,10 @@ export function SwimlaneGraph(props: { readonly lanes: Swimlanes; readonly onOpe
           <button type="button" class="swimlanes__card" data-kind={node.kind} data-state={node.state} data-sheet-id={`event:${node.id}`} onClick={() => props.onOpen(node)}>
             <span class="swimlanes__title">{node.label}</span>
             <Show when={node.summary}>{(summary) => <span class="swimlanes__summary">{summary()}</span>}</Show>
-            <span class="sheet-status" data-status={node.state === "waiting" ? "waiting" : node.state === "done" ? "done" : node.state}><span class="sheet-status__dot" aria-hidden="true" /><span>{laneWord[node.state]}</span></span>
+            <span class="sheet-status" data-status={node.state}><span class="sheet-status__dot" aria-hidden="true" /><span>{laneWord[node.state]}</span></span>
           </button>
-        }>{(key) => <div class="swimlanes__decision" data-sheet-id={`event:${node.id}`}>{props.renderGate(key())}</div>}</Show>
+        }>{(key) => <div class="swimlanes__decision" tabIndex={-1} data-sheet-id={`event:${node.id}`}>{props.renderGate(key())}</div>}</Show>
+        <Show when={node.attachments}>{(attachments) => <div class="swimlanes__attachments">{props.renderAttachments(attachments())}</div>}</Show>
       </li>}</For>
     </ol>
   </section>

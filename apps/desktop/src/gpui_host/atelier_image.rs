@@ -76,7 +76,176 @@ fn decoded(cx: &mut App, digest: &str, mime: &str, bytes: &[u8]) -> Option<Arc<g
     })
 }
 
+pub(super) struct Thumbnail {
+    marker: String,
+    bytes: Option<Arc<[u8]>>,
+    source: gpui::ImageSource,
+    label: String,
+}
+
+fn local_image(value: &str, directory: &str) -> Option<PathBuf> {
+    let raw = value.trim_matches(['\'', '"']);
+    let path = if raw.starts_with("file://") {
+        url::Url::parse(raw).ok()?.to_file_path().ok()?
+    } else if let Some(rest) = raw.strip_prefix("~/") {
+        std::env::home_dir()?.join(rest)
+    } else {
+        if raw.contains("://") {
+            return None;
+        }
+        PathBuf::from(directory).join(raw.replace("\\ ", " "))
+    };
+    let extension = path.extension()?.to_str()?.to_ascii_lowercase();
+    (path.is_absolute() && matches!(extension.as_str(), "png" | "jpg" | "jpeg" | "webp" | "gif"))
+        .then_some(path)
+}
+
 impl Desktop {
+    pub(super) fn sync_thumbnails(&mut self, cx: &mut App) {
+        let mut old = std::mem::take(&mut self.thumbnails);
+        for image in self.draft.images() {
+            let thumbnail = old
+                .iter()
+                .position(|entry| {
+                    entry.marker == image.marker
+                        && entry
+                            .bytes
+                            .as_ref()
+                            .is_some_and(|b| Arc::ptr_eq(b, &image.png))
+                })
+                .map(|index| old.swap_remove(index))
+                .unwrap_or_else(|| Thumbnail {
+                    marker: image.marker.clone(),
+                    bytes: Some(image.png.clone()),
+                    label: image.marker.clone(),
+                    source: Arc::new(gpui::Image::from_bytes(
+                        ImageFormat::Png,
+                        image.png.to_vec(),
+                    ))
+                    .into(),
+                });
+            self.thumbnails.push(thumbnail);
+        }
+        let text = self.draft.text();
+        let directory = self.mention_directory().to_owned();
+        let picked = self.draft.picks().iter().filter_map(|pick| match pick {
+            slash::MentionPick::File { display, uri } => Some((display.as_str(), uri.as_str())),
+            _ => None,
+        });
+        let compact = self
+            .draft
+            .pastes()
+            .iter()
+            .filter(|paste| !paste.text.contains('\n'))
+            .map(|paste| (paste.label.as_str(), paste.text.trim()));
+        let paths = text
+            .lines()
+            .map(str::trim)
+            .flat_map(|line| {
+                let words = line.split_whitespace();
+                let whole = line.starts_with(['/', '\'', '"', '~'])
+                    && !words.clone().skip(1).any(|word| {
+                        word.starts_with(['/', '~', '\'', '"']) || word.starts_with("file://")
+                    })
+                    && local_image(line, &directory).is_some();
+                whole.then_some(line).into_iter().chain(
+                    words
+                        .filter(move |word| !whole && !word.starts_with('@') && word.contains('.')),
+                )
+            })
+            .map(|word| (word, word));
+        for (marker, file) in picked.chain(compact).chain(paths) {
+            if self.thumbnails.len() >= 20 {
+                break;
+            }
+            if self.thumbnails.iter().any(|image| image.marker == marker) {
+                continue;
+            }
+            let Some(path) = local_image(file, &directory) else {
+                continue;
+            };
+            let label = path
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned();
+            let source = gpui::ImageSource::from(path);
+            old.retain(|entry| entry.marker != marker || entry.bytes.is_some());
+            self.thumbnails.push(Thumbnail {
+                marker: marker.into(),
+                bytes: None,
+                source,
+                label,
+            });
+        }
+        for entry in old {
+            entry.source.remove_asset(cx);
+        }
+    }
+
+    pub(super) fn image_tray(
+        &self,
+        palette: presentation::ShellPalette,
+    ) -> impl IntoElement + use<> {
+        div()
+            .id("draft-images")
+            .flex()
+            .gap_2()
+            .w_full()
+            .overflow_x_scroll()
+            .children(self.thumbnails.iter().enumerate().map(|(index, image)| {
+                let label = view::safe_text(&image.label);
+                div()
+                    .relative()
+                    .flex_none()
+                    .size(px(56.))
+                    .scene_probe(&format!("draft-image-{index}"))
+                    .rounded(px(6.))
+                    .bg(rgb(palette.recess))
+                    .child(
+                        div()
+                            .id(format!("preview-{index}"))
+                            .size_full()
+                            .role(Role::Image)
+                            .aria_label(label.clone())
+                            .child(
+                                img(image.source.clone())
+                                    .rounded(px(6.))
+                                    .size_full()
+                                    .object_fit(ObjectFit::Cover)
+                                    .with_fallback(|| {
+                                        div()
+                                            .size_full()
+                                            .text_size(px(11.))
+                                            .child("No preview")
+                                            .into_any_element()
+                                    }),
+                            ),
+                    )
+                    .child(
+                        self.button(
+                            format!("remove-image-{index}"),
+                            "×",
+                            None,
+                            Action::RemoveImage(image.marker.clone()),
+                        )
+                        .aria_label(format!("Remove {label}"))
+                        .absolute()
+                        .top_0()
+                        .right_0()
+                        .size(px(20.))
+                        .p_0()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded_full()
+                        .bg(rgb(palette.sheet))
+                        .text_color(rgb(palette.ink))
+                        .hover(move |el| el.bg(rgb(palette.hover))),
+                    )
+            }))
+    }
+
     pub(super) fn atelier_image(
         &mut self,
         state: &State,
@@ -238,6 +407,28 @@ mod tests {
             value: Vec::new(),
         });
         state
+    }
+
+    #[test]
+    fn local_image_paths_accept_finder_urls_and_ignore_network_and_text_files() {
+        for path in [
+            "file:///tmp/pasted%20shot.PNG",
+            "'/tmp/pasted shot.PNG'",
+            "pasted shot.PNG",
+            r"/tmp/pasted\ shot.PNG",
+        ] {
+            assert_eq!(
+                local_image(path, "/tmp").unwrap(),
+                PathBuf::from("/tmp/pasted shot.PNG")
+            );
+        }
+        for value in [
+            "https://example.org/shot.png",
+            "file://example.org/shot.png",
+            "path.md",
+        ] {
+            assert!(local_image(value, "/tmp").is_none());
+        }
     }
 
     #[test]

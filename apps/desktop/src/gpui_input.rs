@@ -174,11 +174,12 @@ extern "C" fn command(_: &AnyObject, _: Sel, editor: *mut AnyObject, selector: S
         unsafe { msg_send![current, modifierFlags] }
     };
     let handler = HANDLERS.with(|handlers| handlers.borrow().get(&(editor as usize)).cloned());
+    let plain_escape = key == InputCommand::Escape && flags & (0xf << 17) == 0;
     Bool::new(handler.is_some_and(|handler| {
         handler(InputEvent::Command {
             command: key,
             shift: flags & (1 << 17) != 0,
-        })
+        }) || plain_escape
     }))
 }
 
@@ -190,6 +191,8 @@ extern "C" fn readable_types(editor: &AnyObject, _: Sel) -> *mut AnyObject {
         let tiff = native_string("public.tiff");
         let images: *mut AnyObject = msg_send![class!(NSArray), arrayWithObject: &*png];
         let images: *mut AnyObject = msg_send![images, arrayByAddingObject: &*tiff];
+        let file = native_string("public.file-url");
+        let images: *mut AnyObject = msg_send![images, arrayByAddingObject: &*file];
         msg_send![images, arrayByAddingObjectsFromArray: types]
     }
 }
@@ -210,7 +213,7 @@ extern "C" fn read_selection(
             "public.png" | "public.tiff" => {
                 unsafe { pasteboard_image_from(board) }.map(InputEvent::ImagePasted)
             }
-            "public.utf8-plain-text" | "NSStringPboardType" => {
+            "public.utf8-plain-text" | "NSStringPboardType" | "public.file-url" => {
                 let value: *mut AnyObject = unsafe { msg_send![board, stringForType: kind] };
                 (!value.is_null()).then(|| InputEvent::TextPasted(string(value)))
             }

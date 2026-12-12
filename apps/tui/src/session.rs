@@ -3640,6 +3640,14 @@ impl App {
             || crate::navigate::engaged(self)
             || crate::skills::engaged(self);
         if !dialog && self.id.is_some() && self.sheets.view != crate::sheet::View::Focus {
+            if self.slash.is_some()
+                || self.completion.is_some()
+                || crate::composer::visible(self).is_some()
+                || view::collapsed_decision_at(self, size, row)
+                || view::attachment_tray_hit(self, size, row, col).is_some()
+            {
+                return PointerTarget::None;
+            }
             self.sheets.composing = view::composer_area(self, size)
                 .and_then(|area| area.hit(row, col))
                 .is_some();
@@ -7340,6 +7348,17 @@ impl App {
             }
             return None;
         }
+        if crate::composer::visible(self).is_some() {
+            return crate::composer::key(self, key)
+                .map(|next| self.compose(next))
+                .or_else(|| {
+                    matches!(
+                        key,
+                        Key::Char(_) | Key::Paste(_) | Key::Enter | Key::Backspace | Key::Delete
+                    )
+                    .then_some(Action::None)
+                });
+        }
         if self.sheets.composing {
             if has("board_back") && !self.clipboard_pending {
                 self.sheets.composing = false;
@@ -7497,7 +7516,6 @@ impl App {
             self.collapsed_decision = None;
         }
         if self.collapsed_decision.is_some()
-            || self.sheets.view != crate::sheet::View::Focus
             || !self.online
             || !matches!(self.modal, Modal::None)
             || self.pointer.is_some()
@@ -7518,7 +7536,12 @@ impl App {
         {
             return;
         }
-        if let Some(request) = self.dockable().first().map(|request| (*request).clone()) {
+        if let Some(request) = self
+            .dockable()
+            .into_iter()
+            .find(|request| self.sheets.view == crate::sheet::View::Focus || request.is_review())
+            .cloned()
+        {
             self.leader = None;
             self.open_decision(request);
         }

@@ -226,6 +226,11 @@ impl DraftEditor {
     }
 
     #[cfg(target_os = "macos")]
+    pub(crate) fn images(&self) -> &[crate::ui::DraftImage] {
+        &self.images
+    }
+
+    #[cfg(target_os = "macos")]
     pub(crate) fn has_images(&self) -> bool {
         !self.images.is_empty()
     }

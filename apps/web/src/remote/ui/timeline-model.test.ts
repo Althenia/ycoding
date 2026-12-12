@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test"
 import type { AssistantPart, RemoteMessageView } from "../projection"
 import { promptUnits } from "./prompt-units"
-import { relativeStamp, riverSegments, swimlanes, timelineLive } from "./timeline-model"
+import { relativeStamp, swimlanes, timelineLive, timelineScrollTarget } from "./timeline-model"
 
 const t0 = 1_000_000
 const tool = (callID: string, name: string, status: "completed" | "running" | "failed", started: number, extra: Partial<Extract<AssistantPart, { kind: "tool" }>> = {}): AssistantPart =>
@@ -21,8 +21,6 @@ const messages: readonly RemoteMessageView[] = [
   { kind: "shell", id: "sh1", shellID: "sh1", command: "cargo test", status: "exited", exit: 0, created: t0 + 90_000 },
 ]
 
-const unit = () => promptUnits(messages, "running")[0]!
-
 describe("Timeline swimlanes", () => {
   test("tool actions are distinct without exposing command arguments, paths or unreported timings", () => {
     const events: readonly RemoteMessageView[] = [messages[0]!, { kind: "assistant", id: "work", created: t0, parts: [
@@ -30,8 +28,8 @@ describe("Timeline swimlanes", () => {
       tool("b", "shell", "running", t0 + 6000, { input: { command: "PRIVATE=abcd custom" } }),
       tool("c", "edit", "failed", t0 + 7000, { input: { path: "PRIVATE" }, error: "PRIVATE" }),
     ] }, { kind: "shell", id: "d", shellID: "d", created: t0 + 13000, command: "git status PRIVATE", status: "exited", exit: 1 }]
-    const result = swimlanes({ unit: promptUnits(events, "idle")[0]!, messages: events, tasks: [], changes: [], gates: [] })
-    expect(result.nodes.map((node) => [node.label, node.summary, node.state])).toEqual([
+    const result = swimlanes({ units: promptUnits(events, "idle"), messages: events, tasks: [], changes: [], gates: [] })
+    expect(result.nodes.filter(node => node.kind === "tool").map((node) => [node.label, node.summary, node.state])).toEqual([
       ["Run tests", "Tool 1 · Shell · 2s", "done"],
       ["Run command", "Tool 2 · Shell", "running"],
       ["Edit file", "Tool 3 · 5s", "failed"],
@@ -48,8 +46,8 @@ describe("Timeline swimlanes", () => {
       tool("e", "edit", "completed", t0, { structured: { exit: 1, timeout: true } }),
       tool("f", "shell", "completed", t0, { structured: { exit: "PRIVATE", memoryLimit: "false", timeout: false } }),
     ] }]
-    const result = swimlanes({ unit: promptUnits(events, "idle")[0]!, messages: events, tasks: [], changes: [], gates: [] })
-    expect(result.nodes.map((node) => [node.summary, node.state])).toEqual([
+    const result = swimlanes({ units: promptUnits(events, "idle"), messages: events, tasks: [], changes: [], gates: [] })
+    expect(result.nodes.filter(node => node.kind === "tool").map((node) => [node.summary, node.state])).toEqual([
       ["Tool 1 · Shell · 5s · exit 0", "done"],
       ["Tool 2 · Shell · 5s · exit 2", "failed"],
       ["Tool 3 · Shell · 5s · timed out", "failed"],
@@ -60,7 +58,7 @@ describe("Timeline swimlanes", () => {
   })
 
   const lanes = () => swimlanes({
-    unit: unit(),
+    units: promptUnits(messages, "running"),
     messages,
     tasks: [{ sessionID: "ses_a", state: "completed", agent: "researcher" }, { sessionID: "ses_b", state: "running", agent: "researcher" }],
     changes: [{ placementMessageID: "a1", files: [{ path: "src/reconnect.rs", additions: 4, deletions: 1 }] }],
@@ -70,12 +68,12 @@ describe("Timeline swimlanes", () => {
   test("each subagent forks its own lane, a settled one merges back, a running one stays open to the end", () => {
     const result = lanes()
     expect(result.nodes.map((node) => [node.kind, node.column])).toEqual([
-      ["tool", 0], ["fork", 0], ["fork", 0], ["reply", 0], ["artifact", 0], ["merge", 0], ["tool", 0], ["gate", 2],
+      ["prompt", 0], ["tool", 0], ["fork", 0], ["fork", 0], ["reply", 0], ["artifact", 0], ["merge", 0], ["tool", 0], ["gate", 2],
     ])
     const [root, first, second] = result.lanes
-    expect(root).toMatchObject({ id: "root", column: 0, from: 0, to: 7, state: "running" })
-    expect(first).toMatchObject({ id: "ses_a", column: 1, from: 1, to: 5, merged: true, state: "done" })
-    expect(second).toMatchObject({ id: "ses_b", column: 2, from: 2, to: 7, merged: false, state: "running" })
+    expect(root).toMatchObject({ id: "root", column: 0, from: 0, to: 8, state: "running" })
+    expect(first).toMatchObject({ id: "fork:sa", column: 1, from: 2, to: 6, merged: true, state: "done" })
+    expect(second).toMatchObject({ id: "fork:sb", column: 2, from: 3, to: 8, merged: false, state: "running" })
     expect(result.running).toBe(true)
   })
 
@@ -95,41 +93,24 @@ describe("Timeline swimlanes", () => {
       messages[0]!,
       { kind: "assistant", id: "a2", created: t0 + 1_000, parts: [subagent("x", "ses_x", "completed", t0 + 2_000, t0 + 3_000), subagent("y", "ses_y", "completed", t0 + 5_000, t0 + 6_000)] },
     ]
-    const result = swimlanes({ unit: promptUnits(sequential, "idle")[0]!, messages: sequential, tasks: [], changes: [], gates: [] })
-    expect(result.lanes.slice(1).map((lane) => [lane.id, lane.column, lane.from, lane.to])).toEqual([["ses_x", 1, 0, 1], ["ses_y", 1, 2, 3]])
+    const result = swimlanes({ units: promptUnits(sequential, "idle"), messages: sequential, tasks: [], changes: [], gates: [] })
+    expect(result.lanes.slice(1).map((lane) => [lane.id, lane.column, lane.from, lane.to])).toEqual([["fork:x", 1, 1, 2], ["fork:y", 1, 3, 4]])
   })
 })
 
-describe("Timeline river", () => {
-  test("segments are proportional to reported durations, equal otherwise, and the newest waits on a pending decision", () => {
-    const units = promptUnits([
-      { kind: "user", id: "p1", text: "One", state: "consumed", created: t0 },
-      { kind: "assistant", id: "r1", parts: [], created: t0 + 1_000, completed: t0 + 60_000 },
-      { kind: "user", id: "p2", text: "Two", state: "consumed", created: t0 + 120_000 },
-      { kind: "assistant", id: "r2", parts: [], created: t0 + 121_000 },
-    ], "running")
-    const segments = riverSegments(units, true, t0 + 150_000)
-    expect(segments.map((segment) => [segment.label, segment.state, segment.weight])).toEqual([["One", "done", 60_000], ["Two", "waiting", 30_000]])
-    const unknown = riverSegments(promptUnits([{ kind: "user", id: "p", text: "Lost", state: "consumed", created: t0 }], "idle"), false, t0)
-    expect(unknown.map((segment) => [segment.weight, segment.duration])).toEqual([[1, undefined]])
-  })
-
-  test("a running or waiting unit's share stops at 1.5 times the median finished unit and is marked capped", () => {
-    const units = promptUnits([
-      { kind: "user", id: "p1", text: "One", state: "consumed", created: t0 },
-      { kind: "assistant", id: "r1", parts: [], created: t0 + 1_000, completed: t0 + 10_000 },
-      { kind: "user", id: "p2", text: "Two", state: "consumed", created: t0 + 20_000 },
-      { kind: "assistant", id: "r2", parts: [], created: t0 + 21_000, completed: t0 + 50_000 },
-      { kind: "user", id: "p3", text: "Three", state: "consumed", created: t0 + 60_000 },
-      { kind: "assistant", id: "r3", parts: [], created: t0 + 61_000, completed: t0 + 61_500 },
-      { kind: "user", id: "p4", text: "Four", state: "consumed", created: t0 + 70_000 },
-      { kind: "assistant", id: "r4", parts: [], created: t0 + 71_000 },
-    ], "running")
-    const segments = riverSegments(units, true, t0 + 900_000)
-    expect(segments.map((segment) => [segment.state, segment.weight, segment.capped])).toEqual([["done", 10_000, false], ["done", 30_000, false], ["done", 1_500, false], ["waiting", 15_000, true]])
-    expect(segments.at(-1)?.duration).toBe(830_000)
-    const short = riverSegments(units, false, t0 + 75_000)
-    expect(short.at(-1)).toMatchObject({ state: "running", weight: 5_000, capped: false })
+describe("continuous Timeline", () => {
+  test("all prompts and events share a thread, including prompts without replies and an earlier child still waiting", () => {
+    const events: readonly RemoteMessageView[] = [...messages,
+      { kind: "user", id: "u2", text: "Next", state: "consumed", created: t0 + 100_000 },
+      { kind: "user", id: "u3", text: "Last", state: "consumed", created: t0 + 110_000 },
+      { kind: "assistant", id: "a3", created: t0 + 111_000, parts: [tool("z", "edit", "running", t0 + 112_000)] },
+    ]
+    const result = swimlanes({ units: promptUnits(events, "running"), messages: events, tasks: [], changes: [], gates: [{ key: "q", kind: "permission", title: "Permission", sessionID: "ses_b" }] })
+    expect(result.nodes.filter(node => node.kind === "prompt").map(node => node.messageID)).toEqual(["u1", "u2", "u3"])
+    expect(result.nodes.slice(-4).map(node => node.kind)).toEqual(["prompt", "prompt", "tool", "gate"])
+    expect(result.nodes.at(-2)).toMatchObject({ unitID: "u3", messageID: "a3", at: 2000, summary: "Tool 1" })
+    expect(result.nodes.at(-1)).toMatchObject({ gateKey: "q", column: 2 })
+    expect(result.lanes[0]).toMatchObject({ from: 0, to: result.nodes.length - 1 })
   })
 
   test("loops run only while visible and something runs or waits", () => {
@@ -138,4 +119,31 @@ describe("Timeline river", () => {
     expect(timelineLive({ visible: true, running: false, waiting: false })).toBe(false)
     expect(timelineLive({ visible: false, running: true, waiting: true })).toBe(false)
   })
+})
+
+test("a long running Timeline keeps row identities stable, even across resumed delegations and streamed text", () => {
+  const history: readonly RemoteMessageView[] = Array.from({ length: 80 }, (_, index) => [
+    { kind: "user", id: `u${index}`, text: `Review ${index}`, state: "consumed", created: t0 + 10 * index },
+    { kind: "assistant", id: `a${index}`, created: t0 + 10 * index + 1, parts: [subagent(`call${index}`, "ses_resumed", "completed", t0 + 10 * index + 2, t0 + 10 * index + 3)] },
+  ] as const).flat()
+  const frame = (text: string) => {
+    const messages: readonly RemoteMessageView[] = [...history, { kind: "assistant", id: "tail", created: t0 + 800, parts: [{ kind: "text", ordinal: 0, text }] }]
+    return swimlanes({ units: promptUnits(messages, "running"), messages, tasks: [], changes: [], gates: [] })
+  }
+  const first = frame("Streaming")
+  const ids = first.nodes.map(row => row.id)
+  expect(new Set(ids).size).toBe(241)
+  expect(new Set(first.lanes.map(lane => lane.id)).size).toBe(81)
+  expect(frame("Streaming more").nodes.map(row => row.id)).toEqual(ids)
+  expect(first.lanes.every(lane => lane.column <= 1)).toBe(true)
+})
+
+test("content resizes leave a Timeline reader alone, and following writes only until the bottom is reached", () => {
+  const reading = { scrollTop: 640, clientHeight: 700, scrollHeight: 4800 }
+  for (const scrollHeight of [4800, 4864, 8064]) {
+    expect(timelineScrollTarget({ ...reading, scrollHeight }, false)).toBeUndefined()
+  }
+  expect(timelineScrollTarget(reading, true)).toBe(4100)
+  expect(timelineScrollTarget({ ...reading, scrollTop: 4100 }, true)).toBeUndefined()
+  expect(timelineScrollTarget({ ...reading, scrollTop: 4100, scrollHeight: 4864 }, true)).toBe(4164)
 })

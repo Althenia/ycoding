@@ -33,3 +33,11 @@ test("a pasted screenshot without a reported type is still sent and previewed as
   expect(attachmentIsImage({ name: "a.pdf", mime: "application/pdf" })).toBe(false)
   expect(attachmentIsImage({ name: "photo", mime: "image/heic" })).toBe(true)
 })
+
+test("a browser clipboard file without an extension or image type still previews its PNG bytes, not a pasted path", async () => {
+  const file = new File([Uint8Array.of(137, 80, 78, 71, 13, 10, 26, 10)], "clipboard", { type: "application/octet-stream" })
+  const image = await encodeAttachment(file)
+  expect(attachmentIsImage(image)).toBe(true)
+  expect(image.uri).toBe("data:image/png;base64,iVBORw0KGgo=")
+  expect(attachmentIsImage(await encodeAttachment(new File(["/tmp/image.png"], "clipboard")))).toBe(false)
+})

@@ -446,16 +446,12 @@ fn focus_and_timeline_replace_the_canvas_controls_with_their_own_surfaces() {
     assert_eq!(timeline.view.as_deref(), Some("Timeline"));
     assert_top_bar(&timeline);
     assert_view_tabs(&timeline);
-    let strip = timeline.rect("atelier-timeline");
     let graph = timeline.rect("atelier-timeline-graph");
+    assert!(graph[2] <= 840.);
+    assert!(!timeline.has("atelier-timeline-units"));
     assert!(
-        top(graph) >= bottom(strip) && graph[2] <= 840.,
-        "the chronology sits under the river"
-    );
-
-    assert!(
-        top(strip) >= bottom(timeline.rect("main-header")) && strip[2] > 0. && strip[3] > 0.,
-        "the resident-prompt strip sits under the toolbar: {strip:?}"
+        top(timeline.rect("atelier-event-prompt:msg_atelier_prompt_1"))
+            < top(timeline.rect("atelier-event-prompt:msg_atelier_prompt_2"))
     );
     for absent in [
         "atelier-board-count",
@@ -511,7 +507,7 @@ fn only_the_active_view_page_and_open_overlays_are_built() {
     }
 
     let timeline = capture("atelier-timeline", (1440, 900));
-    assert!(timeline.has("atelier-timeline"));
+    assert!(timeline.has("atelier-timeline-stack"));
     for absent in ["atelier-minimap", "atelier-desk", "session-switcher"] {
         assert!(
             !timeline.has(absent),
@@ -781,7 +777,7 @@ fn pending_wires_paint_before_every_sheet_so_cards_cover_them() {
 
 #[test]
 fn the_desk_extends_behind_the_floating_composer_to_the_window_bottom() {
-    let gates = capture("atelier-gates", (1280, 840));
+    let gates = capture("atelier-gates", (1280, 775));
     let desk = gates.rect("atelier-desk");
     let composer = gates.rect("composer-dock");
     assert!(
@@ -846,11 +842,15 @@ fn the_timeline_forks_subagent_lanes_off_the_root_thread_and_merges_finished_one
         .collect::<Vec<_>>();
     assert_eq!(
         forks.len(),
-        2,
+        3,
         "one fork per subagent lane: {:?}",
         scene.wires.keys()
     );
-    assert_eq!(merges.len(), 1, "only the finished lane merges back");
+    assert_eq!(
+        merges.len(),
+        2,
+        "the earlier and current finished lanes merge back"
+    );
     let root = forks[0].1[0][0];
     for (name, points) in &forks {
         let (first, last) = (points[0], points[points.len() - 1]);
@@ -985,21 +985,8 @@ fn the_focus_top_bar_keeps_title_tabs_and_controls_apart_from_1000_to_1440() {
                 pair[1].1
             );
         }
-        let (outcome, all) = (
-            scene.rect("atelier-details-outcome"),
-            scene.rect("atelier-details-all"),
-        );
-        assert!(
-            right(outcome) <= left(all) + 0.5,
-            "the details toggle keeps its segments apart at {viewport:?}"
-        );
-        assert!(
-            top(outcome) >= bottom(header)
-                || items
-                    .iter()
-                    .all(|(_, rect)| right(*rect) <= left(outcome) || left(*rect) >= right(all)),
-            "All details never collides with the toolbar at {viewport:?}"
-        );
+        assert!(!scene.has("atelier-details-outcome"));
+        assert!(!scene.has("atelier-details-all"));
     }
 }
 
@@ -1369,7 +1356,12 @@ fn a_refused_backend_shows_one_placed_banner_a_phase_word_and_no_invented_reposi
 
 #[test]
 fn the_slash_popover_floats_above_the_composer_with_described_rows() {
-    for name in ["atelier-slash", "atelier-slash-daylight"] {
+    for name in [
+        "atelier-slash",
+        "atelier-slash-daylight",
+        "atelier-slash-board",
+        "atelier-slash-timeline",
+    ] {
         let scene = capture(name, (1280, 840));
         let menu = scene.rect("composer-completion");
         let dock = scene.rect("composer-dock");
@@ -1476,7 +1468,7 @@ fn board_gates_are_framed_cards_whose_actions_stay_inside() {
 }
 
 #[test]
-fn the_focus_prompt_map_floats_and_reserves_no_column() {
+fn focus_is_one_continuous_chat_without_prompt_pages() {
     for (name, viewport) in [
         ("atelier-focus-details", (1440, 900)),
         ("atelier-focus-details-daylight", (1440, 900)),
@@ -1486,13 +1478,11 @@ fn the_focus_prompt_map_floats_and_reserves_no_column() {
         let scene = capture(name, viewport);
         let page = scene.rect("atelier-focus-page");
         let manuscript = scene.rect("focus-manuscript");
-        let map = scene.rect("focus-folio-map");
+        assert!(!scene.has("focus-folio-map"));
         let chip = scene.rect("focus-tool-chip");
-        assert!(top(scene.rect("focus-prompt-text")) >= top(scene.rect("transcript-scroll")));
-        assert!(
-            left(map) >= right(manuscript) && right(map) <= right(page) + 1.,
-            "{name}: the resting map stays in the gutter: {map:?} {manuscript:?}"
-        );
+        let first = scene.rect("delivery-status-msg_atelier_prompt_1");
+        let second = scene.rect("delivery-status-msg_atelier_prompt_2");
+        assert!(bottom(first) < top(second));
         for selector in ["focus-prompt-text", "focus-reply-text"] {
             let text = scene.rect(selector);
             assert!(
@@ -1510,4 +1500,21 @@ fn the_focus_prompt_map_floats_and_reserves_no_column() {
             "{name}: the manuscript spans the wide page: {manuscript:?} {page:?}"
         );
     }
+}
+
+#[test]
+fn board_keeps_its_sheets_and_delivery_status_while_sending() {
+    let scene = capture("atelier-sending", (1280, 840));
+    assert!(scene.has("atelier-desk"));
+    assert!(!scene.sheets("prompt").is_empty());
+    assert!(scene.has("delivery-status-msg_sending"));
+}
+
+#[test]
+fn an_active_profile_exposes_effort_and_apply_without_reselection() {
+    let scene = capture("atelier-model-daylight", (1000, 600));
+    let track = scene.rect("effort-slider");
+    let thumb = scene.rect("effort-thumb");
+    assert!(left(thumb) > left(track) && right(thumb) < right(track));
+    assert!(bottom(track) <= top(scene.rect("apply-model")));
 }

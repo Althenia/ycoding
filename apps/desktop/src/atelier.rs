@@ -335,9 +335,7 @@ pub struct DiffFile {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Sheet {
-    Prompt {
-        ordinal: Option<usize>,
-    },
+    Prompt,
     Agent,
     Subagent(Box<TeamChild>),
     More(usize),
@@ -377,26 +375,13 @@ pub struct Link {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub enum Tick {
-    Older,
-    Unit {
-        index: usize,
-        status: Status,
-        label: String,
-        continues: bool,
-    },
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Canvas {
     pub index: Option<usize>,
     pub total: usize,
     pub latest: bool,
     pub unit: Option<Unit>,
-    pub ordinal: Option<usize>,
     pub lanes: Vec<(Lane, Vec<Placed>)>,
     pub links: Vec<Link>,
-    pub ticks: Vec<Tick>,
     pub older_history: bool,
 }
 
@@ -416,18 +401,6 @@ pub fn clamp_unit(total: usize, picked: Option<usize>) -> Option<usize> {
         (total, None) => Some(total - 1),
         (total, Some(index)) => Some(index.min(total - 1)),
     }
-}
-
-fn tick_label(unit: &Unit) -> String {
-    let Some(prompt) = unit.prompt.as_deref() else {
-        return "Continued work".into();
-    };
-    let line = prompt.lines().next().unwrap_or_default().trim();
-    let mut label: String = line.chars().take(48).collect();
-    if line.chars().count() > 48 {
-        label.push('…');
-    }
-    label
 }
 
 fn count_patch(patch: &str) -> (u64, u64) {
@@ -557,7 +530,7 @@ pub struct Board {
 
 pub fn board(input: &Input<'_>) -> Board {
     let groups = (0..input.units.len())
-        .map(|position| compose(input, Some(position), Vec::new()))
+        .map(|position| compose(input, Some(position)))
         .collect::<Vec<_>>();
     let sequence = input
         .units
@@ -579,27 +552,10 @@ pub fn board(input: &Input<'_>) -> Board {
 /// Composes the displayed unit into lanes: the prompt, the root agent with its subagents,
 /// the artifacts it produced and the decision the unit waits on.
 pub fn canvas(input: &Input<'_>) -> Canvas {
-    let ticks = input
-        .older_history
-        .then_some(Tick::Older)
-        .into_iter()
-        .chain(
-            input
-                .units
-                .iter()
-                .enumerate()
-                .map(|(position, unit)| Tick::Unit {
-                    index: position,
-                    status: unit.status,
-                    label: tick_label(unit),
-                    continues: position > 0,
-                }),
-        )
-        .collect::<Vec<_>>();
-    compose(input, clamp_unit(input.units.len(), input.picked), ticks)
+    compose(input, clamp_unit(input.units.len(), input.picked))
 }
 
-fn compose(input: &Input<'_>, index: Option<usize>, ticks: Vec<Tick>) -> Canvas {
+fn compose(input: &Input<'_>, index: Option<usize>) -> Canvas {
     let total = input.units.len();
     let Some(position) = index else {
         return Canvas {
@@ -607,20 +563,17 @@ fn compose(input: &Input<'_>, index: Option<usize>, ticks: Vec<Tick>) -> Canvas 
             total,
             latest: true,
             unit: None,
-            ordinal: None,
             lanes: Vec::new(),
             links: Vec::new(),
-            ticks,
             older_history: input.older_history,
         };
     };
     let unit = input.units[position].clone();
     let latest = position + 1 == total;
-    let ordinal = (!input.older_history).then_some(position + 1);
     let prompt = Placed {
         id: format!("prompt:{}", unit.id),
         lane: Lane::Prompt,
-        sheet: Sheet::Prompt { ordinal },
+        sheet: Sheet::Prompt,
     };
     let settled = unit.status == Status::Done;
     let mut links = Vec::new();
@@ -728,10 +681,8 @@ fn compose(input: &Input<'_>, index: Option<usize>, ticks: Vec<Tick>) -> Canvas 
         total,
         latest,
         unit: Some(unit),
-        ordinal,
         lanes,
         links,
-        ticks,
         older_history: input.older_history,
     }
 }
@@ -928,7 +879,7 @@ mod tests {
     fn replies_with_no_resident_prompt_open_a_unit_without_inventing_prompt_text() {
         let units = units(&[message("a0", false, "Earlier answer", 5)], false);
         assert_eq!(units[0].prompt, None);
-        assert_eq!(tick_label(&units[0]), "Continued work");
+        assert_eq!(units[0].answer.as_deref(), Some("Earlier answer"));
     }
 
     #[test]
@@ -1203,14 +1154,13 @@ mod tests {
         };
         assert_eq!(at(None).index, Some(1));
         assert_eq!(at(Some(9)).index, Some(1));
-        assert_eq!(at(Some(0)).ordinal, Some(1));
+        assert_eq!(at(Some(0)).index, Some(0));
         assert_eq!(clamp_unit(0, Some(2)), None);
         let paged = canvas(&Input {
             older_history: true,
             ..input(&units, &[])
         });
-        assert_eq!(paged.ordinal, None);
-        assert_eq!(paged.ticks[0], Tick::Older);
+        assert!(paged.older_history);
     }
 
     #[test]
@@ -1242,13 +1192,6 @@ mod tests {
                 .map(|unit| Some(unit.id.clone()))
                 .collect::<Vec<_>>(),
             "every resident unit, oldest first, whatever unit Focus picked"
-        );
-        assert_eq!(
-            laid.groups
-                .iter()
-                .map(|group| group.ordinal)
-                .collect::<Vec<_>>(),
-            [Some(1), Some(2), Some(3)]
         );
         let prompt = |index: usize| format!("prompt:{}", units[index].id);
         assert_eq!(
@@ -1294,7 +1237,7 @@ mod tests {
             ..input(&units, &[])
         });
         assert!(older.older_history);
-        assert!(older.groups.iter().all(|group| group.ordinal.is_none()));
+        assert_eq!(older.groups.len(), units.len());
         assert!(board(&input(&[], &[])).groups.is_empty());
     }
 

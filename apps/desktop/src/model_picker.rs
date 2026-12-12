@@ -236,14 +236,13 @@ mod rows {
     }
 
     pub fn needs_profile(item: &ModelItem, choice: &ModelChoice) -> bool {
-        usize::from(item.enabled) + item.profiles.len() > 1
-            || match choice.profile.as_deref() {
-                Some(name) => !item
-                    .profiles
-                    .iter()
-                    .any(|profile| profile.name == name && profile.active),
-                None => !item.enabled,
-            }
+        match choice.profile.as_deref() {
+            Some(name) => !item
+                .profiles
+                .iter()
+                .any(|profile| profile.name == name && profile.active),
+            None => !item.enabled,
+        }
     }
 
     pub fn context(item: &ModelItem, profile: Option<&str>) -> String {
@@ -419,7 +418,7 @@ mod tests {
             choose(&items, model, prior, listed[0].recent),
             choice(model, Some("Work"))
         );
-        assert!(needs_profile(model, &choice(model, Some("Home"))));
+        assert!(!needs_profile(model, &choice(model, Some("Home"))));
         assert!(rows(&items, &restored, " HOME ").is_empty());
         assert_eq!(rows(&items, &restored, "model").len(), 1);
         assert_eq!(context(listed[0].item, None), "128,512 tokens");
@@ -474,7 +473,7 @@ mod tests {
             "Anthropic"
         );
         let chosen = choose(&[], &model, None, None);
-        assert!(needs_profile(&model, &chosen));
+        assert!(!needs_profile(&model, &chosen));
         assert_eq!(
             crate::view::variants(&model, Some("Home")).unwrap(),
             ["high"]

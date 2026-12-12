@@ -1077,6 +1077,7 @@ impl RenderOnce for TranscriptText {
         let pointer_over_link = hovered.is_some();
         div()
             .relative()
+            .when(cell.is_some(), |cell| cell.min_w_0().max_w_full())
             .debug_selector(|| self.id.to_string())
             .id(self.id)
             .track_focus(&focus)

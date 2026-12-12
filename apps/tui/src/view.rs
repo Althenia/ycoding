@@ -2984,7 +2984,8 @@ pub(crate) fn decision_dock_budget(
     {
         return None;
     }
-    let placement = crate::rail::placement(app, width);
+    let placement =
+        crate::rail::placement(app, width).filter(|_| app.sheets.view == crate::sheet::View::Focus);
     let rail_cols = placement.map_or(0, |placement| crate::rail::columns(placement, width));
     let bottom = height - bar_rows(height) - docked_composer_rows(height);
     let body = bottom - bar_rows(height);
@@ -3169,7 +3170,11 @@ pub(crate) fn collapsed_decision_at(app: &App, size: (usize, usize), row: usize)
         && crate::composer::visible(app).is_none()
         && app.collapsed_request().is_some()
         && size.1 >= 14
-        && SessionGeometry::new(app, size).rule == row + 1
+        && if app.sheets.view == crate::sheet::View::Focus {
+            SessionGeometry::new(app, size).rule == row + 1
+        } else {
+            BoardLayout::new(app, size).region.end == row
+        }
 }
 
 fn child_question_text(question: &crate::composer::ChildQuestion, width: usize) -> Vec<String> {
@@ -3447,9 +3452,13 @@ pub(crate) fn attachment_tray_hit(
     if size.1 < 14 || (app.id.is_none() && !app.has_local_submissions()) {
         return None;
     }
-    let layout = SessionGeometry::new(app, size);
-    let top = layout.rule.checked_sub(layout.tray)?;
-    if layout.tray == 0 || !(top..layout.rule).contains(&row) {
+    let tray = if app.sheets.view == crate::sheet::View::Focus {
+        let layout = SessionGeometry::new(app, size);
+        layout.rule.checked_sub(layout.tray)?..layout.rule
+    } else {
+        BoardLayout::new(app, size).tray
+    };
+    if !tray.contains(&row) {
         return None;
     }
     crate::pictures::thumbnail_at(crate::image_view::TRAY_LEFT, app.draft.images().len(), col)
@@ -3611,6 +3620,9 @@ fn append_draft(app: &App, body: &mut Vec<Line>, draft: Vec<String>, main: usize
 
 struct BoardLayout {
     region: std::ops::Range<usize>,
+    panel: Vec<Line>,
+    panel_cursor: Option<(u16, u16)>,
+    tray: std::ops::Range<usize>,
     area: ComposerArea,
     draft: Vec<String>,
     caret: (usize, usize),
@@ -3619,7 +3631,12 @@ struct BoardLayout {
 impl BoardLayout {
     fn new(app: &App, (width, height): (usize, usize)) -> Self {
         let text = crate::atelier::text_width(width);
-        let viewport = crate::atelier::max_text_rows(height);
+        let deciding = matches!(app.modal, Modal::Decision);
+        let viewport = if deciding {
+            crate::atelier::MIN_TEXT_ROWS
+        } else {
+            crate::atelier::max_text_rows(height)
+        };
         let (draft, caret) = app.draft.view(text, viewport);
         let rows = if height <= 24 {
             draft.len().max(1)
@@ -3627,11 +3644,47 @@ impl BoardLayout {
             draft_rows(height, draft.len())
         };
         let bar = bar_rows(height);
-        let top = height
-            .saturating_sub(bar + crate::atelier::CARD_ROWS + rows)
-            .max(bar);
+        let card = if deciding {
+            docked_composer_rows(height)
+        } else {
+            crate::atelier::CARD_ROWS + rows
+        };
+        let top = height.saturating_sub(bar + card).max(bar);
+        let (panel, panel_cursor) = if deciding {
+            let dialog = crate::review_dialog::layout(app, (width, height))
+                .dialog
+                .panel;
+            (
+                dialog.lines,
+                dialog.cursor.map(|(x, y)| (x as u16, y as u16)),
+            )
+        } else if crate::composer::visible(app).is_some() {
+            let available = top - bar;
+            let (mut lines, cursor) =
+                crate::composer::panel(app, width, available + 7, app.presentation_time());
+            lines.truncate(available);
+            let start = (top - lines.len()) as u16;
+            (lines, cursor.map(|(x, y)| (x, start + y)))
+        } else if let Some(request) = app.collapsed_request() {
+            (vec![collapsed_decision_bar(request, width)], None)
+        } else {
+            (Vec::new(), None)
+        };
+        let tray = if app.sheets.composing
+            && !deciding
+            && crate::composer::visible(app).is_none()
+            && height >= 20
+            && !app.draft.images().is_empty()
+        {
+            top - (crate::pictures::THUMB_ROWS + 1)..top
+        } else {
+            top..top
+        };
         Self {
-            region: bar..top,
+            region: bar..tray.start.saturating_sub(panel.len()),
+            panel,
+            panel_cursor,
+            tray,
             area: ComposerArea {
                 top: top + 2,
                 left: crate::atelier::TEXT_COLUMN,
@@ -3650,6 +3703,15 @@ pub(crate) fn board_rows(app: &App, size: (usize, usize)) -> std::ops::Range<usi
     BoardLayout::new(app, size).region
 }
 
+fn session_completions(lines: &mut [Line], app: &App, width: usize, main: usize, rule: usize) {
+    let cols = if main > 2 { 1..main - 1 } else { 0..main };
+    if let Some(selected) = app.slash {
+        let entries = crate::slash::catalog(app);
+        overlay_slash(lines, app, width, cols.clone(), rule, &entries, selected);
+    }
+    overlay_completion(lines, app, width, cols, rule);
+}
+
 fn board_screen(
     app: &App,
     size: (usize, usize),
@@ -3659,25 +3721,39 @@ fn board_screen(
     let (mut lines, mut spots) = crate::atelier::top_bar(app, size, tick, None);
     let BoardLayout {
         region,
+        panel,
+        panel_cursor,
+        tray,
         area,
         draft,
         caret,
     } = BoardLayout::new(app, size);
-    let (desk, region_spots) = crate::sheet_view::region(app, width, region.len(), tick);
+    let (mut desk, region_spots) = crate::sheet_view::region(app, width, region.len(), tick);
     spots.extend(
         region_spots
             .into_iter()
             .map(|spot| spot.shifted(region.start)),
     );
+    let deciding = matches!(app.modal, Modal::Decision);
+    let composing = app.sheets.composing && !deciding && crate::composer::visible(app).is_none();
+    if composing {
+        session_completions(&mut desk, app, width, width, region.len());
+    }
     lines.extend(desk);
-    let composing = app.sheets.composing;
-    let mut body = vec![chrome::empty(width)];
-    append_draft(app, &mut body, draft, width, area.viewport);
-    body.resize_with(area.rows + 1, || chrome::empty(width));
-    let (sheet, sheet_spots) = crate::atelier::composer(app, width, body, composing, composing);
-    let cursor = composing.then(|| ((area.left + caret.0) as u16, (area.top + caret.1) as u16));
-    spots.extend(sheet_spots.into_iter().map(|spot| spot.shifted(region.end)));
-    lines.extend(sheet);
+    lines.extend(panel);
+    if !tray.is_empty() {
+        lines.extend(crate::image_view::tray(app, width));
+    }
+    let cursor = panel_cursor
+        .or_else(|| composing.then(|| ((area.left + caret.0) as u16, (area.top + caret.1) as u16)));
+    if !deciding || docked_composer_rows(height) > 0 {
+        let mut body = vec![chrome::empty(width)];
+        append_draft(app, &mut body, draft, width, area.viewport);
+        body.resize_with(area.rows + 1, || chrome::empty(width));
+        let (sheet, sheet_spots) = crate::atelier::composer(app, width, body, composing, composing);
+        spots.extend(sheet_spots.into_iter().map(|spot| spot.shifted(tray.end)));
+        lines.extend(sheet);
+    }
     let (footer, footer_spots) = crate::atelier::footer(app, size, None);
     spots.extend(
         footer_spots
@@ -3800,19 +3876,6 @@ pub(crate) fn session_screen(
         })
         .collect::<Vec<_>>();
     if width >= crate::spine::MIN_WIDTH {
-        let messages = app.transcript.messages.iter().collect::<Vec<_>>();
-        let units = crate::sheet::spans(&messages);
-        let folios = all
-            .blocks
-            .iter()
-            .filter_map(|block| {
-                let index = units.iter().position(|unit| unit.id == block.id)?;
-                let row = (block.start
-                    + usize::from(content_width + 2 >= crate::message::QUOTE_MIN_WIDTH))
-                .checked_sub(start)?;
-                (row < shown.len()).then_some((row, index + 1))
-            })
-            .collect();
         crate::spine::paint(
             &mut shown,
             main,
@@ -3822,7 +3885,6 @@ pub(crate) fn session_screen(
                 gate: deciding || answer.is_some() || app.collapsed_request().is_some(),
                 at_end: start + chat >= total,
                 pulse: crate::sheet_view::Pulse::of(app),
-                folios,
                 hues: std::array::from_fn(|index| crate::ink::hue(app, index)),
             },
         );
@@ -3971,24 +4033,7 @@ pub(crate) fn session_screen(
             spots,
         );
     }
-    let cols = if height >= 14 && main > 2 {
-        1..main - 1
-    } else {
-        0..main
-    };
-    if let Some(selected) = app.slash {
-        let entries = crate::slash::catalog(app);
-        overlay_slash(
-            &mut lines,
-            app,
-            width,
-            cols.clone(),
-            rule,
-            &entries,
-            selected,
-        );
-    }
-    overlay_completion(&mut lines, app, width, cols, rule);
+    session_completions(&mut lines, app, width, main, rule);
     if let Some((bar, column)) = find {
         let row = rule.saturating_sub(bar.len()).min(height.saturating_sub(1));
         return (

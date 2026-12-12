@@ -392,7 +392,7 @@ for (const [width, height] of [[360, 780], [390, 844], [430, 932], [820, 1180]])
       const layout = await page.evaluate(`(() => { const mount=document.querySelector('.mini-composer__mount'), button=mount.querySelector('.composer__mobile-trigger'), auto=mount.querySelector('.session-status__autonomous-trigger'), goal=mount.querySelector('.session-status__goal-trigger'), input=mount.querySelector('textarea').getBoundingClientRect(), bar=mount.querySelector('.composer-toolbar').getBoundingClientRect(), send=mount.querySelector('.mini-composer__send').getBoundingClientRect(), panel=mount.querySelector('[aria-label="Composer controls"]'), r=panel?.getBoundingClientRect(), visible=e=>e?.checkVisibility({checkVisibilityCSS:true}); return { phone:!!button, label:button?.getAttribute('aria-label') ?? '', separatePickers:[...mount.querySelectorAll('.composer__control-set .mini-picker,.composer__control-set .model-control')].some(visible), popover:!!r && r.bottom <= bar.top && r.left >= 0 && r.right <= innerWidth && [button,auto,goal].every(visible), actionsBelowDraft:(card => bar.top >= card.bottom-1 && send.top >= input.top-1 && send.right <= card.right && send.left >= card.left)(mount.querySelector('.composer__body').getBoundingClientRect()), overflow:document.documentElement.scrollWidth>innerWidth }; })()`, decodeRecord)
       if (width! <= 430) {
         expect(layout["phone"]).toBe(true)
-        expect(layout["label"]).toContain("GSD · GPT-6 Sol · High")
+        expect(layout["label"]).toContain("GSD · OpenAI/GPT-6 Sol · High")
         expect(layout["separatePickers"]).toBe(false)
         expect(layout["popover"]).toBe(true)
       } else {
@@ -937,6 +937,18 @@ test("lightning toggles paired fast models, preserves available effort, and keep
   } finally { await page.close() }
 }, 30_000)
 
+test("the footer identifies the provider and base display model with its active speed and effort", async () => {
+  const page = await browser!.openPage()
+  try {
+    await page.navigate(`http://127.0.0.1:${port}/verify/composer-fixture.html?model=fast`)
+    const trigger = ".mini-composer__mount .model-control__trigger"
+    await wait(page, `document.querySelector('${trigger}')?.disabled === false`)
+    expect(await page.evaluate(`document.querySelector('${trigger} .model-control__name').textContent`)).toBe("OpenAI/GPT-6 Sol")
+    expect(await page.evaluate(`document.querySelector('${trigger} .status-footer__bolt').dataset.tier`)).toBe("fast")
+    expect(await page.evaluate(`document.querySelector('${trigger} .model-control__effort').textContent`)).toBe("High")
+  } finally { await page.close() }
+}, 30_000)
+
 test("a Session already using a paired fast model displays its base and an active lightning on phone", async () => {
   const page = await browser!.openPage()
   try {
@@ -945,7 +957,7 @@ test("a Session already using a paired fast model displays its base and an activ
     await page.navigate(`http://127.0.0.1:${port}/verify/composer-fixture.html?model=fast`)
     await page.evaluate(`document.documentElement.dataset.theme = 'dark'`)
     await wait(page, `document.querySelector('.composer-toolbar__more')?.hidden === false && document.querySelector('.composer__mobile-trigger')?.disabled === false`)
-    expect(await page.evaluate(`document.querySelector('.composer__mobile-trigger')?.getAttribute('aria-label')`)).toStartWith("Agent and model: GSD · GPT-6 Sol · High")
+    expect(await page.evaluate(`document.querySelector('.composer__mobile-trigger')?.getAttribute('aria-label')`)).toStartWith("Agent and model: GSD · OpenAI/GPT-6 Sol · High")
     expect(await page.evaluate(`document.querySelector('.composer__mobile-trigger .status-footer__bolt')?.dataset.tier`)).toBe("fast")
     await page.evaluate(`document.querySelector('.composer-toolbar__more').click()`)
     await page.evaluate(`document.querySelector('.composer__mobile-trigger')?.click()`)
@@ -1352,7 +1364,7 @@ test("keyboard and mouse autocomplete, pending identity, and creation work acros
         await page.pressEscape()
         await wait(page, `document.querySelector('.model-control__surface') === null`)
         if (width! < 768) {
-          expect(await page.evaluate(`document.querySelector('.composer__mobile-trigger')?.getAttribute('aria-label')`)).toContain("architect · Claude Opus 5.5 · Max")
+          expect(await page.evaluate(`document.querySelector('.composer__mobile-trigger')?.getAttribute('aria-label')`)).toContain("architect · Anthropic/Claude Opus 5.5 · Max")
           expect(await page.evaluate(`document.querySelector('.composer__mobile-trigger')?.classList.contains('composer__mobile-trigger--pending')`)).toBe(true)
           expect(await page.evaluate(`document.querySelector('.composer__mobile-trigger')?.getAttribute('aria-description')`)).toBe("applies with your next send")
           await page.pressEscape()
@@ -1712,7 +1724,7 @@ test("failed catalogs explain disabled selectors and recover through Retry at ph
       await openComposerModels(page, width === 390 ? '.composer__selection-sheet button[aria-label="Model"]' : undefined)
       await wait(page, `document.querySelector('.model-control__model') !== null`)
       await page.evaluate(`[...document.querySelectorAll('.model-control__model')].find(item => item.textContent.includes('GPT-6 Lite')).click()`)
-      expect(await page.evaluate(`document.querySelector('.mini-composer__mount .model-control__name')?.textContent ?? ''`)).toBe("GPT-6 Lite")
+      expect(await page.evaluate(`document.querySelector('.mini-composer__mount .model-control__name')?.textContent ?? ''`)).toBe("OpenAI/GPT-6 Lite")
       expect(await page.evaluate(`window.composerRequests().filter(item => item.operation === 'catalog.refresh').length`)).toBe(1)
     } finally { await page.close() }
   }

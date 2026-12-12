@@ -121,7 +121,7 @@
 :is(:root, .app)[data-keyboard-open] .composer { padding-block-end:var(--yc-space-1); margin-block-end:var(--yc-keyboard-inset, 0px); }
 @media (max-width: 767px) { :is(:root, .app)[data-keyboard-open] .composer .composer__row { padding-block:var(--yc-space-1); } }
 .composer__file-input { display:none; }
-.composer__attachments { display:flex; flex-wrap:wrap; align-items:center; gap:var(--yc-space-1); min-inline-size:0; padding:0 var(--yc-space-2) var(--yc-space-2); }
+.composer__attachments { display:flex; flex-wrap:wrap; align-items:center; gap:var(--yc-space-1); min-inline-size:0; max-block-size:max(var(--yc-hit-min), 20dvh); overflow-y:auto; overscroll-behavior:contain; padding:0 var(--yc-space-2) var(--yc-space-2); }
 .composer__attachment { display:flex; align-items:center; gap:var(--yc-space-1); min-inline-size:0; max-inline-size:100%; min-block-size:36px; padding-inline:var(--yc-space-2) var(--yc-space-1); border:0; border-radius:var(--yc-radius-control); background:var(--yc-plane-hover); font:var(--yc-weight-medium) var(--yc-size-xs)/var(--yc-leading-xs) var(--yc-font-mono); }
 .composer__attachment--image { padding-inline-start:var(--yc-space-1); border-radius:var(--yc-radius-card); }
 .composer__attachment img { inline-size:40px; block-size:40px; flex:none; border-radius:var(--yc-radius-control); object-fit:cover; }

@@ -1,8 +1,4 @@
-//! The Timeline view: a river of the resident prompt units over a git-graph chronology of the
-//! selected one. Threads, forks and nodes are painted; cards and the river are real elements,
-//! so every event is a focusable button that opens the unit in the Focus Sheet.
-
-use gpui::{Context, ElementId, FontWeight, Render, linear_color_stop, linear_gradient};
+use gpui::{ElementId, FontWeight};
 
 use super::*;
 use crate::timeline::{self as model, Event, State as Phase, Timeline};
@@ -40,60 +36,6 @@ fn color_of(state: Phase, palette: ShellPalette) -> u32 {
         Phase::Waiting | Phase::Failed => palette.danger_graphic,
         Phase::Interrupted => palette.secondary_ink,
     }
-}
-
-struct Tip {
-    text: SharedString,
-    palette: ShellPalette,
-}
-
-impl Render for Tip {
-    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        let palette = self.palette;
-        div()
-            .max_w(px(320.))
-            .px_3()
-            .py_2()
-            .rounded(px(8.))
-            .bg(rgb(palette.sheet))
-            .border_1()
-            .border_color(rgb(palette.divider))
-            .shadow(shell::raised(palette))
-            .text_size(px(12.))
-            .text_color(rgb(palette.ink))
-            .child(self.text.clone())
-    }
-}
-
-fn sheen(delta: f32) -> gpui::Canvas<()> {
-    drawing(
-        |_, _, _| (),
-        move |bounds, (), window, _| {
-            let (width, height) = (f32::from(bounds.size.width), f32::from(bounds.size.height));
-            let center = -40. + delta * (width + 80.);
-            for step in -5_i32..=5 {
-                let fade = 1. - step.unsigned_abs() as f32 / 6.;
-                let from = (center + step as f32 * 6. - 3.).max(0.);
-                let to = (center + step as f32 * 6. + 3.).min(width);
-                if to <= from {
-                    continue;
-                }
-                window.paint_quad(gpui::quad(
-                    Bounds::new(
-                        point(bounds.origin.x + px(from), bounds.origin.y),
-                        size(px(to - from), px(height)),
-                    ),
-                    px(0.),
-                    shell::alpha(0xffffff, 0.2 * fade),
-                    px(0.),
-                    gpui::transparent_black(),
-                    gpui::BorderStyle::Solid,
-                ));
-            }
-        },
-    )
-    .absolute()
-    .inset_0()
 }
 
 fn ring(window: &mut Window, at: (f32, f32), radius: f32, fill: u32, edge: u32) {
@@ -219,13 +161,13 @@ fn paint_graph(
             );
         }
     }
-    for (index, lane) in line.lanes.iter().enumerate() {
-        let x = lane_x(index + 1);
+    for lane in &line.lanes {
+        let x = lane_x(line.rows[lane.fork].lane);
         let color = color_of(lane.state, palette);
         let begin = row_y(lane.fork);
         let curve = fork_curve(at(root, begin - CURVE), at(x, begin));
         #[cfg(feature = "visual-fixture")]
-        super::super::visual_fixture::record_wire(&format!("tl-lane-{}-fork", index + 1), &curve);
+        super::super::visual_fixture::record_wire(&format!("tl-lane-{}-fork", lane.fork), &curve);
         thread(window, &curve, color, true);
         match lane.end {
             Some(end) => {
@@ -235,7 +177,7 @@ fn paint_graph(
                     let back = fork_curve(at(x, finish), at(root, finish + CURVE));
                     #[cfg(feature = "visual-fixture")]
                     super::super::visual_fixture::record_wire(
-                        &format!("tl-lane-{}-merge", index + 1),
+                        &format!("tl-lane-{}-merge", lane.fork),
                         &back,
                     );
                     thread(window, &back, color, true);
@@ -249,13 +191,21 @@ fn paint_graph(
                 }
             }
             None => {
-                let solid = last_on(index + 1).map_or(begin, row_y);
+                let fork = &line.rows[lane.fork];
+                let last = line.rows[lane.fork..]
+                    .iter()
+                    .take_while(|row| row.unit == fork.unit)
+                    .enumerate()
+                    .filter(|(_, row)| row.lane == fork.lane)
+                    .map(|(i, _)| i + lane.fork)
+                    .max();
+                let solid = row_y(last.unwrap_or(lane.fork));
                 thread(window, &[at(x, begin), at(x, solid)], color, true);
                 tip(window, at(x, solid), at(x, bottom), color, motion);
             }
         }
     }
-    let lanes = line.lanes.len() + 1;
+    let lanes = model::lane_count(line);
     let card = card_x(lanes);
     for (index, row) in line.rows.iter().enumerate() {
         let x = lane_x(row.lane);
@@ -330,198 +280,14 @@ fn kicker_color(event: Event, state: Option<Phase>, palette: ShellPalette) -> u3
 }
 
 impl Desktop {
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn atelier_river(
-        &self,
-        line: &Timeline,
-        model: &Canvas,
-        units: &[atelier::Unit],
-        older: Option<Stateful<Div>>,
-        gates: &[RequestKey],
-        palette: ShellPalette,
-        animate: bool,
-    ) -> impl IntoElement {
-        let unit_at = |index: usize| (index + 1 != units.len()).then(|| units[index].id.clone());
-        let neighbors = model.index.map(|index| {
-            (
-                index.checked_sub(1).map(unit_at),
-                (index + 1 < units.len()).then(|| unit_at(index + 1)),
-            )
-        });
-        let tx = self.sender.clone();
-        let mut track = div()
-            .id("atelier-timeline-units")
-            .relative()
-            .flex()
-            .items_center()
-            .min_w_0()
-            .flex_1()
-            .h(px(40.))
-            .children(older);
-        for segment in &line.segments {
-            let picked = Some(segment.index) == model.index;
-            let color = color_of(segment.state, palette);
-            let tx = self.sender.clone();
-            let target = unit_at(segment.index);
-            let label = format!("{} · {}", segment.title, model::pill_label(segment.state));
-            let detail = [
-                Some(model::pill_label(segment.state).to_owned()),
-                Some(format!("{} steps", segment.steps)),
-                segment.duration.map(crate::team::duration),
-            ]
-            .into_iter()
-            .flatten()
-            .collect::<Vec<_>>()
-            .join(" · ");
-            let tip_text: SharedString = format!("{}\n{detail}", segment.title).into();
-            let mut face = div()
-                .relative()
-                .size_full()
-                .flex()
-                .items_center()
-                .gap_2()
-                .px_2();
-            face = face
-                .child(
-                    shell::mono()
-                        .flex_none()
-                        .text_size(px(10.))
-                        .text_color(shell::alpha(palette.ink, 0.55))
-                        .child(format!("{:02}", segment.index + 1)),
-                )
-                .child(
-                    div()
-                        .min_w_0()
-                        .truncate()
-                        .text_size(px(12.))
-                        .text_color(rgb(palette.ink))
-                        .child(segment.title.clone()),
-                );
-            let overlay = match segment.state {
-                Phase::Running if animate => Some(motion::pulse(
-                    sheen(0.4),
-                    ElementId::Name(format!("river-sheen-{}", segment.index).into()),
-                    sheen,
-                )),
-                Phase::Waiting if animate => Some(motion::breathe(
-                    div()
-                        .absolute()
-                        .inset_0()
-                        .bg(shell::alpha(palette.danger_graphic, 0.28)),
-                    ElementId::Name(format!("river-breath-{}", segment.index).into()),
-                )),
-                _ => None,
-            };
-            let fill = match segment.state {
-                Phase::Running => linear_gradient(
-                    90.,
-                    linear_color_stop(shell::alpha(color, 0.30), 0.),
-                    linear_color_stop(shell::alpha(color, 0.66), 1.),
-                ),
-                Phase::Waiting | Phase::Failed => linear_gradient(
-                    90.,
-                    linear_color_stop(shell::alpha(color, 0.1), 0.),
-                    linear_color_stop(shell::alpha(color, 0.22), 1.),
-                ),
-                _ => linear_gradient(
-                    90.,
-                    linear_color_stop(shell::alpha(color, 0.16), 0.),
-                    linear_color_stop(shell::alpha(color, 0.26), 1.),
-                ),
-            };
-            let button = gpui_view::action_button_with_body(
-                format!("atelier-timeline-{}", segment.index),
-                face.children(overlay),
-                label,
-                Some(picked),
-                Rc::new(move || {
-                    let _ = tx.try_send(Action::AtelierUnit(target.clone()));
-                }),
-            )
-            .w_full()
-            .h(px(if picked { 38. } else { 32. }))
-            .px_0()
-            .py_0()
-            .overflow_hidden()
-            .rounded(px(7.))
-            .border_1()
-            .border_color(shell::alpha(color, if picked { 0.95 } else { 0.5 }))
-            .bg(fill)
-            .when(picked, |button| button.shadow(shell::gate_glow(color, 0.2)))
-            .hover(move |style| style.border_color(rgb(color)))
-            .tooltip(move |_, cx| {
-                cx.new(|_| Tip {
-                    text: tip_text.clone(),
-                    palette,
-                })
-                .into()
-            });
-            track = track.child(
-                div()
-                    .w(gpui::relative(segment.share))
-                    .min_w(px(28.))
-                    .px(px(2.))
-                    .child(button),
-            );
-        }
-        if line.running
-            || line
-                .segments
-                .last()
-                .is_some_and(|last| last.state == Phase::Waiting)
-        {
-            let now = div()
-                .absolute()
-                .right(px(-1.))
-                .top(px(3.))
-                .bottom(px(3.))
-                .w(px(3.))
-                .rounded_full()
-                .bg(rgb(palette.accent_graphic))
-                .shadow(shell::gate_glow(palette.accent_graphic, 0.5));
-            track = track.child(if animate {
-                motion::breathe(now, ElementId::Name("river-now".into()))
-            } else {
-                now.into_any_element()
-            });
-        }
-        div()
-            .id("atelier-timeline")
-            .scene_probe("atelier-timeline")
-            .role(Role::Group)
-            .aria_label("Prompt timeline")
-            .on_key_down(move |event, _, _| {
-                let target = match (event.keystroke.key.as_str(), &neighbors) {
-                    ("left", Some((Some(previous), _))) => previous.clone(),
-                    ("right", Some((_, Some(next)))) => next.clone(),
-                    _ => return,
-                };
-                let _ = tx.try_send(Action::AtelierUnit(target));
-            })
-            .flex()
-            .items_center()
-            .min_w_0()
-            .gap_2()
-            .flex_none()
-            .mx_4()
-            .px_3()
-            .py_1()
-            .rounded(px(12.))
-            .bg(rgb(palette.sheet))
-            .border_1()
-            .border_color(rgb(palette.divider))
-            .shadow(shell::raised(palette))
-            .child(track)
-            .children(self.atelier_gate_jump(gates, palette))
-    }
-
     pub(super) fn atelier_chronology(
         &self,
         line: &Timeline,
+        gates: &[RequestKey],
         palette: ShellPalette,
         animate: bool,
     ) -> AnyElement {
-        let Some(unit) = line.unit.clone() else {
+        let Some(unit) = line.rows.last().map(|row| &row.unit) else {
             return div().into_any_element();
         };
         let lanes = model::lane_count(line);
@@ -574,13 +340,28 @@ impl Desktop {
             .child(threads);
         for (index, row) in line.rows.iter().enumerate() {
             let tx = self.sender.clone();
-            let (unit, key) = (unit.clone(), row.key.clone());
+            let action = if let Some(owner) = &row.gate_owner {
+                gates
+                    .iter()
+                    .find(|gate| {
+                        &gate.owner_session_id == owner
+                            && row.key.strip_prefix("gate:") == Some(gate.id.as_str())
+                    })
+                    .cloned()
+                    .map(Action::AtelierGate)
+            } else {
+                Some(Action::AtelierSheet(row.unit.clone(), row.key.clone()))
+            };
             let label = [
                 Some(row.kicker.as_str()),
                 Some(&row.title),
                 row.summary.as_deref(),
                 row.state.map(model::pill_label),
-                Some("Open in Focus Sheet"),
+                Some(if row.event == Event::Gate {
+                    "Open decision"
+                } else {
+                    "Open in Focus Sheet"
+                }),
             ]
             .into_iter()
             .flatten()
@@ -681,7 +462,8 @@ impl Desktop {
             };
             graph = graph.child(
                 div()
-                    .id(format!("atelier-tl-row-{index}"))
+                    .id(format!("atelier-tl-{}-{}-{index}", row.unit, row.key))
+                    .scene_probe(&format!("atelier-event-{}", row.key))
                     .scene_probe(&format!("atelier-tl-row-{index}"))
                     .role(Role::Button)
                     .aria_label(view::safe_text(&label))
@@ -699,7 +481,9 @@ impl Desktop {
                     .hover(move |style| style.bg(shell::alpha(palette.hover, 0.4)))
                     .focus_visible(move |style| style.shadow(shell::glow(palette)))
                     .on_click(move |_, _, cx| {
-                        let _ = tx.try_send(Action::AtelierSheet(unit.clone(), key.clone()));
+                        if let Some(action) = &action {
+                            let _ = tx.try_send(action.clone());
+                        }
                         cx.stop_propagation();
                     })
                     .child(

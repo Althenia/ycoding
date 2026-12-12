@@ -6,11 +6,11 @@ import { parseUnifiedPatch } from "../file-change-diff"
 import { formatPartDuration } from "../projection"
 import { userMessageDisplay } from "../view-model"
 import { UserImage } from "./image"
-import { CANVAS, allWithin, boardNeighbor, canvasWires, revealDelta, type Board, type BoardGate, type BoardGroup, type Canvas, type CanvasSheet, type CanvasWire, type Frame, type Rect } from "./board-model"
+import { CANVAS, allWithin, boardNeighbor, canvasWires, revealDelta, type Board, type BoardGate, type BoardGroup, type CanvasSheet, type CanvasWire, type Frame, type Rect } from "./board-model"
 import { wiresLive } from "./board-gates"
-import { River, SwimlaneGraph } from "./timeline"
+import { SwimlaneGraph } from "./timeline"
 import { createDocumentVisibility } from "./visibility"
-import { timelineLive, type RiverSegment, type Swimlanes, type TimelineNode } from "./timeline-model"
+import { timelineLive, timelineScrollTarget, type Swimlanes, type TimelineNode } from "./timeline-model"
 import { liveStatusLine, stepsLabel } from "./output-first"
 import type { PromptUnit, UnitStatus } from "./prompt-units"
 import { ATELIER_PANEL_ID, ATELIER_VIEWS, atelierTabID, atelierTabTarget, type AtelierView } from "./atelier-view"
@@ -57,8 +57,7 @@ export function AtelierViewTabs(props: { readonly value: AtelierView; readonly o
 export type SheetHandlers = {
   readonly now: () => number
   readonly renderGate: (key: string) => JSX.Element
-  /** Opens Focus at a unit, or at one of its messages; `index` is the unit's position among the resident units. */
-  readonly onOpen: (unitID: string, index: number, sheetID: string, messageID?: string) => void
+  readonly onOpen: (unitID: string, sheetID: string, messageID?: string) => void
   readonly onOpenSession: (sessionID: string) => void
   readonly onOpenTeam: () => void
 }
@@ -99,7 +98,7 @@ function SheetBody(props: { readonly sheet: CanvasSheet; readonly handlers: Shee
   if (sheet.kind === "prompt") {
     const unit = sheet.unit
     return <>
-      <header class="board-sheet__head"><p class="board-sheet__kicker">Prompt sheet<Show when={sheet.ordinal}>{(ordinal) => <span class="board-sheet__more"> #{ordinal()}</span>}</Show></p><StatusMark status={unit.status} label={statusWord[unit.status]} /></header>
+      <header class="board-sheet__head"><p class="board-sheet__kicker">Prompt sheet</p><StatusMark status={unit.status} label={statusWord[unit.status]} /></header>
       <h3 class="board-sheet__title sheet__title">{unit.prompt ?? "Continued work"}</h3>
       <PromptAttachments attachments={unit.attachments} />
       <p class="board-sheet__meta"><span>{unit.tools === 1 ? "1 tool" : `${unit.tools} tools`}</span><Show when={duration(unit)}>{(value) => <span>{value()}</span>}</Show></p>
@@ -163,10 +162,10 @@ function sheetLabel(sheet: CanvasSheet): string {
 
 const unitOf = (sheet: CanvasSheet) => sheet.kind === "prompt" || sheet.kind === "agent" ? sheet.unit.id : sheet.unitID
 
-function activate(sheet: CanvasSheet, index: number, handlers: SheetHandlers) {
+function activate(sheet: CanvasSheet, handlers: SheetHandlers) {
   if (sheet.kind === "subagent") { handlers.onOpenSession(sheet.task.sessionID); return }
   if (sheet.kind === "more") { handlers.onOpenTeam(); return }
-  handlers.onOpen(unitOf(sheet), index, sheet.id)
+  handlers.onOpen(unitOf(sheet), sheet.id)
 }
 
 const sheetElement = (root: HTMLElement | undefined, id: string) => root?.querySelector<HTMLElement>(`[data-sheet-id="${CSS.escape(id)}"]`) ?? undefined
@@ -181,13 +180,13 @@ function restoreSheet(root: HTMLElement | undefined, id: string, settled: () => 
 }
 
 /** One paper sheet; Enter or click opens its unit in Focus unless the press lands on a control inside it. */
-export function SheetView(props: { readonly sheet: CanvasSheet; readonly index: number; readonly handlers: SheetHandlers; readonly onKey?: (event: KeyboardEvent, sheet: CanvasSheet) => void }): JSX.Element {
+export function SheetView(props: { readonly sheet: CanvasSheet; readonly handlers: SheetHandlers; readonly onKey?: (event: KeyboardEvent, sheet: CanvasSheet) => void }): JSX.Element {
   const interactive = (target: EventTarget | null) => target instanceof Element && target.closest("button, a, input, textarea, select, [role='radio'], [contenteditable='true'], .request") !== null
   return <article class="board-sheet sheet" data-kind={props.sheet.kind} data-lane={props.sheet.lane} data-sheet-id={props.sheet.id} data-status={props.sheet.kind === "prompt" || props.sheet.kind === "agent" ? props.sheet.unit.status : props.sheet.kind === "subagent" ? props.sheet.task.state : undefined}
     data-working={(props.sheet.kind === "agent" || props.sheet.kind === "subagent") && props.sheet.working ? "" : undefined}
     tabindex="0" aria-label={sheetLabel(props.sheet)} data-cursor={props.sheet.kind === "gate" ? "surface" : "action"}
     aria-description={props.sheet.kind === "gate" ? "When this gate is focused, y allows once, a allows for this Session and n denies, for the actions it offers." : undefined}
-    onClick={(event) => { if (props.sheet.kind !== "gate" && !interactive(event.target)) activate(props.sheet, props.index, props.handlers) }}
+    onClick={(event) => { if (props.sheet.kind !== "gate" && !interactive(event.target)) activate(props.sheet, props.handlers) }}
     onKeyDown={(event) => {
       if (props.sheet.kind === "gate" && !event.ctrlKey && !event.metaKey && !event.altKey && ["y", "a", "n"].includes(event.key) && !(event.target instanceof HTMLElement && event.target.closest("input, textarea, select, [contenteditable='true']"))) {
         const action = event.currentTarget.querySelector<HTMLButtonElement>(`[data-decision-key="${event.key}"]:not(:disabled)`)
@@ -195,7 +194,7 @@ export function SheetView(props: { readonly sheet: CanvasSheet; readonly index: 
         return
       }
       if (event.target !== event.currentTarget) return
-      if (event.key === "Enter") { event.preventDefault(); activate(props.sheet, props.index, props.handlers); return }
+      if (event.key === "Enter") { event.preventDefault(); activate(props.sheet, props.handlers); return }
       props.onKey?.(event, props.sheet)
     }}>
     <SheetBody sheet={props.sheet} handlers={props.handlers} />
@@ -205,7 +204,7 @@ export function SheetView(props: { readonly sheet: CanvasSheet; readonly index: 
 /** The part of the workspace a pending decision's actions must sit in: above the composer and inside the stage's edges. */
 function openRegion(target: HTMLElement): Frame {
   const scroll = target.closest<HTMLElement>(".workspace__scroll")?.getBoundingClientRect()
-  const bar = target.closest(".canvas, .timeline-view")?.querySelector(".canvas__bar, .board-bar")?.getBoundingClientRect()
+  const bar = target.closest(".canvas, .timeline-view")?.querySelector(".canvas__bar")?.getBoundingClientRect()
   const composer = document.querySelector(".composer")?.getBoundingClientRect()
   return {
     top: Math.max(scroll?.top ?? 0, bar?.bottom ?? 0),
@@ -288,7 +287,7 @@ const ZOOM_MAX = ZOOM_STEPS.at(-1)!
 const MINIMAP_WIDTH = 136
 const MINIMAP_HEIGHT = 200
 
-const groupLabel = (group: BoardGroup) => `${group.ordinal === undefined ? "Prompt" : `Prompt ${group.ordinal}`}: ${group.unit.prompt ?? "Continued work"}`
+const groupLabel = (group: BoardGroup) => `Prompt: ${group.unit.prompt ?? "Continued work"}`
 const panTarget = (target: EventTarget | null) => target instanceof Element && target.closest(".board-sheet, button, a, input, textarea, select, .minimap, .board-zoom") === null
 
 /**
@@ -538,7 +537,7 @@ export function CanvasView(props: {
           <For each={board.value.groups}>{(group) =>
             <section class="canvas__group" data-group-id={group.id} data-latest={group.latest ? "" : undefined} aria-label={groupLabel(group)}>
               <For each={group.lanes}>{(lane) => <div class="canvas__lane" data-lane={lane.id}>
-                <For each={lane.sheets}>{(sheet) => <SheetView sheet={sheet} index={group.index} handlers={props.handlers} onKey={onKey} />}</For>
+                <For each={lane.sheets}>{(sheet) => <SheetView sheet={sheet} handlers={props.handlers} onKey={onKey} />}</For>
               </div>}</For>
             </section>
           }</For>
@@ -568,55 +567,79 @@ export function CanvasView(props: {
   </div>
 }
 
-/**
- * The Timeline view: the river of every resident unit over the picked unit's swimlane graph.
- * It starts on the latest unit and keeps following it until the reader picks another.
- */
 export function TimelineView(props: {
-  readonly canvas: Canvas
-  readonly segments: readonly RiverSegment[]
-  readonly lanes?: Swimlanes
+  readonly sessionID: string
+  readonly position: () => number | undefined
+  readonly olderHistory: boolean
+  readonly lanes: Swimlanes
   readonly handlers: SheetHandlers
-  readonly onPick: (index: number | undefined) => void
   readonly onLoadOlder: () => void
   readonly olderLoading: boolean
   readonly onReturned: () => void
   readonly returned?: string
   readonly pending?: BoardGate
-  readonly pendingCount?: number
+  readonly pendingCount: number
 }): JSX.Element {
   let root: HTMLDivElement | undefined
+  const [graph, setGraph] = createStore<Swimlanes>(props.lanes)
+  createEffect(on(() => props.lanes, next => setGraph(reconcile(next, { key: "id" })), { defer: true }))
   const [entering, setEntering] = createSignal(true)
+  const [following, setFollowing] = createSignal(true)
+  const scroller = () => root?.closest<HTMLElement>(".workspace__scroll")
+  const settle = () => {
+    const target = scroller()
+    if (!target) return
+    const top = timelineScrollTarget(target, following())
+    if (top !== undefined) target.scrollTop = top
+  }
+  const newest = () => {
+    setFollowing(true)
+    settle()
+  }
+  const pending = () => [...(root?.querySelectorAll<HTMLElement>(".swimlanes__decision") ?? [])]
+  const reach = createPendingReach(pending, () => [graph.nodes.length, props.pending?.key])
+  const revealPendingDecision = () => {
+    const target = pending().find(item => !allWithin(actionBoxes(item), openRegion(item)))
+    if (target) revealPending(target)
+    reach.schedule()
+  }
+  createEffect(on(() => props.sessionID, () => {
+    const target = scroller()
+    if (!root || !target) return
+    const top = props.position()
+    const track = () => setFollowing(target.scrollHeight - target.clientHeight - target.scrollTop <= 1)
+    if (top === undefined) newest()
+    else { target.scrollTop = top; track() }
+    const resize = () => {
+      settle()
+      reach.schedule()
+    }
+    const observer = new ResizeObserver(resize)
+    observer.observe(root)
+    observer.observe(target)
+    target.addEventListener("scroll", track, { passive: true })
+    window.addEventListener("ycoding:composer-reserve", resize)
+    onCleanup(() => {
+      observer.disconnect()
+      target.removeEventListener("scroll", track)
+      window.removeEventListener("ycoding:composer-reserve", resize)
+    })
+  }))
   onMount(() => {
     if (staticMotion()) setEntering(false)
     if (props.returned !== undefined) restoreSheet(root, props.returned, props.onReturned)
   })
-  const locate = () => root?.querySelector<HTMLElement>(".swimlanes__decision") ?? document.getElementById("pending-requests") ?? undefined
-  const reach = createPendingReach(() => props.pending === undefined ? [] : [locate()].flatMap((element) => element ?? []), () => [props.canvas, props.pending?.key])
-  const revealPendingDecision = () => {
-    props.onPick(undefined)
-    requestAnimationFrame(() => {
-      const target = locate()
-      if (target) revealPending(target)
-      reach.schedule()
-    })
-  }
   const visible = createDocumentVisibility()
-  const running = () => props.segments.some((segment) => segment.state === "running")
-  const live = () => timelineLive({ visible: visible(), running: running(), waiting: props.pending !== undefined })
-  const openEvent = (node: TimelineNode) => {
-    if (node.kind === "gate") return revealPendingDecision()
-    const unit = props.canvas.unit
-    if (unit !== undefined) props.handlers.onOpen(unit.id, props.canvas.index, `event:${node.id}`, node.messageID)
-  }
+  const live = () => timelineLive({ visible: visible(), running: graph.running, waiting: props.pending !== undefined })
+  const openEvent = (node: TimelineNode) => props.handlers.onOpen(node.unitID, `event:${node.id}`, node.messageID)
   return <div ref={root} class="timeline-view" data-live={live() ? "" : undefined} data-entering={entering() ? "" : undefined} onAnimationEnd={(event) => { if (event.animationName === "sheet-rise") setEntering(false) }}>
-    <div class="board-bar">
-      <River segments={props.segments} current={props.canvas.unit === undefined ? undefined : props.canvas.index} running={running()} olderHistory={props.canvas.olderHistory}
-        onJump={(index) => props.onPick(index >= props.canvas.total - 1 ? undefined : index)} onOlder={props.onLoadOlder} olderLoading={props.olderLoading} />
-      <Show when={props.pending !== undefined && !reach.clear() ? props.pending : undefined}>{(gate) => <NeedsYou gate={gate()} count={props.pendingCount ?? 1} onJump={revealPendingDecision} />}</Show>
+    <div class="canvas__bar" role="group" aria-label="Timeline controls">
+      <Show when={!following()}><button type="button" class="button button--ghost button--small canvas__newest" onClick={newest}><Icon name="arrow-down" size={16} />Newest prompt</button></Show>
+      <Show when={!reach.clear() && props.pending}>{(gate) => <NeedsYou gate={gate()} count={props.pendingCount} onJump={revealPendingDecision} />}</Show>
     </div>
-    <Show when={props.lanes} fallback={<p class="timeline-view__empty">No units in this Session yet.</p>}>{(lanes) =>
-      <SwimlaneGraph lanes={lanes()} onOpen={openEvent} renderGate={props.handlers.renderGate} />
-    }</Show>
+    <Show when={props.olderHistory}><p class="canvas__older"><button type="button" class="button button--ghost button--small" disabled={props.olderLoading} onClick={props.onLoadOlder}>{props.olderLoading ? "Loading older…" : "Load older history"}</button></p></Show>
+    <Show when={graph.nodes.length > 0} fallback={<p class="timeline-view__empty">No units in this Session yet.</p>}>
+      <SwimlaneGraph lanes={graph} onOpen={openEvent} renderGate={props.handlers.renderGate} renderAttachments={attachments => <PromptAttachments attachments={attachments} />} />
+    </Show>
   </div>
 }

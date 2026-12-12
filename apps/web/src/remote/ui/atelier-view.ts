@@ -60,7 +60,6 @@ export function runAtelierShortcut(event: Pick<KeyboardEvent, "code" | "altKey" 
 
 /** What the client remembers about one Session's views, so a view that is not mounted comes back as it was left. */
 export type AtelierMemory = {
-  readonly picked?: number
   readonly zoom: number
   readonly anchor?: TranscriptPosition
   readonly scroll: { readonly board?: number; readonly timeline?: number }

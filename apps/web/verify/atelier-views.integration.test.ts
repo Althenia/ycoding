@@ -160,7 +160,7 @@ test("the Focus folio map ticks each prompt, dots its events, marks the waiting 
   try {
     await until(page, `document.querySelectorAll('.transcript-navigation__tick').length > 0`, "the folio map")
     const map = await page.evaluate(`[...document.querySelectorAll('.transcript-navigation__tick')].map((tick) => tick.querySelector('.transcript-navigation__tick-mark')?.textContent + ' ' + (tick.querySelector('.transcript-navigation__tick-title')?.textContent ?? ''))`, decodeArray(decodeString))
-    expect(map.every((row, index) => row.startsWith(String(index + 1).padStart(2, "0") + " ") && row.length > 3), "each prompt is a numbered, titled row").toBe(true)
+    expect(map.every((row) => row.startsWith(" ") && row.trim().length > 0), "each prompt is an unnumbered, titled row").toBe(true)
     expect(await page.evaluate(`(() => { const probe = document.createElement('span'); probe.style.color = 'var(--yc-danger-ink)'; document.body.append(probe); const danger = getComputedStyle(probe).color; probe.remove(); return document.querySelector('.request') !== null && document.querySelector('.transcript-navigation[data-waiting]') !== null && getComputedStyle([...document.querySelectorAll('.transcript-navigation__tick')].at(-1)).color === danger })()`), "the waiting unit's row turns terracotta while its decision is open").toBe(true)
     const gap = await page.evaluate(`(() => { const toggle = document.querySelector('.unit-details__toggle'); const prompt = toggle.closest('li').previousElementSibling; const last = Math.max(...[...prompt.querySelectorAll('.transcript-message *')].filter((node) => node.getBoundingClientRect().height > 0).map((node) => node.getBoundingClientRect().bottom)); return toggle.getBoundingClientRect().top - last })()`, decodeNumber)
     expect(gap, "Details sits close under its prompt").toBeLessThanOrEqual(24)
@@ -190,12 +190,33 @@ test("the Timeline forks a lane per subagent, merges the finished one, and a car
     const clearance = await page.evaluate(`(() => { const card = document.querySelector('.swimlanes__row--gate .request').getBoundingClientRect(), composer = document.querySelector('.composer-resident .composer__row').getBoundingClientRect(); return composer.top - card.bottom })()`, decodeNumber)
     expect(clearance, "the floating composer leaves room to scroll the whole decision card into view").toBeGreaterThanOrEqual(0)
     expect(await page.evaluate(`document.querySelector('.timeline-view').hasAttribute('data-live') && document.getAnimations().some((animation) => animation.effect?.target?.closest?.('.timeline-view'))`)).toBe(true)
-    await page.evaluate(`[...document.querySelectorAll('.swimlanes__card')].find((card) => card.dataset.kind === 'tool').click()`)
+    await page.evaluate(`document.querySelector('${tool}').click()`)
     await until(page, `${view} === 'focus'`, "the Focus Sheet")
     await until(page, `document.querySelector('.transcript [data-message-id="msg_board_audit_shell"]') !== null`, "the clicked event's row")
-    expect(await page.evaluate(`document.querySelectorAll('.timeline-view').length === 0 && !document.getAnimations().some((animation) => animation.effect?.target?.closest?.('.river, .swimlanes'))`)).toBe(true)
+    expect(await page.evaluate(`document.querySelectorAll('.timeline-view').length === 0 && !document.getAnimations().some((animation) => animation.effect?.target?.closest?.('.swimlanes'))`)).toBe(true)
   } finally { await page.close() }
 }, 60_000)
+
+test("a long running Timeline holds the reader’s place through streamed updates without growing its own height", async () => {
+  const page = await open("view=chat&transcriptProbe=1&sessionView=timeline&details=folded", 1280, 700)
+  try {
+    const scroller = `document.querySelector('.workspace__scroll')`
+    await until(page, `document.querySelectorAll('.swimlanes__row[data-kind="prompt"]').length === 12 && ${scroller}.scrollTop > 600`, "the running tail")
+    await page.wheel(650, 300, 0, -550)
+    await until(page, `!!document.querySelector('.timeline-view .canvas__newest')`, "reader away from the tail")
+    const geometry = `(() => { const s = ${scroller}; return [s.scrollTop, s.scrollHeight, document.querySelectorAll('.swimlanes__row').length] })()`
+    const before = await page.evaluate(geometry, decodeArray(decodeNumber))
+    await page.evaluate(`(async () => {
+      const row = document.querySelector('.swimlanes__row')
+      for (let i = 0; i < 20; i++) {
+        window.transcriptDelta(' update')
+        await new Promise(requestAnimationFrame)
+      }
+      if (!row.isConnected) throw new Error('The first prompt was remounted')
+    })()`)
+    expect(await page.evaluate(geometry, decodeArray(decodeNumber))).toEqual(before)
+  } finally { await page.close() }
+}, 30_000)
 
 test("an idle Timeline runs no loops", async () => {
   const page = await open("scenario=conversation-tool-terminal-output-1440&sessionView=timeline&details=folded", 1440, 900)

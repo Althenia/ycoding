@@ -884,6 +884,9 @@ pub struct Completion {
 
 impl Completion {
     pub fn update(&mut self, trigger: Option<&Trigger>) {
+        if trigger.is_none() {
+            self.dismissed = None;
+        }
         let token = trigger.map(|trigger| (trigger.kind, trigger.start, trigger.query.clone()));
         if token != self.token {
             self.token = token;

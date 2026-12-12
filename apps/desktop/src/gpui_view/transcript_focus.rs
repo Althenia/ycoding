@@ -12,15 +12,13 @@ use super::{
     transcript_notice,
 };
 use crate::{
-    atelier::{Canvas, Status, Tick, Unit},
+    atelier::{Status, Unit},
     gpui_host::{motion, shell},
     presentation::{Grouping, Presentation, ShellPalette},
     ui::{self, Intent, Read},
     view::{ToolItem, TranscriptBlock},
 };
 
-const MAP_WIDTH: f32 = 236.;
-const MAP_RAIL: f32 = 32.;
 const DASH: f32 = 6.;
 const GAP: f32 = 5.;
 const MARCH: f32 = 4.;
@@ -28,14 +26,6 @@ const ENTRY_MS: f32 = 360.;
 const STAGGER_MS: f32 = 30.;
 const STAGGER_CAP: usize = 10;
 const REST: f32 = 0.5;
-
-/// The selected prompt unit read as one folio of the Focus Sheet, with every resident unit for
-/// the folio map.
-pub struct Folio<'a> {
-    pub model: &'a Canvas,
-    pub units: &'a [Unit],
-    pub open: Rc<dyn Fn(String)>,
-}
 
 /// What a tool row stands for: an ordinary tool, a subagent launch or a failed tool.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -820,7 +810,8 @@ fn shimmer(palette: ShellPalette, beat: Beat) -> gpui::Canvas<()> {
 #[allow(clippy::too_many_arguments)]
 pub fn focus_sheet(
     state: &ui::State,
-    folio: Option<Folio<'_>>,
+    units: &[Unit],
+    jump: Option<String>,
     dock: Option<AnyElement>,
     presentation: Presentation,
     palette: ShellPalette,
@@ -829,10 +820,13 @@ pub fn focus_sheet(
     save_attachment: Rc<dyn Fn(u64, String, String, String)>,
     interaction: &TranscriptUi,
 ) -> AnyElement {
-    let Some((folio, unit)) = folio.and_then(|folio| {
-        let unit = folio.model.unit.clone()?;
-        Some((folio, unit))
-    }) else {
+    if units.is_empty()
+        && !state
+            .chat
+            .outbox
+            .iter()
+            .any(|item| state.chat.selected_session.as_ref() == Some(&item.session_id))
+    {
         return div()
             .flex()
             .flex_col()
@@ -849,7 +843,7 @@ pub fn focus_sheet(
             ))
             .child(conversation_inset().children(dock))
             .into_any_element();
-    };
+    }
     interaction.begin(
         state
             .chat
@@ -874,11 +868,7 @@ pub fn focus_sheet(
         }
         _ => None,
     };
-    let gates = if folio.model.latest {
-        crate::view::dockable_requests(state)
-    } else {
-        Vec::new()
-    };
+    let gates = crate::view::dockable_requests(state);
     let history = state.chat.transcript_history.as_ref().filter(|history| {
         displayed_phase(state)
             && state
@@ -898,15 +888,45 @@ pub fn focus_sheet(
         .map_or((&[][..], 0, None), |(messages, actionable)| {
             (messages.value.as_slice(), messages.revision, actionable)
         });
-    let list = entries(values, records, presentation, &gates);
-    let running = unit.status == Status::Running;
+    let mut list = entries(values, records, presentation, &gates);
+    let outgoing = state
+        .chat
+        .outbox
+        .iter()
+        .filter(|item| {
+            state.chat.selected_session.as_ref() == Some(&item.session_id)
+                && !values.iter().any(|message| message.id == item.id)
+        })
+        .map(|item| ui::Message {
+            id: item.id.clone(),
+            text: item.text.clone(),
+            delivery: item.status,
+            from_user: true,
+            author: String::new(),
+            created: 0,
+            streaming: false,
+            parts: Vec::new(),
+        })
+        .collect::<Vec<_>>();
+    list.extend(outgoing.iter().map(Entry::Prompt));
+    let prompts = units
+        .iter()
+        .map(|unit| (unit.id.as_str(), unit))
+        .collect::<std::collections::HashMap<_, _>>();
+    let status = units.last().map(|unit| unit.status);
+    let running = status == Some(Status::Running);
     let streaming = values
         .iter()
         .any(|message| message.streaming && !message.from_user);
     let live = liveness(animate, gates.len(), streaming);
     let calm_live = running || !gates.is_empty();
     let reveal = Reveal {
-        folio: unit.id.clone().into(),
+        folio: state
+            .chat
+            .selected_session
+            .clone()
+            .unwrap_or_default()
+            .into(),
         seen: interaction.revealed(),
         animate,
     };
@@ -931,7 +951,7 @@ pub fn focus_sheet(
     if !history_rows.is_empty() {
         rows.push(row(0.).flex().flex_col().gap_2().children(history_rows));
     }
-    let meta = {
+    let meta = |unit: &Unit| {
         let mut parts = Vec::new();
         if unit.steps > 0 {
             parts.push(plural(unit.steps, "step", "steps"));
@@ -942,7 +962,7 @@ pub fn focus_sheet(
         if !unit.attachments.is_empty() {
             parts.push(plural(unit.attachments.len(), "attachment", "attachments"));
         }
-        if !running
+        if unit.status != Status::Running
             && let Some(elapsed) = crate::view::format_tool_duration(ui::ToolTime {
                 created: Some(unit.started),
                 ran: None,
@@ -953,42 +973,6 @@ pub fn focus_sheet(
         }
         parts.join(" · ")
     };
-    let ordinal = folio.model.ordinal.map(|ordinal| format!("{ordinal:02}"));
-    let kicker = |ordinal: Option<String>| {
-        div()
-            .debug_selector(|| "focus-kicker".into())
-            .flex()
-            .items_center()
-            .gap_2()
-            .font_family(desk::MONO)
-            .text_size(px(13.))
-            .line_height(px(18.))
-            .children(ordinal.map(|ordinal| {
-                div()
-                    .font_weight(FontWeight::BOLD)
-                    .text_color(rgb(palette.accent_graphic))
-                    .child(ordinal)
-            }))
-            .child(div().text_color(rgb(palette.tertiary_ink)).child("PROMPT"))
-    };
-    if !list.iter().any(|entry| matches!(entry, Entry::Prompt(_))) {
-        rows.push(
-            row(4.)
-                .flex()
-                .flex_col()
-                .gap_2()
-                .child(kicker(ordinal.clone()))
-                .child(
-                    div()
-                        .font_family(desk::SERIF)
-                        .italic()
-                        .text_size(px(19.))
-                        .line_height(px(30.))
-                        .text_color(rgb(palette.secondary_ink))
-                        .child("Continued work"),
-                ),
-        );
-    }
     let mut gate_dock = dock;
     let stream_tail = list
         .iter()
@@ -998,6 +982,10 @@ pub fn focus_sheet(
             Entry::Prompt(message) => {
                 let scoper = Scoper::new(interaction, message.id.clone());
                 let texts = prompt_texts(message);
+                let meta = prompts
+                    .get(message.id.as_str())
+                    .map(|unit| meta(unit))
+                    .unwrap_or_default();
                 let (font_size, line_height) = match texts.as_slice() {
                     [(_, text)]
                         if text.chars().nth(160).is_none() && !text.contains(['\n', '\r']) =>
@@ -1009,6 +997,7 @@ pub fn focus_sheet(
                 let mut quote = div()
                     .id(format!("bubble-{}", message.id))
                     .scene_probe("focus-prompt-text")
+                    .scene_probe(&format!("focus-prompt-{}", message.id))
                     .debug_selector({
                         let id = format!("focus-prompt-{}", message.id);
                         move || id
@@ -1049,7 +1038,22 @@ pub fn focus_sheet(
                             .flex_col()
                             .gap_3()
                             .min_w_0()
-                            .child(kicker(ordinal.clone()))
+                            .when(jump.as_ref() == Some(&message.id), |column| {
+                                let scroll = interaction.scroll().clone();
+                                column.child(
+                                    canvas(
+                                        |_, _, _| (),
+                                        move |bounds, (), window, _| {
+                                            let mut offset = scroll.offset();
+                                            offset.y += scroll.bounds().origin.y - bounds.origin.y;
+                                            scroll.set_offset(offset);
+                                            window.refresh();
+                                        },
+                                    )
+                                    .absolute()
+                                    .inset_0(),
+                                )
+                            })
                             .child(quote)
                             .when(!attachments.is_empty(), |column| {
                                 column.child(div().flex().flex_col().gap_1().children(attachments))
@@ -1245,7 +1249,7 @@ pub fn focus_sheet(
     if let Some(card) = gate_dock {
         rows.push(row(4.).child(div().min_w_0().child(card)));
     }
-    if !calm_live && matches!(unit.status, Status::Done | Status::Failed) {
+    if !calm_live && outgoing.is_empty() && matches!(status, Some(Status::Done | Status::Failed)) {
         rows.push(row(10.).child(ornament(palette, true)));
     }
     let count = rows.len();
@@ -1266,7 +1270,6 @@ pub fn focus_sheet(
                 .enumerate()
                 .map(|(order, row)| reveal.wrap(row, order, order + 1 == count)),
         );
-    let map = folio_map(&folio, gates.len(), palette);
     div()
         .relative()
         .flex()
@@ -1292,7 +1295,6 @@ pub fn focus_sheet(
                         .child(tracker(interaction)),
                 ),
         )
-        .children(map)
         .children(overlay)
         .children(feedback_view(interaction, palette))
         .into_any_element()
@@ -1391,188 +1393,6 @@ pub fn gate_decision(
             .border_color(rgb(palette.accent_graphic))
     })
     .hover(move |style| style.bg(rgb(palette.hover)))
-}
-
-struct FolioTip {
-    title: SharedString,
-    palette: ShellPalette,
-}
-
-impl Render for FolioTip {
-    fn render(&mut self, _: &mut Window, _: &mut gpui::Context<Self>) -> impl IntoElement {
-        div()
-            .max_w(px(320.))
-            .px(px(10.))
-            .py(px(6.))
-            .rounded(px(6.))
-            .border_1()
-            .border_color(rgb(self.palette.subtle))
-            .bg(rgb(self.palette.sheet))
-            .shadow(desk::lifted(self.palette))
-            .text_size(px(12.))
-            .text_color(rgb(self.palette.ink))
-            .child(self.title.clone())
-    }
-}
-
-#[derive(IntoElement)]
-struct FolioMap {
-    rows: Vec<(SharedString, Stateful<Div>)>,
-    palette: ShellPalette,
-    selected: usize,
-    older: bool,
-}
-
-impl RenderOnce for FolioMap {
-    fn render(self, window: &mut Window, cx: &mut gpui::App) -> impl IntoElement {
-        let palette = self.palette;
-        let offset = usize::from(self.older);
-        let selected = self.selected + offset;
-        let scroll = window.use_keyed_state(("folio-map-scroll", selected), cx, |_, _| {
-            let scroll = gpui::ScrollHandle::new();
-            scroll.scroll_to_item(selected);
-            scroll
-        });
-        let scroll = scroll.read(cx).clone();
-        let mut group = div()
-            .absolute()
-            .top(px(16.))
-            .right_0()
-            .w(px(MAP_RAIL))
-            .max_h(relative(0.5))
-            .py_1()
-            .rounded(px(8.))
-            .border_1()
-            .border_color(gpui::transparent_black())
-            .occlude()
-            .debug_selector(|| "focus-folio-map".into())
-            .id("focus-folio-map")
-            .overflow_y_scroll()
-            .role(Role::Group)
-            .aria_label("Prompt map")
-            .flex()
-            .flex_col()
-            .items_end()
-            .gap(px(2.));
-        if self.older {
-            group = group.child(
-                div()
-                    .pr(px(6.))
-                    .text_size(px(11.))
-                    .text_color(rgb(palette.tertiary_ink))
-                    .child("⋯"),
-            );
-        }
-        let mut keyboard = false;
-        for (index, (key, row)) in self.rows.into_iter().enumerate() {
-            let focus = window.use_keyed_state(key, cx, |_, cx| cx.focus_handle().tab_stop(true));
-            let focus = focus.read(cx);
-            if window.last_input_was_keyboard() && focus.is_focused(window) {
-                keyboard = true;
-                scroll.scroll_to_item(index + offset);
-            }
-            group = group.child(row.track_focus(focus));
-        }
-        let expand = |style: gpui::StyleRefinement| {
-            style
-                .w(px(MAP_WIDTH))
-                .bg(shell::alpha(palette.sheet, 0.92))
-                .border_color(rgb(palette.divider))
-                .shadow(desk::raised(palette))
-        };
-        group
-            .scene_probe("focus-folio-map")
-            .track_scroll(&scroll)
-            .when(keyboard, |mut group| {
-                group.style().refine(&expand(Default::default()));
-                group
-            })
-            .hover(expand)
-    }
-}
-
-fn folio_map(folio: &Folio<'_>, gates: usize, palette: ShellPalette) -> Option<FolioMap> {
-    let last = folio.units.len().checked_sub(1)?;
-    let current = folio.model.index?;
-    let mut rows = Vec::with_capacity(folio.units.len());
-    for tick in &folio.model.ticks {
-        let Tick::Unit {
-            index,
-            status,
-            label,
-            ..
-        } = tick
-        else {
-            continue;
-        };
-        let Some(unit) = folio.units.get(*index) else {
-            continue;
-        };
-        let selected = current == *index;
-        let tone = if selected {
-            palette.current_ink
-        } else if (*index == last && gates > 0) || *status == Status::Failed {
-            palette.danger_ink
-        } else {
-            palette.tertiary_ink
-        };
-        let number = folio.model.ordinal.map(|_| format!("{:02}", index + 1));
-        let title = SharedString::from(crate::view::safe_text(label));
-        let name = match &number {
-            Some(number) => format!("Open prompt {number}: {title}"),
-            None => format!("Open prompt: {title}"),
-        };
-        let open = folio.open.clone();
-        let id = unit.id.clone();
-        let tip = title.clone();
-        rows.push((
-            format!("focus-map-{}", unit.id).into(),
-            super::action_button_with_body(
-                format!("focus-folio-{index}"),
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_end()
-                    .h(px(24.))
-                    .min_w_0()
-                    .text_color(rgb(tone))
-                    .font_weight(if selected {
-                        FontWeight::SEMIBOLD
-                    } else {
-                        FontWeight::NORMAL
-                    })
-                    .child(div().min_w_0().truncate().text_size(px(13.)).child(title))
-                    .child(
-                        div()
-                            .flex_none()
-                            .w(px(MAP_RAIL - 2.))
-                            .text_center()
-                            .font_family(desk::MONO)
-                            .text_size(px(12.))
-                            .child(number.unwrap_or_else(|| "–".into())),
-                    ),
-                name,
-                Some(selected),
-                Rc::new(move || open(id.clone())),
-            )
-            .w_full()
-            .flex_none()
-            .px_0()
-            .py_0()
-            .rounded(px(4.))
-            .hover(move |style| style.bg(rgb(palette.hover)))
-            .tooltip(move |_, cx| {
-                let title = tip.clone();
-                cx.new(|_| FolioTip { title, palette }).into()
-            }),
-        ));
-    }
-    Some(FolioMap {
-        rows,
-        palette,
-        selected: current,
-        older: matches!(folio.model.ticks.first(), Some(Tick::Older)),
-    })
 }
 
 #[cfg(test)]

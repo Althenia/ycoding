@@ -5,7 +5,7 @@ import { Modal } from "../../ui/modal"
 import type { ModelOption } from "../catalog"
 import type { ModelRefView } from "../projection"
 import { modelEffortNotice } from "../view-model"
-import { defaultVariantForModel, effortLabel, effortLevel, modelSelection, modelSpeeds, orderedModelOptions, orderedVariants, pickModelOption, profileForModel, switchModelSpeed, variantsForModel, type ModelSpeed } from "./composer-logic"
+import { defaultVariantForModel, effortLabel, effortLevel, footerModelName, modelSelection, modelSpeeds, orderedModelOptions, orderedVariants, pickModelOption, profileForModel, switchModelSpeed, variantsForModel, type ModelSpeed } from "./composer-logic"
 
 const sparkles = [
   { x: 6, y: 34, delay: 0, size: 2 }, { x: 13, y: 66, delay: 0.7, size: 1.5 }, { x: 21, y: 28, delay: 1.3, size: 2.5 },
@@ -32,6 +32,7 @@ export function ModelControl(props: { readonly models: readonly ModelOption[]; r
   const option = createMemo(() => props.models.find((item) => item.providerID === selected()?.providerID && item.id === selected()?.id))
   const speeds = createMemo(() => modelSpeeds(props.models, selected()))
   const displayOption = () => speeds()?.base ?? option()
+  const name = () => footerModelName(props.selected, displayOption())
   const stops = () => orderedVariants(variantsForModel(option(), selected()?.profile))
   const selectedIndex = () => {
     const variant = selected()?.variant
@@ -177,8 +178,8 @@ export function ModelControl(props: { readonly models: readonly ModelOption[]; r
   })
   const settingsAction = () => <button type="button" class="button button--ghost button--icon model-control__list-settings" aria-label="Model settings" onClick={returnToSettings}><Icon name="settings" /></button>
   return <div class="model-control">
-    <button ref={trigger} type="button" class="model-control__trigger" classList={{ "mini-picker__trigger--pending": props.pending }} aria-label="Model" aria-description={`${displayOption()?.name ?? props.selected?.id ?? "Model"}${selected()?.profile ? `; profile ${selected()?.profile}` : ""}${props.pending ? "; applies with your next send" : ""}`} aria-expanded={open()} aria-haspopup="dialog" disabled={props.disabled} onClick={() => { if (open()) close(); else openModels() }}>
-      <span class="status-footer__bolt" data-tier={speeds()?.active ?? "standard"} aria-hidden="true">ϟ</span><span class="model-control__name">{displayOption()?.name ?? props.selected?.id ?? "Model"}</span><Show when={selected()?.profile}><span class="model-control__effort">{selected()?.profile}</span></Show><Show when={stops().length && selected()?.variant !== undefined}><span class="model-control__effort">{effort()}</span></Show><Icon name="chevron-down" />
+    <button ref={trigger} type="button" class="model-control__trigger" classList={{ "mini-picker__trigger--pending": props.pending }} aria-label="Model" aria-description={`${name()}${selected()?.profile ? `; profile ${selected()?.profile}` : ""}${props.pending ? "; applies with your next send" : ""}`} aria-expanded={open()} aria-haspopup="dialog" disabled={props.disabled} onClick={() => { if (open()) close(); else openModels() }}>
+      <span class="status-footer__bolt" data-tier={speeds()?.active ?? "standard"} aria-hidden="true">ϟ</span><span class="model-control__name">{name()}</span><Show when={selected()?.profile}><span class="model-control__effort">{selected()?.profile}</span></Show><Show when={stops().length && selected()?.variant !== undefined}><span class="model-control__effort">{effort()}</span></Show><Icon name="chevron-down" />
     </button>
     <Show when={open()}><Portal ref={(portal) => portal.addEventListener("keydown", escape, { capture: true })}>{(() => {
       const content = <div ref={surface} class="mini-picker__surface model-control__surface" classList={{ "mini-picker__surface--sheet": compact(), "model-control__surface--dragging": drag() !== undefined }} data-level={level()} style={compact() ? undefined : { left: `${position().left}px`, top: `${position().top}px`, width: `${position().width}px` }} role={compact() ? undefined : "dialog"} aria-label={compact() ? undefined : panelLabel()} onKeyDown={(event) => {

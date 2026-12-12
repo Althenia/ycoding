@@ -200,3 +200,8 @@ test("the model picker opens at a comfortable size with a green search focus rin
   const control = Bun.file(new URL("./model-control.tsx", import.meta.url)).text()
   return control.then((text) => { expect(text).toContain("Math.min(380, window.innerWidth - 16)") })
 })
+
+test("large attachment batches scroll within the tray, leaving the draft and its suggestions in reach", () => {
+  expect(base(".composer__attachments")).toMatchObject({ "overflow-y": "auto", "overscroll-behavior": "contain", "max-block-size": "max(var(--yc-hit-min), 20dvh)" })
+  expect(base(".mini-composer__suggestions")).toMatchObject({ position: "absolute", "z-index": "var(--yc-z-overlay)" })
+})

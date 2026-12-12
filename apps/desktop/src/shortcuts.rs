@@ -247,7 +247,7 @@ mod tests {
         let fixture = Fixture::new("list", None);
         let editor = ShortcutEditor::load(fixture.file());
         assert_eq!(editor.action(), "palette");
-        assert_eq!(editor.current(true), "⌘+K, Ctrl+P");
+        assert_eq!(editor.current(true), "⌘+K, ⌘+P");
         assert_eq!(editor.current(false), "Ctrl+K, Ctrl+P");
         let rows = editor.rows(true);
         assert_eq!(rows.len(), 70);

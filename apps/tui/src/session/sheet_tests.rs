@@ -101,15 +101,13 @@ fn views_render_at_reference_sizes() {
         let board = crate::testing::grid(&view::frame(&app, size)).rows();
         let joined = board.join("\n");
         assert!(joined.contains("TIMELINE"), "{size:?}:\n{joined}");
-        let prompt = |n: usize| {
-            board
-                .iter()
-                .position(|row| row.contains(&format!("PROMPT {n}")))
-        };
-        assert!(prompt(2).is_some(), "{size:?}:\n{joined}");
-        assert_eq!(
-            prompt(1),
-            None,
+        assert!(
+            joined.contains("Fix the overflow bug"),
+            "{size:?}:\n{joined}"
+        );
+        assert!(!joined.contains("PROMPT 2"), "{joined}");
+        assert!(
+            !joined.contains("Explain the parser"),
             "the Board shows only the selected unit at {size:?}:\n{joined}"
         );
         if size.0 >= 120 {
@@ -650,8 +648,8 @@ fn wide_board_shows_the_selected_unit_in_four_role_lanes() {
             1,
             "only the selected unit is drawn at {size:?}:\n{board}"
         );
-        assert!(board.contains("PROMPT 5"), "{size:?}:\n{board}");
-        let (prompt, _) = locate(&rows, "PROMPT 5").expect("prompt");
+        assert!(board.contains("Clear the stale"), "{size:?}:\n{board}");
+        let (prompt, title_y) = locate(&rows, "PROMPT").expect("prompt");
         let (agent, _) = locate(&rows, "CLAUDE-OPUS-4-6").expect("agent");
         let (shell, _) = locate(&rows, "SHELL").expect("shell");
         let (gate, gate_row) = locate(&rows, "▌  ▸ ◆ APPROVAL GATE").expect("gate");
@@ -664,8 +662,7 @@ fn wide_board_shows_the_selected_unit_in_four_role_lanes() {
         assert_eq!(map, gate, "the minimap shares the gate lane:\n{board}");
         assert!(map_row > gate_row, "{board}");
         let grid = crate::testing::grid(&view::frame(&app, size));
-        let (title_x, title_y) = locate(&rows, "PROMPT 5").expect("prompt");
-        let panel = grid[(title_x as u16, title_y as u16)].bg;
+        let panel = grid[(prompt as u16, title_y as u16)].bg;
         let cards = |range: std::ops::Range<usize>| {
             range
                 .filter(|&y| (0..size.0).any(|x| grid[(x as u16, y as u16)].bg == panel))
@@ -718,8 +715,8 @@ fn board_wires_join_adjacent_lanes_of_the_selected_unit_only() {
     }
     let (count, earlier) = wires(&app);
     assert!(
-        earlier.contains("PROMPT 4")
-            && !earlier.contains("PROMPT 5")
+        earlier.contains("Add a regression test")
+            && !earlier.contains("Clear the stale")
             && !earlier.contains("APPROVAL GATE"),
         "{earlier}"
     );
@@ -743,17 +740,17 @@ fn board_navigation_moves_lane_to_lane_then_unit_to_unit_and_follows_again() {
         app.edit(Key::Char('h'), size);
     }
     assert_eq!(focused(&app), crate::sheet::Key::Prompt("u4".into()));
-    assert!(screen(&app, size).contains("PROMPT 5"));
+    assert!(screen(&app, size).contains("Clear the stale"));
     app.edit(Key::Char('h'), size);
     assert_eq!(focused(&app), crate::sheet::Key::Prompt("u3".into()));
     let shown = screen(&app, size);
     assert!(
-        shown.contains("PROMPT 4") && !shown.contains("PROMPT 5"),
+        shown.contains("Add a regression test") && !shown.contains("Clear the stale"),
         "{shown}"
     );
     assert!(shown.contains("pinned"), "{shown}");
     app.edit(Key::Char('f'), size);
-    assert!(screen(&app, size).contains("PROMPT 5"));
+    assert!(screen(&app, size).contains("Clear the stale"));
     assert_eq!(focused(&app), crate::sheet::Key::Gate("per_bench".into()));
 }
 
@@ -870,7 +867,7 @@ fn long_sessions_draw_the_selected_unit_with_a_folio_and_offer_older_history() {
             "one unit at {size:?}:\n{board}"
         );
         assert!(
-            board.contains("PROMPT 60") && board.contains("Answer 60"),
+            board.contains("Question 60") && board.contains("Answer 60"),
             "newest unit followed at {size:?}:\n{board}"
         );
         if size.0 >= 120 {
@@ -981,7 +978,7 @@ fn the_timeline_is_one_continuous_chronology_of_every_resident_prompt() {
     let joined = rows.join("\n");
     let header = |rows: &[String], n: usize| {
         rows.iter()
-            .position(|row| row.contains(&format!("{n:02}  Question {n}")))
+            .position(|row| row.contains('●') && row.contains(&format!("Question {n}")))
     };
     let newest = header(&rows, 3).unwrap_or_else(|| panic!("the newest prompt:\n{joined}"));
     let reply = rows
@@ -1194,7 +1191,16 @@ fn atelier_scenes_render_and_capture() {
                 "Message YCoding…",
             ],
         ),
-        ("board", &["MINIMAP", "APPROVAL GATE", "FOLIO", "PROMPT 8"]),
+        (
+            "board",
+            &[
+                "MINIMAP",
+                "APPROVAL GATE",
+                "FOLIO",
+                "PROMPT",
+                "Clear the stale",
+            ],
+        ),
         ("focus", &["Permission · bash", "Clear the stale benchmark"]),
         ("live", &["Working", "to interrupt", "└ Running"]),
         ("timeline", &["TIMELINE", "├──╮", "├──╯", "✕", "needs you"]),
@@ -1556,7 +1562,7 @@ fn board_prompt_sheet_carries_its_real_image_inside_its_own_bounds() {
     let (rows, images) = slices(&app, (160, 48));
     let top = rows
         .iter()
-        .position(|row| row.contains("PROMPT 2"))
+        .position(|row| row.contains("PROMPT"))
         .expect("prompt 2 sheet");
     let footer = rows
         .iter()
@@ -3068,8 +3074,9 @@ fn timeline_lanes_fork_run_in_parallel_and_merge_back_for_the_studio() {
     let rows = the_timeline_text(&app, (160, 40));
     let section = rows
         .iter()
-        .position(|row| row.contains("05  Clear the stale benchmark"))
+        .position(|row| row.contains('●') && row.contains("Clear the stale benchmark"))
         .unwrap_or_else(|| panic!("the newest prompt opens its section:\n{}", rows.join("\n")));
+    assert!(!rows[section].contains("05  Clear the stale benchmark"));
     let at = |needle: &str| {
         rows.iter()
             .skip(section)
@@ -3418,7 +3425,7 @@ fn focus_wraps_long_prompts_at_the_available_edge() {
 }
 
 #[test]
-fn focus_sets_each_prompt_as_a_pull_quote_under_a_folio_ordinal() {
+fn focus_sets_each_prompt_as_an_unnumbered_pull_quote() {
     let mut app = studio();
     app.sheets.view = View::Focus;
     app.presentation_time = Some(0);
@@ -3432,12 +3439,12 @@ fn focus_sets_each_prompt_as_a_pull_quote_under_a_folio_ordinal() {
         "the spine node leads the quote: {}",
         wide[quote]
     );
+    assert_eq!(wide[quote - 1].trim(), "│");
     assert!(
-        wide[quote - 2].contains("05 ────") && wide[quote - 1].trim() == "│",
-        "the ordinal opens the unit a blank row above the quote: {}",
-        wide[quote - 2]
+        !wide
+            .iter()
+            .any(|row| row.contains("05 ────") || row.contains("04 ────"))
     );
-    assert!(wide.iter().any(|row| row.contains("04 ────")));
     assert!(
         wide.iter()
             .all(|row| !row.contains("╭") || !row.contains("Clear the stale")),
@@ -3502,14 +3509,18 @@ fn focus_tables_use_the_transcript_width_without_stretching_prose() {
 #[test]
 fn tall_session_chrome_pads_the_outer_edges() {
     let mut app = fixture();
+    app.autonomy = json!({"effective": {"execution": "full_access"}});
     for view in [View::Board, View::Focus, View::Timeline] {
         app.sheets.view = view;
-        for height in [24, 32, 52] {
-            let frame = view::frame(&app, (200, height));
+        for (width, height) in [(200, 31), (200, 32), (80, 24), (200, 52)] {
+            let frame = view::frame(&app, (width, height));
             let pad = usize::from(height >= 32);
             assert_eq!(frame.lines.len(), height);
             assert!(frame.lines[pad].text.contains("BOARD"));
-            assert!(frame.lines[height - 1 - pad].text.contains("commands"));
+            assert!(frame.lines[pad].text.contains("FULL ACCESS"));
+            let footer = &frame.lines[height - 1 - pad].text;
+            assert!(footer.contains("Full Access"), "{footer}");
+            assert!(footer.contains("commands"));
             assert!(frame.lines[pad].text.starts_with(" YCoding   "));
             assert!(
                 frame.lines[pad + 1]
@@ -3520,6 +3531,19 @@ fn tall_session_chrome_pads_the_outer_edges() {
             if pad > 0 {
                 assert!(frame.lines[0].text.trim().is_empty());
                 assert!(frame.lines[height - 1].text.trim().is_empty());
+            }
+            for y in [pad + 1, height - 2 - pad] {
+                let expected = if pad > 0 {
+                    crate::chrome::CHROME
+                } else {
+                    crate::chrome::BACKGROUND
+                };
+                for (style, _) in terminal::cells(&frame.lines[y], width) {
+                    assert_eq!(
+                        style.background_color,
+                        Some(crate::ink::token(&app, expected))
+                    );
+                }
             }
         }
     }
@@ -3852,10 +3876,9 @@ fn the_timeline_separates_prompts_with_a_rule_and_ties_replies_to_the_thread() {
     for size in [(200, 52), (160, 42)] {
         let rows = the_timeline_text(&app, size);
         let joined = rows.join("\n");
-        let newest = crate::sheet_view::model(&app).units.len();
         let prompt = rows
             .iter()
-            .position(|row| row.contains('●') && row.contains(&format!("{newest:02}  ")))
+            .position(|row| row.contains('●') && row.contains("Clear the stale benchmark"))
             .unwrap_or_else(|| panic!("the newest prompt at {size:?}:\n{joined}"));
         assert!(
             rows[..prompt]
@@ -4057,6 +4080,101 @@ fn the_ribbon_centers_ordinals_over_segments_and_a_reply_is_a_raised_card_on_the
     let text = terminal::cell_width(&rows[y][..text]);
     assert!(text >= card + 2, "the card pads its text");
     assert_eq!(format!("{:?}", at(text, y).bg), fill);
+}
+
+#[test]
+fn board_and_timeline_complete_slash_commands() {
+    for view in [View::Board, View::Timeline] {
+        let size = (80, 24);
+        let mut app = fixture();
+        app.sheets.view = view;
+        app.commands = vec![json!({"name":"ztest"}), json!({"name":"ztesttwo"})];
+        app.edit(Key::Char('i'), size);
+        app.edit(Key::Char('/'), size);
+        assert!(screen(&app, size).contains("/ COMMANDS"), "{view:?}");
+        app.edit(Key::Escape, size);
+        assert!(app.sheets.composing);
+        for c in "/ztest".chars() {
+            app.edit(Key::Char(c), size);
+        }
+        let shown = screen(&app, size);
+        let mut choices = shown
+            .lines()
+            .filter(|row| row.contains('┃') && row.contains("/ztest"));
+        assert!(choices.next().unwrap().contains("/ztest "), "{shown}");
+        assert!(choices.next().unwrap().contains("/ztesttwo"), "{shown}");
+        app.edit(Key::Down, size);
+        assert_eq!(app.slash, Some(1));
+        app.edit(Key::Tab, size);
+        assert_eq!(app.draft.text(), "/ztesttwo ");
+        assert!(!screen(&app, size).contains("/ COMMANDS"));
+        assert_eq!(app.sheets.view, view);
+        assert!(!app.sheets.pinned);
+        app.edit(Key::Escape, size);
+        assert!(!app.sheets.composing);
+    }
+}
+
+#[test]
+fn board_and_timeline_complete_mentions() {
+    for view in [View::Board, View::Timeline] {
+        let size = (160, 48);
+        let mut app = fixture();
+        app.sheets.view = view;
+        app.agents = vec![json!({"id":"helper","name":"Helper","mode":"subagent"})];
+        for c in "i@hel".chars() {
+            app.edit(Key::Char(c), size);
+        }
+        let frame = view::frame(&app, size);
+        let (_, y) = frame.cursor.unwrap();
+        assert!(
+            frame.lines[usize::from(y) - 3].text.contains("@helper"),
+            "{view:?}"
+        );
+        app.edit(Key::Enter, size);
+        assert_eq!(app.draft.text(), "@helper ");
+        assert!(app.sheets.composing);
+        assert_eq!(app.sheets.view, view);
+    }
+}
+
+#[test]
+fn board_and_timeline_preview_draft_thumbnails() {
+    use crate::graphics::decode::tests::{png_bytes, solid};
+    for view in [View::Board, View::Timeline] {
+        let mut app = fixture();
+        app.sheets.view = view;
+        app.edit(Key::Char('i'), (80, 24));
+        app.draft.attach(
+            ["one.png", "two.png"]
+                .into_iter()
+                .map(|name| crate::clipboard::File {
+                    name: name.into(),
+                    mime: "image/png",
+                    bytes: png_bytes(&solid(80, 40, [255, 0, 0, 255])),
+                })
+                .collect(),
+        );
+        for size in [(80, 24), (160, 48)] {
+            let frame = view::frame(&app, size);
+            let (_, y) = frame.cursor.unwrap();
+            let label = usize::from(y) - 3;
+            assert!(
+                frame.lines[label].text.contains("2 two.png"),
+                "{view:?} {size:?}"
+            );
+            let row = label - crate::pictures::THUMB_ROWS;
+            let col = usize::from(frame.lines[row].images[1].col);
+            assert!(!view::board_rows(&app, size).contains(&row));
+            app.edit(Key::MouseDown { row, col }, size);
+            app.edit(Key::Click { row, col }, size);
+            assert!(matches!(app.modal, Modal::Image(_)));
+            assert!(screen(&app, size).contains("two.png"));
+            app.edit(Key::Escape, size);
+            assert!(app.sheets.composing);
+            assert_eq!(app.sheets.view, view);
+        }
+    }
 }
 
 #[test]

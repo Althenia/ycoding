@@ -85,7 +85,7 @@ test("tool and reasoning rows sit flat on the canvas until opened, notices stay 
   const board = parseStylesheet("board.css", await Bun.file(new URL("./board.css", import.meta.url)).text())
   expect(board.rules.some((rule) => rule.header.includes(".transcript-navigation") && Object.keys(rule.declarations).some((property) => property.startsWith("margin-inline")))).toBe(false)
   expect(rulesFor(nav, ".transcript-navigation__tick")).toMatchObject({ "inline-size": "100%", "min-block-size": "var(--yc-control-h-dense)" })
-  expect(rulesFor(nav, ".transcript-navigation__tick-mark")["font-variant-numeric"]).toBe("tabular-nums")
+  expect(rulesFor(nav, ".transcript-navigation__tick-mark")).toMatchObject({ background: "currentColor", "block-size": "2px" })
   expect(rulesFor(nav, ".transcript-navigation__tick-title")).toMatchObject({ "text-overflow": "ellipsis", "white-space": "nowrap" })
   expect(rulesFor(nav, ".transcript-navigation__tick--visible").color).toBe("var(--yc-accent-ink)")
 })

@@ -464,7 +464,7 @@ describe("transcript rendering", () => {
     } finally { await page.close() }
   }, 20_000)
 
-  test("floats the prompt map in the right gutter without taking transcript width, opening numbered, titled rows over the transcript with an on-screen preview", async () => {
+  test("floats the prompt map in the right gutter without taking transcript width, opening unnumbered titled rows over the transcript with an on-screen preview", async () => {
     const page = await browser!.openPage()
     try {
       await page.setViewport(1440, 900)
@@ -480,7 +480,7 @@ describe("transcript rendering", () => {
       expect(geometry.tickWidth).toBe(await page.evaluate(`document.querySelector('.transcript-navigation__ticks').getBoundingClientRect().width`, decodeNumber))
       expect(geometry.railWidth - geometry.tickWidth).toBe(10)
       expect(geometry.previewRight).toBeLessThanOrEqual(geometry.viewport)
-      expect(await page.evaluate(`[...document.querySelectorAll('.transcript-navigation__tick')].every(tick => /^\\d+$/.test(tick.querySelector('.transcript-navigation__tick-mark')?.textContent ?? '') && (tick.querySelector('.transcript-navigation__tick-title')?.textContent ?? '').length > 0)`)).toBe(true)
+      expect(await page.evaluate(`[...document.querySelectorAll('.transcript-navigation__tick')].every(tick => tick.querySelector('.transcript-navigation__tick-mark')?.textContent === '' && (tick.querySelector('.transcript-navigation__tick-title')?.textContent ?? '').length > 0)`)).toBe(true)
       expect(await page.evaluate(`document.querySelector('.transcript-navigation__controls [aria-label="Jump to top"]') !== null && document.querySelector('.transcript-navigation__rail [aria-label^="Jump to"]') === null`)).toBe(true)
       await page.evaluate(`(() => { const root = document.querySelector('.workspace__scroll'); root.dispatchEvent(new WheelEvent('wheel', { bubbles: true, deltaY: -200 })); root.scrollTop = 0 })()`)
       for (let i = 0; i < 20 && !await page.evaluate(`document.querySelector('.transcript-navigation__controls [aria-label="Jump to latest"]')`); i++) await Bun.sleep(20)

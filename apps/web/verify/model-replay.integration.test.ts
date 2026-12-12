@@ -714,12 +714,12 @@ test("a confirmed local choice releases its override, an external model owns lat
     const beforeRead = await h.page.evaluate(`window.modelReplayStore.state().view.updatedAt ?? 0`, decodeNumber)
     h.external({ providerID: "openai", id: "model-a", variant: "max" })
     await wait(h.page, `window.modelReplayStore.state().view.updatedAt > ${beforeRead}`)
-    expect(await h.page.evaluate(`document.querySelector('.model-control__name').textContent`)).toBe("Model B")
+    expect(await h.page.evaluate(`document.querySelector('.model-control__name').textContent`)).toBe("OpenAI/Model B")
     await send(h.page, "Confirm B")
     await wait(h.page, `window.modelReplayStore.state().selectedSessionInfo?.model?.id === 'model-b' && document.querySelector('textarea').value === ''`)
     h.external({ providerID: "openai", id: "model-c", variant: "medium" })
     await wait(h.page, `window.modelReplayStore.state().selectedSessionInfo?.model?.id === 'model-c'`)
-    expect(await h.page.evaluate(`document.querySelector('.model-control__name').textContent`)).toBe("Model C")
+    expect(await h.page.evaluate(`document.querySelector('.model-control__name').textContent`)).toBe("OpenAI/Model C")
     await send(h.page, "Follow C")
     await wait(h.page, `document.querySelector('textarea').value === ''`)
     expect(h.relay.requests.filter((request) => request.operation === "session.switchModel")).toHaveLength(1)
@@ -775,7 +775,7 @@ test("an existing Session without a model uses the catalog default identity, not
   const configuredDefault = { providerID: "openai", id: "model-a", variant: "high", profile: "profileA" }
   const h = await harness(null, preferred, configuredDefault)
   try {
-    expect(await h.page.evaluate(`document.querySelector('.model-control__name').textContent`)).toBe("Model A")
+    expect(await h.page.evaluate(`document.querySelector('.model-control__name').textContent`)).toBe("OpenAI/Model A")
     expect(await h.page.evaluate(`document.querySelector('.model-control__effort').textContent`)).toBe("profileA")
     expect(await h.page.evaluate(`JSON.parse(localStorage.getItem('ycoding.remote.preferred-model'))`)).toEqual(preferred)
     await openModelSettings(h.page)
@@ -791,7 +791,7 @@ test("an existing Session without a model uses the catalog default identity, not
     expect(await h.page.evaluate(`JSON.parse(localStorage.getItem('ycoding.remote.preferred-model'))`)).toEqual(configuredDefault)
     await h.page.evaluate(`window.modelReplayShowWorkspace()`)
     await wait(h.page, `document.querySelector('.model-control__trigger')?.disabled === false`)
-    expect(await h.page.evaluate(`document.querySelector('.model-control__name').textContent`)).toBe("Model A")
+    expect(await h.page.evaluate(`document.querySelector('.model-control__name').textContent`)).toBe("OpenAI/Model A")
     expect(await h.page.evaluate(`document.querySelector('.model-control__effort').textContent`)).toBe("profileA")
   } finally { await h.close() }
 })
@@ -874,7 +874,7 @@ test("model choices persist as recent-first rows, keep provider groups stable, a
     await h.page.pressKey("ArrowDown", "ArrowDown", 35)
     expect(await h.page.evaluate(`document.querySelector('.mini-picker__option--active')?.childNodes[0].textContent.trim()`)).toBe("Model C")
     await h.page.pressKey("Enter", "Enter", 35)
-    expect(await h.page.evaluate(`document.querySelector('.model-control__name').textContent`)).toBe("Model C")
+    expect(await h.page.evaluate(`document.querySelector('.model-control__name').textContent`)).toBe("OpenAI/Model C")
     expect(h.relay.requests.filter((request) => request.operation === "session.switchModel")).toHaveLength(0)
   } finally { await h.close() }
 })

@@ -8,21 +8,16 @@
 .transcript-navigation__history-error button { min-block-size:var(--yc-hit-min); min-inline-size:var(--yc-hit-min); color:var(--yc-accent-ink); border:0; border-radius:var(--yc-radius-control); background:transparent; }
 .transcript-navigation__item:focus-visible { outline:2px solid var(--yc-focus); outline-offset:2px; border-radius:var(--yc-radius-card); }
 .transcript-navigation__rail-slot { position:sticky; top:var(--yc-space-3); block-size:0; z-index:1; }
-/* The prompt map floats at the top-right of the Focus sheet and takes no width from the transcript: at rest it is a
-   column of prompt numbers in the right gutter; on hover or keyboard focus it opens leftward over the transcript as a
-   floating sheet of "NN · title" rows. The prompt in view reads in the accent ink. */
 .transcript-navigation__rail { display:none; position:absolute; inset-block-start:0; inset-inline-start:100%; inline-size:var(--conversation-inset, var(--yc-gutter)); max-block-size:50vh; border-radius:var(--yc-radius-sheet); }
-.transcript-navigation__rail .transcript-navigation__tick-mark::after { content:none; }
 .transcript-navigation__rail .transcript-navigation__tick-title { display:none; }
 .transcript-navigation__rail:is(:hover, :focus-within) { z-index:2; inset-inline-start:auto; inset-inline-end:calc(-1 * var(--conversation-inset, var(--yc-gutter))); inline-size:var(--focus-map, 16rem); padding:var(--yc-space-1); border:var(--yc-border-width) solid var(--yc-line-divider); background:var(--yc-plane-sheet); box-shadow:var(--yc-elevation-float); }
-.transcript-navigation__rail:is(:hover, :focus-within) .transcript-navigation__tick-mark::after { content:"·"; }
 .transcript-navigation__rail:is(:hover, :focus-within) .transcript-navigation__tick-title { display:inline; }
 @media (forced-colors: active) { .transcript-navigation__rail:is(:hover, :focus-within) { border:1px solid CanvasText; } }
 .transcript-navigation__ticks { display:grid; grid-template-columns:minmax(0, 1fr); gap:var(--yc-space-1); min-block-size:0; max-block-size:50vh; margin:0; padding:0; overflow-y:auto; list-style:none; }
 .transcript-navigation__tick { display:flex; align-items:baseline; justify-content:flex-end; gap:var(--yc-space-2); inline-size:100%; min-inline-size:0; min-block-size:var(--yc-control-h-dense); padding:0 var(--yc-space-1); border:0; border-radius:var(--yc-radius-detail); background:transparent; color:var(--yc-ink-tertiary); font:var(--yc-size-2xs)/var(--yc-leading-2xs) var(--yc-font-mono); letter-spacing:var(--yc-tracking-wide); text-align:end; }
 .transcript-navigation__rail:is(:hover, :focus-within) .transcript-navigation__tick { justify-content:flex-start; align-items:center; text-align:start; }
-.transcript-navigation__tick-mark { flex:none; font-variant-numeric:tabular-nums; }
-.transcript-navigation__tick-mark::after { content:"·"; margin-inline-start:var(--yc-space-2); }
+.transcript-navigation__tick-mark { flex:none; align-self:center; inline-size:var(--yc-space-2); block-size:2px; background:currentColor; }
+.transcript-navigation__tick--visible .transcript-navigation__tick-mark { inline-size:var(--yc-space-4); block-size:3px; }
 .transcript-navigation__tick-title { min-inline-size:0; overflow:hidden; white-space:nowrap; text-overflow:ellipsis; }
 .transcript-navigation__tick--visible { color:var(--yc-accent-ink); font-weight:var(--yc-weight-semibold); }
 .transcript-navigation[data-running] .transcript-navigation__ticks > li:last-child .transcript-navigation__tick:not(.transcript-navigation__tick--visible) { color:var(--yc-ink-secondary); }

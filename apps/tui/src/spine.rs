@@ -13,7 +13,6 @@ pub(crate) struct Spine {
     pub gate: bool,
     pub at_end: bool,
     pub pulse: Pulse,
-    pub folios: Vec<(usize, usize)>,
     pub hues: [crate::style::Color; 8],
 }
 
@@ -62,27 +61,6 @@ pub(crate) fn paint(lines: &mut [Line], width: usize, spine: &Spine) {
     let Some(last) = lines.len().checked_sub(1) else {
         return;
     };
-    for (row, number) in &spine.folios {
-        let rule = format!("{number:02}")
-            .chars()
-            .map(|digit| (digit.to_string(), style(SUBDUED, BACKGROUND, true)))
-            .chain(
-                std::iter::once((" ".into(), style(SUBDUED, BACKGROUND, false))).chain(
-                    "────────────────"
-                        .chars()
-                        .map(|rule| (rule.to_string(), style(SEPARATOR, BACKGROUND, false))),
-                ),
-            )
-            .collect::<Vec<_>>();
-        if let Some(line) = lines.get_mut(*row) {
-            let marks = rule
-                .iter()
-                .enumerate()
-                .map(|(at, (text, ink))| (3 + at, text.as_str(), *ink))
-                .collect::<Vec<_>>();
-            put(line, width, &marks);
-        }
-    }
     let first = lines.iter().position(|line| line.node.is_some());
     let tail = lines.iter().rposition(|line| line.node.is_some());
     let begin = if spine.more_above { Some(0) } else { first };

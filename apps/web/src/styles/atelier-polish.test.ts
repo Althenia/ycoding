@@ -45,7 +45,7 @@ describe("Atelier sheets, tabs and focus", () => {
     for (const selector of [".board-zoom > button:focus-visible", ".needs-you:focus-visible", ".unit-details__toggle:focus-visible"]) expect(base(board, selector)["box-shadow"]).toBe("var(--yc-focus-glow)")
     expect(base(composer, ".landing-card:focus-visible")["box-shadow"]).toBe("var(--yc-focus-glow)")
     expect(base(landing, ".landing-starter:focus-visible")).toMatchObject({ outline: "none", "box-shadow": "var(--yc-focus-glow)" })
-    expect(base(timeline, ".river__segment:focus-visible .river__fill")["box-shadow"]).toBe("var(--yc-focus-glow)")
+    expect(base(timeline, ".swimlanes__graph").position).toBe("absolute")
     expect(base(timeline, ".swimlanes__card:focus-visible")).toMatchObject({ outline: "none", "box-shadow": "var(--yc-focus-glow)" })
   })
 
@@ -86,7 +86,7 @@ describe("Atelier motion runs only where something is active (R14)", () => {
     expect(off?.header).toContain(".canvas__wire-path")
     expect(off?.header).toContain(".sheet-status__dot")
     const timelineOff = timeline.find((rule) => rule.header.includes('[data-animations="off"]'))
-    for (const part of [".river__fill", ".river__now", ".swimlanes__tip", ".swimlanes__glow", ".swimlanes__gate", ".swimlanes__card"]) expect(timelineOff?.header).toContain(part)
+    for (const part of [".swimlanes__tip", ".swimlanes__glow", ".swimlanes__gate", ".swimlanes__card"]) expect(timelineOff?.header).toContain(part)
   })
 
   test("entry animation is gated on a freshly mounted view, scales travel by the motion token and holds no loop", async () => {

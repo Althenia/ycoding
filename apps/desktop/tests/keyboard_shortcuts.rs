@@ -135,6 +135,10 @@ fn default_bindings_match_the_desktop_reference() {
         desktop_shortcut(&meta("K"), EDITABLE, &none),
         Some("palette")
     );
+    for focus in [PAGE, EDITABLE, PALETTE] {
+        assert_eq!(desktop_shortcut(&meta("p"), focus, &none), Some("palette"));
+    }
+    assert_eq!(desktop_shortcut(&meta("p"), MODAL, &none), None);
     assert_eq!(desktop_shortcut(&ctrl("p"), PAGE, &none), Some("palette"));
     assert_eq!(desktop_shortcut(&ctrl("p"), EDITABLE, &none), None);
     assert_eq!(desktop_shortcut(&meta("n"), EDITABLE, &none), Some("new"));
@@ -277,6 +281,7 @@ fn a_remapped_palette_keeps_ownership_and_drops_both_default_chords() {
         Some("palette")
     );
     assert_eq!(desktop_shortcut(&meta("k"), PAGE, &value), None);
+    assert_eq!(desktop_shortcut(&meta("p"), EDITABLE, &value), None);
     assert_eq!(desktop_shortcut(&ctrl("p"), PAGE, &value), None);
     assert_eq!(desktop_shortcut(&meta("n"), PALETTE, &value), None);
 }

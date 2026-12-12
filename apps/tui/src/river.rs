@@ -506,7 +506,7 @@ fn thread(
 }
 
 /// The Timeline: the ribbon of prompt units, then one continuous chronology of every resident
-/// unit's git-graph lanes in event order, each unit opened by a `┄` rule and its numbered
+/// unit's git-graph lanes in event order, each unit opened by a `┄` rule and its prompt
 /// header, with a time gutter, the lanes three columns apart, the labels and the status column.
 /// The view follows the newest event until the cursor moves, then scrolls just enough to keep the
 /// cursor in view. Returns whether anything drawn is live, which tells the caller whether the
@@ -884,7 +884,7 @@ fn draw_row(
                 label,
                 y,
                 width,
-                &terminal::trim_cells(&format!("{:02}  {title}", unit.number), text_room),
+                &terminal::trim_cells(title, text_room),
                 ink,
                 bold,
             );

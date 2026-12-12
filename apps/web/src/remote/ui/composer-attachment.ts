@@ -1,4 +1,5 @@
 import { RemoteLimits } from "@ycoding-ai/remote"
+import { previewImageMime } from "./transcript-links"
 
 export type ComposerAttachment = { readonly id: string; readonly name: string; readonly size: number; readonly mime: string; readonly uri: string }
 
@@ -36,6 +37,7 @@ export async function encodeAttachment(file: File): Promise<ComposerAttachment> 
   const parts: string[] = []
   for (let offset = 0; offset < bytes.length; offset += 24_576)
     parts.push(btoa(String.fromCharCode(...bytes.subarray(offset, offset + 24_576))))
-  const mime = attachmentMime(file.name, file.type)
+  const reported = attachmentMime(file.name, file.type)
+  const mime = reported === "application/octet-stream" ? previewImageMime(bytes) ?? reported : reported
   return { id: crypto.randomUUID(), name: file.name, size: file.size, mime, uri: `data:${mime};base64,${parts.join("")}` }
 }

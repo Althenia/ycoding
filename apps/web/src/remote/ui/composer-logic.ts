@@ -1,4 +1,4 @@
-import { catalogKey, modelDisplayName, type AgentAttachmentInput, type CatalogTarget, type CatalogView, type FileAttachmentInput, type FileOption, type ModelOption } from "../catalog"
+import { catalogKey, modelDisplayLabel, modelDisplayName, type AgentAttachmentInput, type CatalogTarget, type CatalogView, type FileAttachmentInput, type FileOption, type ModelOption } from "../catalog"
 import type { ModelRefView } from "../projection"
 
 export type Trigger = "/" | "@" | "$" | "#"
@@ -165,6 +165,11 @@ export function modelSpeeds(models: readonly ModelOption[], selected: ModelRefVi
   return { base: { ...base, name: modelDisplayName(models, base) }, active: current.speed?.tier ?? "standard", options } as const
 }
 
+export function footerModelName(selected: ModelRefView | undefined, base: ModelOption | undefined): string {
+  if (base) return `${base.providerName ?? base.providerID}/${base.name}`
+  return selected ? modelDisplayLabel({ providerID: selected.providerID, id: selected.id }) : "Model"
+}
+
 export function switchModelSpeed(models: readonly ModelOption[], selected: ModelRefView | undefined, speed: ModelSpeed): ModelRefView | undefined {
   const option = modelSpeeds(models, selected)?.options.find((item) => item.speed === speed && item.available)
   if (!option) return undefined
@@ -244,8 +249,8 @@ export function needsCatalogRead(target: CatalogTarget | undefined, catalog: Cat
   return target !== undefined && transportOpen && catalog === undefined
 }
 
-export function optionsForTrigger(trigger: Trigger, query: string, catalog: CatalogView | undefined, files: readonly FileOption[], sessionActions = true): ComposerOption[] {
-  if (!catalog || catalog.status !== "ready") return []
+export function optionsForTrigger(trigger: Trigger, query: string, source: CatalogView | undefined, files: readonly FileOption[], sessionActions = true): ComposerOption[] {
+  const catalog = source?.status === "ready" ? source : { skills: [], agents: [], references: [], resources: [], commands: [] }
   const skills: ComposerOption[] = catalog.skills.map((skill) => ({ label: `$${skill.id}`, description: skill.description ?? skill.name, kind: "skill", value: skill.id }))
   const agents: ComposerOption[] = catalog.agents.filter((agent) => !agent.hidden && agent.mode !== "primary" && agent.id !== "btw")
     .map((agent) => ({ label: `@${agent.id}`, description: agent.description ?? agent.name, kind: "agent", value: agent.id }))

@@ -438,7 +438,7 @@ fn body(
                     elapsed(unit).map(|time| (time, SUBDUED)),
                 ),
                 ..plain(
-                    format!("PROMPT {}", unit.number),
+                    "PROMPT".into(),
                     rows,
                     Some((
                         format!("{} {}", unit.outcome.glyph(), unit.outcome.word()),

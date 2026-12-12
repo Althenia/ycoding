@@ -4,8 +4,7 @@ import type { TranscriptRow } from "./transcript-rows"
 
 export type SpineKind = "prompt" | "reply" | "tool" | "subagent" | "gate" | "error"
 
-/** A node on the Focus spine; `ordinal` numbers a prompt only when every earlier prompt is resident. */
-export type SpineMark = { readonly kind: SpineKind; readonly ordinal?: number }
+export type SpineMark = { readonly kind: SpineKind }
 
 type ToolPart = Extract<AssistantPart, { kind: "tool" }>
 
@@ -26,18 +25,11 @@ function rowKind(row: TranscriptRow): SpineKind | undefined {
 }
 
 /** One spine node per transcript event row, keyed by row ID; Details toggles and notices carry the thread without a node. */
-export function spineMarks(rows: readonly TranscriptRow[], complete: boolean): ReadonlyMap<string, SpineMark> {
-  const kinds = rows.flatMap((row) => {
+export function spineMarks(rows: readonly TranscriptRow[]): ReadonlyMap<string, SpineMark> {
+  return new Map(rows.flatMap((row) => {
     const kind = rowKind(row)
-    return kind === undefined ? [] : [{ id: row.id, kind }]
-  })
-  const prompts = kinds.filter((entry) => entry.kind === "prompt").map((entry) => entry.id)
-  return new Map(kinds.map((entry) => [entry.id, entry.kind === "prompt" && complete ? { kind: entry.kind, ordinal: prompts.indexOf(entry.id) + 1 } : { kind: entry.kind }]))
-}
-
-/** `03` style folio numeral for a prompt ordinal. */
-export function folio(ordinal: number): string {
-  return String(ordinal).padStart(2, "0")
+    return kind === undefined ? [] : [[row.id, { kind }] as const]
+  }))
 }
 
 /** The spine's "now" segment flows only while the Focus view is visible and the Session runs or waits on the user. */

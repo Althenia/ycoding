@@ -241,30 +241,45 @@ pub(crate) fn fit(mut left: Vec<Item>, right: &[Item], width: f32) -> Vec<Item> 
 }
 
 impl Desktop {
-    fn footer_facts(&self) -> Facts<'_> {
+    pub(super) fn footer_facts(&self) -> Facts<'_> {
         let state = &self.state;
         let selected = state.chat.session.as_ref().map(|row| row.id.as_str());
         let context = view::displayable(&state.chat.context, &state.connection)
             .and_then(Option::as_ref)
             .filter(|report| report.stale.is_none());
-        let catalog = view::displayable(&state.models, &state.connection);
-        let choice = catalog
-            .and_then(|catalog| catalog.current.as_ref())
-            .or_else(|| self.draft.model.as_ref().map(|(_, _, choice)| choice));
-        let model = context
-            .map(|report| report.model.clone())
-            .filter(|model| !model.is_empty())
-            .or_else(|| choice.map(|choice| choice.identity.id.clone()))
-            .map(|model| view::safe_text(model.rsplit('/').next().unwrap_or(&model)));
-        let speed = choice.and_then(|choice| {
-            catalog?
+        let catalog = view::displayable(&state.models, &state.connection)
+            .filter(|catalog| catalog.source == self.model_source());
+        let choice = if selected.is_some() {
+            catalog.and_then(|catalog| catalog.current.as_ref())
+        } else {
+            self.staged_model_choice()
+                .or_else(|| catalog.and_then(|catalog| catalog.default.as_ref()))
+        };
+        let selected_model = choice.and_then(|choice| {
+            let catalog = catalog?;
+            let item = catalog
                 .items
                 .iter()
-                .find(|item| item.identity == choice.identity)?
-                .speed
-                .as_ref()
-                .map(|speed| speed.tier)
+                .find(|item| item.identity == choice.identity)?;
+            Some((catalog, item))
         });
+        let model = selected_model
+            .map(|(catalog, item)| {
+                let provider = management::provider_display_name(
+                    &item.identity.provider_id,
+                    view::visible(&state.system, state.connection.revision()),
+                );
+                let name = crate::model_picker::display_name(&catalog.items, item);
+                view::safe_text(&format!("{provider}/{name}"))
+            })
+            .or_else(|| choice.map(|choice| view::safe_text(&choice.identity.id)))
+            .or_else(|| {
+                context
+                    .filter(|report| !report.model.is_empty())
+                    .map(|report| view::safe_text(&report.model))
+            });
+        let speed =
+            selected_model.and_then(|(_, item)| item.speed.as_ref().map(|speed| speed.tier));
         let agent = view::displayable(&state.chat.transcript, &state.connection)
             .filter(|_| selected.is_some())
             .and_then(|messages| {

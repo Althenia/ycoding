@@ -1,46 +1,8 @@
 .timeline-view { display:flex; flex-direction:column; min-inline-size:0; }
-.board-bar .river { flex:1; min-inline-size:0; }
-
-.river { position:relative; display:flex; align-items:center; gap:var(--yc-space-3); min-block-size:var(--yc-timeline-h); }
-.river__older { flex:none; min-block-size:var(--yc-control-h-dense); padding-inline:var(--yc-space-2); border:var(--yc-border-width) dashed var(--yc-line-field); border-radius:var(--yc-radius-control); background:transparent; color:var(--yc-ink-secondary); font:var(--yc-weight-medium) var(--yc-size-2xs)/1 var(--yc-font-mono); letter-spacing:.04em; text-transform:uppercase; }
-.river__older:disabled { opacity:.6; }
-.river__track { display:flex; flex:1; align-items:center; gap:3px; min-inline-size:0; margin:0; padding:0; list-style:none; }
-.river__item { position:relative; display:flex; flex-basis:0; min-inline-size:var(--yc-space-6); }
-.river__segment { position:relative; display:flex; align-items:center; inline-size:100%; min-block-size:var(--yc-control-h-dense); padding:0; border:0; background:transparent; }
-.river__fill { inline-size:100%; block-size:8px; border-radius:var(--yc-radius-pill); background:var(--yc-line-field); transition:block-size var(--yc-motion-effect-dur) var(--yc-ease-standard), box-shadow var(--yc-motion-effect-dur) var(--yc-ease-standard); }
-.river__item:first-child .river__fill { border-start-start-radius:var(--yc-radius-pill); border-end-start-radius:var(--yc-radius-pill); }
-.river__segment[data-state="done"] .river__fill { background:color-mix(in srgb, var(--yc-success-graphic) 58%, var(--yc-plane-sheet)); }
-.river__segment[data-state="running"] .river__fill { background:linear-gradient(90deg, color-mix(in srgb, var(--yc-accent-graphic) 45%, var(--yc-plane-sheet)), var(--yc-accent-graphic) 45%, color-mix(in srgb, var(--yc-accent-graphic) 55%, var(--yc-on-accent)) 60%, var(--yc-accent-graphic) 75%, color-mix(in srgb, var(--yc-accent-graphic) 45%, var(--yc-plane-sheet))) 0 0 / 200% 100%; box-shadow:0 0 10px color-mix(in srgb, var(--yc-accent-graphic) 40%, transparent); }
-.river__segment[data-state="waiting"] .river__fill { background:var(--yc-danger-graphic); box-shadow:0 0 12px 1px color-mix(in srgb, var(--yc-danger-graphic) 55%, transparent); }
-.river__segment[data-state="failed"] .river__fill { background:repeating-linear-gradient(135deg, var(--yc-danger-ink) 0 4px, color-mix(in srgb, var(--yc-danger-ink) 70%, var(--yc-plane-sheet)) 4px 7px); }
-.river__segment[data-state="interrupted"] .river__fill { background:color-mix(in srgb, var(--yc-warning-graphic) 70%, var(--yc-plane-sheet)); }
-.river__segment[data-capped] .river__fill { mask-image:linear-gradient(90deg, #000 62%, transparent); }
-.river__segment[aria-current="step"] .river__fill { block-size:14px; box-shadow:0 0 0 2px var(--yc-plane-sheet), 0 0 0 3px var(--yc-accent-graphic), 0 4px 14px -2px color-mix(in srgb, var(--yc-accent-graphic) 55%, transparent); }
-.river__segment[aria-current="step"][data-state="waiting"] .river__fill { box-shadow:0 0 0 2px var(--yc-plane-sheet), 0 0 0 3px var(--yc-danger-graphic), var(--yc-elevation-gate-glow); }
-.river__segment:focus-visible { outline:none; }
-.river__segment:focus-visible .river__fill { box-shadow:var(--yc-focus-glow); }
-.river__tip { position:absolute; inset-block-start:calc(100% + var(--yc-space-2)); inset-inline-start:50%; z-index:3; display:grid; gap:2px; inline-size:max-content; max-inline-size:22rem; padding:var(--yc-space-2) var(--yc-space-3); border:var(--yc-border-width) solid var(--yc-line-divider); border-radius:var(--yc-radius-control); background:var(--yc-plane-sheet); box-shadow:var(--yc-elevation-float); color:var(--yc-ink-secondary); font:var(--yc-size-2xs)/var(--yc-leading-2xs) var(--yc-font-mono); text-align:start; opacity:0; pointer-events:none; transform:translate(-50%, 4px); transition:opacity var(--yc-motion-effect-dur) var(--yc-ease-standard), transform var(--yc-motion-effect-dur) var(--yc-ease-standard); }
-.river__title { overflow:hidden; color:var(--yc-ink); font:var(--yc-weight-medium) var(--yc-size-sm)/var(--yc-leading-sm) var(--yc-font-serif); white-space:nowrap; text-overflow:ellipsis; }
-.river__item:first-child .river__tip { inset-inline-start:0; transform:translate(0, 4px); }
-.river__item:last-child:not(:first-child) .river__tip { inset-inline-start:auto; inset-inline-end:0; transform:translate(0, 4px); }
-.river__segment:focus-visible .river__tip { opacity:1; transform:translate(-50%, 0); }
-.river__item:is(:first-child, :last-child:not(:first-child)) .river__segment:focus-visible .river__tip { transform:none; }
-@media (hover: hover) {
-  .river__segment:hover .river__tip { opacity:1; transform:translate(-50%, 0); }
-  .river__item:is(:first-child, :last-child:not(:first-child)) .river__segment:hover .river__tip { transform:none; }
-  .river__segment:not([aria-current="step"]):hover .river__fill { block-size:12px; }
-  .river__older:not(:disabled):hover { border-style:solid; color:var(--yc-ink); }
-}
-.river__now { flex:none; inline-size:3px; block-size:22px; margin-inline-start:calc(-1 * var(--yc-space-2)); border-radius:var(--yc-radius-pill); background:var(--yc-accent-graphic); box-shadow:0 0 8px 1px color-mix(in srgb, var(--yc-accent-graphic) 70%, transparent), 0 0 18px 4px color-mix(in srgb, var(--yc-accent-graphic) 30%, transparent); }
-.timeline-view[data-live] .river__segment[data-state="running"] .river__fill { animation:river-flow var(--yc-dur-flow) linear infinite; }
-.timeline-view[data-live] .river__segment[data-state="waiting"] .river__fill { animation:river-breathe var(--yc-dur-breathe) ease-in-out infinite; }
-.timeline-view[data-live] .river__now { animation:river-now var(--yc-dur-breathe) ease-in-out infinite; }
-@keyframes river-flow { to { background-position:-200% 0; } }
-@keyframes river-breathe { 50% { opacity:.62; box-shadow:0 0 4px color-mix(in srgb, var(--yc-danger-graphic) 30%, transparent); } }
-@keyframes river-now { 50% { opacity:.55; box-shadow:0 0 4px color-mix(in srgb, var(--yc-accent-graphic) 50%, transparent); } }
-
+.timeline-view .canvas__older { min-block-size:var(--yc-timeline-h); }
+@keyframes timeline-breathe { 50% { opacity:.62; box-shadow:0 0 4px color-mix(in srgb, var(--yc-danger-graphic) 30%, transparent); } }
 .swimlanes { --swim-time:4.5rem; position:relative; display:grid; grid-template-columns:var(--swim-time) var(--graph-width) minmax(0, 40rem); justify-content:center; padding:var(--yc-space-6) var(--yc-gutter) var(--yc-space-10); }
-.swimlanes__graph { grid-column:2; grid-row:1; align-self:start; overflow:visible; pointer-events:none; }
+.swimlanes__graph { position:absolute; grid-column:1; grid-row:1; inset-block-start:0; inset-inline-start:0; overflow:visible; pointer-events:none; }
 .swimlanes__rows { grid-column:1 / -1; grid-row:1; display:grid; grid-template-columns:subgrid; grid-auto-rows:minmax(var(--row), auto); align-self:start; align-content:start; margin:0; padding:0; list-style:none; }
 .swimlanes__row { display:grid; grid-template-columns:subgrid; grid-column:1 / -1; align-items:center; }
 .swimlanes__time { grid-column:1; padding-inline-end:var(--yc-space-3); color:var(--yc-ink-tertiary); font:var(--yc-size-2xs)/1 var(--yc-font-mono); font-variant-numeric:tabular-nums; letter-spacing:.02em; text-align:end; }
@@ -48,7 +10,7 @@
 .swimlanes__title { grid-column:1; overflow:hidden; font:var(--yc-weight-medium) var(--yc-size-sm)/var(--yc-leading-sm) var(--yc-font-sans); white-space:nowrap; text-overflow:ellipsis; }
 .swimlanes__card[data-kind="tool"] .swimlanes__title { font-weight:var(--yc-weight-semibold); align-self:end; }
 .swimlanes__card[data-kind="tool"] .swimlanes__summary { align-self:start; font-family:var(--yc-font-mono); font-variant-numeric:tabular-nums; }
-.swimlanes__card[data-kind="fork"] .swimlanes__title, .swimlanes__card[data-kind="merge"] .swimlanes__title, .swimlanes__card[data-kind="reply"] .swimlanes__title { font-family:var(--yc-font-serif); font-size:var(--yc-size-md); font-weight:var(--yc-weight-regular); }
+.swimlanes__card[data-kind="prompt"] .swimlanes__title, .swimlanes__card[data-kind="fork"] .swimlanes__title, .swimlanes__card[data-kind="merge"] .swimlanes__title, .swimlanes__card[data-kind="reply"] .swimlanes__title { font-family:var(--yc-font-serif); font-size:var(--yc-size-md); font-weight:var(--yc-weight-regular); }
 .swimlanes__summary { grid-column:1; overflow:hidden; color:var(--yc-ink-secondary); font:var(--yc-size-xs)/var(--yc-leading-xs) var(--yc-font-sans); white-space:nowrap; text-overflow:ellipsis; }
 .swimlanes__card > .sheet-status { grid-column:2; grid-row:1 / span 2; }
 .swimlanes__card[data-state="failed"] { border-inline-start:3px solid var(--yc-danger-graphic); }
@@ -74,7 +36,7 @@
 .swimlanes__leader { fill:none; stroke:var(--yc-line-field); stroke-width:1; stroke-dasharray:2 3; }
 .swimlanes__ring { fill:var(--yc-plane-sheet); stroke:var(--yc-ink-tertiary); stroke-width:1.75; }
 .swimlanes__dot { fill:var(--yc-ink-secondary); stroke:var(--yc-plane-sheet); stroke-width:2; }
-.swimlanes__node[data-kind="fork"] .swimlanes__dot { fill:var(--yc-accent-graphic); }
+.swimlanes__node[data-kind="prompt"] .swimlanes__dot, .swimlanes__node[data-kind="fork"] .swimlanes__dot { fill:var(--yc-accent-graphic); }
 .swimlanes__node[data-state="running"] .swimlanes__ring { stroke:var(--yc-accent-graphic); }
 .swimlanes__node[data-state="failed"] .swimlanes__ring { stroke:var(--yc-danger-graphic); }
 .swimlanes__node[data-kind="merge"][data-state="done"] .swimlanes__ring { stroke:var(--yc-success-graphic); }
@@ -83,17 +45,16 @@
 
 .timeline-view[data-live] .swimlanes__tip { animation:wire-flow var(--yc-dur-flow) linear infinite; }
 .timeline-view[data-live] .swimlanes__lane[data-lane="child"][data-state="running"] .swimlanes__glow { animation:wire-breathe var(--yc-dur-breathe) ease-in-out infinite; }
-.timeline-view[data-live] .swimlanes__gate { animation:river-breathe var(--yc-dur-breathe) ease-in-out infinite; }
+.timeline-view[data-live] .swimlanes__gate { animation:timeline-breathe var(--yc-dur-breathe) ease-in-out infinite; }
 .timeline-view[data-entering] .swimlanes__graph,
 .timeline-view[data-entering] .swimlanes__row { animation:sheet-rise var(--yc-motion-effect-dur) var(--yc-ease-entrance) backwards; }
-:root[data-animations="off"] :is(.river__fill, .river__now, .swimlanes__tip, .swimlanes__glow, .swimlanes__gate, .swimlanes__card, .swimlanes__row) { animation:none !important; }
+:root[data-animations="off"] :is(.swimlanes__tip, .swimlanes__glow, .swimlanes__gate, .swimlanes__card, .swimlanes__row) { animation:none !important; }
 
 @media (max-width: 47.99rem) {
   .swimlanes { --swim-time:3.25rem; grid-template-columns:var(--swim-time) var(--graph-width) minmax(0, 1fr); padding-inline:var(--yc-space-3); }
 }
 @media (forced-colors: active) {
-  .river__fill, .swimlanes__gate, .swimlanes__cap { background:CanvasText; fill:CanvasText; forced-color-adjust:none; }
-  .river__segment[aria-current="step"] .river__fill { background:Highlight; }
+  .swimlanes__gate, .swimlanes__cap { background:CanvasText; fill:CanvasText; forced-color-adjust:none; }
   .swimlanes__thread, .swimlanes__tip, .swimlanes__ring, .swimlanes__artifact { stroke:CanvasText; }
   .swimlanes__glow { display:none; }
 }
@@ -101,9 +62,10 @@
 /* Atelier v4 Timeline (root DESIGN.md R16, R23): one sheet on the desk. The lane graph runs down the
    inline-start edge, each event is a divided row of plain text and the relative time closes the row. */
 .swimlanes { grid-template-columns:var(--graph-width) minmax(0, 1fr) var(--swim-time); inline-size:min(100% - 2 * var(--yc-gutter), 76rem); margin:var(--yc-space-6) auto var(--yc-space-10); padding:var(--yc-space-2) var(--yc-space-6) var(--yc-space-2) var(--yc-space-4); border-radius:var(--yc-radius-sheet); background:var(--yc-plane-sheet); box-shadow:var(--yc-elevation-sheet); }
-.swimlanes__graph { grid-column:1; }
 .swimlanes__time { grid-column:3; grid-row:1; padding-inline:var(--yc-space-3) 0; text-align:end; }
 .swimlanes__card, .swimlanes__decision { grid-column:2; grid-row:1; }
+.swimlanes__attachments { grid-column:2; min-inline-size:0; padding:0 var(--yc-space-4) var(--yc-space-3); }
+.swimlanes__attachments .board-sheet__images { grid-template-columns:repeat(auto-fit, minmax(min(10rem, 100%), 1fr)); max-inline-size:32rem; }
 .swimlanes__row:not(:last-child) { box-shadow:inset 0 -1px 0 var(--yc-line-divider); }
 .swimlanes__card { min-block-size:var(--row); padding:var(--yc-space-2) var(--yc-space-4); border:0; border-radius:0; background:transparent; box-shadow:none; }
 .swimlanes__card[data-state="failed"] { border-inline-start:0; box-shadow:inset 2px 0 0 var(--yc-danger-graphic); }

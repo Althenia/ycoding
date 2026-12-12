@@ -5,6 +5,182 @@ use presentation::ShellPalette;
 
 const MONO: &str = "Menlo";
 
+fn effort_slider(
+    variants: Vec<String>,
+    current: Option<&str>,
+    sender: Sender<Action>,
+    palette: ShellPalette,
+    window: &mut Window,
+    cx: &mut App,
+) -> impl IntoElement {
+    use gpui::{DispatchPhase, MouseButton, MouseMoveEvent, MouseUpEvent, canvas, relative};
+    use std::cell::Cell;
+    let stops = variants.len();
+    let selected = current
+        .and_then(|name| variants.iter().position(|v| v == name))
+        .map_or(0, |i| i + 1);
+    let drag = window
+        .use_keyed_state("effort-drag", cx, |_, _| Rc::new(Cell::new(None::<f32>)))
+        .read(cx)
+        .clone();
+    let fraction = drag.get().unwrap_or(selected as f32 / stops as f32);
+    let active = (fraction * stops as f32).round() as usize;
+    let labels = std::iter::once("default".to_string())
+        .chain(variants.iter().map(|v| view::safe_text(v)))
+        .collect::<Vec<_>>();
+    let choose = Rc::new(move |index: usize| {
+        let value = index.checked_sub(1).and_then(|i| variants.get(i)).cloned();
+        let _ = sender.try_send(Action::Variant(value));
+    });
+    let bounds = Rc::new(Cell::new(Bounds::<gpui::Pixels>::default()));
+    let position = {
+        let bounds = bounds.clone();
+        move |x: gpui::Pixels| {
+            let rail = bounds.get();
+            (f32::from(x - rail.origin.x) / f32::from(rail.size.width).max(1.)).clamp(0., 1.)
+        }
+    };
+    let down = position.clone();
+    let start = drag.clone();
+    let keys = choose.clone();
+    let control = div()
+        .id("effort-slider")
+        .scene_probe("effort-slider")
+        .debug_selector(|| "effort-slider".into())
+        .role(Role::Slider)
+        .aria_label("Reasoning effort")
+        .aria_min_numeric_value(0.)
+        .aria_max_numeric_value(stops as f64)
+        .aria_numeric_value(active as f64)
+        .aria_numeric_value_step(1.)
+        .aria_value(labels[active].clone())
+        .focusable()
+        .tab_stop(true)
+        .cursor_pointer()
+        .flex_1()
+        .min_w_0()
+        .rounded(px(5.))
+        .focus_visible(move |style| style.shadow(shell::glow(palette)))
+        .on_key_down(move |event, _, cx| {
+            if event.keystroke.modifiers != gpui::Modifiers::default() {
+                return;
+            }
+            let next = match event.keystroke.key.as_str() {
+                "left" | "down" => selected.saturating_sub(1),
+                "right" | "up" => (selected + 1).min(stops),
+                "home" => 0,
+                "end" => stops,
+                _ => return,
+            };
+            keys(next);
+            cx.stop_propagation();
+        })
+        .on_mouse_down(MouseButton::Left, move |event, window, _| {
+            start.set(Some(down(event.position.x)));
+            window.refresh();
+        });
+    let rail = div()
+        .relative()
+        .h(px(20.))
+        .child(
+            canvas(
+                move |rect, _, _| bounds.set(rect),
+                move |_, (), window, _| {
+                    let moving = drag.clone();
+                    let track = position.clone();
+                    window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, _| {
+                        if phase != DispatchPhase::Capture || moving.get().is_none() {
+                            return;
+                        }
+                        moving.set(
+                            (event.pressed_button == Some(MouseButton::Left))
+                                .then(|| track(event.position.x)),
+                        );
+                        window.refresh();
+                    });
+                    window.on_mouse_event(move |event: &MouseUpEvent, phase, window, _| {
+                        if phase == DispatchPhase::Capture
+                            && event.button == MouseButton::Left
+                            && drag.take().is_some()
+                        {
+                            choose((position(event.position.x) * stops as f32).round() as usize);
+                            window.refresh();
+                        }
+                    });
+                },
+            )
+            .absolute()
+            .inset_0(),
+        )
+        .child(
+            div()
+                .absolute()
+                .top(px(8.))
+                .h(px(4.))
+                .w_full()
+                .rounded_full()
+                .bg(rgb(palette.field_edge))
+                .child(
+                    div()
+                        .h_full()
+                        .w(relative(fraction))
+                        .rounded_full()
+                        .bg(rgb(palette.accent_graphic)),
+                ),
+        )
+        .children((0..=stops).map(|i| {
+            div()
+                .absolute()
+                .top(px(7.))
+                .left(relative(i as f32 / stops as f32))
+                .ml(px(-3.))
+                .size(px(6.))
+                .rounded_full()
+                .bg(rgb(if i <= active {
+                    palette.accent_graphic
+                } else {
+                    palette.field_edge
+                }))
+        }))
+        .child(
+            div()
+                .absolute()
+                .top(px(3.))
+                .left(relative(fraction))
+                .ml(px(-7.))
+                .size(px(14.))
+                .rounded_full()
+                .bg(rgb(palette.accent_graphic))
+                .border_2()
+                .border_color(rgb(palette.sheet))
+                .shadow(shell::soft(palette))
+                .debug_selector(|| "effort-thumb".into())
+                .scene_probe("effort-thumb"),
+        );
+    control
+        .child(div().mx(relative(0.5 / (stops + 1) as f32)).child(rail))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .children(labels.into_iter().enumerate().map(|(i, label)| {
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_center()
+                        .font_family(MONO)
+                        .text_size(px(12.))
+                        .text_color(rgb(palette.secondary_ink))
+                        .when(i == active, |el| {
+                            el.font_weight(FontWeight::BOLD)
+                                .text_color(rgb(palette.accent_graphic))
+                        })
+                        .child(label)
+                })),
+        )
+}
+
 impl Desktop {
     pub(super) fn settings_panel(
         &mut self,
@@ -982,15 +1158,15 @@ impl Desktop {
         panel
     }
 
-    pub(super) fn apply_model(&mut self) {
+    pub(super) fn apply_model(&mut self) -> bool {
         if self.model_profile_pending {
-            return;
+            return false;
         }
         let Some(revision) = self.state.connection.revision() else {
-            return;
+            return false;
         };
         let Some(identity) = self.model.clone() else {
-            return;
+            return false;
         };
         let choice = ui::ModelChoice {
             identity,
@@ -1000,7 +1176,7 @@ impl Desktop {
         let source = self.model_source();
         if let ui::ModelSource::Session(session) = &source {
             if let Some(intent) = view::switch_model(&self.state, revision, session, choice) {
-                self.write(intent);
+                return self.write(intent);
             } else {
                 self.notice = Some(
                     "Stop any running chat and refresh the model list before switching.".into(),
@@ -1012,7 +1188,9 @@ impl Desktop {
             })
         {
             self.draft.model = Some((revision, self.draft.directory.clone(), choice));
+            return true;
         }
+        false
     }
 
     pub(super) fn select_model(&mut self, choice: ui::ModelChoice) {
@@ -1033,7 +1211,7 @@ impl Desktop {
         self.variant = choice.variant;
     }
 
-    fn staged_model_choice(&self) -> Option<&ui::ModelChoice> {
+    pub(super) fn staged_model_choice(&self) -> Option<&ui::ModelChoice> {
         let (revision, directory, choice) = self.draft.model.as_ref()?;
         (Some(*revision) == self.state.connection.revision() && directory == &self.draft.directory)
             .then_some(choice)
@@ -1572,33 +1750,17 @@ impl Desktop {
             }
             panel = panel.child(row);
         }
-        if self.model_profile_pending {
-            return panel;
-        }
-        let variants = view::variants(item, self.profile.as_deref());
-        if let Some(variants) = variants.as_ref().filter(|values| !values.is_empty()) {
-            let mut row = option_row("effort").child(option(
-                self.button(
-                    "default-variant",
-                    "default",
-                    Some(self.variant.is_none()),
-                    Action::Variant(None),
-                ),
-                self.variant.is_none(),
-            ));
-            for (index, variant) in variants.iter().enumerate() {
-                let active = self.variant.as_ref() == Some(variant);
-                row = row.child(option(
-                    self.button(
-                        format!("variant-{index}"),
-                        view::safe_text(variant),
-                        Some(active),
-                        Action::Variant(Some(variant.clone())),
-                    ),
-                    active,
-                ));
-            }
-            panel = panel.child(row);
+        if let Some(variants) =
+            view::variants(item, self.profile.as_deref()).filter(|values| !values.is_empty())
+        {
+            panel = panel.child(option_row("effort").child(effort_slider(
+                variants,
+                self.variant.as_deref(),
+                self.sender.clone(),
+                palette,
+                window,
+                cx,
+            )));
         }
         let choice = ui::ModelChoice {
             identity: item.identity.clone(),
@@ -1608,7 +1770,7 @@ impl Desktop {
         let mut note = None;
         let (label, enabled) = match &source {
             ui::ModelSource::Session(session) => {
-                if catalog.running {
+                if catalog.running || state.chat.session.as_ref().is_some_and(|row| row.running) {
                     note = Some("Stop the chat before switching models.");
                 }
                 (
@@ -1623,6 +1785,9 @@ impl Desktop {
                 !self.draft.locked() && view::listed_choice(catalog, &choice),
             ),
         };
+        if self.model_profile_pending {
+            note = Some("Choose a profile to continue.");
+        }
         panel.child(
             div()
                 .flex()
@@ -1630,9 +1795,10 @@ impl Desktop {
                 .gap_4()
                 .px(px(18.))
                 .pt_2()
-                .child(if enabled {
+                .child(if enabled && !self.model_profile_pending {
                     primary(
-                        self.button("apply-model", label, None, Action::ApplyModel),
+                        self.button("apply-model", label, None, Action::ApplyModel)
+                            .scene_probe("apply-model"),
                         palette,
                     )
                     .ml(px(-8.))
@@ -3997,6 +4163,48 @@ mod appearance_tests {
             assert!(cx.debug_bounds("update-disconnect").is_none());
         }
         assert!(sent.try_recv().is_err(), "no install was requested");
+    }
+
+    #[gpui::test]
+    fn effort_drag_tracks_the_pointer_and_commits_only_one_catalog_stop(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use gpui::{MouseButton, point};
+        struct Fixture(Sender<Action>);
+        impl Render for Fixture {
+            fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                div().flex().w(px(480.)).child(effort_slider(
+                    vec!["small".into(), "large".into()],
+                    Some("small"),
+                    self.0.clone(),
+                    presentation::shell_palette("dark", true),
+                    window,
+                    cx,
+                ))
+            }
+        }
+        let (sender, actions) = async_channel::unbounded();
+        let (_, cx) = cx.add_window_view(move |_, _| Fixture(sender));
+        let track = cx.debug_bounds("effort-slider").unwrap();
+        let center = track.center();
+        cx.simulate_mouse_down(center, MouseButton::Left, Default::default());
+        let midway = point(center.x + px(59.), center.y);
+        cx.simulate_mouse_move(midway, MouseButton::Left, Default::default());
+        let thumb = cx.debug_bounds("effort-thumb").unwrap();
+        assert!(
+            (thumb.center().x - midway.x).abs() < px(2.),
+            "{thumb:?} at {midway:?}"
+        );
+        assert!(actions.is_empty());
+        cx.simulate_mouse_up(
+            point(track.right() + px(10.), center.y),
+            MouseButton::Left,
+            Default::default(),
+        );
+        assert!(matches!(actions.try_recv(), Ok(Action::Variant(Some(value))) if value == "large"));
+        assert!(actions.is_empty());
+        cx.simulate_keystrokes("home");
+        assert!(matches!(actions.try_recv(), Ok(Action::Variant(None))));
     }
 
     #[gpui::test]

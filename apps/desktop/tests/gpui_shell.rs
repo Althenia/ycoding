@@ -254,7 +254,7 @@ fn a_sheet_under_the_floating_composer_is_clickable_above_it_and_blocked_by_it()
         .find(|example| example.is_file())
         .expect("build the fixture first: cargo build --locked -p ycoding-desktop --features visual-fixture --example visual_scene");
     let result = std::process::Command::new(fixture)
-        .args(["--floating", "1280x840"])
+        .args(["--floating", "1280x775"])
         .output()
         .expect("run the floating composer journey");
     assert!(
@@ -302,4 +302,16 @@ fn a_timeline_event_opens_its_unit_in_the_focus_sheet_at_that_event() {
 #[test]
 fn a_landing_starter_card_fills_the_draft() {
     run_journey("--landing-click");
+}
+
+#[cfg(feature = "visual-fixture")]
+#[test]
+fn first_send_keeps_each_selected_surface_until_confirmation() {
+    run_journey("--first-send");
+}
+
+#[cfg(feature = "visual-fixture")]
+#[test]
+fn model_apply_returns_to_the_composer_in_the_same_view() {
+    run_journey("--model-apply");
 }

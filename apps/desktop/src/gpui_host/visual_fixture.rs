@@ -104,6 +104,8 @@ enum Scene {
     ContextBreakdown,
     AtelierDefault,
     AtelierCanvas,
+    AtelierSending,
+    AtelierModel,
     AtelierDaylight,
     AtelierFocus,
     AtelierFocusDetails,
@@ -130,6 +132,8 @@ enum Scene {
     AtelierPaletteEmpty,
     AtelierOffline,
     AtelierSlash,
+    AtelierSlashBoard,
+    AtelierSlashTimeline,
 }
 
 const PALETTE_QUERIES: [&str; 6] = ["", "v", "vi", "vie", "view", "viewz"];
@@ -166,6 +170,9 @@ impl Scene {
         match self {
             Self::AtelierDefault | Self::AtelierTeam => Some(None),
             Self::AtelierCanvas
+            | Self::AtelierSlashBoard
+            | Self::AtelierSending
+            | Self::AtelierModel
             | Self::AtelierDaylight
             | Self::AtelierProcessingBoard
             | Self::AtelierSwitcher
@@ -178,9 +185,10 @@ impl Scene {
             | Self::AtelierPaletteCalm
             | Self::AtelierPaletteEmpty
             | Self::AtelierSlash => Some(Some(crate::atelier::View::Focus)),
-            Self::AtelierTimeline | Self::AtelierTimelineV2 | Self::AtelierRecovery => {
-                Some(Some(crate::atelier::View::Timeline))
-            }
+            Self::AtelierTimeline
+            | Self::AtelierSlashTimeline
+            | Self::AtelierTimelineV2
+            | Self::AtelierRecovery => Some(Some(crate::atelier::View::Timeline)),
             _ => None,
         }
     }
@@ -193,6 +201,8 @@ impl Scene {
             "context-meter" => Ok(Self::ContextMeter),
             "context-breakdown" => Ok(Self::ContextBreakdown),
             "atelier-default" => Ok(Self::AtelierDefault),
+            "atelier-sending" => Ok(Self::AtelierSending),
+            "atelier-model" => Ok(Self::AtelierModel),
             "atelier-canvas" => Ok(Self::AtelierCanvas),
             "atelier-daylight" => Ok(Self::AtelierDaylight),
             "atelier-focus" => Ok(Self::AtelierFocus),
@@ -219,6 +229,8 @@ impl Scene {
             "atelier-palette-calm" => Ok(Self::AtelierPaletteCalm),
             "atelier-palette-empty" => Ok(Self::AtelierPaletteEmpty),
             "atelier-offline" => Ok(Self::AtelierOffline),
+            "atelier-slash-board" => Ok(Self::AtelierSlashBoard),
+            "atelier-slash-timeline" => Ok(Self::AtelierSlashTimeline),
             "atelier-slash" => Ok(Self::AtelierSlash),
             _ => Err("unknown visual scene".into()),
         }
@@ -252,6 +264,32 @@ impl Scene {
                 return state;
             }
             _ => {}
+        }
+        if self == Self::AtelierSending {
+            let mut state = atelier_state();
+            state.chat.outbox.push(ui::OutboxMessage {
+                id: "msg_sending".into(),
+                session_id: SESSION_ID.into(),
+                text: "Check one more case.".into(),
+                status: ui::DeliveryStatus::Sending,
+            });
+            return state;
+        }
+        if self == Self::AtelierModel {
+            let mut state = Self::AtelierPaletteCalm.state();
+            state.chat.session.as_mut().unwrap().running = false;
+            if let Read::Ready(catalog) = &mut state.models {
+                let item = &mut catalog.value.items[0];
+                item.profiles.push(ui::ModelProfile {
+                    name: "Work".into(),
+                    active: true,
+                    variants: ["low", "medium", "high", "xhigh", "max"]
+                        .map(String::from)
+                        .into(),
+                });
+                catalog.value.current.as_mut().unwrap().profile = Some("Work".into());
+            }
+            return state;
         }
         if self == Self::AtelierFocusDetails {
             return focus_details_state();
@@ -1086,6 +1124,12 @@ pub fn capture_frames(
                             if let Some(Some(view)) = scene.atelier() {
                                 desktop.atelier_view = view;
                             }
+                            if scene == Scene::AtelierModel {
+                                desktop.pane = Pane::Models;
+                                if let Read::Ready(catalog) = &desktop.state.models {
+                                    desktop.select_model(catalog.value.current.clone().unwrap());
+                                }
+                            }
                             if scene == Scene::AtelierHomeV2 {
                                 desktop.draft.directory = Some("/workspace/ycoding".into());
                             }
@@ -1100,7 +1144,7 @@ pub fn capture_frames(
                                 desktop.palette.set_query("zzz".into());
                             }
                             desktop.atelier_details = scene == Scene::AtelierFocusDetails;
-                            if scene == Scene::AtelierSlash {
+                            if matches!(scene, Scene::AtelierSlash | Scene::AtelierSlashBoard | Scene::AtelierSlashTimeline) {
                                 desktop.draft.edit("/".into());
                                 desktop.caret = 1;
                                 desktop.draft_sync = true;
@@ -1715,7 +1759,7 @@ pub fn view_keys(viewport: Option<&str>) -> Result<(), String> {
         .transpose()?
         .unwrap_or(REFERENCE);
     let window_size = size(px(f32::from(width)), px(f32::from(height)));
-    let state = Scene::AtelierDefault.state();
+    let state = Scene::AtelierPaletteCalm.state();
     let outcome = Rc::new(RefCell::new(Err("view key fixture exited early".into())));
     let result = outcome.clone();
     gpui_platform::application().run(move |cx| {
@@ -1775,6 +1819,19 @@ pub fn view_keys(viewport: Option<&str>) -> Result<(), String> {
                                 || !desktop.composer.is_native_first_responder()
                             {
                                 return None;
+                            }
+                            if desktop.footer_facts().model.as_deref() != Some("fixture/Fixture model") {
+                                return Some(Err(format!("Footer did not resolve the model: {:?}",desktop.footer_facts().model)));
+                            }
+                            let native = desktop.composer.native_window().cast::<objc2::runtime::AnyObject>();
+                            let handled: objc2::runtime::Bool = unsafe {
+                                use objc2::{msg_send, sel};
+                                let editor: *mut objc2::runtime::AnyObject = msg_send![native, firstResponder];
+                                let delegate: *mut objc2::runtime::AnyObject = msg_send![editor, delegate];
+                                msg_send![delegate, textView: editor, doCommandBySelector: sel!(cancelOperation:)]
+                            };
+                            if !handled.as_bool() || desktop.composer.text() != KEPT_DRAFT {
+                                return Some(Err("Bare Escape escaped the composer or edited the draft".into()));
                             }
                             let editable = Focus {
                                 editable: true,
@@ -1900,7 +1957,9 @@ pub fn needs_you_journey(viewport: Option<&str>) -> Result<(), String> {
     fn finish(checked: Result<(), String>) -> ! {
         match checked {
             Ok(()) => {
-                println!("Needs you 3 appeared beside the pager and focused the first gate.");
+                println!(
+                    "Needs you 3 appeared beside the resident count and focused the first gate."
+                );
                 std::process::exit(0)
             }
             Err(error) => {
@@ -2175,7 +2234,7 @@ pub fn floating_journey(viewport: Option<&str>) -> Result<(), String> {
                     let composer = geometry.get("composer-dock").copied()?;
                     let (_, sheet) = geometry
                         .iter()
-                        .filter(|(name, _)| name.starts_with("atelier-sheet-"))
+                        .filter(|(name, _)| name.starts_with("atelier-sheet-shell:"))
                         .find(|(_, rect)| {
                             rect[1] < composer[1] - 6.
                                 && rect[1] + rect[3] > composer[1] + 24.
@@ -2304,6 +2363,12 @@ fn run_click_journey(
                 cx.background_executor()
                     .timer(Duration::from_millis(100))
                     .await;
+                if let Err(error) = cx.update_window(window.into(), |_, window, cx| {
+                    window.refresh();
+                    window.draw(cx).clear(cx);
+                }) {
+                    finish(Err(format!("draw click journey: {error}")), success);
+                }
                 let step = window.update(cx, |root, window, cx| {
                     let Some(desktop) = root.0.as_mut() else {
                         return Some(Err("click journey desktop did not initialize".into()));
@@ -2328,14 +2393,25 @@ pub fn composer_paste(viewport: Option<&str>) -> Result<(), String> {
         class, msg_send,
         runtime::{AnyObject, Bool},
     };
+    let mut state = Scene::AtelierDefault.state();
+    state.composer_files = Some(ui::FileSearch {
+        revision: 1,
+        source: ui::ModelSource::Session(SESSION_ID.into()),
+        query: "shot".into(),
+        read: Read::Ready(vec![slash::FileEntry {
+            path: "shot.png".into(),
+            directory: false,
+        }]),
+    });
     let mut phase = 0;
     run_click_journey(
         viewport,
-        Scene::AtelierDefault.state(),
+        state,
         "The native composer accepted text and an image from private pasteboards.",
         |desktop| {
             MIRROR_COMPOSER.set(false);
             desktop.appearance.compact_paste = true;
+            desktop.atelier_view = crate::atelier::View::Canvas;
         },
         move |desktop, window, cx| {
             let editor = &desktop.composer;
@@ -2356,18 +2432,96 @@ pub fn composer_paste(viewport: Option<&str>) -> Result<(), String> {
             {
                 return Some(Err("Image not retained in native draft".into()));
             }
+            if phase == 2 && probe("draft-image-0").is_none() {
+                return Some(Err("Missing pasted image thumbnail".into()));
+            }
             if phase == 3 && desktop.notice.is_none() {
                 return Some(Err("Invalid PNG was not reported".into()));
             }
             if phase == 4 {
                 let expanded = crate::paste::Expanded::new(&editor.text(), desktop.draft.pastes());
+                if editor.text() != "🧪hi[Image 1] [Pasted ~3 lines]!"
+                    || expanded.text != "🧪hi[Image 1] a\nb\nc!"
+                {
+                    return Some(Err(
+                        "Multiline paste did not preserve the draft and caret".into()
+                    ));
+                }
+                desktop.atelier_view = crate::atelier::View::Timeline;
+                editor.set_selection(0, editor.text().encode_utf16().count());
+            }
+            if phase == 5 {
+                let expanded = crate::paste::Expanded::new(&editor.text(), desktop.draft.pastes());
+                if desktop.draft.has_images()
+                    || probe("draft-image-0").is_none()
+                    || !expanded.text.ends_with("ycoding-icon-192.png")
+                {
+                    return Some(Err(
+                        "File URL did not replace the pasted image with a local thumbnail".into(),
+                    ));
+                }
+                let [x, y, width, _] = probe("draft-image-0")?;
+                phase += 1;
+                click_at(window, cx, x + width - 10., y + 10.);
+                return None;
+            }
+            if phase == 6
+                && (!desktop.draft.text().is_empty()
+                    || !editor.text().is_empty()
+                    || !desktop.draft.pastes().is_empty()
+                    || probe("draft-image-0").is_some())
+            {
+                return Some(Err(
+                    "Remove left a thumbnail or pasted file in the draft".into()
+                ));
+            }
+            if phase == 6 || phase == 8 {
+                if phase == 8 {
+                    if desktop.draft.text() != "@shot.png " || probe("draft-image-0").is_none() {
+                        return Some(Err(
+                            "Timeline file completion did not create a preview".into()
+                        ));
+                    }
+                    desktop.set_atelier_view(crate::atelier::View::Canvas);
+                }
+                desktop.draft.edit("@shot".into());
+                desktop.caret = 5;
+                desktop.draft_sync = true;
+                desktop.update_inputs();
+                window.refresh();
+                phase += 1;
+                return None;
+            }
+            if phase == 7 || phase == 9 {
+                let Some([x, y, width, height]) = probe("suggestion-0") else {
+                    return Some(Err(format!("Missing file suggestion at phase {phase}")));
+                };
+                click_at(window, cx, x + width / 2., y + height / 2.);
+                phase += 1;
+                return None;
+            }
+            if phase == 10 {
+                if editor.text() != "@shot.png "
+                    || probe("draft-image-0").is_none()
+                    || probe("composer-completion").is_some()
+                {
+                    return Some(Err("Board file completion did not create a preview".into()));
+                }
+                desktop
+                    .draft
+                    .edit("assets/shot.png\n/tmp/a.jpg /tmp/b.jpg".into());
+                desktop.draft_sync = true;
+                desktop.update_inputs();
+                window.refresh();
+                phase += 1;
+                return None;
+            }
+            if phase == 11 {
                 return Some(
-                    if editor.text() == "🧪hi[Image 1] [Pasted ~3 lines]!"
-                        && expanded.text == "🧪hi[Image 1] a\nb\nc!"
-                    {
+                    if desktop.thumbnails.len() == 3 && probe("draft-image-2").is_some() {
                         Ok(())
                     } else {
-                        Err("Multiline paste did not preserve the draft and caret".into())
+                        Err("Relative and adjacent file paths need separate previews".into())
                     },
                 );
             }
@@ -2379,7 +2533,17 @@ pub fn composer_paste(viewport: Option<&str>) -> Result<(), String> {
                     0 => (c"public.utf8-plain-text", b"hi".to_vec()),
                     1 => (c"public.png", fixture_png()),
                     2 => (c"public.png", b"bad".to_vec()),
-                    _ => (c"public.utf8-plain-text", b"a\r\nb\nc".to_vec()),
+                    3 => (c"public.utf8-plain-text", b"a\r\nb\nc".to_vec()),
+                    _ => (
+                        c"public.file-url",
+                        url::Url::from_file_path(
+                            PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                                .join("../../assets/brand/ycoding-icon-192.png"),
+                        )
+                        .unwrap()
+                        .to_string()
+                        .into_bytes(),
+                    ),
                 };
                 let kind: *mut AnyObject =
                     msg_send![class!(NSString), stringWithUTF8String: kind.as_ptr()];
@@ -2409,6 +2573,7 @@ fn probe(name: &str) -> Option<[f32; 4]> {
 /// Opt-in AppKit journey: clicking an event on the Timeline opens its unit in the Focus Sheet
 /// and records the event as the way back.
 pub fn timeline_click_journey(viewport: Option<&str>) -> Result<(), String> {
+    let mut reviewed = false;
     let mut clicked = false;
     run_click_journey(
         viewport,
@@ -2417,8 +2582,26 @@ pub fn timeline_click_journey(viewport: Option<&str>) -> Result<(), String> {
         |desktop| desktop.atelier_view = crate::atelier::View::Timeline,
         move |desktop, window, cx| {
             use crate::atelier::View;
+            if !reviewed {
+                let [x, y, width, height] = probe("atelier-event-gate:req_bundle")?;
+                click_at(window, cx, x + width / 2., y + height / 2.);
+                reviewed = true;
+                return None;
+            }
+            if !clicked
+                && (desktop.atelier_view != View::Timeline
+                    || probe("decision-dock").is_none()
+                    || !desktop.request.as_ref().is_some_and(|editor| {
+                        editor.key.id == "req_bundle"
+                            && editor.key.owner_session_id == "ses_child_build"
+                    }))
+            {
+                return Some(Err(
+                    "The pending gate must open in Timeline for its original owner".into(),
+                ));
+            }
             if !clicked {
-                let [x, y, width, height] = probe("atelier-tl-row-3")?;
+                let [x, y, width, height] = probe("atelier-event-shell:msg_atelier_prompt_2:0")?;
                 click_at(window, cx, x + width / 2., y + height / 2.);
                 clicked = true;
                 return None;
@@ -2426,13 +2609,14 @@ pub fn timeline_click_journey(viewport: Option<&str>) -> Result<(), String> {
             if desktop.atelier_view != View::Focus {
                 return None;
             }
-            let expected = ("msg_atelier_prompt_2", "shell:msg_atelier_prompt_2:0");
-            Some(match (&desktop.atelier_unit, &desktop.atelier_return) {
-                (Some(unit), Some((View::Timeline, key)))
-                    if unit == expected.0 && key == expected.1 =>
-                {
-                    Ok(())
-                }
+            let [_, y, _, height] = probe("focus-prompt-msg_atelier_prompt_2")?;
+            let [_, top, _, _] = probe("transcript-scroll")?;
+            let [_, bottom, _, _] = probe("composer-dock")?;
+            if y + height <= top || y >= bottom {
+                return None;
+            }
+            Some(match &desktop.atelier_return {
+                Some((View::Timeline, key)) if key == "shell:msg_atelier_prompt_2:0" => Ok(()),
                 other => Err(format!("unexpected Focus target: {other:?}")),
             })
         },
@@ -2455,6 +2639,76 @@ pub fn landing_click_journey(viewport: Option<&str>) -> Result<(), String> {
                 return None;
             }
             (desktop.draft.text() == "Fix the failing test").then_some(Ok(()))
+        },
+    )
+}
+
+pub fn first_send(viewport: Option<&str>) -> Result<(), String> {
+    use crate::atelier::View;
+    let mut state = Scene::AtelierPaletteCalm.state();
+    if let Read::Ready(messages) = &mut state.chat.transcript {
+        messages.value.clear();
+    }
+    state.models = Read::Unavailable;
+    state.chat.outbox = Scene::AtelierSending.state().chat.outbox;
+    run_click_journey(
+        viewport,
+        state,
+        "First send keeps the selected view.",
+        |desktop| desktop.atelier_view = View::Canvas,
+        |desktop, window, _| {
+            probe("delivery-status-msg_sending")?;
+            if desktop.requested_models.as_ref()
+                != Some(&(1, ui::ModelSource::Session(SESSION_ID.into())))
+            {
+                return Some(Err(
+                    "The chat footer did not request its model catalog before opening Models"
+                        .into(),
+                ));
+            }
+            let (surface, next) = match desktop.atelier_view {
+                View::Canvas => ("atelier-desk", Some(View::Timeline)),
+                View::Timeline => ("atelier-timeline-stack", Some(View::Focus)),
+                View::Focus => ("focus-prompt-text", None),
+            };
+            if probe(surface).is_none() {
+                return Some(Err(format!("First send lost {surface}")));
+            }
+            if let Some(next) = next {
+                desktop.set_atelier_view(next);
+                window.refresh();
+                return None;
+            }
+            Some(Ok(()))
+        },
+    )
+}
+
+pub fn model_apply(viewport: Option<&str>) -> Result<(), String> {
+    let mut clicked = false;
+    run_click_journey(
+        viewport,
+        Scene::AtelierModel.state(),
+        "Switch model returns to the composer.",
+        |desktop| {
+            MIRROR_COMPOSER.set(false);
+            desktop.atelier_view = crate::atelier::View::Canvas;
+            desktop.pane = Pane::Models;
+            if let Read::Ready(catalog) = &desktop.state.models {
+                desktop.select_model(catalog.value.current.clone().unwrap());
+            }
+        },
+        move |desktop, window, cx| {
+            if !clicked {
+                let [x, y, width, height] = probe("apply-model")?;
+                clicked = true;
+                click_at(window, cx, x + width / 2., y + height / 2.);
+                return None;
+            }
+            (desktop.pane == Pane::Transcript
+                && desktop.composer.is_native_first_responder()
+                && probe("atelier-desk").is_some())
+            .then_some(Ok(()))
         },
     )
 }

@@ -192,6 +192,14 @@ pub(crate) fn bar_rows(height: usize) -> usize {
     2 + usize::from(height >= 32)
 }
 
+fn inner_padding(height: usize) -> Color {
+    if bar_rows(height) == 3 {
+        CHROME
+    } else {
+        BACKGROUND
+    }
+}
+
 pub(crate) fn top_bar(
     app: &App,
     (width, height): (usize, usize),
@@ -334,7 +342,7 @@ pub(crate) fn top_bar(
                 title_room = title_room.saturating_sub(over).max(12);
             }
             3 => show_cost = false,
-            4 => show_mode_label = false,
+            4 if execution != "Full Access" => show_mode_label = false,
             5 => {
                 let over =
                     (measure(&left) + measure(&tabs) + measure(&right) + 6).saturating_sub(width);
@@ -381,13 +389,14 @@ pub(crate) fn top_bar(
     let mut spots = Vec::new();
     let pad = bar_rows(height) - 2;
     let cells = lay(spans, 0, pad, &mut spots);
+    let background = inner_padding(height);
     let mut rule = Vec::new();
     if let Some(cols) = active.filter(|cols| start + cols.end <= width) {
         rule.push((
-            style(TEXT, BACKGROUND, false),
+            style(TEXT, background, false),
             " ".repeat(start + cols.start),
         ));
-        rule.push((style(INFO, BACKGROUND, false), "▔".repeat(cols.len())));
+        rule.push((style(INFO, background, false), "▔".repeat(cols.len())));
     }
     let mut lines = Vec::with_capacity(bar_rows(height));
     if pad > 0 {
@@ -398,7 +407,7 @@ pub(crate) fn top_bar(
         header.mark = Some(crate::image_view::brand_mark());
     }
     lines.push(header);
-    lines.push(chrome::line(rule, width, BACKGROUND));
+    lines.push(chrome::line(rule, width, background));
     (lines, spots)
 }
 
@@ -638,11 +647,6 @@ fn status_keys(app: &App) -> Vec<Vec<Seg>> {
     items
 }
 
-/// The status footer: a desk row, then one chrome row with the status items on the left and
-/// the telemetry and key items on the right, exactly 3 empty columns between items. When the row
-/// is narrow the idle items drop first (`Goal off`, `defer off` and the execution mode the top bar
-/// already shows), then the left tail, then the right telemetry; gaps never shrink. An open
-/// message menu shows its notice instead of the left items; `back` leads the left items.
 pub(crate) fn footer(
     app: &App,
     (width, height): (usize, usize),
@@ -672,23 +676,24 @@ pub(crate) fn footer(
     let total = |left: &[Vec<Seg>], right: &[Vec<Seg>]| {
         2 + span(left) + span(right) + usize::from(!left.is_empty() && !right.is_empty()) * 3
     };
-    let execution = chrome::execution_label(app.approval());
+    let full_access = chrome::execution_mode(app.approval()) == "full_access";
     let idle = |item: &Vec<Seg>| {
         item.first().is_some_and(|seg| {
             matches!(seg.text.as_str(), "Goal off" | "Goal ?" | "defer off")
-                || seg.text == execution
+                || (!full_access && seg.intent == Some(Intent::Run(Command::Sandbox)))
         })
     };
     while total(&left, &right) > width {
         if left.len() > 1 && !menu {
-            match left.iter().rposition(idle) {
-                Some(at) => {
-                    left.remove(at);
+            let at = left.iter().rposition(idle).unwrap_or_else(|| {
+                let last = left.len() - 1;
+                if full_access && left[last][0].intent == Some(Intent::Run(Command::Sandbox)) {
+                    last - 1
+                } else {
+                    last
                 }
-                None => {
-                    left.pop();
-                }
-            }
+            });
+            left.remove(at);
         } else if !menu
             && !left.is_empty()
             && matches!(right.as_slice(), [item] if matches!(item[0].intent, Some(Intent::Run(Command::Update))))
@@ -718,7 +723,10 @@ pub(crate) fn footer(
     segs.extend(right);
     let mut spots = Vec::new();
     let cells = lay(segs, 0, 1, &mut spots);
-    let mut lines = vec![chrome::empty(width), chrome::line(cells, width, CHROME)];
+    let mut lines = vec![
+        chrome::line(Vec::new(), width, inner_padding(height)),
+        chrome::line(cells, width, CHROME),
+    ];
     lines.resize_with(bar_rows(height), || chrome::line(Vec::new(), width, CHROME));
     (lines, spots)
 }

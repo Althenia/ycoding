@@ -31,14 +31,12 @@ export type CanvasInput = {
   readonly rootSessionID?: string
   /** The snapshot cursor still has older history that is not resident. */
   readonly olderHistory: boolean
-  /** The unit the reader picked. Without one the Canvas follows the newest unit. */
-  readonly picked?: number
 }
 
 export type LaneID = "prompt" | "agents" | "artifacts" | "gate"
 
 export type CanvasSheet =
-  | { readonly id: string; readonly lane: "prompt"; readonly kind: "prompt"; readonly unit: PromptUnit; readonly ordinal?: number }
+  | { readonly id: string; readonly lane: "prompt"; readonly kind: "prompt"; readonly unit: PromptUnit }
   | { readonly id: string; readonly lane: "agents"; readonly kind: "agent"; readonly unit: PromptUnit; readonly working: boolean }
   | { readonly id: string; readonly lane: "agents"; readonly kind: "subagent"; readonly unitID: string; readonly task: BoardTask; readonly working: boolean }
   | { readonly id: string; readonly lane: "agents"; readonly kind: "more"; readonly unitID: string; readonly count: number }
@@ -52,32 +50,15 @@ export type LinkTone = "structure" | "working" | "pending" | "settled" | "chrono
 /** A relationship between two sheets of the displayed unit; geometry comes from where the sheets render. */
 export type CanvasLink = { readonly id: string; readonly from: string; readonly to: string; readonly tone: LinkTone }
 
-export type Canvas = {
-  /** Position of the displayed unit among the resident units; -1 when none is resident. */
-  readonly index: number
-  readonly total: number
-  readonly latest: boolean
-  readonly unit?: PromptUnit
-  /** 1-based unit number, known only while the beginning of the Session is resident. */
-  readonly ordinal?: number
-  readonly lanes: readonly CanvasLane[]
-  readonly links: readonly CanvasLink[]
-  readonly olderHistory: boolean
-}
-
 const settledTask = (state: string | undefined) => state === "completed"
 const sum = (values: readonly number[]) => values.reduce((total, value) => total + value, 0)
-
-export function clampUnit(total: number, picked: number | undefined): number {
-  return total === 0 ? -1 : picked === undefined ? total - 1 : Math.min(total - 1, Math.max(0, picked))
-}
 
 function unitFiles(unit: PromptUnit, changes: readonly BoardChanges[]) {
   const ids = new Set(unit.messageIDs)
   return changes.filter((change) => ids.has(change.placementMessageID)).flatMap((change) => change.files)
 }
 
-type UnitLayout = { readonly prompt: Extract<CanvasSheet, { kind: "prompt" }>; readonly lanes: readonly CanvasLane[]; readonly links: readonly CanvasLink[] }
+type UnitLayout = { readonly lanes: readonly CanvasLane[]; readonly links: readonly CanvasLink[] }
 
 /**
  * Deterministic composition of one prompt unit as role lanes: the prompt, then the root agent
@@ -85,13 +66,13 @@ type UnitLayout = { readonly prompt: Extract<CanvasSheet, { kind: "prompt" }>; r
  * waits on. Links join only real relationships; nothing here is stored. `placed` holds subagent
  * Sessions an earlier unit already shows, so a resumed child keeps one sheet ID per unit.
  */
-function unitLayout(input: CanvasInput, index: number, placed: ReadonlySet<string> = new Set()): UnitLayout {
+function unitLayout(input: CanvasInput, index: number, placed: ReadonlySet<string>): UnitLayout {
   const unit = input.units[index]!
   const latest = index === input.units.length - 1
   const tasks = new Map(input.tasks.map((task) => [task.sessionID, task]))
   const waiting = new Set(input.gates.map((gate) => gate.sessionID ?? input.rootSessionID))
   const links: CanvasLink[] = []
-  const prompt = { id: `prompt:${unit.id}`, lane: "prompt", kind: "prompt", unit, ...(input.olderHistory ? {} : { ordinal: index + 1 }) } as const
+  const prompt = { id: `prompt:${unit.id}`, lane: "prompt", kind: "prompt", unit } as const
   const agent: CanvasSheet | undefined = unit.steps > 0 || unit.status === "running" ? { id: `agent:${unit.id}`, lane: "agents", kind: "agent", unit, working: unit.status === "running" && !waiting.has(input.rootSessionID) } : undefined
   const settled = unit.status === "done"
   const agents: CanvasSheet[] = agent === undefined ? [] : [agent]
@@ -118,20 +99,11 @@ function unitLayout(input: CanvasInput, index: number, placed: ReadonlySet<strin
   const lanes = ([["prompt", [prompt]], ["agents", agents], ["artifacts", artifacts], ["gate", gates]] as const)
     .filter(([, sheets]) => sheets.length > 0)
     .map(([id, sheets]): CanvasLane => ({ id, sheets }))
-  return { prompt, lanes, links }
-}
-
-/** The picked unit alone, as the Timeline graphs it. */
-export function canvasLayout(input: CanvasInput): Canvas {
-  const index = clampUnit(input.units.length, input.picked)
-  const unit = input.units[index]
-  if (unit === undefined) return { index, total: 0, latest: true, lanes: [], links: [], olderHistory: input.olderHistory }
-  const layout = unitLayout(input, index)
-  return { index, total: input.units.length, latest: index === input.units.length - 1, unit, ...(layout.prompt.ordinal === undefined ? {} : { ordinal: layout.prompt.ordinal }), lanes: layout.lanes, links: layout.links, olderHistory: input.olderHistory }
+  return { lanes, links }
 }
 
 /** One prompt unit's role lanes on the continuous Board, keyed by its first resident message. */
-export type BoardGroup = { readonly id: string; readonly index: number; readonly unit: PromptUnit; readonly ordinal?: number; readonly latest: boolean; readonly lanes: readonly CanvasLane[] }
+export type BoardGroup = { readonly id: string; readonly unit: PromptUnit; readonly latest: boolean; readonly lanes: readonly CanvasLane[] }
 
 export type Board = {
   readonly groups: readonly BoardGroup[]
@@ -145,16 +117,16 @@ export type Board = {
  * lanes; a chronological link joins each prompt to the next one. Pending decisions belong only
  * to the newest unit, so a gate renders once. Older history appears only after an explicit read.
  */
-export function boardLayout(input: Omit<CanvasInput, "picked">): Board {
+export function boardLayout(input: CanvasInput): Board {
   const placed = new Set<string>()
   const groups = input.units.map((unit, index): BoardGroup & { readonly links: readonly CanvasLink[] } => {
     const layout = unitLayout(input, index, placed)
     for (const child of unit.children) placed.add(child.sessionID)
-    return { id: unit.id, index, unit, ...(layout.prompt.ordinal === undefined ? {} : { ordinal: layout.prompt.ordinal }), latest: index === input.units.length - 1, lanes: layout.lanes, links: layout.links }
+    return { id: unit.id, unit, latest: index === input.units.length - 1, lanes: layout.lanes, links: layout.links }
   })
   const chronology = input.units.slice(1).map((unit, index): CanvasLink => ({ id: `chronology:${input.units[index]!.id}->${unit.id}`, from: `prompt:${input.units[index]!.id}`, to: `prompt:${unit.id}`, tone: "chronology" }))
   return {
-    groups: groups.map((group): BoardGroup => ({ id: group.id, index: group.index, unit: group.unit, ...(group.ordinal === undefined ? {} : { ordinal: group.ordinal }), latest: group.latest, lanes: group.lanes })),
+    groups: groups.map((group): BoardGroup => ({ id: group.id, unit: group.unit, latest: group.latest, lanes: group.lanes })),
     links: [...groups.flatMap((group) => group.links), ...chronology],
     olderHistory: input.olderHistory,
   }
@@ -275,7 +247,7 @@ function chronologyWire(link: CanvasLink, rects: ReadonlyMap<string, Rect>, reac
 }
 
 /** Wire geometry from where the sheets rendered; a link whose sheets are not both measured has no wire. */
-export function canvasWires(canvas: Pick<Canvas, "links">, rects: ReadonlyMap<string, Rect>, reach = 28): readonly CanvasWire[] {
+export function canvasWires(canvas: Pick<Board, "links">, rects: ReadonlyMap<string, Rect>, reach = 28): readonly CanvasWire[] {
   const pending = pendingWires(canvas.links.filter((link) => link.tone === "pending"), rects)
   return canvas.links.flatMap((link): readonly CanvasWire[] => {
     if (link.tone === "pending") return pending.filter((wire) => wire.id === link.id)
@@ -295,7 +267,7 @@ export function canvasWires(canvas: Pick<Canvas, "links">, rects: ReadonlyMap<st
 }
 
 /** Keyboard travel between sheets: left and right change lane keeping the row when it exists, up and down move within a lane. */
-export function neighborSheet(canvas: Pick<Canvas, "lanes">, sheetID: string, direction: "left" | "right" | "up" | "down"): string | undefined {
+export function neighborSheet(canvas: Pick<BoardGroup, "lanes">, sheetID: string, direction: "left" | "right" | "up" | "down"): string | undefined {
   const lane = canvas.lanes.findIndex((entry) => entry.sheets.some((sheet) => sheet.id === sheetID))
   if (lane < 0) return undefined
   const row = canvas.lanes[lane]!.sheets.findIndex((sheet) => sheet.id === sheetID)
@@ -325,11 +297,6 @@ export function boardNeighbor(board: Pick<Board, "groups">, sheetID: string, dir
 
 export type Band = { readonly top: number; readonly bottom: number }
 export type Frame = Band & { readonly left: number; readonly right: number }
-
-/** The pending-decision gate sheet of the displayed unit. */
-export function gateSheet(canvas: Pick<Canvas, "lanes">): Extract<CanvasSheet, { kind: "gate" }> | undefined {
-  return canvas.lanes.find((lane) => lane.id === "gate")?.sheets.find((sheet): sheet is Extract<CanvasSheet, { kind: "gate" }> => sheet.kind === "gate")
-}
 
 /** Scroll distance that lifts a box's bottom into the region, or its top into it when the box sits above. */
 export function revealDelta(box: Band, region: Band): number {

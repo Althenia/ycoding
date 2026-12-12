@@ -1367,7 +1367,7 @@ describe("remote shell layout", () => {
         await page.evaluate(`(() => { const search=document.querySelector('[aria-label="Search models"]'); search.value='Catalog model 552'; search.dispatchEvent(new InputEvent('input',{bubbles:true})); })()`)
         expect(await page.evaluate(`document.querySelectorAll('.model-control__model').length`)).toBe(1)
         await page.evaluate(`document.querySelector('.model-control__model').click()`)
-        expect(await page.evaluate(`document.querySelector('${root} .model-control__name').textContent`)).toBe("Catalog model 552")
+        expect(await page.evaluate(`document.querySelector('${root} .model-control__name').textContent`)).toBe("Catalog test/Catalog model 552")
         if (!creating && width === 390) {
           const chooser = `dialog[aria-label="Choose agent and model"]`
           for (let attempt = 0; attempt < 80 && await page.evaluate(`document.querySelector('dialog.overlay--model-control') !== null`); attempt++) await Bun.sleep(25)

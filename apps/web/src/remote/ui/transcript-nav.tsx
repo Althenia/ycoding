@@ -44,7 +44,7 @@ export function TranscriptNavigation(props: { readonly messages: () => readonly 
   const units = createMemo(() => promptUnits(props.messages(), remote.state().view?.status))
   const shaped = createMemo(() => outputFirstMessages(props.messages(), units(), outputFirst.expanded))
   const rows = createMemo(() => transcriptRows(shaped().messages, props.decisions ?? [], shaped().details))
-  const marks = createMemo(() => spineMarks(rows(), remote.state().history?.before === undefined))
+  const marks = createMemo(() => spineMarks(rows()))
   const visibleDocument = createDocumentVisibility()
   const live = () => spineLive({ active: props.active !== false, visible: visibleDocument(), running: remote.state().view?.status === "running", waiting: props.waiting === true })
   const checkpoint = createMemo(() => hasCompactionCheckpoint(props.messages()))

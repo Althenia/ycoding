@@ -36,10 +36,6 @@ impl Desktop {
             confirmed.map_or(&[], Vec::as_slice),
             state.chat.session.as_ref().is_some_and(|row| row.running),
         );
-        let picked = self
-            .atelier_unit
-            .as_deref()
-            .and_then(|id| units.iter().position(|unit| unit.id == id));
         let revision = state.connection.revision();
         let activity = state
             .companion
@@ -127,9 +123,8 @@ impl Desktop {
                 })
                 .collect(),
             older_history: older.is_some(),
-            picked,
+            picked: None,
         };
-        let model = atelier::canvas(&input);
         let old_button = older.map(|history| {
             let enabled = state.connection.revision() == Some(history.revision)
                 && state.connection.generation == history.generation
@@ -205,9 +200,51 @@ impl Desktop {
             };
         let spool = gpui_view::pending_inputs(state, palette, submit.clone(), &self.transcript_ui)
             .into_any_element();
-        let use_canvas = self.atelier_view == View::Canvas
-            && model.unit.is_some()
-            && state.chat.outbox.is_empty();
+        let pending = state.chat.outbox.iter().filter(|item| {
+            state.chat.selected_session.as_ref() == Some(&item.session_id)
+                && !confirmed.is_some_and(|messages| messages.iter().any(|msg| msg.id == item.id))
+        });
+        let has_history = !units.is_empty() || pending.clone().next().is_some();
+        let spool =
+            if self.atelier_view != View::Focus && has_history && !state.chat.outbox.is_empty() {
+                column()
+                    .gap_1()
+                    .child(spool)
+                    .child(
+                        column()
+                            .id("atelier-sending")
+                            .max_h(px(96.))
+                            .overflow_y_scroll()
+                            .children(pending.map(|item| {
+                                div()
+                                    .w_full()
+                                    .flex()
+                                    .items_center()
+                                    .justify_end()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .min_w_0()
+                                            .truncate()
+                                            .rounded(px(10.))
+                                            .px_3()
+                                            .py_1()
+                                            .bg(rgb(palette.current))
+                                            .child(view::safe_text(&item.text)),
+                                    )
+                                    .child(gpui_view::delivery_status_view(
+                                        &item.id,
+                                        item.status,
+                                        palette,
+                                        self.appearance.animations && !cx.reduce_motion(),
+                                    ))
+                            })),
+                    )
+                    .into_any_element()
+            } else {
+                spool
+            };
+        let use_canvas = self.atelier_view == View::Canvas && has_history;
         let mut desk = column().relative().flex_1().min_h_0().min_w_0().gap_2();
         let animate = self.appearance.animations && !cx.reduce_motion();
         let transition = self.tab_slide.2;
@@ -300,10 +337,6 @@ impl Desktop {
                     preview,
                     (&geometry, &working),
                 );
-                let heading = match group.ordinal {
-                    Some(ordinal) => format!("PROMPT {ordinal:02}"),
-                    None => "PROMPT".into(),
-                };
                 groups.push(
                     column()
                         .id(format!("atelier-group-{}", unit.id))
@@ -311,27 +344,6 @@ impl Desktop {
                         .flex_none()
                         .w(px(stage_width))
                         .mx_auto()
-                        .gap_3()
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap_3()
-                                .font_family("Menlo")
-                                .text_size(px(11.))
-                                .child(
-                                    div()
-                                        .font_weight(gpui::FontWeight::BOLD)
-                                        .text_color(rgb(palette.accent_graphic))
-                                        .child(heading),
-                                )
-                                .child(
-                                    div()
-                                        .text_color(rgb(status_color(unit.status, palette)))
-                                        .child(unit.status.label().to_uppercase()),
-                                )
-                                .child(div().flex_1().h(px(1.)).bg(rgb(palette.divider))),
-                        )
                         .child(rows),
                 );
             }
@@ -355,7 +367,7 @@ impl Desktop {
                 self.atelier_scroll
                     .scroll_to_top_of_item(groups_offset + index);
             }
-            let map = (wide && height >= 640.)
+            let map = (wide && height >= 640. && !board.groups.is_empty())
                 .then(|| self.atelier_map(&board, gate_keys, geometry.clone(), palette));
             desk = desk.child(
                 div()
@@ -454,6 +466,7 @@ impl Desktop {
                                         .child(button)
                                 }))
                                 .children(groups)
+                                .children(dock)
                                 .child(div().flex_none().h(px(floating + 24.))),
                         ),
                 ))
@@ -475,86 +488,67 @@ impl Desktop {
                 ),
             );
         }
-        if self.atelier_view == View::Timeline && !units.is_empty() {
-            let line = crate::timeline::timeline(&model, &units);
-            desk = desk.child(self.atelier_river(
-                &line, &model, &units, old_button, &gate_keys, palette, animate,
-            ));
-            if line.unit.is_some() && state.chat.outbox.is_empty() {
-                return desk
-                    .child(reveal(
-                        div()
-                            .id("atelier-timeline-stack")
-                            .scene_probe("atelier-timeline-stack")
-                            .flex_1()
-                            .min_h_0()
-                            .w_full()
-                            .overflow_y_scroll()
-                            .track_scroll(&self.atelier_timeline_scroll)
-                            .child(
-                                div()
-                                    .w_full()
-                                    .max_w(px(840.))
-                                    .mx_auto()
-                                    .px_4()
-                                    .pt_2()
-                                    .pb(px(floating + 16.))
-                                    .child(self.atelier_chronology(&line, palette, animate)),
-                            ),
-                    ))
-                    .child(footer(composer, spool, live, f32::MAX))
-                    .into_any_element();
+        if self.atelier_view == View::Timeline && has_history {
+            let line = crate::timeline::history(&atelier::board(&input).groups);
+            if let Some(jump) = self.atelier_gate_jump(&gate_keys, palette) {
+                desk = desk.child(div().flex().justify_end().px_4().child(jump));
             }
+            let decision = self.decision_dock(palette, window, cx);
+            let scroll = &self.atelier_timeline_scroll;
+            if scroll.max_offset().y + scroll.offset().y <= px(24.) {
+                scroll.scroll_to_bottom();
+            }
+            return desk
+                .child(reveal(
+                    div()
+                        .id("atelier-timeline-stack")
+                        .scene_probe("atelier-timeline-stack")
+                        .relative()
+                        .flex_1()
+                        .min_h_0()
+                        .w_full()
+                        .child(
+                            div()
+                                .id("timeline-history")
+                                .size_full()
+                                .overflow_y_scroll()
+                                .track_scroll(&self.atelier_timeline_scroll)
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .max_w(px(840.))
+                                        .mx_auto()
+                                        .px_4()
+                                        .pt_2()
+                                        .pb(px(floating + 16.))
+                                        .children(old_button)
+                                        .child(self.atelier_chronology(
+                                            &line, &gate_keys, palette, animate,
+                                        ))
+                                        .children(decision),
+                                ),
+                        ),
+                ))
+                .child(footer(composer, spool, live, f32::MAX))
+                .into_any_element();
         }
         let dock = self.decision_dock(palette, window, cx);
-        let mut focused = None;
-        if let Some(unit) = model.unit.as_ref()
-            && self.atelier_view != View::Canvas
-            && state.chat.outbox.is_empty()
-            && let Read::Ready(confirmed) = &state.chat.transcript
+        let mut display = state.clone();
+        if !self.atelier_details
+            && let Read::Ready(messages) = &mut display.chat.transcript
         {
-            let mut display = state.clone();
-            display.chat.transcript = Read::Ready(ui::AtRevision {
-                revision: confirmed.revision,
-                value: confirmed
-                    .value
-                    .iter()
-                    .filter(|message| unit.message_ids.contains(&message.id))
-                    .cloned()
-                    .filter_map(|mut message| {
-                        if !self.atelier_details && !message.from_user {
-                            message.parts.retain(|part| {
-                                matches!(
-                                    part,
-                                    ui::MessagePart::Text(_) | ui::MessagePart::Attachment { .. }
-                                )
-                            });
-                        }
-                        (!message.text.is_empty() || !message.parts.is_empty()).then_some(message)
-                    })
-                    .collect(),
-            });
-            if let Some(history) = &mut display.chat.transcript_history
-                && let Read::Ready(notices) = &mut history.notices
-            {
-                let end = model
-                    .index
-                    .and_then(|index| units.get(index + 1))
-                    .map(|next| next.started as f64);
-                notices.retain(|notice| {
-                    let created = match notice {
-                        ui::TranscriptNotice::Lifecycle(step) => Some(step.created),
-                        ui::TranscriptNotice::Recall(record) => record["created"].as_f64(),
-                    };
-                    created.is_some_and(|created| {
-                        created >= unit.started as f64 && end.is_none_or(|end| created < end)
-                    })
+            messages.value.retain_mut(|message| {
+                if message.from_user {
+                    return true;
+                }
+                message.parts.retain(|part| {
+                    matches!(
+                        part,
+                        ui::MessagePart::Text(_) | ui::MessagePart::Attachment { .. }
+                    )
                 });
-            }
-            if self.atelier_view == View::Timeline {
-                display.chat.transcript_pages = None;
-            }
-            focused = Some(display);
+                !message.text.is_empty() || !message.parts.is_empty()
+            });
         }
         let tx = self.sender.clone();
         let save = Rc::new(move |revision, session, message, digest| {
@@ -572,60 +566,30 @@ impl Desktop {
                     window.viewport_size().width,
                 ))))
                 .pt_2()
-                .when_some(
-                    focused.as_ref().and(model.unit.as_ref()),
-                    |reading, unit| {
-                        reading.child(
-                            gpui_view::conversation_inset().child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .child(
-                                        div()
-                                            .text_size(px(12.))
-                                            .text_color(rgb(status_color(unit.status, palette)))
-                                            .child(unit.status.label()),
-                                    )
-                                    .child({
-                                        let details = self.atelier_details;
-                                        let option = |key, label: &str, selected: bool| {
-                                            let tx = self.sender.clone();
-                                            let activate: Rc<dyn Fn(&mut App)> =
-                                                Rc::new(move |_| {
-                                                    if !selected {
-                                                        let _ = tx.try_send(Action::AtelierDetails);
-                                                    }
-                                                });
-                                            (key, label.to_owned(), selected, activate)
-                                        };
-                                        gpui_view::segmented(
-                                            "atelier-details",
-                                            vec![
-                                                option("outcome", "Outcome", !details),
-                                                option("all", "All details", details),
-                                            ],
-                                            24.,
-                                            palette,
-                                        )
-                                        .text_size(px(12.))
-                                    }),
-                            ),
-                        )
-                    },
-                )
+                .when(!units.is_empty(), |reading| {
+                    reading.child(
+                        div().flex().justify_end().child(
+                            self.button(
+                                "atelier-details",
+                                if self.atelier_details {
+                                    "Hide details"
+                                } else {
+                                    "Show details"
+                                },
+                                Some(self.atelier_details),
+                                Action::AtelierDetails,
+                            )
+                            .text_size(px(12.))
+                            .text_color(rgb(palette.secondary_ink)),
+                        ),
+                    )
+                })
                 .child({
                     self.transcript_ui.inset_next_bottom(floating + 16.);
-                    let tx = self.sender.clone();
                     gpui_view::focus_sheet(
-                        focused.as_ref().unwrap_or(state),
-                        focused.is_some().then(|| gpui_view::Folio {
-                            model: &model,
-                            units: &units,
-                            open: Rc::new(move |unit| {
-                                let _ = tx.try_send(Action::AtelierUnit(Some(unit)));
-                            }),
-                        }),
+                        &display,
+                        &units,
+                        self.focus_jump.take(),
                         dock.map(IntoElement::into_any_element),
                         self.appearance,
                         palette,
@@ -1023,7 +987,7 @@ impl Desktop {
                     let gate_sheet = matches!(placed.sheet, Sheet::Gate(_));
                     let is_working = working.contains(placed.id.as_str());
                     let hue = match &placed.sheet {
-                        Sheet::Prompt { .. } => Some(palette.accent_graphic),
+                        Sheet::Prompt => Some(palette.accent_graphic),
                         Sheet::Agent => Some(status_color(unit.status, palette)),
                         Sheet::Subagent(child) => Some(match child.status.as_str() {
                             "running" | "starting" => palette.accent_graphic,
@@ -1223,7 +1187,7 @@ impl Desktop {
                     } else {
                         paper = paper.child(div().p_3().child(card));
                     }
-                    if matches!(placed.sheet, Sheet::Prompt { .. }) {
+                    if matches!(placed.sheet, Sheet::Prompt) {
                         let attachments = column()
                             .gap_1()
                             .min_w_0()
@@ -1352,7 +1316,7 @@ fn status_color(status: Status, palette: ShellPalette) -> u32 {
 
 fn sheet_label(placed: &Placed, unit: &atelier::Unit) -> String {
     match &placed.sheet {
-        Sheet::Prompt { .. } => "Open prompt in Focus Sheet".into(),
+        Sheet::Prompt => "Open prompt in Focus Sheet".into(),
         Sheet::Agent => format!(
             "Open {} in Focus Sheet",
             unit.agent.as_deref().unwrap_or("response")
@@ -1500,12 +1464,8 @@ fn sheet_body(
     };
     let card = column().gap(px(8. * scale)).min_w_0().w_full();
     match sheet {
-        Sheet::Prompt { ordinal } => card
-            .child(heading(
-                "PROMPT SHEET",
-                ordinal.map(|n| format!("#{n}")),
-                pill(unit.status),
-            ))
+        Sheet::Prompt => card
+            .child(heading("PROMPT SHEET", None, pill(unit.status)))
             .when_some(unit.prompt.as_deref(), |card, prompt| {
                 card.child(
                     div()

@@ -3,8 +3,10 @@ import type { JSX } from "solid-js"
 import { renderToString } from "solid-js/web"
 import { RemoteProvider } from "../context"
 import { createRemoteHttp } from "../http"
+import { createSessionView } from "../projection"
 import { createRemoteStore } from "../store"
 import { AtelierViewTabs } from "./board"
+import { ModelControl } from "./model-control"
 import { SessionBoard } from "./session-board"
 
 const source = (name: string) => Bun.file(new URL(name, import.meta.url)).text()
@@ -14,6 +16,13 @@ function withRemote(render: () => JSX.Element): string {
   Object.defineProperty(globalThis, "window", { configurable: true, value: { location: { search: "" } } })
   const store = createRemoteStore({ http: createRemoteHttp(), createTransport: () => { throw new Error("Rendering must not connect") } })
   try {
+    store.container.setState(current => ({ ...current, activeSessionID: "ses_a", history: { status: "idle", before: "earlier" },
+      view: { ...createSessionView("ses_a"), status: "running", messages: [
+        { kind: "user", id: "u1", text: "Review chart", state: "consumed", created: 1, attachments: [{ name: "chart.png", mime: "image/png", bytes: 9, digest: "sha256:abc" }] },
+        { kind: "assistant", id: "a1", created: 2, completed: 3, parts: [{ kind: "text", text: "Reviewed", ordinal: 0 }] },
+        { kind: "user", id: "u2", text: "Check next", state: "consumed", created: 4 },
+      ] },
+    }))
     return renderToString(() => <RemoteProvider createStore={() => ({ ...store, load: async () => {} })}>{render()}</RemoteProvider>)
   } finally {
     store.dispose()
@@ -23,7 +32,7 @@ function withRemote(render: () => JSX.Element): string {
 }
 
 const board = (mode: "board" | "timeline") => withRemote(() =>
-  <SessionBoard mode={mode} sessionID="ses_a" zoom={1} onZoom={() => {}} onPick={() => {}} scrollTop={() => undefined} scroller={() => undefined}
+  <SessionBoard mode={mode} sessionID="ses_a" zoom={1} onZoom={() => {}} scrollTop={() => undefined}
     decisions={[]} renderDecision={() => null} onOpenUnit={() => {}} onOpenSession={() => {}} onOpenTeam={() => {}} onReturned={() => {}} />)
 
 test("the Canvas mounts alone: no Timeline view exists in its DOM", () => {
@@ -39,6 +48,17 @@ test("the Timeline mounts alone: no Canvas lanes, zoom or minimap exist in its D
   expect(html).not.toContain('class="canvas"')
   expect(html).not.toContain("canvas__plane")
   expect(html).not.toContain("board-zoom")
+})
+
+test("Board and Timeline keep the managed preview and earlier history action with all prompts in order", () => {
+  for (const mode of ["board", "timeline"] as const) {
+    const html = board(mode)
+    expect(html).toMatch(/Load older history[\s\S]*Review chart[\s\S]*transcript-attachment[\s\S]*Check next/)
+    expect(html).not.toContain('class="river"')
+  }
+  const html = board("timeline")
+  expect(html.match(/class="swimlanes__graph"/g)).toHaveLength(1)
+  expect(html).toMatch(/event:prompt:u1[\s\S]*event:reply:a1:0[\s\S]*event:prompt:u2/)
 })
 
 test("the view tabs are one tablist with the active tab selected, roving focus and a shortcut on every tab", () => {
@@ -73,4 +93,15 @@ test("the view tabs and shortcuts are wired from the shell", async () => {
   const shell = await source("./shell.tsx")
   expect(shell).toContain("<AtelierViewTabs value={atelier.view()} onChange={atelier.set} />")
   expect(shell).toContain("runAtelierShortcut(event, atelier.view(), atelier.set)")
+})
+
+test("the model control shows provider and catalog base name alongside effort and speed", () => {
+  const models = [
+    { providerID: "provider", providerName: "Studio", id: "base", name: "Atlas", variants: ["high"] },
+    { providerID: "provider", providerName: "Studio", id: "express", name: "Express", variants: ["high"], speed: { base: "base", tier: "fast" } },
+  ] as const
+  const html = renderToString(() => <ModelControl models={models} selected={{ providerID: "provider", id: "express", variant: "high" }} onChange={() => {}} />)
+  expect(html).toContain("Studio/Atlas")
+  expect(html).toContain('data-tier="fast"')
+  expect(html).toContain("High")
 })

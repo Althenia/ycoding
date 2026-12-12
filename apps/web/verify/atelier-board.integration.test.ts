@@ -223,17 +223,25 @@ test("live updates keep every Board sheet mounted and the reader's place, and Ne
   } finally { await page.close() }
 }, 60_000)
 
-test("the Timeline river lists every unit, picks by click and arrow keys, and graphs the picked unit", async () => {
-  const page = await open("scenario=atelier-board-1440&sessionView=timeline&details=folded&theme=light")
+test("the Timeline links all resident prompts on one vertical thread, follows newest and opens the continuous Focus chat", async () => {
+  const page = await open("scenario=atelier-board-1440&sessionView=timeline&details=folded&theme=light&promptImages=wide", 1440, 640)
   try {
     await until(page, `document.querySelector('.timeline-view .swimlanes__card') !== null`, "the swimlanes")
-    expect(await page.evaluate(`document.querySelectorAll('.river__segment[data-state]').length`)).toBe(3)
-    expect(await page.evaluate(`document.querySelector('.river__segment[aria-current="step"]') === document.querySelectorAll('.river__segment')[2] && document.querySelector('.canvas') === null`)).toBe(true)
-    await page.evaluate(`document.querySelectorAll('.river__segment')[0].click()`)
-    await until(page, `document.querySelector('.river__segment[aria-current="step"]') === document.querySelectorAll('.river__segment')[0]`, "the first unit picked")
-    await page.evaluate(`document.querySelectorAll('.river__segment')[0].focus()`)
-    await page.pressKey("ArrowRight", "ArrowRight", 39)
-    await until(page, `document.querySelector('.river__segment[aria-current="step"]') === document.querySelectorAll('.river__segment')[1] && document.activeElement === document.querySelectorAll('.river__segment')[1]`, "the second unit by ArrowRight")
+    const prompts = '.swimlanes__card[data-kind="prompt"]'
+    expect(await page.evaluate(`[...document.querySelectorAll('${prompts} .swimlanes__title')].map(title => title.textContent)`, decodeArray(decodeString))).toEqual([
+      expect.stringMatching(/Trace how the relay/), expect.stringMatching(/Cap the backoff/), expect.stringMatching(/Check the other transports/),
+    ])
+    expect(await page.evaluate(`document.querySelector('.river, .canvas') === null && document.querySelectorAll('.swimlanes__lane[data-lane="root"]').length === 1`)).toBe(true)
+    await until(page, `document.querySelectorAll('.swimlanes__row[data-kind="prompt"] img').length === 2 && [...document.querySelectorAll('.swimlanes__row img')].every(img => img.naturalWidth > 0)`, "the prompt screenshots")
+    const bottom = `(() => { const s = document.querySelector('.workspace__scroll'); return s.scrollTop > 0 && s.scrollHeight - s.clientHeight - s.scrollTop <= 1 })()`
+    await until(page, bottom, "latest event in reach")
+    await page.wheel(700, 340, 0, -4000)
+    await until(page, `!!document.querySelector('.timeline-view .canvas__newest')`, "return to newest")
+    await page.evaluate(`document.querySelector('.timeline-view .canvas__newest').click()`)
+    await until(page, bottom, "following the newest event again")
+    await page.evaluate(`document.querySelector('${prompts}').click()`)
+    await until(page, `document.querySelector('.conversation-pane')?.dataset.sessionView === 'focus' && document.querySelectorAll('.transcript-navigation__tick').length === 3 && document.querySelector('.transcript-navigation__tick')?.getAttribute('aria-current') === 'location'`, "all prompts in one Focus transcript")
+    expect(await page.evaluate(`document.querySelectorAll('.transcript').length`)).toBe(1)
   } finally { await page.close() }
 }, 60_000)
 

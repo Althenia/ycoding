@@ -12991,7 +12991,7 @@ mod workspace_page_tests {
             older_history: false,
             picked: None,
         });
-        let line = timeline::timeline(&canvas, &units);
+        let line = timeline::timeline(&canvas);
         let tools: Vec<_> = line
             .rows
             .iter()

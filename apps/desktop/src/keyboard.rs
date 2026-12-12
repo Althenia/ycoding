@@ -276,9 +276,9 @@ fn defaults() -> Vec<Entry> {
             action: "palette",
             binding: Binding {
                 key: "P".into(),
-                modifier: Modifier::Control,
+                modifier: Modifier::Primary,
             },
-            context: Context::Page,
+            context: Context::Global,
         }))
         .collect()
 }
@@ -529,6 +529,14 @@ pub fn desktop_shortcut(
     {
         return None;
     }
+    if event.ctrl
+        && !event.shift
+        && event.key.eq_ignore_ascii_case("p")
+        && (focus.editable || focus.palette)
+        && !overrides.contains_key("palette")
+    {
+        return None;
+    }
     let all = bindings(overrides);
     if all.iter().any(|entry| {
         entry.action == "palette"
@@ -585,18 +593,18 @@ pub fn event_input(characters: &str, flags: usize, repeat: bool, composing: bool
 }
 
 #[cfg(any(target_os = "macos", test))]
-pub(crate) fn provider_dialog_escape(composing: bool, modifiers: [bool; 4]) -> bool {
+pub(crate) fn plain_escape(composing: bool, modifiers: [bool; 4]) -> bool {
     !composing && !modifiers.into_iter().any(|pressed| pressed)
 }
 
 #[cfg(test)]
 #[test]
-fn provider_dialog_escape_preserves_modified_and_composing_events() {
-    assert!(provider_dialog_escape(false, [false; 4]));
-    assert!(!provider_dialog_escape(true, [false; 4]));
+fn plain_escape_preserves_modified_and_composing_events() {
+    assert!(plain_escape(false, [false; 4]));
+    assert!(!plain_escape(true, [false; 4]));
     for modifier in 0..4 {
         let mut modifiers = [false; 4];
         modifiers[modifier] = true;
-        assert!(!provider_dialog_escape(false, modifiers));
+        assert!(!plain_escape(false, modifiers));
     }
 }

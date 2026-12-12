@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test"
 import type { AssistantPart, RemoteMessageView } from "../projection"
-import { folio, spineLive, spineMarks } from "./focus-spine"
+import { spineLive, spineMarks } from "./focus-spine"
 import { promptUnits } from "./prompt-units"
 import type { TranscriptRow } from "./transcript-rows"
 
@@ -27,17 +27,15 @@ const rows: readonly TranscriptRow[] = [
 
 describe("Focus spine", () => {
   test("each event row gets one node of its kind, and Details, exploration-only and notice rows carry the thread without one", () => {
-    const marks = spineMarks(rows, true)
+    const marks = spineMarks(rows)
     expect([...marks].map(([id, mark]) => [id, mark.kind])).toEqual([
       ["u1", "prompt"], ["a_reply", "reply"], ["a_tool", "tool"], ["a_sub", "subagent"], ["a_fail", "error"], ["a_error", "error"],
       ["sh_ok", "tool"], ["sh_bad", "error"], ["decision:g1", "gate"], ["u2", "prompt"],
     ])
   })
 
-  test("prompts are numbered in order only when the whole history is resident", () => {
-    expect([spineMarks(rows, true).get("u1")?.ordinal, spineMarks(rows, true).get("u2")?.ordinal]).toEqual([1, 2])
-    expect(spineMarks(rows, false).get("u2")?.ordinal).toBeUndefined()
-    expect([folio(3), folio(12)]).toEqual(["03", "12"])
+  test("the continuous chat marks prompts without numbering them", () => {
+    expect(spineMarks(rows).get("u2")).toEqual({ kind: "prompt" })
   })
 
   test("the now segment flows only while visible, active and running or waiting", () => {

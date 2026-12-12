@@ -375,3 +375,13 @@ test("a saved specialty pin absent from the picker stays exact, blocks sending a
   expect(switchModelSpeed(offered, pin, "fast")).toBeUndefined()
   expect(orderedModelOptions(offered, [pin], pin).map((item) => item.id)).toEqual(["gpt-6.2-sol"])
 })
+
+test("catalog loading never suppresses local slash suggestions or independent workspace file matches", () => {
+  const loading = { ...catalog, status: "loading" } as const
+  const names = optionsForTrigger("/", "", loading, []).map(option => option.label)
+  expect(names).toContain("/compact")
+  expect(names).not.toContain("/plan")
+  expect(optionsForTrigger("/", "", undefined, [], false).map(option => option.label)).not.toContain("/compact")
+  const files = [{ path: "src/main.ts", uri: "file:///main", kind: "file" }] as const
+  expect(optionsForTrigger("@", "main", undefined, files).map(option => option.label)).toEqual(["@src/main.ts"])
+})

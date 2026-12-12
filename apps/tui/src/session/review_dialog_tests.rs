@@ -1248,6 +1248,72 @@ fn child_raised_guardrail_docks_immediately_in_root_without_syncing() {
 }
 
 #[test]
+fn board_and_timeline_review_recovery_in_place() {
+    use crate::sheet::View;
+    for view in [View::Board, View::Timeline] {
+        for size in [(80, 24), (160, 48)] {
+            let mut app = live_session();
+            app.sheets.view = view;
+            app.sheets.chosen = true;
+            app.draft.insert("Keep this draft");
+            let recovery = decision::Pending::parse(
+                decision::Kind::Review,
+                "ses_live",
+                &json!({"itemID":"rvw_restart","sessionID":"ses_child","rootSessionID":"ses_live",
+                    "kind":"recovery","reason":"restart","sessionTitle":"Worker",
+                    "payload":{"type":"recovery","tools":[{"messageID":"msg_child","callID":"call_shell","name":"shell"}]}}),
+            ).unwrap();
+            sync_live_session(&mut app, 4, false, vec![recovery]);
+            let visible = screen(&app, size);
+            assert!(
+                visible.contains("Restart recovery")
+                    && visible.contains("Continue")
+                    && visible.contains("Stop"),
+                "{view:?}: {visible}"
+            );
+            assert_eq!(app.sheets.view, view);
+            assert!(matches!(app.edit(Key::Enter, size), Action::None));
+            app.edit(Key::Escape, size);
+            assert!(screen(&app, size).contains("Restart recovery pending"));
+            click_label(&mut app, size, "Restart recovery pending");
+            assert!(matches!(app.modal, Modal::Decision));
+            app.edit(Key::Escape, size);
+            click_label(&mut app, size, "Review 1");
+            let list = screen(&app, size);
+            assert!(
+                list.contains("Restart recovery") && list.contains("Esc close"),
+                "{list}"
+            );
+            if view == View::Board {
+                click_label(&mut app, size, "Restart recovery");
+            } else {
+                app.edit(Key::Enter, size);
+            }
+            assert!(matches!(app.modal, Modal::Decision));
+            assert!(screen(&app, size).contains("Continue"));
+            app.edit(Key::Escape, size);
+            assert_eq!(
+                crate::composer::visible(&app),
+                Some(crate::composer::Tab::Review)
+            );
+            app.edit(Key::Enter, size);
+            app.edit(Key::Tab, size);
+            let Action::Control(Identity::Decision(_), call, _) = app.edit(Key::Enter, size) else {
+                panic!("expected one explicit recovery decision");
+            };
+            assert_eq!(call.operation, "session.review.decide");
+            assert_eq!(
+                call.request,
+                json!({"params":{"sessionID":"ses_child","itemID":"rvw_restart"},
+                "payload":{"decision":{"kind":"recovery","choice":"continue"}}})
+            );
+            assert_eq!(app.sheets.view, view);
+            assert_eq!(app.draft.text(), "Keep this draft");
+        }
+    }
+}
+
+#[test]
 fn a_restart_hold_docks_one_typed_recovery_decision_instead_of_a_free_text_child_question() {
     use decision::Kind::*;
     let size = (110, 34);

@@ -87,7 +87,6 @@ import { TranscriptNavigation, type TranscriptPosition } from "./transcript-nav"
 import { ATELIER_PANEL_ID, atelierTabID, createAtelierView, runAtelierShortcut, type AtelierView, type AtelierViewStore } from "./atelier-view"
 import { AtelierViewTabs } from "./board"
 import { SessionBoard } from "./session-board"
-import { promptUnits } from "./prompt-units"
 import { outputFirst } from "./output-first"
 import { JumpControls, jumpBehavior } from "./transcript-rail"
 import { NotificationCenter, ToastLayer } from "./notifications"
@@ -704,7 +703,7 @@ export function RemoteShell(props: { readonly path: () => string }): JSX.Element
                 fallback={<>
                   <RoutePanel active={!conversationHidden()} class="remote-conversation-view">
                     <Show when={!selectedLoading()} fallback={<LoadingPlaceholder kind="screen" label="Loading session…" />}>
-                      <ConversationView active={!conversationHidden()} scroller={() => scrollHost} canCreateSession={canCreateSession()} onNewSession={openNewSession} onOpenSession={openSession} atelier={atelier} />
+                      <ConversationView active={!conversationHidden()} canCreateSession={canCreateSession()} onNewSession={openNewSession} onOpenSession={openSession} atelier={atelier} />
                     </Show>
                   </RoutePanel>
                   <Show when={view() === "/remote" && state().activeDeviceID === undefined}><DeviceNotice /></Show>
@@ -1396,7 +1395,6 @@ function TranscriptState(props: { readonly presentation: TranscriptPresentation 
 
 function ConversationView(props: {
   readonly active: boolean
-  readonly scroller: () => HTMLElement | undefined
   readonly canCreateSession: boolean
   readonly onNewSession: () => void
   readonly onOpenSession: (sessionID: string) => void
@@ -1414,14 +1412,11 @@ function ConversationView(props: {
   const [returned, setReturned] = createSignal<string>()
   createEffect(on(() => state().activeSessionID, () => setReturned(undefined), { defer: true }))
   createEffect(on(sessionView, (current) => { if (current !== "focus") remember({ origin: undefined }) }, { defer: true }))
-  const openUnit = (unitID: string, index: number, sheetID: string, messageID?: string) => {
+  const openUnit = (unitID: string, sheetID: string, messageID?: string) => {
     const from = sessionView()
-    const units = promptUnits(messages(), view()?.status)
-    const unit = units.find((entry) => entry.id === unitID)
     props.atelier.set("focus")
     remember({
-      anchor: { top: 0, key: messageID ?? unit?.promptID ?? unitID },
-      picked: index >= units.length - 1 ? undefined : index,
+      anchor: { top: 0, key: messageID ?? unitID },
       ...(from !== "focus" ? { origin: { view: from, sheet: sheetID } } : {}),
     })
   }
@@ -1440,7 +1435,7 @@ function ConversationView(props: {
       if (!props.active || event.defaultPrevented || event.key !== "Escape") return
       if (document.querySelector("dialog[open], .mini-composer__suggestions, .mini-picker__surface, .session-status__popover, .message-action-overlay")) return
       const current = decisions()[0]
-      if (sessionView() !== "board" && current !== undefined && collapsedKey() !== current.key) {
+      if (sessionView() === "focus" && current !== undefined && collapsedKey() !== current.key) {
         event.preventDefault()
         setCollapsedKey(current.key)
         return
@@ -1464,12 +1459,12 @@ function ConversationView(props: {
   })
   const docked = createMemo(() => {
     const first = decisions()[0]
-    if (first === undefined || sessionView() === "board" || sessionView() === "timeline" && memory().picked === undefined || collapsedKey() === first.key) return []
+    if (first === undefined || sessionView() !== "focus" || collapsedKey() === first.key) return []
     return [first]
   })
   const collapsed = () => {
     const first = decisions()[0]
-    return first !== undefined && sessionView() !== "board" && !(sessionView() === "timeline" && memory().picked === undefined) && collapsedKey() === first.key ? collapsedDecisionLabel(first) : undefined
+    return first !== undefined && sessionView() === "focus" && collapsedKey() === first.key ? collapsedDecisionLabel(first) : undefined
   }
   const decisionCard = (decision: () => DockedDecision) => {
     const first = untrack(decision)
@@ -1531,8 +1526,8 @@ function ConversationView(props: {
       <div class="pane conversation-pane" id={ATELIER_PANEL_ID} role="tabpanel" aria-labelledby={atelierTabID(sessionView())} data-session-view={sessionView()}>
         <Show when={messages().length > 0} fallback={<TranscriptState presentation={selectedTranscript(state())} />}>
           <Show when={sessionView() === "focus"} fallback={
-            <SessionBoard mode={sessionView() === "timeline" ? "timeline" : "board"} sessionID={sessionID()} picked={memory().picked} onPick={(index) => remember({ picked: index })} zoom={memory().zoom} onZoom={(zoom) => remember({ zoom })}
-              scrollTop={(mode) => memory().scroll[mode]} scroller={props.scroller} decisions={decisions()} renderDecision={decisionCard}
+            <SessionBoard mode={sessionView() === "timeline" ? "timeline" : "board"} sessionID={sessionID()} zoom={memory().zoom} onZoom={(zoom) => remember({ zoom })}
+              scrollTop={(mode) => memory().scroll[mode]} decisions={decisions()} renderDecision={decisionCard}
               onOpenUnit={openUnit} onOpenSession={props.onOpenSession} onOpenTeam={() => window.dispatchEvent(new CustomEvent("ycoding:open-companion", { detail: "running" }))} returned={returned()} onReturned={() => setReturned(undefined)} />
           }>
             <TranscriptNavigation messages={messages} decisions={view()?.guardrailDecisions} active={props.active} waiting={decisions().length > 0} position={memory().anchor} onPositioned={() => remember({ anchor: undefined })} />

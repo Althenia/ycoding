@@ -477,6 +477,9 @@ fn completion_keys_move_choose_and_dismiss_like_the_reference() {
     completion.update(skill.as_ref());
     completion.chosen(skill.as_ref());
     assert!(!completion.is_open(skill.as_ref()));
+    completion.update(None);
+    completion.update(skill.as_ref());
+    assert!(completion.is_open(skill.as_ref()));
 }
 
 #[test]

@@ -115,7 +115,6 @@ enum Pane {
 #[derive(Clone)]
 enum Action {
     AtelierView(crate::atelier::View),
-    AtelierUnit(Option<String>),
     AtelierSheet(String, String),
     AtelierBack,
     AtelierGate(RequestKey),
@@ -124,6 +123,7 @@ enum Action {
     AtelierCycle(bool),
     AtelierTab(usize),
     Mention,
+    RemoveImage(String),
     Prefill(&'static str),
     Picker,
     Waiting,
@@ -234,6 +234,7 @@ struct Desktop {
     completion_keys: Rc<RefCell<CompletionKeys>>,
     update_relaunch: ui::UpdateRelaunch,
     draft: DraftEditor,
+    thumbnails: Vec<atelier_image::Thumbnail>,
     drafts: DraftSlots,
     dot_question_choices: HashMap<(String, String), Vec<String>>,
     reset_composer_undo: bool,
@@ -284,7 +285,7 @@ struct Desktop {
     suspended_answer_field: Option<Input>,
     find: bool,
     atelier_view: crate::atelier::View,
-    atelier_unit: Option<String>,
+    focus_jump: Option<String>,
     atelier_return: Option<(crate::atelier::View, String)>,
     atelier_sheets: HashMap<String, FocusHandle>,
     atelier_tabs: [FocusHandle; 3],
@@ -541,6 +542,7 @@ impl Desktop {
             inputs: HashMap::new(),
             update_relaunch: ui::UpdateRelaunch::default(),
             draft: DraftEditor::default(),
+            thumbnails: Vec::new(),
             drafts,
             dot_question_choices: HashMap::new(),
             reset_composer_undo: false,
@@ -595,7 +597,7 @@ impl Desktop {
             } else {
                 crate::atelier::View::Focus
             },
-            atelier_unit: None,
+            focus_jump: None,
             atelier_return: None,
             atelier_sheets: HashMap::new(),
             atelier_tabs: [
@@ -771,6 +773,13 @@ impl Desktop {
             self.profile = None;
             self.variant = None;
         }
+        if let (Some(before), Some(after)) = (&self.state.chat.session, &snapshot.chat.session)
+            && before.id == after.id
+            && before.running
+            && !after.running
+        {
+            self.requested_models = None;
+        }
         if self.state.connection.revision() != revision {
             self.review_drafts.clear();
             self.sent_requests.clear();
@@ -813,19 +822,22 @@ impl Desktop {
             self.find_page = None;
         }
         if session_changed {
+            self.model = None;
+            self.model_cursor = None;
+            self.profile = None;
+            self.variant = None;
             self.scroll.scroll_to_bottom();
             self.find = false;
             self.inputs.remove("find");
             self.retained_transcript = None;
-            self.atelier_unit = None;
+            self.focus_jump = None;
             self.atelier_return = None;
             self.atelier_sheets.clear();
             self.atelier_details = false;
             self.atelier_scroll.set_offset(gpui::point(px(0.), px(0.)));
             self.atelier_board_newest = true;
             self.atelier_board_anchor.borrow_mut().take();
-            self.atelier_timeline_scroll
-                .set_offset(gpui::point(px(0.), px(0.)));
+            self.atelier_timeline_scroll.scroll_to_bottom();
         } else if matches!(snapshot.chat.transcript, Read::Loading) {
             if view::displayable(&self.state.chat.transcript, &self.state.connection).is_some() {
                 self.retained_transcript = Some(self.state.clone());
@@ -1150,7 +1162,7 @@ impl Desktop {
             {
                 self.requested_composer = Some((revision, source.clone()));
             }
-            if self.pane == Pane::Models
+            if (self.pane == Pane::Models || self.state.chat.session.is_some())
                 && self.requested_models.as_ref() != Some(&(revision, source.clone()))
                 && self.write(Intent::ReadModels {
                     revision,
@@ -1158,10 +1170,6 @@ impl Desktop {
                 })
             {
                 self.requested_models = Some((revision, source.clone()));
-                self.model = None;
-                self.model_cursor = None;
-                self.profile = None;
-                self.variant = None;
             }
             let mention = self
                 .completion_items()
@@ -1625,16 +1633,8 @@ impl Desktop {
                     window.focus(&self.composer.focus_handle(cx), cx);
                 }
             }
-            Action::AtelierUnit(unit) => {
-                self.atelier_unit = unit;
-                self.atelier_return = None;
-                self.atelier_details = false;
-                self.atelier_timeline_scroll
-                    .set_offset(gpui::point(px(0.), px(0.)));
-                self.scroll.set_offset(gpui::point(px(0.), px(0.)));
-            }
             Action::AtelierSheet(unit, sheet) => {
-                self.atelier_unit = Some(unit);
+                self.focus_jump = Some(unit);
                 self.atelier_return = Some((self.atelier_view, sheet));
                 self.set_atelier_view(crate::atelier::View::Focus);
                 self.atelier_details = false;
@@ -1656,16 +1656,16 @@ impl Desktop {
             }
             Action::AtelierGate(key) => {
                 self.atelier_board_anchor.borrow_mut().take();
-                self.atelier_unit = None;
+                self.focus_jump = None;
                 self.atelier_return = None;
                 let sheet = format!("gate:{}", key.id);
                 self.open_request(key, window, cx);
-                if let Some(handle) = self.atelier_sheets.get(&sheet) {
-                    window.focus(handle, cx);
-                }
                 if self.atelier_view == crate::atelier::View::Timeline {
                     self.atelier_timeline_scroll.scroll_to_bottom();
                 } else {
+                    if let Some(handle) = self.atelier_sheets.get(&sheet) {
+                        window.focus(handle, cx);
+                    }
                     self.atelier_scroll.scroll_to_bottom();
                 }
             }
@@ -1682,6 +1682,25 @@ impl Desktop {
                     (index + views.len() - 1) % views.len()
                 };
                 self.handle(Action::AtelierView(views[next]), window, cx);
+            }
+            Action::RemoveImage(marker) => {
+                if self.composer.is_composing() || self.draft.locked() {
+                    return;
+                }
+                self.read_composer();
+                if let Some(start) = self.draft.text().find(&marker) {
+                    let text = self.draft.text();
+                    let end = start + marker.len();
+                    let end = end + usize::from(text[end..].starts_with(' '));
+                    let first = slash::utf16_offset(text, start);
+                    let last = slash::utf16_offset(text, end);
+                    self.draft
+                        .edit(format!("{}{}", &text[..start], &text[end..]));
+                    self.caret -= self.caret.min(last).saturating_sub(first);
+                    self.selection = 0;
+                    self.draft_sync = true;
+                    window.focus(&self.composer.focus_handle(cx), cx);
+                }
             }
             Action::Mention => {
                 let mut text = self.draft.text().to_owned();
@@ -2183,7 +2202,11 @@ impl Desktop {
                 self.model_profile_pending = false;
             }
             Action::Variant(variant) => self.variant = variant,
-            Action::ApplyModel => self.apply_model(),
+            Action::ApplyModel => {
+                if self.pane == Pane::Models && self.apply_model() {
+                    self.handle(Action::CloseModels, window, cx);
+                }
+            }
             Action::DefaultModel => {
                 self.draft.model = None;
                 self.model = None;
@@ -3323,6 +3346,7 @@ fn scroll_panel(id: &'static str, body: impl IntoElement) -> impl IntoElement {
 impl Desktop {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Root>) -> impl IntoElement {
         self.sync_companion(window, cx);
+        self.sync_thumbnails(cx);
         motion::begin_frame();
         let dark = matches!(
             window.appearance(),
@@ -3577,20 +3601,19 @@ impl Desktop {
                         return;
                     }
                     if event.keystroke.key == "escape"
-                        && let Some(action) = escape.clone()
-                        && (!matches!(action, Action::CloseSystem)
-                            || desktop.system != Some(management::Tab::Providers)
-                            || keyboard::provider_dialog_escape(
-                                desktop.inputs.values().any(Input::is_composing),
-                                [
-                                    modifiers.alt,
-                                    modifiers.control,
-                                    modifiers.platform,
-                                    modifiers.shift,
-                                ],
-                            ))
+                        && keyboard::plain_escape(
+                            desktop.inputs.values().any(Input::is_composing),
+                            [
+                                modifiers.alt,
+                                modifiers.control,
+                                modifiers.platform,
+                                modifiers.shift,
+                            ],
+                        )
                     {
-                        let _ = escape_target.try_send(action);
+                        if let Some(action) = escape.clone().filter(|_| !event.is_held) {
+                            let _ = escape_target.try_send(action);
+                        }
                         cx.stop_propagation();
                     }
                 }),
@@ -4245,6 +4268,9 @@ impl Desktop {
             if report.status == "IDE context could not be read. The draft remains available." {
                 composer = composer.child(report.status);
             }
+        }
+        if !self.thumbnails.is_empty() {
+            composer = composer.child(self.image_tray(palette));
         }
         let (trigger, suggestions) = self.completion_items();
         if let Some(trigger) = trigger.filter(|trigger| {

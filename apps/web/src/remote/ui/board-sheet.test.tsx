@@ -4,7 +4,7 @@ import { RemoteProvider } from "../context"
 import { createRemoteHttp } from "../http"
 import { createRemoteStore } from "../store"
 import { SheetView } from "./board"
-import { canvasLayout } from "./board-model"
+import { boardLayout } from "./board-model"
 import type { PromptUnit } from "./prompt-units"
 
 const unit = (attachments: PromptUnit["attachments"]): PromptUnit => ({
@@ -17,10 +17,10 @@ function render(attachments: PromptUnit["attachments"]): string {
   Object.defineProperty(globalThis, "window", { configurable: true, value: { location: { search: "" } } })
   const store = createRemoteStore({ http: createRemoteHttp(), createTransport: () => { throw new Error("Rendering must not connect") } })
   try {
-    const canvas = canvasLayout({ units: [unit(attachments)], tasks: [], changes: [], gates: [], olderHistory: false })
-    const sheet = canvas.lanes[0]!.sheets[0]!
+    const canvas = boardLayout({ units: [unit(attachments)], tasks: [], changes: [], gates: [], olderHistory: false })
+    const sheet = canvas.groups[0]!.lanes[0]!.sheets[0]!
     const handlers = { now: () => 0, renderGate: () => null, onOpen: () => {}, onOpenSession: () => {}, onOpenTeam: () => {} }
-    return renderToString(() => <RemoteProvider createStore={() => ({ ...store, load: async () => {} })}><SheetView sheet={sheet} index={0} handlers={handlers} /></RemoteProvider>)
+    return renderToString(() => <RemoteProvider createStore={() => ({ ...store, load: async () => {} })}><SheetView sheet={sheet} handlers={handlers} /></RemoteProvider>)
   } finally {
     store.dispose()
     if (previousWindow) Object.defineProperty(globalThis, "window", previousWindow)
@@ -45,4 +45,5 @@ test("a prompt with no attachments renders neither", () => {
   const html = render([])
   expect(html).not.toContain("board-sheet__images")
   expect(html).not.toContain("board-sheet__chips")
+  expect(html).not.toContain(" #1")
 })

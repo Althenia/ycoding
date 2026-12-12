@@ -4,7 +4,7 @@ panel 0 0 110 40
 | YCoding   Usage                                               ● Connecting…   usage unreported   ● SANDBOXED
 ~1:-/0d1320 1:6ee0a8/0d1320b 1:ff876b/0d1320b 1:ff9364/0d1320b 1:ff9f60/0d1320b 1:feab60/0d1320b 1:fab763/0d1320b 1:f6c36b/0d1320b 3:-/0d1320 5:f2efe9/0d1320b 47:-/0d1320 1:b6c0d4/0d1320 1:-/0d1320 11:b6c0d4/0d1320 3:-/0d1320 5:b6c0d4/0d1320 1:-/0d1320 10:b6c0d4/0d1320 3:-/0d1320 1:6ee0a8/0d1320 1:-/0d1320 9:6ee0a8/0d1320 1:-/0d1320
 |
-~110:-/111622
+~110:-/0d1320
 |   BACKEND ANALYTICS · RETAINED REQUEST HISTORY                                             YCoding backend
 ~3:-/111622 7:9aa6be/111622 1:-/111622 9:9aa6be/111622 1:-/111622 1:9aa6be/111622 1:-/111622 8:9aa6be/111622 1:-/111622 7:9aa6be/111622 1:-/111622 7:9aa6be/111622 45:-/111622 7:b6c0d4/111622 1:-/111622 7:b6c0d4/111622 3:-/111622
 |
@@ -74,7 +74,7 @@ panel 0 0 110 40
 |
 ~110:-/111622
 |
-~110:-/111622
+~110:-/0d1320
 | Default agent   ϟ Model   Approval: Always Ask   Sandboxed   defer off              ⌃x⇧u usage   ⌃p commands
 ~1:-/0d1320 7:b6c0d4/0d1320 1:-/0d1320 5:b6c0d4/0d1320 3:-/0d1320 1:b6c0d4/0d1320 1:-/0d1320 5:b6c0d4/0d1320 3:-/0d1320 9:ff876b/0d1320 1:-/0d1320 6:ff876b/0d1320 1:-/0d1320 3:ff876b/0d1320 3:-/0d1320 9:b6c0d4/0d1320 3:-/0d1320 5:b6c0d4/0d1320 1:-/0d1320 3:b6c0d4/0d1320 14:-/0d1320 4:f2efe9/0d1320b 1:-/0d1320 5:9aa6be/0d1320 3:-/0d1320 2:f2efe9/0d1320b 1:-/0d1320 8:9aa6be/0d1320 1:-/0d1320
 |

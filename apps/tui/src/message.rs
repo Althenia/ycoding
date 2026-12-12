@@ -2237,10 +2237,6 @@ pub(crate) fn user_as(
         return frame.lines;
     }
     frame.blank();
-    if quote {
-        frame.blank();
-        frame.blank();
-    }
     let cap = if quote {
         frame.span().saturating_sub(2).max(1)
     } else {

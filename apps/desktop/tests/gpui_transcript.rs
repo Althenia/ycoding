@@ -591,6 +591,17 @@ fn select_all_copies_canonical_markdown_across_messages_tables_and_code(cx: &mut
 }
 
 #[gpui::test]
+fn long_table_cells_stay_inside_their_columns(cx: &mut TestAppContext) {
+    let table = "| Task | Route | Scope |\n| --- | --- | --- |\n| Layout and composer checks | A fairly long model name and route | Check both views and the composer |";
+    let (_, mut window) = mount(cx, interactive_state(vec![message("msg_t", false, table)]));
+    window.simulate_resize(gpui::size(gpui::px(640.), gpui::px(700.)));
+    let first = window.debug_bounds("transcript-4-msg_t-0-0-1-0").unwrap();
+    let second = window.debug_bounds("transcript-4-msg_t-0-0-1-1").unwrap();
+    let third = window.debug_bounds("transcript-4-msg_t-0-0-1-2").unwrap();
+    assert!(first.right() <= second.left() && second.right() <= third.left());
+}
+
+#[gpui::test]
 fn dragging_inside_one_table_copies_only_the_selected_cells(cx: &mut TestAppContext) {
     let table = "| A | B |\n| --- | --- |\n| one | two |";
     let (_, mut window) = mount(cx, interactive_state(vec![message("msg_t", false, table)]));
@@ -774,34 +785,20 @@ fn focus_tool(id: &str, name: &str, status: &str) -> ui::MessagePart {
 struct FocusSheet {
     state: ui::State,
     session: Vec<ui::Message>,
-    opened: Rc<RefCell<Vec<String>>>,
     interaction: gpui_view::TranscriptUi,
 }
 
 impl Render for FocusSheet {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         let units = ycoding_desktop::atelier::units(&self.session, true);
-        let model = ycoding_desktop::atelier::canvas(&ycoding_desktop::atelier::Input {
-            session: Some("ses_focus"),
-            units: &units,
-            children: &[],
-            origins: None,
-            gates: Vec::new(),
-            older_history: false,
-            picked: None,
-        });
-        let opened = self.opened.clone();
         gpui::div()
             .size_full()
             .flex()
             .flex_col()
             .child(gpui_view::focus_sheet(
                 &self.state,
-                Some(gpui_view::Folio {
-                    model: &model,
-                    units: &units,
-                    open: Rc::new(move |unit| opened.borrow_mut().push(unit)),
-                }),
+                &units,
+                None,
                 Some(gpui::div().child("Decision dock").into_any_element()),
                 Presentation::default(),
                 ycoding_desktop::presentation::shell_palette("dark", true),
@@ -827,7 +824,6 @@ fn focus_long_prompts_and_reply_text_use_the_same_page_edges(cx: &mut TestAppCon
     let (_, cx) = cx.add_window_view(move |_, _| FocusSheet {
         state: interactive_state(session.clone()),
         session,
-        opened: Default::default(),
         interaction: Default::default(),
     });
     for width in [1760., 1000.] {
@@ -849,35 +845,23 @@ fn focus_long_prompts_and_reply_text_use_the_same_page_edges(cx: &mut TestAppCon
 }
 
 #[gpui::test]
-fn focus_map_keeps_the_current_prompt_in_view_in_a_long_session(cx: &mut TestAppContext) {
+fn focus_contains_every_prompt_in_a_long_session(cx: &mut TestAppContext) {
     let session: Vec<_> = (0..36)
         .map(|index| message(&format!("question-{index}"), true, "Review paging"))
         .collect();
     let (_, cx) = cx.add_window_view(move |_, _| FocusSheet {
-        state: interactive_state(session[35..].to_vec()),
+        state: interactive_state(session.clone()),
         session,
-        opened: Default::default(),
         interaction: Default::default(),
     });
-    let rail = cx.debug_bounds("focus-folio-map").unwrap();
-    let current = cx.debug_bounds("focus-folio-35").unwrap();
-    assert!(
-        current.top() >= rail.top() && current.bottom() <= rail.bottom(),
-        "{current:?} outside {rail:?}"
-    );
-    cx.update(|window, cx| window.focus_next(cx));
-    cx.simulate_keystrokes("right");
-    let first = cx.debug_bounds("focus-folio-0").unwrap();
-    assert!(
-        first.top() >= rail.top(),
-        "keyboard focus above the map: {first:?}"
-    );
+    let first = cx.debug_bounds("focus-prompt-question-0").unwrap();
+    let last = cx.debug_bounds("focus-prompt-question-35").unwrap();
+    assert!(first.bottom() < last.top());
+    assert!(cx.debug_bounds("focus-folio-map").is_none());
 }
 
 #[gpui::test]
-fn focus_folio_numbers_its_prompt_in_a_kicker_over_a_serif_headline_without_a_spine(
-    cx: &mut TestAppContext,
-) {
+fn focus_shows_all_prompts_and_gates_without_a_pager(cx: &mut TestAppContext) {
     let mut first = message("msg_first", true, "Audit paging");
     first.parts = vec![ui::MessagePart::Text("Audit paging".into())];
     let mut answer = message("msg_answer", false, "Two boundaries");
@@ -909,30 +893,14 @@ fn focus_folio_numbers_its_prompt_in_a_kicker_over_a_serif_headline_without_a_sp
         ui::Read::Ready(read) => read.value.clone(),
         _ => unreachable!(),
     };
-    let mut focused = state.clone();
-    focused.chat.transcript = ui::Read::Ready(ui::AtRevision {
-        revision: 4,
-        value: session[2..].to_vec(),
-    });
-    let opened = Rc::new(RefCell::new(Vec::new()));
-    let clicks = opened.clone();
     let (_, cx) = cx.add_window_view(move |_, _| FocusSheet {
-        state: focused,
+        state,
         session,
-        opened: clicks,
         interaction: Default::default(),
     });
-    let kicker = cx.debug_bounds("focus-kicker").expect("numbered kicker");
     let headline = cx.debug_bounds("focus-prompt-msg_prompt").unwrap();
-    assert!(
-        kicker.bottom() <= headline.top(),
-        "the number sits above the prompt"
-    );
-    assert_eq!(
-        kicker.left(),
-        headline.left(),
-        "no pull-quote rule indents the prompt"
-    );
+    assert!(cx.debug_bounds("focus-prompt-msg_first").unwrap().bottom() < headline.top());
+    assert!(cx.debug_bounds("focus-kicker").is_none());
     let reply = cx.debug_bounds("focus-reply-msg_reply").unwrap();
     assert_eq!(
         reply.left(),
@@ -947,30 +915,5 @@ fn focus_folio_numbers_its_prompt_in_a_kicker_over_a_serif_headline_without_a_sp
         );
     }
     assert!(cx.debug_bounds("focus-gate-card-req_build").is_some());
-    let first_unit = cx.debug_bounds("focus-folio-0").expect("folio map tick");
-    let resting = cx.debug_bounds("focus-folio-map").unwrap();
-    assert!(
-        resting.left() >= headline.right(),
-        "map obscures the prompt: {resting:?} {headline:?}"
-    );
-    cx.simulate_mouse_move(first_unit.center(), None, Default::default());
-    let expanded = cx.debug_bounds("focus-folio-map").unwrap();
-    assert_eq!(expanded.size.width, gpui::px(236.));
-    assert_eq!(expanded.right(), resting.right());
-    assert_eq!(
-        cx.debug_bounds("focus-prompt-msg_prompt").unwrap(),
-        headline
-    );
-    let title = cx.debug_bounds("focus-folio-0").unwrap().center();
-    cx.simulate_mouse_move(title, None, Default::default());
-    assert_eq!(cx.debug_bounds("focus-folio-map").unwrap(), expanded);
-    cx.simulate_mouse_move(headline.center(), None, Default::default());
-    assert_eq!(cx.debug_bounds("focus-folio-map").unwrap(), resting);
-    cx.simulate_click(first_unit.center(), Default::default());
-    assert_eq!(&opened.borrow()[..], ["msg_first".to_owned()]);
-    cx.simulate_mouse_move(headline.center(), None, Default::default());
-    cx.update(|window, cx| window.focus_next(cx));
-    cx.simulate_keystrokes("enter");
-    assert_eq!(cx.debug_bounds("focus-folio-map").unwrap(), expanded);
-    assert_eq!(&opened.borrow()[..], ["msg_first", "msg_prompt"]);
+    assert!(cx.debug_bounds("focus-folio-map").is_none());
 }

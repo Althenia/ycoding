@@ -3,71 +3,13 @@ import { toolDisplayName } from "../presentation/tool-display"
 import type { BoardChanges, BoardGate, BoardTask } from "./board-model"
 import { isProcessPart, type PromptUnit } from "./prompt-units"
 
-export type RiverState = "done" | "running" | "waiting" | "failed" | "interrupted"
-
-export type RiverSegment = {
-  readonly index: number
-  readonly unitID: string
-  readonly label: string
-  readonly state: RiverState
-  /** Flex share: the unit's duration when every unit reports one, otherwise equal shares. */
-  readonly weight: number
-  /** The open unit's share was held to {@link OPEN_SHARE} times the median finished unit. */
-  readonly capped: boolean
-  readonly steps: number
-  readonly duration?: number
-}
-
-/** A running or waiting unit's share never exceeds this multiple of the median finished unit. */
-export const OPEN_SHARE = 1.5
-
-const unitDuration = (unit: PromptUnit, now: number) => {
-  if (unit.started === undefined) return undefined
-  const end = unit.status === "running" ? now : unit.ended
-  return end === undefined || end <= unit.started ? undefined : end - unit.started
-}
-
-const median = (values: readonly number[]) => {
-  const sorted = values.toSorted((a, b) => a - b)
-  const middle = Math.floor(sorted.length / 2)
-  return sorted.length % 2 === 1 ? sorted[middle]! : (sorted[middle - 1]! + sorted[middle]!) / 2
-}
-
-/**
- * One river segment per resident unit; the newest unit waits on the user while a decision is
- * pending. A running or waiting unit's time keeps growing, so its share is held to
- * {@link OPEN_SHARE} times the median finished unit and drawn with a fading tail.
- */
-export function riverSegments(units: readonly PromptUnit[], waiting: boolean, now: number): readonly RiverSegment[] {
-  const durations = units.map((unit) => unitDuration(unit, now))
-  const proportional = durations.every((duration) => duration !== undefined)
-  const states = units.map((unit, index): RiverState => waiting && index === units.length - 1 ? "waiting" : unit.status)
-  const open = (state: RiverState) => state === "running" || state === "waiting"
-  const finished = durations.flatMap((duration, index) => duration !== undefined && !open(states[index]!) ? [duration] : [])
-  const limit = finished.length === 0 ? undefined : median(finished) * OPEN_SHARE
-  return units.map((unit, index): RiverSegment => {
-    const duration = durations[index]
-    const state = states[index]!
-    const share = proportional && duration !== undefined ? duration : 1
-    const capped = proportional && open(state) && limit !== undefined && share > limit
-    return {
-      index,
-      unitID: unit.id,
-      label: unit.prompt ?? "Continued work",
-      state,
-      weight: capped ? limit : share,
-      capped,
-      steps: unit.steps,
-      ...(duration === undefined ? {} : { duration }),
-    }
-  })
-}
-
-export type LaneState = "running" | "done" | "failed" | "waiting"
+export type LaneState = "interrupted" | "running" | "done" | "failed" | "waiting"
 
 export type TimelineNode = {
   readonly id: string
-  readonly kind: "tool" | "artifact" | "gate" | "reply" | "fork" | "merge"
+  readonly unitID: string
+  readonly attachments?: PromptUnit["attachments"]
+  readonly kind: "prompt" | "tool" | "artifact" | "gate" | "reply" | "fork" | "merge"
   /** Lane column: 0 is the root agent, each subagent takes the lowest free column while it runs. */
   readonly column: number
   readonly label: string
@@ -95,7 +37,7 @@ export type TimelineLane = {
 export type Swimlanes = { readonly nodes: readonly TimelineNode[]; readonly lanes: readonly TimelineLane[]; readonly running: boolean }
 
 export type SwimlaneInput = {
-  readonly unit: PromptUnit
+  readonly units: readonly PromptUnit[]
   readonly messages: readonly RemoteMessageView[]
   readonly tasks: readonly BoardTask[]
   readonly changes: readonly BoardChanges[]
@@ -103,7 +45,7 @@ export type SwimlaneInput = {
 }
 
 type ToolPart = Extract<AssistantPart, { kind: "tool" }>
-type Raw = Omit<TimelineNode, "column" | "at"> & { readonly time?: number; readonly child?: string }
+type Raw = Omit<TimelineNode, "column" | "at" | "unitID"> & { readonly time?: number; readonly child?: string }
 
 const toneState = (tone: ReturnType<typeof toolTone>): LaneState => tone === "success" ? "done" : tone === "running" ? "running" : "failed"
 const taskState = (state: string | undefined, fallback: LaneState): LaneState =>
@@ -147,9 +89,7 @@ function shellOutcome(duration: string | undefined, exit: unknown, timeout = fal
   return { summary, failed: timeout || memoryLimit || code !== undefined && code !== 0 }
 }
 
-function rawEvents(input: SwimlaneInput): readonly Raw[] {
-  const byID = new Map(input.messages.map((message) => [message.id, message] as const))
-  const messages = input.unit.messageIDs.flatMap((id) => byID.get(id) ?? [])
+function rawEvents(input: SwimlaneInput, messages: readonly RemoteMessageView[]): readonly Raw[] {
   return messages.flatMap((message): readonly Raw[] => {
     const artifacts = input.changes.filter((change) => change.placementMessageID === message.id).map((change, index): Raw => {
       const additions = change.files.reduce((sum, file) => sum + file.additions, 0)
@@ -179,46 +119,60 @@ function rawEvents(input: SwimlaneInput): readonly Raw[] {
       const state = taskState(task?.state, toneState(toolTone(part)))
       const agent = task?.agent ?? field(part, "agent") ?? "subagent"
       const description = task?.description ?? field(part, "description")
-      const fork: Raw = { id: `fork:${child}`, kind: "fork", label: `Delegated to ${agent}`, ...(description === undefined ? {} : { summary: description }), state, messageID: message.id, sessionID: child, child, time: part.started ?? message.created }
+      const fork: Raw = { id: `fork:${part.callID}`, kind: "fork", label: `Delegated to ${agent}`, ...(description === undefined ? {} : { summary: description }), state, messageID: message.id, sessionID: child, child, time: part.started ?? message.created }
       const settled = state === "done" || state === "failed"
-      return settled ? [fork, { id: `merge:${child}`, kind: "merge", label: state === "failed" ? `${agent} failed` : `${agent} returned`, ...(description === undefined ? {} : { summary: description }), state, messageID: message.id, sessionID: child, child, ...(part.completed === undefined ? {} : { time: part.completed }) }] : [fork]
+      return settled ? [fork, { id: `merge:${part.callID}`, kind: "merge", label: state === "failed" ? `${agent} failed` : `${agent} returned`, ...(description === undefined ? {} : { summary: description }), state, messageID: message.id, sessionID: child, child, ...(part.completed === undefined ? {} : { time: part.completed }) }] : [fork]
     })
     return [...parts, ...artifacts]
   })
 }
 
-/**
- * The selected unit as a git-graph chronology: the root agent's lane and one lane per subagent
- * that forks off at its delegation and merges back when it settles. Only resident durable state
- * is read; an event without a reported time keeps its order after the previous one.
- */
 export function swimlanes(input: SwimlaneInput): Swimlanes {
-  const raw = rawEvents(input)
-  const timed = raw.map((event, index) => ({ event, index, time: event.time ?? raw.slice(0, index).findLast((entry) => entry.time !== undefined)?.time }))
-  const ordered = timed.toSorted((left, right) => (left.time ?? 0) - (right.time ?? 0) || left.index - right.index).map((entry) => entry.event)
-  const gates = input.gates.map((gate): Raw => ({ id: `gate:${gate.key}`, kind: "gate", label: gate.title, state: "waiting", gateKey: gate.key, ...(gate.sessionID === undefined ? {} : { sessionID: gate.sessionID, child: gate.sessionID }) }))
-  const events = [...ordered, ...gates]
-  const last = Math.max(events.length - 1, 0)
-  const lanes: { id: string; column: number; label: string; state: LaneState; from: number; to: number; merged: boolean }[] = []
-  let toolNumber = 0
-  const nodes = events.map((event, row): TimelineNode => {
-    const open = lanes.filter((lane) => !lane.merged || lane.to >= row)
-    if (event.kind === "fork" && event.child !== undefined) {
-      const busy = new Set(open.map((lane) => lane.column))
-      const column = [1, 2, 3, 4, 5, 6, 7, 8].find((candidate) => !busy.has(candidate)) ?? lanes.length + 1
-      lanes.push({ id: event.child, column, label: event.label, state: event.state, from: row, to: last, merged: false })
+  const byID = new Map(input.messages.map((message) => [message.id, message] as const))
+  const newest = input.units.at(-1)
+  const events = input.units.flatMap((unit) => {
+    const messages = unit.messageIDs.flatMap((id) => byID.get(id) ?? [])
+    let time = 0
+    const ordered = rawEvents(input, messages).map((event) => {
+      time = event.time ?? time
+      return { event, time }
+    }).toSorted((left, right) => left.time - right.time)
+    const gates = unit === newest ? input.gates.map((gate): Raw => ({ id: `gate:${gate.key}`, kind: "gate", label: gate.title, state: "waiting", gateKey: gate.key, ...(gate.sessionID === undefined ? {} : { sessionID: gate.sessionID, child: gate.sessionID }) })) : []
+    const prompt: Raw = {
+      id: `prompt:${unit.id}`, kind: "prompt", label: unit.prompt?.trim() || (unit.promptID ? "Prompt" : "Continued work"),
+      messageID: unit.promptID ?? unit.id, state: gates.length ? "waiting" : unit.status,
+      attachments: unit.attachments,
     }
-    const lane = lanes.find((entry) => entry.id === event.child)
-    if (event.kind === "merge" && lane !== undefined) Object.assign(lane, { to: row, merged: true })
+    return [prompt, ...ordered.map(entry => entry.event), ...gates].map(event => ({ event, unit }))
+  })
+  const last = Math.max(events.length - 1, 0)
+  const lanes: TimelineLane[] = []
+  const active = new Map<string, TimelineLane>()
+  let toolNumber = 0
+  const nodes = events.map(({ event, unit }, row): TimelineNode => {
+    if (event.kind === "prompt") toolNumber = 0
+    if (event.kind === "fork" && event.child !== undefined) {
+      const busy = new Set([...active.values()].map(lane => lane.column))
+      let column = 1
+      while (busy.has(column)) column++
+      const fork = { id: event.id, column, label: event.label, state: event.state, from: row, to: last, merged: false }
+      lanes.push(fork)
+      active.set(event.child, fork)
+    }
+    const lane = event.child === undefined ? undefined : active.get(event.child)
+    if (event.kind === "merge" && event.child !== undefined && lane !== undefined) {
+      Object.assign(lane, { to: row, merged: true })
+      active.delete(event.child)
+    }
     const column = event.kind === "gate" && lane !== undefined && !lane.merged ? lane.column : 0
-    const at = event.time !== undefined && input.unit.started !== undefined && event.time >= input.unit.started ? event.time - input.unit.started : undefined
+    const at = event.time !== undefined && unit.started !== undefined && event.time >= unit.started ? event.time - unit.started : undefined
     const summary = event.kind === "tool" ? [`Tool ${++toolNumber}`, event.summary].filter(Boolean).join(" · ") : event.summary
-    return { id: event.id, kind: event.kind, column, label: event.label, state: event.state, ...(summary === undefined ? {} : { summary }), ...(at === undefined ? {} : { at }), ...(event.messageID === undefined ? {} : { messageID: event.messageID }), ...(event.gateKey === undefined ? {} : { gateKey: event.gateKey }), ...(event.sessionID === undefined ? {} : { sessionID: event.sessionID }) }
+    return { id: event.id, kind: event.kind, unitID: unit.id, column, label: event.label, state: event.state, ...(event.attachments?.length ? { attachments: event.attachments } : {}), ...(summary === undefined ? {} : { summary }), ...(at === undefined ? {} : { at }), ...(event.messageID === undefined ? {} : { messageID: event.messageID }), ...(event.gateKey === undefined ? {} : { gateKey: event.gateKey }), ...(event.sessionID === undefined ? {} : { sessionID: event.sessionID }) }
   })
   return {
     nodes,
-    lanes: [{ id: "root", column: 0, label: input.unit.agent ?? "Agent", state: input.unit.status === "running" ? "running" : input.unit.status === "failed" ? "failed" : "done", from: 0, to: last, merged: false }, ...lanes],
-    running: input.unit.status === "running",
+    lanes: [{ id: "root", column: 0, label: newest?.agent ?? "Agent", state: newest?.status ?? "done", from: 0, to: last, merged: false }, ...lanes],
+    running: newest?.status === "running",
   }
 }
 
@@ -234,4 +188,10 @@ export function relativeStamp(ms: number): string {
 /** Timeline loops run only while the view is visible and something runs or waits on the user. */
 export function timelineLive(input: { readonly visible: boolean; readonly running: boolean; readonly waiting: boolean }): boolean {
   return input.visible && (input.running || input.waiting)
+}
+
+export function timelineScrollTarget(view: Pick<HTMLElement, "scrollHeight" | "clientHeight" | "scrollTop">, following: boolean): number | undefined {
+  if (!following) return undefined
+  const bottom = Math.max(0, view.scrollHeight - view.clientHeight)
+  return bottom - view.scrollTop > 1 ? bottom : undefined
 }

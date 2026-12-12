@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test"
 import type { DockedDecision } from "../decision-dock"
 import { boardGates, wiresLive } from "./board-gates"
-import { GATE_HEADER, canvasLayout, canvasWires, gateSheet, type CanvasInput, type Point, type Rect } from "./board-model"
+import { GATE_HEADER, boardLayout, canvasWires, type CanvasInput, type Point, type Rect } from "./board-model"
 import type { PromptUnit } from "./prompt-units"
 
 const root = "ses_root"
@@ -14,7 +14,7 @@ const unit: PromptUnit = {
   id: "u1", promptID: "u1", prompt: "Harden", attachments: [], messageIDs: ["u1", "a1"], status: "running", steps: 1, tools: 0, hidden: 0,
   children: [{ sessionID: "ses_child", agent: "researcher", description: "Audit the carrier" }], shells: [], recent: [], lastAssistantID: "a1",
 }
-const layout = (decisions: readonly DockedDecision[]) => canvasLayout({ units: [unit], tasks: [], changes: [], gates: boardGates(decisions, root), olderHistory: false } satisfies CanvasInput)
+const layout = (decisions: readonly DockedDecision[]) => boardLayout({ units: [unit], tasks: [], changes: [], gates: boardGates(decisions, root), olderHistory: false } satisfies CanvasInput)
 const planeLayout = (width: number): ReadonlyMap<string, Rect> => {
   const gutter = 20
   const gap = Math.min(48, Math.max(24, width * 0.032))
@@ -51,7 +51,7 @@ const sample = (path: string, steps = 24): readonly Point[] => {
 describe("pending decisions on the Canvas", () => {
   test("a permission and a guardrail from the root and a question from a subagent each get a gate and a pending wire to their raiser", () => {
     const canvas = layout([permission, guardrail, question])
-    expect(canvas.lanes.find((lane) => lane.id === "gate")?.sheets.map((sheet) => sheet.id)).toEqual(["gate:live:per_1", "gate:live:grd_1", "gate:child:ses_child:qst_1"])
+    expect(canvas.groups[0]!.lanes.find((lane) => lane.id === "gate")?.sheets.map((sheet) => sheet.id)).toEqual(["gate:live:per_1", "gate:live:grd_1", "gate:child:ses_child:qst_1"])
     expect(canvas.links.filter((link) => link.tone === "pending").map((link) => [link.from, link.to])).toEqual([
       ["gate:live:per_1", "agent:u1"], ["gate:live:grd_1", "agent:u1"], ["gate:child:ses_child:qst_1", "subagent:ses_child"],
     ])
@@ -60,8 +60,8 @@ describe("pending decisions on the Canvas", () => {
 
   test("a settled decision removes its gate and its wire and leaves the other two", () => {
     const canvas = layout([guardrail, question])
-    expect(canvas.lanes.find((lane) => lane.id === "gate")?.sheets).toHaveLength(2)
-    expect(gateSheet(canvas)?.gate.key).toBe("live:grd_1")
+    expect(canvas.groups[0]!.lanes.find((lane) => lane.id === "gate")?.sheets).toHaveLength(2)
+    expect(canvas.groups[0]!.lanes.find((lane) => lane.id === "gate")?.sheets[0]?.id).toBe("gate:live:grd_1")
     expect(canvasWires(canvas, planeLayout(1440)).filter((wire) => wire.tone === "pending").map((wire) => wire.from)).toEqual(["gate:live:grd_1", "gate:child:ses_child:qst_1"])
   })
 
@@ -76,7 +76,7 @@ describe("pending decisions on the Canvas", () => {
 describe("pending wire routing", () => {
   const layout = layout3()
   function layout3() { return layoutOf([permission, guardrail, question]) }
-  function layoutOf(decisions: readonly DockedDecision[]) { return canvasLayout({ units: [{ ...unit, children: [{ sessionID: "ses_child", agent: "researcher", description: "Audit the carrier" }, { sessionID: "ses_done", agent: "researcher", description: "Audit the fallback" }] }], tasks: [], changes: [], gates: boardGates(decisions, root), olderHistory: false }) }
+  function layoutOf(decisions: readonly DockedDecision[]) { return boardLayout({ units: [{ ...unit, children: [{ sessionID: "ses_child", agent: "researcher", description: "Audit the carrier" }, { sessionID: "ses_done", agent: "researcher", description: "Audit the fallback" }] }], tasks: [], changes: [], gates: boardGates(decisions, root), olderHistory: false }) }
   const ends = (wire: { readonly from: string; readonly to: string }) => new Set([wire.from, wire.to])
 
   for (const width of [1440, 1280]) {

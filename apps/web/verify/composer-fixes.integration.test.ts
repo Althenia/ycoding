@@ -500,6 +500,41 @@ describe("transcript", () => {
 })
 
 describe("workspace shell", () => {
+  for (const view of ["board", "timeline", "focus"]) test(`${view} composer keeps suggestions and pasted and attached thumbnails visible and interactive`, async () => {
+    const page = await browser!.openPage()
+    try {
+      await page.navigate(shell(`&sessionView=${view}`))
+      const field = ".composer-resident .composer__input"
+      const option = '.composer-resident [role="option"][aria-selected="true"]'
+      const hit = (selector: string) => page.evaluate(`(() => {
+        const item = document.querySelector('${selector}')
+        const rect = item.getBoundingClientRect()
+        return item.checkVisibility() && rect.width > 0 && rect.height > 0 && item.contains(document.elementFromPoint(rect.x + rect.width / 2, rect.y + rect.height / 2))
+      })()`)
+      await wait(page, `document.querySelector('.conversation-pane')?.dataset.sessionView === '${view}' && document.querySelector('${field}')?.disabled === false`)
+      await click(page, field)
+      await type(page, "/")
+      await wait(page, `!!document.querySelector('${option}')`)
+      expect(await hit(option)).toBe(true)
+      await page.pressKey("ArrowDown", "ArrowDown", 40)
+      const command = await page.evaluate(`document.querySelector('${option} span').textContent`, decodeString)
+      await page.pressKey("Enter", "Enter", 13)
+      await type(page, "@")
+      await wait(page, `document.querySelector('${option} span')?.textContent.startsWith('@')`)
+      const mention = await page.evaluate(`document.querySelector('${option} span').textContent`, decodeString)
+      await click(page, option)
+      await page.evaluate(attachPng("image.png", "image/png", "paste"))
+      await page.evaluate(attachPng("clip.png", "", "input"))
+      await wait(page, `document.querySelectorAll('.composer-resident .composer__attachment img').length === 2 && [...document.querySelectorAll('.composer-resident .composer__attachment img')].every(image => image.naturalWidth > 0)`)
+      for (const name of ["image.png", "clip.png"]) {
+        expect(await hit(`.composer-resident img[alt="${name} preview"]`)).toBe(true)
+        await click(page, `.composer-resident button[aria-label="Remove ${name}"]`)
+      }
+      expect(await page.evaluate(`document.querySelectorAll('.composer-resident .composer__attachment').length`)).toBe(0)
+      expect(await page.evaluate(`document.querySelector('${field}').value`)).toBe(`${command} ${mention} `)
+    } finally { await page.close() }
+  }, 30_000)
+
   test("the slash-command suggestions are not cramped above the composer", async () => {
     const page = await browser!.openPage()
     try {

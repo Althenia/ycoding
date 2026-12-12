@@ -16,8 +16,7 @@ mod usage_page;
 mod workspace_page;
 pub use crate::view::RailFilter;
 pub use crate::view::RequestKey;
-pub(crate) use desk::segmented;
-pub use transcript_focus::{Folio, focus_sheet, gate_decision, running_tool};
+pub use transcript_focus::{focus_sheet, gate_decision, running_tool};
 pub use transcript_selection::TranscriptUi;
 use transcript_selection::{
     Scope, Scoper, TranscriptText, bubble_click, feedback_view, message_overlay, tracker,
@@ -289,7 +288,7 @@ pub fn chat(
         .child(conversation_inset().child(composer))
 }
 
-fn delivery_status_view(
+pub(crate) fn delivery_status_view(
     id: &str,
     status: ui::DeliveryStatus,
     palette: crate::presentation::ShellPalette,
@@ -2086,6 +2085,7 @@ fn reasoning_table(
         .flex()
         .flex_col()
         .flex_none()
+        .w_full()
         .min_w(px(132. * alignment.len() as f32));
     for (row, cells) in std::iter::once(header).chain(rows).enumerate() {
         let mut line = div()
@@ -2102,7 +2102,9 @@ fn reasoning_table(
                     } else {
                         Role::Cell
                     })
-                    .w(px(132.))
+                    .w(gpui::relative(1. / alignment.len().max(1) as f32))
+                    .min_w_0()
+                    .overflow_hidden()
                     .flex_none()
                     .flex()
                     .items_start()

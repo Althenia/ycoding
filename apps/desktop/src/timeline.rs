@@ -1,17 +1,8 @@
-//! The Atelier Timeline model: a river of the resident prompt units and a git-graph chronology
-//! of the selected unit.
-//!
-//! Everything derives from the composed [`Canvas`]: units, Team children, shells, captured
-//! changes and pending decisions the Session reported. A time, duration or label that was not
-//! reported is absent, never filled in.
-
 use crate::{
     atelier::{Canvas, Sheet, Status, Unit},
     team,
     ui::TeamChild,
 };
-
-pub const MIN_SHARE: f32 = 0.06;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum State {
@@ -20,16 +11,6 @@ pub enum State {
     Waiting,
     Failed,
     Interrupted,
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub struct Segment {
-    pub index: usize,
-    pub title: String,
-    pub state: State,
-    pub steps: usize,
-    pub duration: Option<u64>,
-    pub share: f32,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -46,6 +27,8 @@ pub enum Event {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Row {
+    pub unit: String,
+    pub gate_owner: Option<String>,
     pub key: String,
     pub lane: usize,
     pub event: Event,
@@ -66,8 +49,6 @@ pub struct Lane {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Timeline {
-    pub segments: Vec<Segment>,
-    pub unit: Option<String>,
     pub running: bool,
     pub lanes: Vec<Lane>,
     pub rows: Vec<Row>,
@@ -117,47 +98,6 @@ pub fn offset_label(ms: u64) -> String {
     }
 }
 
-/// One segment per resident unit. Widths follow durations only when every unit reported one.
-pub fn segments(units: &[Unit], waiting: bool) -> Vec<Segment> {
-    let durations = units
-        .iter()
-        .map(|unit| unit.ended.map(|ended| ended.saturating_sub(unit.started)))
-        .map(|duration| duration.filter(|duration| *duration > 0))
-        .collect::<Vec<_>>();
-    let proportional = !units.is_empty() && durations.iter().all(Option::is_some);
-    let total = durations.iter().flatten().sum::<u64>().max(1) as f32;
-    let mut shares = units
-        .iter()
-        .enumerate()
-        .map(|(index, _)| {
-            if proportional {
-                (durations[index].unwrap_or_default() as f32 / total).max(MIN_SHARE)
-            } else {
-                1.
-            }
-        })
-        .collect::<Vec<_>>();
-    let sum = shares.iter().sum::<f32>().max(f32::EPSILON);
-    shares.iter_mut().for_each(|share| *share /= sum);
-    let last = units.len().saturating_sub(1);
-    units
-        .iter()
-        .enumerate()
-        .map(|(index, unit)| Segment {
-            index,
-            title: title_of(unit),
-            state: if waiting && index == last {
-                State::Waiting
-            } else {
-                state_of(unit.status)
-            },
-            steps: unit.steps,
-            duration: durations[index],
-            share: shares[index],
-        })
-        .collect()
-}
-
 struct Pending {
     sort: u64,
     row: Row,
@@ -186,20 +126,29 @@ fn child_title(child: &TeamChild) -> String {
     }
 }
 
-/// Composes the displayed unit into a chronology: the root agent's thread, each subagent as a
-/// parallel lane that forks off and merges back, and the events on those lanes.
-pub fn timeline(canvas: &Canvas, units: &[Unit]) -> Timeline {
-    let waiting = canvas.latest
-        && canvas
-            .lanes
-            .iter()
-            .flat_map(|(_, placed)| placed)
-            .any(|placed| matches!(placed.sheet, Sheet::Gate(_)));
-    let segments = segments(units, waiting);
+pub fn history(groups: &[Canvas]) -> Timeline {
+    let mut result = Timeline {
+        running: false,
+        lanes: Vec::new(),
+        rows: Vec::new(),
+    };
+    for group in groups {
+        let mut line = timeline(group);
+        let start = result.rows.len();
+        for lane in &mut line.lanes {
+            lane.fork += start;
+            lane.end = lane.end.map(|end| start + end);
+        }
+        result.running = line.running;
+        result.rows.extend(line.rows);
+        result.lanes.extend(line.lanes);
+    }
+    result
+}
+
+pub fn timeline(canvas: &Canvas) -> Timeline {
     let Some(unit) = canvas.unit.as_ref() else {
         return Timeline {
-            segments,
-            unit: None,
             running: false,
             lanes: Vec::new(),
             rows: Vec::new(),
@@ -228,6 +177,8 @@ pub fn timeline(canvas: &Canvas, units: &[Unit]) -> Timeline {
         });
     };
     let base = |key: String, lane: usize, event: Event, kicker: &str, title: String| Row {
+        unit: unit.id.clone(),
+        gate_owner: None,
         key,
         lane,
         event,
@@ -427,6 +378,7 @@ pub fn timeline(canvas: &Canvas, units: &[Unit]) -> Timeline {
                 &mut rows,
                 None,
                 Row {
+                    gate_owner: Some(gate.owner.clone()),
                     summary: Some(gate.kind.into()),
                     state: Some(State::Waiting),
                     ..base(
@@ -463,8 +415,6 @@ pub fn timeline(canvas: &Canvas, units: &[Unit]) -> Timeline {
         ordered[*lane] = Some(span);
     }
     Timeline {
-        segments,
-        unit: Some(unit.id.clone()),
         running: unit.status == Status::Running,
         lanes: ordered.into_iter().flatten().collect(),
         rows,
@@ -472,7 +422,12 @@ pub fn timeline(canvas: &Canvas, units: &[Unit]) -> Timeline {
 }
 
 pub fn lane_count(timeline: &Timeline) -> usize {
-    1 + timeline.lanes.len()
+    1 + timeline
+        .rows
+        .iter()
+        .map(|row| row.lane)
+        .max()
+        .unwrap_or_default()
 }
 
 #[cfg(test)]
@@ -586,7 +541,7 @@ mod tests {
             older_history: false,
             picked,
         });
-        (timeline(&canvas, &units), units)
+        (timeline(&canvas), units)
     }
 
     fn children() -> Vec<TeamChild> {
@@ -696,27 +651,33 @@ mod tests {
             .unwrap();
         assert!(gates.iter().any(|row| row.lane == live + 1));
         assert!(gates.iter().any(|row| row.lane == 0));
-        assert_eq!(line.segments.last().unwrap().state, State::Waiting);
     }
 
     #[test]
-    fn the_river_is_proportional_only_when_every_unit_reported_a_duration() {
-        let (line, units) = compose(Vec::new(), None, &children());
-        let shares = line
-            .segments
-            .iter()
-            .map(|segment| segment.share)
-            .collect::<Vec<_>>();
-        assert!((shares.iter().sum::<f32>() - 1.).abs() < 1e-4);
-        assert!(
-            shares[1] > shares[0],
-            "the longer unit is wider: {shares:?}"
+    fn history_links_both_prompts_and_keeps_lane_owners_and_offsets() {
+        let (_, units) = compose(Vec::new(), None, &children());
+        let board = atelier::board(&Input {
+            session: Some("ses"),
+            units: &units,
+            children: &children(),
+            origins: None,
+            gates: Vec::new(),
+            older_history: false,
+            picked: Some(0),
+        });
+        let line = history(&board.groups);
+        assert_eq!(
+            line.rows
+                .iter()
+                .filter(|row| row.event == Event::Prompt)
+                .map(|row| row.unit.as_str())
+                .collect::<Vec<_>>(),
+            ["u1", "u2"]
         );
-        let mut open = units.clone();
-        open[0].ended = None;
-        let equal = segments(&open, false);
-        assert!((equal[0].share - equal[1].share).abs() < 1e-6);
-        assert_eq!(equal[0].duration, None);
+        for lane in &line.lanes {
+            assert_eq!(line.rows[lane.fork].event, Event::Fork);
+            assert_eq!(line.rows[lane.fork].unit, "u2");
+        }
     }
 
     #[test]
