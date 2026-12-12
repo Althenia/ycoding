@@ -34,10 +34,11 @@ import { SessionStore } from "@ycoding-ai/core/session/store"
 import { location } from "./fixture/location"
 import { testEffect } from "./lib/effect"
 
+const formEvaluations: Decision.Input[] = []
 const layer = AppNodeBuilder.build(
   LayerNode.group([Config.node, Database.node, EventRuntime.node, SessionAutonomy.node, Decision.node, Form.node]),
   [
-    [Decision.node, Layer.mock(Decision.Service, { evaluate: () => Effect.die("coordinator-selected answers must not call the hidden evaluator") })],
+    [Decision.node, Layer.mock(Decision.Service, { evaluate: (input: Decision.Input) => Effect.sync(() => formEvaluations.push(input)).pipe(Effect.andThen(Effect.fail(new Decision.Error({ reason: "refused" })))) })],
     [
       Config.node,
       Layer.mock(Config.Service, {
@@ -63,6 +64,7 @@ const form = {
 } satisfies Form.CreateInput
 
 const setup = Effect.gen(function* () {
+  formEvaluations.length = 0
   const database = yield* Database.Service
   const autonomy = yield* SessionAutonomy.Service
   const directory = AbsolutePath.make("/tmp/ycoding-coordination-form")
@@ -141,12 +143,14 @@ describe("native coordinator Form reconsideration", () => {
       })
       expect(second).toMatchObject({ outcome: "stale", settled: false })
       expect(replied).toHaveLength(1)
+      expect(formEvaluations).toHaveLength(0)
     }),
   )
 
-  it.effect("invalid coordinator answers escalate without settling the pending form", () =>
+  for (const mode of ["manual", "auto", "yolo"] as const) it.effect(`invalid coordinator answers preserve membership under ${mode} answers`, () =>
     Effect.gen(function* () {
       yield* setup
+      yield* (yield* SessionAutonomy.Service).set({ sessionID, answers: mode })
       const service = yield* Form.Service
       const invalidForm = { ...form, id: Form.ID.create("frm_coord_invalid") }
       yield* service.create(invalidForm)
@@ -160,8 +164,17 @@ describe("native coordinator Form reconsideration", () => {
         confidence: 0.95,
         validate: () => Effect.succeed(true),
       })
-      expect(result).toMatchObject({ outcome: "escalated", settled: false, reason: "invalid-answer" })
-      expect(yield* service.state(invalidForm.id)).toEqual({ status: "pending" })
+      if (mode === "yolo") {
+        expect(result).toMatchObject({ outcome: "allowed", settled: true, via: "yolo", source: { kind: "coordinator", via: "yolo" } })
+        expect(yield* service.state(invalidForm.id)).toEqual({ status: "answered", answer: { branch: "safe" } })
+        expect(Form.validateAnswer(invalidForm, { branch: "safe" })).toBeUndefined()
+        expect(Form.validateAnswer(invalidForm, { branch: "missing" })).toBe("Invalid option for form field: branch")
+        expect(formEvaluations.length).toBeGreaterThan(0)
+      } else {
+        expect(result).toMatchObject({ outcome: "escalated", settled: false, reason: "invalid-answer" })
+        expect(yield* service.state(invalidForm.id)).toEqual({ status: "pending" })
+        expect(formEvaluations).toHaveLength(0)
+      }
     }),
   )
 
@@ -259,7 +272,7 @@ describe("native coordinator Form reconsideration", () => {
     }),
   )
 
-  for (const mode of ["auto", "yolo"] as const) it.effect(`${mode} answers preserve explicit human Form gates without trusting textual lookalikes`, () =>
+  for (const mode of ["auto", "yolo"] as const) it.effect(`${mode} answers apply canonical explicit Form gates without trusting textual lookalikes`, () =>
     Effect.gen(function* () {
       yield* setup
       const autonomy = yield* SessionAutonomy.Service
@@ -272,7 +285,7 @@ describe("native coordinator Form reconsideration", () => {
           fields: [{ key: "branch", title: "requireExplicitDecision", type: "string", required: true, default: "safe", options: [{ value: "safe", label: "Safe (Recommended)" }] }],
         } satisfies Form.CreateInput
         yield* service.create(explicit)
-        if (flag === true) {
+        if (flag === true && mode !== "yolo") {
           expect(yield* reconsiderForm(explicit.id)).toMatchObject({ outcome: "escalated", settled: false, reason: "explicit-decision:request" })
           expect(yield* reconsiderForm(explicit.id, { branch: "safe" })).toMatchObject({ outcome: "escalated", settled: false, reason: "explicit-decision:request" })
           expect(yield* service.state(explicit.id)).toEqual({ status: "pending" })
@@ -280,13 +293,20 @@ describe("native coordinator Form reconsideration", () => {
           expect(yield* service.state(explicit.id)).toEqual({ status: "answered", answer: { branch: "safe" } })
           continue
         }
+        if (flag === true) {
+          expect(yield* reconsiderForm(explicit.id)).toMatchObject({ outcome: "allowed", settled: true, via: "yolo", source: { kind: "coordinator", via: "yolo" } })
+          expect(yield* service.state(explicit.id)).toEqual({ status: "answered", answer: { branch: "safe" } })
+          expect(yield* reconsiderForm(explicit.id, { branch: "safe" })).toMatchObject({ outcome: "stale", settled: false })
+          continue
+        }
         expect(yield* reconsiderForm(explicit.id, { branch: "safe" })).toMatchObject({ outcome: "allowed", settled: true })
         expect(yield* service.state(explicit.id)).toEqual({ status: "answered", answer: { branch: "safe" } })
       }
+      expect(formEvaluations.length).toBe(mode === "yolo" ? 1 : 0)
     }),
   )
 
-  for (const mode of ["auto", "yolo"] as const) it.effect(`holds a canonical explicit-decision Form ask under ${mode} answers`, () =>
+  for (const mode of ["auto", "yolo"] as const) it.effect(`a canonical explicit-decision Form ask under ${mode} answers uses its mode authority`, () =>
     Effect.gen(function* () {
       yield* setup
       const autonomy = yield* SessionAutonomy.Service
@@ -301,10 +321,17 @@ describe("native coordinator Form reconsideration", () => {
         fields: [{ key: "branch", type: "string", required: true, default: "safe", options: [{ value: "safe", label: "Safe (Recommended)" }] }],
       }).pipe(Effect.forkScoped)
       yield* Deferred.await(created)
+      if (mode === "yolo") {
+        expect(yield* Fiber.join(waiting)).toMatchObject({ status: "answered", answer: { branch: "safe" }, automatic: true, via: "yolo" })
+        expect(yield* service.state(id)).toEqual({ status: "answered", answer: { branch: "safe" } })
+        expect(formEvaluations.length).toBeGreaterThan(0)
+        return
+      }
       yield* TestClock.adjust("1 millis")
       expect(yield* service.state(id)).toEqual({ status: "pending" })
       yield* service.reply({ id, answer: { branch: "safe" } })
       expect(yield* Fiber.join(waiting)).toEqual({ status: "answered", answer: { branch: "safe" } })
+      expect(formEvaluations).toHaveLength(0)
     }),
   )
 
@@ -558,15 +585,12 @@ describe("native coordinator Permission reconsideration", () => {
     )
 
   const allowed = nativeHarness([{ escalate: 0.95 }, { allow: 0.95 }])
-  allowed.it.effect("settles a pending ask through the YOLO permission evaluator with coordinator attribution and unchanged autonomy", () =>
+  allowed.it.effect("enabling YOLO settles a Manual ask without evaluation or coordinator attribution", () =>
     Effect.gen(function* () {
       yield* nativeSetup
       const service = yield* Permission.Service
       const autonomy = yield* SessionAutonomy.Service
       const captured = yield* captureNativeEvents()
-      yield* autonomy.set({ sessionID: nativeSessionID, permissions: "yolo" })
-      const before = yield* autonomy.snapshot(nativeSessionID)
-
       const running = yield* service
         .assert({ sessionID: nativeSessionID, action: "read", resources: ["src/notes.txt"] })
         .pipe(Effect.forkScoped)
@@ -574,7 +598,7 @@ describe("native coordinator Permission reconsideration", () => {
         yield* Effect.yieldNow
       const pending = yield* service.forSession(nativeSessionID)
       expect(pending).toHaveLength(1)
-      expect(allowed.choices).toHaveLength(1)
+      expect(allowed.choices).toHaveLength(0)
       const snapshot = yield* service.snapshot(pending[0]!.id)
       expect(snapshot).toBeDefined()
 
@@ -587,7 +611,10 @@ describe("native coordinator Permission reconsideration", () => {
       })
       expect(revoked).toMatchObject({ outcome: "escalated", settled: false, reason: "delegation-invalid" })
       expect(yield* service.forSession(nativeSessionID)).toHaveLength(1)
-      expect(allowed.choices).toHaveLength(1)
+      expect(allowed.choices).toHaveLength(0)
+
+      yield* autonomy.set({ sessionID: nativeSessionID, permissions: "yolo" })
+      const before = yield* autonomy.snapshot(nativeSessionID)
 
       const result = yield* service.reconsider({
         requestID: pending[0]!.id,
@@ -598,7 +625,7 @@ describe("native coordinator Permission reconsideration", () => {
       })
       expect(result).toMatchObject({ outcome: "allowed", settled: true, via: "yolo" })
       expect(Exit.isSuccess(yield* Fiber.await(running))).toBe(true)
-      expect(allowed.choices).toHaveLength(2)
+      expect(allowed.choices).toHaveLength(0)
       const allowEvents = captured.assessed.filter((event) => event.outcome === "allow")
       expect(allowEvents).toEqual([
         expect.objectContaining({
@@ -606,13 +633,10 @@ describe("native coordinator Permission reconsideration", () => {
           outcome: "allow",
           via: "yolo",
           reply: "once",
-          choice: "allow",
-          actor: "coordinator",
-          coordinatorSessionID: coordinatorSource.coordinatorSessionID,
-          groupID: "cgrp_one",
-          rationale: "Assigned routine work.",
         }),
       ])
+      for (const key of ["choice", "actor", "coordinatorSessionID", "groupID", "rationale"])
+        expect(allowEvents[0]).not.toHaveProperty(key)
       expect(captured.permissionReplied).toEqual([{ sessionID: nativeSessionID, requestID: pending[0]!.id, reply: "once" }])
       expect((yield* autonomy.snapshot(nativeSessionID)).state).toEqual(before.state)
 
@@ -754,15 +778,12 @@ describe("native coordinator reconsideration under Manual and Auto", () => {
 
 describe("native coordinator Guardrail reconsideration", () => {
   const allowed = nativeHarness([{ escalate: 0.95 }, { allow: 0.95 }])
-  allowed.it.effect("settles an ordinary pending review through the YOLO guardrail evaluator with coordinator attribution and unchanged autonomy", () =>
+  allowed.it.effect("enabling YOLO settles a Manual review without evaluation or coordinator attribution", () =>
     Effect.gen(function* () {
       yield* nativeSetup
       const service = yield* SessionGuardrail.Service
       const autonomy = yield* SessionAutonomy.Service
       const captured = yield* captureNativeEvents()
-      yield* autonomy.set({ sessionID: nativeSessionID, guardrails: "yolo" })
-      const before = yield* autonomy.snapshot(nativeSessionID)
-
       const running = yield* service
         .assert({
           sessionID: nativeSessionID,
@@ -777,7 +798,7 @@ describe("native coordinator Guardrail reconsideration", () => {
       expect(pending).toHaveLength(1)
       expect(pending[0]!.hardReview ?? false).toBe(false)
       expect(pending[0]!.ruleIDs).toEqual(["standard.review.outside-repo"])
-      expect(allowed.choices).toHaveLength(1)
+      expect(allowed.choices).toHaveLength(0)
       const snapshot = yield* service.requestSnapshot(nativeSessionID, pending[0]!.id)
       expect(snapshot).toBeDefined()
 
@@ -791,7 +812,10 @@ describe("native coordinator Guardrail reconsideration", () => {
       })
       expect(revoked).toMatchObject({ outcome: "escalated", settled: false, reason: "delegation-invalid" })
       expect(yield* service.forSession(nativeSessionID)).toHaveLength(1)
-      expect(allowed.choices).toHaveLength(1)
+      expect(allowed.choices).toHaveLength(0)
+
+      yield* autonomy.set({ sessionID: nativeSessionID, guardrails: "yolo" })
+      const before = yield* autonomy.snapshot(nativeSessionID)
 
       const result = yield* service.reconsider({
         sessionID: nativeSessionID,
@@ -803,22 +827,20 @@ describe("native coordinator Guardrail reconsideration", () => {
       })
       expect(result).toMatchObject({ outcome: "allowed", settled: true, via: "yolo" })
       yield* (yield* Fiber.join(running)).release
-      expect(allowed.choices).toHaveLength(2)
+      expect(allowed.choices).toHaveLength(0)
       expect(captured.guardrailDecided).toEqual([
         expect.objectContaining({
           requestID: pending[0]!.id,
           reply: "once",
           authority: "yolo",
-          choice: "allow",
-          actor: "coordinator",
-          coordinatorSessionID: coordinatorSource.coordinatorSessionID,
-          groupID: "cgrp_one",
-          rationale: "Assigned routine work.",
         }),
       ])
+      for (const key of ["choice", "actor", "coordinatorSessionID", "groupID", "rationale"])
+        expect(captured.guardrailDecided[0]).not.toHaveProperty(key)
       expect(captured.guardrailReplied).toEqual([
-        expect.objectContaining({ requestID: pending[0]!.id, reply: "once", decidedBy: "decision-model" }),
+        expect.objectContaining({ requestID: pending[0]!.id, reply: "once", authority: "yolo" }),
       ])
+      expect(captured.guardrailReplied[0]).not.toHaveProperty("decidedBy")
       expect((yield* autonomy.snapshot(nativeSessionID)).state).toEqual(before.state)
 
       const second = yield* service.reconsider({
@@ -901,11 +923,9 @@ const fullChain = { reasons: [{ sessionID: driverSource.coordinatorSessionID, re
 
 describe("native coordinator Permission decline and escalation", () => {
   const declined = nativeHarness([{ escalate: 0.95 }])
-  declined.it.effect("a decline rejects the pending ask natively with coordinator audit and the rationale as member feedback", () =>
+  declined.it.effect("a decline rejects a Manual ask natively with coordinator audit and the rationale as member feedback", () =>
     Effect.gen(function* () {
       yield* nativeSetup
-      const autonomy = yield* SessionAutonomy.Service
-      yield* autonomy.set({ sessionID: nativeSessionID, permissions: "yolo" })
       const service = yield* Permission.Service
       const captured = yield* captureNativeEvents()
       const running = yield* service
@@ -923,7 +943,7 @@ describe("native coordinator Permission decline and escalation", () => {
       const error = yield* Fiber.join(running)
       expect(error).toBeInstanceOf(Permission.CorrectedError)
       expect((error as Permission.CorrectedError).feedback).toContain("Assigned routine work.")
-      expect(declined.choices).toHaveLength(1)
+      expect(declined.choices).toHaveLength(0)
       expect(captured.assessed.filter((event) => event.outcome === "deny")).toEqual([
         expect.objectContaining({
           requestID: pending[0]!.id, outcome: "deny", via: "coordination", reply: "reject", actor: "coordinator",
@@ -1010,11 +1030,9 @@ describe("native coordinator Permission decline and escalation", () => {
   )
 
   const unclassified = nativeHarness([{ escalate: 0.95 }])
-  unclassified.it.effect("a decline of an unclassified ask unblocks the waiting tool exactly once, and a stale fingerprint settles nothing", () =>
+  unclassified.it.effect("a decline of an unclassified Manual ask unblocks the waiting tool exactly once, and a stale fingerprint settles nothing", () =>
     Effect.gen(function* () {
       yield* nativeSetup
-      const autonomy = yield* SessionAutonomy.Service
-      yield* autonomy.set({ sessionID: nativeSessionID, permissions: "yolo" })
       const service = yield* Permission.Service
       const captured = yield* captureNativeEvents()
       const running = yield* service
@@ -1151,11 +1169,9 @@ describe("native coordinator Guardrail decline and escalation", () => {
   const outside = { sessionID: nativeSessionID, action: "file_mutation", resources: ["/outside/notes/today.md"], metadata: { operation: "write" } }
 
   const declined = nativeHarness([{ escalate: 0.95 }])
-  declined.it.effect("a decline rejects an ordinary review natively with coordinator audit and no model-incident escalation", () =>
+  declined.it.effect("a decline rejects a Manual review natively with coordinator audit and no model-incident escalation", () =>
     Effect.gen(function* () {
       yield* nativeSetup
-      const autonomy = yield* SessionAutonomy.Service
-      yield* autonomy.set({ sessionID: nativeSessionID, guardrails: "yolo" })
       const service = yield* SessionGuardrail.Service
       const captured = yield* captureNativeEvents()
       const chain = yield* captureEscalation()
@@ -1408,7 +1424,7 @@ describe("native owner settlement of every delegation class through Coordination
   )
 
   const explicitPermission = nativeHarness([{ allow: 0.99 }])
-  explicitPermission.it.effect("explicit human permission gates reject owner approval in every mode and retain native human settlement", () =>
+  explicitPermission.it.effect("explicit human permission gates retain native human settlement outside YOLO and autonomous provenance in YOLO", () =>
     Effect.gen(function* () {
       yield* nativeSetup
       const decisions = yield* ownerDecisions()
@@ -1417,6 +1433,14 @@ describe("native owner settlement of every delegation class through Coordination
       const captured = yield* captureNativeEvents()
       for (const mode of ["manual", "auto", "yolo"] as const) {
         yield* autonomy.set({ sessionID: nativeSessionID, permissions: mode })
+        if (mode === "yolo") {
+          yield* service.assert({ sessionID: nativeSessionID, action: "read", resources: ["src/notes.txt"], requireExplicitDecision: true })
+          expect(yield* service.forSession(nativeSessionID)).toEqual([])
+          expect(captured.assessed.at(-1)).toMatchObject({ outcome: "allow", via: "yolo", reply: "once" })
+          expect(captured.assessed.at(-1)).not.toHaveProperty("coordinatorSessionID")
+          expect((yield* autonomy.snapshot(nativeSessionID)).state.permissions).toBe(mode)
+          continue
+        }
         const pending = yield* pendingPermission({ action: "read", resources: ["src/notes.txt"], requireExplicitDecision: true })
         const before = captured.permissionReplied.length
         expect(yield* approve(decisions, "permission", pending.request.id, pending.fingerprint)).toMatchObject({ outcome: "escalated", settled: false, reason: "explicit-decision:request" })

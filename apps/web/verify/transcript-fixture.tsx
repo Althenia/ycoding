@@ -28,7 +28,16 @@ const initial: readonly RemoteMessageView[] = [
   { kind: "synthetic", id: "msg_state", text: 'Authoritative current Session state (JSON):\n{"autonomy":{"mode":"normal","permissions":"auto","guardrails":"manual","answers":"manual","goal":{"text":"Ship","status":"active","iteration":0,"noProgress":0,"maxNoProgress":3}},"todos":[{}]}', source: "session-state", created: 5_100 },
 ]
 const synthetic = new URLSearchParams(location.search).get("synthetic")
-const toolOutput = new URLSearchParams(location.search).has("tool-output")
+const markdown = new URLSearchParams(location.search).has("markdown")
+const markdownMessages: readonly RemoteMessageView[] = [
+  { kind: "user", id: "msg_markdown_user", text: `**User emphasis**\n\n\`\`\`ts\n  const line = '${"longCode".repeat(90)}'\n\n    return line\n\`\`\``, state: "consumed", created: 1 },
+  { kind: "system", id: "msg_markdown_system", text: "**System emphasis**", created: 2 },
+  { kind: "synthetic", id: "msg_markdown_goal", text: "**Goal emphasis**", description: "Goal steer", metadata: { autonomy: { goal: true } }, created: 3 },
+  { kind: "synthetic", id: "msg_markdown_member", text: "Project member update", description: "Project notification", metadata: { source: "project_notification", event: "review", memberSessionID: "ses_child", title: "Reviewer", excerpt: "**Member emphasis**" }, created: 4 },
+  { kind: "synthetic", id: "msg_markdown_excerpt", text: "Subagent update", description: "Subagent notification", metadata: { source: "subagent_notification", type: "completed", childID: "ses_child", excerpt: "**Child emphasis**" }, created: 5 },
+  { kind: "assistant", id: "msg_markdown_tool", agent: "build", parts: [{ kind: "tool", callID: "call_markdown", name: "subagent", status: "completed", content: [{ kind: "text", text: "**Tool emphasis**" }] }], created: 6, completed: 7 },
+]
+const toolOutput = new URLSearchParams(location.search).get("tool-output")
 const navigation = new URLSearchParams(location.search).has("navigation")
 const runningStep = new URLSearchParams(location.search).has("running")
 const notification = new URLSearchParams(location.search).has("notification")
@@ -93,6 +102,12 @@ const outputMessages: readonly RemoteMessageView[] = [{ kind: "assistant", id: "
   { kind: "tool", callID: "call_store", name: "read", status: "completed", content: [{ kind: "text", text: raw.replace(/\.\.\. output truncated; full content saved to [^\r\n]*/g, "[full output retained on the device]"), sourceTruncated: true }], structured: { truncated: true } },
   { kind: "tool", callID: "call_shell", name: "shell", status: "completed", content: [{ kind: "text", text: "shell result\n[full output retained on the device]", sourceTruncated: true }] },
 ] }]
+const longShellOutput = `result-${"y".repeat(512)}-end`
+const shellLayoutMessages: readonly RemoteMessageView[] = [{ kind: "assistant", id: "msg_shell_layout", created: 1, completed: 4, parts: [
+  { kind: "tool", callID: "call_ordinary_shell", name: "shell", status: "completed", input: { command: "echo ready" }, content: [{ kind: "text", text: "ready\nfinished" }], ran: 2, completed: 3 },
+  { kind: "tool", callID: "call_long_shell", name: "shell", status: "completed", input: { command: `sample-${"x".repeat(512)}-end` }, content: [{ kind: "text", text: longShellOutput }],
+    structured: { shellID: "sh_fixture", status: "exited" }, shellOutput: { status: "exited", text: longShellOutput, cursor: longShellOutput.length, size: longShellOutput.length, truncated: false }, ran: 3, completed: 4 },
+] }]
 const navigationMessages: readonly RemoteMessageView[] = Array.from({ length: 12 }, (_, index): readonly RemoteMessageView[] => [
   { kind: "user", id: `prompt_${index}`, text: `Prompt ${index + 1}: ${"inspect the current work ".repeat(4)}`, state: "consumed", created: index * 2 },
   { kind: "assistant", id: `answer_${index}`, agent: "god", parts: [{ kind: "text", ordinal: 0, text: `Response ${index + 1}\n\n${"A detailed paragraph of work. ".repeat(12)}` }], created: index * 2 + 1, ...(index === 11 ? {} : { completed: index * 2 + 2 }) },
@@ -103,12 +118,18 @@ const notificationMessages: readonly RemoteMessageView[] = [
   { kind: "user", id: "msg_ordinary", text: "Check the repair", state: "consumed", created: 1 },
   { kind: "synthetic", id: "msg_notification", text: `Subagent notification:\n${JSON.stringify(notificationMetadata)}`, description: "Subagent notification", metadata: notificationMetadata, created: 2 },
 ]
+const projectVisibilityMessages = ["started", "completed", "progress", "progress", "failed"].map((event, index) => {
+  const metadata = { source: "project_notification", groupID: "cgrp_sample", memberSessionID: "ses_member", title: "Fixture worker", event, memberSequence: [2, 3, 4, 8, 9][index], ...(index === 3 ? { held: { count: 2 } } : {}) }
+  return { kind: "synthetic" as const, id: `msg_project_${index}`, text: `Project notification:\n${JSON.stringify(metadata)}`, description: "Project notification", metadata, created: index + 6 }
+})
 const visibilityMessages: readonly RemoteMessageView[] = [
   notificationMessages[0]!,
   { kind: "system", id: "msg_internal_state", text: 'Authoritative current Session state (JSON):\n{"autonomy":{"mode":"normal","permissions":"manual","guardrails":"manual","answers":"manual"},"todos":[]}', source: "session-state", created: 2 },
   { kind: "synthetic", id: "msg_internal_team", text: 'Internal orchestration context (JSON). Use it to coordinate work. Do not surface subagent status unless the user explicitly asks; report a failure only when it blocks the requested outcome:\n{"children":[{"state":"running"}]}', description: "TeamView update", source: "team-view", created: 3 },
   { kind: "synthetic", id: "msg_empty_synthetic", text: "Internal", description: " ", created: 4 },
   notificationMessages[1]!,
+  ...projectVisibilityMessages,
+  { kind: "user", id: "msg_follow_up", text: "Review the result", state: "consumed", created: 11 },
 ]
 const plot = document.createElement("canvas")
 plot.width = 320
@@ -185,7 +206,7 @@ const imageSnapshot = () => readSnapshot({ sourceEpoch: "epoch_1", session: { id
     ...(streamedImageText ? [{ type: "text", text: streamedImageText }] : []),
   ] },
 ] })?.messages ?? imageMessages
-const [messages, setMessages] = createSignal(longMode ? longMessages("long", 150) : synthetic ? syntheticMessages(synthetic === "compacted") : fileChangesMode ? fileChangeMessages : costsMode ? costMessages : toolOutput ? outputMessages : historyMode ? navigationMessages.slice(12) : imagesMode ? imageMessages : oversizedMode ? [{ kind: "oversized", id: "msg_big", projected: !pendingOversized, state: pendingOversized ? "pending" : "loading" }] as const : navigation ? navigationMessages : runningStep ? runningMessages : visibility ? visibilityMessages : notification ? notificationMessages : compactionMode ? compactionMessages : initial)
+const [messages, setMessages] = createSignal(markdown ? markdownMessages : longMode ? longMessages("long", 150) : synthetic ? syntheticMessages(synthetic === "compacted") : fileChangesMode ? fileChangeMessages : costsMode ? costMessages : toolOutput === "long-lines" ? shellLayoutMessages : toolOutput !== null ? outputMessages : historyMode ? navigationMessages.slice(12) : imagesMode ? imageMessages : oversizedMode ? [{ kind: "oversized", id: "msg_big", projected: !pendingOversized, state: pendingOversized ? "pending" : "loading" }] as const : navigation ? navigationMessages : runningStep ? runningMessages : visibility ? visibilityMessages : notification ? notificationMessages : compactionMode ? compactionMessages : initial)
 const [compactionHistory, setCompactionHistory] = createSignal(compactionMode && compactionMode !== "old" ? {
   data: [{ jobID: "cmp_old", trigger: "auto", status: "completed" as const, metrics: { ...compressionMetrics, inputTokens: 500, retainedTokens: 200 }, created: 2 }, { jobID: "cmp_live", trigger: "manual", status: "running" as const, created: 3 }],
   truncated: compactionMode === "truncated", completedBefore: compactionMode === "truncated" ? 2 : 0, completedCount: compactionMode === "truncated" ? 3 : 1, totalSavedTokens: compactionMode === "truncated" ? 900 : 300,

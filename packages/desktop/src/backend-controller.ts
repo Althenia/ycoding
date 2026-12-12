@@ -4,6 +4,7 @@ import fs from "node:fs/promises"
 import os from "node:os"
 import { capturedPartPatches } from "@ycoding-ai/client/file-change-summary"
 import { Service, type Endpoint } from "@ycoding-ai/client/service"
+import { isSessionDirectoryPath } from "../../remote/src/session-directory"
 import { BackendRestart, type RestartPorts } from "./restart"
 import { DesktopEditor, openDesktopEditor, type DraftEditorResult } from "./editor-integration"
 import type { YCodingEvent } from "@ycoding-ai/client"
@@ -14,6 +15,7 @@ import { connectNative } from "./native-client"
 import { TerminalRelay, terminalSocketUrl, type TerminalSocketFactory } from "./terminal-relay"
 import { validateSelection } from "./preferences"
 import { questionAnswerError } from "./question-rules"
+import { composerByteLimit, composerFileLimit, inlineFileSize } from "./composer-files"
 import { activityInput, directoriesInput, isRevision, pageInput, requestReply, revertInput, session, setAutonomyInput, shellOutputInput, usageInput } from "./requests"
 import { bundledBackend } from "./resources"
 import { describeError, redactSecrets } from "./app-log"
@@ -88,7 +90,7 @@ const ref = (value: unknown) => object(value) && modelID(value.id) && string(val
 const autonomyDecision = (value: unknown) => literal(value, ["manual", "auto", "yolo"])
 const autonomyValid = (value: unknown) => object(value) && value.mode === "normal" && autonomyDecision(value.permissions) && autonomyDecision(value.guardrails) && autonomyDecision(value.answers) &&
   (value.goal === undefined || value.goal === null || (object(value.goal) && string(value.goal.text) && literal(value.goal.status, ["active", "completed", "stopped", "exhausted"]) && count(value.goal.iteration) && count(value.goal.noProgress) && count(value.goal.maxNoProgress) && value.goal.maxNoProgress > 0 && (value.goal.lastProgressDigest === null || optional(value.goal.lastProgressDigest, string)))) &&
-  (value.sleep === undefined || value.sleep === null || object(value.sleep)) && object(value.effective) && autonomyDecision(value.effective.permissions) && autonomyDecision(value.effective.guardrails) && autonomyDecision(value.effective.answers) && boolean(value.effective.asleep) && boolean(value.effective.guardrailsEnabled) && object(value.effective.inherited) && [value.effective.inherited.permissions, value.effective.inherited.guardrails, value.effective.inherited.answers].every((item) => item === null || optional(item, sessionID))
+  (value.defer === undefined || value.defer === null || object(value.defer)) && object(value.effective) && autonomyDecision(value.effective.permissions) && autonomyDecision(value.effective.guardrails) && autonomyDecision(value.effective.answers) && boolean(value.effective.deferred) && boolean(value.effective.guardrailsEnabled) && object(value.effective.inherited) && [value.effective.inherited.permissions, value.effective.inherited.guardrails, value.effective.inherited.answers].every((item) => item === null || optional(item, sessionID))
 const fields = <T extends object>(value: T, keys: readonly string[]): T => Object.fromEntries(keys.filter((key) => Object.hasOwn(value, key)).map((key) => [key, Reflect.get(value, key)])) as T
 const cursor = (value: unknown) => value === undefined || (object(value) && (value.next === undefined || value.next === null || (typeof value.next === "string" && value.next.length > 0 && utf8Length(value.next) <= 4096)))
 const times = (value: unknown) => object(value) && count(value.created) && count(value.updated)
@@ -153,6 +155,13 @@ async function existingDirectory(value: unknown) {
   const info = await fs.stat(directory).catch(() => { throw new DesktopError("This folder is unavailable. Check its path and access permissions.") })
   if (!info.isDirectory()) throw new DesktopError("Choose a folder, not a file.")
   return directory
+}
+
+
+function projectDirectory(value: unknown) {
+  const typed = typeof value === "string" ? value.trim() : ""
+  if (!isSessionDirectoryPath(typed)) throw new DesktopError("Enter an absolute folder path on the backend machine (such as /srv/app, C:\\Work or \\\\server\\share\\dir), or one starting with ~.")
+  return typed
 }
 
 const hiddenFields = new Set(["auth", "password", "authorization", "headers", "environment", "token", "accesstoken", "access_token", "refreshtoken", "refresh_token", "apikey", "api_key", "credentials", "client_secret", "secret", "key", "config", "settings", "metadata"])
@@ -276,10 +285,17 @@ function promptMention(value: unknown, text: string) {
 
 function promptFiles(value: unknown, text: string) {
   if (value === undefined) return undefined
-  if (!Array.isArray(value) || value.length > 20) throw new DesktopError("Invalid message.")
+  if (!Array.isArray(value) || value.length > composerFileLimit) throw new DesktopError("Invalid message.")
+  let inlineBytes = 0
   return value.map((item) => {
-    if (!object(item) || Object.keys(item).some((key) => !["uri", "name", "description", "mention"].includes(key)) || typeof item.uri !== "string" || item.uri.length === 0 || item.uri.length > 2048) throw new DesktopError("Invalid message.")
-    if (!/^ycoding-attachment:\/\/sha256\/[0-9a-f]{64}$/.test(item.uri)) {
+    if (!object(item) || Object.keys(item).some((key) => !["uri", "name", "description", "mention"].includes(key)) || typeof item.uri !== "string" || item.uri.length === 0) throw new DesktopError("Invalid message.")
+    if (item.uri.startsWith("data:")) {
+      const bytes = inlineFileSize(item.uri)
+      if (bytes === undefined) throw new DesktopError("Invalid attachment data.")
+      inlineBytes += bytes
+      if (inlineBytes > composerByteLimit) throw new DesktopError("Attach at most 20 MiB of file data to a message.")
+    } else if (!/^ycoding-attachment:\/\/sha256\/[0-9a-f]{64}$/.test(item.uri)) {
+      if (item.uri.length > 2048) throw new DesktopError("Invalid message.")
       let url: URL
       try { url = new URL(item.uri) } catch { throw new DesktopError("Invalid message.") }
       if (url.protocol !== "file:" || url.username || url.password || (url.hostname !== "" && url.hostname !== "localhost")) throw new DesktopError("Invalid message.")
@@ -751,7 +767,7 @@ export class BackendController {
 
   private projectAutonomy(value: Awaited<ReturnType<Native["api"]["session"]["autonomy"]["get"]>>) {
     if (!autonomyValid(value)) throw new Error("Invalid autonomy view")
-    return { ...fields(value, ["mode", "permissions", "guardrails", "answers"]), ...(value.goal === undefined ? {} : { goal: value.goal === null ? null : fields(value.goal, ["text", "status", "iteration", "noProgress", "maxNoProgress", "lastProgressDigest"]) }), ...(value.sleep === undefined ? {} : { sleep: value.sleep === null ? null : {} }), effective: { ...fields(value.effective, ["permissions", "guardrails", "answers", "asleep", "guardrailsEnabled"]), inherited: fields(value.effective.inherited, ["permissions", "guardrails", "answers"]) } }
+    return { ...fields(value, ["mode", "permissions", "guardrails", "answers"]), ...(value.goal === undefined ? {} : { goal: value.goal === null ? null : fields(value.goal, ["text", "status", "iteration", "noProgress", "maxNoProgress", "lastProgressDigest"]) }), ...(value.defer === undefined ? {} : { defer: value.defer === null ? null : {} }), effective: { ...fields(value.effective, ["permissions", "guardrails", "answers", "deferred", "guardrailsEnabled"]), inherited: fields(value.effective.inherited, ["permissions", "guardrails", "answers"]) } }
   }
 
   async autonomy(input: unknown) {
@@ -1181,7 +1197,7 @@ export class BackendController {
       if (!groups.every((group, index) => object(group) && group.id === list[index]?.id && typeof group.name === "string" && count(group.revision) && typeof group.active === "boolean" && optional(group.pausedReason, (value) => literal(value, ["interrupted", "restart"])) && participant(group.master) && Array.isArray(group.members) && group.members.every(participant) && groupSettings(group.settings) && times(group.time))) throw new Error("Invalid coordination group")
       const projectParticipant = (entry: typeof groups[number]["master"]) => ({ ...fields(entry, ["sessionID", "title", "state", "lastActivity"]), location: fields(entry.location, ["directory", "workspaceID"]), pending: entry.pending.map((request) => fields(request, ["kind", "requestID", "fingerprint", "summary"])), ...(entry.drivenBy ? { drivenBy: fields(entry.drivenBy, ["sessionID", "title"]) } : {}), ...(entry.owner ? { owner: fields(entry.owner, ["sessionID", "title"]) } : {}) })
       const projected = groups.map((group) => ({ ...fields(group, ["id", "name", "revision", "active", "pausedReason"]), master: projectParticipant(group.master), members: group.members.map(projectParticipant), settings: { ...fields(group.settings, ["concurrency"]), ...(group.settings.delegatedDecisions ? { delegatedDecisions: fields(group.settings.delegatedDecisions, ["categories", "actions", "resources", "expiresAt"]) } : {}) }, time: fields(group.time, ["created", "updated"]) }))
-      return { revision, settings: fields(settings, ["enabled", "categories", "actions", "resources", "expiresAt"]), groups: projected, repositories: inventory.data.map((entry) => fields(entry, ["projectID", "projectName", "projectWorktree", "directory", "strategy", "sessions", "timeActive", "available"])), ...(typeof inventory.cursor?.next === "string" ? { repositoriesNext: inventory.cursor.next } : {}) }
+      return { revision, settings: fields(settings, ["enabled", "categories", "actions", "resources", "expiresAt"]), groups: projected, repositories: inventory.data.map((entry) => ({ ...fields(entry, ["projectID", "projectName", "projectWorktree", "directory", "strategy", "sessions", "timeActive", "available"]), ...(entry.projectWorktree === path.parse(entry.directory).root ? { projectWorktree: entry.directory } : {}) })), ...(typeof inventory.cursor?.next === "string" ? { repositoriesNext: inventory.cursor.next } : {}) }
     }, { revision: requested.revision })
   }
 
@@ -1242,7 +1258,7 @@ export class BackendController {
   async changeProject(input: unknown) {
     if (!object(input) || !isRevision(input.revision)) throw new DesktopError("Invalid project change.")
     if (input.kind === "create-in-directory") {
-      checkedObject(input, { kind: string, revision: isRevision, name: (value) => typeof value === "string" && value.trim().length > 0 && value.trim().length <= 120, directory: directoryInput, masterTitle: maybe((value) => typeof value === "string" && utf8Length(value) <= 4096), memberSessionIDs: (value) => Array.isArray(value) && value.every((id) => { session(id); return true }) }, "Invalid project change.")
+      checkedObject(input, { kind: string, revision: isRevision, name: (value) => typeof value === "string" && value.trim().length > 0 && value.trim().length <= 120, directory: string, masterTitle: maybe((value) => typeof value === "string" && utf8Length(value) <= 4096), memberSessionIDs: (value) => Array.isArray(value) && value.every((id) => { session(id); return true }) }, "Invalid project change.")
       const name = String(input.name).trim()
       const title = typeof input.masterTitle === "string" ? input.masterTitle.trim() || name : name
       const memberSessionIDs = decodeProjectMembers(input.memberSessionIDs)
@@ -1250,14 +1266,11 @@ export class BackendController {
       const revision = input.revision as number
       const changed = "Project creation was not confirmed. Refresh Sessions and Projects before retrying."
       return this.use(changed, async (api, signal, _revision, ensureCurrent) => {
-        const directory = await existingDirectory(input.directory)
-        ensureCurrent(changed)
-        await this.registerDirectory(api, signal, _revision, directory)
-        ensureCurrent(changed)
+        const directory = projectDirectory(input.directory)
         const created = await api.session.create({ location: { directory }, title }, { signal })
         if (typeof created.id !== "string" || !sessionID(created.id)) throw new DesktopError(changed)
         try {
-          if (created.location.directory !== directory || created.scope === "standalone") throw new DesktopError("The backend returned a different Session placement")
+          if (typeof created.location.directory !== "string" || created.scope === "standalone") throw new DesktopError("The backend returned an invalid Session placement")
           ensureCurrent("The backend connection changed")
           decodeGroup(await api.coordination.create({ name, masterSessionID: created.id, memberSessionIDs }, { signal }))
         } catch (error) {
@@ -1268,10 +1281,29 @@ export class BackendController {
         return this.projects()
       }, { revision, changed })
     }
+    if (input.kind === "attach-member" || input.kind === "detach-member") {
+      const attach = input.kind === "attach-member"
+      checkedObject(input, { kind: string, revision: isRevision, groupID, sessionID: (value) => { session(value); return true }, ...(attach ? { ownerSessionID: maybe((value) => { session(value); return true }) } : {}) }, "Invalid project change.")
+      const target = decodeGroupID(input.groupID)
+      const member = String(input.sessionID)
+      const changed = attach ? "Member attachment was not confirmed. Refresh Projects before retrying." : "Member removal was not confirmed. Refresh Projects before retrying."
+      return this.use(changed, async (api, signal, _revision, ensureCurrent) => {
+        ensureCurrent(changed)
+        if (attach) {
+          const result = await api.coordination.attach({ groupID: target, sessionID: member, ...(input.ownerSessionID === undefined ? {} : { ownerSessionID: String(input.ownerSessionID) }) }, { signal })
+          if (result.groupID !== target || result.sessionID !== member) throw new DesktopError(changed)
+        } else {
+          const result = await api.coordination.detach({ groupID: target, sessionID: member }, { signal })
+          if (result.sessionID !== member || result.removed !== true) throw new DesktopError(changed)
+        }
+        ensureCurrent(changed)
+        return this.projects()
+      }, { revision: input.revision as number, unsent: "Projects are out of date. Refresh before changing them.", changed })
+    }
     if (input.kind === "new-member" || input.kind === "delete-member") {
       const member = input.kind === "new-member"
       checkedObject(input, member
-        ? { kind: string, revision: isRevision, groupID, groupRevision: isRevision, directory: directoryInput, title: maybe((value) => typeof value === "string" && utf8Length(value) <= 4096) }
+        ? { kind: string, revision: isRevision, groupID, groupRevision: isRevision, directory: string, title: maybe((value) => typeof value === "string" && utf8Length(value) <= 4096) }
         : { kind: string, revision: isRevision, groupID, groupRevision: isRevision, sessionID: (value) => { session(value); return true } }, "Invalid project change.")
       const target = decodeGroupID(input.groupID)
       const expected = input.groupRevision
@@ -1288,14 +1320,14 @@ export class BackendController {
           ensureCurrent(changed)
           return this.projects()
         }
-        const directory = await existingDirectory(input.directory)
-        ensureCurrent(changed)
+        const directory = projectDirectory(input.directory)
         const created = await api.session.create({ location: { directory }, ...(title ? { title } : {}) }, { signal })
         if (typeof created.id !== "string" || !sessionID(created.id)) throw new DesktopError(changed)
         try {
-          if (created.location.directory !== directory || created.scope === "standalone") throw new DesktopError("the backend returned a different Session placement")
+          if (typeof created.location.directory !== "string" || created.scope === "standalone") throw new DesktopError("the backend returned an invalid Session placement")
           ensureCurrent("the backend connection changed")
-          decodeGroup(await api.coordination.update({ groupID: target, revision: current.revision, memberSessionIDs: [...members, created.id] }, { signal }))
+          const attached = await api.coordination.attach({ groupID: target, sessionID: created.id }, { signal })
+          if (attached.groupID !== target || attached.sessionID !== created.id) throw new DesktopError("the backend did not confirm the membership")
         } catch (error) {
           const reason = error instanceof DesktopError ? error.message : "the backend did not confirm the membership"
           throw new DesktopError(`Session created: ${created.id}. Project membership not confirmed: ${reason}. Add the existing Session instead of creating another.`)

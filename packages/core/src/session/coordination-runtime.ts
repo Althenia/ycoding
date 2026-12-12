@@ -7,12 +7,15 @@ import type { Model } from "@ycoding-ai/schema/model"
 import { Permission } from "@ycoding-ai/schema/permission"
 import path from "node:path"
 import fs from "node:fs/promises"
+import { homedir } from "node:os"
 import { and, asc, count, desc, eq, gt, gte, inArray, isNotNull, isNull, lt, sql } from "drizzle-orm"
 import { Cause, Context, Effect, Layer, Schema, Stream } from "effect"
 import { CoordinationDecisionRuntime } from "../coordination/decisions"
 import { CoordinationService } from "../coordination/index"
 import { CoordinationMemberTable } from "../coordination/sql"
 import { Database } from "../database/database"
+import { FSUtil } from "../fs-util"
+import { hostDirectory } from "../host-directory"
 import { makeGlobalNode, type Node } from "../effect/app-node"
 import { Job } from "../job"
 import { KVTable } from "../kv/sql"
@@ -109,7 +112,11 @@ export type CreateInput = {
   readonly title?: string
   readonly prompt?: string
   readonly model?: Model.Ref
-} & ({ readonly projectID: Project.ID; readonly name?: never } | { readonly name: string; readonly projectID?: never })
+} & (
+  | { readonly directory: string; readonly projectID?: never; readonly name?: never }
+  | { readonly projectID: Project.ID; readonly directory?: never; readonly name?: never }
+  | { readonly name: string; readonly directory?: never; readonly projectID?: never }
+)
 
 export interface Worktree {
   readonly directory: AbsolutePath
@@ -193,12 +200,19 @@ export interface Interface {
   readonly escalate: (caller: SessionSchema.ID, input: EscalateInput) => Effect.Effect<EscalateResult, RefusedError | Session.ScopeUnavailableError | SessionOrchestration.ServiceUnavailableError>
   readonly assign: (caller: SessionSchema.ID, input: AssignInput) => Effect.Effect<OwnershipResult, RefusedError | EventRuntime.TaskOwnerUnavailableError>
   readonly release: (caller: SessionSchema.ID, input: ReleaseInput) => Effect.Effect<OwnershipResult, RefusedError>
-  readonly remove: (caller: SessionSchema.ID, input: { readonly sessionID: SessionSchema.ID }) => Effect.Effect<{ readonly sessionID: SessionSchema.ID; readonly removed: true }, RefusedError | EventRuntime.TaskOwnerUnavailableError>
+  readonly remove: (caller: SessionSchema.ID, input: { readonly sessionID: SessionSchema.ID }, options?: { readonly groupID?: Coordination.GroupID }) => Effect.Effect<{ readonly sessionID: SessionSchema.ID; readonly removed: true }, RefusedError | EventRuntime.TaskOwnerUnavailableError>
+  readonly attach: <E = never>(caller: SessionSchema.ID, input: Coordination.AttachInput, options?: AttachOptions<E>) => Effect.Effect<Coordination.AttachResult, RefusedError | EventRuntime.TaskOwnerUnavailableError | E>
   readonly create: <E = never>(
     caller: SessionSchema.ID,
     input: CreateInput,
     worktree?: (name: string) => Effect.Effect<Worktree, E>,
+    authorizeMkdir?: (directory: AbsolutePath, mkdir: Effect.Effect<void, RefusedError>) => Effect.Effect<void, E | RefusedError>,
   ) => Effect.Effect<CreateResult, RefusedError | E | Session.ScopeUnavailableError | EventRuntime.TaskOwnerUnavailableError>
+}
+
+export interface AttachOptions<E> {
+  readonly groupID?: Coordination.GroupID
+  readonly authorizeLocation?: (location: Coordination.AttachResult["location"]) => Effect.Effect<void, E>
 }
 
 export interface MemberResult {
@@ -222,6 +236,7 @@ export interface Options {
   readonly decisions: Pick<CoordinationDecisions.Interface, "pending" | "evaluate" | "escalate">
   readonly execution: Pick<SessionExecution.Interface, "active" | "wake" | "interrupt">
   readonly sessions: Pick<Session.Interface, "create" | "get" | "outstanding">
+  readonly recordOpened?: Project.Interface["recordOpened"]
   readonly orchestration: Pick<SessionOrchestration.Interface, "notice">
   readonly validateModel: (sessionID: SessionSchema.ID, model: Model.Ref) => Effect.Effect<void, RefusedError>
   readonly jobs: Pick<Job.Interface, "list" | "outstandingSessions">
@@ -237,6 +252,7 @@ const failedType = versionedType(SessionEvent.Execution.Failed.type, SessionEven
 
 const refuse = (message: string) => new RefusedError({ message })
 const CreationPlacement = Schema.Struct({ digest: Schema.String, directory: AbsolutePath, branch: Schema.optional(Schema.String) })
+const fileErrorCode = (error: unknown) => typeof error === "object" && error !== null && "code" in error ? error.code : undefined
 
 export const authorizeMember = Effect.fn("CoordinationRuntime.authorizeMember")(function* (
   coordination: Pick<CoordinationService.Interface, "accessOf" | "scopeOf">,
@@ -330,7 +346,7 @@ export function make(options: Options): Omit<Interface, "setModel"> & { readonly
     return { sessionID: input.sessionID }
   })
 
-  const create: Interface["create"] = (caller, input, worktree) =>
+  const create: Interface["create"] = (caller, input, worktree, authorizeMkdir) =>
     createLock.withLock(input.id)(Effect.gen(function* () {
       const scope = yield* underOwnership(caller, Effect.gen(function* () {
         const current = yield* scopeFor(caller)
@@ -348,8 +364,15 @@ export function make(options: Options): Omit<Interface, "setModel"> & { readonly
       const saved = (yield* db.select({ value: KVTable.value }).from(KVTable).where(eq(KVTable.key, key)).get().pipe(Effect.orDie))?.value
       const placement = saved === undefined ? undefined : yield* Schema.decodeUnknownEffect(CreationPlacement)(saved).pipe(Effect.mapError(() => refuse(`Creation receipt for Session ${input.id} is invalid`)))
       if (placement !== undefined && placement.digest !== digest) return yield* refuse(`Session ${input.id} creation identity was already used with different input`)
+      if (input.projectID === Project.ID.global) return yield* refuse("The global Project has no repository directory; pass directory to choose the member's folder")
       const selected = input.projectID === undefined ? undefined : yield* db.select().from(ProjectTable).where(eq(ProjectTable.id, input.projectID)).get().pipe(Effect.orDie)
       if (input.projectID !== undefined && selected === undefined) return yield* refuse(`Project ${input.projectID} does not exist`)
+      const admitted = input.directory === undefined ? undefined : hostDirectory(input.directory, homedir())
+      if (input.directory !== undefined && admitted === undefined)
+        return yield* refuse("Choose an absolute directory path or a path starting with ~/")
+      const directory = admitted === undefined ? undefined : AbsolutePath.make(admitted)
+      if (directory !== undefined && placement !== undefined && directory !== placement.directory)
+        return yield* refuse(`Session ${input.id} directory changed after creation was recorded`)
       const canonical = selected === undefined ? undefined : AbsolutePath.make(selected.worktree)
       if (canonical !== undefined && placement !== undefined && canonical !== placement.directory)
         return yield* refuse(`Project ${input.projectID} canonical Location changed after creation was recorded`)
@@ -357,26 +380,46 @@ export function make(options: Options): Omit<Interface, "setModel"> & { readonly
         const exists = yield* Effect.tryPromise({ try: () => fs.stat(canonical), catch: () => refuse(`Project directory ${canonical} is unavailable`) })
         if (!exists.isDirectory()) return yield* refuse(`Project directory ${canonical} is not a directory`)
       }
-      if (recorded !== undefined && (recorded.parentID !== undefined || recorded.location.workspaceID !== undefined ||
-        (canonical !== undefined && recorded.location.directory !== canonical) || (placement !== undefined && recorded.location.directory !== placement.directory)))
+      const chosen = directory ?? canonical
+      const expected = chosen ?? placement?.directory
+      if (recorded !== undefined && (recorded.parentID !== undefined || recorded.scope === "standalone" || recorded.location.workspaceID !== undefined ||
+        (expected !== undefined && recorded.location.directory !== expected)))
         return yield* refuse(`Session ${input.id} already exists at a different Location`)
       if (recorded !== undefined && canonical === undefined && placement === undefined)
-        return yield* refuse(`Session ${input.id} has no matching worktree creation receipt`)
-      const created = canonical !== undefined
-        ? { directory: canonical }
+        return yield* refuse(`Session ${input.id} has no matching ${directory === undefined ? "worktree" : "directory"} creation receipt`)
+      if (directory !== undefined) {
+        const unavailable = (error: unknown) => refuse(fileErrorCode(error) === "ENOTDIR" || fileErrorCode(error) === "EEXIST"
+          ? `Project path ${directory} is not a directory`
+          : `Project directory ${directory} could not be opened or created`)
+        const stat = yield* Effect.tryPromise({
+          try: () => fs.stat(directory).catch((error: unknown) => {
+            if (fileErrorCode(error) === "ENOENT") return undefined
+            throw error
+          }),
+          catch: unavailable,
+        })
+        if (stat !== undefined && !stat.isDirectory()) return yield* refuse(`Project path ${directory} is not a directory`)
+        if (stat === undefined) {
+          const mkdir = Effect.tryPromise({ try: () => fs.mkdir(directory, { recursive: true }), catch: unavailable }).pipe(Effect.asVoid)
+          yield* (authorizeMkdir === undefined ? mkdir : authorizeMkdir(directory, mkdir))
+        }
+        if (options.recordOpened !== undefined) yield* options.recordOpened(directory)
+      }
+      const created: { readonly directory: AbsolutePath; readonly branch?: string } = chosen !== undefined
+        ? { directory: chosen }
         : placement !== undefined
           ? { directory: placement.directory, branch: placement.branch }
           : worktree !== undefined && input.name !== undefined
             ? yield* worktree(input.name)
             : yield* refuse("Explicit worktree creation requires a worktree provider")
-      if (placement === undefined) yield* db.insert(KVTable).values({ key, value: { digest, directory: created.directory, ...("branch" in created && created.branch !== undefined ? { branch: created.branch } : {}) } })
+      if (placement === undefined) yield* db.insert(KVTable).values({ key, value: { digest, directory: created.directory, ...(created.branch === undefined ? {} : { branch: created.branch }) } })
         .onConflictDoNothing().run().pipe(Effect.orDie)
       const partial = (message: string, sessionID?: SessionSchema.ID) =>
-        refuse(`Created ${"branch" in created ? `worktree ${created.directory} on branch ${created.branch}` : `Session at ${created.directory}`}${sessionID === undefined ? "" : ` and Session ${sessionID}`}, but ${message}; nothing was removed`)
+        refuse(`Created ${created.branch === undefined ? `Session placement at ${created.directory}` : `worktree ${created.directory} on branch ${created.branch}`}${sessionID === undefined ? "" : ` and Session ${sessionID}`}, but ${message}; nothing was removed`)
       const member = recorded ?? (yield* sessions.create({
         id: input.id,
         location: { directory: created.directory },
-        title: input.title ?? input.name ?? selected?.name ?? path.basename(created.directory),
+        title: input.title ?? input.name ?? selected?.name ?? (path.basename(created.directory) || created.directory),
         permissionCeiling: SessionPermissionCeiling.inherit(master.permissionCeiling, input.agentPermissions),
         ...(input.model === undefined ? {} : { model: input.model }),
       }).pipe(Effect.catch(error => sessions.get(input.id).pipe(
@@ -408,7 +451,7 @@ export function make(options: Options): Omit<Interface, "setModel"> & { readonly
         location: confirmed.location,
         model: confirmed.model ?? null,
         enrollment,
-        ...("branch" in created ? { branch: created.branch } : {}),
+        ...(created.branch === undefined ? {} : { branch: created.branch }),
         ...ownership(yield* ownerOf(scope.groupID, member.id)),
         ...(prompt === undefined ? {} : { prompt }),
       } satisfies CreateResult
@@ -618,10 +661,18 @@ export function make(options: Options): Omit<Interface, "setModel"> & { readonly
     return { sessionID: input.sessionID, state: yield* stateOf(scope, input.sessionID) }
   })
 
-  const remove: Interface["remove"] = Effect.fn("CoordinationRuntime.remove")(function* (caller, input) {
+  const fenced = <A, E, R>(caller: SessionSchema.ID, groupID: Coordination.GroupID | undefined, effect: Effect.Effect<A, E, R>) =>
+    groupID === undefined ? underOwnership(caller, effect) : coordination.withOwnership(groupID, effect)
+
+  const masterScope = Effect.fnUntraced(function* (caller: SessionSchema.ID, groupID: Coordination.GroupID | undefined, refusal: string) {
     const access = yield* coordination.accessOf(caller)
-    if (access?.role !== "master") return yield* refuse("Only the Project's Master removes member Sessions")
-    const scope = access.scope
+    if (groupID !== undefined && (access?.role !== "master" || access.scope.groupID !== groupID)) return yield* refuse(`Session ${caller} is not the Master of Project ${groupID}`)
+    if (access?.role !== "master") return yield* refuse(refusal)
+    return access.scope
+  })
+
+  const remove: Interface["remove"] = Effect.fn("CoordinationRuntime.remove")(function* (caller, input, options) {
+    const scope = yield* masterScope(caller, options?.groupID, "Only the Project's Master removes member Sessions")
     if (!scope.memberSessionIDs.includes(input.sessionID)) return yield* refuse(`Session ${input.sessionID} is not a member of this Project`)
     if ((yield* execution.active).has(input.sessionID) || (yield* workRemains(input.sessionID)) || (yield* familyPending(scope, caller, input.sessionID)).length > 0)
       return yield* refuse(`Session ${input.sessionID} has active work or pending requests; wait for it to settle or interrupt it before removing it from the Project`)
@@ -629,6 +680,40 @@ export function make(options: Options): Omit<Interface, "setModel"> & { readonly
     yield* SessionTask.completeUnownedSupervisors(db, events)
     return { sessionID: input.sessionID, removed: true as const }
   })
+
+  const planAttach = Effect.fnUntraced(function* (caller: SessionSchema.ID, input: Coordination.AttachInput, groupID: Coordination.GroupID | undefined) {
+    const scope = yield* masterScope(caller, groupID, "Only the Project's Master attaches Sessions")
+    const ownerSessionID = input.ownerSessionID ?? scope.masterSessionID
+    const problem = yield* ownerProblem(scope, ownerSessionID)
+    if (problem !== undefined) return yield* refuse(problem)
+    if (input.sessionID === scope.masterSessionID) return yield* refuse("The Project's Master cannot attach itself as a member")
+    const session = yield* sessions.get(input.sessionID).pipe(Effect.mapError(() => refuse(`Session ${input.sessionID} does not exist`)))
+    if (session.parentID !== undefined) return yield* refuse(`Session ${session.id} is a child Session, not a root`)
+    if (session.time.archived !== undefined) return yield* refuse(`Session ${session.id} is archived`)
+    if (session.scope === "standalone") return yield* refuse(`Session ${session.id} is a standalone Session and cannot join a Project`)
+    const receipt = { groupID: scope.groupID, sessionID: session.id, location: session.location, ownerSessionID }
+    if (!scope.memberSessionIDs.includes(session.id)) return { receipt, member: false }
+    if ((yield* ownerOf(scope.groupID, session.id))?.sessionID !== ownerSessionID)
+      return yield* refuse(`Session ${session.id} is already a member of this Project with a different owner; use assign to change its owner`)
+    return { receipt, member: true }
+  })
+
+  const attach: Interface["attach"] = (caller, input, options) => Effect.gen(function* () {
+    const planned = yield* fenced(caller, options?.groupID, planAttach(caller, input, options?.groupID))
+    if (planned.member) return { ...planned.receipt, reconciled: true }
+    if (options?.authorizeLocation !== undefined) yield* options.authorizeLocation(planned.receipt.location)
+    return yield* coordination.withOwnership(planned.receipt.groupID, Effect.gen(function* () {
+      const current = yield* planAttach(caller, input, options?.groupID)
+      if (current.receipt.groupID !== planned.receipt.groupID || current.receipt.location.directory !== planned.receipt.location.directory ||
+        current.receipt.location.workspaceID !== planned.receipt.location.workspaceID)
+        return yield* refuse(`Session ${input.sessionID} or the caller's Project changed during authorization; read the Project again before retrying`)
+      if (current.member) return { ...current.receipt, reconciled: true }
+      yield* coordination.addMember(current.receipt.groupID, { sessionID: input.sessionID, ownerSessionID: current.receipt.ownerSessionID, preserveAutonomy: true })
+        .pipe(Effect.mapError((error) => refuse(error.message)))
+      yield* SessionTask.superviseAttached(db, events, current.receipt.ownerSessionID)
+      return { ...current.receipt, reconciled: false }
+    }))
+  }).pipe(Effect.withSpan("CoordinationRuntime.attach"))
 
   const excerptOf = Effect.fnUntraced(function* (sessionID: SessionSchema.ID) {
     const assistant = yield* SessionHistory.latest(db, sessionID, "assistant")
@@ -746,9 +831,21 @@ export function make(options: Options): Omit<Interface, "setModel"> & { readonly
     return undefined
   })
 
-  const deliveredSequence = (scope: CoordinationService.Scope, member: SessionSchema.ID) =>
+  const deliveredSequence = (scope: CoordinationService.Scope, member: SessionSchema.ID, receiver: SessionSchema.ID) =>
     db.select({ sequence: sql<number | null>`max(json_extract(${EventTable.data}, '$.input.data.metadata.memberSequence'))` })
-      .from(EventTable).where(and(eq(EventTable.type, versionedType(SessionEvent.InputAdmitted.type, SessionEvent.InputAdmitted.durable.version)),
+      .from(EventTable).where(and(
+        // A receipt can live in a previous owner's Session after an ownership transfer.
+        sql`${EventTable.aggregate_id} IN (
+          SELECT ${receiver}
+          UNION
+          SELECT json_extract(ownership.data, '$.ownerSessionID')
+          FROM event AS ownership
+          WHERE ownership.aggregate_id = ${scope.groupID}
+            AND ownership.type = ${versionedType(Coordination.Event.OwnerChanged.type, Coordination.Event.OwnerChanged.durable.version)}
+            AND json_extract(ownership.data, '$.sessionID') = ${member}
+            AND json_type(ownership.data, '$.ownerSessionID') = 'text'
+        )`,
+        eq(EventTable.type, versionedType(SessionEvent.InputAdmitted.type, SessionEvent.InputAdmitted.durable.version)),
         sql`json_extract(${EventTable.data}, '$.input.data.metadata.source') = ${notice}`,
         sql`json_extract(${EventTable.data}, '$.input.data.metadata.groupID') = ${scope.groupID}`,
         sql`json_extract(${EventTable.data}, '$.input.data.metadata.memberSessionID') = ${member}`)).get()
@@ -776,7 +873,7 @@ export function make(options: Options): Omit<Interface, "setModel"> & { readonly
       return
     }
     const retained = yield* db.select({ sequence: EventTable.seq }).from(EventTable).where(sql`${EventTable.id} = ${identity}`).get().pipe(Effect.orDie)
-    if (!urgentEvents.has(event) && retained !== undefined && retained.sequence <= (yield* deliveredSequence(scope, member))) return
+    if (!urgentEvents.has(event) && retained !== undefined && retained.sequence <= (yield* deliveredSequence(scope, member, receiver))) return
     const routed = event !== "started" && event !== "progress" && (scope.active || urgentEvents.has(event))
     yield* deliver({ scope, member, event, identity: pending === undefined ? identity : handoffIdentity(receiver, pending), receiver, resume: wake && routed,
       detail: { ...detail, ...(pending === undefined ? {} : { fingerprint: pending.fingerprint }), ...(retained === undefined ? {} : { memberSequence: retained.sequence }) } })
@@ -800,7 +897,7 @@ export function make(options: Options): Omit<Interface, "setModel"> & { readonly
       yield* Effect.yieldNow
     }
     if (joined === undefined) return
-    const delivered = yield* deliveredSequence(scope, member)
+    const delivered = yield* deliveredSequence(scope, member, receiver)
     const types = [SessionEvent.Execution.Started, SessionEvent.Step.Ended, SessionEvent.Execution.Succeeded, SessionEvent.Execution.Interrupted]
       .map(definition => versionedType(definition.type, definition.durable.version))
     const held = and(eq(EventTable.aggregate_id, member), gte(EventTable.created, joined), gt(EventTable.seq, delivered), inArray(EventTable.type, types))
@@ -1038,7 +1135,8 @@ export function make(options: Options): Omit<Interface, "setModel"> & { readonly
     inspect: (caller, input) => underOwnership(caller, inspect(caller, input)),
     assign: (caller, input) => underOwnership(caller, assign(caller, input)),
     release: (caller, input) => underOwnership(caller, release(caller, input)),
-    remove: (caller, input) => underOwnership(caller, remove(caller, input)),
+    remove: (caller, input, options) => fenced(caller, options?.groupID, remove(caller, input, options)),
+    attach,
     create,
     member,
     handle: (event) =>
@@ -1125,6 +1223,7 @@ const layer: Layer.Layer<
   | SessionStore.Service
   | LocationServiceMap.Service
   | Job.Service
+  | Project.Service
   | SessionStepBoundary.Service
 > = Layer.effect(
   Service,
@@ -1138,6 +1237,7 @@ const layer: Layer.Layer<
     const orchestration = yield* SessionOrchestration.Service
     const store = yield* SessionStore.Service
     const locations = yield* LocationServiceMap.Service
+    const { recordOpened } = yield* Project.Service
     const boundary = yield* SessionStepBoundary.Service
     const validateModel = Effect.fn("CoordinationRuntime.validateModel")(function* (sessionID: SessionSchema.ID, model: Model.Ref) {
       const session = yield* store.get(sessionID)
@@ -1155,7 +1255,7 @@ const layer: Layer.Layer<
       )
     })
     const jobs = yield* Job.Service
-    const runtime = make({ db: database.db, events, coordination, decisions, execution, sessions, orchestration, validateModel, jobs })
+    const runtime = make({ db: database.db, events, coordination, decisions, execution, sessions, orchestration, recordOpened, validateModel, jobs })
     const setModel: Interface["setModel"] = (caller, input) => boundary.withSelection(input.sessionID,
       execution.withTransition(input.sessionID, Effect.gen(function* () {
         const switchable = Effect.gen(function* () {
@@ -1203,5 +1303,5 @@ const layer: Layer.Layer<
 export const node: Node.GlobalNode<Service> = makeGlobalNode({
   service: Service,
   layer,
-  deps: [CoordinationService.node, CoordinationDecisionRuntime.node, Database.node, EventRuntime.node, SessionExecution.node, Session.node, SessionOrchestration.node, SessionStore.node, LocationServiceMap.node, Job.node, SessionStepBoundary.node],
+  deps: [CoordinationService.node, CoordinationDecisionRuntime.node, Database.node, EventRuntime.node, SessionExecution.node, Session.node, SessionOrchestration.node, SessionStore.node, LocationServiceMap.node, Job.node, Project.node, SessionStepBoundary.node],
 })

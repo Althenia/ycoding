@@ -212,46 +212,48 @@ test("creating with a new master creates the Session in the directory, titles it
   }
 })
 
-test("Project Master creation resolves the selected directory to its canonical Project root without redirecting members", async () => {
+test("Project Master and member creation use the exact selected directory without a Project root lookup", async () => {
   const server = backend()
   const selected = "/home/dev/copies/feature/packages/api"
-  const canonical = "/home/dev/projects/api"
+  let lookups = 0
   const { app, coordination } = await mount(server, {
-    respond: (url) => url.pathname === "/api/location"
-      ? json({ directory: selected, project: { id: "proj_api", directory: canonical } })
-      : undefined,
+    respond: (url) => {
+      if (url.pathname !== "/api/location") return undefined
+      lookups++
+      return json({ directory: selected, project: { id: "proj_api", directory: "/home/dev/projects/api" } })
+    },
   })
   try {
-    const masterID = await coordination().service.create({ name: "Canonical project", master: { directory: selected } })
+    const masterID = await coordination().service.create({ name: "Exact project", master: { directory: selected } })
     const memberID = await coordination().service.newMember(groupID, selected, "Explicit worktree member")
-    expect(server.state.sessions[masterID]?.directory).toBe(canonical)
+    expect(server.state.sessions[masterID]?.directory).toBe(selected)
     expect(server.state.sessions[memberID]?.directory).toBe(selected)
     expect(server.state.writes.filter((write) => write.path === "/api/session").map((write) => write.body)).toEqual([
-      { location: { directory: canonical }, title: "Canonical project" },
+      { location: { directory: selected }, title: "Exact project" },
       { location: { directory: selected }, title: "Explicit worktree member" },
     ])
+    expect(lookups).toBe(0)
   } finally {
     app.renderer.destroy()
   }
 })
 
-test("Project Master location failure creates nothing and permits a corrected retry", async () => {
+test("Project Master and member creation send a missing directory as typed and surface a server rejection for correction", async () => {
   const server = backend()
-  let unavailable = true
+  let rejecting = true
   const { app, coordination } = await mount(server, {
-    respond: (url) => url.pathname === "/api/location"
-      ? unavailable
-        ? json({ _tag: "InvalidRequestError", message: "Selected directory unavailable" }, { status: 400 })
-        : json({ directory: "/home/dev/copies/api", project: { id: "proj_api", directory: "/home/dev/projects/api" } })
-      : undefined,
+    respond: (url, request) =>
+      rejecting && url.pathname === "/api/session" && request.method === "POST"
+        ? json({ _tag: "InvalidRequestError", message: "Selected path is a file" }, { status: 400 })
+        : undefined,
   })
   try {
-    const input = { name: "Canonical project", master: { directory: "/home/dev/copies/api" } }
-    await expect(coordination().service.create(input)).rejects.toThrow()
-    expect(server.state.writes).toEqual([])
-    unavailable = false
+    const input = { name: "Exact project", master: { directory: "/home/dev/new/project" } }
+    await expect(coordination().service.create(input)).rejects.toMatchObject({ _tag: "InvalidRequestError" })
+    expect(server.state.created).toBe(0)
+    rejecting = false
     const masterID = await coordination().service.create(input)
-    expect(server.state.sessions[masterID]?.directory).toBe("/home/dev/projects/api")
+    expect(server.state.sessions[masterID]?.directory).toBe("/home/dev/new/project")
     expect(server.state.created).toBe(1)
   } finally {
     app.renderer.destroy()
@@ -270,16 +272,13 @@ test("a new master takes an explicit title over the Project name", async () => {
   }
 })
 
-test("a new master directory beginning with ~ resolves against the TUI home before the Session is created", async () => {
+test("a typed master directory reaches session.create exactly as typed, trimmed only, for POSIX, home, Windows and UNC spellings", async () => {
   const server = backend()
   const { app, coordination } = await mount(server)
   try {
-    await coordination().service.create({ name: "Home project", master: { directory: "~/Workspace/app" } })
-    await coordination().service.create({ name: "Bare home", master: { directory: "~" } })
-    expect(server.state.writes.filter((write) => write.path === "/api/session").map((write) => write.body)).toEqual([
-      { location: { directory: "/tmp/ycoding/home/Workspace/app" }, title: "Home project" },
-      { location: { directory: "/tmp/ycoding/home" }, title: "Bare home" },
-    ])
+    const typed = ["~/Workspace/app", "~", "~\\notes", "/srv/new app", "C:\\Work\\Repo", "d:/Work/Repo", "\\\\fileserver\\share\\Team Plan"]
+    for (const directory of typed) await coordination().service.create({ name: directory, master: { directory: `  ${directory}  ` } })
+    expect(server.state.writes.filter((write) => write.path === "/api/session").map((write) => (write.body as { location: { directory: string } }).location.directory)).toEqual(typed)
   } finally {
     app.renderer.destroy()
   }
@@ -290,6 +289,8 @@ test("a relative directory is rejected before Session creation and a corrected d
   const { app, coordination } = await mount(server)
   try {
     const input = { name: "Relative project", master: { directory: "Workspace/app" } }
+    for (const directory of ["C:work", "C:", "work\\repo", "\\\\fileserver", "\\\\fileserver\\", "\\\\?\\C:\\x", "   "])
+      await expect(coordination().service.create({ name: "Rejected", master: { directory } })).rejects.toThrow("Choose an absolute directory")
     const rejected = await coordination()
       .service.create(input)
       .catch((cause: unknown) => cause)
@@ -311,7 +312,7 @@ test("a relative directory is rejected before Session creation and a corrected d
   }
 })
 
-test("a new member directory resolves ~ and rejects a relative path before Session creation", async () => {
+test("a new member directory is sent as typed and a relative path is rejected before Session creation", async () => {
   const server = backend()
   const { app, coordination } = await mount(server)
   try {
@@ -322,7 +323,7 @@ test("a new member directory resolves ~ and rejects a relative path before Sessi
     const created = await coordination().service.newMember(groupID, "~/Workspace/new", "Fresh")
     expect(server.state.writes[0]).toMatchObject({
       path: "/api/session",
-      body: { location: { directory: "/tmp/ycoding/home/Workspace/new" }, title: "Fresh" },
+      body: { location: { directory: "~/Workspace/new" }, title: "Fresh" },
     })
     expect(server.state.projects.find((project) => project.id === groupID)?.memberSessionIDs).toContain(created)
   } finally {
@@ -383,27 +384,67 @@ test("choosing another master moves the old master to the members and keeps ever
   }
 })
 
-test("adding, creating and removing members rewrite only the member list", async () => {
+test("adding, creating and removing members use the named attach and detach endpoints", async () => {
   const server = backend()
   const { app, coordination } = await mount(server)
   try {
     await coordination().service.addMember(groupID, scratchID)
     const created = await coordination().service.newMember(groupID, "/home/dev/Workspace/new", "Fresh")
     await coordination().service.removeMember(groupID, docsID)
-    expect(
-      writes(server)
-        .filter(([method]) => method === "PATCH")
-        .map(([, , body]) => body),
-    ).toEqual([
-      { revision: 7, memberSessionIDs: [docsID, apiID, infraID, designID, scratchID] },
-      { revision: 8, memberSessionIDs: [docsID, apiID, infraID, designID, scratchID, created] },
-      { revision: 9, memberSessionIDs: [apiID, infraID, designID, scratchID, created] },
+    expect(writes(server)).toEqual([
+      ["POST", `/api/coordination/${groupID}/members`, { sessionID: scratchID }],
+      [
+        "POST",
+        "/api/session",
+        { location: { directory: "/home/dev/Workspace/new" }, title: "Fresh" },
+      ],
+      ["POST", `/api/coordination/${groupID}/members`, { sessionID: created }],
+      ["DELETE", `/api/coordination/${groupID}/members/${docsID}`, {}],
     ])
-    expect(server.state.writes[1]).toMatchObject({
-      path: "/api/session",
-      body: { location: { directory: "/home/dev/Workspace/new" } },
-    })
+    expect(server.state.projects[0]!.memberSessionIDs).toEqual([apiID, infraID, designID, scratchID, created])
     expect(server.state.sessions[docsID]).toBeDefined()
+    expect(server.state.sessions[scratchID]).toBeDefined()
+  } finally {
+    app.renderer.destroy()
+  }
+})
+
+test("a non-Git directory attaches an existing Session and creates a new one at its exact path", async () => {
+  const server = backend()
+  server.state.sessions[scratchID]!.directory = "/srv/scratch/not-a-repository"
+  const { app, coordination } = await mount(server)
+  try {
+    await until(() => coordination().sessions().length > 0, "root sessions")
+    expect(coordination().sessions().find((session) => session.sessionID === scratchID)?.directory).toBe(
+      "/srv/scratch/not-a-repository",
+    )
+    await coordination().service.addMember(groupID, scratchID)
+    const created = await coordination().service.newMember(groupID, "/srv/scratch/another-plain-folder", "Plain")
+    expect(server.state.sessions[created]?.directory).toBe("/srv/scratch/another-plain-folder")
+    expect(server.state.sessions[scratchID]?.directory).toBe("/srv/scratch/not-a-repository")
+    expect(writes(server).filter(([, path]) => path.endsWith("/members"))).toHaveLength(2)
+    await until(
+      () =>
+        coordination()
+          .projects()![0]!
+          .members.some((member) => member.sessionID === created && member.directory === "/srv/scratch/another-plain-folder"),
+      "attached plain folder Session",
+    )
+  } finally {
+    app.renderer.destroy()
+  }
+})
+
+test("an attach rejected by the Project owner surfaces the reason and is not repeated", async () => {
+  const server = backend()
+  const { app, coordination } = await mount(server)
+  try {
+    server.state.failWrite = "Only the Master can attach Sessions"
+    await expect(coordination().service.addMember(groupID, scratchID)).rejects.toThrow(
+      "Only the Master can attach Sessions",
+    )
+    expect(writes(server)).toEqual([["POST", `/api/coordination/${groupID}/members`, { sessionID: scratchID }]])
+    expect(server.state.projects[0]!.memberSessionIDs).not.toContain(scratchID)
   } finally {
     app.renderer.destroy()
   }
@@ -496,7 +537,10 @@ test("a mutation waits for the latest overlapping Project refresh before the nex
     await Promise.all([mutation, refresh])
     expect(settledBeforeLatestRead).toBe(false)
     await coordination().service.addMember(groupID, scratchID)
-    expect(server.state.writes.at(-1)?.body).toMatchObject({ revision: 8 })
+    expect(server.state.writes.at(-1)).toMatchObject({
+      path: `/api/coordination/${groupID}/members`,
+      body: { sessionID: scratchID },
+    })
     expect(
       coordination()
         .projects()![0]!

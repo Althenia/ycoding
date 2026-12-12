@@ -789,6 +789,41 @@ describe("Chrome bridge service worker", () => {
     }
   })
 
+  test("leaves an owned tab open when the user selects it during close validation", async () => {
+    harness.reset()
+    await popup(harness.runtimeMessages, { type: "pair", serverURL: "http://127.0.0.1:4096", secret: "g".repeat(32) })
+    const socket = harness.FakeWebSocket.instance
+    try {
+      await socket.receive({
+        type: "open", callID: "open-before-selection", tabID: "btab_owned", generation: "bridge-1",
+        url: "https://example.test/new",
+      })
+      expect(socket.outgoing.find((item) => item.callID === "open-before-selection")).toMatchObject({ type: "opened" })
+      harness.page.beforeOwnedHistory = async () => {
+        harness.page.ownedActive = true
+        await harness.tabActivations.emit({ tabId: 24 })
+      }
+      await socket.receive({ type: "close", callID: "close-during-selection", tabID: "btab_owned", generation: "bridge-1" })
+      expect(socket.outgoing.find((item) => item.callID === "close-during-selection")).toMatchObject({
+        type: "error", dispatched: false, message: "The owned tab is active and controlled by the user",
+      })
+      expect(harness.removed).toEqual([])
+      harness.page.ownedActive = undefined
+      await socket.receive({ type: "close", callID: "close-unknown-selection", tabID: "btab_owned", generation: "bridge-1" })
+      expect(socket.outgoing.find((item) => item.callID === "close-unknown-selection")).toMatchObject({
+        type: "error", dispatched: false, message: "Chrome did not confirm the owned tab is inactive",
+      })
+      expect(harness.removed).toEqual([])
+      harness.page.ownedActive = false
+      await harness.tabActivations.emit({ tabId: 17 })
+      await socket.receive({ type: "close", callID: "close-after-selection", tabID: "btab_owned", generation: "bridge-1" })
+      expect(socket.outgoing.find((item) => item.callID === "close-after-selection")).toMatchObject({ type: "closed" })
+      expect(harness.removed).toEqual([24])
+    } finally {
+      await socket.receive({ type: "control", action: "stop" })
+    }
+  })
+
   test("waits for a newly navigated background page before reading its Chrome history", async () => {
     harness.reset()
     harness.page.historyUnavailable = 2
@@ -1097,6 +1132,7 @@ describe("Chrome bridge service worker", () => {
       const shared = socket.outgoing.find((message) => message.type === "shared")
       await socket.receive({ type: "observe", tabID: shared.tabID, generation: "bridge-1", callID: "observe-hidden-input" })
       const observation = socket.outgoing.find((message) => message.callID === "observe-hidden-input")
+      const beforeInput = harness.commands.length
       await socket.receive(action("hidden-click", shared.tabID, observation, { type: "click", ref: "b1" }))
       const clickResult = socket.outgoing.find((item) => item.callID === "hidden-click")
       expect(clickResult).toMatchObject({ type: "result", status: "completed" })
@@ -1107,7 +1143,7 @@ describe("Chrome bridge service worker", () => {
       expect(scrollResult).not.toHaveProperty("input")
       expect(harness.commands.filter((item) => item.method === "Input.dispatchMouseEvent").map((item) => item.params.type))
         .toEqual(["mousePressed", "mouseReleased", "mouseWheel"])
-      expect(harness.commands.some((item) => item.method === "Runtime.callFunctionOn")).toBe(false)
+      expect(harness.commands.slice(beforeInput).some((item) => item.method === "Runtime.callFunctionOn")).toBe(false)
       expect(harness.commands.some((item) => item.method === "Runtime.evaluate" && item.params.expression.includes("scrollBy")))
         .toBe(false)
       expect(harness.commands[0]).toEqual({
@@ -1711,6 +1747,42 @@ describe("Chrome bridge form controls and waits", () => {
       expect(differs).toMatchObject({ type: "result", control: { value: "abc" }, message: "The field value differs from the requested text" })
       expect(harness.cursorDOM.hosts()).toHaveLength(0)
     } finally {
+      await stopBridge()
+    }
+  })
+
+  test.each(["fill", "select"])("does not replay %s after a stale-context response loses an applied control change", async (type) => {
+    const dom = createFakeControls()
+    const control = type === "fill"
+      ? dom.control({ tag: "input", attributes: { type: "date" }, value: "2026-11-01" })
+      : dom.control({ tag: "select", options: [{ value: "a", label: "A" }, { value: "b", label: "B" }] })
+    const { observe, run } = await connect({ 49: field(control, "Choice") })
+    const send = harness.chrome.debugger.sendCommand
+    let applications = 0
+    const input = type === "fill" ? { type, text: "2026-11-17" } : { type, values: ["b"] }
+    try {
+      const observation = await observe(`recovery-${type}-observe`)
+      harness.chrome.debugger.sendCommand = async (source, method, params) => {
+        const result = await send(source, method, params)
+        if (method === "Runtime.callFunctionOn" && params.arguments?.[1]?.value === true) {
+          applications++
+          if (applications === 1) throw new Error("Cannot find context with specified id")
+        }
+        return result
+      }
+      const result = await run(`recovery-${type}-lost`, observation, { ...input, ref: refOf(observation, "Choice") })
+      expect({ applications, events: control.events.map((event) => event.type), result }).toMatchObject({
+        applications: 1,
+        events: ["input", "change"],
+        result: { type: "error", dispatched: true },
+      })
+      const fresh = await observe(`recovery-${type}-fresh`)
+      expect(applications).toBe(1)
+      expect(await run(`recovery-${type}-explicit`, fresh, { ...input, ref: refOf(fresh, "Choice") })).toMatchObject({ type: "result" })
+      expect(applications).toBe(2)
+      expect(control.events.map((event) => event.type)).toEqual(["input", "change", "input", "change"])
+    } finally {
+      harness.chrome.debugger.sendCommand = send
       await stopBridge()
     }
   })
@@ -3200,14 +3272,14 @@ describe("Chrome control marker", () => {
     const { socket, shared } = await connect("n")
     try {
       await observe(socket, shared[0].tabID)
-      expect(harness.commands.filter((item) => item.method === "Page.createIsolatedWorld")).toHaveLength(1)
+      expect(harness.commands.filter((item) => item.method === "Page.createIsolatedWorld" && item.params.worldName === "ycoding-agent-marker")).toHaveLength(1)
       harness.cursorDOM.navigate()
       harness.cursorDOM.setPageTitle("Next")
       await harness.debuggerEvents.emit({ tabId: 17 }, "Page.frameNavigated", { frame: { url: "https://example.test/next" } })
       await flush()
       expect(harness.cursorDOM.document.title).toBe("Next")
       expect(harness.cursorDOM.iconLinks()[0]?.getAttribute("href")).toStartWith("data:image/svg+xml,")
-      expect(harness.commands.filter((item) => item.method === "Page.createIsolatedWorld")).toHaveLength(2)
+      expect(harness.commands.filter((item) => item.method === "Page.createIsolatedWorld" && item.params.worldName === "ycoding-agent-marker")).toHaveLength(2)
     } finally {
       await stopBridge()
     }
@@ -3219,10 +3291,10 @@ describe("Chrome control marker", () => {
       const observation = await observe(socket, shared[0].tabID)
       await socket.receive(action("world-scroll-1", shared[0].tabID, observation, { type: "scroll", deltaY: 10 }))
       await socket.receive(action("world-scroll-2", shared[0].tabID, observation, { type: "scroll", deltaY: 10 }))
-      expect(harness.commands.filter((item) => item.method === "Page.createIsolatedWorld")).toHaveLength(1)
+      expect(harness.commands.filter((item) => item.method === "Page.createIsolatedWorld" && item.params.worldName === "ycoding-agent-marker")).toHaveLength(1)
       harness.page.staleContext = 1
       await refresh().callback()
-      expect(harness.commands.filter((item) => item.method === "Page.createIsolatedWorld")).toHaveLength(2)
+      expect(harness.commands.filter((item) => item.method === "Page.createIsolatedWorld" && item.params.worldName === "ycoding-agent-marker")).toHaveLength(2)
       expect(harness.cursorDOM.markers()).toHaveLength(1)
     } finally {
       await stopBridge()
@@ -3241,7 +3313,7 @@ describe("Chrome control marker", () => {
       expect(harness.cursorDOM.markers()).toHaveLength(1)
       expect(harness.cursorDOM.document.title).toBe("Inbox")
       expect(harness.cursorDOM.iconLinks()[0]?.getAttribute("href")).toStartWith("data:image/svg+xml,")
-      expect(harness.commands.filter((item) => item.method === "Page.createIsolatedWorld")).toHaveLength(1)
+      expect(harness.commands.filter((item) => item.method === "Page.createIsolatedWorld" && item.params.worldName === "ycoding-agent-marker")).toHaveLength(1)
 
       harness.cursorDOM.clock.advance(timing.expiry - 1)
       expect(harness.cursorDOM.markers()).toHaveLength(1)
@@ -3292,6 +3364,132 @@ describe("Chrome control marker", () => {
       await harness.debuggerDetach.emit({ tabId: 17 }, "target_closed")
       expect(await observe(socket, shared[0].tabID, "observe-after-release")).toMatchObject({ type: "observation" })
     } finally {
+      await stopBridge()
+    }
+  })
+
+  test("a rejected profile detach keeps that tab blocked until matching native confirmation", async () => {
+    const { socket, shared: [first, other] } = await connect("k", [tabAt(17, { active: true }), tabAt(18)])
+    try {
+      const observation = await observe(socket, first.tabID)
+      expect(observation).toMatchObject({ type: "observation" })
+      harness.page.beforeDetach = () => { throw new Error("Chrome refused to detach") }
+      const release = { type: "relinquish", tabID: first.tabID, generation: "bridge-1" }
+      await socket.receive({ ...release, callID: "release-rejected" })
+      expect(harness.attachedNow.has(17)).toBe(true)
+      expect(socket.outgoing.filter((item) => item.callID === "release-rejected")).toEqual([
+        expect.objectContaining({ ...release, type: "error", callID: "release-rejected", dispatched: false }),
+      ])
+      expect(harness.badges.at(-1)).toMatchObject({ tabId: 17, text: "ON" })
+
+      await socket.receive({ type: "observe", tabID: other.tabID, generation: "bridge-1", callID: "observe-unrelated",
+        controlSessionID: "ses_fixture", controlTabIDs: [first.tabID, other.tabID] })
+      const unrelated = socket.outgoing.find((item) => item.callID === "observe-unrelated")
+      expect(unrelated).toMatchObject({ type: "observation" })
+      const beforeGroup = harness.timeline.length
+      await socket.receive(action("group-uncertain-member", other.tabID, unrelated,
+        { type: "group_control", tabIDs: [other.tabID, first.tabID] }))
+      expect(socket.outgoing.at(-1)).toMatchObject({ type: "error", callID: "group-uncertain-member", dispatched: false })
+      expect(harness.timeline.slice(beforeGroup)).toEqual([])
+      await harness.nativeDetach({ tabId: 18 }, "target_closed")
+      const before = harness.timeline.length
+      expect(await observe(socket, first.tabID, "observe-uncertain")).toMatchObject({ type: "error", dispatched: false })
+      await socket.receive({ ...action("act-uncertain", first.tabID, observation, { type: "scroll", deltaY: 40 }),
+        controlSessionID: "ses_other", controlTabIDs: [first.tabID] })
+      expect(socket.outgoing.at(-1)).toMatchObject({ type: "error", callID: "act-uncertain", dispatched: false })
+      expect(harness.timeline.slice(before)).toEqual([])
+      expect(harness.attached.filter((source) => source.tabId === 17)).toHaveLength(1)
+
+      await harness.nativeDetach({ tabId: 17 }, "target_closed")
+      expect(socket.outgoing.filter((item) => item.callID === "release-rejected")).toHaveLength(1)
+      await socket.receive({ ...release, callID: "release-confirmed" })
+      expect(socket.outgoing.at(-1)).toEqual({ ...release, type: "relinquished", callID: "release-confirmed" })
+      expect(harness.timeline.slice(before).filter(([kind, id]) => kind === "detach" && id === 17)).toEqual([])
+      expect(harness.badges.at(-1)).toMatchObject({ tabId: 17, text: "" })
+      expect(await observe(socket, first.tabID, "observe-confirmed")).toMatchObject({ type: "observation" })
+    } finally {
+      harness.page.beforeDetach = undefined
+      await stopBridge()
+    }
+  })
+
+  test.each(["target_closed", "canceled_by_user"])("a native %s event during profile release confirms only the exact detach", async (reason) => {
+    const { socket, shared: [tab] } = await connect("k", [tabAt(17, { active: true })])
+    const started = Promise.withResolvers()
+    const detached = Promise.withResolvers()
+    let releasing
+    try {
+      expect(await observe(socket, tab.tabID)).toMatchObject({ type: "observation" })
+      harness.page.beforeDetach = () => {
+        started.resolve()
+        return detached.promise
+      }
+      releasing = socket.receive({ type: "relinquish", tabID: tab.tabID, generation: "bridge-1", callID: "release-in-flight" })
+      await started.promise
+      expect(socket.outgoing.some((item) => item.callID === "release-in-flight")).toBe(false)
+      expect(await observe(socket, tab.tabID, "observe-in-flight")).toMatchObject({ type: "error", dispatched: false })
+      await harness.nativeDetach({ tabId: 17 }, reason)
+      detached.reject(new Error("Chrome no longer has that debugger"))
+      await releasing
+      if (reason === "canceled_by_user") {
+        expect(socket.outgoing).toContainEqual({ type: "revoked", tabID: tab.tabID, reason: "detached", detachReason: reason })
+        expect(socket.outgoing.some((item) => item.type === "relinquished" && item.callID === "release-in-flight")).toBe(false)
+        await harness.tabUpdated.emit(17, { status: "complete" }, tabAt(17))
+        expect(socket.outgoing.filter((item) => item.type === "shared")).toHaveLength(1)
+      } else {
+        expect(socket.outgoing.at(-1)).toEqual({ type: "relinquished", tabID: tab.tabID, generation: "bridge-1", callID: "release-in-flight" })
+        expect(await observe(socket, tab.tabID, "observe-after-confirmation")).toMatchObject({ type: "observation" })
+      }
+    } finally {
+      detached.resolve()
+      await releasing
+      harness.page.beforeDetach = undefined
+      await stopBridge()
+    }
+  })
+
+  test("profile release waits for a pending native attach and detaches it without starting page work", async () => {
+    const { socket, shared: [tab] } = await connect("k", [tabAt(17, { active: true })])
+    const started = Promise.withResolvers()
+    const attaching = Promise.withResolvers()
+    let initial, releasing
+    try {
+      harness.page.beforeAttach = () => {
+        started.resolve()
+        return attaching.promise
+      }
+      initial = observe(socket, tab.tabID, "observe-pending-attach")
+      await started.promise
+      releasing = socket.receive({ type: "relinquish", tabID: tab.tabID, generation: "bridge-1", callID: "release-pending-attach" })
+      expect(await observe(socket, tab.tabID, "observe-during-release")).toMatchObject({ type: "error", dispatched: false })
+      expect(socket.outgoing.some((item) => item.callID === "release-pending-attach")).toBe(false)
+      attaching.resolve()
+      expect(await initial).toMatchObject({ type: "error", dispatched: false })
+      await releasing
+      expect(harness.attachedNow.has(17)).toBe(false)
+      expect(harness.commands).toEqual([])
+      expect(socket.outgoing).toContainEqual({ type: "relinquished", tabID: tab.tabID, generation: "bridge-1", callID: "release-pending-attach" })
+    } finally {
+      attaching.resolve()
+      await Promise.all([initial, releasing])
+      harness.page.beforeAttach = undefined
+      await stopBridge()
+    }
+  })
+
+  test("a late native detach frees failed setup without requiring release of an unclaimed tab", async () => {
+    const { socket, shared: [tab] } = await connect("k", [tabAt(17, { active: true })])
+    try {
+      harness.page.axFails = true
+      harness.page.beforeDetach = () => { throw new Error("Chrome refused to detach") }
+      expect(await observe(socket, tab.tabID, "failed-setup")).toMatchObject({ type: "error", dispatched: false })
+      expect(await observe(socket, tab.tabID, "uncertain-setup")).toMatchObject({ type: "error", dispatched: false })
+      expect(harness.attachedNow.has(17)).toBe(true)
+      await harness.nativeDetach({ tabId: 17 }, "target_closed")
+      harness.page.axFails = false
+      expect(await observe(socket, tab.tabID, "observe-after-setup-detached")).toMatchObject({ type: "observation" })
+    } finally {
+      harness.page.beforeDetach = undefined
       await stopBridge()
     }
   })
@@ -3570,6 +3768,277 @@ describe("Chrome control marker", () => {
   })
 })
 
+describe("Chrome bridge file choosers", () => {
+  const quad = [0, 0, 10, 0, 10, 10, 0, 10]
+  const childURL = "https://child.example.test/tempo"
+  const tinyFile = "/tmp/ycoding-synthetic-tiny.txt"
+  async function stopBridge() {
+    if (harness.FakeWebSocket.instance?.readyState === harness.FakeWebSocket.OPEN)
+      await harness.FakeWebSocket.instance.receive({ type: "control", action: "stop" })
+  }
+  async function connect(controls, { child = false } = {}) {
+    harness.reset()
+    harness.page.profileTabs = [{ id: 17, active: false, windowId: 1, url: "https://example.test/form", title: "Form" }]
+    harness.page.controls = controls
+    if (child) harness.page.child = { url: childURL }
+    await popup(harness.runtimeMessages, { type: "pair", serverURL: "http://127.0.0.1:4096", secret: "u".repeat(32) })
+    const socket = harness.FakeWebSocket.instance
+    const shared = socket.outgoing.find((message) => message.type === "shared")
+    const reply = (callID) => socket.outgoing.find((message) => message.callID === callID)
+    await socket.receive({ type: "observe", callID: "chooser-attach", tabID: shared.tabID, generation: "bridge-1" })
+    if (child)
+      await harness.debuggerEvents.emit({ tabId: 17 }, "Target.attachedToTarget", {
+        sessionId: "child-1",
+        targetInfo: { targetId: "child-target", type: "iframe", url: childURL },
+        waitingForDebugger: false,
+      })
+    const observe = async (callID, frameOrigins) => {
+      await socket.receive({ type: "observe", callID, tabID: shared.tabID, generation: "bridge-1", ...(frameOrigins ? { frameOrigins } : {}) })
+      return reply(callID)
+    }
+    const run = async (callID, observation, input, frameOrigins) => {
+      await socket.receive({ ...action(callID, shared.tabID, observation, input), ...(frameOrigins ? { frameOrigins } : {}) })
+      return reply(callID)
+    }
+    return { observe, run }
+  }
+  const refOf = (observation, name) => {
+    const element = observation.elements.find((item) => item.name === name)
+    if (!element) throw new Error(`No observed element named ${name}`)
+    return element.ref
+  }
+  const since = (start) => harness.commands.slice(start)
+  const intercepts = (start, tabId = 17) =>
+    since(start)
+      .filter((item) => item.method === "Page.setInterceptFileChooserDialog" && item.source.tabId === tabId)
+      .map((item) => ({ session: item.source.sessionId, ...item.params }))
+  const position = (start, predicate) => since(start).findIndex(predicate)
+  const pressed = (item) => item.method === "Input.dispatchMouseEvent" && item.params.type === "mousePressed"
+  const setFiles = (start) => since(start).filter((item) => item.method === "DOM.setFileInputFiles")
+  const openChooser = (params, source = { tabId: 17 }) => {
+    harness.page.clickEffect = () => void harness.debuggerEvents.emit(source, "Page.fileChooserOpened", params)
+  }
+
+  test("lists file inputs missing from the accessibility tree and sets their files without a click or chooser", async () => {
+    const dom = createFakeControls()
+    const resume = dom.label("resume-label", "Resume")
+    const hidden = dom.control({ tag: "input", attributes: { type: "file" }, labels: [resume] })
+    const unnamed = dom.control({ tag: "input", attributes: { type: "file" } })
+    const { observe, run } = await connect({
+      21: { role: "button", name: "Attach", nodeName: "BUTTON", quad },
+      22: { role: "button", name: "", element: hidden, axHidden: true },
+      23: { role: "button", name: "", element: unnamed, axHidden: true },
+    })
+    try {
+      const start = harness.commands.length
+      const observation = await observe("hidden-observe")
+      expect(observation.elements).toContainEqual(
+        expect.objectContaining({ role: "button", name: "Resume", description: "Hidden file input", locator: 'role=button[name="Resume"]' }),
+      )
+      expect(observation.elements).toContainEqual(expect.objectContaining({ role: "button", name: "File input", description: "Hidden file input" }))
+      expect(intercepts(start)).toEqual([])
+      const before = harness.commands.length
+      expect(await run("hidden-upload", observation, { type: "upload", ref: refOf(observation, "Resume"), paths: [tinyFile] })).toMatchObject({
+        type: "result",
+        status: "completed",
+      })
+      expect(setFiles(before)).toEqual([expect.objectContaining({ params: { backendNodeId: 22, files: [tinyFile] } })])
+      expect(since(before).some((item) => item.method === "Input.dispatchMouseEvent")).toBe(false)
+      expect(intercepts(before).filter((item) => item.enabled && !item.cancel)).toEqual([])
+      expect(intercepts(before).at(-1)).toEqual({ session: undefined, enabled: false })
+    } finally {
+      await stopBridge()
+    }
+  })
+
+  test("uploads through the chooser a profile trigger opens and returns chooser control to the user afterwards", async () => {
+    const { observe, run } = await connect({ 31: { role: "button", name: "Attach", nodeName: "BUTTON", quad } })
+    try {
+      const observation = await observe("trigger-observe")
+      openChooser({ frameId: "main-frame", mode: "selectSingle", backendNodeId: 77 })
+      const start = harness.commands.length
+      expect(await run("trigger-upload", observation, { type: "upload", ref: refOf(observation, "Attach"), paths: [tinyFile] })).toMatchObject({
+        type: "result",
+        status: "completed",
+      })
+      const click = position(start, pressed)
+      const cancelling = position(start, (item) => item.method === "Page.setInterceptFileChooserDialog" && item.params.cancel === true)
+      const accepting = position(start, (item) => item.method === "Page.setInterceptFileChooserDialog" && item.params.enabled && !item.params.cancel)
+      expect(cancelling).toBeGreaterThanOrEqual(0)
+      expect(accepting).toBeGreaterThan(cancelling)
+      expect(click).toBeGreaterThan(accepting)
+      expect(since(start).filter(pressed)).toHaveLength(1)
+      expect(setFiles(start)).toEqual([expect.objectContaining({ params: { backendNodeId: 77, files: [tinyFile] } })])
+      expect(intercepts(start).at(-1)).toEqual({ session: undefined, enabled: false })
+      expect(harness.page.profileTabs[0].active).toBe(false)
+
+      const after = harness.commands.length
+      await observe("trigger-after")
+      expect(intercepts(after)).toEqual([])
+    } finally {
+      await stopBridge()
+    }
+  })
+
+  test("refuses choosers without a file input, from another frame, of the wrong arity, or that never open, without setting files or retrying", async () => {
+    const { observe, run } = await connect({
+      41: { role: "button", name: "Attach", nodeName: "BUTTON", quad },
+      42: { role: "textbox", name: "Notes", nodeName: "INPUT", attributes: ["type", "text"], quad },
+    })
+    try {
+      for (const item of [
+        { callID: "picker-api", chooser: { frameId: "main-frame", mode: "selectSingle" }, paths: [tinyFile], message: /file input/ },
+        { callID: "picker-frame", chooser: { frameId: "other-frame", mode: "selectSingle", backendNodeId: 78 }, paths: [tinyFile], message: /different frame/ },
+        {
+          callID: "picker-session",
+          chooser: { frameId: "main-frame", mode: "selectSingle", backendNodeId: 79 },
+          source: { tabId: 17, sessionId: "child-9" },
+          paths: [tinyFile],
+          message: /different frame/,
+        },
+        { callID: "picker-single", chooser: { frameId: "main-frame", mode: "selectSingle", backendNodeId: 80 }, paths: [tinyFile, `${tinyFile}.2`], message: /one file/ },
+        { callID: "picker-silent", paths: [tinyFile], message: /did not open a file chooser/ },
+      ]) {
+        const observation = await observe(`${item.callID}-observe`)
+        if (item.chooser) openChooser(item.chooser, item.source)
+        else harness.page.clickEffect = undefined
+        const start = harness.commands.length
+        const result = await run(item.callID, observation, { type: "upload", ref: refOf(observation, "Attach"), paths: item.paths })
+        expect(result).toMatchObject({ type: "error", dispatched: true })
+        expect(result.message).toMatch(item.message)
+        expect(since(start).filter(pressed)).toHaveLength(1)
+        expect(setFiles(start)).toEqual([])
+        expect(intercepts(start).at(-1)).toEqual({ session: undefined, enabled: false })
+      }
+      harness.page.clickEffect = undefined
+      const observation = await observe("picker-text-observe")
+      const start = harness.commands.length
+      expect(await run("picker-text", observation, { type: "upload", ref: refOf(observation, "Notes"), paths: [tinyFile] })).toMatchObject({
+        type: "error",
+        dispatched: false,
+      })
+      expect(since(start).some((item) => item.method === "Input.dispatchMouseEvent" || item.method === "DOM.setFileInputFiles")).toBe(false)
+    } finally {
+      await stopBridge()
+    }
+  })
+
+  test("does not set files when a click replaces the target document before opening a chooser", async () => {
+    const { observe, run } = await connect({ 45: { role: "button", name: "Attach", nodeName: "BUTTON", quad } })
+    try {
+      const observation = await observe("replacement-observe")
+      const source = { tabId: 17 }
+      harness.page.clickEffect = () => {
+        void harness.debuggerEvents.emit(source, "Page.frameNavigated", { frame: { id: "main-frame", url: "https://example.test/replaced" } })
+        void harness.debuggerEvents.emit(source, "Page.fileChooserOpened", { frameId: "main-frame", mode: "selectSingle", backendNodeId: 85 })
+      }
+      const start = harness.commands.length
+      expect(await run("replacement-upload", observation, { type: "upload", ref: refOf(observation, "Attach"), paths: [tinyFile] })).toMatchObject({
+        type: "error",
+        dispatched: true,
+      })
+      expect(since(start).filter(pressed)).toHaveLength(1)
+      expect(setFiles(start)).toEqual([])
+    } finally {
+      await stopBridge()
+    }
+  })
+
+  test("releases the profile debugger when Chrome will not restore normal file choosers", async () => {
+    const { observe, run } = await connect({ 46: { role: "button", name: "Attach", nodeName: "BUTTON", quad } })
+    const send = harness.chrome.debugger.sendCommand
+    try {
+      const observation = await observe("restore-observe")
+      harness.chrome.debugger.sendCommand = async (source, method, params) => {
+        if (method === "Page.setInterceptFileChooserDialog" && !params.enabled) throw new Error("Chrome refused to disable interception")
+        return send(source, method, params)
+      }
+      expect(await run("restore-click", observation, { type: "click", ref: refOf(observation, "Attach") })).toMatchObject({
+        type: "error",
+        dispatched: true,
+      })
+      expect(harness.detached).toContainEqual({ tabId: 17 })
+    } finally {
+      harness.chrome.debugger.sendCommand = send
+      await stopBridge()
+    }
+  })
+
+  test("cancels page choosers opened by managed profile input in every frame and reports them without native dialogs", async () => {
+    const { observe, run } = await connect({ 51: { role: "button", name: "Choose", nodeName: "BUTTON", quad } }, { child: true })
+    try {
+      const frameOrigins = ["https://child.example.test"]
+      const observation = await observe("cancel-observe", frameOrigins)
+      openChooser({ frameId: "main-frame", mode: "selectSingle", backendNodeId: 81 })
+      const start = harness.commands.length
+      const result = await run("cancel-click", observation, { type: "click", ref: refOf(observation, "Choose") }, frameOrigins)
+      expect(result).toMatchObject({ type: "result", status: "completed" })
+      expect(result.message).toMatch(/upload/)
+      const click = position(start, pressed)
+      expect(intercepts(start).slice(0, 2)).toEqual(
+        expect.arrayContaining([
+          { session: undefined, enabled: true, cancel: true },
+          { session: "child-1", enabled: true, cancel: true },
+        ]),
+      )
+      expect(position(start, (item) => item.method === "Page.setInterceptFileChooserDialog" && item.source.sessionId === "child-1")).toBeLessThan(click)
+      expect(intercepts(start).slice(-2)).toEqual(
+        expect.arrayContaining([
+          { session: undefined, enabled: false },
+          { session: "child-1", enabled: false },
+        ]),
+      )
+      expect(setFiles(start)).toEqual([])
+
+      const send = harness.chrome.debugger.sendCommand
+      harness.chrome.debugger.sendCommand = async (source, method, params) => {
+        if (method === "Page.setInterceptFileChooserDialog" && source.sessionId === "child-1" && params.enabled)
+          throw new Error("synthetic interception failure")
+        return send(source, method, params)
+      }
+      try {
+        const next = await observe("cancel-observe-2", frameOrigins)
+        const before = harness.commands.length
+        expect(await run("cancel-unavailable", next, { type: "click", ref: refOf(next, "Choose") }, frameOrigins)).toMatchObject({
+          type: "error",
+          dispatched: false,
+        })
+        expect(since(before).some(pressed)).toBe(false)
+      } finally {
+        harness.chrome.debugger.sendCommand = send
+      }
+    } finally {
+      await stopBridge()
+    }
+  })
+
+  test("keeps owned tabs and their child frames intercepting choosers for the whole attachment", async () => {
+    harness.reset()
+    harness.page.profileTabs = [{ id: 17, active: true, windowId: 1, url: "https://example.test/form", title: "Form" }]
+    await popup(harness.runtimeMessages, { type: "pair", serverURL: "http://127.0.0.1:4096", secret: "w".repeat(32) })
+    const socket = harness.FakeWebSocket.instance
+    try {
+      await socket.receive({ type: "open", callID: "owned-chooser", tabID: "btab_owned_chooser", generation: "bridge-1", url: "https://example.test/owned" })
+      await waitFor(() => socket.outgoing.some((message) => message.callID === "owned-chooser"))
+      expect(socket.outgoing.find((message) => message.callID === "owned-chooser")).toMatchObject({ type: "opened" })
+      const navigate = position(0, (item) => item.method === "Page.navigate" && item.source.tabId === 24)
+      const intercept = position(0, (item) => item.method === "Page.setInterceptFileChooserDialog" && item.source.tabId === 24)
+      expect(intercept).toBeGreaterThanOrEqual(0)
+      expect(intercept).toBeLessThan(navigate)
+      expect(intercepts(0, 24)).toEqual([{ session: undefined, enabled: true, cancel: true }])
+      await harness.debuggerEvents.emit({ tabId: 24 }, "Target.attachedToTarget", {
+        sessionId: "owned-child",
+        targetInfo: { targetId: "owned-child-target", type: "iframe", url: "https://example.test/inner" },
+        waitingForDebugger: false,
+      })
+      await waitFor(() => intercepts(0, 24).length === 2)
+      expect(intercepts(0, 24)[1]).toEqual({ session: "owned-child", enabled: true, cancel: true })
+    } finally {
+      await stopBridge()
+    }
+  })
+})
+
 function createHarness() {
   const runtimeMessages = listeners()
   const runtimeStartup = listeners()
@@ -3612,6 +4081,9 @@ function createHarness() {
     ownedActive: false,
     profileTabs: undefined,
     historyUnavailable: 0,
+    beforeOwnedHistory: undefined,
+    beforeAttach: undefined,
+    beforeDetach: undefined,
     holdCreate: Promise.resolve(),
     href: undefined,
     typeRedirect: undefined,
@@ -3748,6 +4220,11 @@ function createHarness() {
     groupUpdated,
     badges,
     debuggerDetach,
+    attachedNow,
+    async nativeDetach(source, reason) {
+      attachedNow.delete(source.tabId)
+      await debuggerDetach.emit(source, reason)
+    },
     tabCreated,
     tabUpdated,
     tabRemoved,
@@ -3854,11 +4331,13 @@ function createHarness() {
         onDetach: debuggerDetach,
         onEvent: debuggerEvents,
         attach: async (source) => {
+          await page.beforeAttach?.(source)
           attachedNow.add(source.tabId)
           attached.push(source)
         },
         detach: async (source) => {
           timeline.push(["detach", source.tabId])
+          await page.beforeDetach?.(source)
           attachedNow.delete(source.tabId)
           detached.push(source)
         },
@@ -3870,6 +4349,11 @@ function createHarness() {
             throw new Error("Focus emulation unavailable")
           if (method === "Page.navigate" && source.tabId === 24) createdURL = params.url
           if (method === "Page.getNavigationHistory") {
+            if (source.tabId === 24 && page.beforeOwnedHistory) {
+              const beforeHistory = page.beforeOwnedHistory
+              page.beforeOwnedHistory = undefined
+              await beforeHistory()
+            }
             if (source.tabId === 24 && page.historyUnavailable-- > 0)
               throw new Error('{"code":-32000,"message":"Not attached to an active page"}')
             if (page.historyEntries) return { currentIndex: page.historyIndex, entries: page.historyEntries }
@@ -3960,7 +4444,7 @@ function createHarness() {
           if (page.controls && method === "Accessibility.getFullAXTree")
             return {
               nodes: Object.entries(page.controls)
-                .filter(([, item]) => item.session === source.sessionId && !item.detached)
+                .filter(([, item]) => item.session === source.sessionId && !item.detached && !item.axHidden)
                 .filter(([, item]) => item.frame === (params.frameId === "same-frame" ? "same-frame" : undefined))
                 .map(([id, item]) => axNode(Number(id), item)),
             }
@@ -3971,7 +4455,7 @@ function createHarness() {
               nodeIds: Object.entries(page.controls)
                 .filter(([, item]) => item.session === source.sessionId && item.element?.localName === "input")
                 .filter(([, item]) => item.frame === (params.nodeId === 5000 ? "same-frame" : undefined))
-                .filter(([, item]) => ["date", "time", "datetime-local", "month", "week", "color", "range"].includes(item.element.type))
+                .filter(([, item]) => params.selector.includes(`input[type="${item.element.type}" i]`))
                 .map(([id]) => 1000 + Number(id)),
             }
           if (control && method === "Accessibility.queryAXTree")
@@ -4075,6 +4559,9 @@ function createHarness() {
       page.active = true
       page.ownedActive = false
       page.historyUnavailable = 0
+      page.beforeOwnedHistory = undefined
+      page.beforeAttach = undefined
+      page.beforeDetach = undefined
       page.holdCreate = undefined
       page.href = undefined
       page.typeRedirect = undefined

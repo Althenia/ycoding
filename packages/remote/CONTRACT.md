@@ -636,6 +636,8 @@ grouping and Session-list filters are derived from backend metadata.
 | `coordination.get` | no | `coordination.get` | `GET /api/coordination/:groupID` | `groupID` |
 | `coordination.update` | no | `coordination.update` | `PATCH /api/coordination/:groupID` | `groupID`, `revision`, `name?`, `masterSessionID?`, `memberSessionIDs?`, `settings?` |
 | `coordination.delete` | no | `coordination.delete` | `DELETE /api/coordination/:groupID` | `groupID` |
+| `coordination.attach` | no | `coordination.attach` | `POST /api/coordination/:groupID/members` | `groupID`, `sessionID`, `ownerSessionID?` |
+| `coordination.detach` | no | `coordination.detach` | `DELETE /api/coordination/:groupID/members/:sessionID` | `groupID`, `sessionID` |
 | `session.status` | no | `session.active`, `session.outstanding`, pending Session permission/form/guardrail reads | Local active, outstanding-work, and pending-request GET routes | — |
 | `session.get` | yes | `session.get` | `GET /api/session/:sessionID` | — |
 | `session.delete` | yes | `session.remove` | `DELETE /api/session/:sessionID` | — |
@@ -690,11 +692,11 @@ grouping and Session-list filters are derived from backend metadata.
 | `session.autonomy.set` | yes | `session.autonomy.set` | `PUT /api/session/:sessionID/autonomy` | any of `permissions`, `guardrails`, `answers` (each `manual`, `yolo`, or `auto`) in one call, or `sleep` (boolean) alone; booleans and the former `yolo`/`autoPermission`/`autoGuardrail`/`autoAnswer` keys are invalid |
 | `session.goal.set` | yes | `session.autonomy.set` | `PUT /api/session/:sessionID/autonomy` | `goal` (non-empty string), `maxNoProgress?` |
 | `session.goal.stop` | yes | `session.autonomy.set` | `PUT /api/session/:sessionID/autonomy` | `goal: null` |
-| `session.create` | no | `session.create`, `project.current` | `POST /api/session`, `GET /api/project/current` | `id`, `workspace`, `agent?`, `model?`, `title?` |
+| `session.create` | no | `session.create`, `project.current` or `location.get` | `POST /api/session`, `GET /api/project/current` or `GET /api/location` | `id`, exactly one of `workspace` and `directory`, `agent?`, `model?`, `title?` |
 
 `dots.get`, `dots.set`, `dots.attach`, `dots.detach` and `dots.remove` return `{ data: { access: { enabled, revision }, configuration: { ready, profile?, message? }, connection: { state, hostname?, message? }, computer?: { state, name?, target?, message?, readiness?, usableForTasks?, dotEnvironment? } } }`. Connection state is one of `unavailable`, `off`, `connecting`, `connected`, or `error`; computer state is one of `attached`, `detached`, `unavailable`, or `removed` (only `dots.remove` returns `removed`), with an optional message of at most 500 characters. `dots.attach` attaches this computer's Dots executor to the account's Dot, leaving the user's other computers attached unless the request sets the explicit `replaceOthers: true` replacing grant, and is a mutation: an unconfirmed outcome is reported as unknown and is never replayed. `dots.detach` posts one disconnect request for this computer; `dots.remove` deletes this computer from the ChatGPT account, marks the local enrollment removed and turns Dots access off; both are mutations that are never replayed. `readiness` is `connected`, `offline` or `unknown`, `usableForTasks` is a boolean, and `dotEnvironment` is `{ status, capabilities: [{ type, status }] }` with identifier strings (lowercase letters, digits, `_` and `-`, at most 64 characters) and at most 16 capabilities; each is omitted when unknown. Optional profile and hostname values are nonempty strings of at most 256 characters; messages are nonempty strings of at most 500 characters. Display strings exclude C0 and C1 control characters. Persisted access defaults off and applies to every existing and future Session on the authenticated backend; configuration readiness and connection state are separate observations. All five operations reject Session IDs and Location fields. `dots.set` uses the displayed exact revision; stale revisions fail without retry. The browser relay exposes no other Dots operation or private Channel. Native admission and typed decisions require an explicit pinned OpenAI OAuth profile and the private server-process Host; they have no HTTP fallback. Exact candidate, source, revision, access, ownership, archive, deny, ceiling, and connection-lifetime checks remain native-owned. An indeterminate write is reported as `outcome_unknown` and is never replayed automatically.
 
-Coordination operations address the connected backend, never a frame `sessionID`, a directory, a workspace, or a caller-provided actor. Reads are `settings`, `list` and `get`; mutations are `create`, `update` and `delete`. The connector verifies supplied Master and member Session IDs against the backend inventory before creating or updating a Project. Locations and membership eligibility remain backend-owned. Each Project has one Master and up to 64 members. Updates require the expected non-negative `revision`; omitted fields are preserved, while `memberSessionIDs` and `settings` replace their whole values. Settings contain `concurrency` (positive integer or null) and optional `delegatedDecisions` narrowing. Names contain 1–120 characters and Project IDs use `cgrp_`. Successful reads, creates and updates return `{ data }`; deletion returns `{}` after the local 204 response. Owner authorization, native permission ceilings and uncertain-outcome handling are unchanged. Plain transport DTOs are `RemoteCoordinationSettings`, `RemoteCoordinationGroupSettings`, `RemoteCoordinationDelegatedDecisions`, `RemoteCoordinationMemberState`, `RemoteCoordinationPendingRequest`, `RemoteCoordinationParticipant`, `RemoteCoordinationGroup` and `RemoteCoordinationGroupSummary`. Participants carry backend-resolved Locations, live state, last activity, pending requests and optional `drivenBy`; Projects carry `active` and optional `pausedReason`.
+Coordination operations address the connected backend, never a frame `sessionID`, a directory, a workspace, or a caller-provided actor. Reads are `settings`, `list` and `get`; mutations are `create`, `update`, `delete`, `attach` and `detach`. The connector verifies supplied Master and member Session IDs against the backend inventory before creating or updating a Project. Locations and membership eligibility remain backend-owned. `attach` adds one existing root Session, at its own recorded directory, to the Project; it acts as the Project's Master, defaults the owner to the Master, and returns `{ data: { groupID, sessionID, location, ownerSessionID, reconciled } }`, where `reconciled: true` reports an existing identical membership. The connector verifies `sessionID` and `ownerSessionID` against the backend inventory; child, archived, standalone and other-Project Sessions are refused by the backend. `detach` removes only the membership, leaving the Session, its history and its work intact; the backend refuses it while the Session has active work or pending requests, and it returns `{ data: { sessionID, removed: true } }`. Neither operation accepts a caller-provided actor, Location, workspace or directory; an unconfirmed outcome is `outcome_unknown` and is never replayed. Each Project has one Master and up to 64 members. Updates require the expected non-negative `revision`; omitted fields are preserved, while `memberSessionIDs` and `settings` replace their whole values. Settings contain `concurrency` (positive integer or null) and optional `delegatedDecisions` narrowing. Names contain 1–120 characters and Project IDs use `cgrp_`. Successful reads, creates and updates return `{ data }`; deletion returns `{}` after the local 204 response. Owner authorization, native permission ceilings and uncertain-outcome handling are unchanged. Plain transport DTOs are `RemoteCoordinationSettings`, `RemoteCoordinationGroupSettings`, `RemoteCoordinationDelegatedDecisions`, `RemoteCoordinationMemberState`, `RemoteCoordinationPendingRequest`, `RemoteCoordinationParticipant`, `RemoteCoordinationGroup` and `RemoteCoordinationGroupSummary`. Participants carry backend-resolved Locations, live state, last activity, pending requests and optional `drivenBy`; Projects carry `active` and optional `pausedReason`.
 
 `session.delete` requires the frame's `sessionID`, accepts no input fields, and resolves the Location from the backend inventory before calling `session.remove`. Success returns `{}`. Deleting a member Session removes its membership; deleting a Master Session deletes its Project. A Project deletion alone preserves all Sessions and their histories. Unconfirmed mutations return `outcome_unknown` and are not automatically replayed.
 
@@ -816,14 +818,32 @@ agent switches, autonomy changes, and goal changes with `subagent_read_only`.
 BTW child Sessions remain promptable. Reads, interruption, permission/form/
 guardrail replies, and the owner's root Session are unaffected.
 
-`session.create` accepts `{ id, workspace, agent?, model?, title? }`. `id` is a client-generated
-Session ID; `workspace` must match an ID in a freshly rederived backend inventory.
-Before creation, the backend checks that the directory exists and that
-`project.current` reports the inventory's project ID. A mismatch or unavailable
-workspace is rejected with `invalid_message` and refresh/reopen guidance. The
-Location is derived only from the matched backend inventory; no browser path,
-parent, URL, method, or header is accepted. `agent` is an explicit choice;
-omitting it uses the runtime configured default. `model` is a validated
+`session.create` accepts a client-generated `id`, exactly one of `workspace` and
+`directory`, and optional `agent`, `model`, and `title`. `workspace` must match a
+current inventory ID. The agent verifies the selected directory exists and that
+`project.current` reports the inventory's project ID; a mismatch or unavailable
+workspace returns `invalid_message` with refresh/reopen guidance. The inventory
+includes non-Git directories recorded by a Session or ProjectDirectory, but not
+the global Project row's worktree.
+
+`directory` is a portable placement: `@ycoding-ai/remote` exports
+`isSessionDirectoryPath(value)` as the one check the relay, the agent and web
+clients share. It accepts a string of at most 4096 characters without NUL that is
+`~`, `~/…`, `~\…`, a path starting with `/`, a drive-absolute path (`C:\…` or
+`C:/…`), or a UNC path with exactly two leading backslashes and a nonblank server
+and share. It rejects bare and dot-relative paths, `C:`, `C:foo`, incomplete UNC
+paths, and the device namespaces `\\?\` and `\\.\`. Relays, the wire and clients
+never normalize or rewrite the string. The path then runs on the connected
+machine: the agent keeps that host's absolute-path rules, so a drive or UNC path is
+refused on macOS and Linux, and expands `~\…` to the home directory only on
+Windows (a macOS or Linux host never creates a literal `~\…` folder). The agent
+expands and normalizes the path, rejects files and paths inside temporary
+or standalone Session storage (including symlink destinations), and creates a
+missing directory. It records the folder through `location.get` and creates the
+bound root Session at the verified directory. A folder created before a failed
+Session operation is not removed. The request accepts no parent, URL, method,
+or header. `agent` is an explicit choice; omitting it uses the runtime configured
+default. `model` is a validated
 `{ providerID, id, variant? }` reference; omitting it uses the runtime default.
 `title` is a string equal to its own trim, nonblank, at most 120 Unicode code points,
 and free of U+0000–U+001F, U+007F–U+009F, U+202A–U+202E, and U+2066–U+2069; any

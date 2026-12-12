@@ -21,6 +21,8 @@ export type TelemetryRequestSample = {
     | "coordination.get"
     | "coordination.update"
     | "coordination.delete"
+    | "coordination.attach"
+    | "coordination.detach"
     | "workspace.list"
     | "session.list"
     | "session.active"
@@ -2020,7 +2022,7 @@ export type SessionAutonomyEffective = {
   guardrails: SessionAutonomyDecisionMode
   answers: SessionAutonomyDecisionMode
   inherited: { permissions?: string | null; guardrails?: string | null; answers?: string | null }
-  asleep: boolean
+  deferred: boolean
   guardrailsEnabled: boolean
 }
 
@@ -2049,7 +2051,7 @@ export type SessionReviewWithdrawn = {
   type: "session.review.withdrawn"
   durable: { aggregateID: string; seq: number; version: 1 }
   location?: LocationRef
-  data: { sessionID: string; itemID: SessionReviewID; reason: "reverted" | "task_closed" }
+  data: { sessionID: string; itemID: SessionReviewID; reason: "reverted" | "task_closed" | "autonomy" }
 }
 
 export type SessionReviewConsumed = {
@@ -2227,6 +2229,7 @@ export type SessionReviewReason =
   | "conflicting_grades"
   | "error"
   | "sleep_entry"
+  | "defer_entry"
   | "restart"
 
 export type GuardrailGrade = { choice: GuardrailDecisionChoice; confidence: number; evidence: string }
@@ -2602,6 +2605,14 @@ export type FormFieldAssessment = {
   confidence?: number
 }
 
+export type CoordinationAttachResult = {
+  groupID: CoordinationGroupID
+  sessionID: string
+  location: LocationRef
+  ownerSessionID: string
+  reconciled: boolean
+}
+
 export type CoordinationEventDeleted = {
   id: string
   created: number
@@ -2862,7 +2873,7 @@ export type KeepAwakeStatus = {
   manual?: boolean
   lid?: "off" | "on" | "held" | "unsupported" | "error"
   system?: "off" | "on" | "held" | "setup" | "unsupported" | "error"
-  sleepHold?: boolean
+  deferHold?: boolean
   message?: string
 }
 
@@ -3257,7 +3268,7 @@ export type SessionAutonomyView = {
   guardrails: SessionAutonomyDecisionMode
   answers: SessionAutonomyDecisionMode
   goal?: SessionAutonomyGoal | null
-  sleep?: {} | null
+  defer?: {} | null
   effective: SessionAutonomyEffective
 }
 
@@ -4921,7 +4932,7 @@ export type SessionLogItem =
       type: "session.review.withdrawn"
       durable: { aggregateID: string; seq: number; version: 1 }
       location?: LocationRef
-      data: { sessionID: string; itemID: SessionReviewID; reason: "reverted" | "task_closed" }
+      data: { sessionID: string; itemID: SessionReviewID; reason: "reverted" | "task_closed" | "autonomy" }
     }
   | {
       id: string
@@ -6157,6 +6168,8 @@ export type ServerTelemetryAppendInput = {
             | "coordination.get"
             | "coordination.update"
             | "coordination.delete"
+            | "coordination.attach"
+            | "coordination.detach"
             | "workspace.list"
             | "session.list"
             | "session.active"
@@ -6310,6 +6323,7 @@ export type SessionListInput = {
     readonly search?: string | undefined
     readonly parentID?: string | null | undefined
     readonly background?: "include" | "exclude" | undefined
+    readonly pinned?: boolean | undefined
     readonly directory?: string | undefined
     readonly project?: string | undefined
     readonly subpath?: string | undefined
@@ -6322,6 +6336,7 @@ export type SessionListInput = {
     readonly search?: string | undefined
     readonly parentID?: string | null | undefined
     readonly background?: "include" | "exclude" | undefined
+    readonly pinned?: boolean | undefined
     readonly directory?: string | undefined
     readonly project?: string | undefined
     readonly subpath?: string | undefined
@@ -6334,6 +6349,7 @@ export type SessionListInput = {
     readonly search?: string | undefined
     readonly parentID?: string | null | undefined
     readonly background?: "include" | "exclude" | undefined
+    readonly pinned?: boolean | undefined
     readonly directory?: string | undefined
     readonly project?: string | undefined
     readonly subpath?: string | undefined
@@ -6346,6 +6362,7 @@ export type SessionListInput = {
     readonly search?: string | undefined
     readonly parentID?: string | null | undefined
     readonly background?: "include" | "exclude" | undefined
+    readonly pinned?: boolean | undefined
     readonly directory?: string | undefined
     readonly project?: string | undefined
     readonly subpath?: string | undefined
@@ -6358,6 +6375,7 @@ export type SessionListInput = {
     readonly search?: string | undefined
     readonly parentID?: string | null | undefined
     readonly background?: "include" | "exclude" | undefined
+    readonly pinned?: boolean | undefined
     readonly directory?: string | undefined
     readonly project?: string | undefined
     readonly subpath?: string | undefined
@@ -6370,11 +6388,25 @@ export type SessionListInput = {
     readonly search?: string | undefined
     readonly parentID?: string | null | undefined
     readonly background?: "include" | "exclude" | undefined
+    readonly pinned?: boolean | undefined
     readonly directory?: string | undefined
     readonly project?: string | undefined
     readonly subpath?: string | undefined
     readonly cursor?: string | undefined
   }["background"]
+  readonly pinned?: {
+    readonly workspace?: string | undefined
+    readonly limit?: number | undefined
+    readonly order?: "asc" | "desc" | undefined
+    readonly search?: string | undefined
+    readonly parentID?: string | null | undefined
+    readonly background?: "include" | "exclude" | undefined
+    readonly pinned?: boolean | undefined
+    readonly directory?: string | undefined
+    readonly project?: string | undefined
+    readonly subpath?: string | undefined
+    readonly cursor?: string | undefined
+  }["pinned"]
   readonly directory?: {
     readonly workspace?: string | undefined
     readonly limit?: number | undefined
@@ -6382,6 +6414,7 @@ export type SessionListInput = {
     readonly search?: string | undefined
     readonly parentID?: string | null | undefined
     readonly background?: "include" | "exclude" | undefined
+    readonly pinned?: boolean | undefined
     readonly directory?: string | undefined
     readonly project?: string | undefined
     readonly subpath?: string | undefined
@@ -6394,6 +6427,7 @@ export type SessionListInput = {
     readonly search?: string | undefined
     readonly parentID?: string | null | undefined
     readonly background?: "include" | "exclude" | undefined
+    readonly pinned?: boolean | undefined
     readonly directory?: string | undefined
     readonly project?: string | undefined
     readonly subpath?: string | undefined
@@ -6406,6 +6440,7 @@ export type SessionListInput = {
     readonly search?: string | undefined
     readonly parentID?: string | null | undefined
     readonly background?: "include" | "exclude" | undefined
+    readonly pinned?: boolean | undefined
     readonly directory?: string | undefined
     readonly project?: string | undefined
     readonly subpath?: string | undefined
@@ -6418,6 +6453,7 @@ export type SessionListInput = {
     readonly search?: string | undefined
     readonly parentID?: string | null | undefined
     readonly background?: "include" | "exclude" | undefined
+    readonly pinned?: boolean | undefined
     readonly directory?: string | undefined
     readonly project?: string | undefined
     readonly subpath?: string | undefined
@@ -6539,6 +6575,7 @@ export type SessionOutstandingOutput = {
   running: Array<string>
   failed: Array<string>
   lost: Array<string>
+  waiting?: Array<string> | undefined
 }
 
 export type SessionCompletionsInput = {
@@ -6583,10 +6620,11 @@ export type SessionAutonomySetInput = {
         readonly autoPermission?: never | null
         readonly autoGuardrail?: never | null
         readonly autoAnswer?: never | null
+        readonly sleep?: never | null
         readonly permissions?: never | null
         readonly guardrails?: never | null
         readonly answers?: never | null
-        readonly sleep?: never | null
+        readonly defer?: never | null
         readonly goal: string | true | null
         readonly maxNoProgress?: number | null
       }
@@ -6595,10 +6633,11 @@ export type SessionAutonomySetInput = {
         readonly autoPermission?: never | null
         readonly autoGuardrail?: never | null
         readonly autoAnswer?: never | null
+        readonly sleep?: never | null
         readonly permissions: "manual" | "yolo" | "auto"
         readonly guardrails?: ("manual" | "yolo" | "auto") | null
         readonly answers?: ("manual" | "yolo" | "auto") | null
-        readonly sleep?: never | null
+        readonly defer?: never | null
         readonly goal?: never | null
         readonly maxNoProgress?: never | null
       }
@@ -6607,10 +6646,11 @@ export type SessionAutonomySetInput = {
         readonly autoPermission?: never | null
         readonly autoGuardrail?: never | null
         readonly autoAnswer?: never | null
+        readonly sleep?: never | null
         readonly permissions?: never | null
         readonly guardrails?: never | null
         readonly answers?: never | null
-        readonly sleep: boolean
+        readonly defer: boolean
         readonly goal?: never | null
         readonly maxNoProgress?: never | null
       }
@@ -6619,10 +6659,11 @@ export type SessionAutonomySetInput = {
         readonly autoPermission?: never | null
         readonly autoGuardrail?: never | null
         readonly autoAnswer?: never | null
+        readonly sleep?: never | null
         readonly permissions?: ("manual" | "yolo" | "auto") | null
         readonly guardrails: "manual" | "yolo" | "auto"
         readonly answers?: ("manual" | "yolo" | "auto") | null
-        readonly sleep?: never | null
+        readonly defer?: never | null
         readonly goal?: never | null
         readonly maxNoProgress?: never | null
       }
@@ -6631,10 +6672,11 @@ export type SessionAutonomySetInput = {
         readonly autoPermission?: never | null
         readonly autoGuardrail?: never | null
         readonly autoAnswer?: never | null
+        readonly sleep?: never | null
         readonly permissions?: ("manual" | "yolo" | "auto") | null
         readonly guardrails?: ("manual" | "yolo" | "auto") | null
         readonly answers: "manual" | "yolo" | "auto"
-        readonly sleep?: never | null
+        readonly defer?: never | null
         readonly goal?: never | null
         readonly maxNoProgress?: never | null
       }
@@ -13179,6 +13221,21 @@ export type CoordinationUpdateOutput = { data: CoordinationInfo }["data"]
 export type CoordinationDeleteInput = { readonly groupID: { readonly groupID: string }["groupID"] }
 
 export type CoordinationDeleteOutput = void
+
+export type CoordinationAttachInput = {
+  readonly groupID: { readonly groupID: string }["groupID"]
+  readonly sessionID: { readonly sessionID: string; readonly ownerSessionID?: string }["sessionID"]
+  readonly ownerSessionID?: { readonly sessionID: string; readonly ownerSessionID?: string }["ownerSessionID"]
+}
+
+export type CoordinationAttachOutput = { data: CoordinationAttachResult }["data"]
+
+export type CoordinationDetachInput = {
+  readonly groupID: { readonly groupID: string; readonly sessionID: string }["groupID"]
+  readonly sessionID: { readonly groupID: string; readonly sessionID: string }["sessionID"]
+}
+
+export type CoordinationDetachOutput = { data: { sessionID: string; removed: true } }["data"]
 
 export type DotsGetOutput = { data: DotsNativeStatus }["data"]
 

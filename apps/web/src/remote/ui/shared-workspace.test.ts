@@ -56,7 +56,7 @@ test("destination surfaces render supplied data, states and actions", () => {
   const settings = renderToString(() => createComponent(SharedSettingsSurface, { animations: true, keepAwakeChecked: false, keepAwakeDetail: "Off", telemetryConsent: "undecided", telemetryNote: "Not decided", onToggleAnimations: () => {}, onToggleKeepAwake: () => {}, onDecideTelemetry: () => {}, onToggleNotifications: () => {}, onToggleSavedPermissions: () => {}, onToggleCloseApp: () => {} }))
   for (const text of ["Appearance", "Keep awake", "Latency diagnostics", "Notifications", "Permissions", "Close app"]) expect(settings).toContain(text)
   const tabs = renderToString(() => createComponent(SharedCompanionTabs, { active: "activity", onSelect: () => {}, onCloseTab: () => {} }))
-  for (const text of ['class="rl-pane-tabs"', 'class="rl-pane-tab" data-active="true"', 'class="rl-pane-tab-close"']) expect(tabs).toContain(text)
+  for (const text of ['class="rl-pane-tabs"', 'data-tab="activity" data-active="true"', 'class="rl-pane-tab-close"']) expect(tabs).toContain(text)
 })
 
 test("destination states distinguish empty, preparing, disabled and settled controls", async () => {
@@ -220,7 +220,7 @@ test("shared conversation and composer compositions render their semantic contai
   expect(header).toContain('class="workspace__topbar"')
   expect(header).toContain("<h1")
   expect(header).toContain('class="conversation-header__actions"')
-  const user = renderToString(() => createComponent(SharedMessageTurn, { kind: "user", text: "Hello", receipt: "Sent" }))
+  const user = renderToString(() => createComponent(SharedMessageTurn, { kind: "user", markdownText: "Hello", receipt: "Sent" }))
   expect(user).toContain('class="transcript-message transcript-message--user"')
   expect(user).toContain('class="transcript-message__bubble"')
   expect(user).toContain('class="transcript-message__receipt"')
@@ -358,13 +358,13 @@ test("expanded disclosures render Markdown cards and every disclosure control us
   expect(page).toMatch(/data-action-id="page-back"[^>]*><svg class="rl-ico rl-ico--back"[\s\S]*?<path d="M19 12H5"/)
 })
 
-test("user turns render supplied Markdown and keep plain text turns unchanged", () => {
+test("user turns render Markdown and do not add empty text to attachment-only bubbles", () => {
   const markdown = renderToString(() => createComponent(SharedMessageTurn, { kind: "user", markdownText: "Use **bold** and `code`" }))
-  expect(markdown).toMatch(/<div class="transcript-message__bubble"><div class="transcript-md"><p>Use <strong>bold<\/strong> and <code>code<\/code>/)
+  expect(markdown).toMatch(/<div class="transcript-message__bubble"><div class="transcript-message__bubble-text"><div class="transcript-md"><p>Use <strong>bold<\/strong> and <code>code<\/code>/)
   expect(markdown).not.toContain('<p class="transcript-message__bubble">')
-  const plain = renderToString(() => createComponent(SharedMessageTurn, { kind: "user", text: "**Hello**" }))
-  expect(plain).toContain('<p class="transcript-message__bubble">**Hello**</p>')
-  expect(plain).not.toContain("transcript-md")
+  const attachment = renderToString(() => createComponent(SharedMessageTurn, { kind: "user", bubbleAttachments: "Attached diagram" }))
+  expect(attachment).toContain('<div class="transcript-message__bubble">Attached diagram</div>')
+  expect(attachment).not.toContain("transcript-md")
 })
 
 test("settings offer an icon-led theme choice and expanded sections render as cards", () => {
@@ -517,6 +517,15 @@ test("an existing-Session project submits the chosen Master Session and members 
   expect(created).toEqual([{ name: "Release", masterSessionID: "s1", memberSessionIDs: ["s3"] }])
 })
 
+test("a typed absolute or home folder is trimmed and submitted unchanged without browsing", () => {
+  const created: SharedProjectDirectoryInput[] = []
+  const form = createSharedProjectForm({ name: "Release", onCreateProjectInDirectory: (input: SharedProjectDirectoryInput) => created.push(input), onBrowseFolder: () => {} })
+  form.setSource("directory")
+  for (const typed of ["  ~/work/new  ", "~", "/work/app"]) { form.setDirectory(typed); form.submit() }
+  expect(created.map((input) => input.directory)).toEqual(["~/work/new", "~", "/work/app"])
+  expect(form.error()).toBeUndefined()
+})
+
 test("a new-folder project browses for a folder and submits the directory, title and members", () => {
   const created: SharedProjectDirectoryInput[] = []
   const browsed: string[] = []
@@ -531,7 +540,7 @@ test("a new-folder project browses for a folder and submits the directory, title
   expect(form.directory()).toBe("/work/new-folder")
   const html = renderToString(() => createComponent(SharedProjectsSurface, { ...projectBase, ...options, directories: [{ directory: "/work/app", name: "app" }], form }))
   expect(html).toMatch(/aria-checked="true"[^>]*>[\s\S]*?<span>New Session in folder<\/span>/)
-  expect(html).toMatch(/<input[^>]*aria-label="Project folder path"[^>]*placeholder="\/path\/to\/folder"[^>]*value="\/work\/new-folder"/)
+  expect(html).toMatch(/<input[^>]*aria-label="Project folder path"[^>]*placeholder="\/path\/to\/folder or ~\/folder"[^>]*value="\/work\/new-folder"/)
   expect(html).toMatch(/<svg[^>]*><path d="M3 5\.5h6l2 2h10v11H3z"><\/path><path d="M12 10\.5v5"[\s\S]*?<\/svg> Browse \/ New folder…<\/button>/)
   expect(html).toContain('placeholder="Defaults to project name"')
   expect(html).toContain(">app</button>")
@@ -693,7 +702,7 @@ test("the context panel ends in full-width usage and retained-message rows and k
 test("collapsed transcript disclosures and edited files stay one quiet row until expanded", async () => {
   const files = [{ path: "a.ts", patch: "", additions: 40, deletions: 10 }, { path: "b.ts", patch: "", additions: 8, deletions: 9 }]
   const closed = renderToString(() => createComponent(SharedEditedFilesCard, { files }))
-  expect(closed).toMatch(/<button type="button" class="rl-edited-disclosure" aria-expanded="false"><svg[^>]*width="14"[\s\S]*?<\/svg><span class="rl-edited-title">2 files changed<\/span><span class="rl-diff-total"><span class="ws-add">\+48<\/span><span class="ws-del">−19<\/span><\/span>/)
+  expect(closed).toMatch(/<button type="button" class="rl-edited-disclosure" aria-expanded="false"><svg[^>]*width="16"[\s\S]*?<\/svg><span class="rl-edited-title">2 files changed<\/span><span class="rl-diff-total"><span class="ws-add">\+48<\/span><span class="ws-del">−19<\/span><\/span>/)
   for (const text of ["data-panel", "data-open", "rl-edited-files"]) expect(closed).not.toContain(text)
   expect(renderToString(() => createComponent(SharedEditedFilesCard, { files, title: "Edited files" }))).toContain('<span class="rl-edited-title">Edited files</span>')
   const opened = renderToString(() => createComponent(SharedEditedFilesCard, { files, defaultOpen: true }))
@@ -708,7 +717,7 @@ test("collapsed transcript disclosures and edited files stay one quiet row until
     "#companion-context .rl-context-panel .companion__context-bar { display:flex; gap:1px; block-size:8px;",
     "grid-template-columns:minmax(0, 1fr) auto auto",
     ".rl-context-panel .rl-context-footer-row { display:flex; align-items:center; gap:var(--yc-space-2); inline-size:100%; min-block-size:44px;",
-    ".relay-settings.st-stack.st-ledger-settings { display:grid; gap:var(--yc-space-8); inline-size:100%; max-inline-size:760px;",
+    ".relay-settings.st-stack.st-ledger-settings { display:grid; gap:var(--yc-space-8); inline-size:100%; min-inline-size:0;",
     ".relay-settings.st-stack.st-ledger-settings .st-section { display:grid; gap:var(--yc-space-3); min-inline-size:0; padding:0; border:0; border-radius:0; background:transparent;",
   ]) expect(css).toContain(text)
   for (const disclosure of [".transcript-tools__button.rl-chip {", ".transcript-reasoning.rl-reason-disclosure > summary {", ".rl-edited-card .rl-edited-summary .rl-edited-disclosure {"]) {

@@ -46,6 +46,8 @@ Routine observations retain the existing bounded accessibility projection: at mo
 
 ## Popups
 
+An in-page popup is part of its approved frame, not a new browser target. Observation exposes accessible options in open lists and menus, and may include safe pointer-operated rows without explicit roles inside open popup containers. Inferred rows expose a `clickable` role, a visible name, and a ref and locator; they do not expose DOM selectors or editable content. A covered target does not receive a click. The executor expands accessibility nodes past the initial depth within a fixed budget and reports `truncated: true` when it cannot complete the traversal within that budget. `select` reports only confirmed selected state or a matching control value, not a popup dismissal. Unmodified Enter and Space use the browser's native activation and input paths after focus verification. An `Account Code` label alone does not make a field sensitive; password, OTP, payment and secret fields remain protected.
+
 Unexpected page targets are never automatically adopted. The implementation candidate established by the local experiment is:
 
 1. Pause the new target and verify context ownership.
@@ -60,6 +62,7 @@ Failure of popup containment stops further dispatch and tears down the owning is
 
 - A rejection proven to occur before dispatch is not an uncertain mutation.
 - An action is completed only with a verified terminal result. Timeout, disconnect, cancellation, or crash after dispatch without a known result settles as uncertain; it is never replayed automatically.
+- A stale execution-context error discards the cached control world and propagates the original failure without repeating the page function. A fill or select already in its apply step is a postdispatch failure. The Session service pauses the instance and closes its runtime after an uncertain mutation; recovery requires explicit fresh startup. A surviving executor can rebuild a world on a later explicit call; observation and world reconstruction never replay the failed mutation.
 - Disposal of the context does not prove that a website mutation did not already occur.
 - Each admitted action has exactly one terminal settlement. Late responses cannot overwrite it.
 - Exact retries reconcile without a second dispatch. Conflicting call-ID reuse fails. Bounded settlement retention must not reopen an older call for execution.
@@ -122,6 +125,7 @@ Production-path tests now cover:
 
 - `packages/core/test/browser`: unit tests for Session/instance/mode fences, startup/stop races, unavailable-executor rejection before launch, exactly-once settlement, cancellation, late results, retention, controller loss, and Location disposal. Popup-failure settlement and teardown are injected at the service boundary, not by forcing a Chrome containment command to fail.
 - `packages/core/test-integration/browser/isolated-executor.test.ts`: real Chrome fixtures cover all six download triggers with separate positive controls and empty denied-download directories, repeated/concurrent popup containment, restricted effects, browser/target crashes, oversized capture rejection, and bounded shutdown of a deliberately suspended owned browser.
+- `packages/core/test-integration/browser/isolated-control-recovery.test.ts`: private headless Chrome fixtures inject a lost-context response after a date fill or native select has applied, verify one change and a postdispatch failure, and recover through fresh observation and an explicit later action. `YCODING_TEST_ISOLATED_BROWSER_CHROME` selects Chrome for Testing only under `NODE_ENV=test`; its version banner must satisfy the same minimum major as installed Chrome.
 - `packages/core/test-integration/tool-browser-integration.test.ts`: real semantic actions through canonical tool settlement, with synthetic query, fragment, input-value, and hidden-DOM markers excluded from textual results. Image payloads are not covered by that text-secrecy assertion.
 - `packages/server/test-integration/isolated-browser.test.ts`: authenticated lifecycle, privacy markers, Session-derived Location, eviction, cross-Location references, and durable Session restart without browser recreation or stale dispatch.
 - `packages/tui/test-integration/isolated-browser-integration.test.tsx`: rendered explicit Start and Stop through the generated client, real Server, and installed isolated Chrome. Component tests separately cover lifecycle/error controls, stale responses, safe rendering, and narrow terminals.

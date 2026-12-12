@@ -7,10 +7,9 @@ export type MentionPart =
   | { readonly kind: "agent"; readonly name: string; readonly mention: { readonly start: number; readonly end: number; readonly text: string } }
   | { readonly kind: "skill"; readonly id: string; readonly mention: { readonly start: number; readonly end: number; readonly text: string } }
 export type ComposerOption = { readonly label: string; readonly description?: string; readonly kind: "command" | "file" | "agent" | "skill"; readonly value: string; readonly uri?: string }
-const unsupportedSlashActions = new Set(["cd", "editor", "skills", "btw", "btw-send", "daybreak", "move", "dots"])
+const unsupportedSlashActions = new Set(["cd", "editor", "skills", "btw", "btw-send", "daybreak", "move", "dots", "sleep", "wake"])
 const autonomyActions = {
-  sleep: { kind: "sleep", description: "Put this Session family to sleep" },
-  wake: { kind: "wake", description: "Wake this Session family" },
+  defer: { kind: "defer", description: "Toggle deferral of unresolved decisions" },
   "keep-awake": { kind: "keepAwake", description: "Toggle keeping this machine awake" },
   autonomous: { kind: "autonomous", description: "Open Autonomous controls" },
 } as const
@@ -81,28 +80,51 @@ export function modelSelection(models: readonly ModelOption[], selected: ModelRe
   return { model: selected }
 }
 
+const modelKey = (providerID: string, id: string) => JSON.stringify([providerID, id])
+const baseModelID = (id: string) => id.replace(/-(?:ultrafast|fast)$/, "")
+
+function indexModels(models: readonly ModelOption[]) {
+  const byKey = new Map<string, ModelOption>()
+  for (const option of models) {
+    const key = modelKey(option.providerID, option.id)
+    if (!byKey.has(key)) byKey.set(key, option)
+  }
+  return byKey
+}
+
 export function visibleModels(models: readonly ModelOption[]): ModelOption[] {
-  return models.filter((item) => modelSpeeds(models, item)?.base.id === item.id)
+  const byKey = indexModels(models)
+  return models.filter(({ providerID, id }) => {
+    const base = baseModelID(id)
+    return base === id || !byKey.has(modelKey(providerID, base)) && (!id.endsWith("-ultrafast") || !byKey.has(modelKey(providerID, `${base}-fast`)))
+  })
 }
 
 export function orderedModelOptions(models: readonly ModelOption[], recent: readonly ModelRefView[], selected: ModelRefView | undefined): (ModelOption & { readonly recentSelection?: ModelRefView })[] {
   const available = visibleModels(models)
+  const byKey = indexModels(available)
   const seenRecent = new Set<string>()
   const recentOptions = recent.flatMap((model) => {
-    const option = available.find((item) => item.providerID === model.providerID && item.id === model.id)
+    const option = byKey.get(modelKey(model.providerID, model.id))
     const key = option ? JSON.stringify([option.providerID, option.id, model.profile]) : ""
     if (!option || seenRecent.has(key)) return []
     seenRecent.add(key)
     return [{ ...option, recentSelection: model }]
   })
-  const recentKeys = new Set(recentOptions.map((item) => JSON.stringify([item.providerID, item.id])))
-  const remaining = available.filter((item) => !recentKeys.has(JSON.stringify([item.providerID, item.id])))
-  const providers = [...new Set(remaining.map((item) => item.providerID))].sort((left, right) => {
+  const recentKeys = new Set(recentOptions.map((item) => modelKey(item.providerID, item.id)))
+  const byProvider = new Map<string, ModelOption[]>()
+  for (const item of available) {
+    if (recentKeys.has(modelKey(item.providerID, item.id))) continue
+    const group = byProvider.get(item.providerID)
+    if (group) group.push(item)
+    else byProvider.set(item.providerID, [item])
+  }
+  const providers = [...byProvider.keys()].sort((left, right) => {
     if (left === selected?.providerID) return right === selected.providerID ? 0 : -1
     if (right === selected?.providerID) return 1
     return left.localeCompare(right)
   })
-  return [...recentOptions, ...providers.flatMap((provider) => remaining.filter((item) => item.providerID === provider))]
+  return [...recentOptions, ...providers.flatMap((provider) => byProvider.get(provider)!)]
 }
 
 export type ModelSpeed = "standard" | "fast" | "ultrafast"
@@ -110,7 +132,7 @@ export type ModelSpeed = "standard" | "fast" | "ultrafast"
 export function modelSpeeds(models: readonly ModelOption[], selected: ModelRefView | undefined) {
   const current = models.find((item) => item.providerID === selected?.providerID && item.id === selected.id)
   if (!current) return undefined
-  const id = current.id.replace(/-(?:ultrafast|fast)$/, "")
+  const id = baseModelID(current.id)
   const options = (["standard", "fast", "ultrafast"] as const).flatMap((speed) => {
     const model = models.find((item) => item.providerID === current.providerID && item.id === `${id}${speed === "standard" ? "" : `-${speed}`}`)
     return model ? [{ speed, label: speed === "standard" ? "Standard" : speed === "fast" ? "Fast" : "Ultrafast", model,
@@ -160,11 +182,6 @@ export function suggestionTrigger(text: string, cursor: number, dismissed: strin
 export function autocompleteBound(availableAbove: number, viewportHeight: number, phone = false): number {
   const share = phone ? viewportHeight * 0.75 : Math.min(360, viewportHeight * 0.4)
   return Math.floor(Math.max(54, Math.min(share, availableAbove - 8)))
-}
-
-export function sheetFrame(viewport: { readonly offsetTop: number; readonly height: number } | undefined): { readonly top: number; readonly height: number } | undefined {
-  if (!viewport || !(viewport.height > 0)) return undefined
-  return { top: Math.max(0, Math.round(viewport.offsetTop)), height: Math.round(viewport.height) }
 }
 
 function fuzzy(value: string, query: string): number {
@@ -243,7 +260,7 @@ export function submission(text: string, parts: readonly MentionPart[], catalog:
   if (command?.[1] === "goal") return command[2]?.trim()
     ? { kind: "goal" as const, input: { goal: command[2].trim() } }
     : { kind: "invalid" as const, message: "Enter goal text after /goal." }
-  const autonomy = command && Object.hasOwn(autonomyActions, command[1]!) ? autonomyActions[command[1] as keyof typeof autonomyActions] : undefined
+  const autonomy = Object.entries(autonomyActions).find(([action]) => action === command?.[1])?.[1]
   if (autonomy) return command?.[2]?.trim()
     ? { kind: "invalid" as const, message: `Use /${command[1]} without arguments.` }
     : { kind: autonomy.kind }

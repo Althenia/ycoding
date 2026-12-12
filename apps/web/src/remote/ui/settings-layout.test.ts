@@ -15,7 +15,7 @@ describe("machine and device presentation", () => {
 
   test("keeps hostname data for tooltips, edit labels and removal identification", async () => {
     const tsx = await read("settings.tsx")
-    expect(tsx).toContain("title={machine().name}")
+    expect(tsx).toContain("data-tooltip={machine().name}")
     expect(tsx).toContain("`Name for ${machine().name}`")
     expect(tsx).toContain("`Remove ${device.name}`")
   })
@@ -52,7 +52,7 @@ describe("icon-led Settings sections", () => {
   test("keeps the decorative icon outside the heading's accessible name", async () => {
     const tsx = await read("settings.tsx")
     const section = tsx.slice(tsx.indexOf("function Section("), tsx.indexOf("The account section shows"))
-    expect(section).toContain('<Icon name={sectionIcons[props.category]} size={18} />')
+    expect(section).toContain('<Icon name={sectionIcons[props.category]} size={16} />')
     expect(section).toContain("<h2 id={props.id}>{props.title}</h2>")
     expect(section).toContain("aria-labelledby={props.id}")
     expect(section).toContain('<Show when={props.hint}><p class="settings__hint">{props.hint}</p></Show>')
@@ -123,7 +123,7 @@ describe("Ledger Settings composition", () => {
   test("names the selected machine with its connection status and keeps its label for assistive technology", async () => {
     const tsx = await read("settings.tsx")
     expect(tsx).toContain('id="machine-selected-name"')
-    expect(tsx).toContain('<span class="machine-selected__status" data-tone={connection().tone}>{connection().label}<Show when={connection().tone === "online"}><Icon name="check" size={14} /></Show></span>')
+    expect(tsx).toContain('<span class="machine-selected__status" data-tone={connection().tone}>{connection().label}<Show when={connection().tone === "online"}><Icon name="check" size={16} /></Show></span>')
     expect(tsx).toContain('<span class="visually-hidden" id="machine-selected-label">Selected machine</span>')
     const css = await read("settings.css")
     expect(rule(css, ".machine-selected__name")).toContain("font: var(--yc-weight-medium) var(--yc-size-md)/var(--yc-leading-md) var(--yc-font-sans)")
@@ -138,9 +138,15 @@ describe("Ledger Settings composition", () => {
     expect(css).not.toMatch(/border-block-(start|end)/)
   })
 
-  test("keeps rows within 520px, a flat outlined Keep awake switch and a compact Review saved rules pill", async () => {
+  test("keeps one shared measure for Settings and preserves the switch and disclosure controls", async () => {
     const [css, tsx] = await Promise.all([read("settings.css"), read("settings.tsx")])
-    expect(css).toContain(".settings .list,\n.settings .settings__disclosure,\n.settings [aria-labelledby=\"keep-awake-settings\"] .defs__row {\n  max-inline-size: 520px;")
+    const shared = await readStylesheet("remote.css")
+    for (const selector of [".app--settings .page-head", ".app--settings .pane"]) {
+      expect(declared(shared, selector)).toMatchObject({ "inline-size": "min(100%, 64rem)", "margin-inline": "auto" })
+      expect(declared(shared, selector, true)["inline-size"]).toBeUndefined()
+    }
+    expect(css).not.toContain("520px")
+    expect(css).toContain("grid-template-columns: minmax(0, 1fr)")
     const toggle = rule(css, ".machine-awake .switch input")
     expect(toggle).toContain("border: 1px solid var(--yc-border-strong)")
     expect(toggle).toContain("background: transparent")

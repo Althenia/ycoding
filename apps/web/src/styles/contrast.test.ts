@@ -216,7 +216,10 @@ describe("translucent navigation contrast (W94)", () => {
   const MIX = /^color-mix\(in srgb, var\((--[a-z0-9-]+)\) (\d+)%, transparent\)$/
 
   test("the public header paints at least 92% of an opaque surface", async () => {
-    const mix = declarations(await stylesheet("site.css"), ".marketing .app-header").background?.match(MIX)
+    const site = await stylesheet("site.css")
+    expect(declarations(site, ".marketing .app-header").background).toBe("var(--yc-bg)")
+    const supported = site.slice(site.indexOf("@supports (backdrop-filter: blur(1px))"))
+    const mix = declarations(supported, ".marketing .app-header").background?.match(MIX)
     expect(mix?.[1]).toBe("--yc-bg")
     expect(Number(mix?.[2])).toBeGreaterThanOrEqual(92)
   })
@@ -225,16 +228,15 @@ describe("translucent navigation contrast (W94)", () => {
     test(`${theme} theme keeps every header ink at AA over the worst-case backdrop`, async () => {
       const { themes } = await stylesheets()
       const tokens = themeOf(themes, theme)
-      const site = await stylesheet("site.css")
-      const active = resolveColor(value(declarations(site, ".marketing .nav__link--active"), "color"), tokens)
+      const base = await stylesheet("base.css")
+      const active = resolveColor(value(declarations(base, ".nav__link--active"), "color"), tokens)
       const worst = required(tokens, "--yc-text")
       for (const surface of ["--yc-bg", "--yc-surface"]) {
         const veil = composite(`rgba(${channels(required(tokens, surface)).join(", ")}, 0.92)`, worst)
-        const pill = composite(required(tokens, "--yc-green-soft"), veil)
         for (const [name, ink, background] of [
           ["text", required(tokens, "--yc-text"), veil],
           ["muted", required(tokens, "--yc-text-muted"), veil],
-          ["active label", active, pill],
+          ["active label", active, veil],
           ["hover label", required(tokens, "--yc-text"), veil],
         ] as const) {
           expect(contrastRatio(ink, background), `${theme} ${surface} ${name}`).toBeGreaterThanOrEqual(AA_NORMAL_TEXT)
@@ -332,6 +334,26 @@ function themeOf(themes: Record<string, Declarations>, name: string): Declaratio
   if (tokens === undefined) throw new Error(`undefined theme ${name}`)
   return tokens
 }
+
+test("transcript accents stay readable on the surfaces that carry them", async () => {
+  const { themes } = await stylesheets()
+  const transcript = await stylesheet("../remote/ui/transcript.css")
+  for (const [theme, tokens] of Object.entries(themes)) {
+    const foreground = (selector: string) => resolveColor(value(declarations(transcript, selector), "color"), tokens)
+    const floor = HIGH_CONTRAST_NAMES.includes(theme) ? AAA_NORMAL_TEXT : AA_NORMAL_TEXT
+    for (const surface of ["--yc-bg", "--yc-surface", "--yc-surface-raised"]) {
+      const background = required(tokens, surface)
+      const bubble = composite(required(tokens, "--yc-green-soft"), background)
+      for (const selector of [".transcript-md a", ".transcript-md__heading"]) {
+        expect(contrastRatio(foreground(selector), background), `${theme} ${selector} on ${surface}`).toBeGreaterThanOrEqual(floor)
+        expect(contrastRatio(foreground(selector), bubble), `${theme} ${selector} on mint`).toBeGreaterThanOrEqual(floor)
+      }
+      for (const selector of [".transcript-tool__tag", ".transcript-reasoning__tag"]) expect(contrastRatio(foreground(selector), background), `${theme} ${selector}`).toBeGreaterThanOrEqual(3)
+    }
+    expect(contrastRatio(foreground(".transcript-md :not(pre)>code"), required(tokens, "--yc-surface-sunken")), `${theme} inline code`).toBeGreaterThanOrEqual(AA_NORMAL_TEXT)
+    for (const selector of [".transcript-md__code-head", ".transcript-md__code-head button"]) expect(contrastRatio(foreground(selector), required(tokens, "--yc-terminal-bg")), `${theme} ${selector}`).toBeGreaterThanOrEqual(AA_NORMAL_TEXT)
+  }
+})
 
 function required(tokens: Declarations, token: string): string {
   const declared = tokens[token]

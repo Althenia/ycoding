@@ -34,6 +34,7 @@ import {
   type OAuthClientProvider,
   type PriorDiscovery,
   type RequestId,
+  type specTypeSchemas,
   type TransportSendOptions,
 } from "@modelcontextprotocol/client"
 import { StdioClientTransport } from "@modelcontextprotocol/client/stdio"
@@ -308,6 +309,7 @@ export interface Connection {
   readonly callTool: (input: {
     readonly name: string
     readonly args?: Record<string, unknown>
+    readonly resultSchema?: typeof specTypeSchemas.CallToolResult
   }) => Effect.Effect<CallToolResult, Error>
   readonly onClose: (callback: () => void) => void
   /** Registers a callback fired when the server emits an MCP logging notification. */
@@ -378,10 +380,11 @@ export const connect = Effect.fnUntraced(function* (
     // Some MCP servers require roots capability declaration before they request the workspace root.
     roots: {},
   }
+  const validation = tolerantValidator()
   const client = new Client(clientInfo, {
     versionNegotiation: { mode: "auto" },
     capabilities,
-    jsonSchemaValidator: tolerantValidator(new AjvJsonSchemaValidator()),
+    jsonSchemaValidator: validation,
   })
   const startupTimeout = config.timeout?.startup ?? DEFAULT_STARTUP_TIMEOUT
   client.setRequestHandler("roots/list", () => ({ roots: [{ uri: pathToFileURL(directory).href }] }))
@@ -540,6 +543,7 @@ export const connect = Effect.fnUntraced(function* (
           }).pipe(
             Effect.tapError((error) => Effect.logWarning("failed to list MCP tools", { server, error: error.message })),
           )
+          validation.reset()
           return result.tools.map((tool) => ({
             name: tool.name,
             description: tool.description,
@@ -711,12 +715,14 @@ export const connect = Effect.fnUntraced(function* (
         ),
       callTool: (input) =>
         Effect.tryPromise({
-          try: (signal) =>
-            client.callTool(
-              { name: input.name, arguments: input.args ?? {} },
-              // Keep progress tokens available while enforcing a hard wall-clock execution timeout.
-              { signal, timeout: executionTimeout, onprogress: () => {} },
-            ),
+          try: (signal) => {
+            const params = { name: input.name, arguments: input.args ?? {} }
+            // Keep progress tokens available while enforcing a hard wall-clock execution timeout.
+            const options = { signal, timeout: executionTimeout, onprogress: () => {} }
+            return input.resultSchema
+              ? client.request({ method: "tools/call", params }, input.resultSchema, options)
+              : client.callTool(params, options)
+          },
           catch: (error) => (error instanceof Error ? error : new Error(String(error))),
         }).pipe(
           Effect.map((result) => ({
@@ -803,15 +809,21 @@ const unsupportedModernVersion = (error: JSONRPCErrorResponse["error"]) =>
   Array.isArray(error.data.supported) &&
   error.data.supported.some((version) => typeof version === "string" && version >= MODERN_PROTOCOL_VERSION)
 
-const tolerantValidator = (validators: jsonSchemaValidator): jsonSchemaValidator => ({
-  getValidator: <T>(schema: JsonSchemaType) =>
-    Effect.try(() => validators.getValidator<T>(schema)).pipe(
-      Effect.orElseSucceed(
-        (): JsonSchemaValidator<T> => (input) => ({ valid: true, data: input as T, errorMessage: undefined }),
+const tolerantValidator = () => {
+  let validators: jsonSchemaValidator = new AjvJsonSchemaValidator()
+  return {
+    reset: () => {
+      validators = new AjvJsonSchemaValidator()
+    },
+    getValidator: <T>(schema: JsonSchemaType) =>
+      Effect.try(() => validators.getValidator<T>(schema)).pipe(
+        Effect.orElseSucceed(
+          (): JsonSchemaValidator<T> => (input) => ({ valid: true, data: input as T, errorMessage: undefined }),
+        ),
+        Effect.runSync,
       ),
-      Effect.runSync,
-    ),
-})
+  }
+}
 
 const stop = (transport: Transport) =>
   cleanupStdioDescendants(transport).pipe(Effect.andThen(Effect.promise(() => transport.close())), Effect.ignore)

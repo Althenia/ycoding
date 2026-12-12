@@ -70,7 +70,7 @@ type AtLeastOne<T> = { [K in keyof T]: Pick<T, K> & Partial<Omit<T, K>> }[keyof 
 export type LocalAutonomy =
   | LocalAutonomyModes
   | { readonly goal: string | null; readonly maxNoProgress?: number | null }
-  | { readonly sleep: boolean }
+  | { readonly defer: boolean }
 
 export type LocalFailureKind = "not_found" | "location_unavailable" | "invalid" | "conflict" | "transport" | "too_large" | "telemetry_disabled" | "server"
 
@@ -118,6 +118,7 @@ export type LocalServer = {
   readonly projectList: () => Promise<readonly Project[]>
   readonly projectDirectories: (projectID: string) => Promise<readonly ProjectDirectory[]>
   readonly projectCurrent: (location: LocalLocation) => Promise<{ readonly id: string; readonly directory: string }>
+  readonly locationGet: (location: LocalLocation) => Promise<{ readonly directory: string; readonly workspaceID?: string; readonly project: { readonly id: string; readonly directory: string } }>
   readonly createSession: (id: string, location: LocalLocation, agent?: string, model?: { readonly providerID: string; readonly id: string; readonly variant?: string; readonly profile?: string }, title?: string) => Promise<SessionInfo>
   readonly getSession: (sessionID: string, location: LocalLocation, signal?: AbortSignal) => Promise<SessionInfo>
   /** Process-wide running status; the caller filters it to the current inventory. */
@@ -142,6 +143,8 @@ export type LocalServer = {
   readonly coordinationGet: (input: Parameters<YCodingClient["coordination"]["get"]>[0]) => ReturnType<YCodingClient["coordination"]["get"]>
   readonly coordinationUpdate: (input: Parameters<YCodingClient["coordination"]["update"]>[0]) => ReturnType<YCodingClient["coordination"]["update"]>
   readonly coordinationDelete: (input: Parameters<YCodingClient["coordination"]["delete"]>[0]) => ReturnType<YCodingClient["coordination"]["delete"]>
+  readonly coordinationAttach: (input: Parameters<YCodingClient["coordination"]["attach"]>[0]) => ReturnType<YCodingClient["coordination"]["attach"]>
+  readonly coordinationDetach: (input: Parameters<YCodingClient["coordination"]["detach"]>[0]) => ReturnType<YCodingClient["coordination"]["detach"]>
   readonly agentList: (location: LocalLocation) => Promise<readonly AgentInfo[]>
   readonly modelList: (location: LocalLocation) => Promise<readonly ModelInfo[]>
   readonly modelDefault: (location: LocalLocation) => Promise<ModelDefault | null>
@@ -278,6 +281,7 @@ export function createLocalServer(endpoint: Endpoint, options: LocalServerOption
         await requireDirectory(location)
         return client.project.current({}, request(location, timeoutMs))
       }),
+    locationGet: (location) => call(() => client.location.get({}, request(location, timeoutMs))),
     createSession: (id, location, agent, model, title) =>
       call(() =>
         client.session.create(
@@ -331,6 +335,8 @@ export function createLocalServer(endpoint: Endpoint, options: LocalServerOption
     coordinationGet: (input) => call(() => client.coordination.get(input, { signal: AbortSignal.timeout(timeoutMs) })),
     coordinationUpdate: (input) => call(() => client.coordination.update(input, { signal: AbortSignal.timeout(timeoutMs) })),
     coordinationDelete: (input) => call(() => client.coordination.delete(input, { signal: AbortSignal.timeout(timeoutMs) })),
+    coordinationAttach: (input) => call(() => client.coordination.attach(input, { signal: AbortSignal.timeout(timeoutMs) })),
+    coordinationDetach: (input) => call(() => client.coordination.detach(input, { signal: AbortSignal.timeout(timeoutMs) })),
     agentList: (location) => call(async () => (await client.agent.list({}, request(location, timeoutMs))).data),
     modelList: (location) => call(async () => (await client.model.list({}, request(location, timeoutMs))).data),
     modelDefault: (location) => call(async () => (await client.model.default({}, request(location, timeoutMs))).data),

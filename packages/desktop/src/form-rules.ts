@@ -1,5 +1,6 @@
 import { utf8Length, type FormRequest, type Messages, type SessionFileChanges, type ModelOption, type ModelProfileOption, type ModelSelection, type SessionItem, type Sessions, type PromptFile, type PromptAgent } from "./contract"
 import { isInternalTranscriptEnvelope } from "@ycoding-ai/client/transcript-visibility"
+import { ordinarySession } from "./sessions"
 export { isInternalTranscriptEnvelope } from "@ycoding-ai/client/transcript-visibility"
 
 export type Field = FormRequest["fields"][number]
@@ -172,6 +173,16 @@ export function appendPage(paging: Paging, page: Sessions): Paging | undefined {
 export const pagedItems = (first: Sessions, paging: Paging) => mergeItems(first.items, paging.extra)
 
 export type Activity = { readonly busy: ReadonlySet<string>; readonly waiting: ReadonlyMap<string, ReadonlySet<string>> }
+export function sessionState(id: string, live: Activity, snapshot?: Pick<Sessions, "running" | "waiting">, executions?: ReadonlyMap<string, "idle" | "failed">): "waiting" | "running" | "failed" | "idle" | "unknown" {
+  if ((live.waiting.get(id)?.size ?? 0) > 0) return "waiting"
+  if (live.busy.has(id)) return "running"
+  const execution = executions?.get(id)
+  if (execution !== undefined) return execution
+  if (snapshot?.waiting?.includes(id)) return "waiting"
+  if (snapshot?.running?.includes(id)) return "running"
+  return snapshot?.running !== undefined && snapshot.waiting !== undefined ? "idle" : "unknown"
+}
+
 export type GroupKey = "needs" | "running" | "pinned" | "recent"
 const groupLabels: Record<GroupKey, string> = { needs: "Needs action", running: "Running", pinned: "Pinned", recent: "Recent" }
 const groupOrder: readonly GroupKey[] = ["needs", "running", "pinned", "recent"]
@@ -186,7 +197,7 @@ function rootOf(rows: ReadonlyMap<string, SessionItem>, id: string) {
   return current?.id
 }
 
-export function railGroups(rows: readonly SessionItem[], state: Activity) {
+export function railGroups(rows: readonly SessionItem[], state: Activity, snapshot?: Pick<Sessions, "running" | "waiting">, executions?: ReadonlyMap<string, "idle" | "failed">) {
   const byID = new Map(rows.map((row) => [row.id, row] as const))
   const roots = (ids: Iterable<string>) => new Set([...ids].flatMap((id) => rootOf(byID, id) ?? []))
   const needs = roots([...state.waiting].flatMap(([id, requests]) => requests.size ? [id] : []))
@@ -194,8 +205,9 @@ export function railGroups(rows: readonly SessionItem[], state: Activity) {
   const groups: Record<GroupKey, SessionItem[]> = { needs: [], running: [], pinned: [], recent: [] }
   let archived = 0
   for (const row of rows) {
-    if (row.parentID !== undefined && byID.has(row.parentID)) continue
-    const key: GroupKey = needs.has(row.id) ? "needs" : running.has(row.id) ? "running" : row.time.pinned !== undefined ? "pinned" : "recent"
+    if (!ordinarySession(row)) continue
+    const status = needs.has(row.id) ? "waiting" : running.has(row.id) ? "running" : sessionState(row.id, state, snapshot, executions)
+    const key: GroupKey = status === "waiting" ? "needs" : status === "running" ? "running" : row.time.pinned !== undefined ? "pinned" : "recent"
     if (row.time.archived !== undefined && (key === "pinned" || key === "recent")) { archived++; continue }
     groups[key].push(row)
   }
@@ -304,7 +316,6 @@ export function workspaceBase(directory: string): string {
 }
 
 export type SyntheticCard =
-  | { readonly kind: "subagent"; readonly label: string; readonly status: "completed" | "failed" | "waiting" | "updated"; readonly excerpt?: string }
   | { readonly kind: "completion"; readonly label: string; readonly status: string; readonly description: string }
   | { readonly kind: "goal"; readonly text: string }
   | { readonly kind: "member"; readonly label: string; readonly event: string; readonly memberSessionID: string; readonly excerpt?: string; readonly escalatedBy?: string }
@@ -334,7 +345,7 @@ export function desktopPartVisible(part: AssistantContentPart): boolean {
   return !(part.name === "skill" && part.state.status === "completed" && isRecord(part.state.structured) && Reflect.get(part.state.structured, "alreadyActive") === true)
 }
 
-const memberEvents = ["started", "progress", "completed", "failed", "interrupted", "question", "permission", "review", "escalated"]
+const memberEvents = ["completed", "failed", "interrupted", "question", "permission", "review", "escalated"]
 
 function parentAnswerText(message: Extract<Messages[number], { type: "synthetic" }>): string | undefined {
   const prefix = "Parent answer:\n"
@@ -354,22 +365,18 @@ export function classifyDesktopSynthetic(message: Messages[number]): SyntheticCa
   if (message.type !== "synthetic" || isInternalTranscriptEnvelope(message)) return undefined
   const metadata = message.metadata
   const description = message.description?.trim() ?? ""
+  if (metadata?.source === "subagent_notification") return undefined
   if (metadata?.source === "subagent_parent") {
     const text = parentAnswerText(message)
     if (text !== undefined) return { kind: "parent-answer", text }
   }
   if (metadata?.source === "project_notification") {
     const memberSessionID = nonEmptyString(metadata.memberSessionID)
-    if (typeof metadata.event !== "string" || !memberEvents.includes(metadata.event) || memberSessionID === undefined) return undefined
+    if (!description || typeof metadata.event !== "string" || !memberEvents.includes(metadata.event) || !memberSessionID?.startsWith("ses_") || typeof metadata.title !== "string") return undefined
     const excerpt = trimmedString(metadata.excerpt)
     const escalated = isRecord(metadata.escalatedBy) && metadata.event === "escalated" ? nonEmptyString(metadata.escalatedBy.sessionID) : undefined
     const escalatedBy = escalated === undefined || !isRecord(metadata.escalatedBy) ? undefined : nonEmptyString(metadata.escalatedBy.title) ?? escalated
     return { kind: "member", label: nonEmptyString(metadata.title) ?? memberSessionID, event: metadata.event, memberSessionID, ...(excerpt ? { excerpt } : {}), ...(escalatedBy ? { escalatedBy } : {}) }
-  }
-  if (metadata?.source === "subagent_notification") {
-    const status = metadata.type === "completed" || metadata.type === "failed" || metadata.type === "waiting" ? metadata.type : "updated"
-    const excerpt = trimmedString(metadata.excerpt)?.trim()
-    return { kind: "subagent", label: nonEmptyString(metadata.agent) ?? nonEmptyString(metadata.childID) ?? "Subagent", status, ...(excerpt ? { excerpt } : {}) }
   }
   if ((metadata?.source === "subagent" || metadata?.source === "shell") && description) {
     const state = metadata.state
@@ -493,8 +500,7 @@ const builtInSlashCommands = [
   { name: "suggest", description: "Suggest the next message" },
   { name: "prompt", description: "Generate a prompt draft" },
   { name: "cd", description: "Change the Session working directory" },
-  { name: "sleep", description: "Put autonomy decisions to sleep" },
-  { name: "wake", description: "Wake autonomy decisions" },
+  { name: "defer", description: "Toggle persistent deferral of unresolved decisions" },
   { name: "compact", aliases: ["summarize"], description: "Compact the conversation" },
   { name: "connect", description: "Connect a provider" },
   { name: "mcp", aliases: ["mcps"], description: "Manage MCP servers" },
@@ -564,7 +570,7 @@ const argumentSlashKinds: readonly string[] = ["goal", "daybreak", "rename", "fi
 
 export function composerSlash(text: string, backend: readonly string[]): SlashAction {
   const parsed = desktopSlashCommand(text, backend)
-  if (!parsed) return slashAction(text, ["sleep", "wake"], backend)
+  if (!parsed) return slashAction(text, [], backend)
   if (parsed.kind === "backend") return { kind: "backend", name: parsed.command, args: parsed.arguments }
   return { kind: "local", name: parsed.kind === "themes" ? "theme" : parsed.kind, args: "argument" in parsed ? parsed.argument ?? "" : text.replace(/^\/\S+\s*/, "") }
 }

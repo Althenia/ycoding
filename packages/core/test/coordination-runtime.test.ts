@@ -1226,6 +1226,37 @@ describe("member notifications", () => {
       expect(woken).toEqual([])
     }))
 
+  it.effect("startup delivery retains prior owners' receipts and ignores receipts in unrelated Sessions", () =>
+    Effect.gen(function* () {
+      const fixture = yield* setup
+      yield* own(fixture, fixture.alpha.id, fixture.subagent.id)
+      yield* retainSuccess(fixture, fixture.alpha.id)
+      yield* fixture.runtime.recover()
+      expect(yield* noticesFor(fixture, fixture.subagent.id)).toHaveLength(1)
+
+      yield* own(fixture, fixture.alpha.id, fixture.other.id)
+      const restarted = yield* fixture.makeRuntime
+      yield* restarted.recover()
+      expect(yield* noticesFor(fixture, fixture.other.id)).toEqual([])
+
+      yield* fixture.sessions.synthetic({
+        sessionID: fixture.outsider.id,
+        text: "Unrelated synthetic input",
+        metadata: {
+          source: CoordinationRuntime.notice,
+          groupID: fixture.group.id,
+          memberSessionID: fixture.alpha.id,
+          memberSequence: 10_000,
+        },
+        resume: false,
+      })
+      yield* retainSuccess(fixture, fixture.alpha.id)
+      yield* restarted.recover()
+      yield* restarted.recover()
+      expect(yield* noticesFor(fixture, fixture.other.id)).toHaveLength(1)
+      expect(woken).toEqual([])
+    }))
+
   it.effect("startup notification recovery starts at the current membership after removal and rejoining", () =>
     Effect.gen(function* () {
       const fixture = yield* setup
@@ -2426,4 +2457,32 @@ describe("supervising owner handback wakes", () => {
       expect((yield* taskNotices(fixture, fixture.subagent.id)).map((row) => row.delivered)).toEqual([true])
       expect((yield* ownerState(fixture))?.state).toBe("supervising")
     }))
+})
+
+describe("project attach routing", () => {
+  for (const owner of ["subagent", "master"] as const)
+    it.effect(`an attached root's pending request and later events reach its ${owner} owner through ownership routing without touching the root`, () =>
+      Effect.gen(function* () {
+        const fixture = yield* setup
+        yield* activate(fixture)
+        const ownerSessionID = owner === "subagent" ? fixture.subagent.id : fixture.master.id
+        const root = fixture.outsider.id
+        pendingByTarget.set(root, [{ kind: "permission", fingerprint: "fp_attach", request: { id: "per_attach", sessionID: root, action: "edit", resources: ["src/a.ts"] } }])
+        const events = (sessionID: SessionSchema.ID) => noticesFor(fixture, sessionID).pipe(Effect.map((rows) => rows.map(noticeMetadata)))
+        const result = yield* fixture.runtime.attach(fixture.master.id, owner === "subagent" ? { sessionID: root, ownerSessionID } : { sessionID: root })
+        expect(result).toEqual({ groupID: fixture.group.id, sessionID: root, location: fixture.outsider.location, ownerSessionID, reconciled: false })
+        expect(yield* recordedOwner(fixture, root)).toBe(ownerSessionID)
+        yield* ownerChanged(fixture, root, ownerSessionID, `evt_attach_${owner}`)
+        yield* ownerChanged(fixture, root, ownerSessionID, `evt_attach_${owner}`)
+        expect(yield* events(ownerSessionID)).toEqual([
+          { source: "project_notification", groupID: fixture.group.id, memberSessionID: root, title: "outsider", event: "permission", requestID: "per_attach", fingerprint: "fp_attach", excerpt: "edit src/a.ts" },
+        ])
+        yield* emit(fixture, SessionEvent.Execution.Failed, { sessionID: root, error: { type: "provider.error", message: "after attach" } }, `evt_attach_failure_${owner}`)
+        expect((yield* events(ownerSessionID)).map((data) => data.event)).toEqual(["permission", "failed"])
+        for (const sessionID of [fixture.master.id, fixture.subagent.id, fixture.other.id].filter((id) => id !== ownerSessionID))
+          expect(yield* events(sessionID)).toEqual([])
+        expect(yield* pendingFor(fixture, root)).toEqual([])
+        expect(woken).not.toContain(root)
+        expect(interrupted).toEqual([])
+      }))
 })

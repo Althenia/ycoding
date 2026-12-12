@@ -1,10 +1,10 @@
 import { describe, expect, test } from "bun:test"
 import { createRemoteHttp } from "../src/remote/http"
 import { createRemoteStore, readSessionInfo, type RemoteStore } from "../src/remote/store"
-import { createRemoteTransport } from "../src/remote/transport"
-import { createSessionView, readSnapshot, type SessionView } from "../src/remote/projection"
+import { createRemoteTransport, type RemoteRequestTiming } from "../src/remote/transport"
+import { createSessionView, readMessageList, readSnapshot, visibleTranscriptMessages, type SessionView } from "../src/remote/projection"
 import { applySessionEvent } from "../src/remote/projection"
-import { startRelayDouble, waitFor, type RelayDouble, type RelayHandlerResult } from "./relay-double"
+import { startRelayDouble, waitFor, type RelayDouble, type RelayHandlerOutcome, type RelayHandlerResult } from "./relay-double"
 
 /** `Model.Ref` from packages/schema: `{ id, providerID, variant? }`, never a plain string. */
 const model = { id: "gpt-6", providerID: "openai" } as const
@@ -36,6 +36,7 @@ async function harness(options: {
   messages?: Record<string, readonly unknown[]>
   activeSessions?: Record<string, { type: "running" }>
   fetch?: (input: string, init?: RequestInit) => Promise<Response>
+  onRequestTiming?: (timing: RemoteRequestTiming) => void
 } = {}): Promise<Harness> {
   const relay = await startRelayDouble({
     advertisedSessions: ["ses_a"],
@@ -59,8 +60,11 @@ async function harness(options: {
   }
   const store = createRemoteStore({
     http: createRemoteHttp({ baseURL: relay.httpURL }),
-    createTransport: (deviceID, handlers) =>
-      createRemoteTransport({ url: relay.wsURL(deviceID), handlers, resetDelayMs: 10, maxDelayMs: 20, schedule }),
+    createTransport: (deviceID, handlers) => createRemoteTransport({ url: relay.wsURL(deviceID),
+      handlers: options.onRequestTiming === undefined ? handlers : { ...handlers, onRequestTiming: (timing) => {
+        handlers.onRequestTiming?.(timing)
+        options.onRequestTiming?.(timing)
+      } }, resetDelayMs: 10, maxDelayMs: 20, schedule }),
     schedule,
     batchMs: 20,
     now: () => 1_000,
@@ -83,6 +87,82 @@ describe("windowed history", () => {
     sourceEpoch: "epoch_1", session: { id: sessionID, title: "Window" }, messages,
     watermark: { type: "log.synced", aggregateID: sessionID, seq },
     ...(before === undefined ? {} : { before }),
+  })
+
+  const projectNotice = (id: string, event: string, seq: number, memberSequence = seq) => {
+    const metadata = { source: "project_notification", groupID: "cgrp_sample", memberSessionID: "ses_member", title: "Fixture worker", event, memberSequence }
+    return { id, type: "synthetic", text: `Project notification:\n${JSON.stringify(metadata)}`, description: "Project notification", metadata, time: { created: seq } }
+  }
+
+  test("Project lifecycle notices are ordinary live rows through admission and promotion", async () => {
+    const progress = projectNotice("msg_project_progress", "progress", 2, 4)
+    const done = projectNotice("msg_project_done", "completed", 3)
+    const started = projectNotice("msg_project_started", "started", 4, 2)
+    const test = await harness({ snapshot: (sessionID) => page(sessionID, [message("msg_user_1")], undefined, 1) })
+    const rows = () => test.store.state().view?.messages ?? []
+    const emit = (seq: number, type: string, data: Record<string, unknown>, id = `evt_fixture_${seq}`) => test.relay.pushEvent("ses_a", {
+      id, type, data: { sessionID: "ses_a", ...data }, created: seq, durable: { aggregateID: "ses_a", seq, version: 1 },
+    })
+    try {
+      await test.store.load()
+      await test.runUntil(() => test.store.state().sessions.length > 0)
+      await test.store.selectSession("ses_a")
+      for (const notice of [progress, done]) {
+        emit(notice.time.created, "session.input.admitted", { inputID: notice.id, input: { type: "synthetic", delivery: "steer", data: { text: notice.text, description: notice.description, metadata: notice.metadata } } })
+      }
+      emit(4, "session.synthetic", { text: started.text, description: started.description, metadata: started.metadata }, "evt_project_started")
+      await test.runUntil(() => test.store.state().view?.watermark === 4)
+      expect(rows().map((row) => row.id)).toEqual(["msg_user_1", progress.id, done.id, "evt_project_started"])
+      expect(rows().slice(1)).toMatchObject([{ pending: true, text: progress.text, description: progress.description, metadata: progress.metadata }, { pending: true, metadata: done.metadata }, { text: started.text, description: started.description, metadata: started.metadata }])
+      const pendingVisible = visibleTranscriptMessages(rows()).map((row) => row.id)
+
+      emit(5, "session.input.promoted", { inputID: progress.id })
+      emit(6, "session.input.promoted", { inputID: done.id })
+      await test.runUntil(() => test.store.state().view?.watermark === 6)
+      expect(rows().map((row) => row.id)).toEqual(["msg_user_1", progress.id, done.id, "evt_project_started"])
+      expect(rows().slice(1, 3)).toMatchObject([{ pending: false, metadata: progress.metadata }, { pending: false, metadata: done.metadata }])
+      expect([pendingVisible, visibleTranscriptMessages(rows()).map((row) => row.id)]).toEqual([
+        ["msg_user_1", "evt_project_started", progress.id, done.id], ["msg_user_1", progress.id, done.id, "evt_project_started"],
+      ])
+    } finally { await test.stop() }
+  })
+
+  test("Project lifecycle notices survive snapshot hydration and replay as distinct transcript rows", async () => {
+    const progress = projectNotice("msg_project_progress", "progress", 2, 4)
+    const completed = projectNotice("msg_project_completed", "completed", 3)
+    const legacy = { ...progress, id: "msg_legacy", metadata: { event: "progress" } }
+    const noMetadata = { ...progress, id: "msg_generic", metadata: undefined }
+    const started = projectNotice("msg_project_started", "started", 4, 2)
+    const unknown = projectNotice("msg_unknown", "unknown", 4)
+    const escalationMetadata = { source: "project_escalation", groupID: "cgrp_sample", memberSessionID: "ses_member", event: "escalated", reason: "Needs coordinator input" }
+    const escalation = { id: "msg_escalation", type: "synthetic", text: `Project escalation:\n${JSON.stringify(escalationMetadata)}`, description: "Project escalation", metadata: escalationMetadata, time: { created: 5 } }
+    const history = [message("msg_user_1"), progress, completed, legacy, noMetadata, started, unknown, escalation,
+      { id: "msg_reply", type: "assistant", content: [{ type: "text", text: "The fixture is ready." }], time: { created: 6 } }]
+    const failed = projectNotice("msg_project_failed", "failed", 11)
+    const replayed = projectNotice("msg_project_replayed", "progress", 12)
+    const test = await harness({ snapshot: (sessionID) => page(sessionID, history, undefined, 10) })
+    try {
+      expect(readMessageList({ data: history }).map((row) => row.id)).toEqual(history.map((row) => row.id))
+      await test.store.load()
+      await test.runUntil(() => test.store.state().sessions.length > 0)
+      await test.store.selectSession("ses_a")
+      for (const notice of [progress, failed, replayed]) {
+        const seq = notice.time.created
+        test.relay.pushEvent("ses_a", { id: `evt_fixture_${seq}`, type: "session.input.admitted", created: seq,
+          data: { sessionID: "ses_a", inputID: notice.id, input: { type: "synthetic", delivery: "steer", data: { text: notice.text, description: notice.description, metadata: notice.metadata } } },
+          durable: { aggregateID: "ses_a", seq, version: 1 } })
+      }
+      await test.runUntil(() => test.store.state().view?.watermark === 12)
+      const view = test.store.state().view!
+      expect(view.watermark).toBe(12)
+      expect(view.messages.map((row) => row.id)).toEqual([...history.map((row) => row.id), failed.id, replayed.id])
+      expect(view.messages.filter((row) => [progress.id, started.id, replayed.id].includes(row.id))).toMatchObject(
+        [progress, started, replayed].map(({ id, description, text, metadata }) => ({ id, description, text, metadata })),
+      )
+      expect(visibleTranscriptMessages(view.messages).map((row) => row.id)).toEqual([
+        "msg_user_1", progress.id, completed.id, legacy.id, noMetadata.id, started.id, unknown.id, escalation.id, "msg_reply", failed.id, replayed.id,
+      ])
+    } finally { await test.stop() }
   })
 
   test("reads the newest window and prepends older pages without changing the live watermark", async () => {
@@ -497,6 +577,72 @@ describe("model references", () => {
   })
 })
 
+describe("selection log confirmation", () => {
+  const sessionID = "ses_a"
+  const sourceEpoch = "epoch_1"
+  const marker = (seq: number) => ({ type: "log.synced", aggregateID: sessionID, seq, sourceEpoch })
+  const ended = { id: "evt_11", created: 11, type: "session.text.ended", sourceEpoch,
+    durable: { aggregateID: sessionID, seq: 11, version: 1 }, data: { sessionID, assistantMessageID: "msg_reply", ordinal: 0, text: "Final reply", breaks: [] } }
+  const log = (data: readonly unknown[]): RelayHandlerOutcome => ({ ok: true, value: { data } })
+
+  test.each([
+    { name: "keeps one snapshot for a marker at the applied watermark", response: log([marker(10)]), snapshots: 1, live: false },
+    { name: "keeps one snapshot when live delivery applies the log entries before the reply", response: log([ended, marker(11)]), snapshots: 1, live: true },
+    { name: "repairs from a newer marker even when the filtered log carries no events", response: log([marker(11)]), snapshots: 2, live: false },
+    { name: "repairs when the log proves a public event was missed", response: log([ended, marker(11)]), snapshots: 2, live: false },
+    { name: "repairs when an input entry is malformed", response: log([{ ...ended, durable: { ...ended.durable, seq: "11" } }, marker(10)]), snapshots: 2, live: false },
+    { name: "repairs when a log entry has an unknown event type", response: log([{ ...ended, type: "session.unknown.fixture", durable: { ...ended.durable, seq: 10 } }]), snapshots: 2, live: false },
+    { name: "repairs an unknown entry despite a valid terminal marker", response: log([{ ...ended, type: "session.unknown.fixture", durable: { ...ended.durable, seq: 10 } }, marker(10)]), snapshots: 2, live: false },
+    { name: "does not retry an explicitly unsupported log operation", response: { ok: false, code: "unknown_operation", message: "Unknown operation" } satisfies RelayHandlerOutcome, snapshots: 1, live: false },
+  ])("$name", async ({ response, snapshots, live }) => {
+    const reply = Promise.withResolvers<RelayHandlerOutcome>()
+    const settled: RemoteRequestTiming[] = []
+    let snapshotReads = 0
+    const test = await harness({
+      onRequestTiming: (timing) => settled.push(timing),
+      handler: (request) => {
+        if (request.operation === "session.log") return reply.promise
+        if (request.operation !== "session.snapshot") return "default"
+        snapshotReads += 1
+        const first = snapshotReads === 1
+        return { ok: true, value: { sourceEpoch, session: { id: sessionID }, watermark: marker(first ? 10 : 11),
+          messages: [{ id: "msg_reply", type: "assistant", agent: "god", time: { created: 1 },
+            content: [{ type: "text", text: first ? "Initial reply" : "Final reply" }] }] } }
+      },
+    })
+    try {
+      await test.store.load()
+      await test.runUntil(() => test.store.state().sessions.length > 0)
+      await test.store.selectSession(sessionID)
+      await test.runUntil(() => test.relay.requests.some((request) => request.operation === "session.log"))
+      expect(test.store.state().view?.watermark).toBe(10)
+      expect(textOf(test.store.state().view)).toEqual(["Initial reply"])
+      if (live) {
+        test.relay.pushEvent(sessionID, ended)
+        await test.runUntil(() => test.store.state().view?.watermark === 11)
+        expect(textOf(test.store.state().view)).toEqual(["Final reply"])
+      }
+      reply.resolve(response)
+      await test.runUntil(() => settled.some((timing) => timing.operation === "session.log"))
+      await test.flush()
+      const logRequests = test.relay.requests.filter((request) => request.operation === "session.log")
+      const snapshotRequests = test.relay.requests.filter((request) => request.operation === "session.snapshot")
+      expect(logRequests.map(({ sessionID, input }) => ({ sessionID, input }))).toEqual([{ sessionID, input: { after: 10 } }])
+      expect(snapshotRequests.map(({ sessionID, input }) => ({ sessionID, input }))).toEqual(
+        Array.from({ length: snapshots }, () => ({ sessionID, input: { limit: 100 } })),
+      )
+      expect(new Set([...logRequests, ...snapshotRequests].map((request) => request.id)).size).toBe(1 + snapshots)
+      const advanced = live || snapshots > 1
+      await test.runUntil(() => settled.filter((timing) => timing.operation === "session.snapshot").length === snapshots)
+      expect(test.store.state().view?.watermark).toBe(advanced ? 11 : 10)
+      expect(textOf(test.store.state().view)).toEqual([advanced ? "Final reply" : "Initial reply"])
+    } finally {
+      reply.resolve("default")
+      await test.stop()
+    }
+  })
+})
+
 describe("snapshot synchronization", () => {
   test("selected Session speed and context hydrate from the snapshot and are replaced by live diagnostics without another read", async () => {
     const speed = { model: { id: "gpt-5", providerID: "openai" }, tokens: 12, durationNs: 2_000_000, tokensPerSecond: 6_000 }
@@ -882,6 +1028,47 @@ describe("snapshot synchronization", () => {
       expect(test.store.state().view?.messages.map((message) => message.id)).toEqual(["msg_compact"])
     } finally {
       release?.()
+      await test.stop()
+    }
+  })
+
+  test("initial snapshot does not replay buffered text it covers but retains an uncovered fragment", async () => {
+    const reply = Promise.withResolvers<void>()
+    const test = await harness({
+      handler: async (request) => {
+        if (request.operation === "session.snapshot") await reply.promise
+        return "default" as const
+      },
+      snapshot: (sessionID) => ({
+        sourceEpoch: "epoch_1", session: { id: sessionID },
+        messages: [{ id: "msg_reply", type: "assistant", agent: "god", time: { created: 1 },
+          content: [{ type: "text", text: "Hello" }, { type: "text", text: "" }] }],
+        watermark: { type: "log.synced", aggregateID: sessionID, seq: 11 },
+      }),
+    })
+    const delta = (ordinal: number, delta: string) => test.relay.pushEvent("ses_a", {
+      type: "session.text.delta", sourceEpoch: "epoch_1", data: { sessionID: "ses_a", assistantMessageID: "msg_reply", ordinal, delta },
+    })
+    try {
+      await test.store.load()
+      await test.runUntil(() => test.store.state().sessions.length > 0)
+      const selection = test.store.selectSession("ses_a")
+      await test.runUntil(() => test.relay.requests.some((request) => request.operation === "session.snapshot"))
+      delta(0, "lo")
+      delta(1, "Next")
+      await test.runUntil(() => textOf(test.store.state().view).includes("Next"))
+      expect(textOf(test.store.state().view)).toEqual(["lo", "Next"])
+      reply.resolve()
+      await selection
+      expect(test.store.state().view?.watermark).toBe(11)
+      expect(textOf(test.store.state().view)).toEqual(["Hello", "Next"])
+      delta(0, " stale")
+      delta(1, " part")
+      await test.runUntil(() => textOf(test.store.state().view).includes("Next part"))
+      expect(textOf(test.store.state().view)).toEqual(["Hello", "Next part"])
+      expect(test.relay.requests.filter((request) => request.operation === "session.snapshot")).toHaveLength(1)
+    } finally {
+      reply.resolve()
       await test.stop()
     }
   })

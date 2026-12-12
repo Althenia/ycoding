@@ -23,9 +23,9 @@ export function SessionStatusDetails() {
   const remote = useRemote()
   const view = () => remote.state().view
   const modes = () => view()?.autonomy?.effective ?? view()?.autonomy
-  const asleep = () => view()?.autonomy?.effective?.asleep ?? view()?.autonomy?.sleep !== undefined
+  const deferred = () => view()?.autonomy?.effective?.deferred ?? view()?.autonomy?.defer !== undefined
   const reachable = () => remote.state().transport.kind === "open" && remote.state().connection.kind === "connected"
-  const keepAwake = createRemoteQuery(remote.store.queryClient, () => remote.queries.keepAwake(remote.scope(), asleep() && reachable()))
+  const keepAwake = createRemoteQuery(remote.store.queryClient, () => remote.queries.keepAwake(remote.scope(), deferred() && reachable()))
   const machineMaySleep = () => {
     const read = keepAwake().data
     return read?.read === "ready" && read.status !== undefined && read.status.state !== "on"
@@ -33,12 +33,12 @@ export function SessionStatusDetails() {
   const review = () => { const selected = view(); return selected === undefined ? 0 : reviewItemsInScope(selected).length }
   const statusModes = () => [
     ...(modes() === undefined ? [] : autonomySummary(modes()!).chips.filter((chip) => chip.mode !== "manual").map((chip) => ({ key: chip.key, label: chip.label, tone: chip.mode === "yolo" ? "attention" : chip.mode === "auto" ? "on" : "neutral" }))),
-    ...(asleep() ? [machineMaySleep() ? { key: "sleep", label: "asleep · machine may sleep", tone: "attention" } : { key: "sleep", label: "asleep", tone: "on" }] : []),
+    ...(deferred() ? [machineMaySleep() ? { key: "defer", label: "deferred · machine may sleep", tone: "attention" } : { key: "defer", label: "deferred", tone: "on" }] : []),
     ...(review() > 0 ? [{ key: "review", label: `review ${review()}`, tone: "attention" }] : []),
   ]
   return <div class="session-status session-status--metadata" role="group" aria-label="Session status details">
-    <Show when={statusModes().length > 0}><span class="session-status__modes"><For each={statusModes()}>{(mode) => <span class={`session-status__mode session-status__mode--${mode.tone}`} data-mode={mode.key} title={mode.label}><span class="session-status__mode-full">{mode.label}</span></span>}</For></span></Show>
-    <Show when={view()?.autonomy?.goal?.status === "active"}><span class="session-status__active-goal" role="status" title={view()?.autonomy?.goal?.text}>Goal active · {view()?.autonomy?.goal?.text}</span></Show>
+    <Show when={statusModes().length > 0}><span class="session-status__modes"><For each={statusModes()}>{(mode) => <span class={`session-status__mode session-status__mode--${mode.tone}`} data-mode={mode.key} data-tooltip={mode.label}><span class="session-status__mode-full">{mode.label}</span></span>}</For></span></Show>
+    <Show when={view()?.autonomy?.goal?.status === "active"}><span class="session-status__active-goal" role="status" data-tooltip={view()?.autonomy?.goal?.text}>Goal active · {view()?.autonomy?.goal?.text}</span></Show>
   </div>
 }
 
@@ -131,7 +131,7 @@ export function ComposerStatus() {
   const goalPanel = () => <Show when={goal()?.status === "active"} fallback={<form onSubmit={(event) => { event.preventDefault(); if (!draft().trim()) return; void remote.store.setGoal(draft().trim()).then((accepted) => { if (!accepted) return; setDraft(""); dismissGoal() }) }}><label for="session-status-goal">Goal</label><input id="session-status-goal" type="text" aria-label="Goal" placeholder="Describe the objective" autofocus value={draft()} onInput={(event) => setDraft(event.currentTarget.value)} /><button type="submit" disabled={!draft().trim() || goalSetting()}>Set goal</button></form>}><p>{goal()?.text}</p><span>{goal()?.status} · iteration {goal()?.iteration} · no progress {goal()?.noProgress}/{goal()?.maxNoProgress}</span><button type="button" onClick={() => { dismissGoal(); void remote.store.stopGoal() }}>Stop goal</button></Show>
   return <div class="session-status" role="group" aria-label="Session status and autonomy">
     <Show when={view()?.autonomy}>
-    <button ref={autonomousTrigger} type="button" class="session-status__autonomous-trigger" aria-label={`Autonomous: ${autonomyLabels(modes()!).join(", ")}`} title={`Autonomous: ${autonomyLabels(modes()!).join(", ")}`} aria-haspopup="dialog" aria-expanded={autonomousOpen()} onClick={() => setAutonomousOpen(true)}><span class="session-status__autonomous-icon"><Icon name="shield" size={16} /></span><span class="session-status__autonomous-full">{summary().label}</span><span class="session-status__autonomous-word">{autonomyPhoneWord(modes()!)}</span></button>
+    <button ref={autonomousTrigger} type="button" class="session-status__autonomous-trigger" aria-label={`Autonomous: ${autonomyLabels(modes()!).join(", ")}`} data-tooltip={`Autonomous: ${autonomyLabels(modes()!).join(", ")}`} aria-haspopup="dialog" aria-expanded={autonomousOpen()} onClick={() => setAutonomousOpen(true)}><span class="session-status__autonomous-icon"><Icon name="shield" size={16} /></span><span class="session-status__autonomous-full">{summary().label}</span><span class="session-status__autonomous-word">{autonomyPhoneWord(modes()!)}</span></button>
     <button ref={goalTrigger} type="button" class="session-status__goal-trigger" classList={{ "session-status__goal-trigger--active": goalActive() || goalSetting() }} aria-label={goalSetting() ? "Setting goal" : goalActive() ? "Goal active" : "Goal off"} aria-busy={goalSetting() ? "true" : undefined} aria-haspopup="dialog" aria-expanded={goalControlExpanded({ popover: open() === "goal", leaving: leaving(), sheet: goalSheet() })} onClick={toggle}><span class="session-status__goal-label">Goal</span><Show when={goalActive()}>{" "}<span class="session-status__goal-count" aria-hidden="true">{goal()?.iteration}</span></Show><Show when={goalSetting()}><span class="session-status__goal-progress" aria-hidden="true"><span>Goal…</span><DotTrail /></span></Show></button>
     <Show when={open()}><Portal><div ref={popover} class="session-status__popover" classList={{ "session-status__goal-popover": open() === "goal", "session-status__popover--leaving": leaving() }} role="dialog" aria-label="Goal details" aria-hidden={leaving() ? "true" : undefined} inert={leaving()} style={{ left: `${position().left}px`, top: `${position().top}px`, width: `${position().width}px` }} onAnimationEnd={finish} onAnimationCancel={finish} onKeyDown={(event) => { if (event.key === "Escape" && !leaving()) { event.preventDefault(); close(true) } }}>
       <Show when={open() === "goal"}>{goalPanel()}</Show>
