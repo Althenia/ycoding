@@ -5,14 +5,16 @@ import { visibleProviders, type UsageProvider } from "./usage-model"
 
 test("quota cards select supported configured snapshots independently of names and profile labels", () => {
   const base: UsageProvider = { providerID: "synthetic", label: "Same name", profile: "Same profile", status: "available", source: "provider_api", stability: "stable", updatedAt: 1, windows: [] }
+  const window = { id: "week", label: "Weekly", unit: "percent" as const, used: 10 }
   const snapshots: readonly UsageProvider[] = [
-    { ...base, status: "unsupported" },
+    { ...base, status: "unsupported", windows: [window] },
+    { ...base, windows: [window] },
     base,
     { ...base, status: "unauthorized" },
     { ...base, status: "error", message: "HTTP 429" },
     { ...base, status: "error", message: "Fetch failed" },
   ]
-  expect(visibleProviders(snapshots)).toEqual(snapshots.slice(1))
+  expect(visibleProviders(snapshots)).toEqual([...snapshots.slice(1, 2), ...snapshots.slice(4)])
 })
 
 const forecast = { state: "estimated" as const, evidence: "medium" as const, unit: "percent", updatedAt: 600_000, ratePerHour: 12 }

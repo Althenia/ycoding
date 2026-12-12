@@ -368,6 +368,7 @@ pub(crate) fn record(event: &Ephemeral, epoch: &LosslessString) -> R<v5::EventRe
         Data::SkillUpdated(_) => {
             envelope!(SkillUpdated, PublicEventSkillUpdated, Default::default())
         }
+        Data::LspUpdated(_) => envelope!(LspUpdated, PublicEventLspUpdated, Default::default()),
         Data::PtyCreated(data) => envelope!(
             PtyCreated,
             PublicEventPtyCreated,

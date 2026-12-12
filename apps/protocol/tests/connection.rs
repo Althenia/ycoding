@@ -5803,3 +5803,336 @@ fn ping_arriving_without_tiny_room_emits_pong_once_room_frees() {
     ));
     assert!(client.poll(8).is_empty());
 }
+
+fn transfer_abort_descriptor() -> v5::OperationDescriptor {
+    let mut descriptor = generated_relay_operation();
+    descriptor.error_types.clear();
+    descriptor
+}
+
+fn transfer_abort_pair(offer: bool, acknowledge: bool) -> (Binding, Binding, v5::Frame, v5::Frame) {
+    let descriptors = vec![transfer_abort_descriptor()];
+    let mut browser = Binding::new(
+        config(v5::PeerRole::RemoteClient, v5::PeerRole::Relay),
+        descriptors.clone(),
+        0,
+    )
+    .unwrap();
+    let mut relay = Binding::new(
+        config(v5::PeerRole::Relay, v5::PeerRole::RemoteClient),
+        descriptors,
+        0,
+    )
+    .unwrap();
+    if offer {
+        browser.enable_transfer_abort().unwrap();
+    }
+    if acknowledge {
+        relay.enable_transfer_abort().unwrap();
+    }
+    let hello = send(browser.start(0).unwrap());
+    let ready = send(relay.receive(hello.clone(), hello.encoded_len() as u64, 1));
+    let ping = send(browser.receive(ready.clone(), ready.encoded_len() as u64, 2));
+    relay.receive(ping.clone(), ping.encoded_len() as u64, 3);
+    let pong = send(relay.poll(3));
+    browser.receive(pong.clone(), pong.encoded_len() as u64, 3);
+    (browser, relay, hello, ready)
+}
+
+fn offered(frame: &v5::Frame) -> bool {
+    let capabilities = match &frame.body {
+        Some(v5::frame::Body::Hello(hello)) => &hello.capabilities,
+        Some(v5::frame::Body::Ready(ready)) => &ready.capabilities,
+        _ => panic!("handshake"),
+    };
+    capabilities
+        .as_ref()
+        .and_then(|capabilities| capabilities.transfer_abort)
+        == Some(true)
+}
+
+fn relay_settlement(code: v5::ConnectorErrorCode) -> v5::TypedPayload {
+    v5::TypedPayload {
+        type_name: v5::ConnectorError::full_name(),
+        payload: v5::ConnectorError {
+            code: code as i32,
+            message: ycoding_protocol::encode_lossless(
+                &"agent-lost: the machine disconnected"
+                    .encode_utf16()
+                    .collect::<Vec<_>>(),
+            ),
+        }
+        .encode_to_vec(),
+    }
+}
+
+fn started_transfer(
+    browser: &mut Binding,
+    relay: &mut Binding,
+    transfer_id: &str,
+    now: u64,
+) -> (String, u64) {
+    let id = workspace_list(browser, now);
+    let request = send(browser.poll(now));
+    relay.receive(request.clone(), request.encoded_len() as u64, now);
+    relay
+        .queue_frame(
+            v5::frame::Body::BulkStart(v5::BulkStart {
+                request_id: id.clone(),
+                transfer_id: transfer_id.into(),
+                operation_id: transfer_abort_descriptor().operation_id,
+                type_name: transfer_abort_descriptor().result_type,
+                content_kind: v5::ContentKind::TypedMessage as i32,
+                byte_count: 8,
+                chunk_count: 2,
+            }),
+            now,
+        )
+        .unwrap();
+    let start = send(relay.poll(now));
+    let ordinal = start.delivery_ordinal.unwrap();
+    assert!(
+        !browser
+            .receive(start.clone(), start.encoded_len() as u64, now)
+            .iter()
+            .any(|decision| matches!(decision, Decision::Closed(_)))
+    );
+    relay
+        .queue_frame(
+            v5::frame::Body::BulkPiece(v5::BulkPiece {
+                transfer_id: transfer_id.into(),
+                index: 0,
+                offset: 0,
+                data: vec![0; 4],
+            }),
+            now,
+        )
+        .unwrap();
+    let piece = send(relay.poll(now));
+    assert!(
+        !browser
+            .receive(piece.clone(), piece.encoded_len() as u64, now)
+            .iter()
+            .any(|decision| matches!(decision, Decision::Closed(_)))
+    );
+    (id, ordinal)
+}
+
+fn early_end(transfer_id: &str, byte_count: u64, code: v5::ConnectorErrorCode) -> v5::frame::Body {
+    v5::frame::Body::BulkEnd(v5::BulkEnd {
+        transfer_id: transfer_id.into(),
+        byte_count,
+        outcome: Some(v5::bulk_end::Outcome::Error(relay_settlement(code))),
+    })
+}
+
+#[test]
+fn transfer_abort_is_negotiated_only_when_the_remote_client_offers_and_the_relay_acknowledges() {
+    for (offer, acknowledge) in [(true, true), (true, false), (false, true), (false, false)] {
+        let (browser, relay, hello, ready) = transfer_abort_pair(offer, acknowledge);
+        assert_eq!(offered(&hello), offer);
+        assert_eq!(offered(&ready), offer && acknowledge);
+        assert_eq!(
+            (browser.transfer_abort(), relay.transfer_abort()),
+            (offer && acknowledge, offer && acknowledge)
+        );
+    }
+    let descriptors = vec![transfer_abort_descriptor()];
+    let mut agent = Binding::new(
+        config(v5::PeerRole::Agent, v5::PeerRole::Relay),
+        descriptors.clone(),
+        0,
+    )
+    .unwrap();
+    let mut relay = Binding::new(
+        config(v5::PeerRole::Relay, v5::PeerRole::Agent),
+        descriptors,
+        0,
+    )
+    .unwrap();
+    agent.enable_transfer_abort().unwrap();
+    relay.enable_transfer_abort().unwrap();
+    let hello = send(agent.start(0).unwrap());
+    assert!(!offered(&hello));
+    let ready = send(relay.receive(hello.clone(), hello.encoded_len() as u64, 1));
+    assert!(!offered(&ready));
+    assert!(!relay.transfer_abort());
+}
+
+#[test]
+fn a_relay_decoder_that_predates_the_capability_ignores_it_as_an_unknown_hello_field() {
+    let mut relay = Connection::new(
+        config(v5::PeerRole::Relay, v5::PeerRole::RemoteClient),
+        vec![transfer_abort_descriptor()],
+        0,
+    )
+    .unwrap();
+    let mut hello = v5::Hello {
+        revision: 5,
+        contract_digest: vec![0; 32],
+        role: v5::PeerRole::RemoteClient as i32,
+        receive_windows: v5::ReceiveWindows {
+            normal_bytes: 1 << 20,
+            event_bytes: 1 << 20,
+            bulk_bytes: 1 << 19,
+        },
+        capabilities: None,
+    }
+    .encode_to_vec();
+    hello.extend([15 << 3, 1]);
+    let mut bytes = vec![0x08, 0x05, (10 << 3) | 2, hello.len() as u8];
+    bytes.extend(hello);
+    assert!(ycoding_protocol::decode_strict::<v5::Frame>(&bytes).is_err());
+    let frame = ycoding_protocol::decode_compatible::<v5::Frame>(&bytes).unwrap();
+    let token = relay.admit_incoming(bytes.len() as u64).unwrap();
+    let decisions = relay.accept_incoming(&token, frame, 1).unwrap();
+    assert!(
+        !decisions
+            .iter()
+            .any(|decision| matches!(decision, Decision::Closed(_)))
+    );
+    assert!(!relay.transfer_abort());
+}
+
+#[test]
+fn a_remote_client_refuses_an_acknowledgment_it_never_offered() {
+    let descriptors = vec![transfer_abort_descriptor()];
+    let mut browser = Binding::new(
+        config(v5::PeerRole::RemoteClient, v5::PeerRole::Relay),
+        descriptors.clone(),
+        0,
+    )
+    .unwrap();
+    let mut relay = Binding::new(
+        config(v5::PeerRole::Relay, v5::PeerRole::RemoteClient),
+        descriptors,
+        0,
+    )
+    .unwrap();
+    relay.enable_transfer_abort().unwrap();
+    let hello = send(browser.start(0).unwrap());
+    let mut ready = send(relay.receive(hello.clone(), hello.encoded_len() as u64, 1));
+    if let Some(v5::frame::Body::Ready(body)) = &mut ready.body {
+        body.capabilities = Some(v5::PeerCapabilities {
+            transfer_abort: Some(true),
+        });
+    }
+    assert!(
+        browser
+            .receive(ready.clone(), ready.encoded_len() as u64, 2)
+            .iter()
+            .any(|decision| matches!(decision, Decision::Closed(close) if close.code == 1008))
+    );
+}
+
+#[test]
+fn a_negotiated_relay_terminal_settles_only_its_transfer_and_frees_the_slot() {
+    for code in [
+        v5::ConnectorErrorCode::AgentUnavailable,
+        v5::ConnectorErrorCode::OutcomeUnknown,
+    ] {
+        let (mut browser, mut relay, _, _) = transfer_abort_pair(true, true);
+        let sibling = workspace_list(&mut browser, 4);
+        let request = send(browser.poll(4));
+        relay.receive(request.clone(), request.encoded_len() as u64, 4);
+        for round in 0..4u64 {
+            let now = 10 + round;
+            let transfer = format!("relay-transfer-{round}");
+            let (id, _) = started_transfer(&mut browser, &mut relay, &transfer, now);
+            assert_eq!(relay.outgoing_transfer_bytes(&transfer), Some(4));
+            relay
+                .queue_frame(early_end(&transfer, 4, code), now)
+                .unwrap();
+            let end = send(relay.poll(now));
+            let decisions = browser.receive(end.clone(), end.encoded_len() as u64, now);
+            assert!(
+                decisions.iter().any(|decision| matches!(decision, Decision::Settled { request_id, outcome: Outcome::Rejected(payload) } if request_id == &id && payload == &relay_settlement(code))),
+                "{decisions:?}"
+            );
+            assert_eq!(
+                decisions
+                    .iter()
+                    .filter(|decision| matches!(
+                        decision,
+                        Decision::Settled { .. } | Decision::Closed(_)
+                    ))
+                    .count(),
+                1
+            );
+            assert_eq!(relay.outgoing_transfer_bytes(&transfer), None);
+            for _ in 0..4 {
+                if let Some(frame) =
+                    browser
+                        .poll(now)
+                        .into_iter()
+                        .find_map(|decision| match decision {
+                            Decision::Send(frame) => Some(frame),
+                            _ => None,
+                        })
+                {
+                    relay.receive(frame.clone(), frame.encoded_len() as u64, now);
+                }
+            }
+        }
+        relay
+            .respond(
+                v5::Result {
+                    request_id: sibling.clone(),
+                    operation_id: transfer_abort_descriptor().operation_id,
+                    settlement: v5::Settlement::Completed as i32,
+                    outcome: Some(v5::result::Outcome::Error(relay_settlement(
+                        v5::ConnectorErrorCode::AgentUnavailable,
+                    ))),
+                },
+                30,
+            )
+            .unwrap();
+        let result = send(relay.poll(30));
+        assert!(
+            browser
+                .receive(result.clone(), result.encoded_len() as u64, 30)
+                .iter()
+                .any(|decision| matches!(decision, Decision::Settled { request_id, .. } if request_id == &sibling))
+        );
+    }
+}
+
+#[test]
+fn an_unnegotiated_or_malformed_relay_terminal_is_refused() {
+    let (mut browser, mut relay, _, _) = transfer_abort_pair(true, false);
+    started_transfer(&mut browser, &mut relay, "legacy", 4);
+    assert_eq!(
+        relay.queue_frame(
+            early_end("legacy", 4, v5::ConnectorErrorCode::AgentUnavailable),
+            5
+        ),
+        Err(ProtocolError::Malformed)
+    );
+    for (negotiated, byte_count, code) in [
+        (false, 4, v5::ConnectorErrorCode::AgentUnavailable),
+        (true, 4, v5::ConnectorErrorCode::UnknownOperation),
+        (true, 8, v5::ConnectorErrorCode::OutcomeUnknown),
+    ] {
+        let (mut browser, mut relay, _, _) = transfer_abort_pair(true, negotiated);
+        let (_, ordinal) = started_transfer(&mut browser, &mut relay, "raw", 4);
+        let frame = established_frame(
+            early_end("raw", byte_count, code),
+            v5::LedgerClass::Normal,
+            ordinal + 1,
+        );
+        let decisions = browser.receive(frame.clone(), frame.encoded_len() as u64, 5);
+        assert!(
+            decisions
+                .iter()
+                .any(|decision| matches!(decision, Decision::Closed(close) if close.code == 1002)),
+            "{decisions:?}"
+        );
+        assert!(
+            decisions.iter().all(|decision| !matches!(
+                decision,
+                Decision::Settled { outcome, .. } if !matches!(outcome, Outcome::Unknown)
+            )),
+            "{decisions:?}"
+        );
+    }
+}

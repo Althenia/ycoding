@@ -1140,6 +1140,55 @@ fn child_raised_guardrail_docks_immediately_in_root_without_syncing() {
 }
 
 #[test]
+fn a_restart_hold_docks_one_typed_recovery_decision_instead_of_a_free_text_child_question() {
+    use decision::Kind::*;
+    let size = (110, 34);
+    let mut app = live_session();
+    let question = json!({"id":"qst_restart","time":5,"deferred":true,
+        "text":"The service restarted while these tool calls were running: shell. Their effects are unknown and they were not retried. Await a Continue or Stop decision through the review box."});
+    let held = json!({"sessionID":"ses_child","parentID":"ses_live","agent":"build","description":"Fix",
+        "state":"waiting","question":question});
+    let recovery = json!({"itemID":"rvw_task_restart_ses_child_3","sessionID":"ses_child","rootSessionID":"ses_live",
+        "kind":"recovery","reason":"restart","origin":{"questionID":"qst_restart"},
+        "payload":{"type":"recovery","tools":[{"messageID":"msg_child","callID":"call_shell","name":"shell"}]}});
+    let decisions = [(ChildQuestion, held), (Review, recovery)]
+        .iter()
+        .filter_map(|(kind, item)| decision::Pending::parse(*kind, "ses_live", item))
+        .collect::<Vec<_>>();
+    sync_live_session(&mut app, 4, false, decisions);
+    app.apply_decision_event(&json!({
+        "sourceEpoch": "live-epoch",
+        "type": "session.task.updated",
+        "data": {"sessionID":"ses_child","parentID":"ses_live","change":{"type":"question_asked","question":question}}
+    }));
+
+    assert!(matches!(app.modal, Modal::Decision));
+    let visible = screen(&app, size);
+    assert!(visible.contains("Restart recovery"), "{visible}");
+    assert!(visible.contains("shell"), "{visible}");
+    assert!(!visible.contains("Subagent question"), "{visible}");
+    assert!(!visible.contains("free text"), "{visible}");
+    assert!(!visible.contains("1 of 2"), "{visible}");
+    assert_eq!(app.decisions.len(), 1);
+    assert_eq!(
+        app.decision_draft.as_ref().unwrap().request.actions,
+        ["Continue", "Stop"]
+    );
+    assert!(!app.decision_draft.as_ref().unwrap().request.plain_answer);
+
+    app.edit(Key::Tab, size);
+    let Action::Control(_, call, _) = app.edit(Key::Enter, size) else {
+        panic!("expected a typed recovery decision");
+    };
+    assert_eq!(call.operation, "session.review.decide");
+    assert_eq!(
+        call.request,
+        json!({"params":{"sessionID":"ses_child","itemID":"rvw_task_restart_ses_child_3"},
+            "payload":{"decision":{"kind":"recovery","choice":"continue"}}})
+    );
+}
+
+#[test]
 fn two_queued_requests_show_position_and_settling_docks_second_immediately() {
     let size = (110, 34);
     let mut app = live_session();

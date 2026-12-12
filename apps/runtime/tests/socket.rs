@@ -76,6 +76,7 @@ fn hello(revision: u32, digest: Vec<u8>, role: v5::PeerRole) -> v5::frame::Body 
             event_bytes: 1 << 20,
             bulk_bytes: 1 << 19,
         },
+        capabilities: None,
     })
 }
 
@@ -459,10 +460,7 @@ async fn test_024_every_post_ready_frame_class_requires_its_connection_epoch() {
             .lines()
             .map(|line| line.split('\t').collect::<Vec<_>>())
         {
-            if row[1] != "ycoding.v5.Frame"
-                || row[2] != "valid"
-                || matches!(row[0], "hello" | "ready")
-            {
+            if row[1] != "ycoding.v5.Frame" || row[2] != "valid" {
                 continue;
             }
             let bytes: Vec<u8> = (0..row[4].len())
@@ -470,6 +468,12 @@ async fn test_024_every_post_ready_frame_class_requires_its_connection_epoch() {
                 .map(|index| u8::from_str_radix(&row[4][index..index + 2], 16).unwrap())
                 .collect();
             let original = v5::Frame::decode(bytes.as_slice()).unwrap();
+            if matches!(
+                original.body,
+                Some(v5::frame::Body::Hello(_) | v5::frame::Body::Ready(_))
+            ) {
+                continue;
+            }
             classes.insert(match original.body.as_ref().unwrap() {
                 v5::frame::Body::Request(_) => "request",
                 v5::frame::Body::Result(_) => "result",

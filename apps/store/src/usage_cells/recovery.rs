@@ -8,6 +8,7 @@ use std::sync::{
 
 const REBUILD: &str = "usage_cells.rebuild";
 const COVERAGE: Error = Error::Incompatible("prepared Usage source coverage is unproven");
+const VALIDATION_BATCH: usize = 2048;
 
 type Listener = (Arc<()>, Box<dyn FnOnce() + Send>);
 
@@ -164,7 +165,7 @@ impl Validation {
 
 impl Progress {
     fn inspect(&mut self, snapshot: &Snapshot) -> Result<bool, Error> {
-        let mut remaining = BATCH;
+        let mut remaining = VALIDATION_BATCH;
         while self.table < TABLES.len() && remaining > 0 {
             let name = TABLES[self.table].name;
             let table = snapshot.read.open_table(definition(name))?;
@@ -176,10 +177,7 @@ impl Progress {
             let mut last = None;
             let mut damaged = false;
             let mut count = 0;
-            for entry in table
-                .range::<&[u8]>((lower, Bound::Unbounded))?
-                .take(remaining)
-            {
+            for entry in table.range((lower, Bound::Unbounded))?.take(remaining) {
                 let (key, value) = entry?;
                 damaged |= decimal::repairable_row(name, key.value(), value.value())?;
                 last = Some(key.value().to_vec());
@@ -224,24 +222,33 @@ impl Coverage {
             }
             self.fact_after.clear();
         }
-        let leaves = snapshot.scan::<LeafTable>(
-            if self.after.is_empty() {
-                Bound::Unbounded
-            } else {
-                Bound::Excluded(&self.after)
-            },
-            Bound::Unbounded,
-            BATCH,
-        )?;
-        for leaf in &leaves {
-            if let Some(id) = missing_source(snapshot, leaf)? {
+        let table = snapshot.read.open_table(definition(LeafTable::NAME))?;
+        let lower = if self.after.is_empty() {
+            Bound::Unbounded
+        } else {
+            Bound::Excluded(self.after.as_slice())
+        };
+        let mut count = 0;
+        let mut last = None;
+        for entry in table.range((lower, Bound::Unbounded))?.take(BATCH) {
+            let (key, value) = entry?;
+            let leaf = LeafTable::decode(value.value())?;
+            let key_bytes = key.value();
+            if key_bytes != LeafTable::primary_key(&leaf)
+                && key_bytes != legacy_v2_leaf_key(&leaf.family, &leaf.source_id, leaf.span)
+            {
+                return Err(COVERAGE);
+            }
+            if let Some(id) = missing_source(snapshot, &leaf)? {
                 self.missing.insert(id);
             }
+            last = Some(key_bytes.to_vec());
+            count += 1;
         }
-        if let Some(last) = leaves.last() {
-            self.after = LeafTable::primary_key(last);
+        if let Some(last) = last {
+            self.after = last;
         }
-        if !self.missing.is_empty() || leaves.len() == BATCH {
+        if !self.missing.is_empty() || count == BATCH {
             return Ok(false);
         }
         if self.after.is_empty() {
@@ -363,4 +370,71 @@ pub(super) fn finish(tx: &mut Write<'_>) -> Result<bool, Error> {
         tx.delete::<resources::SequenceTable>(&key())?;
     }
     Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Metadata, Options, Store, native};
+
+    #[test]
+    fn validation_inspect_scans_up_to_validation_batch_rows_per_snapshot() {
+        let store = Store::disposable(
+            Options::core(),
+            native::catalog(native::DatabaseKind::Core),
+            Metadata::new([88; 16], 1),
+        )
+        .unwrap();
+        let sample = Cell {
+            family: "backend".into(),
+            span: 1,
+            bucket: 0,
+            dimensions: Dimensions {
+                session_id: "ses_validation".into(),
+                project_id: "prj_validation".into(),
+                directory: "/validation".into(),
+                workspace_id: None,
+                session_updated: 0,
+                agent: "build".into(),
+                source: "step".into(),
+                model: session::Document::new(
+                    ycoding_schema::parse_json(r#"{"providerID":"local","id":"synthetic"}"#)
+                        .unwrap(),
+                )
+                .unwrap(),
+                anchor_session_id: None,
+                anchor_input_id: None,
+                input_key: None,
+                task_path: vec![],
+            },
+            counts: vec![0; COUNTS.len()],
+            amounts: vec![Decimal::default(); AMOUNTS.len()],
+            generation_rate: 0.0,
+        };
+        let total = VALIDATION_BATCH + 12;
+        for chunk in (0..total).collect::<Vec<_>>().chunks(256) {
+            let chunk = chunk.to_vec();
+            let base = sample.clone();
+            store
+                .submit(move |tx| {
+                    for index in chunk {
+                        let mut cell = base.clone();
+                        cell.bucket = index as i64;
+                        tx.put::<CellTable>(&cell)?;
+                    }
+                    Ok(())
+                })
+                .unwrap()
+                .wait()
+                .unwrap();
+        }
+        let snapshot = store.snapshot().unwrap();
+        let mut progress = Progress::default();
+        assert!(!progress.inspect(&snapshot).unwrap());
+        assert!(!progress.damaged);
+        assert!(progress.inspect(&snapshot).unwrap());
+        assert!(!progress.damaged);
+        drop(snapshot);
+        store.shutdown().unwrap();
+    }
 }

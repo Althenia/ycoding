@@ -229,7 +229,7 @@ fn rewrite<T: TableSpec>(
     let mut after: Option<Vec<u8>> = None;
     loop {
         let batch = table
-            .range::<&[u8]>((
+            .range((
                 after.as_deref().map_or(Bound::Unbounded, Bound::Excluded),
                 Bound::Unbounded,
             ))?

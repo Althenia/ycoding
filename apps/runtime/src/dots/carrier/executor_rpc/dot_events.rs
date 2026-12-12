@@ -12,7 +12,6 @@ use see::sync as watch;
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     future::Future,
-    ops::Bound,
     pin::Pin,
     sync::{
         Arc, Mutex, OnceLock,
@@ -27,16 +26,17 @@ use ycoding_core::{
         native::{self, Configuration, direct::Authority},
     },
     event_feed::{self, Feed, Item, Scope},
-    session::{orchestration, review_fold, store},
+    session::{index::SessionIndexSnapshot, orchestration, review_fold, store},
     tools::{code_mode::Cancellation, external},
     ycoding_ai::llm::{ToolDefinition, ToolOutput},
     ycoding_schema::{
         DomainDecode, DomainEncode, JsonObject, JsonValue, LosslessString, ObjectEncoder, Presence,
         mcp_events, schema::NonNegativeInt, session, session_error, session_review, stringify_json,
     },
-    ycoding_store::{self, TableSpec, session::SessionTable},
+    ycoding_store,
 };
 
+const ANCESTOR_CHAIN_LIMIT: usize = 64;
 const NON_APPROVAL_DISCLAIMER: &str =
     "Event delivery is informational; it approves nothing and answers no decision.";
 const SUBSCRIPTION_INSTRUCTIONS: &str = "Subscription active. End your turn now and do not poll; YCoding will wake this thread with a short event message when matching events fire.";
@@ -1058,17 +1058,21 @@ impl DotEventRouter {
         state.boards_order.clear();
     }
 
-    fn pending_decisions(
+    async fn pending_decisions(
         &self,
         session_id: Option<&str>,
         include_descendants: bool,
         events: &[String],
     ) -> Vec<PendingDecision> {
-        self.0
-            .pending_reader
-            .get()
-            .map(|reader| reader(session_id, include_descendants, events))
-            .unwrap_or_default()
+        let Some(reader) = self.0.pending_reader.get().cloned() else {
+            return Vec::new();
+        };
+        let (session_id, events) = (session_id.map(str::to_owned), events.to_vec());
+        ycoding_core::exec::spawn_blocking(move || {
+            reader(session_id.as_deref(), include_descendants, &events)
+        })
+        .await
+        .unwrap_or_default()
     }
 
     pub async fn thread_name(&self, thread_id: &str) -> Option<String> {
@@ -1522,6 +1526,7 @@ impl DotEventRouter {
                         },
                         Some(push),
                     )
+                    .await
                 }
                 Some("webhook") => {
                     if require_wake {
@@ -1561,19 +1566,22 @@ impl DotEventRouter {
             _ => return invalid("target must be a nonempty string"),
         };
         match self.resolve_target(&target, context).await {
-            Ok(resolved_thread_id) => self.register_subscription(
-                request_id,
-                SubscriptionFingerprint {
-                    session_id,
-                    include_descendants,
-                    events,
-                    delivery: SubscriptionDelivery::DotThread {
-                        target,
-                        resolved_thread_id,
+            Ok(resolved_thread_id) => {
+                self.register_subscription(
+                    request_id,
+                    SubscriptionFingerprint {
+                        session_id,
+                        include_descendants,
+                        events,
+                        delivery: SubscriptionDelivery::DotThread {
+                            target,
+                            resolved_thread_id,
+                        },
                     },
-                },
-                context.push.clone().filter(StdioPush::is_open),
-            ),
+                    context.push.clone().filter(StdioPush::is_open),
+                )
+                .await
+            }
             Err((code, message)) => {
                 if !explicit_target
                     && let Some(push) = context.push.clone().filter(StdioPush::is_open)
@@ -1581,37 +1589,41 @@ impl DotEventRouter {
                     if require_wake {
                         return wake_required_failure(Some(&message));
                     }
-                    return self.register_subscription(
-                        request_id,
-                        SubscriptionFingerprint {
-                            session_id,
-                            include_descendants,
-                            events,
-                            delivery: SubscriptionDelivery::Mcp {
-                                connection_id: push.connection_id.clone(),
-                                current_thread_id: context.thread_id.clone(),
-                                fallback_reason: Some(message),
+                    return self
+                        .register_subscription(
+                            request_id,
+                            SubscriptionFingerprint {
+                                session_id,
+                                include_descendants,
+                                events,
+                                delivery: SubscriptionDelivery::Mcp {
+                                    connection_id: push.connection_id.clone(),
+                                    current_thread_id: context.thread_id.clone(),
+                                    fallback_reason: Some(message),
+                                },
                             },
-                        },
-                        Some(push),
-                    );
+                            Some(push),
+                        )
+                        .await;
                 }
                 failed(code, &message)
             }
         }
     }
 
-    fn register_subscription(
+    async fn register_subscription(
         &self,
         request_id: String,
         fingerprint: SubscriptionFingerprint,
         mcp_push: Option<StdioPush>,
     ) -> external::Outcome {
-        let pending = self.pending_decisions(
-            fingerprint.session_id.as_deref(),
-            fingerprint.include_descendants,
-            &fingerprint.events,
-        );
+        let pending = self
+            .pending_decisions(
+                fingerprint.session_id.as_deref(),
+                fingerprint.include_descendants,
+                &fingerprint.events,
+            )
+            .await;
         let mut state = self
             .0
             .state
@@ -2726,42 +2738,21 @@ pub fn locations_pending_reader(
             let need_subagent_questions =
                 wants("session.task.updated") || wants("session.question.changed");
             if (need_reviews || need_subagent_questions)
-                && let Ok(snapshot) = locations.client().snapshot()
+                && let Ok(index) = sessions.index_snapshot()
             {
-                let mut scope_ids = Vec::new();
-                let mut parent_ids = BTreeSet::new();
-                let mut after: Option<Vec<u8>> = None;
-                loop {
-                    let Ok(rows) = snapshot.scan::<SessionTable>(
-                        after.as_deref().map_or(Bound::Unbounded, Bound::Excluded),
-                        Bound::Unbounded,
-                        128,
-                    ) else {
-                        break;
-                    };
-                    let Some(last) = rows.last() else {
-                        break;
-                    };
-                    after = Some(SessionTable::primary_key(last));
-                    for row in rows {
-                        if row.time_archived.is_some() {
+                let scope = scoped_sessions(&index, filter_session_id, include_descendants);
+                let scoped = |id: &LosslessString| {
+                    index.get(id).is_some_and(|entry| {
+                        !entry.archived
+                            && id.as_str().is_some()
+                            && scope.as_ref().is_none_or(|scope| scope.contains(id))
+                    })
+                };
+                if need_reviews {
+                    for item in index.open_reviews_unarchived_map().values() {
+                        if !scoped(item.session_id.as_lossless()) {
                             continue;
                         }
-                        if row.id.as_str().is_some_and(&in_scope) {
-                            if let Some(parent_id) =
-                                row.parent_id.as_ref().and_then(|id| id.as_str())
-                            {
-                                parent_ids.insert(parent_id.to_owned());
-                            }
-                            scope_ids.push(row.id);
-                        }
-                    }
-                }
-                if need_reviews
-                    && !scope_ids.is_empty()
-                    && let Ok(folded) = review_fold::fold(&snapshot, &scope_ids)
-                {
-                    for item in folded.iter().filter(|item| item.is_open()) {
                         let Some(sid) = item.session_id.as_lossless().as_str() else {
                             continue;
                         };
@@ -2780,10 +2771,22 @@ pub fn locations_pending_reader(
                         });
                     }
                 }
-                if need_subagent_questions && !scope_ids.is_empty() {
-                    let scope_set = scope_ids
+                if need_subagent_questions {
+                    let parent_ids = index
+                        .status
+                        .active_tasks
                         .iter()
-                        .filter_map(|id| id.as_str().map(str::to_owned))
+                        .filter(|(child, task)| {
+                            task.state.as_str() == Some("waiting") && scoped(child)
+                        })
+                        .map(|(_, task)| &task.parent_id)
+                        .filter(|parent| {
+                            index
+                                .children_of(parent)
+                                .iter()
+                                .any(|sibling| scoped(sibling.info.id.as_lossless()))
+                        })
+                        .filter_map(|parent| parent.as_str().map(str::to_owned))
                         .collect::<BTreeSet<_>>();
                     for parent_str in parent_ids {
                         let Ok(parent_id) = session::Id::new(parent_str.as_str()) else {
@@ -2793,13 +2796,13 @@ pub fn locations_pending_reader(
                             continue;
                         };
                         for snapshot in snapshots {
+                            if !scoped(snapshot.task.session_id.as_lossless()) {
+                                continue;
+                            }
                             let Some(child_id) = snapshot.task.session_id.as_lossless().as_str()
                             else {
                                 continue;
                             };
-                            if !scope_set.contains(child_id) {
-                                continue;
-                            }
                             let Some(question) = snapshot.task.question else {
                                 continue;
                             };
@@ -2834,6 +2837,32 @@ pub fn locations_pending_reader(
             found
         },
     )
+}
+
+fn scoped_sessions(
+    index: &SessionIndexSnapshot,
+    filter_session_id: Option<&str>,
+    include_descendants: bool,
+) -> Option<BTreeSet<LosslessString>> {
+    let target = LosslessString::from(filter_session_id?);
+    let mut scope = BTreeSet::from([target.clone()]);
+    if !include_descendants {
+        return Some(scope);
+    }
+    let mut frontier = vec![target];
+    for _ in 1..ANCESTOR_CHAIN_LIMIT {
+        let next = frontier
+            .iter()
+            .flat_map(|parent| index.children_of(parent))
+            .map(|child| child.info.id.as_lossless().clone())
+            .filter(|child| scope.insert(child.clone()))
+            .collect::<Vec<_>>();
+        if next.is_empty() {
+            break;
+        }
+        frontier = next;
+    }
+    Some(scope)
 }
 
 fn encoded_id(value: &(impl DomainEncode + ?Sized)) -> Option<String> {
@@ -3346,7 +3375,7 @@ fn ancestor_chain(sessions: &store::Service, session_id: &str) -> Vec<String> {
     let mut chain = Vec::new();
     let mut current = Some(session_id.to_owned());
     while let Some(id) = current {
-        if chain.len() >= 64 || chain.contains(&id) {
+        if chain.len() >= ANCESTOR_CHAIN_LIMIT || chain.contains(&id) {
             break;
         }
         chain.push(id.clone());
@@ -6226,6 +6255,150 @@ mod tests {
         assert!(!bodies.iter().any(|body| body.contains("progressed")));
 
         router.shutdown().await;
+    }
+
+    #[compio::test]
+    async fn pending_child_questions_follow_the_task_parent_only_when_it_parents_a_scoped_session()
+    {
+        use ycoding_core::ycoding_schema::{
+            agent, model, provider, session_delivery, session_message, session_orchestration,
+            tool_invocation,
+        };
+
+        let production = crate::production::tests::fixture("{}", "{}");
+        let client = production.client();
+        let sessions = production.sessions();
+        let locations = production.locations();
+        let (root, _) = production.root_location(&locations);
+        let feed = Feed::attach(&client);
+        let messenger = MockMessenger::new();
+        let host = HostFixture::new().await;
+        let orchestration =
+            orchestration::Service::new(sessions.clone(), Arc::new(NoopOrchestrationExecution));
+        let router = DotEventRouter::with_messenger(
+            feed.clone(),
+            sessions.clone(),
+            Some(messenger.clone()),
+            Some(host.host.clone()),
+        )
+        .with_locations(locations.clone(), orchestration);
+
+        for (id, parent) in [
+            ("ses_tp_root", None),
+            ("ses_tp_child", Some("ses_tp_root")),
+            ("ses_tp_crossed", Some("ses_tp_child")),
+            ("ses_tp_outside", None),
+            ("ses_tp_stray", Some("ses_tp_child")),
+        ] {
+            create_session(&sessions, &root.project_id, &root.location, id, parent).await;
+        }
+        let now = crate::ids::now_millis();
+        for (child, task_parent, question) in [
+            ("ses_tp_crossed", "ses_tp_root", "qst_tp_crossed"),
+            ("ses_tp_stray", "ses_tp_outside", "qst_tp_stray"),
+        ] {
+            let launched = session_orchestration::Change::Launched {
+                parent_id: session::Id::new(task_parent).unwrap(),
+                source: tool_invocation::Source::External(tool_invocation::ExternalSource {
+                    invocation_id: format!("inv_{child}").as_str().into(),
+                }),
+                invocation_id: format!("inv_{child}").as_str().into(),
+                input_id: session_message::Id::decode(&JsonValue::String(
+                    format!("msg_{child}").as_str().into(),
+                ))
+                .unwrap(),
+                description: "Synthetic crossed parent".into(),
+                agent: agent::Id::decode(&JsonValue::String("general".into())).unwrap(),
+                model: Box::new(model::Ref {
+                    provider_id: provider::Id("openai".into()),
+                    id: "gpt-5".into(),
+                    variant: None,
+                    profile: None,
+                }),
+                prompt_digest: "d".repeat(64).into(),
+                background: true,
+                delivery: session_delivery::Delivery::Queue,
+                usage_anchor: Box::new(None),
+            };
+            for (suffix, change) in [
+                ("launch", launched),
+                ("start", session_orchestration::Change::Started),
+                (
+                    "asked",
+                    session_orchestration::Change::QuestionAsked {
+                        question: session_orchestration::Question {
+                            id: session_orchestration::QuestionId(question.into()),
+                            text: "Which synthetic target?".into(),
+                            data: None,
+                            time: NonNegativeInt::new(now).unwrap(),
+                            deferred: None,
+                        },
+                    },
+                ),
+            ] {
+                sessions
+                    .publish(NewEvent {
+                        id: format!("evt_{child}_{suffix}").as_str().into(),
+                        aggregate_id: child.into(),
+                        created: now,
+                        type_: "session.task.updated.1".into(),
+                        data: ObjectEncoder::new()
+                            .field("sessionID", child)
+                            .field("change", &change)
+                            .finish(),
+                    })
+                    .await
+                    .unwrap();
+            }
+        }
+
+        let ctx = StdioContext {
+            thread_id: Some("thr_task_1".into()),
+            cwd: Some("/tmp".into()),
+            push: None,
+        };
+        let subscribed = structured(
+            router
+                .call(
+                    "events_subscribe",
+                    &ObjectEncoder::new()
+                        .field("requestID", "req-sub-task-parent")
+                        .field("sessionID", "ses_tp_root")
+                        .field("includeDescendants", &true)
+                        .field(
+                            "events",
+                            &vec![JsonValue::String("session.question.changed".into())],
+                        )
+                        .finish(),
+                    &ctx,
+                    None,
+                    Cancellation::default(),
+                )
+                .await
+                .unwrap(),
+        );
+        let JsonValue::Array(pending) = get(&subscribed, "pending").unwrap() else {
+            panic!("expected pending array");
+        };
+        let questions = pending
+            .iter()
+            .filter(|item| text(get(item, "kind")) == Some("subagent_question"))
+            .map(|item| {
+                (
+                    text(get(item, "sessionID")).unwrap().to_owned(),
+                    text(get(item, "parentSessionID")).unwrap().to_owned(),
+                    text(get(item, "requestID")).unwrap().to_owned(),
+                )
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            questions,
+            [(
+                "ses_tp_crossed".to_owned(),
+                "ses_tp_root".to_owned(),
+                "qst_tp_crossed".to_owned()
+            )]
+        );
     }
 
     #[compio::test]

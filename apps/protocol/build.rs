@@ -49,9 +49,11 @@ fn push_constraints(out: &mut Vec<u8>, values: &operation_generation::Constraint
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let source = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../protocol")
-        .canonicalize()?;
+    let relative = Path::new("../../protocol");
+    let source =
+        PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").ok_or("CARGO_MANIFEST_DIR is unset")?)
+            .join(relative)
+            .canonicalize()?;
     #[cfg(windows)]
     let source = {
         let raw = source.to_string_lossy();
@@ -65,7 +67,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     println!(
         "cargo:rerun-if-changed={}",
-        source.join("ycoding/v5").display()
+        relative.join("ycoding/v5").display()
     );
     let mut files = fs::read_dir(source.join("ycoding/v5"))?
         .map(|entry| entry.map(|entry| entry.path()))
@@ -75,13 +77,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let out = PathBuf::from(env::var("OUT_DIR")?);
     let mut canonical = Vec::new();
     for file in &files {
-        println!("cargo:rerun-if-changed={}", file.display());
-        canonical.extend(
-            file.strip_prefix(&source)?
-                .to_string_lossy()
-                .replace('\\', "/")
-                .as_bytes(),
-        );
+        let name = file.strip_prefix(&source)?;
+        println!("cargo:rerun-if-changed={}", relative.join(name).display());
+        canonical.extend(name.to_string_lossy().replace('\\', "/").as_bytes());
         canonical.push(0);
         canonical.extend(fs::read(file)?);
     }

@@ -721,7 +721,7 @@ fn remove_subtree<'a>(
     Box<dyn std::future::Future<Output = Result<Vec<session::Id>, Failure>> + Send + 'a>,
 > {
     Box::pin(async move {
-        let family = removal_family(core.locations.client(), root)?;
+        let family = removal_family(core.locations.client(), root).await?;
         let next = family.into_iter().find(|member| !stopped.contains(member));
         let Some(member) = next else {
             return core
@@ -746,7 +746,18 @@ fn remove_subtree<'a>(
     })
 }
 
-pub(crate) fn removal_family(
+pub(crate) async fn removal_family(
+    client: &ycoding_core::ycoding_store::Client,
+    root: &session::Id,
+) -> Result<Vec<session::Id>, Failure> {
+    let client = client.clone();
+    let root = root.clone();
+    ycoding_core::exec::spawn_blocking(move || stored_family(&client, &root))
+        .await
+        .map_err(|_| Failure::Unavailable("Session family read failed".into()))?
+}
+
+fn stored_family(
     client: &ycoding_core::ycoding_store::Client,
     root: &session::Id,
 ) -> Result<Vec<session::Id>, Failure> {

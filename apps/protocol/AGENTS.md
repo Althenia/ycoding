@@ -31,6 +31,7 @@ It does not own the `.proto` sources (`protocol/ycoding/v5`, see its [guide](../
 
 - The crate depends on `prost` only, plus `prost-build` at build time. `script/rust-workspace-check.py` fails if a workspace crate is added.
 - Nothing generated is checked in on the Rust side. Change the `.proto` files or `build.rs`, never an `OUT_DIR` file.
+- `build.rs` reads `CARGO_MANIFEST_DIR` at run time and prints `rerun-if-changed` paths relative to the crate, never compile-time or absolute checkout paths: worktrees that share one Cargo target directory reuse the same build-script unit, so a baked path would generate bindings from another checkout.
 - The Rust `Connection` and the TypeScript one in `apps/shared/src/protocol/v5/connection` implement the same contract for native peers and for the browser and relay Worker. Change connection semantics in both, and keep `CONTRACT_DIGEST` in `apps/shared/src/protocol/generated/v5/contract.ts` equal to the Rust digest.
 - The machine takes caller time in milliseconds and caller-measured byte reservations. Keep it free of clocks, sockets and allocation policy that a binding owns.
 - Late `BulkStart` frames for cancelled requests are dropped and credited like `BulkPiece` and `BulkEnd` without closing the connection, and incoming `Ping` frames defer their `Pong` until tiny-ledger room frees instead of stalling heartbeat.

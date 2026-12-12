@@ -524,6 +524,7 @@ async fn nested_builtin_write_obeys_permission_and_preserves_direct_use() {
             vec![(
                 "write".into(),
                 Arc::new(Write {
+                    lsp: None,
                     paths: Arc::new(filesystem::Paths {
                         directory: std::fs::canonicalize(&root).unwrap(),
                         data: root.join("data"),

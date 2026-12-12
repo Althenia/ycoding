@@ -3,6 +3,7 @@ use crate::{
     launch::VERSION,
     session::{App, Modal, context_estimate_prefix},
     terminal::{self, Frame, Hit, Ink, Line},
+    text_selection::{Anchors, Point},
     transcript::{Anchor, HISTORY_STATUS},
     wire::field,
 };
@@ -867,6 +868,241 @@ pub(crate) fn scroll(app: &mut App, size: (usize, usize), back: bool, step: Opti
     older
 }
 
+pub(crate) struct TranscriptViewport {
+    pub top: usize,
+    pub rows: usize,
+    pub start: usize,
+    pub columns: std::ops::Range<usize>,
+    width: usize,
+}
+
+pub(crate) fn transcript_viewport(app: &App, size: (usize, usize)) -> Option<TranscriptViewport> {
+    if size.1 < 14
+        || app.dot_thread.is_some()
+        || app.frontend_route().is_some()
+        || (app.id.is_none() && !app.has_local_submissions())
+    {
+        return None;
+    }
+    let layout = SessionGeometry::new(app, size);
+    let answer = decision_dock(app, size)
+        .is_none()
+        .then(|| app.answer_question())
+        .flatten();
+    let rows = if crate::composer::worker(app) && answer.is_some() {
+        0
+    } else {
+        let questions = answer.as_ref().map_or(0, |question| {
+            child_question_lines(app, question, layout.main, layout.chat_rows(), true).len()
+        });
+        layout.chat_rows().saturating_sub(questions)
+    };
+    let all = transcript(app, layout.content_width);
+    (rows > 0 && all.len > 0).then(|| TranscriptViewport {
+        top: HEADER_ROWS + layout.sibling_rows,
+        rows,
+        start: transcript_start(app, &all, rows),
+        columns: transcript_columns(app, size),
+        width: layout.content_width,
+    })
+}
+
+fn resolve_point(layout: &TranscriptLayout<'_>, point: &Point) -> Option<usize> {
+    layout
+        .blocks
+        .iter()
+        .find(|block| block.id == point.id && point.line < block.len())
+        .map(|block| block.start + point.line)
+}
+
+fn displayed(mut line: Line, width: usize) -> Line {
+    if line.spans.is_empty() {
+        line.text = format!(
+            "   {}",
+            terminal::trim_cells(&terminal::safe(&line.text), width)
+        );
+    }
+    line
+}
+
+fn point_at(layout: &TranscriptLayout<'_>, index: usize, col: usize) -> Option<Point> {
+    let anchor = layout.anchor_at(index)?;
+    Some(Point {
+        id: anchor.id,
+        line: anchor.line,
+        col,
+    })
+}
+
+pub(crate) fn transcript_point(
+    app: &App,
+    size: (usize, usize),
+    (row, col): (usize, usize),
+    clamp: bool,
+) -> Option<Point> {
+    let viewport = transcript_viewport(app, size)?;
+    let last_col = viewport.columns.end.checked_sub(1)?;
+    let bottom = viewport.top + viewport.rows;
+    let inside = (viewport.top..bottom).contains(&row) && viewport.columns.contains(&col);
+    if !inside && !clamp {
+        return None;
+    }
+    let (row, col) = if row < viewport.top {
+        (viewport.top, viewport.columns.start)
+    } else if row >= bottom {
+        (bottom - 1, last_col)
+    } else {
+        (row, col.clamp(viewport.columns.start, last_col))
+    };
+    let layout = transcript(app, viewport.width);
+    let index = viewport.start + row - viewport.top;
+    if index >= layout.len {
+        return clamp
+            .then(|| point_at(&layout, layout.len - 1, last_col))
+            .flatten();
+    }
+    point_at(&layout, index, col)
+}
+
+pub(crate) fn transcript_line(app: &App, size: (usize, usize), point: &Point) -> Option<Line> {
+    let viewport = transcript_viewport(app, size)?;
+    let layout = transcript(app, viewport.width);
+    let index = resolve_point(&layout, point)?;
+    layout
+        .visible(index, 1)
+        .next()
+        .map(|line| displayed(line, viewport.width))
+}
+
+pub(crate) fn transcript_paragraph(
+    app: &App,
+    size: (usize, usize),
+    point: &Point,
+) -> Option<(Point, Point)> {
+    let viewport = transcript_viewport(app, size)?;
+    let layout = transcript(app, viewport.width);
+    let index = resolve_point(&layout, point)?;
+    let line = |at: usize| {
+        layout
+            .visible(at, 1)
+            .next()
+            .map(|line| displayed(line, viewport.width))
+    };
+    let wrapped = |line: &Line| matches!(line.copy, terminal::CopyMeta::SoftWrap { .. });
+    let mut first = index;
+    while first > 0 && line(first).is_some_and(|line| wrapped(&line)) {
+        first -= 1;
+    }
+    let mut last = index;
+    while line(last + 1).is_some_and(|line| wrapped(&line)) {
+        last += 1;
+    }
+    let start = crate::text_selection::line_bounds(&line(first)?, size.0, &viewport.columns)?.start;
+    let end = crate::text_selection::line_bounds(&line(last)?, size.0, &viewport.columns)?.end;
+    Some((
+        point_at(&layout, first, start)?,
+        point_at(&layout, last, end.saturating_sub(1))?,
+    ))
+}
+
+fn ordered_points(
+    layout: &TranscriptLayout<'_>,
+    anchors: &Anchors,
+) -> Option<((usize, usize), (usize, usize))> {
+    let a = (resolve_point(layout, &anchors.anchor)?, anchors.anchor.col);
+    let b = (resolve_point(layout, &anchors.head)?, anchors.head.col);
+    Some(if a <= b { (a, b) } else { (b, a) })
+}
+
+pub(crate) fn transcript_text(
+    app: &App,
+    size: (usize, usize),
+    anchors: &Anchors,
+) -> Option<String> {
+    if anchors.size != size {
+        return None;
+    }
+    let viewport = transcript_viewport(app, size)?;
+    let layout = transcript(app, viewport.width);
+    let (a, b) = ordered_points(&layout, anchors)?;
+    let lines = layout
+        .visible(a.0, b.0 - a.0 + 1)
+        .map(|line| displayed(line, viewport.width))
+        .collect::<Vec<_>>();
+    Some(crate::text_selection::extract_lines(
+        &lines,
+        size.0,
+        ((0, a.1), (b.0 - a.0, b.1)),
+        &viewport.columns,
+        false,
+        false,
+    ))
+}
+
+fn highlight_transcript(
+    app: &App,
+    size: (usize, usize),
+    selection: &crate::text_selection::Selection,
+    frame: &mut Frame,
+) {
+    let Some(anchors) = selection
+        .transcript
+        .as_ref()
+        .filter(|anchors| anchors.size == size)
+    else {
+        return;
+    };
+    let Some(viewport) = transcript_viewport(app, size) else {
+        return;
+    };
+    let layout = transcript(app, viewport.width);
+    let Some((a, b)) = ordered_points(&layout, anchors) else {
+        return;
+    };
+    let end_index = viewport.start + viewport.rows;
+    if b.0 < viewport.start || a.0 >= end_index {
+        return;
+    }
+    let start = if a.0 < viewport.start {
+        (viewport.top, viewport.columns.start)
+    } else {
+        (viewport.top + a.0 - viewport.start, a.1)
+    };
+    let end = if b.0 >= end_index {
+        (
+            viewport.top + viewport.rows - 1,
+            viewport.columns.end.saturating_sub(1),
+        )
+    } else {
+        (viewport.top + b.0 - viewport.start, b.1)
+    };
+    selection.highlight_rows(frame, start, end);
+}
+
+fn underline_hover(app: &App, frame: &mut Frame) {
+    let Some((row, col)) = app.hover else {
+        return;
+    };
+    if !matches!(app.modal, Modal::None) || app.message_menu.is_some() {
+        return;
+    }
+    let width = frame.width;
+    let Some(line) = frame.lines.get_mut(row) else {
+        return;
+    };
+    let Some(cols) = line.link_span_at(col).map(|link| link.cols.clone()) else {
+        return;
+    };
+    let mut cells = terminal::cells(line, width);
+    for (style, _) in cells.iter_mut().take(cols.end).skip(cols.start) {
+        style
+            .attributes
+            .set(crossterm::style::Attribute::Underlined);
+    }
+    line.text = cells.iter().map(|(_, text)| text.as_str()).collect();
+    line.spans = cells;
+}
+
 fn landing(lines: &mut Vec<Line>, width: usize, height: usize) {
     let mark = [
         "██        ██",
@@ -1186,6 +1422,7 @@ pub(crate) fn frame(app: &App, size: (usize, usize)) -> Frame {
         {
             selection.highlight(&mut frame);
         }
+        crate::message_menu::overlay(app, &mut frame, size);
         crate::actions::present_toast(app.actions.toast.as_ref(), &mut frame, size);
     }
     if let Some(hint) = app.quit_hint(now) {
@@ -1202,14 +1439,16 @@ pub(crate) fn frame(app: &App, size: (usize, usize)) -> Frame {
     } else {
         crate::theme::apply(&mut frame, crate::history::theme(app));
     }
-    if !scrap
-        && reconnect.is_none()
-        && let Some(selection) = app
+    if !scrap && reconnect.is_none() {
+        if let Some(selection) = app
             .text_selection
             .as_ref()
             .filter(|selection| !selection.chrome)
-    {
-        selection.highlight(&mut frame);
+        {
+            selection.highlight(&mut frame);
+            highlight_transcript(app, size, selection, &mut frame);
+        }
+        underline_hover(app, &mut frame);
     }
     frame
 }

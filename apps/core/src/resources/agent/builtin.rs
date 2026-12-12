@@ -221,6 +221,8 @@ fn defaults(data: &Path, tmp: &Path) -> Result<Vec<permission::Rule>, Error> {
         rule("read", "*.env", "ask"),
         rule("read", "*.env.*", "ask"),
         rule("read", "*.env.example", "allow"),
+        rule("lsp_server", "project:*", "ask"),
+        rule("lsp_command", "*", "ask"),
     ])
 }
 

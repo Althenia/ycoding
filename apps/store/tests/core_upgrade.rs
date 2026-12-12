@@ -93,7 +93,7 @@ impl Drop for Directory {
 type Dump = BTreeMap<String, Vec<(Vec<u8>, Vec<u8>)>>;
 
 fn dump(path: &Path) -> Dump {
-    let database = redb::Database::open(path).unwrap();
+    let database = redb::ReadOnlyDatabase::open(path).unwrap();
     let read = database.begin_read().unwrap();
     let names = read
         .list_tables()
@@ -510,6 +510,7 @@ fn strip_legacy_task(path: &Path) {
             })
             .collect::<Vec<_>>();
         for (key, encoded) in rows {
+            let encoded = common::unwrap_framed(&encoded);
             let mut offset = 1;
             offset += str_len(&encoded, offset);
             offset += str_len(&encoded, offset);
@@ -561,7 +562,8 @@ fn strip_origin(path: &Path) {
                 (key.value().to_vec(), value.value().to_vec())
             })
             .collect::<Vec<_>>();
-        for (key, mut value) in rows {
+        for (key, value) in rows {
+            let mut value = common::unwrap_framed(&value);
             assert!(value.ends_with(BOUND));
             value.truncate(value.len() - BOUND.len());
             assert_eq!(value.pop(), Some(0));
@@ -647,8 +649,8 @@ fn to_predecessor_layout(path: &Path) {
             .collect::<Vec<_>>();
         assert!(!rows.is_empty(), "{name}");
         for (key, value) in rows {
+            let mut value = common::unwrap_framed(&value);
             assert_eq!(value.last(), Some(&0), "{name}");
-            let mut value = value;
             if name == "session_provider_request" {
                 assert_eq!(value[0], 2);
                 value[0] = 1;
@@ -678,7 +680,7 @@ fn usage_catalog_evolution_preserves_legacy_rows_indexes_history_and_absent_outc
                 ))
                 .unwrap();
             let row = request();
-            let mut bytes = resources::RequestTable::encode(&row).unwrap();
+            let mut bytes = common::unwrap_framed(&resources::RequestTable::encode(&row).unwrap());
             assert_eq!(bytes.pop(), Some(0));
             bytes[0] = 1;
             table
@@ -718,9 +720,19 @@ fn usage_catalog_evolution_preserves_legacy_rows_indexes_history_and_absent_outc
         if name == "session" {
             let current = rows
                 .iter()
-                .map(|(key, value)| (key.clone(), [value.as_slice(), &[0], BOUND].concat()))
+                .map(|(key, value)| {
+                    (
+                        key.clone(),
+                        [common::unwrap_framed(value).as_slice(), &[0], BOUND].concat(),
+                    )
+                })
                 .collect::<Vec<_>>();
-            assert_eq!(after.get(name), Some(&current), "{name}");
+            let actual = after.get(name).map(|rows| {
+                rows.iter()
+                    .map(|(key, value)| (key.clone(), common::unwrap_framed(value)))
+                    .collect::<Vec<_>>()
+            });
+            assert_eq!(actual, Some(current), "{name}");
         } else if name == "session_task" {
             let expected = task();
             assert_eq!(
@@ -851,7 +863,11 @@ fn assert_preserved_except(before: &Dump, after: &Dump, rewritten: &[&str]) {
                     (key.clone(), current)
                 })
                 .collect::<Vec<_>>();
-            assert_eq!(&after[name], &current, "{name}");
+            let actual = after[name]
+                .iter()
+                .map(|(key, value)| (key.clone(), common::unwrap_framed(value)))
+                .collect::<Vec<_>>();
+            assert_eq!(&actual, &current, "{name}");
             continue;
         }
         assert_eq!(&after[name], rows, "{name}");
@@ -1492,11 +1508,12 @@ fn damage_last_usage_sample(path: &Path) {
                 usage_cells::SampleTable::NAME,
             ))
             .unwrap();
-        let (key, mut value) = table
+        let (key, value) = table
             .last()
             .unwrap()
             .map(|(k, v)| (k.value().to_vec(), v.value().to_vec()))
             .unwrap();
+        let mut value = common::unwrap_framed(&value);
         let n = value.len();
         value[n - 8..].fill(0);
         assert!(usage_cells::SampleTable::decode(&value).is_err());
@@ -1595,9 +1612,11 @@ fn an_unclean_usage_facts_store_recovers_via_the_current_layout_fast_path() {
     store.shutdown().unwrap();
 
     let backup_file = backup::path(&path);
-    let backup_len = std::fs::metadata(&backup_file).unwrap().len();
     damage_last_usage_sample(&backup_file);
-    assert_eq!(std::fs::metadata(&backup_file).unwrap().len(), backup_len);
+    let mut marker = std::fs::read(backup::marker(&path)).unwrap();
+    let tail = marker.len() - 8;
+    marker[tail..].copy_from_slice(&std::fs::metadata(&backup_file).unwrap().len().to_be_bytes());
+    std::fs::write(backup::marker(&path), &marker).unwrap();
     damage_last_usage_sample(&path);
     make_unclean(&path);
 

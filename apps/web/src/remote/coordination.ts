@@ -164,7 +164,8 @@ export function readCentralPolicy(value: unknown): CentralPolicy | undefined {
 }
 
 export function readSessionCandidates(value: unknown): readonly SessionCandidate[] {
-  const data = payload(value)
+  const response = payload(value)
+  const data = record(response) ? response.data : undefined
   if (!Array.isArray(data)) return []
   return data.filter(isConversationRoot).flatMap((entry): SessionCandidate[] => {
     if (!record(entry) || !text(entry.id, 96)) return []

@@ -1161,30 +1161,242 @@ pub fn display_rows(value: &DisplayValue) -> Vec<(String, String)> {
     }
 }
 
+pub(crate) fn format_tool_name(name: &str, executed: Option<bool>) -> (String, &'static str) {
+    if let Some(rest) = name.strip_prefix("mcp__") {
+        let mut parts = rest.split("__");
+        if let (Some(server), Some(tool)) = (parts.next(), parts.next())
+            && !server.is_empty()
+            && !tool.is_empty()
+        {
+            let tail = std::iter::once(tool)
+                .chain(parts)
+                .collect::<Vec<_>>()
+                .join("_");
+            return (format!("{server} / {tail}"), "MCP");
+        }
+        return (rest.to_owned(), "MCP");
+    }
+    if executed == Some(true) {
+        (name.to_owned(), "Provider")
+    } else {
+        (name.to_owned(), "YCoding")
+    }
+}
+
+pub(crate) fn format_tool_duration(time: crate::ui::ToolTime) -> Option<String> {
+    let start = time.ran.or(time.created)?;
+    let end = time.completed?;
+    let ms = end.saturating_sub(start);
+    if ms < 1000 {
+        Some(format!("{ms}ms"))
+    } else if ms < 60_000 {
+        Some(format!("{:.1}s", ms as f64 / 1000.0))
+    } else {
+        Some(format!("{}m {}s", ms / 60_000, (ms % 60_000) / 1000))
+    }
+}
+
+pub(crate) fn format_tool_summary(
+    name: &str,
+    status: &str,
+    executed: Option<bool>,
+    time: crate::ui::ToolTime,
+) -> String {
+    let (display_name, source) = format_tool_name(name, executed);
+    let mut summary = format!("{display_name} ({status}) · {source}");
+    if let Some(duration) = format_tool_duration(time) {
+        summary.push_str(&format!(" · {duration}"));
+    }
+    summary
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct ToolItem {
+    pub id: String,
+    pub display_name: String,
+    pub status: String,
+    pub source: &'static str,
+    pub duration: Option<String>,
+    pub input: Option<String>,
+    pub output: Option<String>,
+    pub structured: Option<String>,
+    pub error: Option<crate::ui::ToolError>,
+    pub copy_text: String,
+}
+
+fn build_tool_item(part: &crate::ui::MessagePart) -> Option<ToolItem> {
+    let crate::ui::MessagePart::Tool {
+        id,
+        name,
+        status,
+        input,
+        content,
+        executed,
+        time,
+        structured,
+        result,
+        error,
+    } = part
+    else {
+        return None;
+    };
+    let (display_name, source) = format_tool_name(name, *executed);
+    let duration = format_tool_duration(*time);
+    let trimmed_input = input.trim();
+    let formatted_input = (!trimmed_input.is_empty() && trimmed_input != "{}").then(|| {
+        serde_json::from_str::<serde_json::Value>(trimmed_input)
+            .ok()
+            .and_then(|val| serde_json::to_string_pretty(&val).ok())
+            .map(|pretty| bounded_transcript_text(&pretty))
+            .unwrap_or_else(|| bounded_transcript_text(trimmed_input))
+    });
+    let mut output_sections = Vec::new();
+    for item in content {
+        if !item.trim().is_empty() {
+            output_sections.push(bounded_transcript_text(item));
+        }
+    }
+    if let Some(res) = result
+        && !res.trim().is_empty()
+        && !output_sections.iter().any(|existing| existing == res)
+    {
+        output_sections.push(bounded_transcript_text(res));
+    }
+    let output = (!output_sections.is_empty()).then(|| output_sections.join("\n\n"));
+    let structured = structured
+        .as_deref()
+        .filter(|s| !s.trim().is_empty() && output.as_deref() != Some(s))
+        .map(bounded_transcript_text);
+    let error = error.as_ref().map(|err| crate::ui::ToolError {
+        kind: err.kind.as_deref().map(safe_text),
+        message: bounded_transcript_text(&err.message),
+    });
+
+    let mut copy_parts = Vec::new();
+    copy_parts.push(format_tool_summary(name, status, *executed, *time));
+    if let Some(args) = &formatted_input {
+        copy_parts.push(format!("Arguments:\n```json\n{args}\n```"));
+    }
+    if let Some(out) = &output {
+        copy_parts.push(out.clone());
+    }
+    if let Some(strct) = &structured {
+        copy_parts.push(format!("Structured:\n```json\n{strct}\n```"));
+    }
+    if let Some(err) = &error {
+        let label = match &err.kind {
+            Some(kind) => format!("Error ({kind}): {}", err.message),
+            None => format!("Error: {}", err.message),
+        };
+        copy_parts.push(label);
+    }
+
+    Some(ToolItem {
+        id: id.clone(),
+        display_name: safe_text(&display_name),
+        status: safe_text(status),
+        source,
+        duration,
+        input: formatted_input,
+        output,
+        structured,
+        error,
+        copy_text: copy_parts.join("\n\n"),
+    })
+}
+
+pub(crate) fn message_markdown(message: &crate::ui::Message) -> String {
+    if message.parts.is_empty() {
+        return message.text.clone();
+    }
+    let text_parts: Vec<&str> = message
+        .parts
+        .iter()
+        .filter_map(|part| match part {
+            crate::ui::MessagePart::Text(text) if !text.trim().is_empty() => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    if !text_parts.is_empty() {
+        return text_parts.join("\n\n");
+    }
+    if !message.text.trim().is_empty() {
+        return message.text.clone();
+    }
+    message
+        .parts
+        .iter()
+        .filter_map(|part| transcript_part(part, false))
+        .collect::<Vec<_>>()
+        .join("\n\n")
+}
+
+pub(crate) fn transcript_markdown(messages: &[crate::ui::Message]) -> String {
+    messages
+        .iter()
+        .filter_map(|message| {
+            let body = message_markdown(message);
+            if body.trim().is_empty() {
+                return None;
+            }
+            Some(format!("## {}\n\n{}", safe_text(&message.author), body))
+        })
+        .collect::<Vec<_>>()
+        .join("\n\n---\n\n")
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum ResolvedLink {
+    ExternalUrl(String),
+    LocalFile {
+        path: std::path::PathBuf,
+        line: Option<u32>,
+        column: Option<u32>,
+    },
+    Unresolved(String),
+}
+
+pub(crate) fn resolve_link(
+    target: &crate::reasoning_markdown::LinkTarget,
+    session_directory: Option<&str>,
+) -> ResolvedLink {
+    match target {
+        crate::reasoning_markdown::LinkTarget::Url(url) => {
+            ResolvedLink::ExternalUrl(url.as_str().to_owned())
+        }
+        crate::reasoning_markdown::LinkTarget::File { path, line, column } => {
+            let raw = std::path::Path::new(path);
+            let resolved = if raw.is_absolute() {
+                Some(raw.to_path_buf())
+            } else if let Some(rest) = path.strip_prefix("~/") {
+                std::env::var_os("HOME").map(|home| std::path::Path::new(&home).join(rest))
+            } else {
+                session_directory
+                    .filter(|directory| !directory.trim().is_empty())
+                    .map(|directory| {
+                        std::path::Path::new(directory)
+                            .join(path.strip_prefix("./").unwrap_or(path))
+                    })
+            };
+            match resolved {
+                Some(path) => ResolvedLink::LocalFile {
+                    path,
+                    line: *line,
+                    column: *column,
+                },
+                None => ResolvedLink::Unresolved(target.display_key()),
+            }
+        }
+    }
+}
+
 fn transcript_part(part: &crate::ui::MessagePart, thinking: bool) -> Option<String> {
     use crate::ui::MessagePart;
     Some(match part {
         MessagePart::Text(text) => text.clone(),
         MessagePart::Reasoning(part) if thinking => format!("Thinking:\n{}", part.text),
         MessagePart::Reasoning(_) => return None,
-        MessagePart::Tool {
-            name,
-            status,
-            input,
-            content,
-            ..
-        } => {
-            let mut text = format!("{name} ({status})");
-            if !input.is_empty() && input != "{}" {
-                text.push('\n');
-                text.push_str(input);
-            }
-            for item in content {
-                text.push('\n');
-                text.push_str(item);
-            }
-            text
-        }
+        MessagePart::Tool { .. } => build_tool_item(part)?.copy_text,
         MessagePart::Attachment { name, mime, .. } => format!("Attachment: {name} ({mime})"),
     })
 }
@@ -1225,7 +1437,8 @@ pub(crate) enum TranscriptBlock {
     Tools {
         index: usize,
         summary: String,
-        evidence: Vec<String>,
+        failed: bool,
+        items: Vec<ToolItem>,
     },
 }
 
@@ -1263,33 +1476,34 @@ pub(crate) fn transcript_blocks(
             let parts = run.iter().map(|(_, part)| *part).collect::<Vec<_>>();
             let mut ordinal = 0;
             for group in crate::presentation::tool_disclosures(&parts, presentation.grouping) {
-                let tools = group
+                let items = group
                     .iter()
-                    .filter_map(|part| match part {
-                        MessagePart::Tool { name, status, .. } => Some((name, status)),
-                        _ => None,
-                    })
+                    .filter_map(|part| build_tool_item(part))
                     .collect::<Vec<_>>();
-                let mut summary = if let [(name, status)] = tools.as_slice() {
-                    format!("{name} ({status})")
-                } else {
-                    format!("{} tools", tools.len())
-                };
-                let failed = tools
+                let failed_count = items
                     .iter()
-                    .filter(|(_, status)| matches!(status.as_str(), "error" | "failed"))
+                    .filter(|item| {
+                        item.error.is_some() || matches!(item.status.as_str(), "error" | "failed")
+                    })
                     .count();
-                if tools.len() > 1 && failed > 0 {
-                    summary.push_str(&format!(" · {failed} failed"));
+                let mut summary = if let [only] = items.as_slice() {
+                    let mut s =
+                        format!("{} ({}) · {}", only.display_name, only.status, only.source);
+                    if let Some(duration) = &only.duration {
+                        s.push_str(&format!(" · {duration}"));
+                    }
+                    s
+                } else {
+                    format!("{} tools", items.len())
+                };
+                if items.len() > 1 && failed_count > 0 {
+                    summary.push_str(&format!(" · {failed_count} failed"));
                 }
                 blocks.push(TranscriptBlock::Tools {
                     index: run[ordinal].0,
                     summary: safe_text(&summary),
-                    evidence: group
-                        .iter()
-                        .filter_map(|part| transcript_part(part, false))
-                        .map(|text| bounded_transcript_text(&text))
-                        .collect(),
+                    failed: failed_count > 0,
+                    items,
                 });
                 ordinal += group.len();
             }
@@ -1919,6 +2133,11 @@ mod transcript_projection_tests {
             status: status.into(),
             input: "{}".into(),
             content: vec![evidence.into()],
+            executed: None,
+            time: crate::ui::ToolTime::default(),
+            structured: None,
+            result: None,
+            error: None,
         }
     }
 
@@ -1943,15 +2162,15 @@ mod transcript_projection_tests {
         };
         let auto = transcript_blocks(&message, Presentation::default());
         assert!(matches!(&auto[..], [
-            TranscriptBlock::Tools { index: 0, summary, evidence },
+            TranscriptBlock::Tools { index: 0, summary, items, failed: true },
             TranscriptBlock::Text { index: 2, text },
             TranscriptBlock::Tools { index: 3, .. },
             TranscriptBlock::Reasoning { index: 4, text: reasoning, .. },
             TranscriptBlock::Tools { index: 5, .. },
         ] if summary == "2 tools · 1 failed"
-            && evidence[0].contains("first output")
-            && evidence[1].contains("second output")
-            && !evidence[1].contains("forbidden")
+            && items[0].output.as_deref().is_some_and(|output| output.contains("first output"))
+            && items[1].output.as_deref().is_some_and(|output| output.contains("second output"))
+            && !items[1].copy_text.contains("forbidden")
             && text == "Prose separates runs."
             && reasoning == "Hidden thought"));
         let separate = transcript_blocks(
@@ -1969,6 +2188,144 @@ mod transcript_projection_tests {
             TranscriptBlock::Tools { index: 3, .. },
             TranscriptBlock::Reasoning { index: 4, text, .. },
             TranscriptBlock::Tools { index: 5, .. },
-        ] if first == "first (completed)" && second == "second (error)" && text.contains("Hidden thought")));
+        ] if first == "first (completed) · YCoding" && second == "second (error) · YCoding" && text.contains("Hidden thought")));
+    }
+}
+
+#[cfg(test)]
+mod transcript_link_and_tool_tests {
+    use super::*;
+    use crate::reasoning_markdown::LinkTarget;
+    use crate::ui::{ToolError, ToolTime};
+
+    fn file(path: &str, line: Option<u32>, column: Option<u32>) -> LinkTarget {
+        LinkTarget::File {
+            path: path.into(),
+            line,
+            column,
+        }
+    }
+
+    #[test]
+    fn file_links_resolve_against_the_session_directory_and_keep_positions() {
+        assert_eq!(
+            resolve_link(&file("src/lib.rs", Some(7), Some(3)), Some("/work/repo")),
+            ResolvedLink::LocalFile {
+                path: "/work/repo/src/lib.rs".into(),
+                line: Some(7),
+                column: Some(3),
+            }
+        );
+        assert_eq!(
+            resolve_link(&file("./README.md", None, None), Some("/work/repo")),
+            ResolvedLink::LocalFile {
+                path: "/work/repo/README.md".into(),
+                line: None,
+                column: None,
+            }
+        );
+        assert_eq!(
+            resolve_link(&file("/etc/hosts", Some(1), None), Some("/work/repo")),
+            ResolvedLink::LocalFile {
+                path: "/etc/hosts".into(),
+                line: Some(1),
+                column: None,
+            }
+        );
+    }
+
+    #[test]
+    fn relative_file_links_without_a_session_directory_are_reported_unresolved() {
+        assert_eq!(
+            resolve_link(&file("src/lib.rs", Some(7), None), None),
+            ResolvedLink::Unresolved("src/lib.rs:7".into())
+        );
+        assert_eq!(
+            resolve_link(&file("src/lib.rs", None, None), Some("  ")),
+            ResolvedLink::Unresolved("src/lib.rs".into())
+        );
+    }
+
+    #[test]
+    fn web_links_pass_through_unchanged() {
+        let url = url::Url::parse("https://example.test/a?b=1").unwrap();
+        assert_eq!(
+            resolve_link(&LinkTarget::Url(url), Some("/work/repo")),
+            ResolvedLink::ExternalUrl("https://example.test/a?b=1".into())
+        );
+    }
+
+    fn tool(name: &str, executed: Option<bool>) -> crate::ui::MessagePart {
+        crate::ui::MessagePart::Tool {
+            id: "call_1".into(),
+            name: name.into(),
+            status: "failed".into(),
+            input: r#"{"path":"a.rs"}"#.into(),
+            content: vec!["partial output".into()],
+            executed,
+            time: ToolTime {
+                created: Some(1_000),
+                ran: Some(1_500),
+                completed: Some(3_250),
+            },
+            structured: Some("{\n  \"lines\": 3\n}".into()),
+            result: Some("final result".into()),
+            error: Some(ToolError {
+                kind: Some("exec".into()),
+                message: "exit status 2".into(),
+            }),
+        }
+    }
+
+    #[test]
+    fn tool_items_show_source_arguments_results_errors_and_duration() {
+        let item = build_tool_item(&tool("mcp__github__search_code", None)).unwrap();
+        assert_eq!(item.display_name, "github / search_code");
+        assert_eq!(item.source, "MCP");
+        assert_eq!(item.duration.as_deref(), Some("1.8s"));
+        assert_eq!(item.input.as_deref(), Some("{\n  \"path\": \"a.rs\"\n}"));
+        assert_eq!(
+            item.output.as_deref(),
+            Some("partial output\n\nfinal result")
+        );
+        assert_eq!(item.structured.as_deref(), Some("{\n  \"lines\": 3\n}"));
+        assert_eq!(
+            item.error,
+            Some(ToolError {
+                kind: Some("exec".into()),
+                message: "exit status 2".into(),
+            })
+        );
+        assert!(item.copy_text.contains("Error (exec): exit status 2"));
+
+        assert_eq!(
+            build_tool_item(&tool("read", Some(true))).unwrap().source,
+            "Provider"
+        );
+        assert_eq!(
+            build_tool_item(&tool("read", None)).unwrap().source,
+            "YCoding"
+        );
+    }
+
+    #[test]
+    fn tool_duration_is_absent_without_a_completion_time() {
+        assert_eq!(
+            format_tool_duration(ToolTime {
+                created: Some(1),
+                ran: None,
+                completed: None,
+            }),
+            None
+        );
+        assert_eq!(
+            format_tool_duration(ToolTime {
+                created: Some(0),
+                ran: None,
+                completed: Some(90_500),
+            })
+            .as_deref(),
+            Some("1m 30s")
+        );
     }
 }

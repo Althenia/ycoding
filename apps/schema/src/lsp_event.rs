@@ -1,6 +1,7 @@
 use crate::{
     DecodeError, DomainDecode, DomainEncode, JsonPath, JsonValue, ObjectDecoder, ObjectEncoder,
 };
+#[derive(Clone, Debug, PartialEq)]
 pub struct UpdatedData;
 impl DomainDecode for UpdatedData {
     fn decode_at(v: &JsonValue, p: &JsonPath) -> Result<Self, DecodeError> {

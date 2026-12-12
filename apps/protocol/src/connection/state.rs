@@ -206,6 +206,8 @@ pub struct Connection {
     bulk_rotation: Option<String>,
     event_weight: u8,
     track_rotations: [Option<String>; 4],
+    transfer_abort_enabled: bool,
+    transfer_abort: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -301,6 +303,45 @@ struct Transfer {
 impl Connection {
     pub fn reservation(&self) -> SharedReservation {
         self.reservation.clone()
+    }
+    /// A remote client offers, and a relay acknowledges, early terminal settlement of a started relay transfer.
+    pub fn enable_transfer_abort(&mut self) -> Result<(), ProtocolError> {
+        if self.phase != Phase::Initial {
+            return Err(ProtocolError::Direction);
+        }
+        self.transfer_abort_enabled = true;
+        Ok(())
+    }
+    pub fn transfer_abort(&self) -> bool {
+        self.transfer_abort
+    }
+    pub fn outgoing_transfer_bytes(&self, transfer_id: &str) -> Option<u64> {
+        self.outgoing_transfers
+            .get(transfer_id)
+            .filter(|transfer| !transfer.complete)
+            .map(|transfer| transfer.received)
+    }
+    fn offers_transfer_abort(&self) -> bool {
+        self.transfer_abort_enabled
+            && self.config.local_role == v5::PeerRole::RemoteClient
+            && self.config.peer_role == v5::PeerRole::Relay
+    }
+    fn acknowledges_transfer_abort(&self) -> bool {
+        self.transfer_abort_enabled
+            && self.config.local_role == v5::PeerRole::Relay
+            && self.config.peer_role == v5::PeerRole::RemoteClient
+    }
+    fn abort_terminal(&self, error: &v5::TypedPayload) -> bool {
+        self.transfer_abort
+            && error.type_name == v5::ConnectorError::full_name()
+            && crate::decode_compatible::<v5::ConnectorError>(&error.payload).is_ok_and(|error| {
+                [
+                    v5::ConnectorErrorCode::AgentUnavailable,
+                    v5::ConnectorErrorCode::OutcomeUnknown,
+                ]
+                .iter()
+                .any(|code| error.code == *code as i32)
+            })
     }
     pub fn relay_subscription_id(&self, session_id: &str) -> Option<&str> {
         self.relay_identities
@@ -1437,6 +1478,8 @@ impl Connection {
             bulk_rotation: None,
             event_weight: 0,
             track_rotations: [None, None, None, None],
+            transfer_abort_enabled: false,
+            transfer_abort: false,
         })
     }
 
@@ -1451,6 +1494,11 @@ impl Connection {
                 contract_digest: digest(),
                 role: self.config.local_role as i32,
                 receive_windows: self.windows(),
+                capabilities: self
+                    .offers_transfer_abort()
+                    .then_some(v5::PeerCapabilities {
+                        transfer_abort: Some(true),
+                    }),
             }),
             None,
         );
@@ -1493,6 +1541,12 @@ impl Connection {
                         return Err(ProtocolError::Epoch);
                     }
                     self.negotiate(&hello.receive_windows)?;
+                    self.transfer_abort = self.acknowledges_transfer_abort()
+                        && hello
+                            .capabilities
+                            .as_ref()
+                            .and_then(|capabilities| capabilities.transfer_abort)
+                            == Some(true);
                     let ready = handshake(
                         v5::frame::Body::Ready(v5::Ready {
                             revision: 5,
@@ -1501,6 +1555,9 @@ impl Connection {
                             receive_windows: self.windows(),
                             source_epoch: self.config.source_epoch.clone(),
                             connection_epoch: self.config.connection_epoch.clone(),
+                            capabilities: self.transfer_abort.then_some(v5::PeerCapabilities {
+                                transfer_abort: Some(true),
+                            }),
                         }),
                         Some(self.config.connection_epoch.clone()),
                     );
@@ -1530,6 +1587,15 @@ impl Connection {
                     {
                         return Err(ProtocolError::Limit);
                     }
+                    let acknowledged = ready
+                        .capabilities
+                        .as_ref()
+                        .and_then(|capabilities| capabilities.transfer_abort)
+                        == Some(true);
+                    if acknowledged && !self.offers_transfer_abort() {
+                        return Err(ProtocolError::Malformed);
+                    }
+                    self.transfer_abort = acknowledged;
                     self.epoch = ready.connection_epoch;
                     self.source_epoch = ready.source_epoch;
                     self.send[0] = Ledger::new(ready.receive_windows.normal_bytes);
@@ -3949,10 +4015,16 @@ impl Connection {
                 }
             }
             v5::bulk_end::Outcome::Error(error) => {
+                let terminal_role = if incoming {
+                    v5::PeerRole::RemoteClient
+                } else {
+                    v5::PeerRole::Relay
+                };
                 if !self
                     .descriptor(transfer.start.operation_id)?
                     .error_types
                     .contains(&error.type_name)
+                    && !(self.config.local_role == terminal_role && self.abort_terminal(error))
                 {
                     return Err(ProtocolError::Malformed);
                 }

@@ -661,6 +661,7 @@ async fn plugin_list_places_native_pre_capabilities_then_extensions_then_native_
             "ycoding.tool.browser",
             "ycoding.tool.interaction",
             "ycoding.tool.worktree",
+            "ycoding.tool.lsp",
             "trusted-process",
             "another",
             "ycoding.config.reference",

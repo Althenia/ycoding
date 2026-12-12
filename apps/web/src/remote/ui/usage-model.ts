@@ -97,11 +97,12 @@ export function tooltipPosition(
   }
 }
 
-export function providerHeading(provider: Pick<UsageProvider, "label" | "profile">) {
-  if (provider.profile) return { name: provider.label, plan: provider.profile }
-  const separator = provider.label.indexOf(" · ")
-  return separator < 0 ? { name: provider.label, plan: undefined } : {
-    name: provider.label.slice(0, separator), plan: provider.label.slice(separator + 3),
+export function providerHeading(provider: Pick<UsageProvider, "label" | "profile"> & Partial<Pick<UsageProvider, "providerID">>) {
+  const label = provider.providerID === "antigravity" ? provider.label.replace(/^[^·]+/, "Antigravity ").trimEnd() : provider.label
+  if (provider.profile) return { name: label, plan: provider.profile }
+  const separator = label.indexOf(" · ")
+  return separator < 0 ? { name: label, plan: undefined } : {
+    name: label.slice(0, separator), plan: label.slice(separator + 3),
   }
 }
 
@@ -128,12 +129,36 @@ export function modelIdentity(key: string, providers: readonly Pick<UsageProvide
     model: `${modelID}${variant ? ` · selected effort ${variant}` : ""}${profile ? ` · profile ${profile}` : ""}` }
 }
 
+export function usageScopeLabel(scope: UsageReport["scope"]) {
+  if (scope === "backend") return "Backend · every retained request"
+  if (scope === "session") return "Session · its own requests"
+  if (scope === "family") return "Family · root and descendants"
+  if (scope === "subtree") return "Subtree · Session and descendants"
+  return undefined
+}
+
+export function breakdownRowNote(group: UsageReportInput["group"]) {
+  if (group === "session") return "Each Session row counts only that Session's own requests; child Sessions appear as separate rows."
+  if (group === "prompt") return "Prompt rows include descendant work the prompt dispatched."
+  if (group === "task") return "Inclusive task rows overlap; do not add them for a family total."
+  return undefined
+}
+
 export function reportLabel(row: Pick<UsageReportRow, "key" | "label">, group: UsageReportInput["group"]) {
   return group === "session" && (!row.label.trim() || row.label === row.key) ? `Session ${row.key}` : row.label
 }
 
 export const visibleProviders = (providers: readonly UsageProvider[]) => providers.filter((provider) =>
-  provider.status !== "unsupported")
+  provider.status !== "unsupported" && provider.source !== "local_session" &&
+  (provider.windows.length > 0 || provider.status === "error" || provider.status === "stale"))
+
+export function providerFilterOptions(providers: readonly UsageProvider[]) {
+  const named = [...visibleProviders(providers), ...providers]
+  return [...new Set(providers.map((provider) => provider.providerID))].flatMap((id) => {
+    const provider = named.find((item) => item.providerID === id)
+    return provider === undefined ? [] : [{ id, label: providerHeading(provider).name }]
+  })
+}
 
 export type DistributionSegment = { readonly providerID: string; readonly label: string; readonly value: number; readonly share: number; readonly costLabel: string }
 

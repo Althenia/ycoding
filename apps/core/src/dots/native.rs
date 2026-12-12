@@ -8,7 +8,7 @@ use super::{
 use crate::{
     event_feed,
     resources::{config, credential},
-    session::{self as sessions, info, key, pending, store::Service},
+    session::{self as sessions, index::SessionEntry, key, pending, store::Service},
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -848,6 +848,25 @@ impl Channel {
         }
         Ok(gate)
     }
+    async fn off_reactor<T: Send + 'static>(
+        &self,
+        work: impl FnOnce(&Channel) -> Result<T, Error> + Send + 'static,
+    ) -> Result<T, Error> {
+        let channel = self.clone();
+        crate::exec::spawn_blocking(move || work(&channel))
+            .await
+            .map_err(|_| Error::Unavailable)?
+    }
+    async fn validated(&self, root: Option<&session::Id>) -> Result<Gate, Error> {
+        let root = root.cloned();
+        self.off_reactor(move |channel| channel.validate(root.as_ref()))
+            .await
+    }
+    async fn validated_session(&self, root: &session::Id) -> Result<session::Info, Error> {
+        let root = root.clone();
+        self.off_reactor(move |channel| channel.session(&root))
+            .await
+    }
     fn retire_root(&self, root: &session::Id) {
         let root = self
             .0
@@ -874,73 +893,115 @@ impl Channel {
             .iter()
             .any(|source| self.validate(Some(source)).is_ok())
     }
-    fn catalog_sessions(&self) -> Result<Vec<(session::Info, Vec<session::Id>)>, Error> {
-        self.validate(None)?;
-        let snapshot = self
+    async fn catalog_visible_off_reactor(&self, sources: Vec<session::Id>) -> bool {
+        self.off_reactor(move |channel| Ok(channel.catalog_visible(&sources)))
+            .await
+            .unwrap_or(false)
+    }
+    fn root_candidates(&self) -> Result<Vec<Arc<SessionEntry>>, Error> {
+        Ok(self
             .host()
             .0
             .options
+            .sessions
+            .index_snapshot()
+            .map_err(|_| Error::Unavailable)?
+            .roots_after(None)
+            .filter(|entry| !entry.archived)
+            .cloned()
+            .collect())
+    }
+    fn admitted(&self, checks: Vec<(session::Id, Gate)>) -> Result<Vec<bool>, Error> {
+        if checks.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.host()
+            .0
+            .options
+            .sessions
             .client
-            .snapshot()
-            .map_err(|_| Error::Unavailable)?;
+            .submit(move |tx| {
+                Ok(checks
+                    .iter()
+                    .map(|(owner, gate)| gate.with(tx, Some(owner), |_| Ok(())).is_ok())
+                    .collect())
+            })
+            .map_err(|_| Error::Unavailable)?
+            .wait()
+            .map_err(|_| Error::Unavailable)
+    }
+    fn admit_roots(
+        &self,
+        entries: Vec<Arc<SessionEntry>>,
+    ) -> Result<Vec<Arc<SessionEntry>>, Error> {
+        let mut checks = Vec::with_capacity(entries.len());
+        let mut candidates = Vec::with_capacity(entries.len());
+        for entry in entries {
+            if let Ok(gate) = self.gate(Some(&entry.info.id), None) {
+                checks.push((entry.info.id.clone(), gate));
+                candidates.push(entry);
+            }
+        }
+        let verdicts = self.admitted(checks)?;
+        Ok(candidates
+            .into_iter()
+            .zip(verdicts)
+            .filter_map(|(entry, admitted)| {
+                if !admitted {
+                    self.retire_root(&entry.info.id);
+                }
+                admitted.then_some(entry)
+            })
+            .collect())
+    }
+    async fn admitted_roots(
+        &self,
+        entries: Vec<Arc<SessionEntry>>,
+    ) -> Result<Vec<Arc<SessionEntry>>, Error> {
+        self.off_reactor(move |channel| channel.admit_roots(entries))
+            .await
+    }
+    async fn catalog_sessions(&self) -> Result<Vec<(session::Info, Vec<session::Id>)>, Error> {
+        self.validated(None).await?;
         type CatalogGroup = (session::Info, Vec<session::Id>);
         let mut groups: BTreeMap<(Vec<u16>, Vec<u16>), CatalogGroup> = BTreeMap::new();
-        let mut after = None;
-        loop {
-            let rows = snapshot
-                .scan::<SessionTable>(
-                    after.as_deref().map_or(Bound::Unbounded, Bound::Excluded),
-                    Bound::Unbounded,
-                    128,
-                )
-                .map_err(|_| Error::Unavailable)?;
-            if rows.is_empty() {
-                break;
-            }
-            after = rows.last().map(|row| key(&row.id));
-            for row in rows {
-                if row
-                    .parent_id
+        for entry in self.admitted_roots(self.root_candidates()?).await? {
+            let location = (
+                entry
+                    .info
+                    .location
+                    .directory
+                    .as_lossless()
+                    .code_units()
+                    .collect::<Vec<_>>(),
+                entry
+                    .info
+                    .location
+                    .workspace_id
                     .as_ref()
-                    .is_some_and(|parent| !parent.is_empty())
-                    || row.time_archived.is_some()
-                {
-                    continue;
+                    .map(|workspace| workspace.as_lossless().code_units().collect::<Vec<_>>())
+                    .unwrap_or_default(),
+            );
+            match groups.entry(location) {
+                std::collections::btree_map::Entry::Vacant(group) => {
+                    group.insert((entry.info.clone(), vec![entry.info.id.clone()]));
                 }
-                let Ok(id) = session::Id::new(row.id.clone()) else {
-                    continue;
-                };
-                if self.validate(Some(&id)).is_err() {
-                    continue;
-                }
-                let location = (
-                    row.directory.code_units().collect::<Vec<_>>(),
-                    row.workspace_id
-                        .as_ref()
-                        .map(|workspace| workspace.code_units().collect::<Vec<_>>())
-                        .unwrap_or_default(),
-                );
-                match groups.entry(location) {
-                    std::collections::btree_map::Entry::Vacant(entry) => {
-                        let Ok(session) = info::from_row(&row) else {
-                            continue;
-                        };
-                        entry.insert((session, vec![id]));
-                    }
-                    std::collections::btree_map::Entry::Occupied(mut entry) => {
-                        entry.get_mut().1.push(id);
-                    }
+                std::collections::btree_map::Entry::Occupied(mut group) => {
+                    group.get_mut().1.push(entry.info.id.clone());
                 }
             }
         }
-        Ok(groups
-            .into_values()
-            .filter(|(_, sources)| self.catalog_visible(sources))
-            .collect())
+        let mut visible = Vec::with_capacity(groups.len());
+        for (session, sources) in groups.into_values() {
+            if self.catalog_visible_off_reactor(sources.clone()).await {
+                visible.push((session, sources));
+            }
+        }
+        Ok(visible)
     }
     pub async fn models(&self) -> Result<Vec<Model>, Error> {
         let mut contributions = Vec::new();
-        let sessions = self.catalog_sessions()?;
+        let sessions = self.catalog_sessions().await?;
         if sessions.is_empty() {
             let items = self
                 .host()
@@ -949,7 +1010,7 @@ impl Channel {
                 .backend
                 .models(self.home_location()?)
                 .await?;
-            self.validate(None)?;
+            self.validated(None).await?;
             contributions.push((Vec::new(), items));
         }
         for (session, sources) in sessions {
@@ -964,7 +1025,7 @@ impl Channel {
         }
         let mut models: Vec<Model> = Vec::new();
         for (sources, items) in contributions {
-            if !sources.is_empty() && !self.catalog_visible(&sources) {
+            if !sources.is_empty() && !self.catalog_visible_off_reactor(sources).await {
                 continue;
             }
             for model in items {
@@ -977,7 +1038,7 @@ impl Channel {
                 }
             }
         }
-        self.validate(None)?;
+        self.validated(None).await?;
         models.sort_by(|left, right| {
             (&left.provider_id, &left.id, &left.profile).cmp(&(
                 &right.provider_id,
@@ -1029,9 +1090,9 @@ impl Channel {
     }
     pub async fn set_default_model(&self, model: model::Ref) -> Result<model::Ref, Error> {
         let requested = normalized_model(model)?;
-        let gate = self.validate(None)?;
+        let gate = self.validated(None).await?;
         let mut locations = Vec::new();
-        for (session, _) in self.catalog_sessions()? {
+        for (session, _) in self.catalog_sessions().await? {
             if !locations
                 .iter()
                 .any(|item: &location::Ref| item.directory == session.location.directory)
@@ -1045,7 +1106,7 @@ impl Channel {
         let mut selected = None;
         let mut first_error = None;
         for location in locations {
-            self.validate(None)?;
+            self.validated(None).await?;
             match self
                 .host()
                 .0
@@ -1107,13 +1168,13 @@ impl Channel {
     }
     pub async fn skills(&self) -> Result<Vec<Skill>, Error> {
         let mut contributions = Vec::new();
-        for (session, sources) in self.catalog_sessions()? {
+        for (session, sources) in self.catalog_sessions().await? {
             let items = self.host().0.options.backend.skills(session).await?;
             contributions.push((sources, items));
         }
         let mut skills: Vec<Skill> = Vec::new();
         for (sources, items) in contributions {
-            if !self.catalog_visible(&sources) {
+            if !self.catalog_visible_off_reactor(sources).await {
                 continue;
             }
             for skill in items {
@@ -1122,75 +1183,44 @@ impl Channel {
                 }
             }
         }
-        self.validate(None)?;
+        self.validated(None).await?;
         skills.sort_by(|left, right| left.id.cmp(&right.id));
         Ok(skills)
     }
     pub async fn list_roots(&self) -> Result<Vec<RootSnapshot>, Error> {
-        self.validate(None)?;
-        let snapshot = self
-            .host()
-            .0
-            .options
-            .client
-            .snapshot()
-            .map_err(|_| Error::Unavailable)?;
-        let mut after = None;
+        self.validated(None).await?;
         let mut roots = Vec::new();
-        loop {
-            let rows = snapshot
-                .scan::<SessionTable>(
-                    after.as_deref().map_or(Bound::Unbounded, Bound::Excluded),
-                    Bound::Unbounded,
-                    128,
-                )
-                .map_err(|_| Error::Unavailable)?;
-            if rows.is_empty() {
-                break;
-            }
-            after = rows.last().map(|row| key(&row.id));
-            for row in rows {
-                if row
-                    .parent_id
-                    .as_ref()
-                    .is_some_and(|parent| !parent.is_empty())
-                    || row.time_archived.is_some()
-                {
-                    continue;
-                }
-                let Ok(id) = session::Id::new(row.id) else {
-                    continue;
-                };
-                match self.get_root(&id).await {
-                    Ok(Some(root)) => roots.push(root),
-                    Ok(None) => {}
-                    Err(_) => {
-                        if let Ok(session) = self.session(&id) {
-                            tracing::warn!(
-                                session_id = %id.as_lossless().to_utf8().unwrap_or_default(),
-                                "Native Session snapshot failed"
-                            );
-                            roots.push(RootSnapshot {
-                                session,
-                                selected_model: None,
-                                active: false,
-                                waiting: Vec::new(),
-                                snapshot_error: true,
-                            });
-                        }
+        for entry in self.root_candidates()? {
+            let id = &entry.info.id;
+            match self.get_root(id).await {
+                Ok(Some(root)) => roots.push(root),
+                Ok(None) => {}
+                Err(_) => {
+                    if let Ok(session) = self.validated_session(id).await {
+                        tracing::warn!(
+                            session_id = %id.as_lossless().to_utf8().unwrap_or_default(),
+                            "Native Session snapshot failed"
+                        );
+                        roots.push(RootSnapshot {
+                            session,
+                            selected_model: None,
+                            active: false,
+                            waiting: Vec::new(),
+                            snapshot_error: true,
+                        });
                     }
                 }
             }
         }
-        self.validate(None)?;
+        self.validated(None).await?;
         Ok(roots)
     }
     pub async fn get_root(&self, root: &session::Id) -> Result<Option<RootSnapshot>, Error> {
-        self.validate(None)?;
-        let session = match self.session(root) {
+        self.validated(None).await?;
+        let session = match self.validated_session(root).await {
             Ok(session) => session,
             Err(Error::Unavailable) => {
-                self.validate(None)?;
+                self.validated(None).await?;
                 return Ok(None);
             }
             Err(error) => return Err(error),
@@ -1210,7 +1240,7 @@ impl Channel {
             waiting
         });
         let active = self.host().0.options.backend.active(root);
-        self.validate(Some(root))?;
+        self.validated(Some(root)).await?;
         Ok(Some(RootSnapshot {
             session,
             selected_model,
@@ -1723,52 +1753,50 @@ impl Channel {
         self.host().0.options.backend.interrupt(root.clone()).await
     }
     pub async fn pending(&self, root: &session::Id) -> Result<Vec<NativeRequest>, Error> {
-        self.session(root)?;
-        let snapshot = self
+        self.validated_session(root).await?;
+        let mut members = self
             .host()
             .0
             .options
-            .client
-            .snapshot()
-            .map_err(|_| Error::Unavailable)?;
-        let mut after = None;
-        let mut pending = Vec::new();
-        loop {
-            let rows = snapshot
-                .scan::<SessionTable>(
-                    after.as_deref().map_or(Bound::Unbounded, Bound::Excluded),
-                    Bound::Unbounded,
-                    128,
+            .sessions
+            .index_snapshot()
+            .map_err(|_| Error::Unavailable)?
+            .family_of(root.as_lossless());
+        members.sort_by(|left, right| left.info.id.as_lossless().cmp(right.info.id.as_lossless()));
+        let owners = members
+            .iter()
+            .map(|entry| entry.info.id.clone())
+            .collect::<Vec<_>>();
+        let family_root = root.clone();
+        let verdicts = self
+            .off_reactor(move |channel| {
+                let gate = channel.gate(Some(&family_root), None)?;
+                channel.admitted(
+                    owners
+                        .into_iter()
+                        .map(|owner| (owner, gate.clone()))
+                        .collect(),
                 )
-                .map_err(|_| Error::Unavailable)?;
-            if rows.is_empty() {
-                break;
+            })
+            .await?;
+        let mut pending = Vec::new();
+        for (entry, admitted) in members.into_iter().zip(verdicts) {
+            if !admitted {
+                continue;
             }
-            after = rows.last().map(|row| key(&row.id));
-            for row in rows {
-                let Ok(owner) = session::Id::new(row.id.clone()) else {
-                    continue;
-                };
-                let gate = self.gate(Some(root), None)?;
-                if (Admission { gate })
-                    .validate(&self.host().0.options.sessions, Some(&owner))
-                    .is_err()
-                {
-                    continue;
-                }
-                let service = self
-                    .host()
-                    .0
-                    .options
-                    .backend
-                    .decisions(info::from_row(&row).map_err(|_| Error::Unavailable)?)
-                    .await?;
-                for item in service.pending(&owner)? {
-                    pending.push((item, service.clone()));
-                }
+            let service = self
+                .host()
+                .0
+                .options
+                .backend
+                .decisions(entry.info.clone())
+                .await?;
+            let (owner, reader) = (entry.info.id.clone(), service.clone());
+            for item in self.off_reactor(move |_| reader.pending(&owner)).await? {
+                pending.push((item, service.clone()));
             }
         }
-        self.validate(Some(root))?;
+        self.validated(Some(root)).await?;
         let mut roots = self
             .0
             .roots

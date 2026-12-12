@@ -74,16 +74,28 @@ impl Digest {
             *state = state.wrapping_add(value);
         }
     }
-    pub(crate) fn finish(mut self) -> String {
+    pub(crate) fn of(bytes: &[u8]) -> [u8; 32] {
+        let mut digest = Self::new();
+        digest.update(bytes);
+        digest.finish_bytes()
+    }
+    pub(crate) fn finish_bytes(mut self) -> [u8; 32] {
         let length = self.length * 8;
         self.update(&[0x80]);
         while self.buffer.len() != 56 {
             self.update(&[0]);
         }
         self.update(&length.to_be_bytes());
-        self.state
+        let mut out = [0u8; 32];
+        for (chunk, word) in out.as_chunks_mut::<4>().0.iter_mut().zip(self.state) {
+            *chunk = word.to_be_bytes();
+        }
+        out
+    }
+    pub(crate) fn finish(self) -> String {
+        self.finish_bytes()
             .iter()
-            .map(|word| format!("{word:08x}"))
+            .map(|byte| format!("{byte:02x}"))
             .collect()
     }
 }

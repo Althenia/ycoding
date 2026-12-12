@@ -12,6 +12,7 @@ use ycoding_core::{
         builtin::{
             edit::Edit,
             filesystem::Paths,
+            lsp::{Hub, Lsp},
             memory::Memory,
             patch::Patch,
             project::{self, Project},
@@ -94,6 +95,30 @@ pub(super) fn compose(
         policy: policy.clone(),
         tool: async_lock::OnceCell::new(),
     });
+    let location_ref = ycoding_core::ycoding_schema::location::Ref {
+        directory: services.info.directory.clone(),
+        workspace_id: services.info.workspace_id.clone(),
+    };
+    let lsp_events = factory.events.clone();
+    let shell_for_modes = platform.shell.clone();
+    let lsp = Arc::new(Hub {
+        service: factory.globals.lsp.clone(),
+        catalog: Arc::new(ycoding_core::lsp::catalog::resolve(&configuration)),
+        configuration: configuration.clone(),
+        paths: paths.clone(),
+        files: files.clone(),
+        policy: policy.clone(),
+        execution: Arc::new(move |session| shell_for_modes.execution_mode(session)),
+        notify: Arc::new(move || {
+            let _ = lsp_events.emit(
+                ycoding_core::event_feed::Data::LspUpdated(Box::new(
+                    ycoding_core::ycoding_schema::lsp_event::UpdatedData,
+                )),
+                Some(location_ref.clone()),
+            );
+        }),
+        reported: Default::default(),
+    });
     let mut entries: Vec<(String, Arc<dyn Tool>)> = vec![
         (
             "interaction".into(),
@@ -148,6 +173,7 @@ pub(super) fn compose(
         (
             "write".into(),
             Arc::new(Write {
+                lsp: Some(lsp.clone()),
                 paths: paths.clone(),
                 files: files.clone(),
                 policy: policy.clone(),
@@ -156,6 +182,7 @@ pub(super) fn compose(
         (
             "edit".into(),
             Arc::new(Edit {
+                lsp: Some(lsp.clone()),
                 paths: paths.clone(),
                 files: files.clone(),
                 policy: policy.clone(),
@@ -164,11 +191,13 @@ pub(super) fn compose(
         (
             "patch".into(),
             Arc::new(Patch {
+                lsp: Some(lsp.clone()),
                 paths: paths.clone(),
                 files,
                 policy: policy.clone(),
             }),
         ),
+        ("lsp".into(), Arc::new(Lsp { hub: lsp.clone() })),
         (
             "memory".into(),
             Arc::new(Memory {

@@ -1,6 +1,7 @@
 use std::{
     collections::BTreeMap,
     sync::{Arc, Mutex},
+    time::{SystemTime, UNIX_EPOCH},
 };
 use ycoding_core::resources::{
     auth::integration::{Authorization, Event, OAuthImplementation, Registry},
@@ -19,6 +20,14 @@ fn store() -> Store {
         Metadata::new([8; 16], 1),
     )
     .unwrap()
+}
+fn now() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_millis()
+        .try_into()
+        .unwrap()
 }
 fn key(value: &str) -> resources::Secret {
     resources::Secret::new(
@@ -225,13 +234,16 @@ async fn connection_events_are_ordered_after_successful_storage_and_exclude_secr
         .unwrap();
     let mut events = registry.subscribe();
     registry
-        .login_key("fixture".into(), None, "fixture-secret".into(), 100)
+        .login_key("fixture".into(), None, " fixture-secret\r\n".into(), 100)
         .await
         .unwrap();
     let event = events.recv().await.unwrap();
     assert_eq!(event, Event::ConnectionUpdated("fixture".into()));
     assert_eq!(events.recv().await.unwrap(), Event::Updated);
     assert_eq!(service.list(&"fixture".into()).unwrap().len(), 1);
+    assert!(
+        matches!(service.list(&"fixture".into()).unwrap()[0].secret().domain().unwrap(), credential::Value::Key(value) if value.key == "fixture-secret".into())
+    );
     assert!(!format!("{event:?}").contains("fixture-secret"));
     registration.dispose().unwrap();
     registry.shutdown().await.unwrap();
@@ -244,6 +256,7 @@ async fn manual_attempt_ownership_code_requirement_terminal_retention_and_expiry
     let store = store();
     let service = Service::new(store.client());
     let registry = Registry::new(service.clone(), BTreeMap::new());
+    let base = now();
     let registration = registry
         .transform(|draft| {
             draft.oauth(OAuthImplementation {
@@ -281,30 +294,40 @@ async fn manual_attempt_ownership_code_requirement_terminal_retention_and_expiry
             "fixture".into(),
             integration::Inputs(ycoding_schema::JsonObject::new()),
             None,
-            0,
+            base,
         )
         .await
         .unwrap();
     assert_eq!(
         registry
-            .complete(&"foreign".into(), &attempt.attempt_id, Some("code"), 0)
+            .complete(&"foreign".into(), &attempt.attempt_id, Some("code"), base)
             .await
             .unwrap_err(),
         Error::Rejected
     );
     assert_eq!(
         registry
-            .complete(&"fixture".into(), &attempt.attempt_id, None, 1)
+            .complete(&"fixture".into(), &attempt.attempt_id, None, base + 1)
             .await
             .unwrap_err(),
         Error::CodeRequired
     );
     registry
-        .complete(&"fixture".into(), &attempt.attempt_id, Some("code"), 2)
+        .complete(
+            &"fixture".into(),
+            &attempt.attempt_id,
+            Some("code"),
+            base + 2,
+        )
         .await
         .unwrap();
     registry
-        .complete(&"fixture".into(), &attempt.attempt_id, Some("code"), 3)
+        .complete(
+            &"fixture".into(),
+            &attempt.attempt_id,
+            Some("code"),
+            base + 3,
+        )
         .await
         .unwrap();
     assert!(matches!(
@@ -314,13 +337,13 @@ async fn manual_attempt_ownership_code_requirement_terminal_retention_and_expiry
         integration::AttemptStatus::Complete(_)
     ));
     assert_eq!(service.list(&"fixture".into()).unwrap().len(), 1);
-    registry.scrub(60_001).await.unwrap();
+    registry.scrub(base + 60_001).await.unwrap();
     assert!(
         registry
             .status(&"fixture".into(), &attempt.attempt_id)
             .is_ok()
     );
-    registry.scrub(60_002).await.unwrap();
+    registry.scrub(base + 60_002).await.unwrap();
     assert!(
         registry
             .status(&"fixture".into(), &attempt.attempt_id)
@@ -332,11 +355,11 @@ async fn manual_attempt_ownership_code_requirement_terminal_retention_and_expiry
             "fixture".into(),
             integration::Inputs(ycoding_schema::JsonObject::new()),
             None,
-            100_000,
+            base + 100_000,
         )
         .await
         .unwrap();
-    registry.scrub(700_000).await.unwrap();
+    registry.scrub(base + 700_000).await.unwrap();
     assert!(matches!(
         registry
             .status(&"fixture".into(), &attempt.attempt_id)
@@ -368,7 +391,7 @@ async fn command_attempt_is_not_visible_through_oauth_lookup() {
         .unwrap();
     let mut events = registry.subscribe();
     let attempt = registry
-        .connect_command("fixture".into(), "command".into(), None, 0)
+        .connect_command("fixture".into(), "command".into(), None, now())
         .await
         .unwrap();
     assert!(
@@ -453,7 +476,7 @@ async fn automatic_attempt_cancel_drops_owned_exchange_and_cannot_store_or_publi
             "automatic".into(),
             integration::Inputs(ycoding_schema::JsonObject::new()),
             None,
-            0,
+            now(),
         )
         .await
         .unwrap();

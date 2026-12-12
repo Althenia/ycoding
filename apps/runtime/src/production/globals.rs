@@ -27,6 +27,7 @@ pub(super) struct Globals {
     pub accounts: maitake_sync::Mutex<catalog::AccountCatalog>,
     pub account_discovery: maitake_sync::Mutex<()>,
     pub claude: model::ClaudeHost,
+    pub antigravity: ycoding_core::tools::builtin::antigravity::CatalogSource,
     pub wellknown: Arc<auth::integration::WellKnown>,
     pub auth: auth::integration::Draft,
     pub repositories: Arc<repository_cache::Service>,
@@ -39,6 +40,7 @@ pub(super) struct Globals {
     pub sessions: browser::bridge::SessionCheck,
     pub meetings: Meetings,
     pub watcher: Arc<ycoding_core::platform::filesystem::watcher::Service>,
+    pub lsp: Arc<ycoding_core::lsp::service::Service>,
     pub computer: Arc<ycoding_core::platform::computer::service::Coordinator>,
     pub locations: Arc<std::sync::OnceLock<crate::locations::WeakLocations>>,
     computer_client: Arc<ComputerClient>,
@@ -112,13 +114,23 @@ impl Globals {
             providers: Some(providers.clone()),
             ..Default::default()
         };
+        let antigravity = ycoding_core::tools::builtin::antigravity::CatalogSource::local(
+            production
+                .configuration
+                .env
+                .get("PATH")
+                .map(Into::into)
+                .unwrap_or_default(),
+            Some(production.configuration.roots.home.clone()),
+        );
         let quota =
             model::quota::Service::new(credentials.clone(), model::quota::Endpoints::provider())
                 .map_err(|_| unavailable("provider usage"))?
                 .with_version(env!("CARGO_PKG_VERSION"))
                 .with_auth(preparation.clone(), Some(accounts.clone()))
                 .with_events(events.clone())
-                .with_store(client.clone());
+                .with_store(client.clone())
+                .with_antigravity(antigravity.clone());
         let claude = model::ClaudeHost {
             accounts: accounts.clone(),
             credentials: credentials.clone(),
@@ -236,6 +248,9 @@ impl Globals {
             generation.clone(),
             Arc::new(move || (meter_clock.now(), meter_clock.nanos())),
         );
+        let watcher = Arc::new(ycoding_core::platform::filesystem::watcher::Service::new(
+            true,
+        ));
         let globals = Arc::new(Self {
             composition,
             clock,
@@ -251,6 +266,7 @@ impl Globals {
             accounts: maitake_sync::Mutex::new(account_catalog),
             account_discovery: maitake_sync::Mutex::new(()),
             claude,
+            antigravity,
             wellknown,
             auth,
             repositories,
@@ -262,9 +278,11 @@ impl Globals {
             admission,
             sessions,
             meetings: Meetings::new(production.meeting),
-            watcher: Arc::new(ycoding_core::platform::filesystem::watcher::Service::new(
-                true,
-            )),
+            lsp: ycoding_core::lsp::service::Service::new(ycoding_core::lsp::service::Options {
+                max_servers: 8,
+                watcher: Some(watcher.clone()),
+            }),
+            watcher,
             computer,
             locations,
             computer_client,
@@ -453,6 +471,7 @@ impl Globals {
 
     pub async fn close(&self) -> Result<(), Failure> {
         self.interaction.admit_captures(None);
+        self.lsp.shutdown().await;
         let interaction = self
             .interaction
             .shutdown()

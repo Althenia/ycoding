@@ -268,7 +268,8 @@ fn legacy_layout(path: &Path) {
                 (key.value().to_vec(), value.value().to_vec())
             })
             .collect::<Vec<_>>();
-        for (key, mut value) in rows {
+        for (key, value) in rows {
+            let mut value = common::unwrap_framed(&value);
             assert!(value.ends_with(BOUND));
             value.truncate(value.len() - BOUND.len());
             assert_eq!(value.pop(), Some(0));
@@ -279,10 +280,12 @@ fn legacy_layout(path: &Path) {
 }
 
 fn origin_suffix(origin: &str) -> Vec<u8> {
-    let plain = session::SessionTable::encode(&session_row("ses_suffix", "suffix")).unwrap();
+    let plain = common::unwrap_framed(
+        &session::SessionTable::encode(&session_row("ses_suffix", "suffix")).unwrap(),
+    );
     let mut tagged = session_row("ses_suffix", "suffix");
     tagged.origin = Some(s(origin));
-    let tagged = session::SessionTable::encode(&tagged).unwrap();
+    let tagged = common::unwrap_framed(&session::SessionTable::encode(&tagged).unwrap());
     tagged[plain.len() - 1 - BOUND.len()..tagged.len() - BOUND.len()].to_vec()
 }
 
@@ -458,15 +461,16 @@ fn a_session_that_already_carries_an_origin_keeps_it_and_new_records_round_trip(
     let mut row = session_row("ses_new", "New");
     row.origin = Some(s("dots-executor"));
     let bytes = session::SessionTable::encode(&row).unwrap();
-    assert_eq!(bytes[0], 1);
+    assert_eq!(bytes[0] & !0x80, 1);
     assert_eq!(session::SessionTable::decode(&bytes).unwrap(), row);
+    let raw = common::unwrap_framed(&bytes);
     let mut plain = row.clone();
     plain.origin = None;
-    let plain_bytes = session::SessionTable::encode(&plain).unwrap();
+    let plain_bytes = common::unwrap_framed(&session::SessionTable::encode(&plain).unwrap());
     assert!(plain_bytes.ends_with(&[[0].as_slice(), BOUND].concat()));
     let prefix = plain_bytes.len() - 1 - BOUND.len();
-    assert_eq!(&bytes[..prefix], &plain_bytes[..prefix]);
-    assert!(bytes.ends_with(BOUND));
+    assert_eq!(&raw[..prefix], &plain_bytes[..prefix]);
+    assert!(raw.ends_with(BOUND));
     assert!(session::SessionTable::decode(&plain_bytes[..prefix]).is_err());
 
     let mut invalid = row;

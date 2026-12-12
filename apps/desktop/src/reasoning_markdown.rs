@@ -20,18 +20,54 @@ pub(crate) enum Block {
         text: String,
         spans: Vec<(Range<usize>, Style)>,
         links: Vec<Link>,
+        quote_depth: usize,
+        heading_level: Option<u8>,
+        source: Range<usize>,
+    },
+    Rule {
+        quote_depth: usize,
     },
     Code {
         language: String,
         text: String,
         quote_depth: usize,
+        source: Range<usize>,
     },
     Table {
         quote_depth: usize,
         alignment: Vec<Alignment>,
         header: Vec<Text>,
         rows: Vec<Vec<Text>>,
+        source: Range<usize>,
     },
+}
+
+pub(crate) fn canonical_source(
+    source: &str,
+    range: &Range<usize>,
+    quote_depth: usize,
+    fallback: &str,
+) -> String {
+    let slice = source
+        .get(range.clone())
+        .map(|slice| slice.trim_end_matches(['\n', '\r']))
+        .filter(|slice| !slice.is_empty())
+        .unwrap_or(fallback);
+    if quote_depth == 0 {
+        return slice.to_owned();
+    }
+    let prefix = "> ".repeat(quote_depth);
+    slice
+        .lines()
+        .map(|line| {
+            if line.trim_start().starts_with('>') {
+                line.to_owned()
+            } else {
+                format!("{prefix}{line}")
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 pub(crate) fn language_label(language: &str) -> &'static str {
@@ -163,10 +199,33 @@ fn json_number_length(bytes: &[u8]) -> Option<usize> {
     Some(end)
 }
 
-#[derive(Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum LinkTarget {
+    Url(url::Url),
+    File {
+        path: String,
+        line: Option<u32>,
+        column: Option<u32>,
+    },
+}
+
+impl LinkTarget {
+    pub(crate) fn display_key(&self) -> String {
+        match self {
+            Self::Url(url) => url.as_str().to_owned(),
+            Self::File { path, line, column } => match (line, column) {
+                (Some(line), Some(col)) => format!("{path}:{line}:{col}"),
+                (Some(line), None) => format!("{path}:{line}"),
+                _ => path.clone(),
+            },
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct Link {
     pub range: Range<usize>,
-    pub target: url::Url,
+    pub target: LinkTarget,
 }
 
 impl Link {
@@ -176,19 +235,132 @@ impl Link {
     }
 }
 
-fn allowed_target(raw: &str) -> Option<url::Url> {
-    let url = url::Url::parse(raw).ok()?;
-    if !matches!(url.scheme(), "http" | "https" | "mailto") {
-        return None;
+fn split_line_col(raw: &str) -> (&str, Option<u32>, Option<u32>) {
+    let Some((prefix, last)) = raw.rsplit_once(':') else {
+        return (raw, None, None);
+    };
+    let Ok(last_num) = last.parse::<u32>() else {
+        return (raw, None, None);
+    };
+    if last_num == 0 {
+        return (raw, None, None);
     }
-    if matches!(url.scheme(), "http" | "https") && !url.has_host() {
-        return None;
+    if let Some((base, mid)) = prefix.rsplit_once(':')
+        && let Ok(mid_num) = mid.parse::<u32>()
+        && mid_num > 0
+        && !base.is_empty()
+    {
+        return (base, Some(mid_num), Some(last_num));
     }
-    Some(url)
+    if prefix.is_empty() {
+        return (raw, None, None);
+    }
+    (prefix, Some(last_num), None)
 }
 
-fn scan_uris(text: &str) -> Vec<(Range<usize>, url::Url)> {
-    const PREFIXES: [&str; 3] = ["https://", "http://", "mailto:"];
+fn parse_file_fragment(fragment: &str) -> (Option<u32>, Option<u32>) {
+    let trimmed = fragment.trim_start_matches(['L', 'l']);
+    if let Some((l, c)) = trimmed.split_once(['C', 'c', ':']) {
+        return (
+            l.parse::<u32>().ok().filter(|&n| n > 0),
+            c.parse::<u32>().ok().filter(|&n| n > 0),
+        );
+    }
+    (trimmed.parse::<u32>().ok().filter(|&n| n > 0), None)
+}
+
+fn has_file_extension(segment: &str) -> bool {
+    let Some((stem, ext)) = segment.rsplit_once('.') else {
+        return false;
+    };
+    !stem.is_empty()
+        && !ext.is_empty()
+        && ext.len() <= 10
+        && ext.bytes().all(|b| b.is_ascii_alphanumeric())
+        && ext.bytes().any(|b| b.is_ascii_alphabetic())
+}
+
+fn is_valid_path_char(ch: char) -> bool {
+    ch.is_ascii_alphanumeric() || matches!(ch, '/' | '.' | '_' | '-' | '~' | '+' | '@')
+}
+
+fn parse_file_candidate(raw: &str) -> Option<LinkTarget> {
+    if raw.is_empty()
+        || raw.starts_with("//")
+        || raw.starts_with("/*")
+        || raw.contains("://")
+        || raw.contains('\\')
+    {
+        return None;
+    }
+    let (path, line, column) = split_line_col(raw);
+    if path.is_empty()
+        || path.contains(':')
+        || !path.chars().all(is_valid_path_char)
+        || path.ends_with('/')
+    {
+        return None;
+    }
+    let last_segment = path.rsplit('/').next().unwrap_or(path);
+    if last_segment.is_empty() || last_segment == "." || last_segment == ".." {
+        return None;
+    }
+    let plausible = if path.starts_with('/') {
+        let segments = path.split('/').filter(|s| !s.is_empty()).count();
+        segments >= 2 || (segments == 1 && has_file_extension(last_segment))
+    } else if path.starts_with("./") || path.starts_with("../") {
+        true
+    } else if path.contains('/') {
+        let first = path.split('/').next().unwrap_or("");
+        !first.is_empty()
+            && !first.chars().all(|c| c.is_ascii_digit())
+            && (has_file_extension(last_segment) || line.is_some())
+    } else {
+        line.is_some() && has_file_extension(last_segment)
+    };
+    if !plausible {
+        return None;
+    }
+    Some(LinkTarget::File {
+        path: path.to_owned(),
+        line,
+        column,
+    })
+}
+
+fn allowed_target(raw: &str) -> Option<LinkTarget> {
+    if let Ok(url) = url::Url::parse(raw) {
+        return match url.scheme() {
+            "http" | "https" if url.has_host() => Some(LinkTarget::Url(url)),
+            "mailto" => Some(LinkTarget::Url(url)),
+            "file" => {
+                let (frag_line, frag_col) = url
+                    .fragment()
+                    .map(parse_file_fragment)
+                    .unwrap_or((None, None));
+                let raw_path = url
+                    .to_file_path()
+                    .ok()
+                    .and_then(|p| p.to_str().map(ToOwned::to_owned))
+                    .unwrap_or_else(|| url.path().to_owned());
+                if raw_path.is_empty() {
+                    return None;
+                }
+                let (path, line, column) = split_line_col(&raw_path);
+                Some(LinkTarget::File {
+                    path: path.to_owned(),
+                    line: line.or(frag_line),
+                    column: column.or(frag_col),
+                })
+            }
+            _ => None,
+        };
+    }
+    parse_file_candidate(raw)
+}
+
+fn scan_uris(text: &str) -> Vec<(Range<usize>, LinkTarget)> {
+    const PREFIXES: [&str; 4] = ["https://", "http://", "mailto:", "file://"];
     let mut found = Vec::new();
     let mut cursor = 0;
     while cursor < text.len() {
@@ -235,11 +407,64 @@ fn scan_uris(text: &str) -> Vec<(Range<usize>, url::Url)> {
             }
             end -= last.len_utf8();
         }
-        if let Some(url) = allowed_target(&text[start..end]) {
-            found.push((start..end, url));
+        if let Some(target) = allowed_target(&text[start..end]) {
+            found.push((start..end, target));
             cursor = end;
         } else {
             cursor = start + prefix.len();
+        }
+    }
+    found
+}
+
+fn scan_file_paths(text: &str, existing: &[Range<usize>]) -> Vec<(Range<usize>, LinkTarget)> {
+    let mut found = Vec::new();
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let ch = text[i..].chars().next().unwrap();
+        let is_token_char = is_valid_path_char(ch) || ch == ':';
+        if !is_token_char {
+            i += ch.len_utf8();
+            continue;
+        }
+        let preceded_by_boundary = i == 0
+            || text[..i].chars().next_back().is_some_and(|prev| {
+                prev.is_whitespace()
+                    || matches!(prev, '(' | '[' | '{' | '<' | '"' | '\'' | '`' | ',' | ';')
+            });
+        let start = i;
+        while i < bytes.len() {
+            let c = text[i..].chars().next().unwrap();
+            if is_valid_path_char(c) || c == ':' {
+                i += c.len_utf8();
+            } else {
+                break;
+            }
+        }
+        if !preceded_by_boundary {
+            continue;
+        }
+        let mut end = i;
+        while end > start {
+            let last = text[start..end].chars().next_back().unwrap();
+            if matches!(last, '.' | ',' | ';' | ':' | '!' | '?' | ')') {
+                end -= last.len_utf8();
+            } else {
+                break;
+            }
+        }
+        if end <= start {
+            continue;
+        }
+        let overlaps = existing
+            .iter()
+            .any(|range| range.start < end && start < range.end);
+        if overlaps {
+            continue;
+        }
+        if let Some(target) = parse_file_candidate(&text[start..end]) {
+            found.push((start..end, target));
         }
     }
     found
@@ -257,9 +482,11 @@ pub(crate) struct Text {
     pub value: String,
     pub spans: Vec<(Range<usize>, Style)>,
     pub links: Vec<Link>,
+    source: Option<Range<usize>>,
 }
 
 struct Table {
+    source: Range<usize>,
     alignment: Vec<Alignment>,
     header: Vec<Text>,
     rows: Vec<Vec<Text>>,
@@ -284,19 +511,23 @@ impl Text {
     }
 
     fn add_bare_links(&mut self) {
-        let uris = scan_uris(&self.value);
-        if uris.is_empty() {
+        let mut candidates = scan_uris(&self.value);
+        let mut occupied: Vec<Range<usize>> =
+            self.links.iter().map(|link| link.range.clone()).collect();
+        occupied.extend(candidates.iter().map(|(range, _)| range.clone()));
+        candidates.extend(scan_file_paths(&self.value, &occupied));
+        if candidates.is_empty() {
             return;
         }
+        candidates.sort_by_key(|(range, _)| range.start);
         let mut added = Vec::new();
-        for (range, target) in uris {
+        for (range, target) in candidates {
             let overlaps_link = self.links.iter().any(|existing| {
                 existing.range.start < range.end && range.start < existing.range.end
+            }) || added.iter().any(|existing: &Link| {
+                existing.range.start < range.end && range.start < existing.range.end
             });
-            let overlaps_code = self.spans.iter().any(|(span, style)| {
-                style.monospace && span.start < range.end && range.start < span.end
-            });
-            if !overlaps_link && !overlaps_code {
+            if !overlaps_link {
                 added.push(Link { range, target });
             }
         }
@@ -333,25 +564,24 @@ impl Text {
         self.links.sort_by_key(|link| link.range.start);
     }
 
-    fn finish(&mut self, blocks: &mut Vec<Block>, quote_depth: usize) {
+    fn extend_source(&mut self, range: Range<usize>) {
+        self.source = Some(match self.source.take() {
+            Some(known) => known.start.min(range.start)..known.end.max(range.end),
+            None => range,
+        });
+    }
+
+    fn finish(&mut self, blocks: &mut Vec<Block>, quote_depth: usize, heading_level: Option<u8>) {
+        let source = self.source.take().unwrap_or(0..0);
         if !self.value.trim().is_empty() {
             self.add_bare_links();
-            if quote_depth > 0 {
-                let prefix = "│ ".repeat(quote_depth);
-                let offset = prefix.len();
-                self.value.insert_str(0, &prefix);
-                for (range, _) in &mut self.spans {
-                    *range = range.start + offset..range.end + offset;
-                }
-                for link in &mut self.links {
-                    link.range = link.range.start + offset..link.range.end + offset;
-                }
-                self.spans.insert(0, (0..offset, Style::default()));
-            }
             blocks.push(Block::Text {
                 text: std::mem::take(&mut self.value),
                 spans: std::mem::take(&mut self.spans),
                 links: std::mem::take(&mut self.links),
+                quote_depth,
+                heading_level,
+                source,
             });
         } else {
             self.value.clear();
@@ -364,21 +594,22 @@ impl Text {
 pub(crate) fn parse(input: &str) -> Vec<Block> {
     let mut blocks = Vec::new();
     let mut paragraph = Text::default();
-    let mut code: Option<(String, String)> = None;
+    let mut code: Option<(String, String, Range<usize>)> = None;
     let mut lists = Vec::<Option<u64>>::new();
     let mut quote_depth = 0;
-    let mut active_link: Option<(usize, Option<url::Url>)> = None;
+    let mut heading_level: Option<u8> = None;
+    let mut active_link: Option<(usize, Option<LinkTarget>)> = None;
     let mut image_depth = 0usize;
     let mut image_link = None;
     let mut table: Option<Table> = None;
     let (mut strong, mut italic, mut struck) = (0usize, 0usize, 0usize);
     let options =
         Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS | Options::ENABLE_TABLES;
-    for event in Parser::new_ext(input, options) {
-        if let Some((_, source)) = &mut code {
+    for (event, range) in Parser::new_ext(input, options).into_offset_iter() {
+        if let Some((_, source, _)) = &mut code {
             match event {
                 Event::End(TagEnd::CodeBlock) => {
-                    let (language, mut text) = code.take().expect("code block");
+                    let (language, mut text, source) = code.take().expect("code block");
                     if text.ends_with('\n') {
                         text.pop();
                     }
@@ -386,6 +617,7 @@ pub(crate) fn parse(input: &str) -> Vec<Block> {
                         language,
                         text,
                         quote_depth,
+                        source,
                     });
                 }
                 Event::Text(text) => source.push_str(&text),
@@ -393,6 +625,25 @@ pub(crate) fn parse(input: &str) -> Vec<Block> {
             }
             continue;
         }
+        let extends_source = matches!(
+            &event,
+            Event::Text(_)
+                | Event::Code(_)
+                | Event::Html(_)
+                | Event::InlineHtml(_)
+                | Event::SoftBreak
+                | Event::HardBreak
+                | Event::TaskListMarker(_)
+                | Event::Start(
+                    Tag::Item
+                        | Tag::Heading { .. }
+                        | Tag::Strong
+                        | Tag::Emphasis
+                        | Tag::Strikethrough
+                        | Tag::Link { .. }
+                        | Tag::Image { .. }
+                )
+        );
         let style = Style {
             strong: strong > 0 || table.as_ref().is_some_and(|table| table.in_header),
             italic: italic > 0,
@@ -406,8 +657,9 @@ pub(crate) fn parse(input: &str) -> Vec<Block> {
         };
         match event {
             Event::Start(Tag::Table(alignment)) => {
-                paragraph.finish(&mut blocks, quote_depth);
+                paragraph.finish(&mut blocks, quote_depth, heading_level.take());
                 table = Some(Table {
+                    source: range.clone(),
                     alignment,
                     header: Vec::new(),
                     rows: Vec::new(),
@@ -440,6 +692,7 @@ pub(crate) fn parse(input: &str) -> Vec<Block> {
             }
             Event::End(TagEnd::Table) => {
                 if let Some(Table {
+                    source,
                     alignment,
                     header,
                     rows,
@@ -451,16 +704,17 @@ pub(crate) fn parse(input: &str) -> Vec<Block> {
                         alignment,
                         header,
                         rows,
+                        source,
                     });
                 }
             }
             Event::Start(Tag::CodeBlock(kind)) => {
-                paragraph.finish(&mut blocks, quote_depth);
+                paragraph.finish(&mut blocks, quote_depth, heading_level.take());
                 let language = match &kind {
                     CodeBlockKind::Fenced(info) => info.split_whitespace().next().unwrap_or("text"),
                     CodeBlockKind::Indented => "text",
                 };
-                code = Some((language.to_owned(), String::new()));
+                code = Some((language.to_owned(), String::new(), range.clone()));
             }
             Event::Start(Tag::Link { dest_url, .. }) if image_depth == 0 => {
                 active_link = Some((paragraph.value.len(), allowed_target(&dest_url)));
@@ -494,11 +748,16 @@ pub(crate) fn parse(input: &str) -> Vec<Block> {
                     });
                 }
             }
-            Event::Start(Tag::Strong | Tag::Heading { .. }) => strong += 1,
+            Event::Start(Tag::Strong) => strong += 1,
+            Event::Start(Tag::Heading { level, .. }) => {
+                paragraph.finish(&mut blocks, quote_depth, heading_level.take());
+                heading_level = Some(level as u8);
+                strong += 1;
+            }
             Event::End(TagEnd::Strong) => strong = strong.saturating_sub(1),
             Event::End(TagEnd::Heading(_)) => {
                 strong = strong.saturating_sub(1);
-                paragraph.finish(&mut blocks, quote_depth);
+                paragraph.finish(&mut blocks, quote_depth, heading_level.take());
             }
             Event::Start(Tag::Emphasis) => italic += 1,
             Event::End(TagEnd::Emphasis) => italic = italic.saturating_sub(1),
@@ -509,7 +768,7 @@ pub(crate) fn parse(input: &str) -> Vec<Block> {
                 lists.pop();
             }
             Event::Start(Tag::Item) => {
-                paragraph.finish(&mut blocks, quote_depth);
+                paragraph.finish(&mut blocks, quote_depth, heading_level.take());
                 paragraph.push(&"  ".repeat(lists.len().saturating_sub(1)), style);
                 if let Some(Some(number)) = lists.last_mut() {
                     paragraph.push(&format!("{number}. "), style);
@@ -518,13 +777,16 @@ pub(crate) fn parse(input: &str) -> Vec<Block> {
                     paragraph.push("• ", style);
                 }
             }
-            Event::Start(Tag::BlockQuote(_)) => quote_depth += 1,
+            Event::Start(Tag::BlockQuote(_)) => {
+                paragraph.finish(&mut blocks, quote_depth, heading_level.take());
+                quote_depth += 1;
+            }
             Event::End(TagEnd::BlockQuote(_)) => {
-                paragraph.finish(&mut blocks, quote_depth);
+                paragraph.finish(&mut blocks, quote_depth, heading_level.take());
                 quote_depth -= 1;
             }
             Event::End(TagEnd::Item | TagEnd::Paragraph | TagEnd::HtmlBlock) => {
-                paragraph.finish(&mut blocks, quote_depth);
+                paragraph.finish(&mut blocks, quote_depth, heading_level.take());
             }
             Event::Code(text) => paragraph.push(
                 &text,
@@ -539,15 +801,17 @@ pub(crate) fn parse(input: &str) -> Vec<Block> {
             Event::SoftBreak => paragraph.push("\n", style),
             Event::HardBreak => paragraph.push("\n", style),
             Event::Rule => {
-                paragraph.finish(&mut blocks, quote_depth);
-                paragraph.push("────", style);
-                paragraph.finish(&mut blocks, quote_depth);
+                paragraph.finish(&mut blocks, quote_depth, heading_level.take());
+                blocks.push(Block::Rule { quote_depth });
             }
             Event::TaskListMarker(done) => paragraph.push(if done { "☑ " } else { "☐ " }, style),
             _ => {}
         }
+        if extends_source {
+            paragraph.extend_source(range);
+        }
     }
-    paragraph.finish(&mut blocks, quote_depth);
+    paragraph.finish(&mut blocks, quote_depth, heading_level.take());
     blocks
 }
 
@@ -560,20 +824,26 @@ mod tests {
         let source = "**![Café guide](https://example.test/guide)**, \
             [![nested](https://example.test/image)](https://example.test/page), \
             ![local](file:///tmp/private), ![script](javascript:alert%281%29), \
-            [![blocked alias](https://example.test/image)](file:///tmp/private)";
+            [![blocked alias](https://example.test/image)](javascript:alert%281%29)";
         let blocks = parse(source);
-        let [Block::Text { text, spans, links }] = blocks.as_slice() else {
+        let [
+            Block::Text {
+                text, spans, links, ..
+            },
+        ] = blocks.as_slice()
+        else {
             panic!("expected selectable text");
         };
         assert_eq!(text, "Café guide, nested, local, script, blocked alias");
         assert_eq!(
             links
                 .iter()
-                .map(|link| (&text[link.range.clone()], link.target.as_str()))
+                .map(|link| (&text[link.range.clone()], link.target.display_key()))
                 .collect::<Vec<_>>(),
             [
-                ("Café guide", "https://example.test/guide"),
-                ("nested", "https://example.test/page"),
+                ("Café guide", "https://example.test/guide".to_owned()),
+                ("nested", "https://example.test/page".to_owned()),
+                ("local", "/tmp/private".to_owned()),
             ]
         );
         assert!(spans.iter().any(|(range, style)| {
@@ -584,8 +854,8 @@ mod tests {
                 .iter()
                 .filter(|(_, style)| style.link)
                 .all(|(range, _)| {
-                    !text[range.clone()].contains("local")
-                        && !text[range.clone()].contains("script")
+                    !text[range.clone()].contains("script")
+                        && !text[range.clone()].contains("blocked alias")
                 })
         );
     }
@@ -604,6 +874,7 @@ mod tests {
                 alignment,
                 header,
                 rows,
+                ..
             },
             Block::Text { text: after, .. },
         ] = blocks.as_slice()
@@ -631,7 +902,7 @@ mod tests {
         let proof = &rows[0][1];
         assert_eq!(proof.links.len(), 1);
         assert_eq!(
-            Some(proof.links[0].target.as_str()),
+            Some(proof.links[0].target.display_key().as_str()),
             fixture["href"].as_str()
         );
         assert_eq!(&proof.value[proof.links[0].range.clone()], "🧪 proof");
@@ -641,17 +912,67 @@ mod tests {
     }
 
     #[test]
-    fn reasoning_quote_scope_covers_each_paragraph_and_nested_quote() {
-        let blocks =
-            parse("> First\n>\n> [🧪 proof](https://example.test/a)\n>\n>> Nested\n\nAfter");
-        let text = blocks
+    fn block_sources_slice_the_original_markdown_for_canonical_copy() {
+        let input = "# Title\n\n- one **bold**\n- two\n\n> quoted\n> again\n\n```rust\nfn main() {}\n```\n\n| A | B |\n| --- | --- |\n| 1 | 2 |\n";
+        let blocks = parse(input);
+        let sources = blocks
             .iter()
             .map(|block| match block {
-                Block::Text { text, .. } => text.as_str(),
-                _ => panic!("expected quoted text"),
+                Block::Text {
+                    source,
+                    quote_depth,
+                    text,
+                    ..
+                } => canonical_source(input, source, *quote_depth, text),
+                Block::Code { source, .. } | Block::Table { source, .. } => {
+                    canonical_source(input, source, 0, "")
+                }
+                Block::Rule { .. } => String::new(),
             })
             .collect::<Vec<_>>();
-        assert_eq!(text, ["│ First", "│ 🧪 proof", "│ │ Nested", "After"]);
+        assert_eq!(
+            sources,
+            [
+                "# Title",
+                "- one **bold**",
+                "- two",
+                "> quoted\n> again",
+                "```rust\nfn main() {}\n```",
+                "| A | B |\n| --- | --- |\n| 1 | 2 |",
+            ]
+        );
+    }
+
+    #[test]
+    fn reasoning_quote_scope_covers_each_paragraph_and_nested_quote() {
+        let blocks =
+            parse("> First\n>\n> [🧪 proof](https://example.test/a)\n>\n>> Nested\n\n---\n\nAfter");
+        let summary = blocks
+            .iter()
+            .map(|block| match block {
+                Block::Text {
+                    text, quote_depth, ..
+                } => (*quote_depth, text.as_str()),
+                Block::Rule { quote_depth } => (*quote_depth, "<rule>"),
+                _ => panic!("expected quoted text or rule"),
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            summary,
+            [
+                (1, "First"),
+                (1, "🧪 proof"),
+                (2, "Nested"),
+                (0, "<rule>"),
+                (0, "After"),
+            ]
+        );
+        for block in &blocks {
+            if let Block::Text { text, .. } = block {
+                assert!(!text.contains('│'));
+                assert!(!text.contains("────"));
+            }
+        }
         let Block::Text { text, links, .. } = &blocks[1] else {
             unreachable!()
         };
@@ -669,6 +990,7 @@ mod tests {
                 quote_depth: 2,
                 language,
                 text,
+                ..
             },
             Block::Table {
                 quote_depth: 1,
@@ -755,7 +1077,7 @@ mod tests {
     #[test]
     fn keyboard_labels_preserve_unicode_and_exclude_unsafe_link_targets() {
         let blocks = parse(
-            "[🧪 source](https://example.test/a) [unsafe](file:///private) [✉ mail](mailto:user@example.test)",
+            "[🧪 source](https://example.test/a) [unsafe](javascript:alert) [✉ mail](mailto:user@example.test)",
         );
         let [Block::Text { text, links, .. }] = blocks.as_slice() else {
             panic!("expected one reasoning paragraph");
@@ -771,55 +1093,89 @@ mod tests {
     }
 
     #[test]
-    fn reasoning_links_keep_selectable_labels_and_allow_only_web_and_mail_targets() {
+    fn reasoning_links_keep_selectable_labels_and_support_web_mail_and_file_targets() {
         let blocks = parse(
             "[**🧪 docs**](https://example.test/a) [mail](mailto:user@example.test) [blocked](javascript:alert) [local](file:///etc/hosts)",
         );
-        let [Block::Text { text, spans, links }] = blocks.as_slice() else {
+        let [
+            Block::Text {
+                text, spans, links, ..
+            },
+        ] = blocks.as_slice()
+        else {
             panic!("unexpected blocks {blocks:?}");
         };
         assert_eq!(text, "🧪 docs mail blocked local");
-        assert_eq!(links.len(), 2);
+        assert_eq!(links.len(), 3);
         assert_eq!(&text[links[0].range.clone()], "🧪 docs");
-        assert_eq!(links[0].target.as_str(), "https://example.test/a");
-        assert_eq!(links[1].target.as_str(), "mailto:user@example.test");
+        assert_eq!(links[0].target.display_key(), "https://example.test/a");
+        assert_eq!(links[1].target.display_key(), "mailto:user@example.test");
+        assert_eq!(
+            links[2].target,
+            LinkTarget::File {
+                path: "/etc/hosts".into(),
+                line: None,
+                column: None,
+            }
+        );
         assert!(spans.iter().any(|(range, style)| {
             style.link && style.strong && &text[range.clone()] == "🧪 docs"
         }));
     }
 
     #[test]
-    fn bare_http_https_and_mailto_uris_become_clickable_links_while_file_stays_blocked() {
+    fn bare_uris_file_urls_and_relative_paths_with_line_col_are_detected() {
         let blocks = parse(
-            "See https://example.test/a, http://127.0.0.1:4096/b and mailto:user@example.test (plus https://en.wikipedia.org/wiki/Rust_(programming_language)). Ignore file:///etc/hosts.",
+            "See https://example.test/a, file:///tmp/demo.rs:12:4, `apps/desktop/src/ui.rs:1021:5`, and ./README.md:3.",
         );
-        let [Block::Text { text, spans, links }] = blocks.as_slice() else {
+        let [
+            Block::Text {
+                text, spans, links, ..
+            },
+        ] = blocks.as_slice()
+        else {
             panic!("unexpected blocks {blocks:?}");
         };
-        let actual: Vec<(&str, &str)> = links
+        let actual: Vec<(&str, LinkTarget)> = links
             .iter()
-            .map(|link| (&text[link.range.clone()], link.target.as_str()))
+            .map(|link| (&text[link.range.clone()], link.target.clone()))
             .collect();
         assert_eq!(
             actual,
-            [
-                ("https://example.test/a", "https://example.test/a"),
-                ("http://127.0.0.1:4096/b", "http://127.0.0.1:4096/b"),
-                ("mailto:user@example.test", "mailto:user@example.test"),
+            vec![
                 (
-                    "https://en.wikipedia.org/wiki/Rust_(programming_language)",
-                    "https://en.wikipedia.org/wiki/Rust_(programming_language)"
+                    "https://example.test/a",
+                    LinkTarget::Url(url::Url::parse("https://example.test/a").unwrap())
+                ),
+                (
+                    "file:///tmp/demo.rs:12:4",
+                    LinkTarget::File {
+                        path: "/tmp/demo.rs".into(),
+                        line: Some(12),
+                        column: Some(4),
+                    }
+                ),
+                (
+                    "apps/desktop/src/ui.rs:1021:5",
+                    LinkTarget::File {
+                        path: "apps/desktop/src/ui.rs".into(),
+                        line: Some(1021),
+                        column: Some(5),
+                    }
+                ),
+                (
+                    "./README.md:3",
+                    LinkTarget::File {
+                        path: "./README.md".into(),
+                        line: Some(3),
+                        column: None,
+                    }
                 ),
             ]
         );
         assert!(spans.iter().any(|(range, style)| {
-            style.link && &text[range.clone()] == "https://example.test/a"
+            style.link && style.monospace && &text[range.clone()] == "apps/desktop/src/ui.rs:1021:5"
         }));
-
-        let (plain_spans, plain_links) = plain_text_links("User posted https://example.test/u.");
-        assert_eq!(plain_links.len(), 1);
-        assert_eq!(plain_links[0].target.as_str(), "https://example.test/u");
-        assert!(plain_spans.iter().any(|(_, style)| style.link));
     }
 
     #[test]
@@ -842,6 +1198,7 @@ mod tests {
                 language,
                 text: code,
                 quote_depth: 0,
+                ..
             },
             Block::Text { text: html, .. },
         ] = blocks.as_slice()

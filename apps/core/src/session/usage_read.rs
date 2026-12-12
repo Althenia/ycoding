@@ -6,7 +6,8 @@ use std::{
     sync::Arc,
 };
 use ycoding_schema::{
-    DomainDecode, DomainEncode, JsonValue, LosslessString, ObjectEncoder, model, provider_request,
+    DomainDecode, DomainEncode, JsonValue, LosslessString, ObjectEncoder, model,
+    provider_request::{self, Selection},
     session, usage_anchor,
 };
 use ycoding_store::{
@@ -43,31 +44,38 @@ pub struct Pricing {
 }
 
 impl Service {
-    pub fn usage(&self, id: &session::Id) -> Result<provider_request::Summary, Error> {
-        Ok(prepared(&self.client, Some(id), &[])?.summary)
+    pub fn usage(
+        &self,
+        id: &session::Id,
+        selection: Option<Selection>,
+    ) -> Result<provider_request::Summary, Error> {
+        Ok(presentation(&self.client, Some(id), selection, &[], false)?.summary)
     }
     pub fn usage_all(&self) -> Result<provider_request::Summary, Error> {
-        Ok(prepared(&self.client, None, &[])?.summary)
+        Ok(prepared(&self.client, &[])?.summary)
     }
     pub fn usage_report(
         &self,
         id: &session::Id,
+        selection: Option<Selection>,
         input: &provider_request::ReportInput,
     ) -> Result<provider_request::Report, Error> {
-        read_report(&self.client, Some(id), input)
+        read_report(&self.client, Some(id), selection, input)
     }
     pub fn usage_report_all(
         &self,
         input: &provider_request::ReportInput,
     ) -> Result<provider_request::Report, Error> {
-        read_report(&self.client, None, input)
+        read_report(&self.client, None, None, input)
     }
     pub fn request_usage(
         &self,
         id: Option<&session::Id>,
+        selection: Option<Selection>,
         input: Option<&provider_request::ReportInput>,
     ) -> Result<(), Error> {
-        let key = presentation_key(id, input)?;
+        let target = target(id, selection, input);
+        let key = presentation_key(target, input)?;
         let snapshot = self.client.snapshot()?;
         if let Some(id) = id {
             session_exists(&snapshot, id)?;
@@ -89,7 +97,7 @@ impl Service {
         enqueue_presentation(
             &handle,
             &self.client,
-            id,
+            target,
             input,
             key,
             analytics::PresentationClass::Custom,
@@ -99,9 +107,28 @@ impl Service {
     }
 }
 
+type Target<'a> = Option<(&'a session::Id, Selection)>;
+
+fn target<'a>(
+    id: Option<&'a session::Id>,
+    selection: Option<Selection>,
+    input: Option<&provider_request::ReportInput>,
+) -> Target<'a> {
+    id.map(|id| {
+        (
+            id,
+            selection.unwrap_or_else(|| match input.and_then(|input| input.group.0.as_str()) {
+                Some("prompt" | "task") => Selection::Subtree,
+                _ => Selection::Session,
+            }),
+        )
+    })
+}
+
 pub fn prepared_or_request<T>(
     sessions: &Service,
     id: Option<&session::Id>,
+    selection: Option<Selection>,
     input: Option<&provider_request::ReportInput>,
     read: impl FnOnce() -> Result<T, Error>,
 ) -> Result<Result<T, String>, Error> {
@@ -111,7 +138,7 @@ pub fn prepared_or_request<T>(
             kind: "Usage.PreparedUnavailable",
             ..
         }) => {
-            sessions.request_usage(id, input)?;
+            sessions.request_usage(id, selection, input)?;
             Ok(Err(sessions.usage_unavailable_reason()))
         }
         Err(error) => Err(error),
@@ -267,7 +294,7 @@ impl SampleRange<'_> {
                 return Ok(());
             }
             self.read.finish()?;
-            let prefix = tuple_key(&[KeyPart::Bytes(key)]);
+            let prefix = Sample::cell_prefix(key);
             let statement = self.read.snapshot.read_statement(10_000);
             let rows = statement.scan::<SampleTable>(
                 self.after
@@ -328,7 +355,11 @@ impl Read {
             self.price_refs.borrow_mut().insert(reference.clone());
         }
     }
-    fn members(&self, id: &session::Id) -> Result<BTreeSet<LosslessString>, Error> {
+    fn members(
+        &self,
+        id: &session::Id,
+        selection: Selection,
+    ) -> Result<BTreeSet<LosslessString>, Error> {
         let root = self
             .data
             .sessions
@@ -338,7 +369,7 @@ impl Read {
                 message: "Session not found",
             })?;
         let mut selected = BTreeSet::from([root.id.clone()]);
-        if root.parent.is_some() {
+        if selection == Selection::Session {
             return Ok(selected);
         }
         let mut children = BTreeMap::<LosslessString, Vec<LosslessString>>::new();
@@ -500,7 +531,7 @@ impl Read {
         let mut after = None;
         let mut samples = SampleRange {
             read: self,
-            end: tuple_key(&[KeyPart::Bytes(end)]),
+            end: Sample::cell_prefix(end),
             pending: VecDeque::new(),
             after: None,
             exhausted: false,
@@ -592,9 +623,10 @@ pub(crate) fn correct(
 fn read_report(
     client: &ycoding_store::Client,
     id: Option<&session::Id>,
+    selection: Option<Selection>,
     input: &provider_request::ReportInput,
 ) -> Result<provider_request::Report, Error> {
-    let key = presentation_key(id, Some(input))?;
+    let key = presentation_key(target(id, selection, Some(input)), Some(input))?;
     let snapshot = client.snapshot()?;
     if let Some(id) = id {
         session_exists(&snapshot, id)?;
@@ -635,10 +667,9 @@ fn session_exists(snapshot: &Snapshot, id: &session::Id) -> Result<(), Error> {
 
 pub(crate) fn prepared(
     client: &ycoding_store::Client,
-    id: Option<&session::Id>,
     inputs: &[provider_request::ReportInput],
 ) -> Result<crate::usage_view::Prepared, Error> {
-    presentation(client, id, inputs, false)
+    presentation(client, None, None, inputs, false)
 }
 
 pub(crate) fn register_standard_summary(client: &ycoding_store::Client) -> Result<String, Error> {
@@ -687,10 +718,11 @@ pub(crate) fn retain_standard_presentations(
 pub(crate) fn presentation(
     client: &ycoding_store::Client,
     id: Option<&session::Id>,
+    selection: Option<Selection>,
     inputs: &[provider_request::ReportInput],
     refresh: bool,
 ) -> Result<crate::usage_view::Prepared, Error> {
-    let prepared = presentation_inner(client, id, inputs, refresh, false)?;
+    let prepared = presentation_inner(client, id, selection, inputs, refresh, false)?;
     Ok(crate::usage_view::Prepared {
         summary: prepared.summary,
         reports: prepared
@@ -710,20 +742,26 @@ pub(crate) fn presentation_isolated(
     inputs: &[provider_request::ReportInput],
     refresh: bool,
 ) -> Result<crate::usage_view::PreparedDashboard, Error> {
-    presentation_inner(client, id, inputs, refresh, true)
+    presentation_inner(client, id, None, inputs, refresh, true)
 }
 
 fn presentation_inner(
     client: &ycoding_store::Client,
     id: Option<&session::Id>,
+    selection: Option<Selection>,
     inputs: &[provider_request::ReportInput],
     refresh: bool,
     isolate_reports: bool,
 ) -> Result<crate::usage_view::PreparedDashboard, Error> {
-    let mut keys = Vec::with_capacity(inputs.len() + 1);
-    keys.push(presentation_key(id, None)?);
+    let mut targets = Vec::with_capacity(inputs.len() + 1);
+    targets.push(target(id, selection, None));
     for input in inputs {
-        keys.push(presentation_key(id, Some(input))?);
+        targets.push(target(id, selection, Some(input)));
+    }
+    let mut keys = Vec::with_capacity(inputs.len() + 1);
+    keys.push(presentation_key(targets[0], None)?);
+    for (input, target) in inputs.iter().zip(&targets[1..]) {
+        keys.push(presentation_key(*target, Some(input))?);
     }
     let snapshot = client.snapshot()?;
     if let Some(id) = id {
@@ -758,7 +796,7 @@ fn presentation_inner(
                 let _ = enqueue_presentation(
                     &handle,
                     client,
-                    id,
+                    targets[index],
                     input,
                     keys[index].clone(),
                     class,
@@ -838,24 +876,28 @@ fn presentation_inner(
 fn enqueue_presentation(
     handle: &analytics::Handle,
     client: &ycoding_store::Client,
-    id: Option<&session::Id>,
+    target: Target<'_>,
     input: Option<&provider_request::ReportInput>,
     key: String,
     class: analytics::PresentationClass,
     refresh: bool,
 ) -> Result<Option<Arc<analytics::UsagePresentation>>, Error> {
     let client = client.clone();
-    let id = id.cloned();
+    let target = target.map(|(id, selection)| (id.clone(), selection));
     let inputs = input.cloned().into_iter().collect::<Vec<_>>();
     handle
         .register_presentation(key, class, refresh, move || {
-            prepare_presentation(&client, id.as_ref(), &inputs)
+            prepare_presentation(
+                &client,
+                target.as_ref().map(|(id, selection)| (id, *selection)),
+                &inputs,
+            )
         })
         .map_err(analytics_error)
 }
 
 pub(crate) fn presentation_key(
-    id: Option<&session::Id>,
+    target: Target<'_>,
     input: Option<&provider_request::ReportInput>,
 ) -> Result<String, Error> {
     if let Some(input) = input {
@@ -909,10 +951,12 @@ pub(crate) fn presentation_key(
             )
         })
         .transpose()?;
-    Ok(ycoding_schema::stringify_json(&JsonValue::Array(vec![
-        id.map(DomainEncode::encode).unwrap_or(JsonValue::Null),
+    let mut key = vec![
+        target.map(|(id, _)| id.encode()).unwrap_or(JsonValue::Null),
         normalized.unwrap_or(JsonValue::Null),
-    ])))
+    ];
+    key.extend(target.map(|(_, selection)| selection.encode()));
+    Ok(ycoding_schema::stringify_json(&JsonValue::Array(key)))
 }
 
 #[derive(Default)]
@@ -1160,12 +1204,17 @@ impl Distribution {
 }
 
 fn model_key(model: &model::Ref) -> Result<String, Error> {
+    let empty = LosslessString::from("");
+    let profile = model.profile.as_ref().map(|profile| &profile.0);
     let mut parts = Vec::new();
     for value in [
         Some(&model.provider_id.0),
         Some(&model.id),
-        model.variant.as_ref(),
-        model.profile.as_ref().map(|profile| &profile.0),
+        model
+            .variant
+            .as_ref()
+            .or_else(|| profile.is_some().then_some(&empty)),
+        profile,
     ]
     .into_iter()
     .flatten()
@@ -1233,12 +1282,34 @@ fn anchor(cell: &Cell) -> Result<Option<usage_anchor::Ref>, Error> {
 
 fn prepare_presentation(
     client: &ycoding_store::Client,
-    id: Option<&session::Id>,
+    target: Target<'_>,
     inputs: &[provider_request::ReportInput],
 ) -> Result<analytics::UsagePresentation, Error> {
     let read = Read::new(client)?;
-    let members = id.map(|id| read.members(id)).transpose()?;
+    let id = target.map(|(id, _)| id);
+    let members = target
+        .map(|(id, selection)| read.members(id, selection))
+        .transpose()?;
     let family = if id.is_some() { "session" } else { "backend" };
+    let scope = provider_request::Scope(
+        match (id, &members) {
+            (Some(id), Some(members)) if members.len() > 1 => {
+                if read
+                    .data
+                    .sessions
+                    .get(id.as_lossless())
+                    .is_some_and(|member| member.parent.is_some())
+                {
+                    "subtree"
+                } else {
+                    "family"
+                }
+            }
+            (Some(_), _) => "session",
+            (None, _) => "backend",
+        }
+        .into(),
+    );
     let summary = if inputs.is_empty() {
         let mut total = Aggregate::default();
         let mut models = BTreeMap::<String, (model::Ref, Aggregate)>::new();
@@ -1280,13 +1351,8 @@ fn prepare_presentation(
                 .then_with(|| model_order(&left.model).cmp(&model_order(&right.model)))
         });
         let latest = latest(&read, id, members.as_ref())?;
-        let scope = match &members {
-            None => "backend",
-            Some(members) if members.len() > 1 => "family",
-            Some(_) => "session",
-        };
         Some(provider_request::Summary {
-            scope: Some(provider_request::Scope(scope.into())),
+            scope: Some(scope.clone()),
             logical: totals.logical,
             physical: totals.physical,
             helpers: totals.helpers,
@@ -1305,7 +1371,11 @@ fn prepare_presentation(
     };
     let reports = inputs
         .iter()
-        .map(|input| report(&read, id, members.as_ref(), input))
+        .map(|input| {
+            let mut report = report(&read, id, members.as_ref(), input)?;
+            report.scope = Some(scope.clone());
+            Ok(report)
+        })
         .collect::<Result<Vec<_>, Error>>()?;
     read.finish()?;
     Ok(analytics::UsagePresentation {
@@ -2291,7 +2361,7 @@ mod tests {
             }
         });
 
-        let first = presentation(&client, None, &[], false).unwrap();
+        let first = presentation(&client, None, None, &[], false).unwrap();
         assert_eq!(wakes.load(Ordering::SeqCst), 0);
 
         client
@@ -2318,7 +2388,7 @@ mod tests {
             .wait()
             .unwrap();
 
-        let during_lag = presentation(&client, None, &[], false).unwrap();
+        let during_lag = presentation(&client, None, None, &[], false).unwrap();
         assert_eq!(during_lag.revision, first.revision);
         assert_eq!(wakes.load(Ordering::SeqCst), 0);
 

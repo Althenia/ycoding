@@ -911,4 +911,10 @@ export const publicEvents = [
     tag: 101,
     type: "ycoding.v5.PublicEvent_mcp_resources_changed",
   },
+  {
+    name: "lsp.updated",
+    durable: false,
+    tag: 155,
+    type: "ycoding.v5.PublicEvent_lsp_updated",
+  },
 ] as const

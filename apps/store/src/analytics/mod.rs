@@ -27,6 +27,8 @@ pub const INTENT_BYTES: usize = 8 * 1024 * 1024;
 pub const BATCH_SIZE: usize = 128;
 pub const REBUILD_SLICE_PAGES: usize = 64;
 pub const REPORT_DEADLINE: Duration = Duration::from_secs(5);
+pub const MAINTENANCE_DEADLINE: Duration = Duration::from_secs(60);
+pub(super) const MAINTENANCE_SLICE_BUDGET: Duration = Duration::from_millis(2_500);
 pub const REPORT_STACK_BYTES: usize = 8 * 1024 * 1024;
 pub const ROW_BYTES: usize = 64 * 1024;
 pub const REPORT_ROWS: usize = 4096;
@@ -62,11 +64,10 @@ pub fn session_cell_prefix(
     bucket_prefix: &[u8],
     session: &ycoding_schema::LosslessString,
 ) -> Result<Vec<u8>, crate::Error> {
-    let mut dimensions = Vec::new();
-    crate::session::codec::Field::encode(session, &mut dimensions)?;
-    let suffix = crate::tuple_key(&[crate::KeyPart::Bytes(&dimensions)]);
-    let mut prefix = bucket_prefix.to_vec();
-    prefix.extend_from_slice(&suffix[..suffix.len() - 2]);
+    let suffix = crate::tuple_key(&[crate::KeyPart::String(session)]);
+    let mut prefix = Vec::with_capacity(bucket_prefix.len() + suffix.len());
+    prefix.extend_from_slice(bucket_prefix);
+    prefix.extend_from_slice(&suffix);
     Ok(prefix)
 }
 
@@ -1590,7 +1591,11 @@ impl Handle {
         .map(|_| ())
     }
     pub fn maintain(&self) -> Result<Maintenance, Error> {
-        self.call(Request::Maintain, Cancellation::default())
+        self.call_with_deadline(
+            Request::Maintain,
+            Cancellation::default(),
+            MAINTENANCE_DEADLINE,
+        )
     }
     pub fn report(&self, queries: Vec<Query>) -> Result<ReportRows, Error> {
         self.report_cancellable(queries, Cancellation::default())
@@ -1646,10 +1651,18 @@ impl Handle {
         request: impl FnOnce(mpsc::SyncSender<Result<T, Error>>) -> Request,
         cancellation: Cancellation,
     ) -> Result<T, Error> {
+        self.call_with_deadline(request, cancellation, REPORT_DEADLINE)
+    }
+    fn call_with_deadline<T>(
+        &self,
+        request: impl FnOnce(mpsc::SyncSender<Result<T, Error>>) -> Request,
+        cancellation: Cancellation,
+        timeout: Duration,
+    ) -> Result<T, Error> {
         if cancellation.0.claimed.swap(true, Ordering::AcqRel) {
             return Err(Error::Configuration);
         }
-        let deadline = Instant::now() + REPORT_DEADLINE;
+        let deadline = Instant::now() + timeout;
         cancellation.check(deadline)?;
         let (reply, receipt) = mpsc::sync_channel(1);
         self.send(Command {

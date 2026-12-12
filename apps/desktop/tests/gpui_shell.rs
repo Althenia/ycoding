@@ -10,6 +10,7 @@ struct Shell {
     state: ui::State,
     actions: Rc<RefCell<Vec<Intent>>>,
     focus: FocusHandle,
+    interaction: gpui_view::TranscriptUi,
 }
 impl Render for Shell {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
@@ -27,7 +28,7 @@ impl Render for Shell {
             Rc::new(|_, _, _, _| {}),
             Rc::new(|_| {}),
             div().into_any_element(),
-            None,
+            &self.interaction,
         )
         .into_any_element();
         gpui_view::workspace_shell(
@@ -92,6 +93,7 @@ fn shell_routes_navigation_and_pending_actions_to_the_same_controller(cx: &mut T
             state,
             actions: output,
             focus,
+            interaction: Default::default(),
         }
     });
     cx.simulate_keystrokes("tab enter");
@@ -169,6 +171,7 @@ fn shell_retains_rail_and_pending_inputs_read_only_across_reconnect_gap(cx: &mut
             state,
             actions: output,
             focus,
+            interaction: Default::default(),
         }
     });
 

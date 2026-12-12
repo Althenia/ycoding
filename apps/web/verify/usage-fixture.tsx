@@ -55,7 +55,9 @@ const providers: UsageProvider[] = [
     { id: "monthly", label: "This Month", unit: "usd", used: 27.65 },
     { id: "key", label: "Key Limit", unit: "usd", used: 12, limit: 50, remaining: 38 },
   ] },
+  { providerID: "openai", label: "Local spend", profile: "YCoding local", status: "available", source: "local_session", stability: "stable", updatedAt: Date.now(), windows: [{ id: "today", label: "Today", unit: "usd", used: 1 }] },
   { providerID: "other", label: "Other provider", status: "unsupported", source: "local_session", stability: "best_effort", updatedAt: Date.now(), windows: [] },
+  { providerID: "openai", label: "Unauthorized OpenAI", profile: "Unavailable", status: "unauthorized", source: "provider_api", stability: "stable", updatedAt: Date.now(), windows: [], message: "Provider usage credentials are unauthorized" },
   { providerID: "disconnected", label: "Disconnected provider", status: "unauthorized", source: "provider_api", stability: "stable", updatedAt: Date.now(), windows: [{ id: "old", label: "Old allowance", unit: "percent", used: 10 }] },
   { providerID: "empty", label: "Empty provider", status: "available", source: "provider_api", stability: "stable", updatedAt: Date.now(), windows: [] },
   { providerID: "failed", label: "Provider with an error", status: "error", source: "provider_api", stability: "best_effort", updatedAt: Date.now(), windows: [], message: "Quota refresh failed." },
@@ -66,6 +68,7 @@ const observedProvider: UsageProvider = { providerID: "anthropic", label: "Claud
 ] }
 const pendingProvider: UsageProvider = { ...observedProvider, status: "unsupported", windows: [], message: "Quota is reported after the next response" }
 let quotaRefreshed = false
+let quotaRefreshReads = 0
 const tokens = longDistribution
   ? { input: 1_000_000_000, output: 0, reasoning: 0, cache: { read: 0, write: 0 } }
   : { input: 12_400, output: 3_200, reasoning: 1_440, cache: { read: 5_600, write: 320 } }
@@ -195,11 +198,11 @@ const report = (input: UsageReportInput) => {
 type DashboardRequest = { readonly daily?: UsageReportInput; readonly monthly?: UsageReportInput; readonly breakdown?: UsageReportInput; readonly refresh?: boolean }
 
 const providerSnapshot = (refresh: boolean) => {
-  if (quotaScenario === "pending" && refresh) quotaRefreshed = true
+  if (quotaScenario === "pending" && refresh && quotaRefreshReads++ > 0) quotaRefreshed = true
   const provider = quotaScenario === "pending"
     ? quotaRefreshed ? { ...observedProvider, windows: observedProvider.windows.map((window) => window.id === "window" ? { ...window, used: 0 } : window) } : pendingProvider
     : observedProvider
-  quotaSnapshots = observedQuota ? [provider, ...providers] : none ? providers.filter((provider) => provider.status === "unsupported") : refreshCycle ? refreshedProviders() : providers
+  quotaSnapshots = quotaScenario === "antigravity" ? [{ providerID: "antigravity", label: "Antigravity", profile: "Pro", status: "stale", source: "local_client_rpc", stability: "client_contract", updatedAt: Date.now(), message: "Refresh failed", windows: [{ id: "daily", label: "Daily allowance", unit: "percent", used: 42 }] }, ...providers] : observedQuota ? [provider, ...providers] : none ? providers.filter((provider) => provider.status === "unsupported") : refreshCycle ? refreshedProviders() : providers
   return quotaSnapshots
 }
 

@@ -801,6 +801,7 @@ fn summarize(
                 }),
             ),
         ),
+        "lsp" => action(1, 1, label("Inspecting code", leaf(value("path")))),
         "grep" | "websearch" => {
             let query = if value("query").is_empty() {
                 value("pattern")

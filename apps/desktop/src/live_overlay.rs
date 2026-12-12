@@ -12,6 +12,7 @@ pub(crate) struct TranscriptOverlay {
     inner: LiveOverlay,
     active_messages: BTreeMap<String, BTreeSet<String>>,
     tool_names: BTreeMap<(String, String, String), String>,
+    tool_executed: BTreeMap<(String, String, String), bool>,
 }
 
 impl TranscriptOverlay {
@@ -109,14 +110,15 @@ impl TranscriptOverlay {
                     payload.get("callID").and_then(Value::as_str),
                     payload.get("name").and_then(Value::as_str),
                 ) {
-                    self.tool_names.insert(
-                        (
-                            session_id.to_owned(),
-                            message_id.to_owned(),
-                            call_id.to_owned(),
-                        ),
-                        name.to_owned(),
+                    let key = (
+                        session_id.to_owned(),
+                        message_id.to_owned(),
+                        call_id.to_owned(),
                     );
+                    self.tool_names.insert(key.clone(), name.to_owned());
+                    if let Some(executed) = payload.get("executed").and_then(Value::as_bool) {
+                        self.tool_executed.insert(key, executed);
+                    }
                 }
                 false
             }
@@ -155,6 +157,16 @@ impl TranscriptOverlay {
                 let Some(call_id) = payload.get("callID").and_then(Value::as_str) else {
                     return false;
                 };
+                if let Some(executed) = payload.get("executed").and_then(Value::as_bool) {
+                    self.tool_executed.insert(
+                        (
+                            session_id.to_owned(),
+                            message_id.to_owned(),
+                            call_id.to_owned(),
+                        ),
+                        executed,
+                    );
+                }
                 let progress = tool_progress_text(payload);
                 if self
                     .inner
@@ -214,11 +226,13 @@ impl TranscriptOverlay {
                     payload.get("callID").and_then(Value::as_str),
                 ) {
                     self.inner.settle_tool(session_id, message_id, call_id);
-                    self.tool_names.remove(&(
+                    let key = (
                         session_id.to_owned(),
                         message_id.to_owned(),
                         call_id.to_owned(),
-                    ));
+                    );
+                    self.tool_names.remove(&key);
+                    self.tool_executed.remove(&key);
                 }
                 false
             }
@@ -238,6 +252,8 @@ impl TranscriptOverlay {
                     }
                 }
                 self.tool_names.retain(|(sid, _, _), _| sid != session_id);
+                self.tool_executed
+                    .retain(|(sid, _, _), _| sid != session_id);
                 false
             }
             _ => false,
@@ -351,18 +367,16 @@ impl TranscriptOverlay {
                         apply_reasoning_part(&mut message.parts, *ordinal, content);
                     }
                     DeltaPart::ToolInput(call_id) => {
-                        let name = self
-                            .tool_names
-                            .get(&(session_id.to_owned(), message_id.clone(), call_id.clone()))
-                            .map_or("tool", String::as_str);
-                        apply_tool_input(&mut message.parts, call_id, name, content);
+                        let key = (session_id.to_owned(), message_id.clone(), call_id.clone());
+                        let name = self.tool_names.get(&key).map_or("tool", String::as_str);
+                        let executed = self.tool_executed.get(&key).copied();
+                        apply_tool_input(&mut message.parts, call_id, name, executed, content);
                     }
                     DeltaPart::ToolProgress(call_id) => {
-                        let name = self
-                            .tool_names
-                            .get(&(session_id.to_owned(), message_id.clone(), call_id.clone()))
-                            .map_or("tool", String::as_str);
-                        apply_tool_progress(&mut message.parts, call_id, name, content);
+                        let key = (session_id.to_owned(), message_id.clone(), call_id.clone());
+                        let name = self.tool_names.get(&key).map_or("tool", String::as_str);
+                        let executed = self.tool_executed.get(&key).copied();
+                        apply_tool_progress(&mut message.parts, call_id, name, executed, content);
                     }
                 }
             }
@@ -382,12 +396,15 @@ impl TranscriptOverlay {
         self.inner.clear_session(session_id);
         self.active_messages.remove(session_id);
         self.tool_names.retain(|(sid, _, _), _| sid != session_id);
+        self.tool_executed
+            .retain(|(sid, _, _), _| sid != session_id);
     }
 
     pub(crate) fn clear_all(&mut self) {
         self.inner.clear_all();
         self.active_messages.clear();
         self.tool_names.clear();
+        self.tool_executed.clear();
     }
 
     fn track_message(&mut self, session_id: &str, message_id: &str) {
@@ -460,13 +477,27 @@ fn apply_reasoning_part(parts: &mut Vec<ui::MessagePart>, ordinal: usize, conten
     }));
 }
 
-fn apply_tool_input(parts: &mut Vec<ui::MessagePart>, call_id: &str, name: &str, content: &str) {
+fn apply_tool_input(
+    parts: &mut Vec<ui::MessagePart>,
+    call_id: &str,
+    name: &str,
+    executed: Option<bool>,
+    content: &str,
+) {
     let safe = crate::view::safe_text(content);
     for part in parts.iter_mut() {
-        if let ui::MessagePart::Tool { id, input, .. } = part
+        if let ui::MessagePart::Tool {
+            id,
+            input,
+            executed: existing_executed,
+            ..
+        } = part
             && id == call_id
         {
             *input = safe;
+            if executed.is_some() {
+                *existing_executed = executed;
+            }
             return;
         }
     }
@@ -476,10 +507,21 @@ fn apply_tool_input(parts: &mut Vec<ui::MessagePart>, call_id: &str, name: &str,
         status: "streaming".into(),
         input: safe,
         content: Vec::new(),
+        executed,
+        time: ui::ToolTime::default(),
+        structured: None,
+        result: None,
+        error: None,
     });
 }
 
-fn apply_tool_progress(parts: &mut Vec<ui::MessagePart>, call_id: &str, name: &str, content: &str) {
+fn apply_tool_progress(
+    parts: &mut Vec<ui::MessagePart>,
+    call_id: &str,
+    name: &str,
+    executed: Option<bool>,
+    content: &str,
+) {
     let lines = if content.is_empty() {
         Vec::new()
     } else {
@@ -490,12 +532,16 @@ fn apply_tool_progress(parts: &mut Vec<ui::MessagePart>, call_id: &str, name: &s
             id,
             status,
             content: existing,
+            executed: existing_executed,
             ..
         } = part
             && id == call_id
         {
             if status == "streaming" || status == "pending" {
                 *status = "running".into();
+            }
+            if executed.is_some() {
+                *existing_executed = executed;
             }
             *existing = lines;
             return;
@@ -507,6 +553,11 @@ fn apply_tool_progress(parts: &mut Vec<ui::MessagePart>, call_id: &str, name: &s
         status: "running".into(),
         input: String::new(),
         content: lines,
+        executed,
+        time: ui::ToolTime::default(),
+        structured: None,
+        result: None,
+        error: None,
     });
 }
 
@@ -616,7 +667,7 @@ mod tests {
         ));
         assert!(matches!(
             &messages[0].parts[2],
-            ui::MessagePart::Tool { id, name, status, input, content }
+            ui::MessagePart::Tool { id, name, status, input, content, .. }
                 if id == "call_1"
                     && name == "read_file"
                     && status == "running"

@@ -509,6 +509,7 @@ fn maintain(
             signal.notify_usage();
         }
     });
+    let waiting_for_usage_cells = AtomicBool::new(false);
     std::thread::scope(|scope| {
         let presentation_inputs = inputs.clone();
         let presentations = std::thread::Builder::new()
@@ -522,7 +523,14 @@ fn maintain(
         let usage = std::thread::Builder::new()
             .name("ycoding-usage-preparation".into())
             .spawn_scoped(scope, || {
-                maintain_usage(&client, inputs, &wake, incoming, runtime)
+                maintain_usage(
+                    &client,
+                    inputs,
+                    &wake,
+                    incoming,
+                    runtime,
+                    &waiting_for_usage_cells,
+                )
             });
         if let Err(error) = usage {
             tracing::error!("Usage preparation failed to start ({error})");
@@ -531,13 +539,19 @@ fn maintain(
             let mut needs_retry = false;
             let result = (|| {
                 if !usage_cells::ready(&client.snapshot()?)? {
+                    waiting_for_usage_cells.store(true, Ordering::Release);
+                    wake.notify_usage();
                     needs_retry = true;
                     return Ok(None);
                 }
+                waiting_for_usage_cells.store(false, Ordering::Release);
                 handle.maintain().map(Some)
             })();
             match result {
-                Ok(Some(Maintenance::Pending)) => continue,
+                Ok(Some(Maintenance::Pending)) => {
+                    std::thread::yield_now();
+                    continue;
+                }
                 Ok(_) => {}
                 Err(error) => {
                     needs_retry = true;
@@ -589,6 +603,7 @@ fn maintain_usage(
     wake: &Wake,
     incoming: Receiver,
     runtime: CompositionHandle,
+    waiting_for_usage_cells: &AtomicBool,
 ) {
     let mut capacity_blocked = false;
     let mut retry_at = None;
@@ -655,8 +670,14 @@ fn maintain_usage(
             }
         }
         let result = match ycoding_core::ycoding_store::usage_cells::maintain(client) {
-            Ok(false) => continue,
+            Ok(false) => {
+                std::thread::yield_now();
+                continue;
+            }
             Ok(true) => {
+                if waiting_for_usage_cells.swap(false, Ordering::AcqRel) {
+                    wake.notify_mirror();
+                }
                 source.views.canonical_capacity_blocked(false);
                 source.views.publish()
             }
@@ -739,13 +760,14 @@ fn maintain_usage(
                                 continue;
                             }
                         }
-                        let providers = composed
-                            .models
-                            .catalog()
+                        let catalog = composed.models.catalog();
+                        let providers = catalog
                             .providers
                             .iter()
                             .map(|record| record.provider.id.clone())
                             .collect::<Vec<_>>();
+                        let quota = source.quota.for_catalog(&catalog);
+                        drop(catalog);
                         let now = match ycoding_core::ycoding_schema::schema::NonNegativeInt::new(
                             crate::ids::now_millis(),
                         ) {
@@ -763,7 +785,7 @@ fn maintain_usage(
                                 if wake.stopped.load(Ordering::Acquire) {
                                     return None;
                                 }
-                                let publish = std::pin::pin!(source.quota.publish(
+                                let publish = std::pin::pin!(quota.publish(
                                     &source.views,
                                     &reference,
                                     composed.generation,
@@ -947,12 +969,13 @@ mod tests {
         for unrelated in [
             session::EventTable::NAME,
             session::MessageTable::NAME,
-            session::AdmissionReceiptTable::NAME,
             "consumer_cursor",
         ] {
             assert!(!is_mirror_table(unrelated), "{unrelated}");
             assert!(!is_usage_table(unrelated), "{unrelated}");
         }
+        assert!(is_usage_table(session::AdmissionReceiptTable::NAME));
+        assert!(!is_mirror_table(session::AdmissionReceiptTable::NAME));
         assert!(is_mirror_table(usage_cells::CellTable::NAME));
         assert!(is_usage_table(usage_cells::CellTable::NAME));
         assert!(is_usage_table(resources::CredentialTable::NAME));

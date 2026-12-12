@@ -1728,8 +1728,13 @@ stage, resolve attribution, load prices, or fall back to operational ledgers.
 `usage_view::Service::publish` prepares attribution, Session metadata, request
 representatives, and current prices in bounded pages. Store publishes the
 price-corrected cells and publication revision together. Read admission and release
-check the Delivery watermark, source-table versions including credentials, and
-the shared catalog/Location epoch. A missing or stale stage is unavailable;
+check the Delivery watermark, the versions of `USAGE_SOURCE_TABLES` (request,
+analytics-request, cell, sample, unpriced, cell-backfill, Project, Session, task,
+and admission-receipt tables), and the shared catalog/Location epoch. Admission
+receipts are fenced because prompt attribution resolves through them and the
+admission backfill, compacted-history receipt preparation, and re-admission after
+a revert restore or replace receipts of inputs that recorded requests already
+reference. Event, message, and credential writes do not invalidate the stage. A missing or stale stage is unavailable;
 preparation failure is an error. The runtime maintainer owns preparation and wake
 signals; the dashboard reads its published quota revision alongside Usage.
 

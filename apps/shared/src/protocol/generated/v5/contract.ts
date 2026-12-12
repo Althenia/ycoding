@@ -1,4 +1,4 @@
-export const CONTRACT_DIGEST = "aede7e68d9b5da13e0ca80b4bca6693f0fd548f67f64533ac7531a937ea33a82"
+export const CONTRACT_DIGEST = "ae6e0c0877876fbd8509f6d4614b9a99e5b2b0c02a87503e5bfc5962149646be"
 export const messages = {
   "ycoding.v5.Empty": {
     oneofs: 0,
@@ -568,6 +568,19 @@ export const messages = {
       },
     ],
   },
+  "ycoding.v5.PeerCapabilities": {
+    oneofs: 0,
+    fields: [
+      {
+        tag: 1,
+        name: "transfer_abort",
+        type: 8,
+        required: false,
+        repeated: false,
+        target: "",
+      },
+    ],
+  },
   "ycoding.v5.Hello": {
     oneofs: 0,
     fields: [
@@ -602,6 +615,14 @@ export const messages = {
         required: true,
         repeated: false,
         target: "ycoding.v5.ReceiveWindows",
+      },
+      {
+        tag: 5,
+        name: "capabilities",
+        type: 11,
+        required: false,
+        repeated: false,
+        target: "ycoding.v5.PeerCapabilities",
       },
     ],
   },
@@ -655,6 +676,14 @@ export const messages = {
         required: true,
         repeated: false,
         target: "",
+      },
+      {
+        tag: 7,
+        name: "capabilities",
+        type: 11,
+        required: false,
+        repeated: false,
+        target: "ycoding.v5.PeerCapabilities",
       },
     ],
   },
@@ -3401,6 +3430,14 @@ export const messages = {
         repeated: false,
         target: "ycoding.v5.ProviderRequest_Speed",
       },
+      {
+        tag: 7,
+        name: "scope",
+        type: 14,
+        required: false,
+        repeated: false,
+        target: "ycoding.v5.ProviderRequest_Report_scope",
+      },
     ],
   },
   "ycoding.v5.ProviderRequest_Report_rows": {
@@ -4400,6 +4437,14 @@ export const messages = {
         required: false,
         repeated: false,
         target: "ycoding.v5.SessionUsageReportQuery_order",
+      },
+      {
+        tag: 13,
+        name: "scope",
+        type: 14,
+        required: false,
+        repeated: false,
+        target: "ycoding.v5.SessionUsageScope",
       },
     ],
   },
@@ -24982,6 +25027,19 @@ export const messages = {
       },
     ],
   },
+  "ycoding.v5.session_usage_Request_query": {
+    oneofs: 0,
+    fields: [
+      {
+        tag: 1,
+        name: "scope",
+        type: 14,
+        required: false,
+        repeated: false,
+        target: "ycoding.v5.SessionUsageScope",
+      },
+    ],
+  },
   "ycoding.v5.session_usage_Request": {
     oneofs: 0,
     fields: [
@@ -24992,6 +25050,14 @@ export const messages = {
         required: true,
         repeated: false,
         target: "ycoding.v5.session_usage_Request_params",
+      },
+      {
+        tag: 2,
+        name: "query",
+        type: 11,
+        required: false,
+        repeated: false,
+        target: "ycoding.v5.session_usage_Request_query",
       },
     ],
   },
@@ -62506,6 +62572,115 @@ export const messages = {
       },
     ],
   },
+  "ycoding.v5.PublicEvent_lsp_updated": {
+    oneofs: 0,
+    fields: [
+      {
+        tag: 1,
+        name: "id",
+        type: 11,
+        required: true,
+        repeated: false,
+        target: "ycoding.v5.LosslessString",
+        constraints: {
+          domainObligations: ["packages/schema/src/event-manifest.ts#ServerDefinitions"],
+        },
+      },
+      {
+        tag: 2,
+        name: "created",
+        type: 1,
+        required: true,
+        repeated: false,
+        target: "",
+        constraints: {
+          domainObligations: ["packages/schema/src/event-manifest.ts#ServerDefinitions"],
+        },
+      },
+      {
+        tag: 3,
+        name: "metadata",
+        type: 11,
+        required: false,
+        repeated: false,
+        target: "ycoding.v5.PublicEvent_lsp_updated_metadata",
+      },
+      {
+        tag: 4,
+        name: "sourceEpoch",
+        type: 11,
+        required: false,
+        repeated: false,
+        target: "ycoding.v5.LosslessString",
+        constraints: {
+          utf16Min: 1,
+          domainObligations: ["packages/schema/src/event-manifest.ts#ServerDefinitions"],
+        },
+      },
+      {
+        tag: 5,
+        name: "type",
+        type: 14,
+        required: true,
+        repeated: false,
+        target: "ycoding.v5.PublicEvent_lsp_updated_type",
+      },
+      {
+        tag: 6,
+        name: "location",
+        type: 11,
+        required: false,
+        repeated: false,
+        target: "ycoding.v5.Location_Ref",
+      },
+      {
+        tag: 7,
+        name: "data",
+        type: 11,
+        required: true,
+        repeated: false,
+        target: "ycoding.v5.PublicEvent_lsp_updated_data",
+      },
+    ],
+  },
+  "ycoding.v5.PublicEvent_lsp_updated_metadata": {
+    oneofs: 0,
+    fields: [
+      {
+        tag: 1,
+        name: "entries",
+        type: 11,
+        required: false,
+        repeated: true,
+        target: "ycoding.v5.PublicEvent_lsp_updated_metadataEntry",
+      },
+    ],
+  },
+  "ycoding.v5.PublicEvent_lsp_updated_metadataEntry": {
+    oneofs: 0,
+    fields: [
+      {
+        tag: 1,
+        name: "key",
+        type: 11,
+        required: true,
+        repeated: false,
+        target: "ycoding.v5.LosslessString",
+      },
+      {
+        tag: 2,
+        name: "value",
+        type: 11,
+        required: true,
+        repeated: false,
+        target: "ycoding.v5.Value",
+      },
+    ],
+  },
+  "ycoding.v5.PublicEvent_lsp_updated_data": {
+    oneofs: 0,
+    fields: [],
+  },
   "ycoding.v5.PublicEvent": {
     oneofs: 1,
     fields: [
@@ -63875,6 +64050,15 @@ export const messages = {
         required: false,
         repeated: false,
         target: "ycoding.v5.PublicEvent_mcp_resources_changed",
+        group: 0,
+      },
+      {
+        tag: 155,
+        name: "lsp_updated",
+        type: 11,
+        required: false,
+        repeated: false,
+        target: "ycoding.v5.PublicEvent_lsp_updated",
         group: 0,
       },
     ],
@@ -85359,7 +85543,9 @@ export const enums = {
   "ycoding.v5.ServiceUnavailableError__tag": [1],
   "ycoding.v5.InvalidCursorError__tag": [1],
   "ycoding.v5.ProviderRequest_ModelSpend_costProvenance": [1, 2],
-  "ycoding.v5.ProviderRequest_Summary_scope": [1, 2, 3],
+  "ycoding.v5.ProviderRequest_Summary_scope": [1, 2, 3, 4],
+  "ycoding.v5.ProviderRequest_Report_scope": [1, 2, 3, 4],
+  "ycoding.v5.SessionUsageScope": [1, 2],
   "ycoding.v5.ProviderRequest_Summary_latestInvalidation": [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12],
   "ycoding.v5.ProviderRequest_Report_group": [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14],
   "ycoding.v5.ProviderRequest_ReportDimensionsValue1_group": [1],
@@ -85886,6 +86072,7 @@ export const enums = {
   "ycoding.v5.PublicEvent_vcs_branch_updated_type": [1],
   "ycoding.v5.PublicEvent_mcp_status_changed_type": [1],
   "ycoding.v5.PublicEvent_mcp_resources_changed_type": [1],
+  "ycoding.v5.PublicEvent_lsp_updated_type": [1],
   "ycoding.v5.IndexSessionState": [1, 2, 3, 4, 5, 6],
   "ycoding.v5.IndexNoticeKind": [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13],
   "ycoding.v5.AutonomyDefaults_Mode": [1, 3, 4],

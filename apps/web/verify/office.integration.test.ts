@@ -306,7 +306,7 @@ describe("remote Office presentation", () => {
       await page.evaluate(`document.querySelector('.office-roster__row[data-session-id="ses_child"]').click()`)
       expect(await until(page, `document.querySelector('.office-roster__row[data-session-id="ses_child"]')?.getAttribute('aria-current')==='true'`)).toBe(true)
       await page.evaluate(`[...document.querySelectorAll('.fixture__controls button')].find(button=>button.textContent.includes('Simulate disconnect and reconnect')).click()`)
-      expect(await until(page, `document.querySelector('.office-workspace canvas')!==null&&window.__officeGame.scene.getScene('office').latestFrames.length===3`, 150)).toBe(true)
+      expect(await until(page, `document.querySelector('.office-workspace canvas')!==null&&window.__officeGame.scene.getScene('office').latestFrames.length===3&&window.__officeGame.scene.getScene('office').latestFrames.every(frame=>frame.actor.source==='projection')`, 150)).toBe(true)
       expect(await page.evaluate(`window.__officeGame.scene.getScene('office')===window.gatheringScene.scene&&document.querySelector('.office-workspace canvas')===window.gatheringScene.canvas`)).toBe(true)
       expect(await page.evaluate(`window.__officeGame.scene.getScene('office').latestFrames.map(frame=>({id:frame.actor.id,status:frame.actor.status,text:frame.actor.statusText}))`)).toEqual(projection)
       const after = await page.evaluate(`remoteOperationReport()`, (value: unknown) => { const record = decodeRecord(value); return { ...record, transports: (decodeNumber)(record["transports"]), operations: (decodeDictionary(decodeNumber))(record["operations"]) } })

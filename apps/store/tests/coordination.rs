@@ -121,7 +121,7 @@ fn scalar_codec_one_preserves_nullable_fields_odd_strings_and_strict_policy() {
         .unwrap(),
     );
     let bytes = GroupTable::encode(&row).unwrap();
-    assert_eq!(bytes[0], 1);
+    assert_eq!(bytes[0] & !0x80, 1);
     assert_eq!(GroupTable::decode(&bytes).unwrap(), row);
     for invalid in [&bytes[..bytes.len() - 1], &[2][..]] {
         assert!(GroupTable::decode(invalid).is_err());

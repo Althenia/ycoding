@@ -463,10 +463,18 @@ fn scoped(store: &ReportStore, service: &Service, session: &str, input: &str) ->
             std::slice::from_ref(&report_input(input)),
         )
         .unwrap();
-        service.usage_report(&id(session), &report_input(input))
+        service.usage_report(&id(session), None, &report_input(input))
     }
     .unwrap()
     .encode()
+}
+
+fn population(mut report: JsonValue, scope: &str) -> JsonValue {
+    assert_eq!(string(&report, "scope"), scope);
+    if let JsonValue::Object(object) = &mut report {
+        object.remove(&"scope".into());
+    }
+    report
 }
 
 fn setup() -> (ReportStore, Service) {
@@ -631,13 +639,16 @@ fn provider_and_model_groups_aggregate_variants_and_expose_typed_dimensions_with
             );
         }
         assert_eq!(
-            scoped(
-                &store,
-                &service,
-                "ses_one",
-                &format!(r#"{{"group":"{group}"}}"#)
+            population(
+                scoped(
+                    &store,
+                    &service,
+                    "ses_one",
+                    &format!(r#"{{"group":"{group}"}}"#)
+                ),
+                "session"
             ),
-            backend,
+            population(backend, "backend"),
             "{group}: the ledger scope agrees with the fact scope"
         );
     }
@@ -905,8 +916,8 @@ fn filters_narrow_the_population_before_grouping_paging_and_totals() {
         assert_eq!(number(&backend, "total.logical"), logical, "{filter}");
         assert_eq!(number(&backend, "rowCount"), rows, "{filter}");
         assert_eq!(
-            scoped(&store, &service, "ses_one", &input),
-            backend,
+            population(scoped(&store, &service, "ses_one", &input), "session"),
+            population(backend, "backend"),
             "{filter}: both scopes filter identically"
         );
     }
@@ -959,7 +970,7 @@ fn filters_do_not_alias_lone_code_units_to_replacement_characters() {
         );
         assert!(
             service
-                .usage_report(&id("ses_one"), &report_input(&absent))
+                .usage_report(&id("ses_one"), None, &report_input(&absent))
                 .is_err(),
             "{field}"
         );
@@ -1206,8 +1217,11 @@ fn measured_speed_populations_use_exact_nearest_rank_percentiles_and_weighted_ra
         &format!("rows.{second}.speed.firstOutputP50Ms")
     ));
     assert_eq!(
-        scoped(&store, &service, "ses_one", r#"{"group":"provider"}"#),
-        report
+        population(
+            scoped(&store, &service, "ses_one", r#"{"group":"provider"}"#),
+            "session"
+        ),
+        population(report, "backend")
     );
 }
 
@@ -1319,7 +1333,7 @@ fn estimated_timing_is_stored_verbatim_but_never_enters_measured_speed_or_accoun
 
     let summary = {
         demand_support::prepare(&store.client(), Some(&id("ses_one")), &[]).unwrap();
-        service.usage(&id("ses_one"))
+        service.usage(&id("ses_one"), None)
     }
     .unwrap()
     .encode();
@@ -1425,8 +1439,11 @@ fn cost_coverage_counts_priced_and_unpriced_requests_and_keeps_an_explicit_zero(
     assert_eq!(coverage(&report, "total.costCoverage"), (4.0, 3.0));
     near(number(&report, "total.cost"), 3.0, "known total");
     assert_eq!(
-        scoped(&store, &service, "ses_one", r#"{"group":"provider"}"#),
-        report
+        population(
+            scoped(&store, &service, "ses_one", r#"{"group":"provider"}"#),
+            "session"
+        ),
+        population(report, "backend")
     );
 
     store.price(Arc::new(|reference: &PricingRef| {
@@ -2095,7 +2112,7 @@ fn prompt_hints_reject_unrepresentable_input_ids_without_aliasing_replacement_ch
         "an unrepresentable anchor must fail closed, not alias the replacement character"
     );
     let served = service
-        .usage_report(&id("ses_one"), &report_input(r#"{"group":"prompt"}"#))
+        .usage_report(&id("ses_one"), None, &report_input(r#"{"group":"prompt"}"#))
         .unwrap()
         .encode();
     assert!(

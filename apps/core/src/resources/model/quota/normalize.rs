@@ -9,6 +9,94 @@ use ycoding_schema::{
     schema::NonNegativeInt,
 };
 
+pub fn normalize_antigravity(now: i64, response: &JsonValue) -> Result<Snapshot, Error> {
+    if field(response, "status").and_then(text) != Some("success") {
+        return Err(Error::InvalidResponse);
+    }
+    let data = field(response, "command")
+        .and_then(|value| field(value, "data"))
+        .ok_or(Error::InvalidResponse)?;
+    let Some(JsonValue::Array(groups)) = field(data, "groups") else {
+        return Err(Error::InvalidResponse);
+    };
+    let mut snapshot = empty(
+        provider::Id("antigravity".into()),
+        "Antigravity",
+        now,
+        "local_client_rpc",
+        "client_contract",
+    );
+    let mut ids = std::collections::BTreeSet::new();
+    for (group_index, group) in groups.iter().enumerate() {
+        let Some(JsonValue::Array(buckets)) = field(group, "buckets") else {
+            return Err(Error::InvalidResponse);
+        };
+        let group_name = display_text(field(group, "name"));
+        for (index, bucket) in buckets.iter().enumerate() {
+            let period = display_text(field(bucket, "window"));
+            let name = display_text(field(bucket, "name")).unwrap_or("Quota");
+            let label = match period {
+                Some(period) => format!("{name} · {period}"),
+                None => name.to_owned(),
+            };
+            let reported = field(bucket, "id")
+                .and_then(text)
+                .map(safe_id)
+                .filter(|id| !id.is_empty() && id.len() <= 64);
+            let mut id = format!(
+                "antigravity-{}",
+                reported.unwrap_or_else(|| format!("{group_index}-{index}"))
+            );
+            if !ids.insert(id.clone()) {
+                id = format!("{id}-{group_index}-{index}");
+                if !ids.insert(id.clone()) {
+                    return Err(Error::InvalidResponse);
+                }
+            }
+            let mut w = window(&id, &label, "percent");
+            w.group = group_name.map(Into::into);
+            if let Some(remaining) = numeric(field(bucket, "remaining_fraction"), 1.0)? {
+                w.limit = Some(100.0);
+                w.remaining = Some(round(remaining * 100.0));
+                w.used = Some(round((1.0 - remaining) * 100.0));
+            }
+            w.reset_at = reset(field(bucket, "reset_time"))?;
+            w.period_seconds = period.and_then(period_seconds);
+            snapshot.windows.push(w);
+        }
+    }
+    Ok(snapshot)
+}
+
+fn display_text(value: Option<&JsonValue>) -> Option<&str> {
+    value.and_then(text).map(str::trim).filter(|value| {
+        !value.is_empty()
+            && value.chars().count() <= 80
+            && !value.contains('@')
+            && !value.chars().any(char::is_control)
+    })
+}
+
+fn period_seconds(value: &str) -> Option<NonNegativeInt> {
+    let value = value.to_ascii_lowercase();
+    let seconds = match value.as_str() {
+        "daily" => 86_400,
+        "weekly" => 604_800,
+        _ => {
+            let unit = match value.chars().last()? {
+                'm' => 60,
+                'h' => 3_600,
+                'd' => 86_400,
+                'w' => 604_800,
+                _ => return None,
+            };
+            let count = value[..value.len() - 1].parse::<i64>().ok()?;
+            count.checked_mul(unit).filter(|seconds| *seconds > 0)?
+        }
+    };
+    NonNegativeInt::new(seconds).ok()
+}
+
 pub fn normalize_claude(
     provider: provider::Id,
     label: &str,

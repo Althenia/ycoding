@@ -752,8 +752,8 @@ pub(crate) fn annotate_tool(
             annotations.destructive_hint.get_or_insert(false);
             annotations.open_world_hint.get_or_insert(false);
         }
-        "write" | "edit" | "patch" | "shell" | "worktree" | "memory" | "execute" | "subagent"
-        | "subagent_control" | "project" | "task_complete" => {
+        "write" | "edit" | "patch" | "shell" | "worktree" | "lsp" | "memory" | "execute"
+        | "subagent" | "subagent_control" | "project" | "task_complete" => {
             annotations.read_only_hint.get_or_insert(false);
             annotations.destructive_hint.get_or_insert(true);
             annotations.open_world_hint.get_or_insert(false);

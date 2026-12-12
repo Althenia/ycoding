@@ -13,7 +13,7 @@ import { GenerationOverview, ModelSpeedComparison, UsageTrends } from "./usage-s
 import { UsageHeading, UsageSectionFeedback } from "./usage-sections"
 import { dailyScopeLabel, speedCells } from "./usage-speed-model"
 import { consumptionNeedsProfile, consumptionRow, forecastDetails, joinParts, providerProvenanceLines } from "./usage-accounting"
-import { compactUsageTotal, dailySpend, donutGeometry, matchingQuotaForecast, reportIdentity, reportLabel, reportCost, reportCostText, money, providerDistribution, providerHeading, quotaGroupHeading, quotaWindow, relativeFreshness, spendMetrics, spendCostText, tokenCount, tooltipPosition, usageReportInputs, usageReportSlots, usageZoneKey, visibleProviders, type SpendDay, usageProviderKey, usageStageReportKey, type UsageReportSlot, type UsageSectionName, type UsageProvider, type UsageReportInput, type UsageBreakdown, type UsageReportRow, type UsageWindow } from "./usage-model"
+import { breakdownRowNote, compactUsageTotal, dailySpend, donutGeometry, matchingQuotaForecast, reportIdentity, reportLabel, reportCost, reportCostText, money, providerDistribution, providerFilterOptions, providerHeading, quotaGroupHeading, quotaWindow, relativeFreshness, spendMetrics, spendCostText, tokenCount, tooltipPosition, usageReportInputs, usageReportSlots, usageScopeLabel, usageZoneKey, visibleProviders, type SpendDay, usageProviderKey, usageStageReportKey, type UsageReportSlot, type UsageSectionName, type UsageProvider, type UsageReportInput, type UsageBreakdown, type UsageReportRow, type UsageWindow } from "./usage-model"
 import "./usage.css"
 
 const groups = usageGroups.map((group) => group.value)
@@ -218,7 +218,7 @@ export function UsagePage(props: { readonly active?: boolean }) {
       setOffset(0)
     })
   }
-  const filterProviders = createMemo(() => [...new Map((providerData() ?? []).map((provider) => [provider.providerID, { id: provider.providerID, label: providerHeading(provider).name }])).values()])
+  const filterProviders = createMemo(() => providerFilterOptions(providerData() ?? []))
   const setSorting = (next: NonNullable<UsageReportInput["sort"]>) => {
     holdRows()
     const direction = sort() === next && order() === "desc" ? "asc" : "desc"
@@ -400,12 +400,12 @@ export function UsagePage(props: { readonly active?: boolean }) {
     </section>
 
     <section class="usage-breakdown-section" aria-labelledby="usage-breakdown-title">
-      <div class="usage-breakdown__head"><UsageHeading level={2} id="usage-breakdown-title"><Icon name="sessions" />Breakdown</UsageHeading><Show when={displayed()?.rows.length}><span class="usage-breakdown__summary">Showing {(shownInput().offset ?? 0) + 1}–{(shownInput().offset ?? 0) + (displayed()?.rows.length ?? 0)} of {count(displayed()?.rowCount ?? 0)} {names[shownInput().group].toLowerCase()}s</span></Show>
+      <div class="usage-breakdown__head"><UsageHeading level={2} id="usage-breakdown-title"><Icon name="sessions" />Breakdown</UsageHeading><Show when={displayed()?.rows.length}><span class="usage-breakdown__summary">Showing {(shownInput().offset ?? 0) + 1}–{(shownInput().offset ?? 0) + (displayed()?.rows.length ?? 0)} of {count(displayed()?.rowCount ?? 0)} {names[shownInput().group].toLowerCase()}s<Show when={usageScopeLabel(displayed()?.scope)}>{(scope) => <> · {scope()}</>}</Show></span></Show>
       <Show when={!usagePhone.phone()}><UsageGroupControl value={group()} onChange={selectGroup} /></Show></div>
       <Show when={usagePhone.phone()} fallback={<UsageFilterControls value={filters()} providers={filterProviders()} onChange={(value) => { holdRows(); batch(() => { setFilters(value); setOffset(0) }) }} />}>
         <UsageFilterSummary group={group()} filters={filters()} providers={filterProviders()} onApply={applyFilters} />
       </Show>
-      <Show when={group() === "task"}><p class="usage-message">Inclusive task rows overlap; do not add them for a family total.</p></Show>
+      <Show when={breakdownRowNote(group())}>{(note) => <p class="usage-message">{note()}</p>}</Show>
       <div id="usage-breakdown-panel" role="region" aria-label={`${names[group()]} usage breakdown`} class="usage-breakdown" aria-busy={updating() ? "true" : "false"}>
         <UsageSectionFeedback state={breakdown()} retained={displayed() !== undefined} connected={connected()} label="breakdown" retry={() => retry("breakdown")} />
         <Show when={displayed()}><Show when={(displayed()?.rows.length ?? 0) > 0} fallback={<p class="usage-message">No requests in this period.</p>}>

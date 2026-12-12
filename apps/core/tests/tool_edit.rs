@@ -20,6 +20,7 @@ fn register_edit(
             vec![(
                 "edit".into(),
                 Arc::new(Edit {
+                    lsp: None,
                     paths: fixture.paths(),
                     files: Arc::new(
                         ycoding_core::platform::filesystem::mutation::Service::default(),

@@ -4,7 +4,7 @@ use std::ops::Bound;
 use ycoding_schema::{
     DomainDecode, JsonPath, JsonValue, LosslessString, ObjectDecoder, ObjectEncoder, session,
     session_message,
-    session_orchestration::QuestionId,
+    session_orchestration::{QuestionId, State, StoppedRecovery, Task},
     session_review::{Decision, Deferral, Id, Kind, Origin, RecoveryChoice},
 };
 use ycoding_store::{
@@ -89,13 +89,36 @@ pub fn owns_question(
     if task.state.as_str() != Some("waiting") || task.question_id.as_ref() != Some(&question_id.0) {
         return Ok(false);
     }
-    Ok(fold(snapshot, &[session_id.as_lossless().clone()])?
+    Ok(owned(
+        &fold(snapshot, &[session_id.as_lossless().clone()])?,
+        question_id,
+    ))
+}
+
+fn owned(items: &[Folded], question_id: &QuestionId) -> bool {
+    items.iter().any(|item| {
+        item.withdrawn.is_none()
+            && matches!(item.deferral.kind, Kind::SubagentQuestion | Kind::Recovery)
+            && matches!(&item.deferral.origin, Origin::Question { question_id: origin } if origin == question_id)
+    })
+}
+
+pub fn present_task(snapshot: &Snapshot, task: &mut Task) -> Result<(), Error> {
+    let waiting = task.state == State::Waiting && task.question.is_some();
+    if !waiting && task.state != State::Lost {
+        return Ok(());
+    }
+    let items = fold(snapshot, &[task.session_id.as_lossless().clone()])?;
+    if let Some(question) = task.question.as_mut().filter(|_| waiting) {
+        question.deferred = owned(&items, &question.id).then_some(true);
+    }
+    task.stopped_recovery = items
         .iter()
-        .any(|item| {
-            item.withdrawn.is_none()
-                && matches!(item.deferral.kind, Kind::SubagentQuestion | Kind::Recovery)
-                && matches!(&item.deferral.origin, Origin::Question { question_id: origin } if origin == question_id)
-        }))
+        .rfind(|item| item.is_stopped_recovery())
+        .map(|item| StoppedRecovery {
+            item_id: item.item_id.clone(),
+        });
+    Ok(())
 }
 
 pub fn stopped_recovery(

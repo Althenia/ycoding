@@ -421,10 +421,9 @@ async fn workload(hold_snapshot: bool) {
         .unwrap()
         .wait()
         .unwrap();
-    store.reclaim().unwrap().wait().unwrap();
     assert_eq!(transcript(&store, sessions[0]), history);
     store.shutdown().unwrap();
-    footprint(&path, "after child deletion and reclaim");
+    footprint(&path, "after child deletion");
     let mut command = dir.command("test-v1", "latest");
     const PASSWORD: &str = "growth-fixture";
     command

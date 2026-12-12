@@ -15,7 +15,7 @@ import type { ProviderAuthState } from "./provider-auth"
 import type { RemoteRequestOutcome, RemoteTransportStatus } from "./transport"
 import { describeOutcome } from "./outcome"
 import type { LiveCause, PendingMutation, SessionLive } from "./store"
-import { dotSteerDisplay, formatPartDuration, transcriptPartVisible, type FormAnswerView, type FormFieldView, type FormView, type MessageAttachment, type RemoteMessageView, type SessionView, type ShellOutputFetch, type ShellOutputView } from "./projection"
+import { dotSteerDisplay, formatPartDuration, toolSummary, transcriptPartVisible, type FormAnswerView, type FormFieldView, type FormView, type MessageAttachment, type RemoteMessageView, type SessionView, type ShellOutputFetch, type ShellOutputView } from "./projection"
 
 export type FormDraft = Readonly<Record<string, FormAnswerView[string] | undefined>>
 
@@ -186,6 +186,67 @@ export function dotSteerReceipt(pending: boolean | undefined, delivery: "steer" 
 
 export function assistantCopyText(message: { readonly parts: readonly { readonly kind: string; readonly text?: string }[] }): string {
   return message.parts.flatMap((part) => part.kind === "text" && part.text !== undefined && part.text.trim() !== "" ? [part.text] : []).join("\n\n")
+}
+
+export function messageCopyText(message: RemoteMessageView): string | undefined {
+  if (message.kind === "user") return message.text.trim() === "" ? undefined : message.text
+  if (message.kind === "assistant") {
+    const prose = assistantCopyText(message)
+    if (prose !== "") return prose
+    const toolLines = message.parts.flatMap((part): readonly string[] => {
+      if (part.kind !== "tool") return []
+      const header = `- **${toolSummary(part)}** (${part.status})`
+      const output = part.content.flatMap((block) => block.kind === "text" && block.text.trim() !== "" ? [block.text.trim()] : []).join("\n")
+      const detail = part.error ? `Error: ${part.error}` : output
+      return [detail ? `${header}\n${detail}` : header]
+    })
+    const sections = [...toolLines, ...(message.error?.trim() ? [`Error: ${message.error.trim()}`] : [])]
+    return sections.length > 0 ? sections.join("\n\n") : undefined
+  }
+  if (message.kind === "synthetic") {
+    const steer = dotSteerDisplay(message)?.text
+    if (steer !== undefined && steer.trim() !== "") return steer
+    const text = message.text.trim() || message.description?.trim() || ""
+    return text === "" ? undefined : text
+  }
+  if (message.kind === "system") return message.text.trim() === "" ? undefined : message.text
+  if (message.kind === "shell") {
+    const out = message.output?.text?.trim()
+    return out ? `$ ${message.command}\n\n${out}` : `$ ${message.command}`
+  }
+  return undefined
+}
+
+export function canUndoOrEditMessage(message: RemoteMessageView, unadmittedIDs: ReadonlySet<string> = new Set()): boolean {
+  return message.kind === "user" && message.state === "pending" && !unadmittedIDs.has(message.id)
+}
+
+export function draftWithEditedMessage(draft: string, text: string): string {
+  if (draft.trim() === "") return text
+  return draft.startsWith(text) ? draft : `${text}\n\n${draft}`
+}
+
+export function shouldOpenMessageOverlay(input: { readonly distancePx: number; readonly selectionCollapsed: boolean; readonly interactiveTarget: boolean }): boolean {
+  return input.distancePx <= 5 && input.selectionCollapsed && !input.interactiveTarget
+}
+
+export function clampOverlayPosition(input: {
+  readonly x: number
+  readonly y: number
+  readonly width: number
+  readonly height: number
+  readonly viewportWidth: number
+  readonly viewportHeight: number
+  readonly margin?: number
+}): { readonly left: number; readonly top: number } {
+  const margin = input.margin ?? 8
+  const maxLeft = Math.max(margin, input.viewportWidth - input.width - margin)
+  const maxTop = Math.max(margin, input.viewportHeight - input.height - margin)
+  const preferredTop = input.y - input.height - 8 >= margin ? input.y - input.height - 8 : input.y + 8
+  return {
+    left: Math.round(Math.min(Math.max(input.x - input.width / 2, margin), maxLeft)),
+    top: Math.round(Math.min(Math.max(preferredTop, margin), maxTop)),
+  }
 }
 
 export function formInputState(form: FormView, draft: FormDraft) {

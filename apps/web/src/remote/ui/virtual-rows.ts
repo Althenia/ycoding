@@ -5,10 +5,46 @@ export function sameKeys(previous: readonly string[], next: readonly string[]): 
   return previous.length === next.length && previous.every((key, index) => key === next[index])
 }
 
-export function withPinnedIndex(range: Range, pinned: number | undefined): number[] {
+export function withPinnedIndexes(range: Range, pinned: readonly number[]): number[] {
   const indexes = defaultRangeExtractor(range)
-  if (pinned === undefined || pinned < 0 || pinned >= range.count || indexes.includes(pinned)) return indexes
-  return [...indexes, pinned].sort((left, right) => left - right)
+  const extra = pinned.filter((index) => index >= 0 && index < range.count && !indexes.includes(index))
+  if (extra.length === 0) return indexes
+  return [...new Set([...indexes, ...extra])].sort((left, right) => left - right)
+}
+
+export function withPinnedIndex(range: Range, pinned: number | undefined): number[] {
+  return withPinnedIndexes(range, pinned === undefined ? [] : [pinned])
+}
+
+function rowIndexOfNode(list: HTMLElement, node: Node | null): number | undefined {
+  if (node === null || !list.contains(node)) return undefined
+  const element = node instanceof HTMLElement ? node : node.parentElement
+  const row = element?.closest<HTMLElement>("[data-index]")
+  if (!row || !list.contains(row)) return undefined
+  const parsed = Number(row.dataset.index)
+  return Number.isInteger(parsed) && parsed >= 0 ? parsed : undefined
+}
+
+export function selectionRowIndexes(list: HTMLElement | undefined, selection: Selection | null): readonly number[] {
+  if (!list || !selection || selection.isCollapsed) return []
+  const anchor = rowIndexOfNode(list, selection.anchorNode)
+  const focus = rowIndexOfNode(list, selection.focusNode)
+  const found = new Set<number>()
+  if (anchor !== undefined) found.add(anchor)
+  if (focus !== undefined) found.add(focus)
+  if (anchor !== undefined && focus !== undefined) {
+    const start = Math.min(anchor, focus)
+    const end = Math.max(anchor, focus)
+    for (let index = start; index <= end; index += 1) found.add(index)
+  }
+  if (found.size === 0 && selection.rangeCount > 0) {
+    const range = selection.getRangeAt(0)
+    const start = rowIndexOfNode(list, range.startContainer)
+    const end = rowIndexOfNode(list, range.endContainer)
+    if (start !== undefined) found.add(start)
+    if (end !== undefined) found.add(end)
+  }
+  return [...found].sort((left, right) => left - right)
 }
 
 export function scrollParent(element: HTMLElement): HTMLElement | undefined {
@@ -45,6 +81,7 @@ export function createRowVirtualizer(input: RowVirtualizerInput) {
   const [gap, setGap] = createSignal(0)
   const [revealed, setRevealed] = createSignal<string>()
   const [thaws, setThaws] = createSignal(0)
+  const [selectionPinned, setSelectionPinned] = createSignal<readonly number[]>([])
   const indexByKey = createMemo(() => new Map(input.keys().map((key, index) => [key, index])))
   const keyAt = createMemo(() => {
     const keys = input.keys()
@@ -83,6 +120,12 @@ export function createRowVirtualizer(input: RowVirtualizerInput) {
     return row ? Number(row.dataset.index) : undefined
   }
 
+  const pinnedIndexes = (selected: readonly number[]) => {
+    const focused = focusedIndex()
+    const liveSelected = typeof window === "undefined" ? [] : selectionRowIndexes(input.list(), window.getSelection())
+    return [...(focused === undefined ? [] : [focused]), ...selected, ...liveSelected]
+  }
+
   const frozen = () => input.list()?.offsetParent === null || input.list()?.closest("[inert]") != null
 
   const virtualizer = createVirtualizer<HTMLElement, HTMLElement>({
@@ -98,7 +141,10 @@ export function createRowVirtualizer(input: RowVirtualizerInput) {
     scrollPaddingStart: input.scrollPaddingStart ?? 0,
     get scrollEndThreshold() { return !frozen() && input.compensate?.() === false ? input.scrollEndThreshold ?? 1 : -1 },
     anchorTo: "end",
-    rangeExtractor: (range) => withPinnedIndex(range, focusedIndex()),
+    get rangeExtractor() {
+      const selected = selectionPinned()
+      return (range: Range) => withPinnedIndexes(range, pinnedIndexes(selected))
+    },
     measureElement: (element, entry, instance) => {
       if (element.offsetParent !== null) {
         const size = measureElement(element, entry, instance)
@@ -168,8 +214,14 @@ export function createRowVirtualizer(input: RowVirtualizerInput) {
     observer.observe(list)
     observer.observe(root)
     if (list.parentElement) observer.observe(list.parentElement)
+    const onSelectionChange = () => {
+      const next = selectionRowIndexes(input.list(), window.getSelection())
+      setSelectionPinned((previous) => previous.length === next.length && previous.every((value, index) => value === next[index]) ? previous : next)
+    }
+    document.addEventListener("selectionchange", onSelectionChange)
     onCleanup(() => {
       observer.disconnect()
+      document.removeEventListener("selectionchange", onSelectionChange)
       if (scheduled !== undefined) cancelAnimationFrame(scheduled)
     })
   })

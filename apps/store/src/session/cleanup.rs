@@ -1,7 +1,10 @@
 use super::{ExclusionTable, FileChangeTable, SessionTable};
 use crate::{
     Error, IndexCursor, IndexOrder, IndexQuery, KeyPart, Snapshot, TableSpec, Write,
-    resources::{RequestTable, UsageAnalyticsRequestTable, UsageTable},
+    resources::{
+        ExternalInvocation, ExternalInvocationTable, RequestTable, UsageAnalyticsRequestTable,
+        UsageTable,
+    },
     tuple_key,
 };
 use std::{cmp::Ordering, ops::Bound};
@@ -232,6 +235,65 @@ pub fn has_expired_facts(snapshot: &Snapshot, cutoff: i64) -> Result<bool, Error
         .is_empty())
 }
 
+fn is_expired_external_invocation(row: &ExternalInvocation, cutoff: i64) -> bool {
+    matches!(
+        row.state.as_str(),
+        Some("completed" | "failed" | "cancelled" | "outcome_unknown")
+    ) && row.time_updated < cutoff
+}
+
+pub fn has_expired_external_invocations(snapshot: &Snapshot, cutoff: i64) -> Result<bool, Error> {
+    let mut after = None;
+    loop {
+        let rows = snapshot.scan::<ExternalInvocationTable>(
+            after.as_deref().map_or(Bound::Unbounded, Bound::Excluded),
+            Bound::Unbounded,
+            CLEANUP_BATCH,
+        )?;
+        if rows
+            .iter()
+            .any(|row| is_expired_external_invocation(row, cutoff))
+        {
+            return Ok(true);
+        }
+        if rows.len() < CLEANUP_BATCH {
+            return Ok(false);
+        }
+        after = rows.last().map(ExternalInvocationTable::primary_key);
+    }
+}
+
+pub fn delete_expired_external_invocations(
+    tx: &mut Write<'_>,
+    cutoff: i64,
+) -> Result<usize, Error> {
+    let mut after = None;
+    let mut deleted = 0;
+    loop {
+        let rows = tx.scan::<ExternalInvocationTable>(
+            after.as_deref().map_or(Bound::Unbounded, Bound::Excluded),
+            Bound::Unbounded,
+            CLEANUP_ROWS,
+        )?;
+        let exhausted = rows.len() < CLEANUP_ROWS;
+        after = rows.last().map(ExternalInvocationTable::primary_key);
+        for row in &rows {
+            if !is_expired_external_invocation(row, cutoff) {
+                continue;
+            }
+            if tx.delete::<ExternalInvocationTable>(&ExternalInvocationTable::primary_key(row))? {
+                deleted += 1;
+                if deleted >= CLEANUP_ROWS {
+                    return Ok(deleted);
+                }
+            }
+        }
+        if exhausted {
+            return Ok(deleted);
+        }
+    }
+}
+
 fn prune_primary<T: TableSpec>(
     tx: &mut Write<'_>,
     snapshot: &Snapshot,
@@ -359,4 +421,97 @@ fn prune_record<T: TableSpec>(
         return Ok(false);
     }
     delete(tx, &identity)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        Catalog, Metadata, Options, Store, TableDeclaration,
+        resources::{ExternalInvocation, ExternalInvocationTable},
+        session::Document,
+    };
+    use ycoding_schema::JsonValue;
+
+    fn invocation(index: u64, state: &str, time_updated: i64) -> ExternalInvocation {
+        let id = format!("{index:064x}");
+        ExternalInvocation {
+            id: id.clone().into(),
+            source: Document::new(JsonValue::Null).unwrap(),
+            target_session_id: None,
+            name: "external.call".into(),
+            request_digest: id.into(),
+            state: state.into(),
+            cancel_requested: 0,
+            nested: Document::new(JsonValue::Null).unwrap(),
+            outcome: None,
+            time_created: 1,
+            time_updated,
+        }
+    }
+
+    #[test]
+    fn expired_external_invocations_prune_only_old_terminal_rows_in_bounded_batches() {
+        const CATALOG: Catalog =
+            Catalog::new(1, &[TableDeclaration::of::<ExternalInvocationTable>()]);
+        let store =
+            Store::disposable(Options::core(), CATALOG, Metadata::new([77; 16], 1)).unwrap();
+        let cutoff = 10_000;
+        let mut rows = Vec::new();
+        for (i, state) in [
+            "completed",
+            "failed",
+            "cancelled",
+            "outcome_unknown",
+            "admitted",
+            "dispatched",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            rows.push(invocation(i as u64 + 1, state, cutoff - 1));
+            rows.push(invocation(i as u64 + 100, state, cutoff));
+        }
+        for i in 0..105_u64 {
+            rows.push(invocation(1000 + i, "completed", cutoff - 10));
+        }
+        store
+            .submit(move |tx| {
+                for row in &rows {
+                    ExternalInvocationTable::insert(tx, row)?;
+                }
+                Ok(())
+            })
+            .unwrap()
+            .wait()
+            .unwrap();
+
+        assert!(has_expired_external_invocations(&store.snapshot().unwrap(), cutoff).unwrap());
+        let first = store
+            .submit(move |tx| delete_expired_external_invocations(tx, cutoff))
+            .unwrap()
+            .wait()
+            .unwrap();
+        assert_eq!(first, CLEANUP_ROWS);
+
+        let second = store
+            .submit(move |tx| delete_expired_external_invocations(tx, cutoff))
+            .unwrap()
+            .wait()
+            .unwrap();
+        assert_eq!(second, 9);
+        assert!(!has_expired_external_invocations(&store.snapshot().unwrap(), cutoff).unwrap());
+
+        let remaining = store
+            .snapshot()
+            .unwrap()
+            .scan::<ExternalInvocationTable>(Bound::Unbounded, Bound::Unbounded, 100)
+            .unwrap();
+        assert_eq!(remaining.len(), 8);
+        assert!(remaining.iter().all(|row| {
+            matches!(row.state.as_str(), Some("admitted" | "dispatched"))
+                || row.time_updated >= cutoff
+        }));
+        store.shutdown().unwrap();
+    }
 }

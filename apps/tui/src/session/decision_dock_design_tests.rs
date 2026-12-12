@@ -1016,6 +1016,40 @@ fn settled_and_uncertain_requests_stay_read_only_and_reload_never_restores_actio
 }
 
 #[test]
+fn uncertain_recovery_decision_returns_only_after_a_fresh_read_confirms_it_is_open() {
+    let size = (120, 36);
+    let item = json!({"kind": "recovery", "itemID": "rvw_unc", "reason": "restart",
+        "payload": {"type": "recovery", "tools": [{"name": "shell"}]}});
+    let mut app = open(decision::Kind::Review, item, size);
+    let request = app.decisions[0].clone();
+    let identity = Identity::Decision(request.identity.clone());
+    app.uncertain.insert(identity.clone());
+    let locked = rows(&draw(&app, size)).join("\n");
+    assert!(locked.contains("Read-only · outcome uncertain"), "{locked}");
+    assert!(matches!(app.edit(Key::Tab, size), Action::None));
+    assert!(matches!(app.edit(Key::Enter, size), Action::None));
+
+    app.establish_decisions(decision::Kind::Review, vec![request]);
+    let reopened = rows(&draw(&app, size)).join("\n");
+    assert!(!reopened.contains("outcome uncertain"), "{reopened}");
+    assert!(
+        reopened.contains("The earlier decision was not recorded. Choose again."),
+        "{reopened}"
+    );
+    app.edit(Key::Tab, size);
+    let Action::Control(sent, _, _) = app.edit(Key::Enter, size) else {
+        panic!("a confirmed open request accepts one explicit decision");
+    };
+    assert_eq!(sent, identity);
+
+    app.uncertain.insert(identity.clone());
+    app.establish_decisions(decision::Kind::Review, Vec::new());
+    assert!(!app.uncertain.contains(&identity));
+    let settled = rows(&draw(&app, size)).join("\n");
+    assert!(!settled.contains("outcome uncertain"), "{settled}");
+}
+
+#[test]
 fn decision_block_visual_matrix_captures_standard_narrow_and_restored_states() {
     let capture = |app: &App, size: (usize, usize)| -> String {
         let panel = crate::review_dialog::layout(app, size).dialog.panel;

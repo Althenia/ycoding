@@ -37,6 +37,7 @@ pub const USAGE_SOURCE_TABLES: &[&str] = &[
     ycoding_store::project::ProjectTable::NAME,
     SessionTable::NAME,
     TaskTable::NAME,
+    AdmissionReceiptTable::NAME,
 ];
 
 pub type PricingReader = Arc<dyn Fn(&PricingRef) -> Result<Option<Pricing>, Error> + Send + Sync>;
@@ -150,7 +151,7 @@ impl Service {
         &self,
         inputs: &[provider_request::ReportInput],
     ) -> Result<Option<Prepared>, Error> {
-        match usage_read::prepared(&self.sessions.client, None, inputs) {
+        match usage_read::prepared(&self.sessions.client, inputs) {
             Ok(value) => Ok(Some(value)),
             Err(Error::Domain {
                 kind: "Usage.PreparedUnavailable",
@@ -169,7 +170,7 @@ impl Service {
         inputs: &[provider_request::ReportInput],
         refresh: bool,
     ) -> Result<Option<Prepared>, Error> {
-        match usage_read::presentation(&self.sessions.client, None, inputs, refresh) {
+        match usage_read::presentation(&self.sessions.client, None, None, inputs, refresh) {
             Ok(value) => Ok(Some(value)),
             Err(Error::Domain {
                 kind: "Usage.PreparedUnavailable",
@@ -316,39 +317,43 @@ impl Service {
                 .map_err(|_| Error::Rejected("Usage epoch unavailable"))?;
             *epoch = epoch.wrapping_add(1);
         }
-        let mut snapshot = self.sessions.client.snapshot()?;
-        if !ycoding_store::usage_cells::ready(&snapshot)? {
-            return Ok(false);
-        }
-        let Some(delivery) = UsageStageFence::capture_delivery(&snapshot, &self.sessions.client)?
-        else {
-            return Ok(false);
-        };
-        let Some(versions) = UsageStageFence::versions(&snapshot, USAGE_SOURCE_TABLES) else {
-            return Ok(false);
-        };
-        let fence = UsageStageFence {
-            delivery,
-            source_versions: versions,
-            epoch: self.epoch_handle(),
-            expected_epoch: self.epoch(),
-            price_epochs: self.price_epochs.clone(),
+        let fence = {
+            let snapshot = self.sessions.client.snapshot()?;
+            if !ycoding_store::usage_cells::ready(&snapshot)? {
+                return Ok(false);
+            }
+            let Some(delivery) =
+                UsageStageFence::capture_delivery(&snapshot, &self.sessions.client)?
+            else {
+                return Ok(false);
+            };
+            let Some(versions) = UsageStageFence::versions(&snapshot, USAGE_SOURCE_TABLES) else {
+                return Ok(false);
+            };
+            UsageStageFence {
+                delivery,
+                source_versions: versions,
+                epoch: self.epoch_handle(),
+                expected_epoch: self.epoch(),
+                price_epochs: self.price_epochs.clone(),
+            }
         };
         let build = match handle.begin_usage(fence) {
             Ok(build) => build,
             Err(analytics::Error::Unavailable) => return Ok(false),
             Err(error) => return Err(usage_read::analytics_error(error)),
         };
-        let result = self.prepare(&mut snapshot, &handle, &build);
-        drop(snapshot);
-        let result = result
+        let result = self
+            .prepare(&handle, &build)
             .and_then(|()| self.prepare_prices(&handle, &build))
+            .and_then(|()| self.prepare_buckets(&handle, &build))
+            .and_then(|()| prepare_costs(&self.sessions.client, &handle, &build))
             .and_then(|()| {
-                let mut snapshot = self.sessions.client.snapshot()?;
-                self.prepare_buckets(&mut snapshot, &handle, &build)?;
-                prepare_costs(&snapshot, &handle, &build)?;
-                let versions = UsageStageFence::versions(&snapshot, USAGE_SOURCE_TABLES)
-                    .ok_or(Error::Rejected("Usage snapshot retired"))?;
+                let versions = {
+                    let snapshot = self.sessions.client.snapshot()?;
+                    UsageStageFence::versions(&snapshot, USAGE_SOURCE_TABLES)
+                        .ok_or(Error::Rejected("Usage snapshot retired"))?
+                };
                 handle
                     .publish_usage(build, versions)
                     .map_err(usage_read::analytics_error)
@@ -378,21 +383,25 @@ impl Service {
 
     fn prepare(
         &self,
-        snapshot: &mut Snapshot,
         handle: &analytics::Handle,
         build: &analytics::UsageBuild,
     ) -> Result<(), Error> {
         let mut after = None;
         loop {
-            let rows = snapshot.scan::<UsageAnalyticsRequestTable>(
-                after.as_deref().map_or(Bound::Unbounded, Bound::Excluded),
-                Bound::Unbounded,
-                analytics::BATCH_SIZE,
-            )?;
+            let (rows, next) = {
+                let snapshot = self.sessions.client.snapshot()?;
+                let rows = snapshot.scan::<UsageAnalyticsRequestTable>(
+                    after.as_deref().map_or(Bound::Unbounded, Bound::Excluded),
+                    Bound::Unbounded,
+                    analytics::BATCH_SIZE,
+                )?;
+                let next = rows.last().map(UsageAnalyticsRequestTable::primary_key);
+                (rows, next)
+            };
             if rows.is_empty() {
                 break;
             }
-            after = rows.last().map(UsageAnalyticsRequestTable::primary_key);
+            after = next;
             let range = rows.iter().fold(None, |range, row| {
                 let time = row.time_created;
                 Some(range.map_or((time, time), |(first, last): (i64, i64)| {
@@ -438,45 +447,55 @@ impl Service {
         }
         after = None;
         loop {
-            let rows = snapshot.scan::<RequestTable>(
-                after.as_deref().map_or(Bound::Unbounded, Bound::Excluded),
-                Bound::Unbounded,
-                analytics::BATCH_SIZE,
-            )?;
-            if rows.is_empty() {
+            let (page, next, empty) = {
+                let mut snapshot = self.sessions.client.snapshot()?;
+                let rows = snapshot.scan::<RequestTable>(
+                    after.as_deref().map_or(Bound::Unbounded, Bound::Excluded),
+                    Bound::Unbounded,
+                    analytics::BATCH_SIZE,
+                )?;
+                if rows.is_empty() {
+                    (UsageStagePage::default(), None, true)
+                } else {
+                    let next = rows.last().map(RequestTable::primary_key);
+                    let mut page = UsageStagePage::default();
+                    for row in rows {
+                        let Some(session) =
+                            snapshot.get::<SessionTable>(&super::session::key(&row.session_id))?
+                        else {
+                            continue;
+                        };
+                        usage_read::identity(&row.session_id)?;
+                        usage_read::identity(&row.agent)?;
+                        validate_model(&row.model.domain()?)?;
+                        if let Some(anchor) = &row.usage_anchor {
+                            validate_anchor(&anchor.domain()?)?;
+                        }
+                        if row.usage_anchor.is_none()
+                            && let Some(input) = &row.input_id
+                        {
+                            page.hints
+                                .push(hint(&mut snapshot, &row.session_id, input)?);
+                        }
+                        page.representatives.push(UsageRepresentative {
+                            family: UsageFamily::Session,
+                            source_key: RequestTable::primary_key(&row),
+                            session_id: row.session_id,
+                            session_updated: session.time_updated,
+                            request: row.request,
+                            time_created: row.time_created,
+                            invalidation: row.invalidation,
+                            namespace: namespace(&row.prompt_cache_key),
+                            timing: row.timing.map(|value| value.domain()).transpose()?,
+                        });
+                    }
+                    (page, next, false)
+                }
+            };
+            if empty {
                 break;
             }
-            after = rows.last().map(RequestTable::primary_key);
-            let mut page = UsageStagePage::default();
-            for row in rows {
-                let Some(session) =
-                    snapshot.get::<SessionTable>(&super::session::key(&row.session_id))?
-                else {
-                    continue;
-                };
-                usage_read::identity(&row.session_id)?;
-                usage_read::identity(&row.agent)?;
-                validate_model(&row.model.domain()?)?;
-                if let Some(anchor) = &row.usage_anchor {
-                    validate_anchor(&anchor.domain()?)?;
-                }
-                if row.usage_anchor.is_none()
-                    && let Some(input) = &row.input_id
-                {
-                    page.hints.push(hint(snapshot, &row.session_id, input)?);
-                }
-                page.representatives.push(UsageRepresentative {
-                    family: UsageFamily::Session,
-                    source_key: RequestTable::primary_key(&row),
-                    session_id: row.session_id,
-                    session_updated: session.time_updated,
-                    request: row.request,
-                    time_created: row.time_created,
-                    invalidation: row.invalidation,
-                    namespace: namespace(&row.prompt_cache_key),
-                    timing: row.timing.map(|value| value.domain()).transpose()?,
-                });
-            }
+            after = next;
             handle
                 .append_usage(build, page)
                 .map_err(usage_read::analytics_error)?;
@@ -484,37 +503,47 @@ impl Service {
         }
         after = None;
         loop {
-            let rows = snapshot.scan::<SessionTable>(
-                after.as_deref().map_or(Bound::Unbounded, Bound::Excluded),
-                Bound::Unbounded,
-                analytics::BATCH_SIZE,
-            )?;
-            if rows.is_empty() {
+            let (page, next, empty) = {
+                let mut snapshot = self.sessions.client.snapshot()?;
+                let rows = snapshot.scan::<SessionTable>(
+                    after.as_deref().map_or(Bound::Unbounded, Bound::Excluded),
+                    Bound::Unbounded,
+                    analytics::BATCH_SIZE,
+                )?;
+                if rows.is_empty() {
+                    (UsageStagePage::default(), None, true)
+                } else {
+                    let next = rows.last().map(SessionTable::primary_key);
+                    let mut page = UsageStagePage::default();
+                    for row in rows {
+                        for value in [&row.id, &row.project_id, &row.directory] {
+                            usage_read::identity(value)?;
+                        }
+                        if let Some(workspace) = &row.workspace_id {
+                            usage_read::identity(workspace)?;
+                        }
+                        if let Some(parent) = &row.parent_id {
+                            usage_read::identity(parent)?;
+                        }
+                        let current_anchor =
+                            crate::session::usage_attribution::current(&mut snapshot, &row.id)?;
+                        page.sessions.push(UsageSession {
+                            id: row.id,
+                            parent: row.parent_id,
+                            time_created: row.time_created,
+                            directory: row.directory,
+                            workspace_id: row.workspace_id,
+                            pruned_through: row.usage_pruned_through,
+                            current_anchor,
+                        });
+                    }
+                    (page, next, false)
+                }
+            };
+            if empty {
                 break;
             }
-            after = rows.last().map(SessionTable::primary_key);
-            let mut page = UsageStagePage::default();
-            for row in rows {
-                for value in [&row.id, &row.project_id, &row.directory] {
-                    usage_read::identity(value)?;
-                }
-                if let Some(workspace) = &row.workspace_id {
-                    usage_read::identity(workspace)?;
-                }
-                if let Some(parent) = &row.parent_id {
-                    usage_read::identity(parent)?;
-                }
-                let current_anchor = crate::session::usage_attribution::current(snapshot, &row.id)?;
-                page.sessions.push(UsageSession {
-                    id: row.id,
-                    parent: row.parent_id,
-                    time_created: row.time_created,
-                    directory: row.directory,
-                    workspace_id: row.workspace_id,
-                    pruned_through: row.usage_pruned_through,
-                    current_anchor,
-                });
-            }
+            after = next;
             handle
                 .append_usage(build, page)
                 .map_err(usage_read::analytics_error)?;
@@ -522,17 +551,22 @@ impl Service {
         }
         after = None;
         loop {
-            let rows = snapshot.scan::<ycoding_store::project::ProjectTable>(
-                after.as_deref().map_or(Bound::Unbounded, Bound::Excluded),
-                Bound::Unbounded,
-                analytics::BATCH_SIZE,
-            )?;
+            let (rows, next) = {
+                let snapshot = self.sessions.client.snapshot()?;
+                let rows = snapshot.scan::<ycoding_store::project::ProjectTable>(
+                    after.as_deref().map_or(Bound::Unbounded, Bound::Excluded),
+                    Bound::Unbounded,
+                    analytics::BATCH_SIZE,
+                )?;
+                let next = rows
+                    .last()
+                    .map(ycoding_store::project::ProjectTable::primary_key);
+                (rows, next)
+            };
             if rows.is_empty() {
                 break;
             }
-            after = rows
-                .last()
-                .map(ycoding_store::project::ProjectTable::primary_key);
+            after = next;
             let page = UsageStagePage {
                 projects: rows
                     .into_iter()
@@ -547,30 +581,39 @@ impl Service {
         }
         after = None;
         loop {
-            let rows = snapshot.scan::<TaskTable>(
-                after.as_deref().map_or(Bound::Unbounded, Bound::Excluded),
-                Bound::Unbounded,
-                analytics::BATCH_SIZE,
-            )?;
-            if rows.is_empty() {
+            let (page, next, empty) = {
+                let mut snapshot = self.sessions.client.snapshot()?;
+                let rows = snapshot.scan::<TaskTable>(
+                    after.as_deref().map_or(Bound::Unbounded, Bound::Excluded),
+                    Bound::Unbounded,
+                    analytics::BATCH_SIZE,
+                )?;
+                if rows.is_empty() {
+                    (UsageStagePage::default(), None, true)
+                } else {
+                    let next = rows.last().map(TaskTable::primary_key);
+                    let mut page = UsageStagePage::default();
+                    for row in rows {
+                        let hint = hint(&mut snapshot, &row.session_id, &row.input_id)?;
+                        let anchor = match row.usage_anchor {
+                            Some(anchor) => Some(anchor.domain()?),
+                            None => hint.resolved.clone(),
+                        };
+                        page.hints.push(hint);
+                        page.tasks.push(UsageTask {
+                            id: row.session_id,
+                            time_created: row.time_created,
+                            state: row.state,
+                            anchor,
+                        });
+                    }
+                    (page, next, false)
+                }
+            };
+            if empty {
                 break;
             }
-            after = rows.last().map(TaskTable::primary_key);
-            let mut page = UsageStagePage::default();
-            for row in rows {
-                let hint = hint(snapshot, &row.session_id, &row.input_id)?;
-                let anchor = match row.usage_anchor {
-                    Some(anchor) => Some(anchor.domain()?),
-                    None => hint.resolved.clone(),
-                };
-                page.hints.push(hint);
-                page.tasks.push(UsageTask {
-                    id: row.session_id,
-                    time_created: row.time_created,
-                    state: row.state,
-                    anchor,
-                });
-            }
+            after = next;
             handle
                 .append_usage(build, page)
                 .map_err(usage_read::analytics_error)?;
@@ -578,19 +621,29 @@ impl Service {
         }
         after = None;
         loop {
-            let rows = snapshot.scan::<MessageTable>(
-                after.as_deref().map_or(Bound::Unbounded, Bound::Excluded),
-                Bound::Unbounded,
-                analytics::BATCH_SIZE,
-            )?;
-            if rows.is_empty() {
+            let (page, next, empty) = {
+                let mut snapshot = self.sessions.client.snapshot()?;
+                let rows = snapshot.scan::<MessageTable>(
+                    after.as_deref().map_or(Bound::Unbounded, Bound::Excluded),
+                    Bound::Unbounded,
+                    analytics::BATCH_SIZE,
+                )?;
+                if rows.is_empty() {
+                    (UsageStagePage::default(), None, true)
+                } else {
+                    let next = rows.last().map(MessageTable::primary_key);
+                    let mut page = UsageStagePage::default();
+                    for row in rows {
+                        page.hints
+                            .push(hint(&mut snapshot, &row.session_id, &row.id)?);
+                    }
+                    (page, next, false)
+                }
+            };
+            if empty {
                 break;
             }
-            after = rows.last().map(MessageTable::primary_key);
-            let mut page = UsageStagePage::default();
-            for row in rows {
-                page.hints.push(hint(snapshot, &row.session_id, &row.id)?);
-            }
+            after = next;
             handle
                 .append_usage(build, page)
                 .map_err(usage_read::analytics_error)?;
@@ -598,19 +651,29 @@ impl Service {
         }
         after = None;
         loop {
-            let rows = snapshot.scan::<AdmissionReceiptTable>(
-                after.as_deref().map_or(Bound::Unbounded, Bound::Excluded),
-                Bound::Unbounded,
-                analytics::BATCH_SIZE,
-            )?;
-            if rows.is_empty() {
+            let (page, next, empty) = {
+                let mut snapshot = self.sessions.client.snapshot()?;
+                let rows = snapshot.scan::<AdmissionReceiptTable>(
+                    after.as_deref().map_or(Bound::Unbounded, Bound::Excluded),
+                    Bound::Unbounded,
+                    analytics::BATCH_SIZE,
+                )?;
+                if rows.is_empty() {
+                    (UsageStagePage::default(), None, true)
+                } else {
+                    let next = rows.last().map(AdmissionReceiptTable::primary_key);
+                    let mut page = UsageStagePage::default();
+                    for row in rows {
+                        page.hints
+                            .push(hint(&mut snapshot, &row.session_id, &row.id)?);
+                    }
+                    (page, next, false)
+                }
+            };
+            if empty {
                 break;
             }
-            after = rows.last().map(AdmissionReceiptTable::primary_key);
-            let mut page = UsageStagePage::default();
-            for row in rows {
-                page.hints.push(hint(snapshot, &row.session_id, &row.id)?);
-            }
+            after = next;
             handle
                 .append_usage(build, page)
                 .map_err(usage_read::analytics_error)?;
@@ -785,7 +848,6 @@ impl Service {
 
     fn prepare_buckets(
         &self,
-        snapshot: &mut Snapshot,
         handle: &analytics::Handle,
         build: &analytics::UsageBuild,
     ) -> Result<(), Error> {
@@ -794,19 +856,24 @@ impl Service {
         let end = usage_read::upper(&start);
         let mut after = None;
         loop {
-            let rows = snapshot.scan::<ycoding_store::usage_cells::CellTable>(
-                after
-                    .as_deref()
-                    .map_or(Bound::Included(start.as_slice()), Bound::Excluded),
-                Bound::Excluded(&end),
-                analytics::BATCH_SIZE,
-            )?;
+            let (rows, next) = {
+                let snapshot = self.sessions.client.snapshot()?;
+                let rows = snapshot.scan::<ycoding_store::usage_cells::CellTable>(
+                    after
+                        .as_deref()
+                        .map_or(Bound::Included(start.as_slice()), Bound::Excluded),
+                    Bound::Excluded(&end),
+                    analytics::BATCH_SIZE,
+                )?;
+                let next = rows
+                    .last()
+                    .map(ycoding_store::usage_cells::CellTable::primary_key);
+                (rows, next)
+            };
             if rows.is_empty() {
                 break;
             }
-            after = rows
-                .last()
-                .map(ycoding_store::usage_cells::CellTable::primary_key);
+            after = next;
             let mut page = UsageStagePage::default();
             for row in rows {
                 page.buckets
@@ -822,13 +889,14 @@ impl Service {
 }
 
 fn prepare_costs(
-    snapshot: &Snapshot,
+    client: &ycoding_store::Client,
     handle: &analytics::Handle,
     build: &analytics::UsageBuild,
 ) -> Result<(), Error> {
     let (scopes, prompts) = handle
         .read_usage_candidate(build, |data| {
-            crate::session::usage_accounting::stage(snapshot, data)
+            let snapshot = client.snapshot()?;
+            crate::session::usage_accounting::stage(&snapshot, data)
         })
         .map_err(usage_read::analytics_error)??;
     let mut scopes = scopes.into_iter();
@@ -979,11 +1047,14 @@ mod tests {
     }
 
     #[test]
-    fn usage_source_tables_exclude_unrelated_event_message_receipt_and_credential_tables() {
+    fn usage_source_tables_fence_receipts_but_not_event_message_or_credential_tables() {
+        assert!(
+            USAGE_SOURCE_TABLES.contains(&AdmissionReceiptTable::NAME),
+            "restored or replaced admission receipts change request attribution"
+        );
         for excluded in [
             ycoding_store::session::EventTable::NAME,
             MessageTable::NAME,
-            AdmissionReceiptTable::NAME,
             ycoding_store::resources::CredentialTable::NAME,
         ] {
             assert!(

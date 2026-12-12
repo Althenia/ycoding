@@ -6069,8 +6069,13 @@ message session_usage_Request_params {
   required LosslessString sessionID = 1 [(ycoding.v5.constraints) = { domain_obligations: "packages/protocol/src/groups/session.ts#makeSessionGroup" }];
 }
 
+message session_usage_Request_query {
+  optional SessionUsageScope scope = 1;
+}
+
 message session_usage_Request {
   required session_usage_Request_params params = 1;
+  optional session_usage_Request_query query = 2;
 }
 
 message session_usage_Result {

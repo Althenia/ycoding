@@ -188,7 +188,8 @@ fn seed(path: &Path) {
         .wait()
         .unwrap();
     store.shutdown().unwrap();
-    rewrite_sessions(path, |mut value| {
+    rewrite_sessions(path, |value| {
+        let mut value = common::unwrap_framed(&value);
         assert!(value.ends_with(BOUND));
         value.truncate(value.len() - BOUND.len());
         value
@@ -329,11 +330,12 @@ fn records_round_trip_each_scope_and_reject_unknown_scopes() {
     for scope in ["bound", "standalone"] {
         let row = session_row("ses_scope_new", Some("dots-executor"), scope);
         let bytes = session::SessionTable::encode(&row).unwrap();
-        assert_eq!(bytes[0], 1);
+        assert_eq!(bytes[0] & !0x80, 1);
         assert_eq!(session::SessionTable::decode(&bytes).unwrap(), row);
     }
-    let bound =
-        session::SessionTable::encode(&session_row("ses_scope_new", None, "bound")).unwrap();
+    let bound = common::unwrap_framed(
+        &session::SessionTable::encode(&session_row("ses_scope_new", None, "bound")).unwrap(),
+    );
     assert!(bound.ends_with(&[[0].as_slice(), BOUND].concat()));
     assert!(session::SessionTable::decode(&bound[..bound.len() - BOUND.len()]).is_err());
     for scope in ["other", "", "Bound"] {

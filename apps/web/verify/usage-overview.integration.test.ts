@@ -71,7 +71,7 @@ test("provider marks follow reported identities and retain labels without invent
   const page = await browser!.openPage()
   try {
     await page.navigate(`http://127.0.0.1:${port}/verify/usage-fixture.html?quota=observed&forecast=states`)
-    await wait(page, `document.querySelectorAll('.usage-provider').length === 8`)
+    await wait(page, `document.querySelectorAll('.usage-provider').length === 7`)
     await wait(page, `[...document.querySelectorAll('.usage-provider .provider-logo img')].every(image => image.complete && image.naturalWidth > 0)`)
     const providers = await page.evaluate(`[...document.querySelectorAll('.usage-provider')].map(node => {
       const marks = [...node.querySelectorAll('.provider-logo')];
@@ -81,12 +81,12 @@ test("provider marks follow reported identities and retain labels without invent
         sources: marks.every(mark => [...mark.querySelectorAll('img')].every(image => image.complete && image.naturalWidth > 0)) };
     })`, decodeArray((value: unknown) => { const record = decodeRecord(value); return { ...record, id: (decodeString)(record["id"]), label: (decodeString)(record["label"]), marks: (decodeNumber)(record["marks"]), transparent: (decodeBoolean)(record["transparent"]), size: (decodeBoolean)(record["size"]), sources: (decodeBoolean)(record["sources"]) } }))
     expect(providers.map(provider => [provider.id, provider.label, provider.marks])).toEqual([
-      ["anthropic", "Claude Stream", 1], ["openai", "Codex", 1], ["anthropic", "Claude", 1], ["openai", "Codex app-server", 1], ["openrouter", "OpenRouter", 1], ["disconnected", "Disconnected provider", 0], ["empty", "Empty provider", 0], ["failed", "Provider with an error", 0],
+      ["anthropic", "Claude Stream", 1], ["openai", "Codex", 1], ["anthropic", "Claude", 1], ["openai", "Codex app-server", 1], ["openrouter", "OpenRouter", 1], ["disconnected", "Disconnected provider", 0], ["failed", "Provider with an error", 0],
     ])
     expect(providers.every(provider => provider.transparent && provider.size && provider.sources)).toBe(true)
     expect(await page.evaluate(`window.usageRequests().length`)).toBe(1)
   } finally { await page.close() }
-})
+}, 30_000)
 
 test("overview controls keep report scopes, exact table values, distribution metrics and filter inputs", async () => {
   const page = await browser!.openPage()
@@ -110,7 +110,7 @@ test("overview controls keep report scopes, exact table values, distribution met
     expect(await page.evaluate(`window.usageRequests().at(-1).input.breakdown`)).toMatchObject({ group: "provider-profile-model", providerID: "openai", profile: "Personal", modelID: "gpt-6-sol", selectedEffort: "high", offset: 0, limit: 25, sort: "cost", order: "desc" })
     await wait(page, `document.querySelector('.usage-tile:first-child strong')?.textContent === '$5.40'`)
   } finally { await page.close() }
-})
+}, 30_000)
 
 async function choose(page: Page, label: string, value: string) {
   await page.evaluate(`document.querySelector('[aria-label="${label}"]').click()`)
@@ -119,7 +119,10 @@ async function choose(page: Page, label: string, value: string) {
   await wait(page, `!document.querySelector('.custom-select__surface')`)
 }
 async function wait(page: Page, expression: string) {
-  for (let attempt = 0; attempt < 60; attempt++) { if (await page.evaluate(expression)) return; await Bun.sleep(100) }
-  throw new Error(`Timed out: ${expression}`)
+  const deadline = performance.now() + 6_000
+  while (!(await page.evaluate(expression))) {
+    if (performance.now() >= deadline) throw new Error(`Timed out: ${expression}`)
+    await Bun.sleep(100)
+  }
 }
 const ready = () => fetch(`http://127.0.0.1:${port}/verify/usage-fixture.html`).then(response => response.ok, () => false)

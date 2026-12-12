@@ -104,197 +104,212 @@ impl Notifications {
         }
     }
 
-    fn status(&mut self, core: &Core) -> Result<v5::Status, Error> {
-        let sessions = core
-            .sessions
-            .list(&list::Query::default())
-            .map_err(|_| Error::Transport)?
-            .into_iter()
-            .map(|info| {
-                Ok((
-                    info.id
-                        .as_lossless()
-                        .to_utf8()
-                        .map_err(|_| Error::Transport)?,
-                    info,
-                ))
-            })
-            .collect::<Result<BTreeMap<_, _>, Error>>()?;
-        let active = core.execution.active();
-        let work =
-            outstanding::read(&core.sessions, self.failures_dirty).map_err(|_| Error::Transport)?;
-        if self.failures_dirty {
-            self.failed = work.failed;
-        }
-        let roots = |ids: &BTreeSet<LosslessString>| {
-            ids.iter()
-                .filter_map(|id| root(id, &sessions))
-                .collect::<BTreeSet<_>>()
-        };
-        let running = roots(&work.running);
-        let owed = roots(&work.sessions)
-            .difference(&running)
-            .cloned()
-            .collect::<BTreeSet<_>>();
-        let lost = roots(&work.lost);
-        let failed = roots(&self.failed);
-        let mut locations = core
-            .locations
-            .cached()
-            .into_iter()
-            .map(|key| (key, Vec::new()))
-            .collect::<BTreeMap<_, _>>();
-        for info in sessions.values() {
-            let key = (
-                info.location.directory.as_lossless().clone(),
-                info.location
-                    .workspace_id
-                    .as_ref()
-                    .map(|id| id.as_lossless().clone()),
-            );
-            if let Some(members) = locations.get_mut(&key) {
-                members.push(&info.id);
-            }
-        }
-        for id in active.iter().chain(self.requests.iter()) {
-            if let Some(info) =
-                sessions.get(&id.as_lossless().to_utf8().map_err(|_| Error::Transport)?)
-            {
-                locations
-                    .entry((
-                        info.location.directory.as_lossless().clone(),
-                        info.location
-                            .workspace_id
-                            .as_ref()
-                            .map(|id| id.as_lossless().clone()),
-                    ))
-                    .or_insert_with(Vec::new)
-                    .push(id);
-            }
-        }
-        let mut needs = BTreeMap::new();
-        let mut requests = BTreeSet::new();
-        let mut record_need =
-            |id: &LosslessString, kind: v5::AttentionNeed, track_location: bool| {
-                if let Some(root) = root(id, &sessions) {
-                    if track_location && let Ok(id) = session::Id::new(id.clone()) {
-                        requests.insert(id);
-                    }
-                    needs
-                        .entry(root)
-                        .and_modify(|current: &mut v5::AttentionNeed| {
-                            if (kind as i32) < (*current as i32) {
-                                *current = kind;
-                            }
-                        })
-                        .or_insert(kind);
-                }
-            };
-        for members in locations.values() {
-            if members.is_empty() {
-                continue;
-            }
-            let (_, services) = core
-                .locations
-                .session(members[0])
-                .map_err(|_| Error::Transport)?;
-            for services in core.locations.policy_sets(&services.info) {
-                for request in services.permissions.list() {
-                    record_need(
-                        request.session_id.as_lossless(),
-                        v5::AttentionNeed::Permission,
-                        true,
-                    );
-                }
-                for request in services.questions.list() {
-                    record_need(
-                        request.session_id.as_lossless(),
-                        v5::AttentionNeed::Question,
-                        true,
-                    );
-                }
-                let mut reviewed = BTreeSet::new();
-                for member in members {
-                    if !root(member.as_lossless(), &sessions)
-                        .is_some_and(|root| reviewed.insert(root))
-                    {
-                        continue;
-                    }
-                    for request in services
-                        .guardrails
-                        .for_session(member)
-                        .map_err(|_| Error::Transport)?
-                    {
-                        record_need(
-                            request.session_id.as_lossless(),
-                            v5::AttentionNeed::Review,
-                            true,
-                        );
-                    }
-                }
-            }
-        }
-        for forms in core.locations.all_form_sets() {
-            for form in forms.list(None) {
-                record_need(&form.session_id, v5::AttentionNeed::Question, false);
-            }
-        }
-        for info in sessions.values().filter(|info| info.parent_id.is_none()) {
-            for item in core.reviews.list(&info.id).map_err(|_| Error::Transport)? {
-                record_need(
-                    item.session_id.as_lossless(),
-                    v5::AttentionNeed::Review,
-                    true,
-                );
-            }
-        }
-        let attention = needs
-            .keys()
-            .cloned()
-            .chain(failed.iter().cloned())
-            .chain(lost.iter().cloned())
-            .collect::<BTreeSet<_>>();
-        let failed = failed
-            .into_iter()
-            .filter(|id| !needs.contains_key(id) && !lost.contains(id))
-            .collect::<BTreeSet<_>>();
-        let lost = lost
-            .into_iter()
-            .filter(|id| !needs.contains_key(id))
-            .collect::<BTreeSet<_>>();
-        let details = attention
-            .iter()
-            .filter_map(|id| {
-                let title = sessions
-                    .get(id)
-                    .and_then(|session| alert_title(&convert::readable(&session.title)));
-                let need = needs.get(id).map(|need| *need as i32);
-                (title.is_some() || need.is_some()).then(|| v5::AttentionDetail {
-                    session_id: id.clone(),
-                    title: title.map(|title| convert::text(&title)),
-                    need,
-                    coordinator_session_ids: Vec::new(),
-                })
-            })
-            .collect::<Vec<_>>();
-        let result = v5::Status {
-            running: bounded(running)?,
-            attention: bounded(attention)?,
-            outstanding: (!owed.is_empty())
-                .then(|| bounded(owed).map(|items| v5::IdentifierList { items }))
-                .transpose()?,
-            failed: (!failed.is_empty())
-                .then(|| bounded(failed).map(|items| v5::IdentifierList { items }))
-                .transpose()?,
-            lost: (!lost.is_empty())
-                .then(|| bounded(lost).map(|items| v5::IdentifierList { items }))
-                .transpose()?,
-            details: (!details.is_empty()).then_some(v5::AttentionList { items: details }),
-        };
+    async fn status(&mut self, core: &Core) -> Result<v5::Status, Error> {
+        let core = core.clone();
+        let failures_dirty = self.failures_dirty;
+        let prior_failed = self.failed.clone();
+        let prior_requests = self.requests.clone();
+        let (result, failed, requests) = ycoding_core::exec::spawn_blocking(move || {
+            compute_status(&core, failures_dirty, prior_failed, &prior_requests)
+        })
+        .await
+        .map_err(|_| Error::Transport)??;
+        self.failed = failed;
         self.requests = requests;
         self.failures_dirty = false;
         Ok(result)
     }
+}
+
+fn compute_status(
+    core: &Core,
+    failures_dirty: bool,
+    mut stored_failed: BTreeSet<LosslessString>,
+    prior_requests: &BTreeSet<session::Id>,
+) -> Result<(v5::Status, BTreeSet<LosslessString>, BTreeSet<session::Id>), Error> {
+    let sessions = core
+        .sessions
+        .list(&list::Query::default())
+        .map_err(|_| Error::Transport)?
+        .into_iter()
+        .map(|info| {
+            Ok((
+                info.id
+                    .as_lossless()
+                    .to_utf8()
+                    .map_err(|_| Error::Transport)?,
+                info,
+            ))
+        })
+        .collect::<Result<BTreeMap<_, _>, Error>>()?;
+    let active = core.execution.active();
+    let work = outstanding::read(&core.sessions, failures_dirty).map_err(|_| Error::Transport)?;
+    if failures_dirty {
+        stored_failed = work.failed;
+    }
+    let roots = |ids: &BTreeSet<LosslessString>| {
+        ids.iter()
+            .filter_map(|id| root(id, &sessions))
+            .collect::<BTreeSet<_>>()
+    };
+    let running = roots(&work.running);
+    let owed = roots(&work.sessions)
+        .difference(&running)
+        .cloned()
+        .collect::<BTreeSet<_>>();
+    let lost = roots(&work.lost);
+    let failed = roots(&stored_failed);
+    let mut locations = core
+        .locations
+        .cached()
+        .into_iter()
+        .map(|key| (key, Vec::new()))
+        .collect::<BTreeMap<_, _>>();
+    for info in sessions.values() {
+        let key = (
+            info.location.directory.as_lossless().clone(),
+            info.location
+                .workspace_id
+                .as_ref()
+                .map(|id| id.as_lossless().clone()),
+        );
+        if let Some(members) = locations.get_mut(&key) {
+            members.push(&info.id);
+        }
+    }
+    for id in active.iter().chain(prior_requests.iter()) {
+        if let Some(info) = sessions.get(&id.as_lossless().to_utf8().map_err(|_| Error::Transport)?)
+        {
+            locations
+                .entry((
+                    info.location.directory.as_lossless().clone(),
+                    info.location
+                        .workspace_id
+                        .as_ref()
+                        .map(|id| id.as_lossless().clone()),
+                ))
+                .or_insert_with(Vec::new)
+                .push(id);
+        }
+    }
+    let mut needs = BTreeMap::new();
+    let mut requests = BTreeSet::new();
+    let mut record_need = |id: &LosslessString, kind: v5::AttentionNeed, track_location: bool| {
+        if let Some(root) = root(id, &sessions) {
+            if track_location && let Ok(id) = session::Id::new(id.clone()) {
+                requests.insert(id);
+            }
+            needs
+                .entry(root)
+                .and_modify(|current: &mut v5::AttentionNeed| {
+                    if (kind as i32) < (*current as i32) {
+                        *current = kind;
+                    }
+                })
+                .or_insert(kind);
+        }
+    };
+    for members in locations.values() {
+        if members.is_empty() {
+            continue;
+        }
+        let (_, services) = core
+            .locations
+            .session(members[0])
+            .map_err(|_| Error::Transport)?;
+        for services in core.locations.policy_sets(&services.info) {
+            for request in services.permissions.list() {
+                record_need(
+                    request.session_id.as_lossless(),
+                    v5::AttentionNeed::Permission,
+                    true,
+                );
+            }
+            for request in services.questions.list() {
+                record_need(
+                    request.session_id.as_lossless(),
+                    v5::AttentionNeed::Question,
+                    true,
+                );
+            }
+            let mut reviewed = BTreeSet::new();
+            for member in members {
+                if !root(member.as_lossless(), &sessions).is_some_and(|root| reviewed.insert(root))
+                {
+                    continue;
+                }
+                for request in services
+                    .guardrails
+                    .for_session(member)
+                    .map_err(|_| Error::Transport)?
+                {
+                    record_need(
+                        request.session_id.as_lossless(),
+                        v5::AttentionNeed::Review,
+                        true,
+                    );
+                }
+            }
+        }
+    }
+    for forms in core.locations.all_form_sets() {
+        for form in forms.list(None) {
+            record_need(&form.session_id, v5::AttentionNeed::Question, false);
+        }
+    }
+    for info in sessions.values().filter(|info| info.parent_id.is_none()) {
+        for item in core.reviews.list(&info.id).map_err(|_| Error::Transport)? {
+            record_need(
+                item.session_id.as_lossless(),
+                v5::AttentionNeed::Review,
+                true,
+            );
+        }
+    }
+    let attention = needs
+        .keys()
+        .cloned()
+        .chain(failed.iter().cloned())
+        .chain(lost.iter().cloned())
+        .collect::<BTreeSet<_>>();
+    let failed = failed
+        .into_iter()
+        .filter(|id| !needs.contains_key(id) && !lost.contains(id))
+        .collect::<BTreeSet<_>>();
+    let lost = lost
+        .into_iter()
+        .filter(|id| !needs.contains_key(id))
+        .collect::<BTreeSet<_>>();
+    let details = attention
+        .iter()
+        .filter_map(|id| {
+            let title = sessions
+                .get(id)
+                .and_then(|session| alert_title(&convert::readable(&session.title)));
+            let need = needs.get(id).map(|need| *need as i32);
+            (title.is_some() || need.is_some()).then(|| v5::AttentionDetail {
+                session_id: id.clone(),
+                title: title.map(|title| convert::text(&title)),
+                need,
+                coordinator_session_ids: Vec::new(),
+            })
+        })
+        .collect::<Vec<_>>();
+    let result = v5::Status {
+        running: bounded(running)?,
+        attention: bounded(attention)?,
+        outstanding: (!owed.is_empty())
+            .then(|| bounded(owed).map(|items| v5::IdentifierList { items }))
+            .transpose()?,
+        failed: (!failed.is_empty())
+            .then(|| bounded(failed).map(|items| v5::IdentifierList { items }))
+            .transpose()?,
+        lost: (!lost.is_empty())
+            .then(|| bounded(lost).map(|items| v5::IdentifierList { items }))
+            .transpose()?,
+        details: (!details.is_empty()).then_some(v5::AttentionList { items: details }),
+    };
+    Ok((result, stored_failed, requests))
 }
 
 impl Driver {
@@ -336,7 +351,7 @@ impl Driver {
         Ok(())
     }
 
-    pub(super) fn feed_notifications(&mut self, core: &Core) -> Result<(), Error> {
+    pub(super) async fn feed_notifications(&mut self, core: &Core) -> Result<(), Error> {
         if !self.established {
             return Ok(());
         }
@@ -345,7 +360,7 @@ impl Driver {
             .due
             .is_some_and(|due| Instant::now() >= due)
         {
-            match self.notifications.status(core) {
+            match self.notifications.status(core).await {
                 Ok(status) if self.notifications.last_status.as_ref() == Some(&status) => {
                     self.notifications.due = None;
                 }
@@ -366,7 +381,7 @@ impl Driver {
             }
         }
         if self.notifications.baseline && Instant::now() >= self.notifications.completion_due {
-            match self.completion_page(core) {
+            match self.completion_page(core).await {
                 Ok(next) => {
                     self.notifications.baseline = next.is_some();
                     self.notifications.after = next;
@@ -381,31 +396,38 @@ impl Driver {
         Ok(())
     }
 
-    fn completion_page(&mut self, core: &Core) -> Result<Option<session::Id>, Error> {
-        let page =
-            completion::Completion::new(core.sessions.clone(), core.execution.jobs().clone())
+    async fn completion_page(&mut self, core: &Core) -> Result<Option<session::Id>, Error> {
+        let reader =
+            completion::Completion::new(core.sessions.clone(), core.execution.jobs().clone());
+        let sessions = core.sessions.clone();
+        let after = self.notifications.after.clone();
+        let (items, next) = ycoding_core::exec::spawn_blocking(move || {
+            let page = reader
                 .latest(completion::Page {
-                    after: self.notifications.after.clone(),
+                    after,
                     limit: v5::CollectionLimit::CompletionsItemsMaxCount as usize,
                 })
                 .map_err(|_| Error::Transport)?;
-        let items = page
-            .data
-            .iter()
-            .map(|item| {
-                let info = core
-                    .sessions
-                    .get(&item.session_id)
-                    .map_err(|_| Error::Transport)?
-                    .ok_or(Error::Transport)?;
-                receipt(item.id.as_lossless(), item.seq, item.created, &info)
-            })
-            .collect::<Result<Vec<_>, _>>()?;
+            let items = page
+                .data
+                .iter()
+                .map(|item| {
+                    let info = sessions
+                        .get(&item.session_id)
+                        .map_err(|_| Error::Transport)?
+                        .ok_or(Error::Transport)?;
+                    receipt(item.id.as_lossless(), item.seq, item.created, &info)
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok::<_, Error>((items, page.next))
+        })
+        .await
+        .map_err(|_| Error::Transport)??;
         self.notification(v5::control::Kind::Completions(v5::Completions {
             items,
-            more: page.next.is_some(),
+            more: next.is_some(),
         }))?;
-        Ok(page.next)
+        Ok(next)
     }
 
     fn notification(&mut self, kind: v5::control::Kind) -> Result<(), Error> {

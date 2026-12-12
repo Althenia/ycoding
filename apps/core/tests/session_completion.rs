@@ -918,3 +918,93 @@ async fn the_latest_receipt_of_each_root_session_pages_by_session_id() {
             .is_err()
     );
 }
+
+#[compio::test]
+async fn sparse_root_receipts_page_past_receiptless_roots_and_read_their_own_writes() {
+    let store = support::store();
+    store
+        .submit(|tx| {
+            for index in 0..300 {
+                SessionTable::insert(tx, &support::record(&format!("ses_idle_{index:03}")))?;
+            }
+            Ok(())
+        })
+        .unwrap()
+        .wait()
+        .unwrap();
+    child(&store, "ses_child", "ses_two");
+    let reader = completion(&store, &job::Jobs::new());
+    let id = |name: &str| session::Id::new(name).unwrap();
+    let ids = |receipts: &[Receipt]| {
+        receipts
+            .iter()
+            .map(|receipt| receipt.session_id.clone())
+            .collect::<Vec<_>>()
+    };
+    let empty = reader
+        .latest(Page {
+            after: None,
+            limit: 1,
+        })
+        .unwrap();
+    assert!(empty.data.is_empty());
+    assert_eq!(empty.next, None);
+
+    settled(&store, "ses_two", &Exchange::default());
+    complete(&store, &job::Jobs::new(), "ses_two", &["ses_two"]).await;
+    let written = reader
+        .latest(Page {
+            after: None,
+            limit: 1,
+        })
+        .unwrap();
+    assert_eq!(ids(&written.data), [id("ses_two")]);
+    assert_eq!(written.next, None);
+    assert_eq!(written.data[0].seq, receipts(&store, "ses_two")[0].1);
+
+    settled(&store, "ses_child", &Exchange::default());
+    complete(&store, &job::Jobs::new(), "ses_child", &["ses_child"]).await;
+    settled(&store, "ses_one", &Exchange::default());
+    complete(&store, &job::Jobs::new(), "ses_one", &["ses_one"]).await;
+    let first = reader
+        .latest(Page {
+            after: None,
+            limit: 1,
+        })
+        .unwrap();
+    assert_eq!(ids(&first.data), [id("ses_one")]);
+    assert_eq!(first.next, Some(id("ses_one")));
+    let second = reader
+        .latest(Page {
+            after: Some(id("ses_one")),
+            limit: 1,
+        })
+        .unwrap();
+    assert_eq!(ids(&second.data), [id("ses_two")]);
+    assert_eq!(second.next, None);
+    let tail = reader
+        .latest(Page {
+            after: Some(id("ses_idle_150")),
+            limit: 200,
+        })
+        .unwrap();
+    assert_eq!(ids(&tail.data), [id("ses_one"), id("ses_two")]);
+
+    store
+        .submit(|tx| {
+            tx.delete::<SessionTable>(&ycoding_store::tuple_key(&[
+                ycoding_store::KeyPart::String(&"ses_one".into()),
+            ]))
+            .map(|_| ())
+        })
+        .unwrap()
+        .wait()
+        .unwrap();
+    let after_delete = reader
+        .latest(Page {
+            after: None,
+            limit: 200,
+        })
+        .unwrap();
+    assert_eq!(ids(&after_delete.data), [id("ses_two")]);
+}

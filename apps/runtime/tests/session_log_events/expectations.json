@@ -751,6 +751,27 @@
         "session.harness.composed/absent",
         "session.harness.composed/present"
       ]
+    },
+    {
+      "variant": 86,
+      "type": "session.autonomy.updated",
+      "tests": [
+        "session.autonomy.updated/absent",
+        "session.autonomy.updated/present",
+        "session.autonomy.updated/goal-completed",
+        "session.autonomy.updated/goal-stopped",
+        "session.autonomy.updated/goal-exhausted",
+        "session.autonomy.updated/goal-phase-active",
+        "session.autonomy.updated/goal-phase-waiting",
+        "session.autonomy.updated/goal-phase-stalled",
+        "session.autonomy.updated/request-accepted",
+        "session.autonomy.updated/request-generating",
+        "session.autonomy.updated/request-active",
+        "session.autonomy.updated/request-calculation_failed",
+        "session.autonomy.updated/request-interrupted",
+        "session.autonomy.updated/request-superseded",
+        "session.autonomy.updated/sandboxed"
+      ]
     }
   ],
   "cases": [
@@ -9760,6 +9781,558 @@
       },
       "hex": "aa05ea010a120a106576745f776972655f666978747572651100000000000045401a5e0a080a020a0012020a000a520a04120200d8124a3a480a160a060a0474657874120c220a120800d83dd800deffdf0a0d0a070a05656d707479120232000a130a060a047a65726f12091900000000000000000a0a0a040a026e6f1202100022130a11736f757263652d65706f63682d746573742801321e0a110a0f7365735f776972655f6576656e747310ffffffffffffff0f18013a1b0a0a0a082f70726f6a656374120d0a0b77726b5f6669787475726542170a110a0f7365735f776972655f6576656e747310001800",
       "streamHex": "aa056a0a150a136576745f776972655f73747265616d5f32353911000000000000454022130a11736f757263652d65706f63682d74657374280132180a110a0f7365735f776972655f6576656e7473108302180142170a110a0f7365735f776972655f6576656e747310001800"
+    },
+    {
+      "name": "session.autonomy.updated/absent",
+      "variant": 86,
+      "event": {
+        "id": "evt_wire_fixture",
+        "created": 42,
+        "sourceEpoch": "source-epoch-test",
+        "type": "session.autonomy.updated",
+        "durable": {
+          "aggregateID": "ses_wire_events",
+          "seq": 0,
+          "version": 1
+        },
+        "data": {
+          "sessionID": "ses_wire_events",
+          "revision": 0,
+          "state": {
+            "mode": "normal",
+            "permissions": "manual",
+            "guardrails": "manual",
+            "answers": "manual"
+          }
+        }
+      },
+      "hex": "b2056e0a120a106576745f776972655f6669787475726511000000000000454022130a11736f757263652d65706f63682d74657374280132170a110a0f7365735f776972655f6576656e747310001801421f0a110a0f7365735f776972655f6576656e7473120808014801500158011800",
+      "streamHex": "b205720a150a136576745f776972655f73747265616d5f32363011000000000000454022130a11736f757263652d65706f63682d74657374280132180a110a0f7365735f776972655f6576656e74731084021801421f0a110a0f7365735f776972655f6576656e7473120808014801500158011800"
+    },
+    {
+      "name": "session.autonomy.updated/present",
+      "variant": 86,
+      "event": {
+        "id": "evt_wire_fixture",
+        "created": 42,
+        "sourceEpoch": "source-epoch-test",
+        "type": "session.autonomy.updated",
+        "durable": {
+          "aggregateID": "ses_wire_events",
+          "seq": 9007199254740991,
+          "version": 1
+        },
+        "metadata": {
+          "": null,
+          "\ud800": {
+            "text": "\ud800😀\udfff",
+            "empty": [],
+            "zero": 0,
+            "no": false
+          }
+        },
+        "location": {
+          "directory": "/project",
+          "workspaceID": "wrk_fixture"
+        },
+        "data": {
+          "sessionID": "ses_wire_events",
+          "revision": 0,
+          "state": {
+            "mode": "normal",
+            "permissions": "auto",
+            "guardrails": "approve_for_me",
+            "answers": "manual",
+            "goalRequest": {
+              "generation": 1,
+              "text": "\ud800😀\udfff",
+              "maxNoProgress": 3,
+              "failure": "model_unavailable",
+              "status": "failed"
+            },
+            "goal": {
+              "text": "\ud800😀\udfff",
+              "rawText": "\ud800😀\udfff",
+              "status": "active",
+              "iteration": 9007199254740991,
+              "noProgress": 0,
+              "maxNoProgress": 3,
+              "lastProgressDigest": "sha256:fixture",
+              "phase": "rework",
+              "wait": "review",
+              "rework": 1,
+              "reworkOpen": [
+                {
+                  "unit": "\ud800😀\udfff",
+                  "reason": ""
+                }
+              ],
+              "stalls": 0,
+              "failure": {
+                "fingerprint": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                "class": "check",
+                "unit": "\ud800😀\udfff",
+                "count": 1,
+                "recovering": true
+              },
+              "recovery": {
+                "condition": "\ud800😀\udfff",
+                "seen": [
+                  {
+                    "fingerprint": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                    "count": 2
+                  }
+                ]
+              },
+              "accepted": 0
+            },
+            "defer": {},
+            "execution": "full_access"
+          },
+          "effectiveChanged": true
+        }
+      },
+      "hex": "b20595040a120a106576745f776972655f666978747572651100000000000045401a5e0a080a020a0012020a000a520a04120200d8124a3a480a160a060a0474657874120c220a120800d83dd800deffdf0a0d0a070a05656d707479120232000a130a060a047a65726f12091900000000000000000a0a0a040a026e6f1202100022130a11736f757263652d65706f63682d746573742801321e0a110a0f7365735f776972655f6576656e747310ffffffffffffff0f18013a1b0a0a0a082f70726f6a656374120d0a0b77726b5f6669787475726542c1020a110a0f7365735f776972655f6576656e747312a70208011a82020a0a120800d83dd800deffdf100118ffffffffffffff0f2000280332100a0e7368613235363a6669787475726538034003480152120a100a0a120800d83dd800deffdf12020a005800625d0a420a406161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616112070a05636865636b1a0a120800d83dd800deffdf200128016a560a0a120800d83dd800deffdf12480a460a420a406161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616110027000220048035004580162140801120a120800d83dd800deffdf180420012803680218002001",
+      "streamHex": "b20595030a150a136576745f776972655f73747265616d5f32363111000000000000454022130a11736f757263652d65706f63682d74657374280132180a110a0f7365735f776972655f6576656e7473108502180142c1020a110a0f7365735f776972655f6576656e747312a70208011a82020a0a120800d83dd800deffdf100118ffffffffffffff0f2000280332100a0e7368613235363a6669787475726538034003480152120a100a0a120800d83dd800deffdf12020a005800625d0a420a406161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616112070a05636865636b1a0a120800d83dd800deffdf200128016a560a0a120800d83dd800deffdf12480a460a420a406161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616110027000220048035004580162140801120a120800d83dd800deffdf180420012803680218002001"
+    },
+    {
+      "name": "session.autonomy.updated/goal-completed",
+      "variant": 86,
+      "event": {
+        "id": "evt_wire_fixture",
+        "created": 42,
+        "sourceEpoch": "source-epoch-test",
+        "type": "session.autonomy.updated",
+        "durable": {
+          "aggregateID": "ses_wire_events",
+          "seq": 0,
+          "version": 1
+        },
+        "data": {
+          "sessionID": "ses_wire_events",
+          "revision": 1,
+          "state": {
+            "mode": "normal",
+            "permissions": "approve_for_me",
+            "guardrails": "auto",
+            "answers": "auto",
+            "goal": {
+              "text": "goal",
+              "status": "completed",
+              "iteration": 0,
+              "noProgress": 0,
+              "maxNoProgress": 1
+            }
+          }
+        }
+      },
+      "hex": "b20580010a120a106576745f776972655f6669787475726511000000000000454022130a11736f757263652d65706f63682d74657374280132170a110a0f7365735f776972655f6576656e74731000180142310a110a0f7365735f776972655f6576656e7473121a08011a100a060a04676f616c10021800200028014804500358031801",
+      "streamHex": "b20584010a150a136576745f776972655f73747265616d5f32363211000000000000454022130a11736f757263652d65706f63682d74657374280132180a110a0f7365735f776972655f6576656e7473108602180142310a110a0f7365735f776972655f6576656e7473121a08011a100a060a04676f616c10021800200028014804500358031801"
+    },
+    {
+      "name": "session.autonomy.updated/goal-stopped",
+      "variant": 86,
+      "event": {
+        "id": "evt_wire_fixture",
+        "created": 42,
+        "sourceEpoch": "source-epoch-test",
+        "type": "session.autonomy.updated",
+        "durable": {
+          "aggregateID": "ses_wire_events",
+          "seq": 0,
+          "version": 1
+        },
+        "data": {
+          "sessionID": "ses_wire_events",
+          "revision": 1,
+          "state": {
+            "mode": "normal",
+            "permissions": "approve_for_me",
+            "guardrails": "auto",
+            "answers": "auto",
+            "goal": {
+              "text": "goal",
+              "status": "stopped",
+              "iteration": 0,
+              "noProgress": 0,
+              "maxNoProgress": 1
+            }
+          }
+        }
+      },
+      "hex": "b20580010a120a106576745f776972655f6669787475726511000000000000454022130a11736f757263652d65706f63682d74657374280132170a110a0f7365735f776972655f6576656e74731000180142310a110a0f7365735f776972655f6576656e7473121a08011a100a060a04676f616c10031800200028014804500358031801",
+      "streamHex": "b20584010a150a136576745f776972655f73747265616d5f32363311000000000000454022130a11736f757263652d65706f63682d74657374280132180a110a0f7365735f776972655f6576656e7473108702180142310a110a0f7365735f776972655f6576656e7473121a08011a100a060a04676f616c10031800200028014804500358031801"
+    },
+    {
+      "name": "session.autonomy.updated/goal-exhausted",
+      "variant": 86,
+      "event": {
+        "id": "evt_wire_fixture",
+        "created": 42,
+        "sourceEpoch": "source-epoch-test",
+        "type": "session.autonomy.updated",
+        "durable": {
+          "aggregateID": "ses_wire_events",
+          "seq": 0,
+          "version": 1
+        },
+        "data": {
+          "sessionID": "ses_wire_events",
+          "revision": 1,
+          "state": {
+            "mode": "normal",
+            "permissions": "approve_for_me",
+            "guardrails": "auto",
+            "answers": "auto",
+            "goal": {
+              "text": "goal",
+              "status": "exhausted",
+              "iteration": 0,
+              "noProgress": 0,
+              "maxNoProgress": 1
+            }
+          }
+        }
+      },
+      "hex": "b20580010a120a106576745f776972655f6669787475726511000000000000454022130a11736f757263652d65706f63682d74657374280132170a110a0f7365735f776972655f6576656e74731000180142310a110a0f7365735f776972655f6576656e7473121a08011a100a060a04676f616c10041800200028014804500358031801",
+      "streamHex": "b20584010a150a136576745f776972655f73747265616d5f32363411000000000000454022130a11736f757263652d65706f63682d74657374280132180a110a0f7365735f776972655f6576656e7473108802180142310a110a0f7365735f776972655f6576656e7473121a08011a100a060a04676f616c10041800200028014804500358031801"
+    },
+    {
+      "name": "session.autonomy.updated/goal-phase-active",
+      "variant": 86,
+      "event": {
+        "id": "evt_wire_fixture",
+        "created": 42,
+        "sourceEpoch": "source-epoch-test",
+        "type": "session.autonomy.updated",
+        "durable": {
+          "aggregateID": "ses_wire_events",
+          "seq": 0,
+          "version": 1
+        },
+        "data": {
+          "sessionID": "ses_wire_events",
+          "revision": 1,
+          "state": {
+            "mode": "normal",
+            "permissions": "approve_for_me",
+            "guardrails": "auto",
+            "answers": "auto",
+            "goal": {
+              "text": "goal",
+              "status": "active",
+              "iteration": 0,
+              "noProgress": 0,
+              "maxNoProgress": 1,
+              "phase": "active",
+              "wait": "child"
+            }
+          }
+        }
+      },
+      "hex": "b20584010a120a106576745f776972655f6669787475726511000000000000454022130a11736f757263652d65706f63682d74657374280132170a110a0f7365735f776972655f6576656e74731000180142350a110a0f7365735f776972655f6576656e7473121e08011a140a060a04676f616c1001180020002801380140014804500358031801",
+      "streamHex": "b20588010a150a136576745f776972655f73747265616d5f32363511000000000000454022130a11736f757263652d65706f63682d74657374280132180a110a0f7365735f776972655f6576656e7473108902180142350a110a0f7365735f776972655f6576656e7473121e08011a140a060a04676f616c1001180020002801380140014804500358031801"
+    },
+    {
+      "name": "session.autonomy.updated/goal-phase-waiting",
+      "variant": 86,
+      "event": {
+        "id": "evt_wire_fixture",
+        "created": 42,
+        "sourceEpoch": "source-epoch-test",
+        "type": "session.autonomy.updated",
+        "durable": {
+          "aggregateID": "ses_wire_events",
+          "seq": 0,
+          "version": 1
+        },
+        "data": {
+          "sessionID": "ses_wire_events",
+          "revision": 1,
+          "state": {
+            "mode": "normal",
+            "permissions": "approve_for_me",
+            "guardrails": "auto",
+            "answers": "auto",
+            "goal": {
+              "text": "goal",
+              "status": "active",
+              "iteration": 0,
+              "noProgress": 0,
+              "maxNoProgress": 1,
+              "phase": "waiting",
+              "wait": "shell"
+            }
+          }
+        }
+      },
+      "hex": "b20584010a120a106576745f776972655f6669787475726511000000000000454022130a11736f757263652d65706f63682d74657374280132170a110a0f7365735f776972655f6576656e74731000180142350a110a0f7365735f776972655f6576656e7473121e08011a140a060a04676f616c1001180020002801380240024804500358031801",
+      "streamHex": "b20588010a150a136576745f776972655f73747265616d5f32363611000000000000454022130a11736f757263652d65706f63682d74657374280132180a110a0f7365735f776972655f6576656e7473108a02180142350a110a0f7365735f776972655f6576656e7473121e08011a140a060a04676f616c1001180020002801380240024804500358031801"
+    },
+    {
+      "name": "session.autonomy.updated/goal-phase-stalled",
+      "variant": 86,
+      "event": {
+        "id": "evt_wire_fixture",
+        "created": 42,
+        "sourceEpoch": "source-epoch-test",
+        "type": "session.autonomy.updated",
+        "durable": {
+          "aggregateID": "ses_wire_events",
+          "seq": 0,
+          "version": 1
+        },
+        "data": {
+          "sessionID": "ses_wire_events",
+          "revision": 1,
+          "state": {
+            "mode": "normal",
+            "permissions": "approve_for_me",
+            "guardrails": "auto",
+            "answers": "auto",
+            "goal": {
+              "text": "goal",
+              "status": "active",
+              "iteration": 0,
+              "noProgress": 0,
+              "maxNoProgress": 1,
+              "phase": "stalled"
+            }
+          }
+        }
+      },
+      "hex": "b20582010a120a106576745f776972655f6669787475726511000000000000454022130a11736f757263652d65706f63682d74657374280132170a110a0f7365735f776972655f6576656e74731000180142330a110a0f7365735f776972655f6576656e7473121c08011a120a060a04676f616c100118002000280138044804500358031801",
+      "streamHex": "b20586010a150a136576745f776972655f73747265616d5f32363711000000000000454022130a11736f757263652d65706f63682d74657374280132180a110a0f7365735f776972655f6576656e7473108b02180142330a110a0f7365735f776972655f6576656e7473121c08011a120a060a04676f616c100118002000280138044804500358031801"
+    },
+    {
+      "name": "session.autonomy.updated/request-accepted",
+      "variant": 86,
+      "event": {
+        "id": "evt_wire_fixture",
+        "created": 42,
+        "sourceEpoch": "source-epoch-test",
+        "type": "session.autonomy.updated",
+        "durable": {
+          "aggregateID": "ses_wire_events",
+          "seq": 0,
+          "version": 1
+        },
+        "data": {
+          "sessionID": "ses_wire_events",
+          "revision": 1,
+          "state": {
+            "mode": "normal",
+            "permissions": "approve_for_me",
+            "guardrails": "auto",
+            "answers": "auto",
+            "goalRequest": {
+              "generation": 2,
+              "text": "",
+              "maxNoProgress": 1,
+              "status": "accepted"
+            }
+          }
+        }
+      },
+      "hex": "b2057a0a120a106576745f776972655f6669787475726511000000000000454022130a11736f757263652d65706f63682d74657374280132170a110a0f7365735f776972655f6576656e747310001801422b0a110a0f7365735f776972655f6576656e747312140801480450035803620a080212020a00180128011801",
+      "streamHex": "b2057e0a150a136576745f776972655f73747265616d5f32363811000000000000454022130a11736f757263652d65706f63682d74657374280132180a110a0f7365735f776972655f6576656e7473108c021801422b0a110a0f7365735f776972655f6576656e747312140801480450035803620a080212020a00180128011801"
+    },
+    {
+      "name": "session.autonomy.updated/request-generating",
+      "variant": 86,
+      "event": {
+        "id": "evt_wire_fixture",
+        "created": 42,
+        "sourceEpoch": "source-epoch-test",
+        "type": "session.autonomy.updated",
+        "durable": {
+          "aggregateID": "ses_wire_events",
+          "seq": 0,
+          "version": 1
+        },
+        "data": {
+          "sessionID": "ses_wire_events",
+          "revision": 1,
+          "state": {
+            "mode": "normal",
+            "permissions": "approve_for_me",
+            "guardrails": "auto",
+            "answers": "auto",
+            "goalRequest": {
+              "generation": 2,
+              "text": "",
+              "maxNoProgress": 1,
+              "status": "generating"
+            }
+          }
+        }
+      },
+      "hex": "b2057a0a120a106576745f776972655f6669787475726511000000000000454022130a11736f757263652d65706f63682d74657374280132170a110a0f7365735f776972655f6576656e747310001801422b0a110a0f7365735f776972655f6576656e747312140801480450035803620a080212020a00180228011801",
+      "streamHex": "b2057e0a150a136576745f776972655f73747265616d5f32363911000000000000454022130a11736f757263652d65706f63682d74657374280132180a110a0f7365735f776972655f6576656e7473108d021801422b0a110a0f7365735f776972655f6576656e747312140801480450035803620a080212020a00180228011801"
+    },
+    {
+      "name": "session.autonomy.updated/request-active",
+      "variant": 86,
+      "event": {
+        "id": "evt_wire_fixture",
+        "created": 42,
+        "sourceEpoch": "source-epoch-test",
+        "type": "session.autonomy.updated",
+        "durable": {
+          "aggregateID": "ses_wire_events",
+          "seq": 0,
+          "version": 1
+        },
+        "data": {
+          "sessionID": "ses_wire_events",
+          "revision": 1,
+          "state": {
+            "mode": "normal",
+            "permissions": "approve_for_me",
+            "guardrails": "auto",
+            "answers": "auto",
+            "goalRequest": {
+              "generation": 2,
+              "text": "",
+              "maxNoProgress": 1,
+              "status": "active"
+            }
+          }
+        }
+      },
+      "hex": "b2057a0a120a106576745f776972655f6669787475726511000000000000454022130a11736f757263652d65706f63682d74657374280132170a110a0f7365735f776972655f6576656e747310001801422b0a110a0f7365735f776972655f6576656e747312140801480450035803620a080212020a00180328011801",
+      "streamHex": "b2057e0a150a136576745f776972655f73747265616d5f32373011000000000000454022130a11736f757263652d65706f63682d74657374280132180a110a0f7365735f776972655f6576656e7473108e021801422b0a110a0f7365735f776972655f6576656e747312140801480450035803620a080212020a00180328011801"
+    },
+    {
+      "name": "session.autonomy.updated/request-calculation_failed",
+      "variant": 86,
+      "event": {
+        "id": "evt_wire_fixture",
+        "created": 42,
+        "sourceEpoch": "source-epoch-test",
+        "type": "session.autonomy.updated",
+        "durable": {
+          "aggregateID": "ses_wire_events",
+          "seq": 0,
+          "version": 1
+        },
+        "data": {
+          "sessionID": "ses_wire_events",
+          "revision": 1,
+          "state": {
+            "mode": "normal",
+            "permissions": "approve_for_me",
+            "guardrails": "auto",
+            "answers": "auto",
+            "goalRequest": {
+              "generation": 2,
+              "text": "",
+              "maxNoProgress": 1,
+              "failure": "calculation_failed",
+              "status": "failed"
+            }
+          }
+        }
+      },
+      "hex": "b2057c0a120a106576745f776972655f6669787475726511000000000000454022130a11736f757263652d65706f63682d74657374280132170a110a0f7365735f776972655f6576656e747310001801422d0a110a0f7365735f776972655f6576656e747312160801480450035803620c080212020a001804200228011801",
+      "streamHex": "b20580010a150a136576745f776972655f73747265616d5f32373111000000000000454022130a11736f757263652d65706f63682d74657374280132180a110a0f7365735f776972655f6576656e7473108f021801422d0a110a0f7365735f776972655f6576656e747312160801480450035803620c080212020a001804200228011801"
+    },
+    {
+      "name": "session.autonomy.updated/request-interrupted",
+      "variant": 86,
+      "event": {
+        "id": "evt_wire_fixture",
+        "created": 42,
+        "sourceEpoch": "source-epoch-test",
+        "type": "session.autonomy.updated",
+        "durable": {
+          "aggregateID": "ses_wire_events",
+          "seq": 0,
+          "version": 1
+        },
+        "data": {
+          "sessionID": "ses_wire_events",
+          "revision": 1,
+          "state": {
+            "mode": "normal",
+            "permissions": "approve_for_me",
+            "guardrails": "auto",
+            "answers": "auto",
+            "goalRequest": {
+              "generation": 2,
+              "text": "",
+              "maxNoProgress": 1,
+              "failure": "interrupted",
+              "status": "failed"
+            }
+          }
+        }
+      },
+      "hex": "b2057c0a120a106576745f776972655f6669787475726511000000000000454022130a11736f757263652d65706f63682d74657374280132170a110a0f7365735f776972655f6576656e747310001801422d0a110a0f7365735f776972655f6576656e747312160801480450035803620c080212020a001804200328011801",
+      "streamHex": "b20580010a150a136576745f776972655f73747265616d5f32373211000000000000454022130a11736f757263652d65706f63682d74657374280132180a110a0f7365735f776972655f6576656e74731090021801422d0a110a0f7365735f776972655f6576656e747312160801480450035803620c080212020a001804200328011801"
+    },
+    {
+      "name": "session.autonomy.updated/request-superseded",
+      "variant": 86,
+      "event": {
+        "id": "evt_wire_fixture",
+        "created": 42,
+        "sourceEpoch": "source-epoch-test",
+        "type": "session.autonomy.updated",
+        "durable": {
+          "aggregateID": "ses_wire_events",
+          "seq": 0,
+          "version": 1
+        },
+        "data": {
+          "sessionID": "ses_wire_events",
+          "revision": 1,
+          "state": {
+            "mode": "normal",
+            "permissions": "approve_for_me",
+            "guardrails": "auto",
+            "answers": "auto",
+            "goalRequest": {
+              "generation": 2,
+              "text": "",
+              "maxNoProgress": 1,
+              "failure": "superseded",
+              "status": "failed"
+            }
+          }
+        }
+      },
+      "hex": "b2057c0a120a106576745f776972655f6669787475726511000000000000454022130a11736f757263652d65706f63682d74657374280132170a110a0f7365735f776972655f6576656e747310001801422d0a110a0f7365735f776972655f6576656e747312160801480450035803620c080212020a001804200428011801",
+      "streamHex": "b20580010a150a136576745f776972655f73747265616d5f32373311000000000000454022130a11736f757263652d65706f63682d74657374280132180a110a0f7365735f776972655f6576656e74731091021801422d0a110a0f7365735f776972655f6576656e747312160801480450035803620c080212020a001804200428011801"
+    },
+    {
+      "name": "session.autonomy.updated/sandboxed",
+      "variant": 86,
+      "event": {
+        "id": "evt_wire_fixture",
+        "created": 42,
+        "sourceEpoch": "source-epoch-test",
+        "type": "session.autonomy.updated",
+        "durable": {
+          "aggregateID": "ses_wire_events",
+          "seq": 0,
+          "version": 1
+        },
+        "data": {
+          "sessionID": "ses_wire_events",
+          "revision": 1,
+          "state": {
+            "mode": "normal",
+            "permissions": "approve_for_me",
+            "guardrails": "auto",
+            "answers": "auto",
+            "execution": "sandboxed"
+          },
+          "effectiveChanged": false
+        }
+      },
+      "hex": "b205720a120a106576745f776972655f6669787475726511000000000000454022130a11736f757263652d65706f63682d74657374280132170a110a0f7365735f776972655f6576656e74731000180142230a110a0f7365735f776972655f6576656e7473120a0801480450035803680118012000",
+      "streamHex": "b205760a150a136576745f776972655f73747265616d5f32373411000000000000454022130a11736f757263652d65706f63682d74657374280132180a110a0f7365735f776972655f6576656e7473109202180142230a110a0f7365735f776972655f6576656e7473120a0801480450035803680118012000"
     }
   ],
   "synced": [

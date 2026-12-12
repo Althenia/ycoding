@@ -2206,7 +2206,7 @@ impl Service {
                     .into_iter()
                     .filter(|item| {
                         item.is_open()
-                            && item.deferral.kind == Kind::SubagentQuestion
+                            && matches!(item.deferral.kind, Kind::SubagentQuestion | Kind::Recovery)
                             && matches!(item.deferral.origin, Origin::Question { .. })
                     })
                     .map(|item| item.item_id)
@@ -2493,6 +2493,7 @@ impl Service {
         {
             task.model = model;
         }
+        review_fold::present_task(&self.sessions.client.snapshot()?, &mut task)?;
         Ok(task)
     }
 

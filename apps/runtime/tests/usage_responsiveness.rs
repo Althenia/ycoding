@@ -117,6 +117,7 @@ async fn held_usage_producers_and_reads_leave_the_executor_and_canonical_store_a
                 params: v5::SessionUsageRequestParams {
                     session_id: text("ses_get"),
                 },
+                query: None,
             }
             .encode_to_vec(),
             _ => v5::SessionUsageReportRequest {
@@ -221,10 +222,14 @@ async fn held_usage_producers_and_reads_leave_the_executor_and_canonical_store_a
             "session.usage" | "session.usageReport" => {
                 let id = ycoding_core::ycoding_schema::session::Id::new("ses_get").unwrap();
                 let (read, requested) = if name == "session.usage" {
-                    (world().core.sessions.usage(&id).map(|_| ()), None)
+                    (world().core.sessions.usage(&id, None).map(|_| ()), None)
                 } else {
                     (
-                        world().core.sessions.usage_report(&id, &input).map(|_| ()),
+                        world()
+                            .core
+                            .sessions
+                            .usage_report(&id, None, &input)
+                            .map(|_| ()),
                         Some(&input),
                     )
                 };
@@ -238,7 +243,7 @@ async fn held_usage_producers_and_reads_leave_the_executor_and_canonical_store_a
                 world()
                     .core
                     .sessions
-                    .request_usage(Some(&id), requested)
+                    .request_usage(Some(&id), None, requested)
                     .unwrap();
             }
             _ => {}

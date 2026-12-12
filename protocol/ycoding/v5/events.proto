@@ -384,6 +384,10 @@ enum PublicEvent_mcp_resources_changed_type {
   PUBLICEVENT_MCP_RESOURCES_CHANGED_TYPE_MCP_RESOURCES_CHANGED = 1 [(ycoding.v5.domain_label) = "mcp.resources.changed"];
 }
 
+enum PublicEvent_lsp_updated_type {
+  PUBLICEVENT_LSP_UPDATED_TYPE_LSP_UPDATED = 1 [(ycoding.v5.domain_label) = "lsp.updated"];
+}
+
 message PublicEvent_models_dev_refreshed {
   required LosslessString id = 1 [(ycoding.v5.constraints) = { domain_obligations: "packages/schema/src/event-manifest.ts#ServerDefinitions" }];
   required double created = 2 [(ycoding.v5.constraints) = { domain_obligations: "packages/schema/src/event-manifest.ts#ServerDefinitions" }];
@@ -2260,6 +2264,29 @@ message PublicEvent_mcp_resources_changed_data {
   required LosslessString server = 1;
 }
 
+message PublicEvent_lsp_updated {
+  required LosslessString id = 1 [(ycoding.v5.constraints) = { domain_obligations: "packages/schema/src/event-manifest.ts#ServerDefinitions" }];
+  required double created = 2 [(ycoding.v5.constraints) = { domain_obligations: "packages/schema/src/event-manifest.ts#ServerDefinitions" }];
+  optional PublicEvent_lsp_updated_metadata metadata = 3;
+  optional LosslessString sourceEpoch = 4 [(ycoding.v5.constraints) = { domain_obligations: "packages/schema/src/event-manifest.ts#ServerDefinitions" utf16_min: 1 }];
+  required PublicEvent_lsp_updated_type type = 5;
+  optional Location_Ref location = 6;
+  required PublicEvent_lsp_updated_data data = 7;
+}
+
+message PublicEvent_lsp_updated_metadata {
+  repeated PublicEvent_lsp_updated_metadataEntry entries = 1;
+}
+
+message PublicEvent_lsp_updated_metadataEntry {
+  required LosslessString key = 1;
+  required Value value = 2;
+}
+
+message PublicEvent_lsp_updated_data {
+
+}
+
 message PublicEvent {
   oneof kind {
     PublicEvent_models_dev_refreshed models_dev_refreshed = 1 [(ycoding.v5.public_event) = { diagnostic_name: "models-dev.refreshed" durable: false }];
@@ -2414,6 +2441,7 @@ message PublicEvent {
     PublicEvent_vcs_branch_updated vcs_branch_updated = 99 [(ycoding.v5.public_event) = { diagnostic_name: "vcs.branch.updated" durable: false }];
     PublicEvent_mcp_status_changed mcp_status_changed = 100 [(ycoding.v5.public_event) = { diagnostic_name: "mcp.status.changed" durable: false }];
     PublicEvent_mcp_resources_changed mcp_resources_changed = 101 [(ycoding.v5.public_event) = { diagnostic_name: "mcp.resources.changed" durable: false }];
+    PublicEvent_lsp_updated lsp_updated = 155 [(ycoding.v5.public_event) = { diagnostic_name: "lsp.updated" durable: false }];
   }
   reserved 10, 116;
   reserved "shell_updated";

@@ -52,6 +52,7 @@ export function Tooltips(): JSX.Element {
       if (event.type === "pointerover") hovered = owner
       else focused = owner
       if (dismissed && hovered !== dismissed && focused !== dismissed) dismissed = undefined
+      if (event.type === "focusin" && !event.target.matches(":focus-visible")) { if (target() !== hovered) close(); return }
       if (owner?.dataset.tooltip && owner !== dismissed) open(owner)
       else if (event.type === "focusin") close()
     }

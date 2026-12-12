@@ -62,14 +62,16 @@ pub async fn usage(
 ) -> Result<v5::SessionUsageResult, Failure> {
     let core = invocation.core()?;
     let id = invocation.session(&request.params.session_id)?;
+    let selection = selection(request.query.as_ref().and_then(|query| query.scope))?;
     let sessions = core.sessions.clone();
     let read_id = id.clone();
     let summary = ycoding_core::exec::spawn_blocking(move || {
         ycoding_core::session::usage_read::prepared_or_request(
             &sessions,
             Some(&read_id),
+            selection,
             None,
-            || sessions.usage(&read_id),
+            || sessions.usage(&read_id, selection),
         )
     })
     .await
@@ -88,14 +90,16 @@ pub async fn usage_report(
     let core = invocation.core()?;
     let id = invocation.session(&request.params.session_id)?;
     let input = report_input(&request.query)?;
+    let selection = selection(request.query.scope)?;
     let sessions = core.sessions.clone();
     let read_id = id.clone();
     let report = ycoding_core::exec::spawn_blocking(move || {
         ycoding_core::session::usage_read::prepared_or_request(
             &sessions,
             Some(&read_id),
+            selection,
             Some(&input),
-            || sessions.usage_report(&read_id, &input),
+            || sessions.usage_report(&read_id, selection, &input),
         )
     })
     .await
@@ -266,6 +270,19 @@ pub(crate) fn report_input(
         .map_err(|_| Failure::Invalid("invalid usage report query".into()))
 }
 
+fn selection(scope: Option<i32>) -> Result<Option<provider_request::Selection>, Failure> {
+    scope
+        .map(|scope| match scope {
+            1 => Ok(provider_request::Selection::Session),
+            2 => Ok(provider_request::Selection::Subtree),
+            _ => Err(Failure::InvalidField {
+                message: "invalid Session usage scope".into(),
+                field: "scope",
+            }),
+        })
+        .transpose()
+}
+
 fn count(value: NonNegativeInt) -> u64 {
     value.get() as u64
 }
@@ -372,6 +389,11 @@ pub(crate) fn wire_report(
         row_count: count(report.row_count),
         next_offset: report.next_offset.map(count),
         speed: report.speed.as_ref().map(wire_speed),
+        scope: report
+            .scope
+            .as_ref()
+            .map(|scope| convert::usage_scope(scope).ok_or_else(unrepresentable))
+            .transpose()?,
     })
 }
 
@@ -593,6 +615,21 @@ mod usage_wire_tests {
         }
         let report = provider_request::Report::decode(&parse_json(r#"{"group":"model","rows":[{"key":"k","label":"l","model":{"providerID":"p","id":"m"},"logical":2,"physical":2,"helpers":0,"continued":0,"fallback":0,"tokens":{"input":1,"output":0,"reasoning":0,"cache":{"read":0,"write":0}},"costCoverage":{"pricedRequests":1,"unpricedRequests":1},"speed":{"samples":3,"generationSamples":2,"providerTimedSamples":1,"observedSamples":1,"generationP50TokensPerSecond":4,"generationP90TokensPerSecond":8}}],"total":{"logical":2,"physical":2,"helpers":0,"continued":0,"fallback":0,"tokens":{"input":1,"output":0,"reasoning":0,"cache":{"read":0,"write":0}},"costCoverage":{"pricedRequests":1,"unpricedRequests":1}},"rowCount":1}"#).unwrap()).unwrap();
         let wire = wire_report(&report).unwrap();
+        assert_eq!(wire.scope, None);
+        let scoped = provider_request::Report {
+            scope: Some(provider_request::Scope("subtree".into())),
+            ..report.clone()
+        };
+        assert_eq!(wire_report(&scoped).unwrap().scope, Some(4));
+        assert!(matches!(
+            super::selection(Some(3)),
+            Err(crate::dispatch::Failure::InvalidField { field: "scope", .. })
+        ));
+        assert_eq!(
+            super::selection(Some(2)).unwrap(),
+            Some(provider_request::Selection::Subtree)
+        );
+        assert_eq!(super::selection(None).unwrap(), None);
         let row = &wire.rows.items[0];
         assert!(row.model.is_some());
         assert_eq!(row.cost_coverage.as_ref().unwrap().unpriced_requests, 1);

@@ -1,0 +1,1405 @@
+use std::{cell::RefCell, cmp::Ordering, collections::HashMap, ops::Range, rc::Rc, time::Duration};
+
+use gpui::{
+    AnyElement, AnyWindowHandle, App, Bounds, ClickEvent, ClipboardItem, DispatchPhase,
+    HighlightStyle, MouseButton, MouseMoveEvent, MouseUpEvent, Pixels, Point, Role, ScrollHandle,
+    SharedString, StyledText, TextLayout, Window, div, prelude::*, px, rgb, rgba,
+};
+
+use crate::{
+    reasoning_markdown::{Link, LinkTarget, Style},
+    ui::{self, Intent, PendingInputAction},
+    view::ResolvedLink,
+};
+
+const EDGE_ZONE: f32 = 32.;
+const AUTOSCROLL_TICK: Duration = Duration::from_millis(16);
+const FEEDBACK_LIFETIME: Duration = Duration::from_millis(2600);
+const CLICK_SLOP: f32 = 4.;
+const LAUNCHABLE_EXTENSIONS: [&str; 14] = [
+    "app", "command", "sh", "zsh", "bash", "terminal", "tool", "pkg", "dmg", "workflow", "scpt",
+    "jar", "action", "webloc",
+];
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct Caret {
+    key: SharedString,
+    index: usize,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Granularity {
+    Char,
+    Word,
+    Line,
+}
+
+struct Segment {
+    ordinal: usize,
+    frame: u64,
+    text: SharedString,
+    layout: TextLayout,
+    group: SharedString,
+    markdown: SharedString,
+    cell: Option<(usize, usize)>,
+}
+
+struct Overlay {
+    message_id: String,
+    position: Point<Pixels>,
+    note: Option<&'static str>,
+}
+
+struct Withdrawal {
+    message_id: String,
+    edit_text: Option<String>,
+    seen_busy: bool,
+}
+
+struct Feedback {
+    text: String,
+    error: bool,
+}
+
+struct Model {
+    frame: u64,
+    reorder: bool,
+    segments: HashMap<SharedString, Segment>,
+    anchor: Option<Caret>,
+    head: Option<Caret>,
+    origin: Option<(Caret, Caret)>,
+    granularity: Granularity,
+    pointer: Option<Point<Pixels>>,
+    dragging: bool,
+    autoscroll: bool,
+    hover: Option<(SharedString, Range<usize>)>,
+    overlay: Option<Overlay>,
+    dismissed: Option<String>,
+    withdrawal: Option<Withdrawal>,
+    confirmed_edit: Option<String>,
+    feedback: Option<Feedback>,
+    feedback_sequence: u64,
+    directory: Option<String>,
+    selection: u32,
+}
+
+impl Default for Model {
+    fn default() -> Self {
+        Self {
+            frame: 0,
+            reorder: false,
+            segments: HashMap::new(),
+            anchor: None,
+            head: None,
+            origin: None,
+            granularity: Granularity::Char,
+            pointer: None,
+            dragging: false,
+            autoscroll: false,
+            hover: None,
+            overlay: None,
+            dismissed: None,
+            withdrawal: None,
+            confirmed_edit: None,
+            feedback: None,
+            feedback_sequence: 0,
+            directory: None,
+            selection: crate::presentation::shell_palette("dark", true).selection,
+        }
+    }
+}
+
+fn word_class(character: char) -> u8 {
+    if character.is_alphanumeric() || character == '_' {
+        0
+    } else if character.is_whitespace() {
+        1
+    } else {
+        2
+    }
+}
+
+fn word_range(text: &str, index: usize) -> Range<usize> {
+    let index = text.floor_char_boundary(index.min(text.len()));
+    let probe = text[index..]
+        .chars()
+        .next()
+        .map(|character| (index, character))
+        .or_else(|| text[..index].char_indices().next_back());
+    let Some((at, character)) = probe else {
+        return 0..0;
+    };
+    let class = word_class(character);
+    let start = text[..at]
+        .char_indices()
+        .rev()
+        .take_while(|(_, other)| word_class(*other) == class)
+        .last()
+        .map_or(at, |(offset, _)| offset);
+    let end = at
+        + character.len_utf8()
+        + text[at + character.len_utf8()..]
+            .chars()
+            .take_while(|other| word_class(*other) == class)
+            .map(char::len_utf8)
+            .sum::<usize>();
+    start..end
+}
+
+fn line_range(text: &str, index: usize) -> Range<usize> {
+    let index = text.floor_char_boundary(index.min(text.len()));
+    let start = text[..index].rfind('\n').map_or(0, |at| at + 1);
+    let end = text[index..].find('\n').map_or(text.len(), |at| index + at);
+    start..end
+}
+
+fn edge_velocity(viewport: Bounds<Pixels>, y: Pixels) -> f32 {
+    let top = f32::from(viewport.top());
+    let bottom = f32::from(viewport.bottom());
+    let y = f32::from(y);
+    if y < top + EDGE_ZONE {
+        -(2. + ((top + EDGE_ZONE - y) * 0.5).min(46.))
+    } else if y > bottom - EDGE_ZONE {
+        2. + ((y - (bottom - EDGE_ZONE)) * 0.5).min(46.)
+    } else {
+        0.
+    }
+}
+
+fn distance(point: Point<Pixels>, bounds: Bounds<Pixels>) -> (f32, f32) {
+    let outside = |value: f32, low: f32, high: f32| {
+        if value < low {
+            low - value
+        } else if value > high {
+            value - high
+        } else {
+            0.
+        }
+    };
+    (
+        outside(
+            f32::from(point.y),
+            f32::from(bounds.top()),
+            f32::from(bounds.bottom()),
+        ),
+        outside(
+            f32::from(point.x),
+            f32::from(bounds.left()),
+            f32::from(bounds.right()),
+        ),
+    )
+}
+
+impl Model {
+    fn compare(&self, left: &Caret, right: &Caret) -> Option<Ordering> {
+        let left_ordinal = self.segments.get(&left.key)?.ordinal;
+        let right_ordinal = self.segments.get(&right.key)?.ordinal;
+        Some(
+            left_ordinal
+                .cmp(&right_ordinal)
+                .then(left.index.cmp(&right.index)),
+        )
+    }
+
+    fn normalized(&self) -> Option<(Caret, Caret)> {
+        let anchor = self.anchor.clone()?;
+        let head = self.head.clone()?;
+        match self.compare(&anchor, &head)? {
+            Ordering::Greater => Some((head, anchor)),
+            _ => Some((anchor, head)),
+        }
+    }
+
+    fn collapsed(&self) -> bool {
+        self.normalized().is_none_or(|(start, end)| start == end)
+    }
+
+    fn highlight(&self, key: &SharedString) -> Option<Range<usize>> {
+        let (start, end) = self.normalized()?;
+        let segment = self.segments.get(key)?;
+        let first = self.segments.get(&start.key)?.ordinal;
+        let last = self.segments.get(&end.key)?.ordinal;
+        if segment.ordinal < first || segment.ordinal > last {
+            return None;
+        }
+        let from = if segment.ordinal == first {
+            start.index
+        } else {
+            0
+        };
+        let to = if segment.ordinal == last {
+            end.index
+        } else {
+            segment.text.len()
+        };
+        let to = segment.text.floor_char_boundary(to.min(segment.text.len()));
+        let from = segment.text.floor_char_boundary(from.min(to));
+        (from < to).then_some(from..to)
+    }
+
+    fn index_in(&self, key: &SharedString, point: Point<Pixels>) -> Option<usize> {
+        let segment = self.segments.get(key)?;
+        let index = match segment.layout.index_for_position(point) {
+            Ok(index) | Err(index) => index,
+        };
+        Some(
+            segment
+                .text
+                .floor_char_boundary(index.min(segment.text.len())),
+        )
+    }
+
+    fn resolve(&self, point: Point<Pixels>) -> Option<Caret> {
+        let key = self
+            .segments
+            .iter()
+            .map(|(key, segment)| (distance(point, segment.layout.bounds()), key))
+            .min_by(|(left, _), (right, _)| left.partial_cmp(right).unwrap_or(Ordering::Equal))?
+            .1
+            .clone();
+        Some(Caret {
+            index: self.index_in(&key, point)?,
+            key,
+        })
+    }
+
+    fn expand(&self, caret: &Caret, granularity: Granularity) -> (Caret, Caret) {
+        let Some(segment) = self.segments.get(&caret.key) else {
+            return (caret.clone(), caret.clone());
+        };
+        let span = match granularity {
+            Granularity::Char => return (caret.clone(), caret.clone()),
+            Granularity::Word => word_range(&segment.text, caret.index),
+            Granularity::Line => line_range(&segment.text, caret.index),
+        };
+        (
+            Caret {
+                key: caret.key.clone(),
+                index: span.start,
+            },
+            Caret {
+                key: caret.key.clone(),
+                index: span.end,
+            },
+        )
+    }
+
+    fn begin(
+        &mut self,
+        key: SharedString,
+        index: usize,
+        clicks: usize,
+        extend: bool,
+        point: Point<Pixels>,
+    ) {
+        let caret = Caret { key, index };
+        match self
+            .anchor
+            .clone()
+            .filter(|anchor| extend && self.segments.contains_key(&anchor.key))
+        {
+            Some(anchor) => {
+                self.granularity = Granularity::Char;
+                self.origin = Some((anchor.clone(), anchor.clone()));
+                self.anchor = Some(anchor);
+                self.head = Some(caret);
+            }
+            None => {
+                self.granularity = match clicks {
+                    0 | 1 => Granularity::Char,
+                    2 => Granularity::Word,
+                    _ => Granularity::Line,
+                };
+                let (start, end) = self.expand(&caret, self.granularity);
+                self.origin = Some((start.clone(), end.clone()));
+                self.anchor = Some(start);
+                self.head = Some(end);
+            }
+        }
+        self.dragging = true;
+        self.pointer = Some(point);
+        self.overlay = None;
+        self.hover = None;
+    }
+
+    fn drag_to(&mut self, point: Point<Pixels>) -> bool {
+        let Some(target) = self.resolve(point) else {
+            return false;
+        };
+        let Some((origin_start, origin_end)) = self.origin.clone() else {
+            return false;
+        };
+        let (target_start, target_end) = self.expand(&target, self.granularity);
+        let (anchor, head) = if self.compare(&target_start, &origin_start) == Some(Ordering::Less) {
+            (origin_end, target_start)
+        } else {
+            (origin_start, target_end)
+        };
+        let changed = self.anchor.as_ref() != Some(&anchor) || self.head.as_ref() != Some(&head);
+        self.anchor = Some(anchor);
+        self.head = Some(head);
+        changed
+    }
+
+    fn select_all(&mut self) {
+        let mut ordered = self.segments.iter().collect::<Vec<_>>();
+        ordered.sort_by_key(|(_, segment)| segment.ordinal);
+        let (Some((first, _)), Some((last, segment))) = (ordered.first(), ordered.last()) else {
+            return;
+        };
+        self.anchor = Some(Caret {
+            key: (*first).clone(),
+            index: 0,
+        });
+        self.head = Some(Caret {
+            key: (*last).clone(),
+            index: segment.text.len(),
+        });
+        self.origin = None;
+    }
+
+    fn clear_selection(&mut self) {
+        self.anchor = None;
+        self.head = None;
+        self.origin = None;
+    }
+
+    fn selected_markdown(&self) -> Option<String> {
+        let (start, end) = self.normalized()?;
+        if start == end {
+            return None;
+        }
+        let first = self.segments.get(&start.key)?.ordinal;
+        let last = self.segments.get(&end.key)?.ordinal;
+        let mut group_sizes = HashMap::<&SharedString, usize>::new();
+        let mut covered = self
+            .segments
+            .values()
+            .inspect(|segment| *group_sizes.entry(&segment.group).or_default() += 1)
+            .filter(|segment| (first..=last).contains(&segment.ordinal))
+            .collect::<Vec<_>>();
+        covered.sort_by_key(|segment| segment.ordinal);
+        let mut groups: Vec<Vec<(&Segment, Range<usize>)>> = Vec::new();
+        for segment in covered {
+            let from = if segment.ordinal == first {
+                start.index
+            } else {
+                0
+            };
+            let to = if segment.ordinal == last {
+                end.index
+            } else {
+                segment.text.len()
+            };
+            let to = segment.text.floor_char_boundary(to.min(segment.text.len()));
+            let from = segment.text.floor_char_boundary(from.min(to));
+            if from == to {
+                continue;
+            }
+            match groups.last_mut() {
+                Some(group) if group[0].0.group == segment.group => group.push((segment, from..to)),
+                _ => groups.push(vec![(segment, from..to)]),
+            }
+        }
+        let pieces = groups
+            .into_iter()
+            .map(|group| {
+                let complete = group_sizes.get(&group[0].0.group) == Some(&group.len())
+                    && group.iter().all(|(segment, range)| {
+                        range.start == 0 && range.end == segment.text.len()
+                    });
+                if complete {
+                    return group[0].0.markdown.to_string();
+                }
+                let mut text = String::new();
+                let mut previous_row = None;
+                for (segment, range) in &group {
+                    if let Some(last_row) = previous_row {
+                        text.push(if segment.cell.map(|(row, _)| row) == last_row {
+                            '\t'
+                        } else {
+                            '\n'
+                        });
+                    }
+                    previous_row = Some(segment.cell.map(|(row, _)| row));
+                    text.push_str(&segment.text[range.clone()]);
+                }
+                text
+            })
+            .filter(|piece| !piece.trim().is_empty())
+            .collect::<Vec<_>>();
+        (!pieces.is_empty()).then(|| pieces.join("\n\n"))
+    }
+
+    fn register(&mut self, key: SharedString, segment: Segment) {
+        if self
+            .segments
+            .get(&key)
+            .is_none_or(|known| known.group != segment.group)
+        {
+            self.reorder = true;
+        }
+        let ordinal = self.segments.get(&key).map_or(0, |known| known.ordinal);
+        self.segments.insert(key, Segment { ordinal, ..segment });
+    }
+
+    fn finish_frame(&mut self) -> bool {
+        let frame = self.frame;
+        let before = self.segments.len();
+        self.segments.retain(|_, segment| segment.frame == frame);
+        self.frame += 1;
+        let mut refresh = std::mem::take(&mut self.reorder) || before != self.segments.len();
+        if refresh {
+            let mut order = self
+                .segments
+                .iter()
+                .map(|(key, segment)| {
+                    let bounds = segment.layout.bounds();
+                    (
+                        key.clone(),
+                        f32::from(bounds.top()).round() as i64,
+                        f32::from(bounds.left()).round() as i64,
+                    )
+                })
+                .collect::<Vec<_>>();
+            order.sort_by_key(|(_, top, left)| (*top, *left));
+            for (ordinal, (key, _, _)) in order.into_iter().enumerate() {
+                if let Some(segment) = self.segments.get_mut(&key) {
+                    segment.ordinal = ordinal;
+                }
+            }
+        }
+        if !self.dragging
+            && [&self.anchor, &self.head]
+                .into_iter()
+                .flatten()
+                .any(|caret| !self.segments.contains_key(&caret.key))
+        {
+            self.clear_selection();
+            refresh = true;
+        }
+        if self.dragging
+            && let Some(pointer) = self.pointer
+            && self.drag_to(pointer)
+        {
+            refresh = true;
+        }
+        refresh
+    }
+}
+
+#[derive(Clone)]
+pub struct TranscriptUi {
+    scroll: ScrollHandle,
+    model: Rc<RefCell<Model>>,
+}
+
+impl Default for TranscriptUi {
+    fn default() -> Self {
+        Self::new(ScrollHandle::new())
+    }
+}
+
+impl TranscriptUi {
+    pub fn new(scroll: ScrollHandle) -> Self {
+        Self {
+            scroll,
+            model: Rc::default(),
+        }
+    }
+
+    pub(crate) fn begin(&self, directory: Option<&str>, selection: u32) {
+        let mut model = self.model.borrow_mut();
+        model.directory = directory.map(str::to_owned);
+        model.selection = selection;
+    }
+
+    pub(crate) fn scroll(&self) -> &ScrollHandle {
+        &self.scroll
+    }
+
+    pub fn selected_markdown(&self) -> Option<String> {
+        self.model.borrow().selected_markdown()
+    }
+
+    pub fn select_all(&self) {
+        self.model.borrow_mut().select_all();
+    }
+
+    pub fn copy_selection(&self, cx: &mut App) -> bool {
+        let Some(text) = self.selected_markdown() else {
+            return false;
+        };
+        self.copy(text, cx);
+        true
+    }
+
+    pub(crate) fn copy(&self, text: String, cx: &mut App) {
+        cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
+        let copied = cx
+            .read_from_clipboard()
+            .is_some_and(|item| item.text().as_deref() == Some(text.as_str()));
+        self.notify(
+            cx,
+            if copied {
+                "Copied".into()
+            } else {
+                "Copy failed: the clipboard did not accept the text".into()
+            },
+            !copied,
+        );
+    }
+
+    pub(crate) fn notify(&self, cx: &mut App, text: String, error: bool) {
+        let sequence = {
+            let mut model = self.model.borrow_mut();
+            model.feedback = Some(Feedback { text, error });
+            model.feedback_sequence = model.feedback_sequence.wrapping_add(1);
+            model.feedback_sequence
+        };
+        cx.refresh_windows();
+        let model = self.model.clone();
+        cx.spawn(async move |cx| {
+            cx.background_executor().timer(FEEDBACK_LIFETIME).await;
+            cx.update(|cx| {
+                let mut model = model.borrow_mut();
+                if model.feedback_sequence == sequence {
+                    model.feedback = None;
+                    drop(model);
+                    cx.refresh_windows();
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn feedback(&self) -> Option<(String, bool)> {
+        self.model
+            .borrow()
+            .feedback
+            .as_ref()
+            .map(|feedback| (feedback.text.clone(), feedback.error))
+    }
+
+    pub(crate) fn close_overlay(&self) -> bool {
+        self.model.borrow_mut().overlay.take().is_some()
+    }
+
+    pub fn observe(&self, state: &ui::State) {
+        let mut model = self.model.borrow_mut();
+        let Some(withdrawal) = model.withdrawal.as_mut() else {
+            return;
+        };
+        let Some((items, _)) =
+            crate::view::displayable_at(&state.chat.pending_inputs, &state.connection)
+        else {
+            return;
+        };
+        let busy = state.chat.pending_input_busy;
+        withdrawal.seen_busy |= busy;
+        let queued = items.iter().any(|item| item.id == withdrawal.message_id);
+        if !queued {
+            let withdrawal = model.withdrawal.take().expect("withdrawal");
+            model.confirmed_edit = withdrawal.edit_text;
+            if model
+                .overlay
+                .as_ref()
+                .is_some_and(|overlay| overlay.message_id == withdrawal.message_id)
+            {
+                model.overlay = None;
+            }
+        } else if withdrawal.seen_busy && !busy {
+            let withdrawal = model.withdrawal.take().expect("withdrawal");
+            if let Some(overlay) = model
+                .overlay
+                .as_mut()
+                .filter(|overlay| overlay.message_id == withdrawal.message_id)
+            {
+                overlay.note = Some("The message is still queued and was not withdrawn.");
+            }
+        }
+    }
+
+    pub fn take_confirmed_edit(&self) -> Option<String> {
+        self.model.borrow_mut().confirmed_edit.take()
+    }
+}
+
+pub(crate) struct Scope {
+    ui: TranscriptUi,
+    key: SharedString,
+    group: SharedString,
+    markdown: SharedString,
+    cell: Option<(usize, usize)>,
+}
+
+#[derive(Clone)]
+pub(crate) struct Scoper {
+    ui: TranscriptUi,
+    prefix: SharedString,
+}
+
+impl Scoper {
+    pub(crate) fn new(ui: &TranscriptUi, prefix: impl Into<SharedString>) -> Self {
+        Self {
+            ui: ui.clone(),
+            prefix: prefix.into(),
+        }
+    }
+
+    pub(crate) fn nested(&self, local: &str) -> Self {
+        Self {
+            ui: self.ui.clone(),
+            prefix: format!("{}/{local}", self.prefix).into(),
+        }
+    }
+
+    pub(crate) fn scope(
+        &self,
+        local: &str,
+        group: &str,
+        markdown: impl Into<SharedString>,
+        cell: Option<(usize, usize)>,
+    ) -> Scope {
+        Scope {
+            ui: self.ui.clone(),
+            key: format!("{}/{local}", self.prefix).into(),
+            group: format!("{}/{group}", self.prefix).into(),
+            markdown: markdown.into(),
+            cell,
+        }
+    }
+}
+
+pub(crate) fn tracker(ui: &TranscriptUi) -> impl IntoElement {
+    let model = ui.model.clone();
+    let scroll = ui.scroll.clone();
+    gpui::canvas(
+        |_, _, _| (),
+        move |_, (), window, cx| {
+            if model.borrow_mut().finish_frame() {
+                cx.defer(|cx| cx.refresh_windows());
+            }
+            let moves = model.clone();
+            let viewport = scroll.clone();
+            window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
+                if phase != DispatchPhase::Capture {
+                    return;
+                }
+                let mut state = moves.borrow_mut();
+                if !state.dragging {
+                    return;
+                }
+                if event.pressed_button != Some(MouseButton::Left) {
+                    state.dragging = false;
+                    return;
+                }
+                state.pointer = Some(event.position);
+                let changed = state.drag_to(event.position);
+                let scrolls =
+                    edge_velocity(viewport.bounds(), event.position.y) != 0. && !state.autoscroll;
+                state.autoscroll |= scrolls;
+                drop(state);
+                if scrolls {
+                    spawn_autoscroll(moves.clone(), viewport.clone(), window.window_handle(), cx);
+                }
+                if changed {
+                    window.refresh();
+                }
+            });
+            let releases = model.clone();
+            window.on_mouse_event(move |_: &MouseUpEvent, phase, _, cx| match phase {
+                DispatchPhase::Capture => releases.borrow_mut().dragging = false,
+                DispatchPhase::Bubble => {
+                    let releases = releases.clone();
+                    cx.defer(move |_| releases.borrow_mut().dismissed = None);
+                }
+            });
+        },
+    )
+    .absolute()
+    .size_0()
+}
+
+fn spawn_autoscroll(
+    model: Rc<RefCell<Model>>,
+    scroll: ScrollHandle,
+    handle: AnyWindowHandle,
+    cx: &mut App,
+) {
+    cx.spawn(async move |cx| {
+        loop {
+            cx.background_executor().timer(AUTOSCROLL_TICK).await;
+            let keep = cx
+                .update_window(handle, |_, window, _| {
+                    let mut state = model.borrow_mut();
+                    let Some(pointer) = state.pointer.filter(|_| state.dragging) else {
+                        state.autoscroll = false;
+                        return false;
+                    };
+                    let velocity = edge_velocity(scroll.bounds(), pointer.y);
+                    if velocity == 0. {
+                        state.autoscroll = false;
+                        return false;
+                    }
+                    let mut offset = scroll.offset();
+                    let limit = f32::from(scroll.max_offset().y);
+                    offset.y = px((f32::from(offset.y) - velocity).clamp(-limit, 0.));
+                    scroll.set_offset(offset);
+                    window.refresh();
+                    true
+                })
+                .unwrap_or(false);
+            if !keep {
+                break;
+            }
+        }
+    })
+    .detach();
+}
+
+pub(crate) fn bubble_click(
+    ui: &TranscriptUi,
+    message_id: String,
+) -> impl Fn(&ClickEvent, &mut Window, &mut App) + 'static {
+    let model = ui.model.clone();
+    move |event, window, cx| {
+        let ClickEvent::Mouse(click) = event else {
+            return;
+        };
+        let travel = (f32::from(click.up.position.x - click.down.position.x))
+            .hypot(f32::from(click.up.position.y - click.down.position.y));
+        let mut state = model.borrow_mut();
+        if click.down.button != MouseButton::Left
+            || click.down.modifiers != gpui::Modifiers::default()
+            || travel > CLICK_SLOP
+            || !state.collapsed()
+            || state.dismissed.as_deref() == Some(message_id.as_str())
+        {
+            return;
+        }
+        state.overlay = Some(Overlay {
+            message_id: message_id.clone(),
+            position: click.up.position,
+            note: None,
+        });
+        drop(state);
+        window.refresh();
+        cx.stop_propagation();
+    }
+}
+
+fn check_openable(path: &std::path::Path) -> Result<std::path::PathBuf, String> {
+    let canonical = std::fs::canonicalize(path).map_err(|error| {
+        if error.kind() == std::io::ErrorKind::NotFound {
+            format!("File not found: {}", path.display())
+        } else {
+            format!("Cannot open {}: {error}", path.display())
+        }
+    })?;
+    let metadata = std::fs::metadata(&canonical)
+        .map_err(|error| format!("Cannot open {}: {error}", canonical.display()))?;
+    let extension = canonical
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .map(str::to_ascii_lowercase);
+    if extension
+        .as_deref()
+        .is_some_and(|extension| LAUNCHABLE_EXTENSIONS.contains(&extension))
+    {
+        return Err(format!(
+            "Not opened: {} can run code. Open it from Finder.",
+            canonical.display()
+        ));
+    }
+    #[cfg(unix)]
+    if metadata.is_file()
+        && std::os::unix::fs::PermissionsExt::mode(&metadata.permissions()) & 0o111 != 0
+    {
+        return Err(format!(
+            "Not opened: {} is executable and is never launched from the transcript.",
+            canonical.display()
+        ));
+    }
+    Ok(canonical)
+}
+
+pub(crate) fn open_link(ui: &TranscriptUi, target: &LinkTarget, cx: &mut App) {
+    let directory = ui.model.borrow().directory.clone();
+    match crate::view::resolve_link(target, directory.as_deref()) {
+        ResolvedLink::ExternalUrl(url) => cx.open_url(&url),
+        ResolvedLink::Unresolved(display) => ui.notify(
+            cx,
+            format!("Cannot open {display}: this Session has no working directory to resolve it."),
+            true,
+        ),
+        ResolvedLink::LocalFile { path, .. } => {
+            let ui = ui.clone();
+            cx.spawn(async move |cx| {
+                let checked = cx
+                    .background_executor()
+                    .spawn(async move { check_openable(&path) })
+                    .await;
+                cx.update(|cx| match checked {
+                    Ok(path) => match url::Url::from_file_path(&path) {
+                        Ok(url) => cx.open_url(url.as_str()),
+                        Err(()) => ui.notify(
+                            cx,
+                            format!("Cannot open {}: not a valid file URL.", path.display()),
+                            true,
+                        ),
+                    },
+                    Err(message) => ui.notify(cx, message, true),
+                });
+            })
+            .detach();
+        }
+    }
+}
+
+fn layered_highlights(
+    text_len: usize,
+    spans: &[(Range<usize>, Style)],
+    selected: Option<&Range<usize>>,
+    hovered: Option<&Range<usize>>,
+    selection: u32,
+) -> Vec<(Range<usize>, HighlightStyle)> {
+    let mut points = vec![0, text_len];
+    for (span, _) in spans {
+        points.extend([span.start, span.end]);
+    }
+    for range in selected.into_iter().chain(hovered) {
+        points.extend([range.start, range.end]);
+    }
+    points.retain(|point| *point <= text_len);
+    points.sort_unstable();
+    points.dedup();
+    let mut out = Vec::new();
+    for window in points.windows(2) {
+        let (start, end) = (window[0], window[1]);
+        let span = spans
+            .get(spans.partition_point(|(span, _)| span.end <= start))
+            .filter(|(span, _)| span.start <= start && end <= span.end);
+        let covers =
+            |range: Option<&Range<usize>>| range.is_some_and(|r| r.start <= start && end <= r.end);
+        let (is_selected, is_hovered) = (covers(selected), covers(hovered));
+        if span.is_none() && !is_selected && !is_hovered {
+            continue;
+        }
+        let style = span.map(|(_, style)| *style).unwrap_or_default();
+        out.push((
+            start..end,
+            HighlightStyle {
+                color: style.color.map(|color| rgb(color).into()),
+                font_weight: style.strong.then_some(gpui::FontWeight::SEMIBOLD),
+                font_style: style.italic.then_some(gpui::FontStyle::Italic),
+                underline: (style.link || is_hovered).then_some(gpui::UnderlineStyle {
+                    thickness: px(if is_hovered { 2. } else { 1. }),
+                    ..Default::default()
+                }),
+                strikethrough: style.struck.then_some(gpui::StrikethroughStyle {
+                    thickness: px(1.),
+                    ..Default::default()
+                }),
+                background_color: is_selected.then(|| rgba(selection).into()),
+                ..Default::default()
+            },
+        ));
+    }
+    out
+}
+
+#[derive(IntoElement)]
+pub(crate) struct TranscriptText {
+    pub id: SharedString,
+    pub text: SharedString,
+    pub markdown: Vec<(Range<usize>, Style)>,
+    pub links: Vec<Link>,
+    pub scope: Option<Scope>,
+}
+
+impl RenderOnce for TranscriptText {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let scoped = self.scope.is_some();
+        let (ui, key, group, markdown, cell) = match self.scope {
+            Some(scope) => (scope.ui, scope.key, scope.group, scope.markdown, scope.cell),
+            None => (
+                window
+                    .use_keyed_state(self.id.clone(), cx, |_, _| TranscriptUi::default())
+                    .read(cx)
+                    .clone(),
+                self.id.clone(),
+                self.id.clone(),
+                self.text.clone(),
+                None,
+            ),
+        };
+        let focus = window
+            .use_keyed_state(format!("{key}-focus"), cx, |_, cx| cx.focus_handle())
+            .read(cx)
+            .clone();
+        let (selected, hovered, selection) = {
+            let model = ui.model.borrow();
+            (
+                model.highlight(&key),
+                model
+                    .hover
+                    .as_ref()
+                    .filter(|(hover_key, _)| *hover_key == key)
+                    .map(|(_, range)| range.clone()),
+                model.selection,
+            )
+        };
+        let link_targets = self
+            .links
+            .iter()
+            .filter_map(|link| {
+                let label = link.label(&self.text)?;
+                let id = format!(
+                    "{key}-link-{}-{}",
+                    link.range.start,
+                    link.target.display_key()
+                );
+                let handle = window
+                    .use_keyed_state(id.clone(), cx, |_, cx| cx.focus_handle().tab_stop(true));
+                Some((id, handle.read(cx).clone(), label.to_owned(), link))
+            })
+            .collect::<Vec<_>>();
+        let focused_link = link_targets
+            .iter()
+            .find(|(_, handle, _, _)| handle.is_focused(window))
+            .map(|(_, _, _, link)| link.range.clone());
+        let selected = focused_link.or(selected);
+        let spans = if self.markdown.is_empty() && !self.text.is_empty() {
+            vec![(0..self.text.len(), Style::default())]
+        } else {
+            self.markdown.clone()
+        };
+        let text = StyledText::new(self.text.clone())
+            .with_highlights(layered_highlights(
+                self.text.len(),
+                &spans,
+                selected.as_ref(),
+                hovered.as_ref(),
+                selection,
+            ))
+            .with_font_family_overrides(
+                self.markdown
+                    .iter()
+                    .filter(|(_, style)| style.monospace)
+                    .map(|(range, _)| (range.clone(), SharedString::from("JetBrains Mono"))),
+            );
+        let layout = text.layout().clone();
+        let keyboard_links = link_targets
+            .into_iter()
+            .map(|(id, focus, label, link)| {
+                let target = link.target.clone();
+                let ui = ui.clone();
+                div()
+                    .id(id)
+                    .absolute()
+                    .size(px(1.))
+                    .track_focus(&focus)
+                    .role(Role::Link)
+                    .aria_label(label)
+                    .on_key_down(move |event, _, cx| {
+                        if event.keystroke.key == "enter"
+                            && !event.is_held
+                            && event.keystroke.modifiers == gpui::Modifiers::default()
+                        {
+                            open_link(&ui, &target, cx);
+                            cx.stop_propagation();
+                        }
+                    })
+            })
+            .collect::<Vec<_>>();
+        let links = self.links;
+        let segment_text = self.text.clone();
+        let registration = {
+            let (ui, key, group, markdown, layout, text) = (
+                ui.clone(),
+                key.clone(),
+                group.clone(),
+                markdown.clone(),
+                layout.clone(),
+                self.text.clone(),
+            );
+            gpui::canvas(
+                |_, _, _| (),
+                move |_, (), _, _| {
+                    let mut model = ui.model.borrow_mut();
+                    let frame = model.frame;
+                    model.register(
+                        key,
+                        Segment {
+                            ordinal: 0,
+                            frame,
+                            text,
+                            layout,
+                            group,
+                            markdown,
+                            cell,
+                        },
+                    );
+                },
+            )
+            .absolute()
+            .size_0()
+        };
+        let link_at = {
+            let layout = layout.clone();
+            let links = links.clone();
+            move |position: Point<Pixels>| -> Option<Link> {
+                let index = layout.index_for_position(position).ok()?;
+                links
+                    .iter()
+                    .find(|link| link.range.contains(&index))
+                    .cloned()
+            }
+        };
+        let pointer_over_link = hovered.is_some();
+        div()
+            .relative()
+            .debug_selector(|| self.id.to_string())
+            .id(self.id)
+            .track_focus(&focus)
+            .when(pointer_over_link, |element| element.cursor_pointer())
+            .when(!pointer_over_link, |element| element.cursor_text())
+            .child(text)
+            .child(registration)
+            .when(!scoped, |element| element.child(tracker(&ui)))
+            .children(keyboard_links)
+            .on_click({
+                let ui = ui.clone();
+                let link_at = link_at.clone();
+                move |event, _, cx| {
+                    let gpui::ClickEvent::Mouse(click) = event else {
+                        return;
+                    };
+                    if event.modifiers() != gpui::Modifiers::default()
+                        || !ui.model.borrow().collapsed()
+                    {
+                        return;
+                    }
+                    let (Some(pressed), Some(released)) =
+                        (link_at(click.down.position), link_at(click.up.position))
+                    else {
+                        return;
+                    };
+                    if pressed == released {
+                        open_link(&ui, &released.target, cx);
+                        cx.stop_propagation();
+                    }
+                }
+            })
+            .on_mouse_down(MouseButton::Left, {
+                let ui = ui.clone();
+                let key = key.clone();
+                let layout = layout.clone();
+                let text = segment_text.clone();
+                move |event, window, cx| {
+                    let index = match layout.index_for_position(event.position) {
+                        Ok(index) | Err(index) => index,
+                    };
+                    let index = text.floor_char_boundary(index.min(text.len()));
+                    window.focus(&focus, cx);
+                    ui.model.borrow_mut().begin(
+                        key.clone(),
+                        index,
+                        event.click_count,
+                        event.modifiers.shift,
+                        event.position,
+                    );
+                    window.refresh();
+                }
+            })
+            .on_mouse_move({
+                let ui = ui.clone();
+                let key = key.clone();
+                move |event, window, _| {
+                    let mut model = ui.model.borrow_mut();
+                    if model.dragging {
+                        return;
+                    }
+                    let next = link_at(event.position).map(|link| (key.clone(), link.range));
+                    if model.hover != next {
+                        model.hover = next;
+                        drop(model);
+                        window.refresh();
+                    }
+                }
+            })
+            .on_hover({
+                let ui = ui.clone();
+                let key = key.clone();
+                move |hovered, window, _| {
+                    let mut model = ui.model.borrow_mut();
+                    if !*hovered
+                        && model
+                            .hover
+                            .as_ref()
+                            .is_some_and(|(hover_key, _)| *hover_key == key)
+                    {
+                        model.hover = None;
+                        drop(model);
+                        window.refresh();
+                    }
+                }
+            })
+            .on_key_down(move |event, window, cx| {
+                let modifiers = event.keystroke.modifiers;
+                if event.keystroke.key == "escape" && modifiers == gpui::Modifiers::default() {
+                    if ui.close_overlay() {
+                        window.refresh();
+                        cx.stop_propagation();
+                    }
+                    return;
+                }
+                if !modifiers.platform || modifiers.control || modifiers.alt || modifiers.shift {
+                    return;
+                }
+                match event.keystroke.key.as_str() {
+                    "a" => ui.select_all(),
+                    "c" => {
+                        if !ui.copy_selection(cx) {
+                            return;
+                        }
+                    }
+                    _ => return,
+                }
+                cx.refresh_windows();
+                cx.stop_propagation();
+            })
+    }
+}
+
+fn message_source(state: &ui::State, id: &str) -> Option<String> {
+    if let ui::Read::Ready(messages) = &state.chat.transcript
+        && let Some(message) = messages.value.iter().find(|message| message.id == id)
+    {
+        return Some(crate::view::message_markdown(message));
+    }
+    if let Some(item) = state.chat.outbox.iter().find(|item| item.id == id) {
+        return Some(item.text.clone());
+    }
+    let (items, _) = crate::view::displayable_at(&state.chat.pending_inputs, &state.connection)?;
+    items
+        .iter()
+        .find(|item| item.id == id)
+        .map(|item| item.text.clone())
+}
+
+pub(crate) fn message_overlay(
+    state: &ui::State,
+    ui: &TranscriptUi,
+    submit: &Rc<dyn Fn(Intent)>,
+    palette: crate::presentation::ShellPalette,
+) -> Option<AnyElement> {
+    ui.observe(state);
+    let (message_id, position, note) = {
+        let model = ui.model.borrow();
+        let overlay = model.overlay.as_ref()?;
+        (overlay.message_id.clone(), overlay.position, overlay.note)
+    };
+    let Some(markdown) = message_source(state, &message_id) else {
+        ui.close_overlay();
+        return None;
+    };
+    let withdrawing = ui
+        .model
+        .borrow()
+        .withdrawal
+        .as_ref()
+        .is_some_and(|withdrawal| withdrawal.message_id == message_id);
+    let queued = crate::view::displayable_at(&state.chat.pending_inputs, &state.connection)
+        .and_then(|(items, revision)| {
+            items
+                .iter()
+                .find(|item| item.id == message_id)
+                .zip(revision)
+        });
+    let session = state
+        .chat
+        .session
+        .as_ref()
+        .map(|session| session.id.clone());
+    let mut menu = div()
+        .id("message-overlay")
+        .debug_selector(|| "message-overlay".into())
+        .role(Role::Group)
+        .aria_label("Message actions")
+        .occlude()
+        .flex()
+        .flex_col()
+        .gap_1()
+        .p_1()
+        .rounded(px(8.))
+        .bg(rgb(palette.raised))
+        .border_1()
+        .border_color(rgb(palette.subtle))
+        .text_color(rgb(palette.ink))
+        .on_mouse_down_out({
+            let ui = ui.clone();
+            let message_id = message_id.clone();
+            move |_, window, _| {
+                let mut model = ui.model.borrow_mut();
+                model.overlay = None;
+                model.dismissed = Some(message_id.clone());
+                drop(model);
+                window.refresh();
+            }
+        })
+        .on_key_down({
+            let ui = ui.clone();
+            move |event, window, cx| {
+                if event.keystroke.key == "escape" {
+                    ui.close_overlay();
+                    window.refresh();
+                    cx.stop_propagation();
+                }
+            }
+        });
+    if !markdown.trim().is_empty() {
+        let ui = ui.clone();
+        menu = menu.child(super::action_button_with_context(
+            "message-copy".into(),
+            "Copy",
+            "Copy message".into(),
+            None,
+            Rc::new(move |cx| {
+                ui.copy(markdown.clone(), cx);
+                ui.close_overlay();
+                cx.refresh_windows();
+            }),
+        ));
+    }
+    if withdrawing {
+        menu = menu.child(div().px_2().py_1().child("Withdrawing…"));
+    } else if let (Some((item, revision)), Some(session_id), false) =
+        (queued, session, state.chat.pending_input_busy)
+    {
+        for (label, edit) in [("Undo", false), ("Edit", true)] {
+            let (ui, submit) = (ui.clone(), submit.clone());
+            let (session_id, message_id, text) =
+                (session_id.clone(), item.id.clone(), item.text.clone());
+            menu = menu.child(super::action_button_with_context(
+                format!("message-{}", label.to_lowercase()),
+                label,
+                format!("{label} queued message"),
+                None,
+                Rc::new(move |cx| {
+                    let mut model = ui.model.borrow_mut();
+                    model.withdrawal = Some(Withdrawal {
+                        message_id: message_id.clone(),
+                        edit_text: edit.then(|| text.clone()),
+                        seen_busy: false,
+                    });
+                    if let Some(overlay) = model.overlay.as_mut() {
+                        overlay.note = None;
+                    }
+                    drop(model);
+                    submit(Intent::ChangePendingInput {
+                        revision,
+                        session_id: session_id.clone(),
+                        message_id: message_id.clone(),
+                        action: PendingInputAction::Remove,
+                    });
+                    cx.refresh_windows();
+                }),
+            ));
+        }
+    }
+    if let Some(note) = note {
+        menu = menu.child(
+            div()
+                .id("message-note")
+                .role(Role::Status)
+                .px_2()
+                .py_1()
+                .child(note),
+        );
+    }
+    Some(
+        gpui::deferred(
+            gpui::anchored()
+                .position(position)
+                .snap_to_window_with_margin(px(8.))
+                .child(menu),
+        )
+        .with_priority(1)
+        .into_any_element(),
+    )
+}
+
+pub(crate) fn feedback_view(
+    ui: &TranscriptUi,
+    palette: crate::presentation::ShellPalette,
+) -> Option<AnyElement> {
+    let (text, error) = ui.feedback()?;
+    Some(
+        div()
+            .id("transcript-feedback")
+            .debug_selector(|| "transcript-feedback".into())
+            .role(Role::Status)
+            .aria_label(text.clone())
+            .absolute()
+            .bottom_2()
+            .left_0()
+            .right_0()
+            .flex()
+            .justify_center()
+            .child(
+                div()
+                    .px_3()
+                    .py_1()
+                    .rounded(px(6.))
+                    .bg(rgb(palette.raised))
+                    .border_1()
+                    .border_color(rgb(if error {
+                        palette.coral_graphic
+                    } else {
+                        palette.subtle
+                    }))
+                    .text_color(rgb(palette.ink))
+                    .child(text),
+            )
+            .into_any_element(),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn word_range_groups_alphanumerics_whitespace_and_punctuation() {
+        let text = "let café_1 = (x);";
+        assert_eq!(&text[word_range(text, 5)], "café_1");
+        assert_eq!(&text[word_range(text, 3)], " ");
+        assert_eq!(&text[word_range(text, 11)], " ");
+        assert_eq!(&text[word_range(text, 12)], "=");
+        assert_eq!(&text[word_range(text, text.len())], ");");
+        assert_eq!(word_range("", 0), 0..0);
+    }
+
+    #[test]
+    fn line_range_stops_at_hard_newlines() {
+        let text = "one\ntwo words\n\nfour";
+        assert_eq!(&text[line_range(text, 5)], "two words");
+        assert_eq!(line_range(text, 14), 14..14);
+        assert_eq!(&text[line_range(text, 19)], "four");
+    }
+
+    #[test]
+    fn edge_velocity_points_toward_the_edge_and_grows_beyond_it() {
+        let viewport = Bounds::new(
+            gpui::point(px(0.), px(100.)),
+            gpui::size(px(400.), px(300.)),
+        );
+        assert_eq!(edge_velocity(viewport, px(250.)), 0.);
+        assert!(edge_velocity(viewport, px(110.)) < 0.);
+        assert!(edge_velocity(viewport, px(390.)) > 0.);
+        assert!(edge_velocity(viewport, px(60.)) < edge_velocity(viewport, px(110.)));
+        assert!(edge_velocity(viewport, px(450.)) > edge_velocity(viewport, px(390.)));
+    }
+}

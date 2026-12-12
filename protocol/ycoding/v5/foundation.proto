@@ -184,11 +184,13 @@ message ReceiveWindows {
   required uint64 event_bytes = 2;
   required uint64 bulk_bytes = 3;
 }
+message PeerCapabilities { optional bool transfer_abort = 1; }
 message Hello {
   required uint32 revision = 1;
   required bytes contract_digest = 2;
   required PeerRole role = 3;
   required ReceiveWindows receive_windows = 4;
+  optional PeerCapabilities capabilities = 5;
 }
 message Ready {
   required uint32 revision = 1;
@@ -197,6 +199,7 @@ message Ready {
   required ReceiveWindows receive_windows = 4;
   required string source_epoch = 5;
   required string connection_epoch = 6;
+  optional PeerCapabilities capabilities = 7;
 }
 message Request {
   required string request_id = 1;

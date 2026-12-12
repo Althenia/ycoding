@@ -581,7 +581,12 @@ impl Publisher {
                 )
                 .await?;
             }
-            llm::Event::ToolError { id, message, .. } => {
+            llm::Event::ToolError {
+                id,
+                message,
+                error: payload,
+                ..
+            } => {
                 let Some(tool) = self
                     .tools
                     .get_mut(&id)
@@ -605,6 +610,7 @@ impl Publisher {
                                 message,
                             },
                         )
+                        .optional("result", &payload)
                         .finish(),
                     now,
                 )

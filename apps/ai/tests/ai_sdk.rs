@@ -1739,6 +1739,55 @@ fn rejects_missing_results_and_malformed_optional_flags() {
     }
 }
 
+#[test]
+fn downstream_parser_parses_provider_executed_tool_result_output_and_tool_error() {
+    let mut parser = ycoding_ai::ai_sdk::downstream_parser();
+    let mut events = Vec::new();
+    for frame in [
+        r#"{"type":"stream-start","warnings":[]}"#,
+        r#"{"type":"tool-call","toolCallId":"acp-1","toolName":"read_file","input":"{\"path\":\"src/lib.rs\"}","providerExecuted":true,"providerMetadata":{"antigravity":{"acp":{"provider":"acp","title":"Read src/lib.rs"}}}}"#,
+        r#"{"type":"tool-result","toolCallId":"acp-1","toolName":"read_file","providerExecuted":true,"result":{"type":"content","value":[{"type":"text","text":"fn main() {}"}]},"output":{"structured":{"path":"src/lib.rs"},"content":[{"type":"text","text":"fn main() {}"}]}}"#,
+        r#"{"type":"tool-call","toolCallId":"acp-2","toolName":"run_command","input":"{\"command\":\"false\"}","providerExecuted":true}"#,
+        r#"{"type":"tool-error","toolCallId":"acp-2","toolName":"run_command","providerExecuted":true,"message":"exit status 1","error":{"code":1}}"#,
+        r#"{"type":"finish","finishReason":{"unified":"stop"},"usage":{"inputTokens":{},"outputTokens":{}}}"#,
+    ] {
+        events.extend(parser.push(&value(frame)).unwrap());
+    }
+    events.extend(parser.finish().unwrap());
+    assert!(matches!(events[0], Event::StepStart { index } if index == 0.0));
+    assert!(matches!(
+        &events[1],
+        Event::ToolCall(call)
+            if call.id.as_str() == Some("acp-1")
+                && call.name.as_str() == Some("read_file")
+                && call.provider_executed == Some(true)
+                && call.provider_metadata.is_some()
+    ));
+    assert!(matches!(
+        &events[2],
+        Event::ToolResult(result)
+            if result.id.as_str() == Some("acp-1")
+                && result.name.as_str() == Some("read_file")
+                && result.provider_executed == Some(true)
+                && result.output.as_ref().is_some_and(|out| out.content.len() == 1)
+    ));
+    assert!(matches!(
+        &events[3],
+        Event::ToolCall(call)
+            if call.id.as_str() == Some("acp-2")
+                && call.name.as_str() == Some("run_command")
+                && call.provider_executed == Some(true)
+    ));
+    assert!(matches!(
+        &events[4],
+        Event::ToolError { id, name, message, error }
+            if id.as_str() == Some("acp-2")
+                && name.as_str() == Some("run_command")
+                && message.as_str() == Some("exit status 1")
+                && error.is_some()
+    ));
+}
+
 struct Language {
     input: Mutex<Option<ProcessInput>>,
     parts: Mutex<Option<LanguageParts>>,

@@ -421,6 +421,7 @@ async fn batches_preserve_interleaved_writes() {
                 .unwrap()
                 .wait()
                 .unwrap();
+            return vec![session::Id::new("ses_201").unwrap()];
         }
         Vec::new()
     });
@@ -442,6 +443,52 @@ async fn batches_preserve_interleaved_writes() {
         2
     );
     assert_eq!(count::<tables::FileChangeTable>(&store), 1);
+
+    seed(&store, "ses_race", OLD);
+    let batch_snapshot = store.snapshot().unwrap();
+    store
+        .submit(|tx| {
+            let mut row = tx
+                .get::<tables::FileChangeTable>(&tuple_key(&[
+                    KeyPart::String(&"ses_race".into()),
+                    KeyPart::String(&"file".into()),
+                ]))?
+                .unwrap();
+            row.patch = "live write".into();
+            tables::FileChangeTable::put(tx, &row)?;
+            tables::FileChangeTable::insert(
+                tx,
+                &tables::FileChange {
+                    path: "new".into(),
+                    ..row
+                },
+            )
+        })
+        .unwrap()
+        .wait()
+        .unwrap();
+    let target = tables::CleanupSession {
+        updated: OLD,
+        id: "ses_race".into(),
+    };
+    let mut cursor = tables::CleanupCursor::default();
+    let batch = store
+        .submit(move |tx| {
+            tables::cleanup_batch(
+                tx,
+                &batch_snapshot,
+                &target,
+                NOW - 30 * DAY,
+                &[],
+                tables::Projection::Files,
+                &mut cursor,
+            )
+        })
+        .unwrap()
+        .wait()
+        .unwrap();
+    assert_eq!(batch.deleted.files, 0);
+    assert_eq!(count::<tables::FileChangeTable>(&store), 3);
 }
 
 #[compio::test]
@@ -488,39 +535,60 @@ async fn absent_analytics_fences_deleted_usage_and_retries_purge_without_new_del
 #[compio::test]
 async fn usage_batches_preserve_new_requests_and_updated_aggregates() {
     let store = store();
-    for index in 0..205 {
+    for index in 0..204 {
         seed(&store, &format!("ses_{index:03}"), OLD);
     }
     let reports = report_support::start(store.client());
     let fixture = Fixture::new();
-    let writer = store.client();
-    let calls = AtomicUsize::new(0);
     let cleanup = Cleanups::new(
         store.client(),
         fixture.outputs.clone(),
         fixture.clock.clone(),
-        Arc::new(move || {
-            if calls.fetch_add(1, Ordering::SeqCst) == 0 {
-                writer
-                    .submit(|tx| {
-                        resources::RequestTable::insert(tx, &request("ses_204", "live", 2))?;
-                        let primary = tuple_key(&[
-                            KeyPart::String(&"ses_204".into()),
-                            KeyPart::String(&"p:m".into()),
-                        ]);
-                        let mut usage = tx.get::<resources::UsageTable>(&primary)?.unwrap();
-                        usage.logical = 2;
-                        resources::UsageTable::put(tx, &usage)
-                    })
-                    .unwrap()
-                    .wait()
-                    .unwrap();
-            }
-            vec![session::Id::new("ses_000").unwrap()]
-        }),
+        Arc::new(|| vec![session::Id::new("ses_000").unwrap()]),
         settings(),
     );
-    assert_eq!(cleanup.usage().await.unwrap(), 204);
+    assert_eq!(cleanup.usage().await.unwrap(), 203);
+    assert_eq!(count::<resources::RequestTable>(&store), 1);
+    assert_eq!(count::<resources::UsageTable>(&store), 1);
+
+    seed(&store, "ses_204", OLD);
+    let batch_snapshot = store.snapshot().unwrap();
+    store
+        .submit(|tx| {
+            resources::RequestTable::insert(tx, &request("ses_204", "live", 2))?;
+            let primary = tuple_key(&[
+                KeyPart::String(&"ses_204".into()),
+                KeyPart::String(&"p:m".into()),
+            ]);
+            let mut usage = tx.get::<resources::UsageTable>(&primary)?.unwrap();
+            usage.logical = 2;
+            resources::UsageTable::put(tx, &usage)
+        })
+        .unwrap()
+        .wait()
+        .unwrap();
+    let target = tables::CleanupSession {
+        updated: OLD,
+        id: "ses_204".into(),
+    };
+    let mut cursor = tables::CleanupCursor::default();
+    let batch = store
+        .submit(move |tx| {
+            tables::cleanup_batch(
+                tx,
+                &batch_snapshot,
+                &target,
+                NOW - 30 * DAY,
+                &["ses_000".into()],
+                tables::Projection::Usage,
+                &mut cursor,
+            )
+        })
+        .unwrap()
+        .wait()
+        .unwrap();
+    assert_eq!(batch.deleted.requests, 1);
+    assert_eq!(batch.deleted.usage, 0);
     assert_eq!(count::<resources::RequestTable>(&store), 2);
     assert_eq!(count::<resources::UsageTable>(&store), 2);
     let snapshot = store.snapshot().unwrap();
@@ -543,6 +611,63 @@ async fn usage_batches_preserve_new_requests_and_updated_aggregates() {
     );
     drop(snapshot);
     drop(reports);
+}
+
+#[compio::test]
+async fn projections_release_snapshots_before_backup_and_between_batches() {
+    struct ObservingClock {
+        client: Client,
+        calls: AtomicUsize,
+        max_snapshots: AtomicUsize,
+    }
+    impl Clock for ObservingClock {
+        fn now(&self) -> i64 {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            self.max_snapshots
+                .fetch_max(self.client.active_snapshots(), Ordering::SeqCst);
+            NOW
+        }
+        fn sleep(&self, _milliseconds: u64) -> Pin<Box<dyn Future<Output = ()> + Send>> {
+            Box::pin(std::future::pending())
+        }
+    }
+
+    let store = store();
+    for index in 0..3 {
+        seed(&store, &format!("ses_snap_{index}"), OLD);
+    }
+    let client = store.client();
+    let clock = Arc::new(ObservingClock {
+        client: client.clone(),
+        calls: AtomicUsize::new(0),
+        max_snapshots: AtomicUsize::new(0),
+    });
+    let commit_count = Arc::new(AtomicUsize::new(0));
+    let max_commit_snapshots = Arc::new(AtomicUsize::new(0));
+    {
+        let observed = client.clone();
+        let commit_count = commit_count.clone();
+        let max_commit_snapshots = max_commit_snapshots.clone();
+        client.observe_commits(move |_| {
+            commit_count.fetch_add(1, Ordering::SeqCst);
+            max_commit_snapshots.fetch_max(observed.active_snapshots(), Ordering::SeqCst);
+            true
+        });
+    }
+    let fixture = Fixture::new();
+    let cleanup = Cleanups::new(
+        client.clone(),
+        fixture.outputs.clone(),
+        clock.clone(),
+        Arc::new(Vec::new),
+        settings(),
+    );
+    assert_eq!(cleanup.file_changes().await.unwrap(), 3);
+    assert!(clock.calls.load(Ordering::SeqCst) >= 2);
+    assert_eq!(clock.max_snapshots.load(Ordering::SeqCst), 0);
+    assert!(commit_count.load(Ordering::SeqCst) >= 3);
+    assert_eq!(max_commit_snapshots.load(Ordering::SeqCst), 0);
+    assert_eq!(client.active_snapshots(), 0);
 }
 
 #[compio::test]
@@ -605,11 +730,11 @@ async fn startup_hourly_single_owner_failures_and_close_drain() {
             .await
             .is_err()
     );
-    fixture.clock.sleeping.acquire(6).await.unwrap().forget();
+    fixture.clock.sleeping.acquire(7).await.unwrap().forget();
     seed(&store, "ses_hourly", OLD);
     assert_eq!(count::<tables::FileChangeTable>(&store), 1);
     fixture.clock.tick.send_modify(|tick| *tick += 1);
-    fixture.clock.sleeping.acquire(6).await.unwrap().forget();
+    fixture.clock.sleeping.acquire(7).await.unwrap().forget();
     assert_eq!(count::<tables::FileChangeTable>(&store), 0);
     assert!(
         store

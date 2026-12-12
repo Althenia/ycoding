@@ -4,8 +4,8 @@ use crate::metadata::{bootstrap, commit_error};
 use crate::session::{Event, tool_result};
 use crate::{Catalog, Error, IndexDefinition, KeyPart, Metadata, TableSpec, tuple_key};
 use redb::{
-    CompactionError, Database, Durability, ReadTransaction, ReadableDatabase, ReadableTable,
-    ReadableTableMetadata, WriteTransaction,
+    Database, Durability, ReadTransaction, ReadableDatabase, ReadableTable, ReadableTableMetadata,
+    WriteTransaction,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
@@ -56,8 +56,9 @@ impl Options {
     }
 }
 
-type Request = Box<dyn FnOnce(&mut Arc<Database>, &AtomicBool, &Metadata) + Send>;
+type Request = Box<dyn FnOnce(&Arc<Database>, &AtomicBool, &Metadata) + Send>;
 const TRANSACTION_WORK: usize = 65_536;
+const COMPACTION_CACHE_BYTES: usize = 512 * 1024 * 1024;
 const PROJECTION_KEY_TABLES: &[&str] = &[
     crate::session::SessionTable::NAME,
     crate::session::TaskTable::NAME,
@@ -318,6 +319,19 @@ impl Store {
         )
     }
 
+    pub fn compact(path: impl AsRef<Path>) -> Result<bool, Error> {
+        let path = path.as_ref();
+        let storage_budget = Budget::for_store(path)?;
+        let mut builder = Database::builder();
+        builder
+            .set_cache_size(COMPACTION_CACHE_BYTES)
+            .set_repair_callback(redb::RepairSession::abort);
+        let mut database = storage_budget.open(path, &builder)?;
+        let compacted = database.compact(redb::CompactionMode::Maximum)?;
+        database.close()?;
+        Ok(compacted)
+    }
+
     pub fn disposable(
         options: Options,
         catalog: Catalog,
@@ -371,10 +385,9 @@ impl Store {
                         return;
                     }
                 };
-                let mut owned_database = owned_database;
                 while let Ok(request) = receiver.recv() {
                     if catch_unwind(AssertUnwindSafe(|| {
-                        request(&mut owned_database, &owned_fence, &metadata)
+                        request(&owned_database, &owned_fence, &metadata)
                     }))
                     .is_err()
                     {
@@ -491,12 +504,32 @@ impl Store {
         let result = self.writer.take().map_or(Ok(()), |writer| {
             writer.join().map_err(|_| Error::WriterPanicked)
         });
-        self.client
+        let database = self
+            .client
             .0
             .database
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .take();
+        if let Some(database) = database {
+            match Arc::try_unwrap(database) {
+                Ok(database) => {
+                    if let Err(error) = database.close() {
+                        tracing::warn!(%error, "redb database close failed during Store shutdown");
+                        if !self.client.is_fenced() {
+                            return result.and(Err(error.into()));
+                        }
+                    }
+                }
+                Err(shared) => {
+                    tracing::warn!(
+                        active_snapshots = self.client.active_snapshots(),
+                        database_refs = Arc::strong_count(&shared),
+                        "redb database could not be closed exclusively during Store shutdown"
+                    );
+                }
+            }
+        }
         result
     }
 }
@@ -551,32 +584,6 @@ impl Client {
             }
             Ok(snapshot)
         })
-    }
-
-    pub fn reclaim(&self) -> Result<Receipt<()>, Error> {
-        let shared = Arc::downgrade(&self.0);
-        self.submit_operation(
-            false,
-            move |database, fenced, _| {
-                let shared = shared.upgrade().ok_or(Error::Closed)?;
-                try_compact(&shared, database, fenced).map(drop)
-            },
-            true,
-            |_| {},
-        )
-    }
-
-    pub fn reclaim_compacted(&self) -> Result<Receipt<bool>, Error> {
-        let shared = Arc::downgrade(&self.0);
-        self.submit_operation(
-            false,
-            move |database, fenced, _| {
-                let shared = shared.upgrade().ok_or(Error::Closed)?;
-                try_compact(&shared, database, fenced)
-            },
-            true,
-            |_| {},
-        )
     }
 
     pub fn active_snapshots(&self) -> usize {
@@ -710,7 +717,6 @@ impl Client {
         let budget = self.1.clone();
         let validation = self.0.usage_validation.clone();
         self.submit_operation(
-            true,
             move |db, fenced, metadata| {
                 let value = transact(
                     db,
@@ -781,7 +787,6 @@ impl Client {
         let stamp = Arc::clone(&self.0.stamp);
         let committed_writes = Arc::clone(&self.0.committed_writes);
         self.submit_operation(
-            true,
             move |database, fenced, metadata| {
                 transact(
                     database,
@@ -810,7 +815,6 @@ impl Client {
         let stamp = Arc::clone(&self.0.stamp);
         let committed_writes = Arc::clone(&self.0.committed_writes);
         self.submit_operation(
-            true,
             move |database, fenced, metadata| {
                 transact(
                     database,
@@ -866,8 +870,7 @@ impl Client {
 
     fn submit_operation<R: Send + 'static>(
         &self,
-        admission: bool,
-        operation: impl FnOnce(&mut Arc<Database>, &AtomicBool, &Metadata) -> Result<R, Error>
+        operation: impl FnOnce(&Arc<Database>, &AtomicBool, &Metadata) -> Result<R, Error>
         + Send
         + 'static,
         cancel_on_drop: bool,
@@ -890,7 +893,7 @@ impl Client {
         let owned_completion = Arc::clone(&completion);
         let storage_budget = self.0.storage_budget.clone();
         let request = Box::new(
-            move |database: &mut Arc<Database>, fenced: &AtomicBool, metadata: &Metadata| {
+            move |database: &Arc<Database>, fenced: &AtomicBool, metadata: &Metadata| {
                 {
                     let mut state = owned_completion
                         .state
@@ -905,7 +908,7 @@ impl Client {
                     if fenced.load(Ordering::Acquire) {
                         return Err(Error::WriterFenced);
                     }
-                    if admission && let Some(budget) = &storage_budget {
+                    if let Some(budget) = &storage_budget {
                         budget.admit()?;
                     }
                     operation(database, fenced, metadata)
@@ -1054,49 +1057,6 @@ impl<R> Drop for Receipt<R> {
     }
 }
 
-fn try_compact(
-    shared: &Shared,
-    database: &mut Arc<Database>,
-    fenced: &AtomicBool,
-) -> Result<bool, Error> {
-    if shared.snapshots.load(Ordering::Acquire) > 0 {
-        return Ok(false);
-    }
-    let mut slot = shared
-        .database
-        .lock()
-        .unwrap_or_else(|error| error.into_inner());
-    if shared.snapshots.load(Ordering::Acquire) > 0 {
-        return Ok(false);
-    }
-    slot.take();
-    let compacted = Arc::get_mut(database).map(|exclusive| exclusive.compact().map(drop));
-    *slot = Some(Arc::clone(database));
-    drop(slot);
-    match compacted {
-        None
-        | Some(Ok(()))
-        | Some(Err(
-            CompactionError::TransactionInProgress
-            | CompactionError::EphemeralSavepointExists
-            | CompactionError::PersistentSavepointExists,
-        )) => Ok(matches!(compacted, Some(Ok(())))),
-        Some(Err(CompactionError::Storage(error))) => {
-            fenced.store(true, Ordering::Release);
-            Err(
-                if matches!(&error, redb::StorageError::Io(source)
-                    if source.get_ref().is_some_and(|inner| inner.is::<crate::budget::Exhausted>()))
-                {
-                    Error::StorageBudgetExceeded
-                } else {
-                    Error::CommitUncertain(redb::CommitError::Storage(error))
-                },
-            )
-        }
-        Some(Err(_)) => Err(Error::Rejected("compaction refused")),
-    }
-}
-
 fn epoch_advance(epoch: &AtomicU64) {
     if epoch.load(Ordering::SeqCst) != u64::MAX {
         epoch.fetch_add(1, Ordering::SeqCst);
@@ -1203,21 +1163,22 @@ fn transact<R>(
     let changed_keys = std::mem::take(&mut write.changed_keys);
     let dirty = write.dirty || !events.is_empty();
     match result {
+        Ok(Ok(value)) if !failed && !dirty => match transaction.abort() {
+            Ok(()) => Ok(value),
+            Err(abort) => {
+                fenced.store(true, Ordering::Release);
+                Err(Error::RollbackFailed(abort))
+            }
+        },
         Ok(Ok(value)) if !failed => {
-            if dirty {
-                transaction.set_quick_repair(true);
-                epoch_advance(&stamp.epoch);
-            }
+            transaction.set_quick_repair(true);
+            epoch_advance(&stamp.epoch);
             let committed = transaction.commit();
-            if dirty {
-                stamp.tables.bump(&changed);
-                epoch_advance(&stamp.epoch);
-            }
+            stamp.tables.bump(&changed);
+            epoch_advance(&stamp.epoch);
             match committed {
                 Ok(()) => {
-                    if dirty {
-                        committed_writes.fetch_add(1, Ordering::Relaxed);
-                    }
+                    committed_writes.fetch_add(1, Ordering::Relaxed);
                     observers.project(&changed, &changed_keys, &events);
                     observers.committed(&changed);
                     observers.notify(&events);
@@ -1453,7 +1414,7 @@ impl Write<'_> {
             let rows = self
                 .transaction
                 .open_table(definition(T::NAME))?
-                .range::<&[u8]>((lower, upper))?
+                .range((lower, upper))?
                 .take(limit.min(self.remaining_work + 1))
                 .map(|entry| {
                     let (key, value) = entry?;
@@ -1793,7 +1754,7 @@ impl Snapshot {
         let Some((lower, upper)) = index_range_bounds(index, &query) else {
             return Ok(Vec::new());
         };
-        let mut range = table.range::<&[u8]>((
+        let mut range = table.range((
             lower.as_ref().map(Vec::as_slice),
             upper.as_ref().map(Vec::as_slice),
         ))?;
@@ -1873,7 +1834,7 @@ impl Snapshot {
         self.track::<T>();
         self.catalog.require::<T>()?;
         let table = self.read.open_table(definition(T::NAME))?;
-        let mut range = table.range::<&[u8]>((lower, upper))?;
+        let mut range = table.range((lower, upper))?;
         std::iter::from_fn(|| {
             if let Some(budget) = budget
                 && let Err(error) = budget.reserve()
@@ -1961,7 +1922,7 @@ fn read_index<T: TableSpec>(
         .map_or(Bound::Included(prefix.as_slice()), |start| {
             Bound::Excluded(start.as_slice())
         });
-    let mut range = table.range::<&[u8]>((lower, Bound::Excluded(end.as_slice())))?;
+    let mut range = table.range((lower, Bound::Excluded(end.as_slice())))?;
     std::iter::from_fn(|| {
         if let Some(budget) = budget
             && let Err(error) = budget.reserve()
@@ -1994,7 +1955,7 @@ fn read_index_range<T: TableSpec>(
     let Some((lower, upper)) = index_range_bounds(index, &query) else {
         return Ok(Vec::new());
     };
-    let mut range = table.range::<&[u8]>((
+    let mut range = table.range((
         lower.as_ref().map(Vec::as_slice),
         upper.as_ref().map(Vec::as_slice),
     ))?;
@@ -2203,7 +2164,7 @@ mod tests {
     use super::{Options, Store};
     use crate::catalog::definition;
     use crate::{Catalog, Error, IndexDefinition, Metadata, TableDeclaration, TableSpec};
-    use redb::{Database, StorageBackend};
+    use redb::{Database, ReadableTable, StorageBackend};
     use std::fs::OpenOptions;
     use std::io;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -2220,22 +2181,22 @@ mod tests {
     }
 
     impl StorageBackend for SyncFault {
-        fn len(&self) -> io::Result<u64> {
+        fn len(&self) -> Result<u64, redb::BackendError> {
             self.file.len()
         }
-        fn read(&self, offset: u64, out: &mut [u8]) -> io::Result<()> {
+        fn read(&self, offset: u64, out: &mut [u8]) -> Result<(), redb::BackendError> {
             self.file.read(offset, out)
         }
-        fn set_len(&self, len: u64) -> io::Result<()> {
+        fn set_len(&self, len: u64) -> Result<(), redb::BackendError> {
             self.file.set_len(len)
         }
-        fn write(&self, offset: u64, data: &[u8]) -> io::Result<()> {
+        fn write(&self, offset: u64, data: &[u8]) -> Result<(), redb::BackendError> {
             self.file.write(offset, data)
         }
-        fn close(&self) -> io::Result<()> {
+        fn close(&self) -> Result<(), redb::BackendError> {
             self.file.close()
         }
-        fn sync_data(&self) -> io::Result<()> {
+        fn sync_data(&self) -> Result<(), redb::BackendError> {
             self.file.sync_data()?;
             let barrier = self
                 .barrier
@@ -2253,9 +2214,7 @@ mod tests {
                 })
                 == Ok(1)
             {
-                return Err(io::Error::other(
-                    "injected post-fsync acknowledgement failure",
-                ));
+                return Err(io::Error::other("injected post-fsync acknowledgement failure").into());
             }
             Ok(())
         }
@@ -2281,8 +2240,7 @@ mod tests {
                     .create_new(true)
                     .open(&path)
                     .unwrap(),
-            )
-            .unwrap(),
+            ),
             syncs_until_error: Arc::clone(&syncs_until_error),
             barrier: Arc::new(std::sync::Mutex::new(None)),
         };
@@ -2341,9 +2299,9 @@ mod tests {
     }
 
     #[test]
-    fn ordinary_empty_submissions_and_both_reclaim_passes_sync() {
+    fn empty_submissions_settle_without_the_sync_a_write_requires() {
         let path = std::env::temp_dir().join(format!(
-            "ycoding-store-reclaim-sync-{}.redb",
+            "ycoding-store-empty-sync-{}.redb",
             std::process::id()
         ));
         let file = OpenOptions::new()
@@ -2362,7 +2320,7 @@ mod tests {
         let db = Database::builder()
             .set_cache_size(options.cache_bytes)
             .create_with_backend(SyncFault {
-                file: redb::backends::FileBackend::new(file).unwrap(),
+                file: redb::backends::FileBackend::new(file),
                 syncs_until_error: Arc::clone(&syncs_until_error),
                 barrier: Arc::clone(&barrier),
             })
@@ -2370,33 +2328,81 @@ mod tests {
         let store = Store::start(
             db,
             options,
-            Catalog::EMPTY,
+            STAMP_CATALOG,
             Some(Metadata::new([9; 16], 1)),
             None,
         )
         .unwrap();
-        for pass in 0..3 {
-            let (reached, entered) = mpsc::channel();
-            let (release, held) = mpsc::channel();
-            *barrier.lock().unwrap() = Some((reached, held));
-            let receipt = if pass == 0 {
-                store.submit(|_| Ok(()))
-            } else {
-                store.reclaim()
-            }
-            .unwrap();
-            entered.recv_timeout(Duration::from_secs(10)).unwrap();
-            release.send(()).unwrap();
-            receipt.wait().unwrap();
-        }
+        let writes_before = store.storage_metrics().unwrap().committed_writes;
         syncs_until_error.store(1, Ordering::Release);
+        for _ in 0..2 {
+            store.submit(|_| Ok(())).unwrap().wait().unwrap();
+        }
+        assert_eq!(syncs_until_error.load(Ordering::Acquire), 1);
+        assert_eq!(
+            store.storage_metrics().unwrap().committed_writes,
+            writes_before
+        );
+        assert!(!store.is_fenced());
+
         assert!(matches!(
-            store.reclaim().unwrap().wait(),
+            store.submit(|tx| tx.put::<Stamp>(&1)).unwrap().wait(),
             Err(Error::CommitUncertain(_))
         ));
         assert!(store.is_fenced());
         store.shutdown().unwrap();
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn empty_submission_preserves_quick_repair_allocator_state() {
+        use redb::ReadableDatabase;
+
+        let dir =
+            std::env::temp_dir().join(format!("ycoding-store-quick-repair-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("core.redb");
+        let crash_copy = dir.join("crash-copy.redb");
+        let store = Store::initialize(
+            &path,
+            Options::core(),
+            STAMP_CATALOG,
+            Metadata::new([10; 16], 1),
+        )
+        .unwrap();
+        store
+            .submit(|tx| tx.put::<Stamp>(&42))
+            .unwrap()
+            .wait()
+            .unwrap();
+        let writes = store.storage_metrics().unwrap().committed_writes;
+        for _ in 0..3 {
+            store.submit(|_| Ok(())).unwrap().wait().unwrap();
+        }
+        assert_eq!(store.storage_metrics().unwrap().committed_writes, writes);
+
+        std::fs::copy(&path, &crash_copy).unwrap();
+        let reopened = Database::builder()
+            .set_repair_callback(redb::RepairSession::abort)
+            .open(&crash_copy)
+            .expect("empty submission must preserve quick-repair allocator state");
+        let read = reopened.begin_read().unwrap();
+        let table = read.open_table(definition(Stamp::NAME)).unwrap();
+        assert_eq!(
+            table
+                .get(Stamp::primary_key(&42).as_slice())
+                .unwrap()
+                .unwrap()
+                .value(),
+            Stamp::encode(&42).unwrap().as_slice()
+        );
+        drop(table);
+        drop(read);
+        drop(reopened);
+
+        store.shutdown().unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     struct Stamp;
@@ -3282,8 +3288,7 @@ mod tests {
                     .create_new(true)
                     .open(&path)
                     .unwrap(),
-            )
-            .unwrap(),
+            ),
             syncs_until_error: Arc::new(AtomicUsize::new(0)),
             barrier: Arc::clone(&barrier),
         };
@@ -3322,11 +3327,11 @@ mod tests {
     }
 
     #[test]
-    fn skipped_reclaim_does_not_compact_on_ordinary_writes_until_explicit_reclaim() {
+    fn writes_reuse_pages_freed_by_deletes_without_compaction() {
         struct Blob;
         impl TableSpec for Blob {
             type Record = (u64, Vec<u8>);
-            const NAME: &'static str = "test_reclaim_blob";
+            const NAME: &'static str = "test_reused_blob";
             const INDEXES: &'static [IndexDefinition] = &[];
             fn primary_key(row: &(u64, Vec<u8>)) -> Vec<u8> {
                 row.0.to_be_bytes().to_vec()
@@ -3352,10 +3357,8 @@ mod tests {
         }
         const BLOB_CATALOG: Catalog = Catalog::new(1, &[crate::TableDeclaration::of::<Blob>()]);
 
-        let dir = std::env::temp_dir().join(format!(
-            "ycoding-store-reclaim-explicit-{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("ycoding-store-page-reuse-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir(&dir).unwrap();
         let path = dir.join("core.redb");
@@ -3392,47 +3395,59 @@ mod tests {
             .unwrap();
 
         let held = store.snapshot().unwrap();
-        assert_eq!(store.active_snapshots(), 1);
-        assert!(!store.reclaim_compacted().unwrap().wait().unwrap());
-        let after_skipped_reclaim = std::fs::metadata(&path).unwrap().len();
-        assert!(after_skipped_reclaim >= high_water);
+        let after_deletes = std::fs::metadata(&path).unwrap().len();
+        assert!(after_deletes >= high_water);
 
-        let metrics_before = store.storage_metrics().unwrap();
-        assert_eq!(metrics_before.active_snapshots, 1);
-        assert_eq!(metrics_before.max_snapshots, Options::core().max_snapshots);
-        assert!(metrics_before.committed_writes >= 2);
-        assert_eq!(metrics_before.physical_bytes, after_skipped_reclaim);
-        assert!(metrics_before.estimated_reclaimable_bytes > 0);
-        assert!(metrics_before.table_bytes.contains_key(Blob::NAME));
+        let metrics = store.storage_metrics().unwrap();
+        assert_eq!(metrics.active_snapshots, 1);
+        assert_eq!(metrics.max_snapshots, Options::core().max_snapshots);
+        assert!(metrics.committed_writes >= 2);
+        assert_eq!(metrics.physical_bytes, after_deletes);
+        assert!(metrics.estimated_reclaimable_bytes > 0);
+        assert!(metrics.table_bytes.contains_key(Blob::NAME));
 
         drop(held);
         assert_eq!(store.active_snapshots(), 0);
 
-        store
-            .submit(|tx| tx.put::<Blob>(&(34, b"after-snapshot".to_vec())))
-            .unwrap()
-            .wait()
-            .unwrap();
-        let after_ordinary_write = std::fs::metadata(&path).unwrap().len();
-        assert!(after_ordinary_write > high_water / 2);
-
-        assert!(store.reclaim_compacted().unwrap().wait().unwrap());
-        let after_explicit_reclaim = std::fs::metadata(&path).unwrap().len();
-        assert!(after_explicit_reclaim < after_ordinary_write / 2);
-        let metrics_after = store.storage_metrics().unwrap();
-        assert_eq!(metrics_after.active_snapshots, 0);
-        assert_eq!(metrics_after.physical_bytes, after_explicit_reclaim);
-        assert!(metrics_after.physical_bytes < metrics_before.physical_bytes);
-        assert_eq!(
+        for batch in 0..4_u64 {
+            let payload = vec![7_u8; 256 * 1024];
             store
-                .snapshot()
+                .submit(move |tx| {
+                    for id in 0..8_u64 {
+                        tx.put::<Blob>(&(100 + batch * 8 + id, payload.clone()))?;
+                    }
+                    Ok(())
+                })
                 .unwrap()
+                .wait()
+                .unwrap();
+        }
+        assert!(std::fs::metadata(&path).unwrap().len() <= high_water);
+        let snapshot = store.snapshot().unwrap();
+        assert!(
+            snapshot
+                .get::<Blob>(&1_u64.to_be_bytes())
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            snapshot
                 .get::<Blob>(&33_u64.to_be_bytes())
                 .unwrap()
                 .unwrap()
                 .1,
             b"retained"
         );
+        assert_eq!(
+            snapshot
+                .get::<Blob>(&131_u64.to_be_bytes())
+                .unwrap()
+                .unwrap()
+                .1
+                .len(),
+            256 * 1024
+        );
+        drop(snapshot);
 
         store.shutdown().unwrap();
         std::fs::remove_dir_all(&dir).unwrap();
@@ -3554,5 +3569,94 @@ mod tests {
         drop(recorded);
 
         store.shutdown().unwrap();
+    }
+
+    #[test]
+    fn offline_compact_shrinks_fragmented_file_and_refuses_open_store() {
+        struct Blob;
+        impl TableSpec for Blob {
+            type Record = (u64, Vec<u8>);
+            const NAME: &'static str = "test_compact_blob";
+            const INDEXES: &'static [IndexDefinition] = &[];
+            fn primary_key(row: &(u64, Vec<u8>)) -> Vec<u8> {
+                row.0.to_be_bytes().to_vec()
+            }
+            fn encode(row: &(u64, Vec<u8>)) -> Result<Vec<u8>, Error> {
+                let mut out = row.0.to_be_bytes().to_vec();
+                out.extend_from_slice(&row.1);
+                Ok(out)
+            }
+            fn decode(bytes: &[u8]) -> Result<(u64, Vec<u8>), Error> {
+                if bytes.len() < 8 {
+                    return Err(Error::Rejected("blob codec"));
+                }
+                let id = u64::from_be_bytes(bytes[..8].try_into().unwrap());
+                Ok((id, bytes[8..].to_vec()))
+            }
+            fn index_key(
+                _: &IndexDefinition,
+                _: &(u64, Vec<u8>),
+            ) -> Result<Option<Vec<u8>>, Error> {
+                Err(Error::UnregisteredIndex)
+            }
+        }
+        const CATALOG: Catalog = Catalog::new(1, &[TableDeclaration::of::<Blob>()]);
+        let dir = std::env::temp_dir().join(format!(
+            "ycoding-store-offline-compact-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("core.redb");
+        let store =
+            Store::initialize(&path, Options::core(), CATALOG, Metadata::new([14; 16], 1)).unwrap();
+        let payload = vec![0x5au8; 256 * 1024];
+        store
+            .submit(move |tx| {
+                for id in 0..32_u64 {
+                    tx.put::<Blob>(&(id, payload.clone()))?;
+                }
+                tx.put::<Blob>(&(999, b"retained".to_vec()))?;
+                Ok(())
+            })
+            .unwrap()
+            .wait()
+            .unwrap();
+        let high_water = std::fs::metadata(&path).unwrap().len();
+        store
+            .submit(|tx| {
+                for id in 0..32_u64 {
+                    assert!(tx.delete::<Blob>(&id.to_be_bytes())?);
+                }
+                Ok(())
+            })
+            .unwrap()
+            .wait()
+            .unwrap();
+
+        assert!(matches!(
+            Store::compact(&path),
+            Err(Error::Storage(redb::Error::DatabaseAlreadyOpen))
+        ));
+
+        store.shutdown().unwrap();
+        let compacted = Store::compact(&path).unwrap();
+        assert!(compacted);
+        let after = std::fs::metadata(&path).unwrap().len();
+        assert!(
+            after < high_water / 2,
+            "expected compaction to reclaim fragmented space: before={high_water} after={after}"
+        );
+
+        let reopened = Store::open(&path, Options::core(), CATALOG).unwrap();
+        let snap = reopened.snapshot().unwrap();
+        assert_eq!(
+            snap.get::<Blob>(&999_u64.to_be_bytes()).unwrap(),
+            Some((999, b"retained".to_vec()))
+        );
+        assert_eq!(snap.get::<Blob>(&0_u64.to_be_bytes()).unwrap(), None);
+        drop(snap);
+        reopened.shutdown().unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

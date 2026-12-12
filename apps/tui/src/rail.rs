@@ -818,7 +818,11 @@ fn context(builder: &mut Builder, app: &App, expanded: bool) {
     };
     let models = usage["models"].as_array().map_or(&[][..], Vec::as_slice);
     let total = usage["cost"].as_f64();
-    if total.is_some() || !models.is_empty() {
+    let tree = app
+        .usage_tree
+        .as_ref()
+        .and_then(|tree| Some((usage_scope(tree)?, tree)));
+    if total.is_some() || !models.is_empty() || tree.is_some() {
         builder.blank();
         builder.subheading(&heading("ESTIMATED COST"));
         let mut unpriced = false;
@@ -837,6 +841,17 @@ fn context(builder: &mut Builder, app: &App, expanded: bool) {
             Some(total) if unpriced => builder.row("Total", &format!("≥{}", money(total)), TEXT),
             Some(total) => builder.row("Total", &money(total), TEXT),
             None => builder.row("Total", "unpriced", SUBDUED),
+        }
+        if let Some((scope, tree)) = tree {
+            let label = format!("{scope} total");
+            let unpriced = tree["models"]
+                .as_array()
+                .is_some_and(|models| models.iter().any(|entry| entry["cost"].as_f64().is_none()));
+            match tree["cost"].as_f64() {
+                Some(cost) if unpriced => builder.row(&label, &format!("≥{}", money(cost)), TEXT),
+                Some(cost) => builder.row(&label, &money(cost), TEXT),
+                None => builder.row(&label, "unpriced", SUBDUED),
+            }
         }
     }
     let cache = cache_totals(usage);
@@ -865,6 +880,7 @@ pub(crate) fn usage_scope(summary: &Value) -> Option<&'static str> {
     match summary["scope"].as_str() {
         Some("session") => Some("Session"),
         Some("family") => Some("Family"),
+        Some("subtree") => Some("Subtree"),
         Some("backend") => Some("Backend"),
         _ => None,
     }
@@ -982,13 +998,17 @@ fn model_label(model: &Value) -> String {
 }
 
 fn spend_label(model: &Value) -> String {
-    match field(model, "providerID") {
+    let label = match field(model, "providerID") {
         Some(provider) => format!(
             "{}/{}",
             crate::connect::provider_label(provider),
             model_label(model)
         ),
         None => model_label(model),
+    };
+    match field(model, "profile") {
+        Some(profile) => format!("{label} · {profile}"),
+        None => label,
     }
 }
 
@@ -1230,6 +1250,42 @@ fn rail_labels_step_cache_and_scoped_usage_totals_separately() {
     assert!(row(&text, "Reads", "≥145,000"), "{text}");
     assert!(!text.lines().any(|line| line.contains("Hit ")), "{text}");
     assert!(!text.contains("Writes"), "{text}");
+    assert!(!text.contains("Family total"), "{text}");
+
+    app.usage = Some(serde_json::json!({
+        "scope": "session",
+        "cost": 3.0,
+        "models": [
+            {"model": {"providerID": "openai", "id": "gpt", "profile": "personal"}, "cost": 2.0},
+            {"model": {"providerID": "openai", "id": "gpt", "profile": "work"}, "cost": 1.0}
+        ],
+        "tokens": {"input": 20, "output": 0, "reasoning": 0, "cache": {"read": 0, "write": 0}}
+    }));
+    app.usage_tree = Some(serde_json::json!({
+        "scope": "family",
+        "cost": 15.0,
+        "models": [
+            {"model": {"providerID": "openai", "id": "gpt", "profile": "work"}, "cost": 5.0},
+            {"model": {"providerID": "openai", "id": "gpt", "profile": "personal"}, "cost": 2.0},
+            {"model": {"providerID": "openai", "id": "gpt"}}
+        ],
+        "tokens": {"input": 50, "output": 0, "reasoning": 0, "cache": {"read": 0, "write": 0}}
+    }));
+    let text = render_text(&app);
+    assert!(text.contains("SESSION ESTIMATED COST"), "{text}");
+    assert!(row(&text, "gpt · personal", "$2.00"), "{text}");
+    assert!(row(&text, "gpt · work", "$1.00"), "{text}");
+    assert!(row(&text, "Total", "$3.00"), "{text}");
+    assert!(row(&text, "Family total", "≥$15.00"), "{text}");
+
+    app.usage_tree = Some(serde_json::json!({
+        "scope": "subtree",
+        "cost": 4.0,
+        "models": [{"model": {"providerID": "openai", "id": "gpt"}, "cost": 4.0}],
+        "tokens": {"input": 20, "output": 0, "reasoning": 0, "cache": {"read": 0, "write": 0}}
+    }));
+    let text = render_text(&app);
+    assert!(row(&text, "Subtree total", "$4.00"), "{text}");
 }
 
 pub(crate) fn speed(history: &Value, selected: &Value) -> Option<(String, Option<String>)> {

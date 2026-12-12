@@ -25,6 +25,7 @@ Not here: the catalog data (`../catalog/`), credentials and sign-in (`../auth/`,
 | `quota/normalize.rs` | Provider payloads to `provider_usage::Snapshot` |
 | `quota/forecast.rs`, `pace.rs`, `pace_alerts.rs`, `alert_queue.rs`, `spend.rs` | Forecasts, pace windows and local alerts, balances |
 | `quota/app_server.rs` | The optional Codex app-server source |
+| `quota/antigravity.rs` | The Antigravity CLI `agy usage --json` source, enabled per Location by `Service::for_catalog` on the `acp` route |
 
 ## Rules
 
@@ -34,7 +35,7 @@ Not here: the catalog data (`../catalog/`), credentials and sign-in (`../auth/`,
 - Route selection is by package and credential here. The Antigravity CLI route (`acp`) is chosen earlier by the runner; do not add ACP CLI routing to this folder ([Architecture § who performs inference](../../../../../docs/architecture.md#who-performs-inference-and-who-runs-tools)).
 - Quota reads are best effort. A failed refresh keeps the last valid snapshot as `stale`; a missing field is unreported, never zero. Snapshots never carry credentials, credential IDs, account emails or raw response bodies ([provider usage spec](../../../../../specs/provider-usage.md)).
 - Refreshes are independent per provider with bounded concurrency; one failing provider must not discard another's snapshot. Publication must be fenced by Location generation so a retired Location cannot publish.
-- Dependencies: `ycoding-ai` routes and auth types, `../catalog`, `../credential`, `../auth`, `crate::event_feed`, `crate::usage_view`, and read-only `crate::session` stores for usage history. Do not import `crate::session::runner`.
+- Dependencies: `ycoding-ai` routes and auth types, `../catalog`, `../credential`, `../auth`, `crate::event_feed`, `crate::usage_view`, `crate::tools::builtin::antigravity` (CLI executable lookup and bounded `agy usage` run), and read-only `crate::session` stores for usage history. Do not import `crate::session::runner`.
 
 ## Changing it
 

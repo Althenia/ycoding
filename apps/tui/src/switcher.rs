@@ -13,9 +13,10 @@ use compio::time::timeout;
 use crossterm::style::{Attribute, Color, ContentStyle};
 use serde_json::{Value, json};
 use std::{collections::BTreeSet, time::Duration};
-use ycoding_client::{Client, Location, Scope};
+use ycoding_client::{Client, Error, Location, Scope};
 
 const TITLE: &str = "Switch session";
+const CHANGE_TIMEOUT: Duration = Duration::from_secs(10);
 const SLOT: Color = Color::Rgb {
     r: 103,
     g: 215,
@@ -679,7 +680,7 @@ pub(crate) async fn perform(
         }
         let call = client.call(operation, Scope::Session(id.into()), wire::encode(request));
         async move {
-            timeout(Duration::from_secs(10), call)
+            timeout(CHANGE_TIMEOUT, call)
                 .await
                 .map_err(|_| format!("{operation} may not have completed"))?
                 .map(drop)
@@ -691,7 +692,7 @@ pub(crate) async fn perform(
         Op::Unarchive(id) => change("session.unarchive", id, None).await,
         Op::Pin(id) => change("session.pin", id, None).await,
         Op::Unpin(id) => change("session.unpin", id, None).await,
-        Op::Delete(id) => change("session.remove", id, None).await,
+        Op::Delete(id) => remove(client, id, CHANGE_TIMEOUT).await,
         Op::Rename(id, title) => change("session.rename", id, Some(json!({"title":title}))).await,
         Op::Search { query, serial } => {
             let found = crate::session::sessions(client, location, Some(query)).await;
@@ -704,6 +705,39 @@ pub(crate) async fn perform(
         Op::Activity => return Outcome::Activity(activity(client, known).await),
     };
     Outcome::Changed(op, result)
+}
+
+async fn remove(client: &Client, id: &str, deadline: Duration) -> Result<(), String> {
+    let request = || wire::encode(json!({"params":{"sessionID":id}}));
+    let removal = timeout(
+        deadline,
+        client.call("session.remove", Scope::Session(id.into()), request()),
+    )
+    .await;
+    match removal {
+        Ok(Ok(_)) => return Ok(()),
+        Ok(Err(Error::Unknown)) | Err(_) => {}
+        Ok(Err(error)) => return Err(failure(error)),
+    }
+    let read = timeout(
+        wire::READ_TIMEOUT,
+        client.call("session.get", Scope::Session(id.into()), request()),
+    )
+    .await;
+    match read {
+        Ok(Err(Error::Server { type_name, .. }))
+            if type_name == "ycoding.v5.SessionNotFoundError" =>
+        {
+            Ok(())
+        }
+        Ok(Ok(_)) => {
+            Err("session.remove did not finish in time; the Session was not deleted".into())
+        }
+        _ => Err(
+            "session.remove may not have completed; check the Session list before repeating it"
+                .into(),
+        ),
+    }
 }
 
 async fn activity(client: &Client, mut known: Vec<Value>) -> Activity {
@@ -1214,6 +1248,69 @@ pub(crate) fn relative(updated: u64, now: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[compio::test]
+    async fn uncertain_delete_settles_from_a_session_read() {
+        let deadline = Duration::from_millis(200);
+        let (client, mut peer) = crate::testing::peer().await;
+        let (deleted, (remove_call, read_call)) =
+            futures_util::join!(remove(&client, "ses_gone", deadline), async {
+                let remove = peer.ignore().await;
+                let read = peer
+                    .reject(
+                        "ycoding.v5.SessionNotFoundError",
+                        json!({
+                            "_tag": "SessionNotFoundError",
+                            "sessionID": "ses_gone",
+                            "message": "Session not found: ses_gone",
+                        }),
+                    )
+                    .await;
+                (remove, read)
+            });
+        assert_eq!(
+            remove_call,
+            (
+                "session.remove".to_owned(),
+                json!({"params":{"sessionID":"ses_gone"}})
+            )
+        );
+        assert_eq!(
+            read_call,
+            (
+                "session.get".to_owned(),
+                json!({"params":{"sessionID":"ses_gone"}})
+            )
+        );
+        assert_eq!(deleted, Ok(()));
+
+        let (kept, (remove_call, read_call)) = futures_util::join!(
+            remove(&client, "ses_kept", deadline),
+            async {
+                let remove = peer.ignore().await;
+                let read = peer
+                    .answer(json!({"data": {
+                        "id": "ses_kept",
+                        "projectID": "prj_kept",
+                        "scope": "bound",
+                        "cost": 0,
+                        "tokens": {"input": 0, "output": 0, "reasoning": 0, "cache": {"read": 0, "write": 0}},
+                        "time": {"created": 1, "updated": 1},
+                        "title": "Kept",
+                        "location": {"directory": "/tmp/ycoding/kept"},
+                    }}))
+                    .await;
+                (remove, read)
+            }
+        );
+        assert_eq!(remove_call.0, "session.remove");
+        assert_eq!(read_call.0, "session.get");
+        assert_eq!(
+            kept,
+            Err("session.remove did not finish in time; the Session was not deleted".to_owned())
+        );
+        let _ = client.shutdown().await;
+    }
 
     #[test]
     fn open_lists_the_executing_current_session_as_running_before_activity_loads() {

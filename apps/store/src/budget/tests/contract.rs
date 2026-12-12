@@ -1,6 +1,6 @@
 use super::super::{Backend, Budget};
 use crate::{Error, backup};
-use redb::{Database, ReadableDatabase, StorageBackend, TableDefinition};
+use redb::{Database, ReadableDatabase, ReadableTable, StorageBackend, TableDefinition};
 use std::{
     fs::{self, File, OpenOptions},
     io,
@@ -54,8 +54,8 @@ fn new_db(path: &Path, budget: &Budget) -> Database {
         .unwrap()
 }
 
-fn assert_exhausted(error: io::Error) {
-    assert!(matches!(Error::from(error), Error::StorageBudgetExceeded));
+fn assert_exhausted(error: impl Into<Error>) {
+    assert!(matches!(error.into(), Error::StorageBudgetExceeded));
 }
 
 #[test]
@@ -184,7 +184,7 @@ fn redb_compaction_releases_budget_and_preserves_remaining_rows() {
         }
     }
     write.commit().unwrap();
-    database.compact().unwrap();
+    database.compact(redb::CompactionMode::Maximum).unwrap();
     assert!(budget.used().unwrap() < high_water);
     drop(database);
     let reopened = budget.open(&path, &Database::builder()).unwrap();

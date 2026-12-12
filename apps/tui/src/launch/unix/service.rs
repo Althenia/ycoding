@@ -12,12 +12,13 @@ use std::{
 use ycoding_client::{Endpoint, Error};
 
 const HELP: &str = "\
-Usage: ycoding service <start|stop|restart|status>
+Usage: ycoding service <start|stop|restart|status|compact>
 
   start    Start the local managed runtime and wait until it is ready
   stop     Gracefully stop the registered runtime and wait for store shutdown
   restart  Stop the registered runtime and start the installed runtime
   status   Show the state of the local managed runtime
+  compact  Compact the local store offline (stops and restarts the service if running)
 ";
 
 pub(crate) fn run(args: &[OsString]) -> ExitCode {
@@ -30,7 +31,7 @@ pub(crate) fn run(args: &[OsString]) -> ExitCode {
             print!("{HELP}");
             return ExitCode::SUCCESS;
         }
-        Some(action @ ("start" | "stop" | "restart" | "status")) => action,
+        Some(action @ ("start" | "stop" | "restart" | "status" | "compact")) => action,
         _ => {
             eprint!("{HELP}");
             return ExitCode::from(2);
@@ -143,6 +144,42 @@ async fn control(action: &str) -> io::Result<String> {
 
 async fn apply(managed: &Managed, action: &str) -> io::Result<String> {
     let state = discover(managed).await?;
+    if action == "compact" {
+        let was_running = match state {
+            State::Stopped(_) => false,
+            State::Running(owner) => {
+                owner
+                    .endpoint
+                    .stop_service(&owner.identity.epoch)
+                    .await
+                    .map_err(client_error)?;
+                wait_stopped(managed, &owner.identity, &owner.lease).await?;
+                true
+            }
+        };
+        let compact_result = run_compact(&managed.bundle).await;
+        if was_running {
+            let restart = managed.start(None).await;
+            return match (compact_result, restart) {
+                (Ok(summary), Ok(client)) => {
+                    let pid = client.pid();
+                    client.shutdown().await.map_err(client_error)?;
+                    Ok(format!("{summary}\nManaged runtime restarted (PID {pid})"))
+                }
+                (Ok(summary), Err(restart_error)) => Err(io::Error::other(format!(
+                    "{summary}, but failed to restart managed runtime: {restart_error}"
+                ))),
+                (Err(compact_error), Ok(client)) => {
+                    let _ = client.shutdown().await;
+                    Err(compact_error)
+                }
+                (Err(compact_error), Err(restart_error)) => Err(io::Error::other(format!(
+                    "{compact_error}; also failed to restart managed runtime: {restart_error}"
+                ))),
+            };
+        }
+        return compact_result;
+    }
     let (previous, verb) = match state {
         State::Stopped(_) if matches!(action, "status" | "stop") => {
             return Ok("Managed runtime already stopped".into());
@@ -183,6 +220,37 @@ async fn apply(managed: &Managed, action: &str) -> io::Result<String> {
     let pid = client.pid();
     client.shutdown().await.map_err(client_error)?;
     Ok(format!("Managed runtime {verb} (PID {pid})"))
+}
+
+async fn run_compact(bundle: &super::Bundle) -> io::Result<String> {
+    let mut command = compio::process::Command::new(&bundle.runtime);
+    command
+        .arg("compact")
+        .env("YCODING_VERSION", super::VERSION)
+        .env("YCODING_CHANNEL", super::CHANNEL)
+        .stdin(std::process::Stdio::null())
+        .unwrap()
+        .stdout(std::process::Stdio::piped())
+        .unwrap()
+        .stderr(std::process::Stdio::piped())
+        .unwrap();
+    let child = command.spawn()?;
+    let output = child.wait_with_output().await?;
+    if output.status.success() {
+        let message = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        if message.is_empty() {
+            Ok("Store compacted".into())
+        } else {
+            Ok(message)
+        }
+    } else {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        if stderr.is_empty() {
+            Err(io::Error::other("store compaction failed"))
+        } else {
+            Err(io::Error::other(stderr))
+        }
+    }
 }
 
 fn open_lease(path: &Path) -> io::Result<Option<File>> {

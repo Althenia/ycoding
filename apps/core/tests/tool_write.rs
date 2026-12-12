@@ -56,6 +56,7 @@ async fn creates_overwrites_preserves_bom_and_permission_denial_has_no_effect() 
             vec![(
                 "write".into(),
                 Arc::new(Write {
+                    lsp: None,
                     paths: Arc::new(filesystem::Paths {
                         directory: fs::canonicalize(&root).unwrap(),
                         data: root.join("data"),

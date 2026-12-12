@@ -156,6 +156,7 @@ const MAX_PROMPT_BYTES: usize = 16 * 1024;
 const MAX_STREAM_BYTES: u64 = 128 * 1024;
 const DEADLINE: Duration = Duration::from_secs(65);
 const CATALOG_DEADLINE: Duration = Duration::from_secs(10);
+const USAGE_DEADLINE: Duration = Duration::from_secs(10);
 const CATALOG_FRESHNESS: Duration = Duration::from_secs(60);
 const CATALOG_FAILURE_FRESHNESS: Duration = Duration::from_secs(5);
 
@@ -660,6 +661,15 @@ impl CatalogSource {
             .ok_or_else(|| current.failure.unwrap_or(Error::CatalogUnavailable))
     }
 
+    pub async fn usage(&self) -> Result<Vec<u8>, Error> {
+        let executable = self.executable().await.ok_or(Error::MissingExecutable)?;
+        let directory = self
+            .directory
+            .as_deref()
+            .ok_or(Error::InvalidCatalogLocation)?;
+        usage(&executable.path, directory).await
+    }
+
     pub(crate) async fn executable_path(&self) -> Result<PathBuf, Error> {
         self.executable()
             .await
@@ -790,14 +800,7 @@ pub async fn ambient_models(
         .env_clear()
         .envs(environment());
     let (success, stdout, stderr) = output(&mut command, CATALOG_DEADLINE).await?;
-    if [&stdout, &stderr].into_iter().any(|stream| {
-        std::str::from_utf8(stream).ok().is_some_and(|text| {
-            text.lines().any(|line| matches!(line.trim().strip_prefix("Error: ").unwrap_or(line.trim()),
-                "Please sign in to view available models. Launch the CLI without arguments to sign in."
-                | "You are not logged into Antigravity."
-            ))
-        })
-    }) {
+    if signed_out(&stdout, &stderr) {
         return Err(Error::AuthenticationRequired);
     }
     let progress_only = std::str::from_utf8(&stderr).ok().is_some_and(|text| {
@@ -808,6 +811,37 @@ pub async fn ambient_models(
         return Err(Error::CatalogUnavailable);
     }
     parse_catalog(&stdout)
+}
+
+fn signed_out(stdout: &[u8], stderr: &[u8]) -> bool {
+    [stdout, stderr].into_iter().any(|stream| {
+        std::str::from_utf8(stream).ok().is_some_and(|text| {
+            text.lines().any(|line| matches!(line.trim().strip_prefix("Error: ").unwrap_or(line.trim()),
+                "Please sign in to view available models. Launch the CLI without arguments to sign in."
+                | "You are not logged into Antigravity."
+            ))
+        })
+    })
+}
+
+pub async fn usage(executable: &Path, directory: &Path) -> Result<Vec<u8>, Error> {
+    if !executable.is_absolute() || !directory.is_absolute() {
+        return Err(Error::InvalidCatalogLocation);
+    }
+    let mut command = Command::new(executable);
+    command
+        .args(["usage", "--json"])
+        .current_dir(directory)
+        .env_clear()
+        .envs(environment());
+    let (success, stdout, stderr) = output(&mut command, USAGE_DEADLINE).await?;
+    if signed_out(&stdout, &stderr) {
+        return Err(Error::AuthenticationRequired);
+    }
+    if !success {
+        return Err(Error::ExecutionFailed);
+    }
+    Ok(stdout)
 }
 
 pub async fn ambient_connection(

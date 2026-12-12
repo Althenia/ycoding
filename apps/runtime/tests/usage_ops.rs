@@ -162,6 +162,7 @@ fn report_query(group: i32) -> v5::SessionUsageReportQuery {
         limit: None,
         sort: None,
         order: None,
+        scope: None,
     }
 }
 

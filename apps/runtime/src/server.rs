@@ -536,14 +536,22 @@ async fn health(State(shared): State<Arc<Shared>>, headers: HeaderMap) -> Respon
         &shared.environment.services.auth,
         &shared.moq,
         &headers,
-        StatusCode::OK,
+        serving(),
     )
+}
+
+fn serving() -> StatusCode {
+    if crate::liveness::stalled() {
+        StatusCode::SERVICE_UNAVAILABLE
+    } else {
+        StatusCode::OK
+    }
 }
 
 async fn managed_health(State(managed): State<Arc<Managed>>, headers: HeaderMap) -> Response {
     let status = match managed.stage.lock() {
         Ok(stage) => match &*stage {
-            Stage::Ready(_) => StatusCode::OK,
+            Stage::Ready(_) => serving(),
             Stage::Failed => StatusCode::INTERNAL_SERVER_ERROR,
             Stage::Starting(_) | Stage::Stopping => StatusCode::SERVICE_UNAVAILABLE,
         },
@@ -1241,5 +1249,102 @@ mod mcp_tests {
 
         managed.stopping().unwrap();
         server.shutdown().await.unwrap();
+    }
+
+    async fn get_health(address: SocketAddr, auth: &str) -> (u16, String, String) {
+        let mut stream = TcpStream::connect(address).await.unwrap();
+        let request = format!(
+            "GET /api/health HTTP/1.1\r\nHost: {address}\r\nAuthorization: {auth}\r\nConnection: close\r\n\r\n"
+        );
+        stream.write_all(request.into_bytes()).await.0.unwrap();
+        let mut raw = Vec::new();
+        let mut buf = Vec::with_capacity(4096);
+        loop {
+            buf.clear();
+            let compio::BufResult(res, returned) = stream.read(buf).await;
+            buf = returned;
+            let n = res.unwrap();
+            if n == 0 {
+                break;
+            }
+            raw.extend_from_slice(&buf[..n]);
+        }
+        let response = String::from_utf8(raw).unwrap();
+        let (head, body) = response.split_once("\r\n\r\n").unwrap();
+        let status = head
+            .lines()
+            .next()
+            .unwrap()
+            .split_whitespace()
+            .nth(1)
+            .unwrap()
+            .parse::<u16>()
+            .unwrap();
+        (status, head.to_ascii_lowercase(), body.to_owned())
+    }
+
+    #[compio::test]
+    async fn health_endpoints_return_503_when_liveness_reports_stalled() {
+        let auth = crate::LocalAuth::with_password("health-secret");
+        let identity = Identity {
+            version: "health-test".into(),
+            pid: std::process::id() as u64,
+            source_epoch: "health-epoch".into(),
+        };
+        let header = basic_header("ycoding", "health-secret");
+
+        let direct_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let direct = serve(
+            direct_listener,
+            Services {
+                identity: identity.clone(),
+                auth: auth.clone(),
+                cors: Vec::new(),
+                budgets: Default::default(),
+                core: None,
+            },
+        )
+        .await
+        .unwrap();
+
+        let managed_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (managed_server, managed) =
+            serve_managed(managed_listener, identity.clone(), auth.clone(), Vec::new())
+                .await
+                .unwrap();
+        managed
+            .ready(
+                Services {
+                    identity,
+                    auth,
+                    cors: Vec::new(),
+                    budgets: Default::default(),
+                    core: None,
+                },
+                || {},
+            )
+            .unwrap();
+
+        assert_eq!(get_health(direct.address(), &header).await.0, 200);
+        assert_eq!(get_health(managed_server.address(), &header).await.0, 200);
+
+        {
+            let _stalled = crate::liveness::force_stalled();
+            let (status, head, _) = get_health(direct.address(), &header).await;
+            assert_eq!(status, 503);
+            assert!(head.contains("retry-after: 1"));
+
+            let (managed_status, managed_head, _) =
+                get_health(managed_server.address(), &header).await;
+            assert_eq!(managed_status, 503);
+            assert!(managed_head.contains("retry-after: 1"));
+        }
+
+        assert_eq!(get_health(direct.address(), &header).await.0, 200);
+        assert_eq!(get_health(managed_server.address(), &header).await.0, 200);
+
+        managed.stopping().unwrap();
+        managed_server.shutdown().await.unwrap();
+        direct.shutdown().await.unwrap();
     }
 }

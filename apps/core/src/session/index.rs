@@ -1,5 +1,5 @@
 use super::{
-    completion::{ACTIVE_TASKS, goal_active},
+    completion::{ACTIVE_TASKS, COMPLETED, goal_active},
     cow_btree::{CowBTreeMap, CowBTreeSet},
     info, key,
     list::{Background, LikePattern, Order, Parent, Query, Scope},
@@ -446,6 +446,7 @@ pub struct SessionsPartition {
     pub by_id: CowBTreeMap<LosslessString, Arc<SessionEntry>>,
     pub root_by_id: CowBTreeMap<LosslessString, LosslessString>,
     pub children_by_parent: CowBTreeMap<LosslessString, CowBTreeSet<LosslessString>>,
+    pub roots: CowBTreeSet<LosslessString>,
 }
 
 impl SessionsPartition {
@@ -1201,6 +1202,7 @@ pub struct SessionIndexSnapshot {
     pub orders: Arc<OrdersPartition>,
     pub status: Arc<StatusPartition>,
     pub reviews: Arc<ReviewsPartition>,
+    pub completed: Arc<CowBTreeSet<LosslessString>>,
     pub revisions: Arc<ScopedRevisions>,
     pub activity: Arc<ActivityPartition>,
 }
@@ -1263,6 +1265,37 @@ impl SessionIndexSnapshot {
                     .collect()
             })
             .unwrap_or_default()
+    }
+
+    pub fn roots_after(
+        &self,
+        after: Option<&LosslessString>,
+    ) -> impl Iterator<Item = &Arc<SessionEntry>> + '_ {
+        self.sessions
+            .roots
+            .range::<LosslessString, _>((
+                after.map_or(Bound::Unbounded, Bound::Excluded),
+                Bound::Unbounded,
+            ))
+            .filter_map(|id| self.sessions.by_id.get(id))
+    }
+
+    pub fn completed_after(
+        &self,
+        after: Option<&LosslessString>,
+    ) -> impl Iterator<Item = &LosslessString> + '_ {
+        self.completed.range::<LosslessString, _>((
+            after.map_or(Bound::Unbounded, Bound::Excluded),
+            Bound::Unbounded,
+        ))
+    }
+
+    pub fn family_of(&self, root_id: &LosslessString) -> Vec<Arc<SessionEntry>> {
+        self.sessions
+            .family_members(root_id)
+            .into_iter()
+            .filter_map(|id| self.sessions.by_id.get(&id).cloned())
+            .collect()
     }
 
     pub fn open_review_roots(&self) -> &CowBTreeSet<LosslessString> {
@@ -1903,6 +1936,7 @@ impl SessionIndex {
         let mut status = StatusPartition::default();
         let mut reviews = ReviewsPartition::default();
         let mut revisions = ScopedRevisions::default();
+        let mut completed = CowBTreeSet::new();
 
         if self.support.session {
             visit::<SessionTable>(&db_snap, |row| {
@@ -1930,6 +1964,9 @@ impl SessionIndex {
                     revisions
                         .normalized_directory_active_revision
                         .insert(normalized.clone(), next_revision);
+                }
+                if entry.info.parent_id.is_none() {
+                    sessions.roots.insert(id.clone());
                 }
                 sessions.by_id.insert(id, entry);
                 Ok(())
@@ -1982,6 +2019,9 @@ impl SessionIndex {
                 if let Some(marker) = latest_execution_marker(&db_snap, sid)? {
                     status.execution_markers.insert(sid.clone(), marker);
                 }
+                if latest_event(&db_snap, sid, COMPLETED)?.is_some() {
+                    completed.insert(sid.clone());
+                }
             }
             reviews.rebuild_aggregates(&sessions);
             status.rebuild_all_failed_roots(&sessions);
@@ -2026,6 +2066,7 @@ impl SessionIndex {
             orders: Arc::new(orders),
             status: Arc::new(status),
             reviews: Arc::new(reviews),
+            completed: Arc::new(completed),
             revisions: Arc::new(revisions),
             activity: Arc::default(),
         };
@@ -2138,6 +2179,9 @@ impl SessionIndex {
                                     new_parent.as_lossless().clone(),
                                     sid.clone(),
                                 );
+                                sessions.roots.remove(&sid);
+                            } else {
+                                sessions.roots.insert(sid.clone());
                             }
                             root_seeds.push(sid.clone());
                             if let Some(root) = &old_root {
@@ -2190,6 +2234,7 @@ impl SessionIndex {
                         let old = if next.sessions.by_id.contains_key(&sid) {
                             let sessions = Arc::make_mut(&mut next.sessions);
                             let removed = sessions.by_id.remove(&sid);
+                            sessions.roots.remove(&sid);
                             if let Some(o) = &removed
                                 && let Some(parent) = &o.info.parent_id
                             {
@@ -2258,6 +2303,9 @@ impl SessionIndex {
                         }
                         if next.status.lost_shells_by_session.contains_key(&sid) {
                             lost_shell_sids_dirty.insert(sid.clone());
+                        }
+                        if next.completed.contains(&sid) {
+                            Arc::make_mut(&mut next.completed).remove(&sid);
                         }
 
                         let reviews_needs_cleanup =
@@ -2515,6 +2563,10 @@ impl SessionIndex {
                     root,
                     old_rev.as_deref(),
                 );
+            } else if event_type == COMPLETED {
+                if !next.completed.contains(&event.aggregate_id) {
+                    Arc::make_mut(&mut next.completed).insert(event.aggregate_id.clone());
+                }
             } else if event_type == EXECUTION_STARTED || event_type == EXECUTION_FAILED {
                 let existing_marker = next.status.execution_markers.get(&event.aggregate_id);
                 let prev_started = existing_marker.map_or(-1, |m| m.last_started_seq);
@@ -2616,6 +2668,7 @@ fn is_indexed_event(event: &Event) -> bool {
     review_fold::is_review_event(event_type)
         || event_type == EXECUTION_STARTED
         || event_type == EXECUTION_FAILED
+        || event_type == COMPLETED
 }
 
 fn is_restart_lost_event(event: &Event) -> bool {

@@ -275,7 +275,7 @@ mod tests {
     use super::super::{Event, EventTable, Message, MessageTable};
     use crate::resources::KvTable;
     use crate::{Catalog, Metadata, Options, Store, TableDeclaration, TableSpec};
-    use redb::TableDefinition;
+    use redb::{ReadableTable, TableDefinition};
     use std::ops::Bound;
     use ycoding_schema::{DomainEncode, parse_json};
 
@@ -358,13 +358,11 @@ mod tests {
                     .data,
                 expected
             );
-            let raw = snapshot
+            let raw_table = snapshot
                 .read
                 .open_table(TableDefinition::<&[u8], &[u8]>::new(EventTable::NAME))
-                .unwrap()
-                .get(pk.as_slice())
-                .unwrap()
                 .unwrap();
+            let raw = raw_table.get(pk.as_slice()).unwrap().unwrap();
             if catalog.require::<KvTable>().is_ok() {
                 assert!(raw.value().len() < EventTable::encode(&stored).unwrap().len());
             } else {

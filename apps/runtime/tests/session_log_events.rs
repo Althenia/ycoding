@@ -123,7 +123,7 @@ fn ts_encoder_cases_cover_every_public_durable_variant_and_preserve_envelopes() 
             .collect::<BTreeSet<_>>(),
         expected
     );
-    assert_eq!(expected.len(), 82);
+    assert_eq!(expected.len(), 83);
     assert!(!expected.contains(&"session.tool.progress".into()));
     assert!(log::excluded("session.tool.progress.1"));
     for (name, entry, expected, _) in cases {
@@ -181,6 +181,26 @@ fn coordination_permission_assessments_keep_every_optional_coordination_field_di
     let rationale = project("session.permission.assessed/coordination-rationale-only");
     assert_eq!(units(rationale.rationale.as_ref().unwrap()).len(), 500);
     assert!(rationale.actor.is_none() && rationale.group_id.is_none());
+}
+
+#[test]
+fn autonomy_updated_cases_carry_canonical_domain_states() {
+    let states = cases()
+        .into_iter()
+        .filter(|(_, entry, _, _)| {
+            entry.event.0.event_type.as_str() == Some("session.autonomy.updated")
+        })
+        .map(|(name, entry, _, _)| (name, entry.event.0.data.0.get(&"state".into()).cloned()))
+        .collect::<Vec<_>>();
+    assert_eq!(states.len(), 15);
+    for (name, state) in states {
+        let state = state.unwrap_or_else(|| panic!("{name}: state"));
+        assert_eq!(
+            ycoding_core::session::autonomy::State::read(Some(&state)).encode(),
+            state,
+            "{name}"
+        );
+    }
 }
 
 #[test]
@@ -767,14 +787,16 @@ async fn real_runner_flow_preserves_order_follow_watermark_cursor_and_full_value
             }
             tag >> 3
         }).collect::<Vec<_>>();
-        assert_eq!(kinds, [15, 22, 14, 23, 30, 16, 35, 36, 33, 34, 31, 78]);
+        // OpenAI Chat-compatible routes keep reasoning open until the stream settles so
+        // late reasoning details join the one replayable part; reasoning ends after text starts.
+        assert_eq!(kinds, [15, 22, 14, 23, 30, 16, 35, 33, 36, 34, 31, 78]);
         for sub in [&live, &follow] {
             assert_eq!(durable_records(&client, sub), sequence, "{sub}");
         }
-        for (index, record) in sequence.iter().enumerate() {
-            let durable = record.durable.as_ref().unwrap();
-            assert_eq!(durable.aggregate_id, id);
-            assert_eq!(durable.sequence, index as u64);
+        // Seq 11 is session.provider.request.recorded, internal history that session.log omits.
+        assert_eq!(sequence.iter().map(|record| record.durable.as_ref().unwrap().sequence).collect::<Vec<_>>(), [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 12]);
+        for record in &sequence {
+            assert_eq!(record.durable.as_ref().unwrap().aggregate_id, id);
             match v5::SessionLogItem::decode(record.event.payload.as_slice()).unwrap().kind.unwrap() {
                 v5::session_log_item::Kind::Value34(event) => assert_eq!(units(&event.data.text), "Answer"),
                 v5::session_log_item::Kind::Value36(event) => assert_eq!(units(&event.data.text), "Think"),
@@ -783,7 +805,7 @@ async fn real_runner_flow_preserves_order_follow_watermark_cursor_and_full_value
         }
         let terminal = records(&client, &replay);
         let Some(v5::session_log_item::Kind::Value52(watermark)) = v5::SessionLogItem::decode(terminal.last().unwrap().event.payload.as_slice()).unwrap().kind else { panic!("terminal watermark") };
-        assert_eq!(watermark.seq, Some(sequence.len() as u64));
+        assert_eq!(watermark.seq, Some(12));
         let resumed = subscribe(&mut client, id, true, Some(5), false).await;
         until(&mut client, |client| client.ended.contains(&resumed)).await;
         assert_eq!(durable_records(&client, &resumed), sequence[6..]);
@@ -1595,4 +1617,74 @@ async fn subagent_and_btw_session_logs_hydrate_to_synced_without_closing_the_con
     })
     .await
     .unwrap();
+}
+
+#[test]
+fn provider_executed_acp_tool_lifecycle_keeps_state_results_and_failures_on_the_wire() {
+    let session = "ses_acp_tools";
+    let cases = [
+        (
+            "session.tool.called",
+            r#"{"sessionID":"ses_acp_tools","assistantMessageID":"msg_acp","callID":"acp-read","input":{"path":"src/main.rs"},"executed":true,"state":{"title":"Read src/main.rs","kind":"read","locations":[{"path":"src/main.rs","line":1}]}}"#,
+        ),
+        (
+            "session.tool.success",
+            r#"{"sessionID":"ses_acp_tools","assistantMessageID":"msg_acp","callID":"acp-read","executed":true,"structured":{"lines":1,"sessions":["sub-ses-1"]},"content":[{"type":"text","text":"fn main() {}"}],"result":{"type":"text","value":"fn main() {}"}}"#,
+        ),
+        (
+            "session.tool.failed",
+            r#"{"sessionID":"ses_acp_tools","assistantMessageID":"msg_acp","callID":"acp-cmd","executed":true,"error":{"type":"tool.execution","message":"command exited with status 1"},"result":{"message":"command exited with status 1","exit":1}}"#,
+        ),
+    ];
+    for (index, (kind, data)) in cases.into_iter().enumerate() {
+        let entry = dots_entry(index + 1, session, kind, data);
+        let record = log::record(
+            &entry,
+            &session::Id::new(session).unwrap(),
+            &"source-acp".into(),
+        )
+        .unwrap_or_else(|error| panic!("{kind}: {error:?}"));
+        let decoded = decode_strict::<v5::SessionLogItem>(&record.item.encode_to_vec()).unwrap();
+        let data = entry.event.0.data.encode();
+        let field = |name: &'static str| message::J(&data).field(name).unwrap().0.clone();
+        match decoded.kind.unwrap() {
+            v5::session_log_item::Kind::Value39(item) => {
+                assert_eq!(kind, "session.tool.called");
+                assert!(item.data.executed);
+                let state = item.data.state.unwrap();
+                let JsonValue::Object(expected) = field("state") else {
+                    panic!("state object")
+                };
+                assert_eq!(
+                    state
+                        .entries
+                        .iter()
+                        .map(|entry| (units(&entry.key), entry.value.clone()))
+                        .collect::<Vec<_>>(),
+                    expected
+                        .iter()
+                        .map(|(key, value)| (key.to_utf8().unwrap(), convert::json_to_value(value)))
+                        .collect::<Vec<_>>()
+                );
+            }
+            v5::session_log_item::Kind::Value41(item) => {
+                assert_eq!(kind, "session.tool.success");
+                assert!(item.data.executed);
+                assert_eq!(item.data.content.items.len(), 1);
+                assert_eq!(
+                    item.data.result,
+                    Some(convert::json_to_value(&field("result")))
+                );
+            }
+            v5::session_log_item::Kind::Value42(item) => {
+                assert_eq!(kind, "session.tool.failed");
+                assert!(item.data.executed);
+                assert_eq!(
+                    item.data.result,
+                    Some(convert::json_to_value(&field("result")))
+                );
+            }
+            other => panic!("unexpected branch {other:?}"),
+        }
+    }
 }

@@ -5,7 +5,7 @@
 ## Owns
 
 - The `Tool` trait and `Registry` (`registry/`), tool-call materialization and output storage (`materialization/`), external tool invocations (`external.rs`).
-- Built-in tools and their definitions (`builtin/`): `shell`, `edit`, `patch`, `read`, `webfetch`, `websearch`, `memory`, `subagent*`, `project`, `goal`, `question`, `todowrite`, `task_complete`, `skill`, `worktree`, `browser`, `computer`, `interaction`.
+- Built-in tools and their definitions (`builtin/`): `shell`, `edit`, `patch`, `read`, `webfetch`, `websearch`, `memory`, `subagent*`, `project`, `goal`, `question`, `todowrite`, `task_complete`, `skill`, `worktree`, `lsp`, `browser`, `computer`, `interaction`.
 - Code Mode, an in-process interpreter exposing the Session's tools through `execute` (`code_mode/`), and the policy services (`policy/`, see its [guide](./policy/AGENTS.md)).
 
 It does not own shell, filesystem, PTY or browser effects (`../platform`), guardrail classification (`../process`) or Session execution (`../session`); the runner records `session.tool.success` or `session.tool.failed`.

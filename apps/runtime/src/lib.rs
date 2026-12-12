@@ -35,6 +35,7 @@ mod interaction;
 mod isolated_browser;
 mod keep_awake;
 pub mod launch;
+mod liveness;
 mod location_ops;
 mod locations;
 mod log;

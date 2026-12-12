@@ -2,7 +2,7 @@ mod contract;
 
 use super::*;
 use crate::{Error, metadata::commit_error};
-use redb::{Durability, ReadableDatabase, TableDefinition};
+use redb::{Durability, ReadableDatabase, ReadableTable, TableDefinition};
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
@@ -12,30 +12,30 @@ use std::sync::{
 struct RejectDuringSync(Backend, Arc<AtomicBool>);
 
 impl StorageBackend for RejectDuringSync {
-    fn len(&self) -> io::Result<u64> {
+    fn len(&self) -> Result<u64, BackendError> {
         self.0.len()
     }
 
-    fn read(&self, offset: u64, out: &mut [u8]) -> io::Result<()> {
+    fn read(&self, offset: u64, out: &mut [u8]) -> Result<(), BackendError> {
         self.0.read(offset, out)
     }
 
-    fn set_len(&self, len: u64) -> io::Result<()> {
+    fn set_len(&self, len: u64) -> Result<(), BackendError> {
         self.0.set_len(len)
     }
 
-    fn sync_data(&self) -> io::Result<()> {
+    fn sync_data(&self) -> Result<(), BackendError> {
         if self.1.swap(false, Ordering::AcqRel) {
             self.0.set_len(self.0.budget.limit + 1)?;
         }
         self.0.sync_data()
     }
 
-    fn write(&self, offset: u64, data: &[u8]) -> io::Result<()> {
+    fn write(&self, offset: u64, data: &[u8]) -> Result<(), BackendError> {
         self.0.write(offset, data)
     }
 
-    fn close(&self) -> io::Result<()> {
+    fn close(&self) -> Result<(), BackendError> {
         self.0.close()
     }
 

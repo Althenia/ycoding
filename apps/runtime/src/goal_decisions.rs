@@ -63,10 +63,11 @@ impl Synthesize for GoalAgent {
                 .upgrade()
                 .ok_or_else(|| "provider-failed".to_owned())?;
             let (session, _) = locations
-                .session(&owner)
+                .session_async(&owner)
+                .await
                 .map_err(|_| "provider-failed".to_owned())?;
             let services = locations
-                .location(
+                .location_async(
                     session.location.directory.as_lossless(),
                     session
                         .location
@@ -74,6 +75,7 @@ impl Synthesize for GoalAgent {
                         .as_ref()
                         .map(|workspace| workspace.as_lossless()),
                 )
+                .await
                 .map_err(|_| "provider-failed".to_owned())?;
             let composed = services
                 .production

@@ -28,7 +28,7 @@ test.each([
   ["replacement epoch", "replacement-epoch", false],
   ["same epoch after a finite session log ends", "backend-epoch", true],
 ] as const)(
-  "scoped invalidation with %s preserves the established epoch rules",
+  "scoped invalidation with %s keeps sibling streams and fences the changed Session's epoch",
   async (_name, epoch, finishedLog) => {
     const h = await harness()
     const agent = await h.attach("agent", "agent")
@@ -43,6 +43,7 @@ test.each([
       accepted: string,
       announce = true,
       kind: "event.subscribe" | "session.log" = "event.subscribe",
+      sourceEpoch = source,
     ) => {
       const target = scope(session)
       const operation = operations.find((item) => item.diagnosticName === kind)!
@@ -71,7 +72,7 @@ test.each([
         const body = {
           case: "control" as const,
           value: create(ControlSchema, {
-            kind: { case: "resyncRequired", value: { scope: target, sourceEpoch: source } },
+            kind: { case: "resyncRequired", value: { scope: target, sourceEpoch } },
           }),
         }
         agent.enqueue(body, frameReservation(body), h.now())
@@ -106,11 +107,46 @@ test.each([
         h.now(),
       )
       await h.send("agent")
-      expect(agent.acceptSubscription(input.requestID, accepted, target, h.now(), "send", source)).toEqual([])
+      expect(agent.acceptSubscription(input.requestID, accepted, target, h.now(), "send", sourceEpoch)).toEqual([])
       expect(h.receive(name).flatMap((entry) => entry.decisions)).toContainEqual(
         expect.objectContaining({ type: "settled", requestID: request, status: "success" }),
       )
-      expect(peer.acceptSubscription(request, accepted, target, h.now(), "receive", source)).toEqual([])
+      expect(peer.acceptSubscription(request, accepted, target, h.now(), "receive", sourceEpoch)).toEqual([])
+    }
+    const emit = async (streams: readonly (readonly [string, string, string])[]) => {
+      for (const [subscriptionID, session, sourceEpoch] of streams) {
+        const event = create(EventRecordSchema, {
+          eventId: `evt_${subscriptionID}`,
+          createdMs: 1n,
+          event: {
+            typeName: PublicEventSchema.typeName,
+            payload: encodeStrict(
+              PublicEventSchema,
+              create(PublicEventSchema, {
+                kind: {
+                  case: "catalogUpdated",
+                  value: { id: encodeLossless(`evt_${subscriptionID}`), created: 1, type: 1, data: {} },
+                },
+              }),
+            ),
+          },
+        })
+        agent.enqueueEvent(event, { subscriptionID, scope: scope(session), sourceEpoch }, h.now())
+      }
+      h.at(h.now() + defaultBudgets.interactiveCoalesceMs)
+      agent.advance(h.now())
+      await h.send("agent")
+      return Object.fromEntries(
+        (["first", "second"] as const).map((name) => [
+          name,
+          h
+            .receive(name)
+            .flatMap((entry) => entry.decisions)
+            .filter((entry) => entry.type === "events")
+            .map((entry) => entry.subscriptionID)
+            .sort(),
+        ]),
+      )
     }
     await subscribe(first, "first", "ses_affected", "affected")
     await subscribe(first, "first", "ses_other", "other")
@@ -150,8 +186,30 @@ test.each([
     agent.enqueue(body, frameReservation(body), h.now())
     await h.send("agent")
     if (epoch !== source) {
-      expect(h.close).toEqual([{ id: "first", code: 1012, reason: "EPOCH:source-epoch-changed" }])
-      expect(h.relay.connection("second")!.state).toBe("established")
+      expect(h.close).toEqual([])
+      expect(
+        h
+          .receive("first")
+          .flatMap((entry) => entry.decisions)
+          .filter((entry) => entry.type === "streamEnded" || entry.type === "resync"),
+      ).toEqual([{ type: "streamEnded", subscriptionID: "affected" }])
+      expect(h.receive("second")).toEqual([])
+      expect(await emit([["affected", "ses_affected", source], ["other", "ses_other", source]])).toEqual({
+        first: ["other"],
+        second: ["other"],
+      })
+      await subscribe(first, "first", "ses_affected", "replacement", true, "event.subscribe", epoch)
+      expect(
+        await emit([
+          ["affected", "ses_affected", source],
+          ["replacement", "ses_affected", epoch],
+          ["other", "ses_other", source],
+        ]),
+      ).toEqual({ first: ["other", "replacement"], second: ["other"] })
+      expect([first.connectionEpoch, second.connectionEpoch]).toEqual(epochs)
+      expect(h.close).toEqual([])
+      h.relay.closeDevice()
+      expect(h.relay.reservation.used).toBe(0)
       return
     }
     expect(h.close).toEqual([])
@@ -171,46 +229,10 @@ test.each([
     expect(h.receive("second")).toEqual([])
     first.beginHydration("affected")
     expect(first.completeHydration("affected", source, h.now())).toEqual([])
-    for (const [subscriptionID, session] of [
-      ["affected", "ses_affected"],
-      ["other", "ses_other"],
-    ] as const) {
-      const event = create(EventRecordSchema, {
-        eventId: `evt_${subscriptionID}`,
-        createdMs: 1n,
-        event: {
-          typeName: PublicEventSchema.typeName,
-          payload: encodeStrict(
-            PublicEventSchema,
-            create(PublicEventSchema, {
-              kind: {
-                case: "catalogUpdated",
-                value: { id: encodeLossless(`evt_${subscriptionID}`), created: 1, type: 1, data: {} },
-              },
-            }),
-          ),
-        },
-      })
-      agent.enqueueEvent(event, { subscriptionID, scope: scope(session), sourceEpoch: source }, h.now())
-    }
-    h.at(h.now() + defaultBudgets.interactiveCoalesceMs)
-    agent.advance(h.now())
-    await h.send("agent")
-    expect(
-      h
-        .receive("first")
-        .flatMap((entry) => entry.decisions)
-        .filter((entry) => entry.type === "events")
-        .map((entry) => entry.subscriptionID)
-        .sort(),
-    ).toEqual(["affected", "other"])
-    expect(
-      h
-        .receive("second")
-        .flatMap((entry) => entry.decisions)
-        .filter((entry) => entry.type === "events")
-        .map((entry) => entry.subscriptionID),
-    ).toEqual(["other"])
+    expect(await emit([["affected", "ses_affected", source], ["other", "ses_other", source]])).toEqual({
+      first: ["affected", "other"],
+      second: ["other"],
+    })
     expect([first.connectionEpoch, second.connectionEpoch]).toEqual(epochs)
     expect(h.close).toEqual([])
     expect(h.relay.agentConnected()).toBe(true)
@@ -398,6 +420,123 @@ test("resync fanout credit chain preserves connections after every recipient con
   expect(healthy.state).toBe("established")
   expect([agent.connectionEpoch, healthy.connectionEpoch]).toEqual(epochs.slice(0, 2))
   expect(h.close.filter((item) => item.id === "healthy" || item.id === "agent")).toEqual([])
+  h.relay.closeDevice()
+  expect(h.relay.reservation.used).toBe(0)
+})
+
+test("a subscription in flight across a source epoch change binds to the replacement epoch", async () => {
+  const h = await harness()
+  const agent = await h.attach("agent", "agent")
+  const client = await h.attach("client")
+  const target = create(ScopeSchema, { target: { case: "session", value: "ses_moving" } })
+  const operation = operations.find((item) => item.diagnosticName === "event.subscribe")!
+  const announce = async (sourceEpoch: string) => {
+    const body = {
+      case: "control" as const,
+      value: create(ControlSchema, { kind: { case: "resyncRequired", value: { scope: target, sourceEpoch } } }),
+    }
+    agent.enqueue(body, frameReservation(body), h.now())
+    await h.send("agent")
+  }
+  const subscribe = async () => {
+    const request = client.request(
+      operation.operationId,
+      target,
+      encodeStrict(event_subscribe_RequestSchema, create(event_subscribe_RequestSchema, { scope: target })),
+      512,
+      h.now(),
+    ).requestID!
+    await h.send("client")
+    const input = h
+      .receive("agent")
+      .flatMap((entry) => entry.decisions)
+      .find((entry) => entry.type === "dispatch")!
+    if (input.type !== "dispatch") throw new Error("Missing subscription request")
+    return { request, input }
+  }
+  const answer = async (input: { requestID: string }, accepted: string, sourceEpoch: string) => {
+    agent.enqueue(
+      {
+        case: "result",
+        value: create(ResultSchema, {
+          requestId: input.requestID,
+          operationId: operation.operationId,
+          settlement: operation.settlement,
+          outcome: {
+            case: "success",
+            value: {
+              typeName: operation.resultType,
+              payload: encodeStrict(
+                event_subscribe_ResultSchema,
+                create(event_subscribe_ResultSchema, { subscriptionId: encodeLossless(accepted) }),
+              ),
+            },
+          },
+        }),
+      },
+      512,
+      h.now(),
+    )
+    await h.send("agent")
+    expect(agent.acceptSubscription(input.requestID, accepted, target, h.now(), "send", sourceEpoch)).toEqual([])
+  }
+  const first = await subscribe()
+  await announce("old-epoch")
+  await answer(first.input, "old", "old-epoch")
+  expect(h.receive("client").flatMap((entry) => entry.decisions)).toContainEqual(
+    expect.objectContaining({ type: "settled", requestID: first.request, status: "success" }),
+  )
+  expect(client.acceptSubscription(first.request, "old", target, h.now(), "receive", "old-epoch")).toEqual([])
+  const pending = await subscribe()
+  await announce("new-epoch")
+  expect(
+    h
+      .receive("client")
+      .flatMap((entry) => entry.decisions)
+      .filter((entry) => entry.type === "streamEnded" || entry.type === "settled")
+      .map((entry) => entry.type),
+  ).toEqual(["streamEnded"])
+  await answer(pending.input, "new", "new-epoch")
+  expect(h.receive("client").flatMap((entry) => entry.decisions)).toContainEqual(
+    expect.objectContaining({ type: "settled", requestID: pending.request, status: "success" }),
+  )
+  expect(client.acceptSubscription(pending.request, "new", target, h.now(), "receive", "new-epoch")).toEqual([])
+  for (const [subscriptionID, sourceEpoch] of [
+    ["old", "new-epoch"],
+    ["new", "new-epoch"],
+  ] as const)
+    agent.enqueueEvent(
+      create(EventRecordSchema, {
+        eventId: `evt_${subscriptionID}`,
+        createdMs: 1n,
+        event: {
+          typeName: PublicEventSchema.typeName,
+          payload: encodeStrict(
+            PublicEventSchema,
+            create(PublicEventSchema, {
+              kind: {
+                case: "catalogUpdated",
+                value: { id: encodeLossless(`evt_${subscriptionID}`), created: 1, type: 1, data: {} },
+              },
+            }),
+          ),
+        },
+      }),
+      { subscriptionID, scope: target, sourceEpoch },
+      h.now(),
+    )
+  h.at(h.now() + defaultBudgets.interactiveCoalesceMs)
+  agent.advance(h.now())
+  await h.send("agent")
+  const got = h.receive("client")
+  expect(
+    got
+      .flatMap((entry) => entry.decisions)
+      .filter((entry) => entry.type === "events")
+      .map((entry) => entry.subscriptionID),
+  ).toEqual(["new"])
+  expect(h.close).toEqual([])
+  expect(client.state).toBe("established")
   h.relay.closeDevice()
   expect(h.relay.reservation.used).toBe(0)
 })

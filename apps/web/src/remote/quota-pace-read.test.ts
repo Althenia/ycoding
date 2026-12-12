@@ -2,7 +2,7 @@ import { expect, test } from "bun:test"
 import { readUsageForecast } from "./usage-read"
 import { visibleProviders, type UsageProvider } from "./ui/usage-model"
 
-test("quota visibility uses typed status and retains supported errors even without a message", () => {
+test("quota visibility uses typed status, retains supported errors even without a message, and omits snapshots without a quota window", () => {
   const provider: UsageProvider = { providerID: "example", label: "Example", status: "available", source: "provider_api", stability: "stable", updatedAt: 1, windows: [] }
   const values: readonly UsageProvider[] = [
     { ...provider, status: "unsupported", message: "No supported credential is configured" },
@@ -14,7 +14,7 @@ test("quota visibility uses typed status and retains supported errors even witho
     provider,
     { ...provider, status: "stale" },
   ]
-  expect(visibleProviders(values)).toEqual(values.slice(2))
+  expect(visibleProviders(values)).toEqual([...values.slice(3, 6), ...values.slice(7)])
 })
 
 const quota = { providerID: "anthropic", windowID: "five-hour", unit: "percent", source: "response_headers", stability: "observed", updatedAt: 1_800_000_000_000, state: "insufficient", evidence: "insufficient" }

@@ -2092,7 +2092,7 @@ async fn a_grant_survives_restart_and_is_consumed_once() {
 async fn review_mutations_stay_within_the_transaction_budget_over_long_family_history() {
     let f = fixture();
     let total = 34_000usize;
-    for chunk in (0..total).collect::<Vec<_>>().chunks(4_000) {
+    for chunk in (0..total).collect::<Vec<_>>().chunks(2_000) {
         let chunk = chunk.to_vec();
         f.store
             .submit(move |tx| {

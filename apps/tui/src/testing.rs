@@ -275,6 +275,27 @@ impl Peer {
     /// Answers the next request with `data` as its successful result and
     /// returns the request's operation name and body.
     pub(crate) async fn answer(&mut self, data: serde_json::Value) -> (String, serde_json::Value) {
+        self.settle(Some(Ok(data))).await
+    }
+
+    /// Answers the next request with a typed `type_name` error carrying `data`.
+    pub(crate) async fn reject(
+        &mut self,
+        type_name: &str,
+        data: serde_json::Value,
+    ) -> (String, serde_json::Value) {
+        self.settle(Some(Err((type_name, data)))).await
+    }
+
+    /// Accepts the next request without ever settling it.
+    pub(crate) async fn ignore(&mut self) -> (String, serde_json::Value) {
+        self.settle(None).await
+    }
+
+    async fn settle(
+        &mut self,
+        reply: Option<Result<serde_json::Value, (&str, serde_json::Value)>>,
+    ) -> (String, serde_json::Value) {
         use prost::Message as _;
         use ycoding_moq::Incoming;
         use ycoding_protocol::{
@@ -306,19 +327,31 @@ impl Peer {
                     domain_json::decode(&operation.request_type, &request.payload).unwrap(),
                 )
                 .unwrap();
+                let Some(reply) = reply else {
+                    self.flush();
+                    return (operation.diagnostic_name.clone(), body);
+                };
+                let typed = |type_name: &str, data| v5::TypedPayload {
+                    type_name: type_name.to_owned(),
+                    payload: domain_json::encode(
+                        type_name,
+                        &crate::wire::encode(data),
+                        limits::INLINE_BODY_BYTES as usize,
+                    )
+                    .unwrap(),
+                };
                 let result = v5::frame::Body::Result(v5::Result {
                     request_id: request.request_id,
                     operation_id: request.operation_id,
                     settlement: operation.settlement,
-                    outcome: Some(v5::result::Outcome::Success(v5::TypedPayload {
-                        type_name: operation.result_type.clone(),
-                        payload: domain_json::encode(
-                            &operation.result_type,
-                            &crate::wire::encode(data),
-                            limits::INLINE_BODY_BYTES as usize,
-                        )
-                        .unwrap(),
-                    })),
+                    outcome: Some(match reply {
+                        Ok(data) => {
+                            v5::result::Outcome::Success(typed(&operation.result_type, data))
+                        }
+                        Err((type_name, data)) => {
+                            v5::result::Outcome::Error(typed(type_name, data))
+                        }
+                    }),
                 });
                 let reserved = v5::Frame {
                     revision: limits::REVISION as u32,

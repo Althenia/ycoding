@@ -821,7 +821,7 @@ async fn connect(
                     .map_err(protocol_error)?;
             }
         }
-        driver.feed_notifications(core)?;
+        driver.feed_notifications(core).await?;
         tasks.pacing.drain(&environment);
         if driver.established {
             if Instant::now() >= next_quota_refresh {

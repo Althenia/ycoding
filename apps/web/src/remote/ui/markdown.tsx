@@ -1,41 +1,211 @@
 import { For, Show, createContext, createMemo, createSignal, onCleanup, useContext, type JSX } from "solid-js"
-import { marked, type Token } from "marked"
+import { marked, type Token, type Tokens } from "marked"
 import { Icon } from "../../ui/icon"
 import { copyText } from "./clipboard"
+import { copySources } from "./transcript-copy"
 import { codeLanguage, codeLanguageLabel, highlightCode } from "./code-highlight"
+import {
+  detectTranscriptLinks,
+  parseFileReference,
+  resolveFileReference,
+  safeHref,
+  type FileReference,
+  type ResolvedFileReference,
+} from "./transcript-links"
+
+export { safeHref } from "./transcript-links"
 
 export const MarkdownClipboard = createContext<(text: string) => Promise<void>>()
 
-export function safeHref(href: string): string | undefined {
-  try {
-    const url = new URL(href)
-    return url.protocol === "http:" || url.protocol === "https:" || url.protocol === "mailto:" ? url.href : undefined
-  } catch {
-    return undefined
-  }
+export type TranscriptLinkContextValue = {
+  readonly baseDirectory?: () => string | undefined
+  readonly onOpenFile?: (reference: ResolvedFileReference) => void
 }
 
-function Inline(props: { readonly tokens: readonly Token[] }): JSX.Element {
+export const MarkdownLinkContext = createContext<TranscriptLinkContextValue>()
+
+async function writeClipboard(text: string, nativeCopy?: (value: string) => Promise<void>): Promise<boolean> {
+  if (nativeCopy) return nativeCopy(text).then(() => true, () => false)
+  return copyText(text)
+}
+
+function escapeMarkdownCell(text: string): string {
+  return text.trim().replace(/\r?\n/g, "<br>").replace(/\|/g, "\\|")
+}
+
+export function tableToMarkdown(table: {
+  readonly header: readonly { readonly text: string }[]
+  readonly align: readonly ("left" | "center" | "right" | null)[]
+  readonly rows: readonly (readonly { readonly text: string }[])[]
+}): string {
+  const headerCells = table.header.map((cell) => escapeMarkdownCell(cell.text))
+  const alignments = table.header.map((_, index) => {
+    const align = table.align[index]
+    if (align === "left") return ":---"
+    if (align === "center") return ":---:"
+    if (align === "right") return "---:"
+    return "---"
+  })
+  const lines = [
+    `| ${headerCells.join(" | ")} |`,
+    `| ${alignments.join(" | ")} |`,
+    ...table.rows.map((row) => `| ${table.header.map((_, index) => escapeMarkdownCell(row[index]?.text ?? "")).join(" | ")} |`),
+  ]
+  return lines.join("\n")
+}
+
+function FileReferenceLink(props: { readonly reference: FileReference; readonly children: JSX.Element }): JSX.Element {
+  const linkContext = useContext(MarkdownLinkContext)
+  const resolved = createMemo(() => resolveFileReference(props.reference, linkContext?.baseDirectory?.()))
+  return (
+    <Show when={linkContext?.onOpenFile} fallback={<>{props.children}</>}>
+      {(open) => (
+        <button
+          type="button"
+          class="transcript-link transcript-link--file"
+          data-file-ref={resolved().display}
+          title={resolved().display}
+          onClick={(event) => { event.stopPropagation(); open()(resolved()) }}
+        >
+          {props.children}
+        </button>
+      )}
+    </Show>
+  )
+}
+
+export function LinkifiedText(props: { readonly text: string }): JSX.Element {
+  const segments = createMemo(() => detectTranscriptLinks(props.text))
+  return (
+    <For each={segments()}>
+      {(segment) => segment.kind === "url" ? (
+        <a href={segment.href} target="_blank" rel="noopener noreferrer" onClick={(event) => event.stopPropagation()}>{segment.text}</a>
+      ) : segment.kind === "file" ? (
+        <FileReferenceLink reference={segment.reference}>{segment.text}</FileReferenceLink>
+      ) : (
+        <>{segment.text}</>
+      )}
+    </For>
+  )
+}
+
+function Inline(props: { readonly tokens: readonly Token[]; readonly plain?: boolean }): JSX.Element {
   return <For each={props.tokens.map(tokenKey)}>{(key) => {
     const current = () => props.tokens[Number(key.slice(0, key.indexOf(":")))]!
     const token = current()
     const text = () => { const value = current(); return "text" in value && typeof value.text === "string" ? value.text : value.raw }
     const tokens = () => { const value = current(); return "tokens" in value ? value.tokens ?? [] : [] }
-    if (token.type === "text" || token.type === "escape") return <>{text()}</>
-    if (token.type === "codespan") return <code>{text()}</code>
-    if (token.type === "strong") return <strong><Inline tokens={tokens()} /></strong>
-    if (token.type === "em") return <em><Inline tokens={tokens()} /></em>
-    if (token.type === "del") return <del><Inline tokens={tokens()} /></del>
+    if (token.type === "text" || token.type === "escape") return props.plain ? <>{text()}</> : <LinkifiedText text={text()} />
+    if (token.type === "codespan") return <code>{props.plain ? text() : <LinkifiedText text={text()} />}</code>
+    if (token.type === "strong") return <strong><Inline tokens={tokens()} plain={props.plain} /></strong>
+    if (token.type === "em") return <em><Inline tokens={tokens()} plain={props.plain} /></em>
+    if (token.type === "del") return <del><Inline tokens={tokens()} plain={props.plain} /></del>
     if (token.type === "br") return <br />
     if (token.type === "link" || token.type === "image") {
       const href = () => { const value = current(); return (value.type === "link" || value.type === "image") ? safeHref(value.href) : undefined }
-      return <Show when={href()} fallback={<span>{token.type === "image" ? text() : current().raw}</span>}>
-        <a href={href()} target="_blank" rel="noopener noreferrer">{token.type === "image" ? text() : <Inline tokens={tokens()} />}</a>
-      </Show>
+      const fileRef = () => { const value = current(); return value.type === "link" ? parseFileReference(value.href) : undefined }
+      return (
+        <Show
+          when={href()}
+          fallback={
+            <Show when={fileRef()} fallback={<span>{token.type === "image" ? text() : current().raw}</span>}>
+              {(ref) => <FileReferenceLink reference={ref()}><Inline tokens={tokens()} plain /></FileReferenceLink>}
+            </Show>
+          }
+        >
+          <a href={href()} target="_blank" rel="noopener noreferrer" onClick={(event) => event.stopPropagation()}>
+            {token.type === "image" ? text() : <Inline tokens={tokens()} plain />}
+          </a>
+        </Show>
+      )
     }
     if (token.type === "html") return <>{current().raw}</>
-    return <>{text()}</>
+    return props.plain ? <>{text()}</> : <LinkifiedText text={text()} />
   }}</For>
+}
+
+function MarkdownTable(props: { readonly table: () => Tokens.Table | undefined }): JSX.Element {
+  const nativeCopy = useContext(MarkdownClipboard)
+  const [result, setResult] = createSignal<{ readonly markdown: string; readonly label: string }>()
+  const [copying, setCopying] = createSignal(false)
+  let reset: ReturnType<typeof setTimeout> | undefined
+  onCleanup(() => clearTimeout(reset))
+
+  const markdown = createMemo(() => {
+    const value = props.table()
+    return value ? tableToMarkdown(value) : ""
+  })
+
+  const label = () => {
+    const value = result()
+    return copying() ? "Copying…" : value?.markdown === markdown() ? value.label : "Copy table"
+  }
+
+  const copyTable = async () => {
+    if (copying()) return
+    const text = markdown()
+    setCopying(true)
+    clearTimeout(reset)
+    const ok = await writeClipboard(text, nativeCopy)
+    setResult({ markdown: text, label: ok ? "Copied" : "Copy failed" })
+    setCopying(false)
+    if (ok) reset = setTimeout(() => setResult(undefined), 1600)
+  }
+
+  return (
+    <div class="transcript-md__table" ref={(element) => copySources.set(element, markdown)}>
+      <div class="transcript-md__table-head" data-copy-skip>
+        <button
+          type="button"
+          class="transcript-md__code-button"
+          data-action="copy-table"
+          aria-live="polite"
+          aria-busy={copying()}
+          aria-label={label()}
+          onClick={(event) => { event.stopPropagation(); void copyTable() }}
+        >
+          <Icon name={label() === "Copied" ? "check" : label() === "Copy failed" ? "alert" : "copy"} size={16} />
+          <span>{label()}</span>
+        </button>
+      </div>
+      <div class="transcript-md__table-scroll" tabindex="0">
+        <table>
+          <thead>
+            <tr>
+              <For each={props.table()?.header.map((_: unknown, index: number) => index)}>
+                {(index) => {
+                  const align = () => props.table()?.align[index] ?? undefined
+                  return (
+                    <th data-align={align()} style={align() ? { "text-align": align() } : undefined}>
+                      <Inline tokens={props.table()!.header[index]!.tokens} />
+                    </th>
+                  )
+                }}
+              </For>
+            </tr>
+          </thead>
+          <tbody>
+            <For each={props.table()?.rows.map((_: unknown, index: number) => index)}>
+              {(row) => (
+                <tr>
+                  <For each={props.table()!.rows[row]!.map((_: unknown, index: number) => index)}>
+                    {(cell) => {
+                      const align = () => props.table()?.align[cell] ?? undefined
+                      return (
+                        <td data-align={align()} style={align() ? { "text-align": align() } : undefined}>
+                          <Inline tokens={props.table()!.rows[row]![cell]!.tokens} />
+                        </td>
+                      )
+                    }}
+                  </For>
+                </tr>
+              )}
+            </For>
+          </tbody>
+        </table>
+      </div>
+    </div>
+  )
 }
 
 function Blocks(props: { readonly tokens: readonly Token[] }): JSX.Element {
@@ -63,8 +233,8 @@ function Blocks(props: { readonly tokens: readonly Token[] }): JSX.Element {
       return token.ordered ? <ol start={list()?.start || 1}>{items}</ol> : <ul>{items}</ul>
     }
     if (token.type === "table") {
-      const table = () => { const value = current(); return value.type === "table" ? value : undefined }
-      return <div class="transcript-md__table" tabindex="0"><table><thead><tr><For each={table()?.header.map((_: unknown, index: number) => index)}>{(index) => <th><Inline tokens={table()!.header[index]!.tokens} /></th>}</For></tr></thead><tbody><For each={table()?.rows.map((_: unknown, index: number) => index)}>{(row) => <tr><For each={table()!.rows[row]!.map((_: unknown, index: number) => index)}>{(cell) => <td><Inline tokens={table()!.rows[row]![cell]!.tokens} /></td>}</For></tr>}</For></tbody></table></div>
+      const table = () => { const value = current(); return value.type === "table" ? value as Tokens.Table : undefined }
+      return <MarkdownTable table={table} />
     }
     if (token.type === "code") {
       const language = () => { const value = current(); return value.type === "code" ? value.lang : undefined }
@@ -76,6 +246,11 @@ function Blocks(props: { readonly tokens: readonly Token[] }): JSX.Element {
 
 function tokenKey(token: Token, index: number): string {
   return `${index}:${token.type}${token.type === "list" && token.ordered ? ":ordered" : ""}`
+}
+
+export function fencedMarkdown(text: string, language?: string): string {
+  const fence = "`".repeat(Math.max(3, ...Array.from(text.matchAll(/`+/g), (run) => run[0].length + 1)))
+  return `${fence}${language ?? ""}\n${text}\n${fence}`
 }
 
 function FencedCode(props: { readonly text: string; readonly language?: string }) {
@@ -95,23 +270,17 @@ function FencedCode(props: { readonly text: string; readonly language?: string }
     const text = props.text
     setCopying(true)
     clearTimeout(reset)
-    try {
-      if (nativeCopy) await nativeCopy(text)
-      else if (!await copyText(text)) throw new Error("Clipboard unavailable")
-      setResult({ text, label: "Copied" })
-      reset = setTimeout(() => setResult(undefined), 1600)
-    } catch {
-      setResult({ text, label: "Copy failed" })
-    } finally {
-      setCopying(false)
-    }
+    const ok = await writeClipboard(text, nativeCopy)
+    setResult({ text, label: ok ? "Copied" : "Copy failed" })
+    setCopying(false)
+    if (ok) reset = setTimeout(() => setResult(undefined), 1600)
   }
-  return <div class="transcript-md__code" data-language={codeLanguage(props.language) ?? "code"}>
-    <div class="transcript-md__code-head">
+  return <div class="transcript-md__code" data-language={codeLanguage(props.language) ?? "code"} ref={(element) => copySources.set(element, () => fencedMarkdown(props.text, props.language))}>
+    <div class="transcript-md__code-head" data-copy-skip>
       <span class="transcript-md__code-lang"><Icon name="code" size={16} /><span>{codeLanguageLabel(props.language)}</span></span>
       <span class="transcript-md__code-actions">
-        <button type="button" class="transcript-md__code-button" data-action="wrap" aria-pressed={wrapped()} onClick={() => setWrapped(!wrapped())}><Icon name="wrap" size={16} /><span>Wrap lines</span></button>
-        <button type="button" class="transcript-md__code-button" data-action="copy" aria-live="polite" aria-busy={copying()} aria-label={label()} onClick={() => void copy()}><Icon name={label() === "Copied" ? "check" : "copy"} size={16} /><span>{label()}</span></button>
+        <button type="button" class="transcript-md__code-button" data-action="wrap" aria-pressed={wrapped()} onClick={(event) => { event.stopPropagation(); setWrapped(!wrapped()) }}><Icon name="wrap" size={16} /><span>Wrap lines</span></button>
+        <button type="button" class="transcript-md__code-button" data-action="copy" aria-live="polite" aria-busy={copying()} aria-label={label()} onClick={(event) => { event.stopPropagation(); void copy() }}><Icon name={label() === "Copied" ? "check" : label() === "Copy failed" ? "alert" : "copy"} size={16} /><span>{label()}</span></button>
       </span>
     </div>
     <pre tabindex="0" data-wrap={wrapped() ? "true" : undefined}><code><For each={tokens()}>{(token) => token.kind ? <span class={`code-token code-token--${token.kind}`}>{token.text}</span> : <>{token.text}</>}</For></code></pre>

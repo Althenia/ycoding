@@ -669,6 +669,16 @@ pub fn generation_speed(
     })
 }
 
+pub fn usage_scope(scope: &provider_request::Scope) -> Option<i32> {
+    match scope.0.as_str() {
+        Some("session") => Some(1),
+        Some("family") => Some(2),
+        Some("backend") => Some(3),
+        Some("subtree") => Some(4),
+        _ => None,
+    }
+}
+
 pub fn provider_summary(
     summary: &provider_request::Summary,
 ) -> Result<v5::ProviderRequestSummary, DecodeError> {
@@ -721,12 +731,7 @@ pub fn provider_summary(
         scope: summary
             .scope
             .as_ref()
-            .map(|value| match value.0.as_str() {
-                Some("session") => Ok(1),
-                Some("family") => Ok(2),
-                Some("backend") => Ok(3),
-                _ => Err(invalid()),
-            })
+            .map(|value| usage_scope(value).ok_or_else(invalid))
             .transpose()?,
         logical: count(summary.logical),
         physical: count(summary.physical),
@@ -1030,6 +1035,7 @@ mod tests {
         assert_eq!(wire(r#""scope":"session","#), Some(1));
         assert_eq!(wire(r#""scope":"family","#), Some(2));
         assert_eq!(wire(r#""scope":"backend","#), Some(3));
+        assert_eq!(wire(r#""scope":"subtree","#), Some(4));
         assert_eq!(wire(""), None);
     }
 }

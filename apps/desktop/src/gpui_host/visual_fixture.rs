@@ -243,6 +243,11 @@ fn tool(id: &str, name: &str, input: &str) -> ui::MessagePart {
         status: "completed".into(),
         input: input.into(),
         content: Vec::new(),
+        executed: None,
+        time: ui::ToolTime::default(),
+        structured: None,
+        result: None,
+        error: None,
     }
 }
 

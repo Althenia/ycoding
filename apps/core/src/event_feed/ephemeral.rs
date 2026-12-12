@@ -1,9 +1,9 @@
 use ycoding_schema::{
     DomainDecode, DomainEncode, JsonPath, JsonValue, LosslessString, ObjectDecoder, ObjectEncoder,
     agent, catalog, command, config, filesystem, form, guardrail, installation_event, integration,
-    mcp_event, models_dev, permission, plugin, project_directories, provider_usage, pty, question,
-    session, session_cache_diagnostics, session_message, session_status_event, session_todo, shell,
-    tui_event, vcs_event,
+    lsp_event, mcp_event, models_dev, permission, plugin, project_directories, provider_usage, pty,
+    question, session, session_cache_diagnostics, session_message, session_status_event,
+    session_todo, shell, tui_event, vcs_event,
 };
 
 macro_rules! data {
@@ -114,6 +114,7 @@ events! {
     ProjectDirectoriesUpdated(project_directories::UpdatedData) => "project.directories.updated",
     CommandUpdated(command::Empty) => "command.updated",
     ConfigUpdated(config::Empty) => "config.updated",
+    LspUpdated(lsp_event::UpdatedData) => "lsp.updated",
     CoordinationUpdated(ycoding_schema::coordination::UpdatedData) => "coordination.updated",
     CoordinationRequestEscalated(ycoding_schema::coordination::RequestEscalatedData) => "coordination.request.escalated",
     SkillUpdated(models_dev::Empty) => "skill.updated",

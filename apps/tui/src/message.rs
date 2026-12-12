@@ -52,6 +52,19 @@ type LinkedGlyph = (Glyph, Option<Arc<str>>);
 pub(crate) struct MarkdownRow {
     pub glyphs: Vec<Glyph>,
     pub links: Vec<terminal::LinkSpan>,
+    pub copy: terminal::CopyMeta,
+    pub decoration: bool,
+}
+
+impl MarkdownRow {
+    fn plain(glyphs: Vec<Glyph>) -> Self {
+        Self {
+            glyphs,
+            links: Vec::new(),
+            copy: terminal::CopyMeta::Normal,
+            decoration: false,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -308,8 +321,9 @@ fn text_linked(text: &str, fg: Color, bold: bool) -> Vec<LinkedGlyph> {
 
 fn wrap_linked(glyphs: &[LinkedGlyph], width: usize) -> Vec<MarkdownRow> {
     let width = width.max(1);
-    let mut lines: Vec<Vec<LinkedGlyph>> = Vec::new();
+    let mut lines: Vec<(Vec<LinkedGlyph>, terminal::CopyMeta)> = Vec::new();
     let mut current: Vec<LinkedGlyph> = Vec::new();
+    let mut meta = terminal::CopyMeta::Normal;
     let mut words: Vec<(usize, Vec<LinkedGlyph>)> = Vec::new();
     let mut gap = 0;
     let mut word = Vec::new();
@@ -337,7 +351,11 @@ fn wrap_linked(glyphs: &[LinkedGlyph], width: usize) -> Vec<MarkdownRow> {
             continue;
         }
         if !current.is_empty() {
-            lines.push(std::mem::take(&mut current));
+            let next = terminal::CopyMeta::SoftWrap { space: gap > 0 };
+            lines.push((
+                std::mem::take(&mut current),
+                std::mem::replace(&mut meta, next),
+            ));
         } else if lines.is_empty() && gap + size <= width {
             current.extend(std::iter::repeat_n(
                 ((" ".to_owned(), word[0].0.1, false), None),
@@ -347,17 +365,21 @@ fn wrap_linked(glyphs: &[LinkedGlyph], width: usize) -> Vec<MarkdownRow> {
         for item in word {
             let used: usize = current.iter().map(|(g, _)| g.0.width()).sum();
             if used + item.0.0.width() > width {
-                lines.push(std::mem::take(&mut current));
+                let next = terminal::CopyMeta::SoftWrap { space: false };
+                lines.push((
+                    std::mem::take(&mut current),
+                    std::mem::replace(&mut meta, next),
+                ));
             }
             current.push(item);
         }
     }
     if !current.is_empty() || lines.is_empty() {
-        lines.push(current);
+        lines.push((current, meta));
     }
     lines
         .into_iter()
-        .map(|row| {
+        .map(|(row, copy)| {
             let mut row_glyphs = Vec::with_capacity(row.len());
             let mut links: Vec<terminal::LinkSpan> = Vec::new();
             let mut col = 0;
@@ -399,6 +421,8 @@ fn wrap_linked(glyphs: &[LinkedGlyph], width: usize) -> Vec<MarkdownRow> {
             MarkdownRow {
                 glyphs: row_glyphs,
                 links,
+                copy,
+                decoration: false,
             }
         })
         .collect()
@@ -523,11 +547,13 @@ enum Block {
     Code(String, Vec<String>),
     Quote(String),
     Rule,
-    Table(Vec<pulldown_cmark::Alignment>, Vec<Vec<Vec<Glyph>>>),
+    Table(String),
 }
 
 #[derive(Clone)]
 struct QuoteStyles;
+
+const TABLE_BORDER: ratatui::style::Color = ratatui::style::Color::Indexed(3);
 
 impl tui_markdown::StyleSheet for QuoteStyles {
     fn heading(&self, _: u8) -> ratatui::style::Style {
@@ -551,9 +577,28 @@ impl tui_markdown::StyleSheet for QuoteStyles {
     fn list_marker(&self) -> ratatui::style::Style {
         ratatui::style::Style::new()
     }
+    fn table_header(&self) -> ratatui::style::Style {
+        ratatui::style::Style::new().add_modifier(ratatui::style::Modifier::BOLD)
+    }
+    fn table_border(&self) -> ratatui::style::Style {
+        ratatui::style::Style::new().fg(TABLE_BORDER)
+    }
 }
 
-fn render_quote(text: &str, width: usize) -> Vec<Vec<Glyph>> {
+fn span_ink(style: ratatui::style::Style) -> (Color, bool) {
+    let fg = match style.fg {
+        Some(ratatui::style::Color::Indexed(1)) => CODE,
+        Some(ratatui::style::Color::Indexed(2)) => LINK,
+        Some(TABLE_BORDER) => RULE,
+        _ => TEXT,
+    };
+    (
+        fg,
+        style.add_modifier.contains(ratatui::style::Modifier::BOLD),
+    )
+}
+
+fn render_quote(text: &str, width: usize) -> Vec<MarkdownRow> {
     use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
     let mut rows = Vec::new();
     let mut cursor = 0;
@@ -565,22 +610,32 @@ fn render_quote(text: &str, width: usize) -> Vec<Vec<Glyph>> {
             Event::End(TagEnd::BlockQuote(_)) => depth -= 1,
             Event::Start(Tag::Table(alignments)) => {
                 let start = text[..range.start].rfind('\n').map_or(0, |i| i + 1);
-                rows.extend(render_quote_segment(&text[cursor..start], width));
+                rows.extend(
+                    render_quote_segment(&text[cursor..start], width)
+                        .into_iter()
+                        .map(MarkdownRow::plain),
+                );
                 cursor = range.end;
                 let prefix = glyphs(&"│ ".repeat(depth), TEXT, false);
-                let table = table_rows(&mut events);
-                for row in render_table(
-                    &alignments,
-                    &table,
-                    width.saturating_sub(glyph_width(&prefix)),
-                ) {
-                    rows.push([prefix.as_slice(), row.as_slice()].concat());
+                let shift = glyph_width(&prefix);
+                let markdown = table_markdown(&alignments, &mut events, text);
+                for row in render_table(&markdown, width.saturating_sub(shift)) {
+                    rows.push(MarkdownRow {
+                        glyphs: [prefix.as_slice(), row.glyphs.as_slice()].concat(),
+                        links: Vec::new(),
+                        copy: row.copy.shifted(shift),
+                        decoration: row.decoration,
+                    });
                 }
             }
             _ => {}
         }
     }
-    rows.extend(render_quote_segment(&text[cursor..], width));
+    rows.extend(
+        render_quote_segment(&text[cursor..], width)
+            .into_iter()
+            .map(MarkdownRow::plain),
+    );
     rows
 }
 
@@ -593,15 +648,7 @@ fn render_quote_segment(text: &str, width: usize) -> Vec<Vec<Glyph>> {
             let mut output = Vec::new();
             let mut prefix = true;
             for span in line.spans {
-                let fg = match span.style.fg {
-                    Some(ratatui::style::Color::Indexed(1)) => CODE,
-                    Some(ratatui::style::Color::Indexed(2)) => LINK,
-                    _ => TEXT,
-                };
-                let bold = span
-                    .style
-                    .add_modifier
-                    .contains(ratatui::style::Modifier::BOLD);
+                let (fg, bold) = span_ink(span.style);
                 if prefix && span.content == ">" {
                     if !output.is_empty() {
                         output.extend(glyphs(" ", fg, bold));
@@ -621,137 +668,125 @@ fn render_quote_segment(text: &str, width: usize) -> Vec<Vec<Glyph>> {
         .collect()
 }
 
-fn table_rows<'a>(
+fn table_markdown<'a>(
+    alignments: &[pulldown_cmark::Alignment],
     events: &mut impl Iterator<Item = (pulldown_cmark::Event<'a>, std::ops::Range<usize>)>,
-) -> Vec<Vec<Vec<Glyph>>> {
-    use pulldown_cmark::{Event, Tag, TagEnd};
-    let mut rows: Vec<Vec<Vec<Glyph>>> = Vec::new();
-    let mut header = false;
-    while let Some((event, _)) = events.next() {
+    text: &str,
+) -> String {
+    use pulldown_cmark::{Alignment, Event, Tag, TagEnd};
+    let mut rows: Vec<Vec<&str>> = Vec::new();
+    for (event, range) in events.by_ref() {
         match event {
-            Event::Start(Tag::TableHead) => {
-                header = true;
-                rows.push(Vec::new());
-            }
-            Event::Start(Tag::TableRow) => rows.push(Vec::new()),
+            Event::Start(Tag::TableHead | Tag::TableRow) => rows.push(Vec::new()),
             Event::Start(Tag::TableCell) => {
-                let content = events
-                    .by_ref()
-                    .map(|(event, _)| event)
-                    .take_while(|event| !matches!(event, Event::End(TagEnd::TableCell)));
-                rows.last_mut().unwrap().push(
-                    inline_events_linked(content, TEXT)
-                        .into_iter()
-                        .flatten()
-                        .map(|((text, color, bold), _)| (text, color, bold || header))
-                        .collect(),
-                );
+                let cell = text[range].trim();
+                let cell = cell.strip_prefix('|').unwrap_or(cell);
+                let cell = match cell.strip_suffix('|') {
+                    Some(rest) if !rest.ends_with('\\') => rest,
+                    _ => cell,
+                };
+                if let Some(row) = rows.last_mut() {
+                    row.push(cell.trim());
+                }
             }
-            Event::End(TagEnd::TableHead) => header = false,
             Event::End(TagEnd::Table) => break,
             _ => {}
         }
     }
-    rows
-}
-
-fn render_table(
-    alignments: &[pulldown_cmark::Alignment],
-    rows: &[Vec<Vec<Glyph>>],
-    width: usize,
-) -> Vec<Vec<Glyph>> {
-    use pulldown_cmark::Alignment;
-    let columns = alignments.len();
-    if columns == 0 || rows.is_empty() {
-        return Vec::new();
-    }
-    if width < columns * 5 + 1 {
-        let mut output = Vec::new();
-        for row in rows.iter().skip(1) {
-            for (index, cell) in row.iter().enumerate() {
-                let mut line = rows[0].get(index).cloned().unwrap_or_default();
-                line.extend(glyphs(": ", TEXT, false));
-                line.extend(cell.clone());
-                output.extend(wrap(&line, width));
-            }
-        }
-        if rows.len() == 1 {
-            for cell in &rows[0] {
-                output.extend(wrap(cell, width));
-            }
-        }
-        return output;
-    }
-    let mut widths = (0..columns)
-        .map(|index| {
-            rows.iter()
-                .filter_map(|row| row.get(index))
-                .map(|cell| glyph_width(cell))
-                .max()
-                .unwrap_or(0)
-                .max(2)
-        })
-        .collect::<Vec<_>>();
-    let available = width - (columns * 3 + 1);
-    while widths.iter().sum::<usize>() > available {
-        let index = widths
-            .iter()
-            .enumerate()
-            .max_by_key(|(_, value)| *value)
-            .unwrap()
-            .0;
-        widths[index] -= 1;
-    }
-    let border = |left: &str, middle: &str, right: &str| {
-        glyphs(
-            &format!(
-                "{left}{}{right}",
-                widths
-                    .iter()
-                    .map(|width| "─".repeat(width + 2))
-                    .collect::<Vec<_>>()
-                    .join(middle)
-            ),
-            RULE,
-            false,
+    let columns = rows
+        .iter()
+        .map(Vec::len)
+        .max()
+        .unwrap_or(0)
+        .max(alignments.len());
+    let line = |cells: Vec<&str>| {
+        format!(
+            "|{}|",
+            (0..columns)
+                .map(|index| format!(" {} ", cells.get(index).copied().unwrap_or_default()))
+                .collect::<Vec<_>>()
+                .join("|")
         )
     };
-    let mut output = vec![border("┌", "┬", "┐")];
-    for (row_index, row) in rows.iter().enumerate() {
-        let cells = (0..columns)
-            .map(|index| {
-                wrap(
-                    row.get(index).map(Vec::as_slice).unwrap_or(&[]),
-                    widths[index],
-                )
+    let delimiter = line(
+        (0..columns)
+            .map(|index| match alignments.get(index) {
+                Some(Alignment::Left) => ":---",
+                Some(Alignment::Right) => "---:",
+                Some(Alignment::Center) => ":---:",
+                _ => "---",
             })
-            .collect::<Vec<_>>();
-        let height = cells.iter().map(Vec::len).max().unwrap_or(1);
-        for line_index in 0..height {
-            let mut line = glyphs("│", RULE, false);
-            for index in 0..columns {
-                let cell = cells[index]
-                    .get(line_index)
-                    .map(Vec::as_slice)
-                    .unwrap_or(&[]);
-                let extra = widths[index].saturating_sub(glyph_width(cell));
-                let left = match alignments[index] {
-                    Alignment::Right => extra,
-                    Alignment::Center => extra / 2,
-                    _ => 0,
-                };
-                line.extend(glyphs(&" ".repeat(left + 1), TEXT, false));
-                line.extend_from_slice(cell);
-                line.extend(glyphs(&" ".repeat(extra - left + 1), TEXT, false));
-                line.extend(glyphs("│", RULE, false));
+            .collect(),
+    );
+    let mut rows = rows.into_iter().map(line);
+    let header = rows.next().unwrap_or_else(|| line(Vec::new()));
+    std::iter::once(header)
+        .chain(std::iter::once(delimiter))
+        .chain(rows)
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn render_table(markdown: &str, width: usize) -> Vec<MarkdownRow> {
+    use std::hash::{Hash as _, Hasher as _};
+    let options = tui_markdown::Options::new(QuoteStyles)
+        .table_width(u16::try_from(width).unwrap_or(u16::MAX))
+        .table_row_dividers(true);
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    markdown.hash(&mut hasher);
+    let table = hasher.finish();
+    let source: Arc<str> = Arc::from(markdown);
+    let rows = markdown.lines().count().saturating_sub(1);
+    let mut row = 0;
+    let mut continuation = false;
+    let mut output = Vec::new();
+    for line in tui_markdown::from_str_with_options(markdown, &options).lines {
+        let mut glyphs_out = Vec::new();
+        let mut borders = Vec::new();
+        let mut col = 0;
+        for span in &line.spans {
+            let (fg, bold) = span_ink(span.style);
+            for glyph in glyphs(&span.content, fg, bold) {
+                if span.style.fg == Some(TABLE_BORDER) && glyph.0 == "│" {
+                    borders.push(col);
+                }
+                col += glyph.0.width();
+                glyphs_out.push(glyph);
             }
-            output.push(line);
         }
-        if row_index + 1 < rows.len() {
-            output.push(border("├", "┼", "┤"));
+        let first = glyphs_out.first().map(|glyph| glyph.0.as_str());
+        if matches!(first, Some("┌" | "├" | "└")) || borders.len() < 2 {
+            if first == Some("├") {
+                row += 1;
+                continuation = false;
+            }
+            output.push(MarkdownRow {
+                glyphs: glyphs_out,
+                links: Vec::new(),
+                copy: terminal::CopyMeta::Normal,
+                decoration: true,
+            });
+            continue;
         }
+        let cells = borders
+            .windows(2)
+            .map(|pair| pair[0] + 1..pair[1])
+            .collect();
+        output.push(MarkdownRow {
+            glyphs: glyphs_out,
+            links: Vec::new(),
+            copy: terminal::CopyMeta::TableRow {
+                table,
+                markdown: source.clone(),
+                row,
+                rows,
+                cells,
+                continuation,
+            },
+            decoration: false,
+        });
+        continuation = true;
     }
-    output.push(border("└", "┴", "┘"));
     output
 }
 
@@ -771,7 +806,7 @@ fn blocks(text: &str) -> Vec<Block> {
                 if !items.is_empty() {
                     blocks.push(Block::List(std::mem::take(&mut items)));
                 }
-                blocks.push(Block::Table(alignments, table_rows(&mut events)));
+                blocks.push(Block::Table(table_markdown(&alignments, &mut events, text)));
             }
             Event::Start(Tag::Heading { .. }) if lists.is_empty() => {
                 let source = &text[range];
@@ -884,10 +919,7 @@ fn blocks(text: &str) -> Vec<Block> {
 
 fn markdown_rows(text: &str, width: usize, theme: &str) -> Vec<MarkdownRow> {
     let mut rows = Vec::new();
-    let plain_row = |glyphs| MarkdownRow {
-        glyphs,
-        links: Vec::new(),
-    };
+    let plain_row = MarkdownRow::plain;
     for (index, block) in blocks(text).into_iter().enumerate() {
         if index > 0 {
             rows.push(plain_row(Vec::new()));
@@ -905,15 +937,12 @@ fn markdown_rows(text: &str, width: usize, theme: &str) -> Vec<MarkdownRow> {
                     rows.extend(wrap_linked(&line, width));
                 }
             }
-            Block::Quote(quote) => {
-                rows.extend(render_quote(&quote, width).into_iter().map(plain_row))
-            }
-            Block::Rule => rows.push(plain_row(glyphs(&"─".repeat(width), RULE, false))),
-            Block::Table(alignments, table) => rows.extend(
-                render_table(&alignments, &table, width)
-                    .into_iter()
-                    .map(plain_row),
-            ),
+            Block::Quote(quote) => rows.extend(render_quote(&quote, width)),
+            Block::Rule => rows.push(MarkdownRow {
+                decoration: true,
+                ..plain_row(glyphs(&"─".repeat(width), RULE, false))
+            }),
+            Block::Table(markdown) => rows.extend(render_table(&markdown, width)),
             Block::List(items) => {
                 for (marker, text) in items {
                     let mut item = plain_linked(glyphs(&marker, LIST, false));
@@ -944,8 +973,15 @@ fn markdown_rows(text: &str, width: usize, theme: &str) -> Vec<MarkdownRow> {
                     if code.is_empty() {
                         rows.push(plain_row(Vec::new()));
                     }
-                    for chunk in code.chunks(width.max(1)) {
-                        rows.push(plain_row(chunk.to_vec()));
+                    for (index, chunk) in code.chunks(width.max(1)).enumerate() {
+                        rows.push(MarkdownRow {
+                            copy: if index == 0 {
+                                terminal::CopyMeta::Normal
+                            } else {
+                                terminal::CopyMeta::SoftWrap { space: false }
+                            },
+                            ..plain_row(chunk.to_vec())
+                        });
                     }
                 }
             }
@@ -1028,7 +1064,14 @@ impl Frame<'_> {
         let mut canvas = self.canvas();
         canvas.glyphs(x, &row.glyphs);
         canvas.add_links(x, &row.links);
-        self.lines.push(canvas.line());
+        let mut line = canvas.line();
+        line.copy = row.copy.shifted(x + ORIGIN);
+        line.selectable = if row.decoration {
+            terminal::SelectionArea::None
+        } else {
+            terminal::SelectionArea::Text(x + ORIGIN..self.width + 4)
+        };
+        self.lines.push(line);
     }
 
     fn text(&mut self, x: usize, text: &str, fg: Color) {
@@ -1420,7 +1463,12 @@ pub(crate) fn user(
         canvas.add_links(left + 2, &row.links);
         let mut line = canvas.line();
         let start = left + 2 + ORIGIN;
-        line.selectable = terminal::SelectionArea::Text(start..start + glyph_width(&visible));
+        line.selectable = if row.decoration {
+            terminal::SelectionArea::None
+        } else {
+            terminal::SelectionArea::Text(start..start + glyph_width(&visible))
+        };
+        line.copy = row.copy.shifted(start);
         terminal::highlight_skills(&mut line, ranges, 0, width + 4);
         frame.lines.push(line);
     }
@@ -2007,6 +2055,7 @@ fn display(name: &str) -> &'static str {
         "decision" => "decision",
         "todowrite" => "todowrite",
         "skill" => "skill",
+        "lsp" => "lsp",
         _ => "generic",
     }
 }
@@ -2931,6 +2980,46 @@ fn tool(frame: &mut Frame, part: &Value, base: &str) {
                 format!("{title} \"{}\" {scope}{count}", pattern.unwrap_or_default()).trim_end(),
             );
         }
+        "lsp" => {
+            let action = field(&input, "action");
+            let position = match (
+                state["input"]["line"].as_u64(),
+                state["input"]["column"].as_u64(),
+            ) {
+                (Some(line), Some(column)) => format!(":{line}:{column}"),
+                (Some(line), None) => format!(":{line}"),
+                _ => String::new(),
+            };
+            let target = if path.is_empty() {
+                String::new()
+            } else {
+                format!("{path}{position} ")
+            };
+            let structured = &state["structured"];
+            let count = if structured["available"] == false {
+                "(unavailable)".to_owned()
+            } else {
+                structured["result"]["items"]
+                    .as_array()
+                    .map(Vec::len)
+                    .or_else(|| structured["changes"].as_array().map(Vec::len))
+                    .map_or(String::new(), |count| {
+                        let noun = if structured["changes"].is_array() {
+                            "file"
+                        } else {
+                            "result"
+                        };
+                        format!("({count} {noun}{})", if count == 1 { "" } else { "s" })
+                    })
+            };
+            inline_tool(
+                frame,
+                part,
+                action.is_some(),
+                "Querying language server...",
+                format!("LSP {} {target}{count}", action.unwrap_or_default()).trim_end(),
+            );
+        }
         "question" => question(frame, part),
         "todowrite" if matches!(status, "streaming" | "running") => {
             let lifecycle = part_lifecycle(part, None, frame.now);
@@ -3538,6 +3627,7 @@ pub(crate) fn clock_dependent(
                     match name {
                         "write" | "read" => field(input, "path").is_none(),
                         "glob" | "grep" => field(input, "pattern").is_none(),
+                        "lsp" => field(input, "action").is_none(),
                         "webfetch" => field(input, "url").is_none(),
                         "websearch" => field(input, "query").is_none(),
                         "question" => input["questions"].as_array().is_none_or(|questions| {
@@ -4905,8 +4995,14 @@ mod tests {
         );
         selection.update(rows.len() - 1, 83);
         let copied = selection.text();
-        assert!(copied.contains("a|b") && copied.contains("x|y"));
-        assert!(copied.contains('┼'));
+        assert!(
+            copied.contains(
+                "| Acceptance target | Result |\n| :--- | ---: |\n| **Done** | [pass](https://example.com) |\n| a\\|b | `x\\|y` |"
+            ),
+            "{copied}"
+        );
+        assert!(!copied.contains('┼') && !copied.contains('│'), "{copied}");
+        assert!(copied.contains("| literal | pipe |\n|---|---|"), "{copied}");
         assert!(
             rows.iter()
                 .flat_map(|line| &line.spans)
@@ -4919,13 +5015,19 @@ mod tests {
             "ycoding",
         );
         assert!(narrow.iter().all(|row| super::glyph_width(row) <= 20));
-        let joined = narrow
-            .iter()
-            .flatten()
-            .map(|glyph| glyph.0.as_str())
-            .collect::<String>();
-        assert!(joined.replace(' ', "").contains("longunbrokenword"));
-        assert!(joined.contains("short"));
+        let column = |index: usize| {
+            narrow
+                .iter()
+                .filter_map(|row| {
+                    let text = row.iter().map(|glyph| glyph.0.as_str()).collect::<String>();
+                    text.split('│')
+                        .nth(index)
+                        .map(|cell| cell.trim().to_owned())
+                })
+                .collect::<String>()
+        };
+        assert!(column(1).contains("longunbrokenword"), "{narrow:?}");
+        assert!(column(2).contains("short"), "{narrow:?}");
     }
 
     #[test]
@@ -5888,5 +5990,43 @@ mod tests {
                 .iter()
                 .any(|(style, text)| text == "a" && style.foreground_color == Some(super::WARNING))
         );
+    }
+
+    #[test]
+    fn lsp_calls_show_action_path_and_result_count() {
+        let hints = [("⌃x ⇧u", "usage"), ("⌃p", "commands")];
+        let root = "/tmp/ycoding/palette-keyboard";
+        let messages = json!([
+            {"id": "msg_user_1", "type": "user", "text": "Find users", "time": {"created": 1, "consumed": 2}},
+            {"id": "msg_assistant_1", "type": "assistant", "agent": "build", "model": model(),
+                "content": [
+                    tool("call_refs", "lsp", json!({"action": "references", "path": format!("{root}/src/cache.rs"), "line": 12, "column": 5}),
+                        json!({"structured": {"action": "references", "available": true, "result": {"items": [{}, {}, {}]}}}), 2000),
+                    tool("call_rename", "lsp", json!({"action": "rename", "path": format!("{root}/src/cache.rs"), "line": 3, "column": 1, "new_name": "warm"}),
+                        json!({"structured": {"action": "rename", "available": true, "changes": [{"file": "a.rs", "operation": "edit"}]}}), 2400),
+                    tool("call_down", "lsp", json!({"action": "hover", "path": format!("{root}/src/cache.rs"), "line": 1, "column": 1}),
+                        json!({"structured": {"action": "hover", "available": false}}), 2800),
+                    tool("call_status", "lsp", json!({"action": "status"}), json!({"structured": {"action": "status", "available": true}}), 3200),
+                ],
+                "finish": "stop", "time": {"created": 2000, "completed": 4000}},
+        ]);
+        let mut app = app(messages);
+        app.transcript.clock = Some(CLOCK);
+        app.transcript.still = true;
+        let frame = view::session_frame(&app, (110, 50), "local", None, &hints, 0);
+        let text = frame
+            .lines
+            .iter()
+            .map(|line| line.text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        for expected in [
+            "LSP references src/cache.rs:12:5 (3 results)",
+            "LSP rename src/cache.rs:3:1 (1 file)",
+            "LSP hover src/cache.rs:1:1 (unavailable)",
+            "LSP status",
+        ] {
+            assert!(text.contains(expected), "missing {expected:?}:\n{text}");
+        }
     }
 }

@@ -585,6 +585,80 @@ test("agent PUBLISH_DONE faults only the affected track while a sibling session 
   })
 })
 
+test("a legacy agent's new source epoch ends only that Session's shared track and the browser resubscribes on the same connection", async () => {
+  await withDevice(async (d) => {
+    const agent = d.peer("agent", "device", operations, "legacy")
+    const browser = d.peer("client", "browser", operations, "tracks")
+    await agent.open(60_000)
+    await browser.open(60_000)
+    const scopeOf = (sessionID: string) => create(ScopeSchema, { target: { case: "session", value: sessionID } })
+    const announce = (sessionID: string, sourceEpoch: string) =>
+      agent.send({
+        case: "control",
+        value: create(ControlSchema, { kind: { case: "resyncRequired", value: { scope: scopeOf(sessionID), sourceEpoch } } }),
+      })
+    const open = async (sessionID: string, subscriptionID: string, sourceEpoch: string) => {
+      const requestID = await browser.subscribeTrack(`session/${sessionID}/live`)
+      await agent.exchange()
+      const dispatch = take(agent, "dispatch", "event.subscribe")
+      await announce(sessionID, sourceEpoch)
+      await agent.send(
+        result(
+          dispatch,
+          encodeStrict(event_subscribe_ResultSchema, create(event_subscribe_ResultSchema, { subscriptionId: encodeLossless(subscriptionID) })),
+        ),
+      )
+      expect(
+        agent.connection.acceptSubscription(dispatch.requestID, subscriptionID, scopeOf(sessionID), performance.now(), "send", sourceEpoch),
+      ).toEqual([])
+      await browser.exchange()
+      expect(browser.trackEvents).toContainEqual(
+        expect.objectContaining({ type: "subscribeOk", requestID, track: `session/${sessionID}/live` }),
+      )
+      return requestID
+    }
+    const deliver = async (sessionID: string, subscriptionID: string, sourceEpoch: string, eventID: string) => {
+      agent.connection.enqueueEvent(sampleEventRecord(eventID), { subscriptionID, scope: scopeOf(sessionID), sourceEpoch }, performance.now())
+      await d.advance(defaultBudgets.interactiveCoalesceMs)
+      await agent.settle(2)
+      await browser.settle(2)
+    }
+    const delivered = (track: string) =>
+      browser.trackFrames
+        .filter((item) => item.track === track)
+        .flatMap((item) => {
+          const decoded = decodeStrict(FrameSchema, item.bytes)
+          return decoded.body.case === "eventBatch" ? decoded.body.value.events.map((event) => event.eventId) : []
+        })
+
+    const moving = await open("ses_moving", "sub_moving_old", "epoch-old")
+    const sibling = await open("ses_sibling", "sub_sibling", "epoch-old")
+    await announce("ses_moving", "epoch-new")
+    await browser.exchange()
+    expect(browser.trackEvents.filter((event) => event.type === "publishDone")).toEqual([
+      expect.objectContaining({
+        type: "publishDone",
+        requestID: moving,
+        track: "session/ses_moving/live",
+        code: MOQ_PUBLISH_DONE_INTERNAL_ERROR,
+        reason: "epoch changed",
+      }),
+    ])
+    await deliver("ses_sibling", "sub_sibling", "epoch-old", "evt_sibling")
+    expect(delivered("session/ses_sibling/live")).toEqual(["evt_sibling"])
+
+    const replacement = await open("ses_moving", "sub_moving_new", "epoch-new")
+    expect(replacement).not.toBe(moving)
+    await deliver("ses_moving", "sub_moving_new", "epoch-new", "evt_moving_new")
+    expect(delivered("session/ses_moving/live")).toEqual(["evt_moving_new"])
+    expect(browser.trackEvents.filter((event) => event.type === "publishDone" && event.requestID === sibling)).toEqual([])
+    expect(d.closed).toEqual([])
+    expect([agent.closes, browser.closes]).toEqual([[], []])
+    expect([agent.moq, browser.moq]).toEqual([{ closes: [], failures: [] }, { closes: [], failures: [] }])
+    expect(browser.connection.state).toBe("established")
+  })
+})
+
 test("hibernation preserves active session and index live tracks with zero payload retention", async () => {
   await withDevice(async (d) => {
     const agent = d.peer("agent", "device", operations, "tracks")

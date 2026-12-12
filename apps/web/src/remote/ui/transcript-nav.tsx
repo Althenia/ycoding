@@ -11,6 +11,7 @@ import { transcriptRows, type TranscriptRow } from "./transcript-rows"
 export { rowKey } from "./transcript-rows"
 import { LoadingPlaceholder } from "./loading"
 import { createRowVirtualizer, sameKeys } from "./virtual-rows"
+import { transcriptSelectionText } from "./transcript-copy"
 import { JumpControls, PromptRail, followState, jumpBehavior, navigationTargets, pillClearance, promptTicks, promptsInView, sameSet } from "./transcript-rail"
 import "./transcript-nav.css"
 
@@ -50,6 +51,10 @@ export function TranscriptNavigation(props: { readonly messages: () => readonly 
   let jumping = false
   let jumpingTop = false
   let selecting = false
+  let draggingSelection = false
+  let dragOrigin: { readonly x: number; readonly y: number } | undefined
+  let dragPointerY: number | undefined
+  let dragScrollFrame: number | undefined
   let touchY: number | undefined
   let contentUpdate = false
   const [loadingOlder, setLoadingOlder] = createSignal(false)
@@ -91,8 +96,39 @@ export function TranscriptNavigation(props: { readonly messages: () => readonly 
     pin()
   }, { wait: 120 })
   const endContentUpdate = createDebouncer(() => { contentUpdate = false }, { wait: 0 })
+  const hasActiveSelection = () => {
+    if (!wrapper || typeof window === "undefined") return false
+    const selection = window.getSelection()
+    if (!selection || selection.isCollapsed) return false
+    return (selection.anchorNode !== null && wrapper.contains(selection.anchorNode))
+      || (selection.focusNode !== null && wrapper.contains(selection.focusNode))
+  }
+  const selectionLocked = () => draggingSelection || hasActiveSelection()
+  const stopDragScroll = () => {
+    if (dragScrollFrame !== undefined) {
+      cancelAnimationFrame(dragScrollFrame)
+      dragScrollFrame = undefined
+    }
+  }
+  const stepDragScroll = () => {
+    dragScrollFrame = undefined
+    if (!draggingSelection || !scrollRoot || dragPointerY === undefined) return
+    const rect = scrollRoot.getBoundingClientRect()
+    const bottom = rect.bottom - (Number.parseFloat(getComputedStyle(scrollRoot).paddingBottom) || 0)
+    const edge = 48
+    const delta = dragPointerY < rect.top + edge
+      ? -Math.max(2, Math.ceil(((rect.top + edge - dragPointerY) / edge) * 14))
+      : dragPointerY > bottom - edge
+        ? Math.max(2, Math.ceil(((dragPointerY - (bottom - edge)) / edge) * 14))
+        : 0
+    if (delta !== 0) {
+      scrollRoot.scrollTop += delta
+      setScrollTop(scrollRoot.scrollTop)
+      dragScrollFrame = requestAnimationFrame(stepDragScroll)
+    }
+  }
   const pin = () => {
-    if (!active() || !scrollRoot || !following()) return
+    if (!active() || !scrollRoot || !following() || selectionLocked()) return
     virtual.write(scrollRoot, scrollRoot.scrollHeight - scrollRoot.clientHeight)
     pinnedTop = scrollRoot.scrollTop
     setScrollTop(scrollRoot.scrollTop)
@@ -239,16 +275,68 @@ export function TranscriptNavigation(props: { readonly messages: () => readonly 
       if (following() && !jumping) pin()
       visibility.maybeExecute()
     }
+    const onSelectionPointerDown = (event: PointerEvent) => {
+      if (!active() || event.button !== 0) return
+      const target = event.target instanceof HTMLElement ? event.target : undefined
+      if (!target || !content.contains(target) || target.closest("button, a, input, textarea, select, summary")) return
+      dragOrigin = { x: event.clientX, y: event.clientY }
+      dragPointerY = event.clientY
+    }
+    const onSelectionPointerMove = (event: PointerEvent) => {
+      if (!dragOrigin) return
+      if ((event.buttons & 1) === 0) {
+        dragOrigin = undefined
+        draggingSelection = false
+        dragPointerY = undefined
+        stopDragScroll()
+        return
+      }
+      dragPointerY = event.clientY
+      if (!draggingSelection && Math.hypot(event.clientX - dragOrigin.x, event.clientY - dragOrigin.y) > 4) {
+        draggingSelection = true
+        setIntent("reading")
+      }
+      if (draggingSelection && dragScrollFrame === undefined) dragScrollFrame = requestAnimationFrame(stepDragScroll)
+    }
+    const onSelectionPointerUp = () => {
+      dragOrigin = undefined
+      draggingSelection = false
+      dragPointerY = undefined
+      stopDragScroll()
+    }
+    const onCopy = (event: ClipboardEvent) => {
+      const selection = window.getSelection()
+      if (event.defaultPrevented || !selection || selection.isCollapsed || selection.rangeCount === 0 || !event.clipboardData) return
+      const range = selection.getRangeAt(0)
+      if (!content.contains(range.commonAncestorContainer)) return
+      const text = transcriptSelectionText(range, content)
+      if (text === undefined) return
+      event.preventDefault()
+      event.clipboardData.setData("text/plain", text)
+    }
+    const onSelectionChange = () => {
+      if (hasActiveSelection() && following()) setIntent("reading")
+    }
     const stop = () => {
       if (!observing) return
       observing = false
       touchY = undefined
+      dragOrigin = undefined
+      draggingSelection = false
+      dragPointerY = undefined
+      stopDragScroll()
       observer.disconnect()
       root.removeEventListener("scroll", onScroll, { capture: true })
       root.removeEventListener("wheel", onUserScroll)
       root.removeEventListener("touchstart", onUserScroll)
       root.removeEventListener("touchmove", onTouchMove)
       root.removeEventListener("pointerdown", onUserScroll)
+      root.removeEventListener("pointerdown", onSelectionPointerDown)
+      window.removeEventListener("pointermove", onSelectionPointerMove)
+      window.removeEventListener("pointerup", onSelectionPointerUp)
+      window.removeEventListener("pointercancel", onSelectionPointerUp)
+      document.removeEventListener("selectionchange", onSelectionChange)
+      document.removeEventListener("copy", onCopy)
       root.removeEventListener("keydown", onUserScroll)
       window.removeEventListener("ycoding:composer-reserve", onReserve)
       visibility.cancel()
@@ -265,6 +353,12 @@ export function TranscriptNavigation(props: { readonly messages: () => readonly 
       root.addEventListener("touchstart", onUserScroll, { passive: true })
       root.addEventListener("touchmove", onTouchMove, { passive: true })
       root.addEventListener("pointerdown", onUserScroll, { passive: true })
+      root.addEventListener("pointerdown", onSelectionPointerDown, { passive: true })
+      window.addEventListener("pointermove", onSelectionPointerMove, { passive: true })
+      window.addEventListener("pointerup", onSelectionPointerUp, { passive: true })
+      window.addEventListener("pointercancel", onSelectionPointerUp, { passive: true })
+      document.addEventListener("selectionchange", onSelectionChange)
+      document.addEventListener("copy", onCopy)
       root.addEventListener("keydown", onUserScroll)
       window.addEventListener("ycoding:composer-reserve", onReserve)
       setFollowing(props.position === undefined)

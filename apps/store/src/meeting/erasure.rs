@@ -417,7 +417,7 @@ where
     let mut counts = vec![0usize; T::INDEXES.len()];
     loop {
         let rows = table
-            .range::<&[u8]>((
+            .range((
                 after.as_deref().map_or(Bound::Unbounded, Bound::Excluded),
                 Bound::Unbounded,
             ))?

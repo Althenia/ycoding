@@ -1,5 +1,5 @@
 use super::{Error, credential_id, ensure_supported, now};
-use crate::exec::TaskHandle;
+use crate::exec::{TaskError, TaskHandle};
 use crate::resources::credential::{Info, Service};
 use async_broadcast as broadcast;
 use std::{
@@ -8,6 +8,7 @@ use std::{
     future::Future,
     pin::Pin,
     sync::{Arc, Mutex, Weak},
+    task::{Context, Poll, ready},
     time::Duration,
 };
 use ycoding_schema::{
@@ -256,10 +257,45 @@ struct Attempt {
     persisting: bool,
     submitted: bool,
     remove_at: Option<i64>,
-    task: Option<TaskHandle<()>>,
-    submission: Option<TaskHandle<()>>,
+    task: Option<AttemptTask>,
+    submission: Option<AttemptTask>,
     cancellation: Option<see::sync::Sender<bool>>,
     message: Option<LosslessString>,
+}
+struct AttemptTask {
+    handle: TaskHandle<()>,
+    dropped: futures_channel::oneshot::Receiver<()>,
+    result: Option<Result<(), TaskError>>,
+}
+impl AttemptTask {
+    fn spawn(future: impl Future<Output = ()> + Send + 'static) -> Self {
+        let (guard, dropped) = futures_channel::oneshot::channel::<()>();
+        let handle = crate::exec::spawn(async move {
+            let _dropped = guard;
+            future.await;
+        });
+        Self {
+            handle,
+            dropped,
+            result: None,
+        }
+    }
+    fn abort(&mut self) {
+        self.handle.abort();
+    }
+}
+// An aborted compio task drops its future on a later executor tick, so the
+// handle settles before the exchange it owns is released; wait for the drop.
+impl Future for AttemptTask {
+    type Output = Result<(), TaskError>;
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let this = &mut *self;
+        if this.result.is_none() {
+            this.result = Some(ready!(Pin::new(&mut this.handle).poll(cx)));
+        }
+        let _ = ready!(Pin::new(&mut this.dropped).poll(cx));
+        Poll::Ready(this.result.take().unwrap_or(Err(TaskError::Cancelled)))
+    }
 }
 #[derive(Clone, Copy, PartialEq)]
 enum Kind {
@@ -889,7 +925,7 @@ impl Registry {
         }
         let secret = Secret::new(
             ycoding_schema::credential::Value::Key(ycoding_schema::credential::Key {
-                key,
+                key: super::trimmed_key(key),
                 metadata: None,
             })
             .encode(),
@@ -1151,7 +1187,7 @@ impl Registry {
         if let Some(callback) = callback {
             let registry = self.clone();
             let worker_id = id.clone();
-            let task = crate::exec::spawn(async move {
+            let task = AttemptTask::spawn(async move {
                 let result = callback.await;
                 let _ = registry
                     .settle(&worker_id, result, now().unwrap_or(time))
@@ -1215,7 +1251,7 @@ impl Registry {
                             attempt.status == super::Status::Pending && !attempt.persisting
                         })
                         .ok_or(Error::Rejected)?;
-                    attempt.submission = Some(crate::exec::spawn(async move {
+                    attempt.submission = Some(AttemptTask::spawn(async move {
                         let _ = sender.send(submit(code).await);
                     }));
                 }
@@ -1249,7 +1285,7 @@ impl Registry {
             let attempt = state.attempts.get_mut(id).ok_or(Error::Rejected)?;
             let registry = self.clone();
             let id = id.clone();
-            attempt.task = Some(crate::exec::spawn(async move {
+            attempt.task = Some(AttemptTask::spawn(async move {
                 let result = registry.settle(&id, callback.await, time).await;
                 let _ = sender.send(result);
             }));
@@ -1586,7 +1622,7 @@ impl Registry {
         let mut state = self.0.state.lock().map_err(|_| Error::Closed)?;
         let pending = state.attempts.get_mut(&id).ok_or(Error::Rejected)?;
         pending.cancellation = Some(signal);
-        pending.task = Some(crate::exec::spawn(async move {
+        pending.task = Some(AttemptTask::spawn(async move {
             let result = registry.run_command(&id, command, receiver).await;
             let _ = registry.settle(&id, result, now().unwrap_or(time)).await;
         }));

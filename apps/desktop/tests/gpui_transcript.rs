@@ -13,6 +13,7 @@ struct Transcript {
     state: ui::State,
     saved: Rc<RefCell<Vec<Saved>>>,
     grouping: Grouping,
+    interaction: gpui_view::TranscriptUi,
 }
 impl Render for Transcript {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
@@ -32,7 +33,7 @@ impl Render for Transcript {
                     .borrow_mut()
                     .push((revision, session, message, digest))
             }),
-            None,
+            &self.interaction,
         )
     }
 }
@@ -67,6 +68,7 @@ fn assistant_markdown_renders_table_and_code(cx: &mut TestAppContext) {
         state,
         saved: Rc::default(),
         grouping: Grouping::Auto,
+        interaction: Default::default(),
     });
     assert!(
         cx.debug_bounds("transcript-4-msg_markdown-0-4-copy")
@@ -101,6 +103,7 @@ fn transcript_text_can_be_selected_and_copied(cx: &mut TestAppContext) {
             state,
             saved: Rc::default(),
             grouping: Grouping::Auto,
+            interaction: Default::default(),
         });
         let text = cx.debug_bounds("transcript-4-msg_example-0-0").unwrap();
         cx.simulate_click(text.center(), Default::default());
@@ -160,6 +163,7 @@ fn saving_a_transcript_attachment_preserves_its_owner_and_digest(cx: &mut TestAp
         state,
         saved: output,
         grouping: Grouping::Auto,
+        interaction: Default::default(),
     });
     cx.update(|window, cx| window.focus_next(cx));
     cx.simulate_keystrokes("enter");
@@ -201,6 +205,11 @@ fn transcript_tool_disclosures_follow_grouping_and_expand_from_keyboard(cx: &mut
                         status: "completed".into(),
                         input: "{}".into(),
                         content: vec![format!("Evidence from {name}")],
+                        executed: None,
+                        time: ui::ToolTime::default(),
+                        structured: None,
+                        result: None,
+                        error: None,
                     })
                     .collect(),
             }],
@@ -209,6 +218,7 @@ fn transcript_tool_disclosures_follow_grouping_and_expand_from_keyboard(cx: &mut
             state,
             saved: Rc::default(),
             grouping,
+            interaction: Default::default(),
         });
         assert!(
             cx.debug_bounds("tools-session-msg_tools-0-summary")
@@ -244,6 +254,7 @@ fn user_messages_and_outbox_render_right_aligned_bubbles_with_delivery_indicator
     struct AnimatedTranscript {
         state: ui::State,
         animate: bool,
+        interaction: gpui_view::TranscriptUi,
     }
     impl Render for AnimatedTranscript {
         fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
@@ -257,7 +268,7 @@ fn user_messages_and_outbox_render_right_aligned_bubbles_with_delivery_indicator
                 self.animate,
                 Rc::new(|_: Intent| {}),
                 Rc::new(|_, _, _, _| {}),
-                None,
+                &self.interaction,
             )
         }
     }
@@ -300,7 +311,11 @@ fn user_messages_and_outbox_render_right_aligned_bubbles_with_delivery_indicator
             text: "Queued prompt".into(),
             status: ui::DeliveryStatus::Sending,
         }];
-        let (_, cx) = cx.add_window_view(move |_, _| AnimatedTranscript { state, animate });
+        let (_, cx) = cx.add_window_view(move |_, _| AnimatedTranscript {
+            state,
+            animate,
+            interaction: Default::default(),
+        });
         assert!(cx.debug_bounds("user-bubble-msg_read").is_some());
         assert!(cx.debug_bounds("delivery-read-msg_read").is_some());
         assert!(cx.debug_bounds("user-bubble-msg_sent").is_some());
@@ -320,6 +335,7 @@ fn user_messages_and_outbox_render_right_aligned_bubbles_with_delivery_indicator
     let (_, cx) = cx.add_window_view(move |_, _| AnimatedTranscript {
         state: offline,
         animate: false,
+        interaction: Default::default(),
     });
     assert!(cx.debug_bounds("user-bubble-msg_offline").is_some());
     assert!(cx.debug_bounds("delivery-sending-msg_offline").is_some());
@@ -382,6 +398,11 @@ fn transcript_retains_content_and_expanded_disclosure_across_reconnect_and_reval
                     status: "completed".into(),
                     input: "{}".into(),
                     content: vec!["Tool output".into()],
+                    executed: None,
+                    time: ui::ToolTime::default(),
+                    structured: None,
+                    result: None,
+                    error: None,
                 }],
             },
         ],
@@ -392,6 +413,7 @@ fn transcript_retains_content_and_expanded_disclosure_across_reconnect_and_reval
         state,
         saved: output,
         grouping: Grouping::Auto,
+        interaction: Default::default(),
     });
 
     let summary = cx
@@ -455,4 +477,258 @@ fn transcript_retains_content_and_expanded_disclosure_across_reconnect_and_reval
     cx.simulate_click(save_btn.center(), Default::default());
     assert_eq!(saved.borrow().len(), 1);
     assert_eq!(saved.borrow()[0].0, 5);
+}
+
+struct Interactive {
+    state: ui::State,
+    actions: Rc<RefCell<Vec<Intent>>>,
+    interaction: gpui_view::TranscriptUi,
+}
+
+impl Render for Interactive {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        let actions = self.actions.clone();
+        gpui_view::transcript(
+            &self.state,
+            Presentation::default(),
+            ycoding_desktop::presentation::shell_palette("dark", true),
+            false,
+            Rc::new(move |intent: Intent| actions.borrow_mut().push(intent)),
+            Rc::new(|_, _, _, _| {}),
+            &self.interaction,
+        )
+    }
+}
+
+fn message(id: &str, from_user: bool, text: &str) -> ui::Message {
+    ui::Message {
+        id: id.into(),
+        created: 1,
+        streaming: false,
+        author: if from_user { "You" } else { "Assistant" }.into(),
+        text: text.into(),
+        from_user,
+        delivery: ui::DeliveryStatus::Sent,
+        parts: vec![],
+    }
+}
+
+fn interactive_state(messages: Vec<ui::Message>) -> ui::State {
+    let mut state = ui::State::default();
+    state.connection.phase = ui::ConnectionPhase::Ready {
+        revision: 4,
+        version: "test".into(),
+        pid: 1,
+    };
+    state.chat.transcript = ui::Read::Ready(ui::AtRevision {
+        revision: 4,
+        value: messages,
+    });
+    state
+}
+
+fn mount(
+    cx: &mut TestAppContext,
+    state: ui::State,
+) -> (Rc<RefCell<Vec<Intent>>>, gpui::VisualTestContext) {
+    let actions = Rc::new(RefCell::new(Vec::new()));
+    let output = actions.clone();
+    let (_, window) = cx.add_window_view(move |_, _| Interactive {
+        state,
+        actions: output,
+        interaction: Default::default(),
+    });
+    (actions, window.clone())
+}
+
+#[gpui::test]
+fn select_all_copies_canonical_markdown_across_messages_tables_and_code(cx: &mut TestAppContext) {
+    let reply =
+        "Intro **bold** text\n\n| A | B |\n| --- | --- |\n| 1 | 2 |\n\n```rust\nfn main() {}\n```";
+    let state = interactive_state(vec![
+        message("msg_q", true, "Question here"),
+        message("msg_a", false, reply),
+    ]);
+    let (_, mut window) = mount(cx, state);
+    window.simulate_resize(gpui::size(gpui::px(900.), gpui::px(700.)));
+    let text = window.debug_bounds("transcript-4-msg_q-0").unwrap();
+    window.simulate_click(
+        gpui::point(text.origin.x + gpui::px(4.), text.center().y),
+        Default::default(),
+    );
+    window.simulate_keystrokes("cmd-a cmd-c");
+    assert_eq!(
+        cx.read_from_clipboard()
+            .and_then(|item| item.text())
+            .as_deref(),
+        Some(
+            "Question here\n\nIntro **bold** text\n\n| A | B |\n| --- | --- |\n| 1 | 2 |\n\n```rust\nfn main() {}\n```"
+        )
+    );
+}
+
+#[gpui::test]
+fn dragging_inside_one_table_copies_only_the_selected_cells(cx: &mut TestAppContext) {
+    let table = "| A | B |\n| --- | --- |\n| one | two |";
+    let (_, mut window) = mount(cx, interactive_state(vec![message("msg_t", false, table)]));
+    window.simulate_resize(gpui::size(gpui::px(900.), gpui::px(700.)));
+    let first = window.debug_bounds("transcript-4-msg_t-0-0-1-0").unwrap();
+    let second = window.debug_bounds("transcript-4-msg_t-0-0-1-1").unwrap();
+    let start = gpui::point(first.origin.x + gpui::px(1.), first.center().y);
+    let end = gpui::point(second.origin.x + gpui::px(200.), second.center().y);
+    window.simulate_mouse_down(start, gpui::MouseButton::Left, Default::default());
+    window.simulate_mouse_move(end, gpui::MouseButton::Left, Default::default());
+    window.simulate_mouse_up(end, gpui::MouseButton::Left, Default::default());
+    window.simulate_keystrokes("cmd-c");
+    assert_eq!(
+        cx.read_from_clipboard()
+            .and_then(|item| item.text())
+            .as_deref(),
+        Some("one\ttwo")
+    );
+}
+
+#[gpui::test]
+fn clicking_a_bubble_opens_an_overlay_that_copies_markdown_and_closes(cx: &mut TestAppContext) {
+    let (_, mut window) = mount(
+        cx,
+        interactive_state(vec![message("msg_a", false, "**Hello** world")]),
+    );
+    window.simulate_resize(gpui::size(gpui::px(900.), gpui::px(700.)));
+    let text = window.debug_bounds("transcript-4-msg_a-0-0").unwrap();
+    window.simulate_click(
+        gpui::point(text.origin.x + gpui::px(4.), text.center().y),
+        Default::default(),
+    );
+    assert!(window.debug_bounds("message-overlay").is_some());
+    assert!(window.debug_bounds("message-undo").is_none());
+    assert!(window.debug_bounds("message-edit").is_none());
+    let copy = window.debug_bounds("message-copy").unwrap();
+    window.simulate_click(copy.center(), Default::default());
+    assert_eq!(
+        cx.read_from_clipboard()
+            .and_then(|item| item.text())
+            .as_deref(),
+        Some("**Hello** world")
+    );
+    assert!(window.debug_bounds("message-overlay").is_none());
+}
+
+#[gpui::test]
+fn escape_dismisses_the_overlay(cx: &mut TestAppContext) {
+    let (_, mut window) = mount(
+        cx,
+        interactive_state(vec![message("msg_a", false, "Hello")]),
+    );
+    window.simulate_resize(gpui::size(gpui::px(900.), gpui::px(700.)));
+    let text = window.debug_bounds("transcript-4-msg_a-0-0").unwrap();
+    window.simulate_click(
+        gpui::point(text.origin.x + gpui::px(4.), text.center().y),
+        Default::default(),
+    );
+    assert!(window.debug_bounds("message-overlay").is_some());
+    window.simulate_keystrokes("escape");
+    assert!(window.debug_bounds("message-overlay").is_none());
+}
+
+#[gpui::test]
+fn undo_is_offered_only_for_queued_messages_and_uses_the_pending_remove_intent(
+    cx: &mut TestAppContext,
+) {
+    let mut state = interactive_state(vec![
+        message("msg_queued", true, "queued prompt"),
+        message("msg_sent", true, "sent prompt"),
+    ]);
+    state.chat.session = Some(ui::SessionRow {
+        id: "ses_q".into(),
+        title: "Session".into(),
+        directory: None,
+        parent_id: None,
+        origin: None,
+        activity: 0,
+        archived: false,
+        pinned: false,
+        ordinary: true,
+        status_known: true,
+        running: true,
+        waiting: false,
+    });
+    state.chat.pending_inputs = ui::Read::Ready(ui::AtRevision {
+        revision: 4,
+        value: vec![ui::PendingInput {
+            id: "msg_queued".into(),
+            text: "queued prompt".into(),
+            delivery: ui::PendingDelivery::Queue,
+        }],
+    });
+    let (actions, mut window) = mount(cx, state);
+    window.simulate_resize(gpui::size(gpui::px(900.), gpui::px(700.)));
+    let sent = window.debug_bounds("transcript-4-msg_sent-0").unwrap();
+    window.simulate_click(
+        gpui::point(sent.origin.x + gpui::px(4.), sent.center().y),
+        Default::default(),
+    );
+    assert!(window.debug_bounds("message-copy").is_some());
+    assert!(window.debug_bounds("message-undo").is_none());
+    window.simulate_keystrokes("escape");
+    let queued = window.debug_bounds("transcript-4-msg_queued-0").unwrap();
+    window.simulate_click(
+        gpui::point(queued.origin.x + gpui::px(4.), queued.center().y),
+        Default::default(),
+    );
+    assert!(window.debug_bounds("message-edit").is_some());
+    let undo = window.debug_bounds("message-undo").unwrap();
+    window.simulate_click(undo.center(), Default::default());
+    assert!(matches!(
+        &actions.borrow()[..],
+        [Intent::ChangePendingInput {
+            revision: 4,
+            session_id,
+            message_id,
+            action: ui::PendingInputAction::Remove,
+        }] if session_id == "ses_q" && message_id == "msg_queued"
+    ));
+}
+
+#[gpui::test]
+fn clicking_a_link_opens_it_without_opening_the_overlay(cx: &mut TestAppContext) {
+    let platform = cx.clone();
+    let (_, mut window) = mount(
+        cx,
+        interactive_state(vec![message(
+            "msg_a",
+            false,
+            "[docs](https://example.test/docs)",
+        )]),
+    );
+    window.simulate_resize(gpui::size(gpui::px(900.), gpui::px(700.)));
+    let text = window.debug_bounds("transcript-4-msg_a-0-0").unwrap();
+    window.simulate_click(
+        gpui::point(text.origin.x + gpui::px(6.), text.center().y),
+        Default::default(),
+    );
+    assert_eq!(
+        platform.opened_url().as_deref(),
+        Some("https://example.test/docs")
+    );
+    assert!(window.debug_bounds("message-overlay").is_none());
+}
+
+#[gpui::test]
+fn relative_file_links_without_a_session_directory_report_why_they_cannot_open(
+    cx: &mut TestAppContext,
+) {
+    let platform = cx.clone();
+    let (_, mut window) = mount(
+        cx,
+        interactive_state(vec![message("msg_a", false, "[lib](./src/lib.rs:3)")]),
+    );
+    window.simulate_resize(gpui::size(gpui::px(900.), gpui::px(700.)));
+    let text = window.debug_bounds("transcript-4-msg_a-0-0").unwrap();
+    window.simulate_click(
+        gpui::point(text.origin.x + gpui::px(4.), text.center().y),
+        Default::default(),
+    );
+    assert_eq!(platform.opened_url(), None);
+    assert!(window.debug_bounds("transcript-feedback").is_some());
 }

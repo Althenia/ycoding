@@ -9,8 +9,8 @@ This folder declares the event log, the projected Session rows and the ledgers a
 | `tables.rs` | The `TableSpec` records and indexes: sequences, events, Sessions, messages, pending inputs, receipts, todos, tasks, context revisions, instructions |
 | `mod.rs` | `TABLES`, the list that `native::catalog` includes in the Core database |
 | `operations.rs` | `append`, sequence reservation and claim, `admit` and `promote`, deletes, pruning, task and notification lookups |
-| `codec.rs` | Record codec version 1 and `Document<T>` |
-| `cleanup.rs` | Expired-Session pages and projection cleanup transactions |
+| `codec.rs` | Record codec (version 1/2 with transparent `compression` raw-deflate framing `version \| 0x80`) and `Document<T>` |
+| `cleanup.rs` | Expired-Session pages, projection cleanup transactions, and bounded terminal `external_invocation` expiry (`delete_expired_external_invocations`) |
 | `tool_result.rs` | Storage of a tool result without a second copy that can be rebuilt from its content |
 
 ## Rules
@@ -20,7 +20,7 @@ This folder declares the event log, the projected Session rows and the ledgers a
 - `admit` inserts the pending row, returns the first admission for a repeated input ID, and rejects an ID used by another Session or kind; Core writes the admission receipt in the same transaction (`apps/core/src/session/pending.rs`). `promote` removes the pending row in the transaction that stores the message, and a pending compaction admission blocks promotion. Do not write either table directly.
 - Child records point at their Session by cascading references; manifest blobs are shared and deleted only through `delete_manifest` after `manifest_references` is zero. Delete a Session only through `delete`.
 - Pruning (`prune_messages`, `prune_events`) is bounded to 50 messages or 100 events and a 2 MiB record budget per call, and deletes strictly below the given sequence. Eligibility, the backup precondition and checkpoint rules stay in `apps/core/src/session/history_pruning.rs`.
-- `cleanup_sessions` returns at most 200 Sessions per page in ascending `(time_updated, id)` order with a strict cutoff. Cleanup never mutates events, sequences, messages, Session rows, revisions or manifest blobs.
+- `cleanup_sessions` returns at most 200 Sessions per page in ascending `(time_updated, id)` order with a strict cutoff. Cleanup never mutates events, sequences, messages, Session rows, revisions or manifest blobs. Terminal `external_invocation` rows (`completed | failed | cancelled | outcome_unknown`) older than the cutoff are pruned in bounded `CLEANUP_ROWS` batches via `delete_expired_external_invocations`, leaving active (`admitted | dispatched`) rows untouched.
 - A stored schema-valued column keeps its complete JSON through `Document<T>`. Do not replace it with a filtered projection.
 - A new or changed table is a catalog change: follow the predecessor steps in the [Store guide](../../AGENTS.md#changing-it).
 

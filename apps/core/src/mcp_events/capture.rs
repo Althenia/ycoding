@@ -303,12 +303,17 @@ pub fn map_event(input: &EventInput) -> Option<Notification> {
                     result.state = State::Failed;
                 }
                 "question_asked" => {
+                    let question = get(change, "question");
                     result.name = Name::QuestionChanged;
-                    result.state = State::Pending;
-                    result.request_id = identifier(
-                        get(change, "question").and_then(|value| get(value, "id")),
-                        false,
-                    );
+                    result.state = if question.and_then(|value| get(value, "deferred"))
+                        == Some(&JsonValue::Bool(true))
+                    {
+                        State::Deferred
+                    } else {
+                        State::Pending
+                    };
+                    result.request_id =
+                        identifier(question.and_then(|value| get(value, "id")), false);
                 }
                 "question_answered" => {
                     result.name = Name::QuestionChanged;
@@ -662,6 +667,23 @@ mod tests {
             timed_out.reason.as_ref().and_then(|v| v.as_str()),
             Some("timed_out")
         );
+    }
+
+    #[test]
+    fn a_review_owned_child_question_is_deferred_not_pending() {
+        let asked = map_event(&event(
+            "session.task.updated.1",
+            "evt_task_q_held",
+            r#"{"sessionID":"ses_child","change":{"type":"question_asked","question":{"id":"qst_restart","text":"held","time":1,"deferred":true}}}"#,
+        ))
+        .expect("deferred question_asked notification");
+        assert_eq!(asked.name, Name::QuestionChanged);
+        assert_eq!(asked.state, State::Deferred);
+        assert_eq!(
+            asked.request_id.as_ref().and_then(|v| v.as_str()),
+            Some("qst_restart")
+        );
+        assert_eq!(asked.source_id.as_str(), Some("qst_restart"));
     }
 
     #[test]

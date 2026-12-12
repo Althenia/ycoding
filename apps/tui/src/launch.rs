@@ -176,7 +176,7 @@ mod unix {
         "managed runtime startup failed; inspect the runtime log or use service stop";
 
     pub(crate) enum Target {
-        Explicit(Endpoint),
+        Explicit(Endpoint, bool),
         Managed(Managed),
         Private(Box<Private>),
     }
@@ -284,8 +284,12 @@ mod unix {
     }
 
     impl Target {
+        pub(crate) fn is_remote(&self) -> bool {
+            matches!(self, Self::Explicit(_, true))
+        }
+
         pub(crate) fn frontend_package_cache(&self) -> Option<PathBuf> {
-            if matches!(self, Self::Explicit(_)) {
+            if matches!(self, Self::Explicit(_, _)) {
                 return None;
             }
             let base = PathBuf::from(
@@ -310,9 +314,26 @@ mod unix {
             }
             let target = match options.mode {
                 Mode::Explicit(url) => {
-                    Self::Explicit(Endpoint::explicit(&url, explicit_password()).map_err(|_| {
-                        io::Error::other("--server requires an HTTP(S) origin without credentials")
-                    })?)
+                    let remote = url::Url::parse(&url).ok().is_some_and(|parsed| {
+                        !matches!(
+                            parsed.host(),
+                            Some(url::Host::Domain(host)) if host.eq_ignore_ascii_case("localhost")
+                        ) && !matches!(
+                            parsed.host(),
+                            Some(url::Host::Ipv4(ip)) if ip.is_loopback()
+                        ) && !matches!(
+                            parsed.host(),
+                            Some(url::Host::Ipv6(ip)) if ip.is_loopback()
+                        )
+                    });
+                    Self::Explicit(
+                        Endpoint::explicit(&url, explicit_password()).map_err(|_| {
+                            io::Error::other(
+                                "--server requires an HTTP(S) origin without credentials",
+                            )
+                        })?,
+                        remote,
+                    )
                 }
                 Mode::Managed => {
                     select_biased! {
@@ -332,7 +353,9 @@ mod unix {
 
         pub(crate) async fn connect(&mut self) -> io::Result<Client> {
             match self {
-                Self::Explicit(endpoint) => connect(endpoint.clone()).await.map_err(client_error),
+                Self::Explicit(endpoint, _) => {
+                    connect(endpoint.clone()).await.map_err(client_error)
+                }
                 Self::Managed(managed) => managed.connect().await,
                 Self::Private(private) => {
                     if private.child.try_wait()?.is_some() {
@@ -373,7 +396,7 @@ mod unix {
         pub(crate) fn retry_initial_connect(&self, error: &io::Error) -> bool {
             match self {
                 Self::Managed(_) | Self::Private(_) => false,
-                Self::Explicit(_) => {
+                Self::Explicit(_, _) => {
                     matches!(
                         error.kind(),
                         io::ErrorKind::ConnectionRefused
@@ -1533,8 +1556,10 @@ mod unix {
                 },
                 initial: true,
             });
-            let explicit =
-                Target::Explicit(Endpoint::explicit("http://127.0.0.1:1", None).unwrap());
+            let explicit = Target::Explicit(
+                Endpoint::explicit("http://127.0.0.1:1", None).unwrap(),
+                false,
+            );
             let child = std::process::Command::new("/bin/sh")
                 .args(["-c", "exit 0"])
                 .spawn()

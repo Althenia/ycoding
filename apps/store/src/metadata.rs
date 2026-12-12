@@ -1,6 +1,6 @@
 use crate::catalog::definition;
 use crate::{Catalog, Error};
-use redb::{Database, Durability, ReadTransaction, ReadableDatabase, TableHandle};
+use redb::{Database, Durability, ReadTransaction, ReadableDatabase, ReadableTable, TableHandle};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Metadata {

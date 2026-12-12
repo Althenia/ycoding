@@ -132,7 +132,9 @@ impl Protocol for AcpProtocol {
         let mut tool_payloads = JsonObject::new();
         for message in &request.messages {
             for part in &message.content {
-                if let llm::Part::ToolResult(result) = part {
+                if let llm::Part::ToolResult(result) = part
+                    && result.provider_executed != Some(true)
+                {
                     tool_payloads.insert(
                         result.id.clone(),
                         downstream::ToolResultPayload::from_llm_tool_result(result).encode_wire(),
@@ -215,6 +217,7 @@ struct Live {
     deferred_context: bool,
     selection: Vec<(String, String)>,
     context: Option<(u64, u64)>,
+    provider_tools: ProviderTools,
 }
 
 struct Prepared {
@@ -351,6 +354,7 @@ impl Host {
         let mut route = Route::openai_chat();
         route.id = "antigravity-acp".into();
         route.provider = ycoding_schema::provider::Id("antigravity".into());
+        route.provider_metadata_key = Some("antigravity".into());
         route.protocol = Arc::new(AcpProtocol);
         route.transport = Transport::Language(Arc::new(Attempt {
             host: self.clone(),
@@ -815,6 +819,7 @@ async fn run(
             deferred_context: false,
             selection: selection.options.clone(),
             context: None,
+            provider_tools: ProviderTools::default(),
         }
     };
     let outcome = {
@@ -836,6 +841,7 @@ async fn run(
                 &tools,
                 &live.name_map,
                 &mut live.permissions,
+                &mut live.provider_tools,
                 sender,
             ))
             .await
@@ -1774,18 +1780,447 @@ fn meaningful_text(text: &str) -> bool {
 }
 
 #[cfg(unix)]
-struct PumpState {
+struct ProviderTool {
+    name: String,
+    title: String,
+    kind: schema::ToolKind,
+    status: schema::ToolCallStatus,
+    raw_input: Option<Value>,
+    raw_output: Option<Value>,
+    content: Vec<schema::ToolCallContent>,
+    locations: Vec<schema::ToolCallLocation>,
+    announced: bool,
+}
+
+#[cfg(unix)]
+impl ProviderTool {
+    fn apply(&mut self, fields: schema::ToolCallUpdateFields) {
+        if let Some(title) = fields.title.filter(|title| !title.trim().is_empty()) {
+            self.title = title;
+        }
+        if let Some(kind) = fields.kind {
+            self.kind = kind;
+        }
+        if let Some(status) = fields.status {
+            self.status = status;
+        }
+        if fields.raw_input.is_some() {
+            self.raw_input = fields.raw_input;
+        }
+        if fields.raw_output.is_some() {
+            self.raw_output = fields.raw_output;
+        }
+        if let Some(content) = fields.content {
+            self.content = content;
+        }
+        if let Some(locations) = fields.locations {
+            self.locations = locations;
+        }
+    }
+
+    fn started(&self) -> bool {
+        self.raw_input.is_some() || self.status != schema::ToolCallStatus::Pending
+    }
+
+    fn settled(&self) -> bool {
+        matches!(
+            self.status,
+            schema::ToolCallStatus::Completed | schema::ToolCallStatus::Failed
+        )
+    }
+}
+
+#[cfg(unix)]
+#[derive(Default)]
+struct ProviderTools {
+    open: std::collections::BTreeMap<String, ProviderTool>,
+    closed: std::collections::BTreeSet<String>,
+}
+
+#[cfg(unix)]
+impl ProviderTools {
+    fn next_step(&mut self) {
+        for tool in self.open.values_mut() {
+            tool.announced = false;
+        }
+    }
+
+    fn retire(&mut self) {
+        let open = std::mem::take(&mut self.open);
+        self.closed.extend(open.into_keys());
+    }
+}
+
+#[cfg(unix)]
+struct PumpState<'a> {
     text: bool,
     reasoning: bool,
     answered: bool,
     context: Option<(u64, u64)>,
+    tools: &'a mut ProviderTools,
+}
+
+#[cfg(unix)]
+fn bridged_mcp_tool_name(name: &str, name_map: &downstream::NameMap) -> bool {
+    if let Some(rest) = name.strip_prefix("mcp_ycoding_") {
+        return name_map.logical_from_mcp(rest).is_some()
+            || rest.split_once('_').is_some_and(|(hash, suffix)| {
+                hash.len() == 8
+                    && hash.bytes().all(|byte| byte.is_ascii_hexdigit())
+                    && name_map.logical_from_mcp(suffix).is_some()
+            });
+    }
+    name.strip_prefix("mcp__ycoding__")
+        .is_some_and(|rest| name_map.logical_from_mcp(rest).is_some())
+}
+
+#[cfg(unix)]
+fn bridged_tool_call(
+    id: &str,
+    fields: &schema::ToolCallUpdateFields,
+    permissions: &Permissions,
+    name_map: &downstream::NameMap,
+) -> bool {
+    permissions.contains_key(id)
+        || fields
+            .name
+            .as_deref()
+            .is_some_and(|name| bridged_mcp_tool_name(name, name_map))
+        || fields
+            .title
+            .as_deref()
+            .is_some_and(|title| bridged_mcp_tool_name(title.trim(), name_map))
+        || fields
+            .raw_input
+            .as_ref()
+            .and_then(Value::as_object)
+            .is_some_and(|input| {
+                input
+                    .get("ServerName")
+                    .and_then(Value::as_str)
+                    .is_some_and(is_bridged_ycoding_server)
+                    && input
+                        .get("ToolName")
+                        .and_then(Value::as_str)
+                        .is_some_and(|tool| name_map.logical_from_mcp(tool).is_some())
+            })
+}
+
+#[cfg(unix)]
+fn provider_tool_name(fields: &schema::ToolCallUpdateFields) -> String {
+    fn nonempty(value: Option<&str>) -> Option<&str> {
+        value.map(str::trim).filter(|value| !value.is_empty())
+    }
+    let name = nonempty(fields.name.as_deref());
+    if matches!(name, None | Some("call_mcp_tool"))
+        && let Some(input) = fields.raw_input.as_ref().and_then(Value::as_object)
+        && let Some(server) = nonempty(input.get("ServerName").and_then(Value::as_str))
+        && let Some(tool) = nonempty(input.get("ToolName").and_then(Value::as_str))
+    {
+        return format!("{server}/{tool}");
+    }
+    if let Some(name) = name {
+        return name.to_owned();
+    }
+    if let Some(title) = nonempty(fields.title.as_deref()).filter(|title| {
+        title.bytes().all(|byte| {
+            byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.' | b'/' | b':')
+        })
+    }) {
+        return title.to_owned();
+    }
+    let kind = fields
+        .kind
+        .and_then(|kind| serde_json::to_value(kind).ok())
+        .and_then(|kind| kind.as_str().map(str::to_owned))
+        .unwrap_or_else(|| "other".to_owned());
+    format!("acp_{kind}")
+}
+
+#[cfg(unix)]
+fn provider_tool_input(raw_input: Option<&Value>) -> Value {
+    match raw_input {
+        Some(Value::Object(_)) => raw_input.cloned().unwrap_or_default(),
+        Some(Value::String(text)) => match serde_json::from_str::<Value>(text) {
+            Ok(Value::Object(map)) => Value::Object(map),
+            _ => json!({"value": text}),
+        },
+        Some(Value::Null) | None => json!({}),
+        Some(other) => json!({"value": other}),
+    }
+}
+
+#[cfg(unix)]
+fn provider_tool_state(tool: &ProviderTool) -> Value {
+    let mut state = serde_json::Map::new();
+    if !tool.title.trim().is_empty() {
+        state.insert("title".into(), Value::String(tool.title.clone()));
+    }
+    if let Ok(kind) = serde_json::to_value(tool.kind) {
+        state.insert("kind".into(), kind);
+    }
+    if !tool.locations.is_empty() {
+        state.insert(
+            "locations".into(),
+            Value::Array(
+                tool.locations
+                    .iter()
+                    .map(|location| {
+                        let mut entry = serde_json::Map::new();
+                        entry.insert(
+                            "path".into(),
+                            Value::String(location.path.to_string_lossy().into_owned()),
+                        );
+                        if let Some(line) = location.line {
+                            entry.insert("line".into(), json!(line));
+                        }
+                        Value::Object(entry)
+                    })
+                    .collect(),
+            ),
+        );
+    }
+    json!({"antigravity": state})
+}
+
+#[cfg(unix)]
+fn provider_tool_output(tool: &ProviderTool) -> (Value, Value) {
+    let mut structured = match &tool.raw_output {
+        Some(Value::Object(map)) => map.clone(),
+        _ => serde_json::Map::new(),
+    };
+    let mut content = Vec::new();
+    let mut diffs = Vec::new();
+    let mut terminals = Vec::new();
+    let mut sessions = Vec::new();
+    let mut media = Vec::new();
+    for item in &tool.content {
+        match item {
+            schema::ToolCallContent::Content(wrapped) => match &wrapped.content {
+                schema::ContentBlock::Text(text) => content.push(text.text.clone()),
+                schema::ContentBlock::ResourceLink(link) => content.push(if link.name.is_empty() {
+                    link.uri.clone()
+                } else {
+                    format!("{}: {}", link.name, link.uri)
+                }),
+                schema::ContentBlock::Resource(resource) => match &resource.resource {
+                    schema::EmbeddedResourceResource::TextResourceContents(text) => {
+                        content.push(text.text.clone());
+                    }
+                    schema::EmbeddedResourceResource::BlobResourceContents(blob) => {
+                        media.push(json!({"type": "resource", "uri": blob.uri, "mimeType": blob.mime_type}));
+                    }
+                    _ => {}
+                },
+                schema::ContentBlock::Image(image) => {
+                    media.push(
+                        json!({"type": "image", "mimeType": image.mime_type, "uri": image.uri}),
+                    );
+                }
+                schema::ContentBlock::Audio(audio) => {
+                    media.push(json!({"type": "audio", "mimeType": audio.mime_type}));
+                }
+                _ => {}
+            },
+            schema::ToolCallContent::Diff(diff) => diffs.push(json!({
+                "path": diff.path.to_string_lossy(),
+                "oldText": diff.old_text,
+                "newText": diff.new_text,
+            })),
+            schema::ToolCallContent::Terminal(terminal) => {
+                terminals.push(Value::String(terminal.terminal_id.0.as_ref().to_owned()));
+            }
+            schema::ToolCallContent::Session(reference) => {
+                sessions.push(Value::String(reference.session_id.0.as_ref().to_owned()));
+            }
+            _ => {}
+        }
+    }
+    match &tool.raw_output {
+        Some(Value::String(text)) if content.is_empty() => content.push(text.clone()),
+        Some(Value::String(text)) if content.join("\n") == *text => {}
+        Some(Value::Object(_) | Value::Null) | None => {}
+        Some(other) => {
+            structured.insert("output".into(), other.clone());
+        }
+    }
+    for (key, values) in [
+        ("diffs", diffs),
+        ("terminals", terminals),
+        ("sessions", sessions),
+        ("media", media),
+    ] {
+        if !values.is_empty() {
+            structured.insert(key.into(), Value::Array(values));
+        }
+    }
+    let result = match content.as_slice() {
+        [] => json!({"type": "json", "value": structured}),
+        [text] => json!({"type": "text", "value": text}),
+        _ => json!({
+            "type": "content",
+            "value": content.iter().map(|text| json!({"type": "text", "text": text})).collect::<Vec<_>>(),
+        }),
+    };
+    let output = json!({
+        "structured": structured,
+        "content": content.iter().map(|text| json!({"type": "text", "text": text})).collect::<Vec<_>>(),
+    });
+    (result, output)
+}
+
+#[cfg(unix)]
+fn provider_tool_error(tool: &ProviderTool) -> (String, Option<Value>) {
+    let reported = tool.raw_output.as_ref().and_then(|value| match value {
+        Value::String(text) => Some(text.trim().to_owned()),
+        Value::Object(map) => map
+            .get("message")
+            .or_else(|| map.get("error"))
+            .and_then(Value::as_str)
+            .map(|text| text.trim().to_owned()),
+        _ => None,
+    });
+    let message = reported
+        .filter(|text| !text.is_empty())
+        .or_else(|| {
+            let texts = tool
+                .content
+                .iter()
+                .filter_map(|item| match item {
+                    schema::ToolCallContent::Content(wrapped) => match &wrapped.content {
+                        schema::ContentBlock::Text(text) if !text.text.trim().is_empty() => {
+                            Some(text.text.trim())
+                        }
+                        _ => None,
+                    },
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            (!texts.is_empty()).then(|| texts.join("\n"))
+        })
+        .unwrap_or_else(|| match tool.title.trim() {
+            "" => format!("{} failed", tool.name),
+            title => format!("{title} failed"),
+        });
+    let error = tool
+        .raw_output
+        .clone()
+        .filter(|value| !matches!(value, Value::Null | Value::String(_)));
+    (message, error)
+}
+
+#[cfg(unix)]
+async fn track_provider_tool(
+    sender: &async_channel::Sender<Result<ycoding_schema::JsonValue, ycoding_ai::Error>>,
+    state: &mut PumpState<'_>,
+    id: &str,
+    fields: schema::ToolCallUpdateFields,
+) -> Result<(), ycoding_ai::Error> {
+    let tool = match state.tools.open.entry(id.to_owned()) {
+        std::collections::btree_map::Entry::Occupied(entry) => {
+            let tool = entry.into_mut();
+            tool.apply(fields);
+            tool
+        }
+        std::collections::btree_map::Entry::Vacant(entry) => {
+            let mut tool = ProviderTool {
+                name: provider_tool_name(&fields),
+                title: String::new(),
+                kind: schema::ToolKind::default(),
+                status: schema::ToolCallStatus::default(),
+                raw_input: None,
+                raw_output: None,
+                content: Vec::new(),
+                locations: Vec::new(),
+                announced: false,
+            };
+            tool.apply(fields);
+            entry.insert(tool)
+        }
+    };
+    if !tool.started() {
+        return Ok(());
+    }
+    if !tool.announced {
+        tool.announced = true;
+        if state.reasoning {
+            emit(sender, json!({"type":"reasoning-end","id":"reasoning"})).await?;
+            state.reasoning = false;
+        }
+        if state.text {
+            emit(sender, json!({"type":"text-end","id":"text"})).await?;
+            state.text = false;
+        }
+        emit(
+            sender,
+            json!({
+                "type": "tool-call",
+                "toolCallId": id,
+                "toolName": tool.name,
+                "input": provider_tool_input(tool.raw_input.as_ref()).to_string(),
+                "providerExecuted": true,
+                "providerMetadata": provider_tool_state(tool),
+            }),
+        )
+        .await?;
+    }
+    if !tool.settled() {
+        return Ok(());
+    }
+    let frame = if tool.status == schema::ToolCallStatus::Completed {
+        let (result, output) = provider_tool_output(tool);
+        json!({
+            "type": "tool-result",
+            "toolCallId": id,
+            "toolName": tool.name,
+            "providerExecuted": true,
+            "result": result,
+            "output": output,
+        })
+    } else {
+        let (message, error) = provider_tool_error(tool);
+        json!({
+            "type": "tool-error",
+            "toolCallId": id,
+            "toolName": tool.name,
+            "message": message,
+            "error": error,
+        })
+    };
+    state.tools.open.remove(id);
+    state.tools.closed.insert(id.to_owned());
+    emit(sender, frame).await
+}
+
+#[cfg(unix)]
+async fn handle_tool_update(
+    sender: &async_channel::Sender<Result<ycoding_schema::JsonValue, ycoding_ai::Error>>,
+    state: &mut PumpState<'_>,
+    name_map: &downstream::NameMap,
+    permissions: &Permissions,
+    update: schema::ToolCallUpdate,
+) -> Result<(), ycoding_ai::Error> {
+    let id = update.tool_call_id.0.as_ref();
+    if id.is_empty() || state.tools.closed.contains(id) {
+        return Ok(());
+    }
+    if !state.tools.open.get(id).is_some_and(|tool| tool.started())
+        && bridged_tool_call(id, &update.fields, permissions, name_map)
+    {
+        state.tools.open.remove(id);
+        state.tools.closed.insert(id.to_owned());
+        return Ok(());
+    }
+    track_provider_tool(sender, state, id, update.fields).await
 }
 
 #[cfg(unix)]
 async fn handle_session_update(
     message: agent_client_protocol::UntypedMessage,
     session: &schema::SessionId,
-    state: &mut PumpState,
+    name_map: &downstream::NameMap,
+    permissions: &Permissions,
+    state: &mut PumpState<'_>,
     sender: &async_channel::Sender<Result<ycoding_schema::JsonValue, ycoding_ai::Error>>,
 ) -> Result<(), ycoding_ai::Error> {
     if message.method != "session/update"
@@ -1805,7 +2240,10 @@ async fn handle_session_update(
         }
         return Ok(());
     }
-    if !matches!(kind, "agent_message_chunk" | "agent_thought_chunk") {
+    if !matches!(
+        kind,
+        "agent_message_chunk" | "agent_thought_chunk" | "tool_call" | "tool_call_update"
+    ) {
         return Ok(());
     }
     let update: schema::SessionNotification =
@@ -1847,6 +2285,13 @@ async fn handle_session_update(
                 )
                 .await?;
             }
+        }
+        schema::SessionUpdate::ToolCall(call) => {
+            let update = schema::ToolCallUpdate::from(call);
+            handle_tool_update(sender, state, name_map, permissions, update).await?;
+        }
+        schema::SessionUpdate::ToolCallUpdate(update) => {
+            handle_tool_update(sender, state, name_map, permissions, update).await?;
         }
         _ => {}
     }
@@ -1896,14 +2341,14 @@ async fn handle_incoming(
     tools: &[Value],
     name_map: &downstream::NameMap,
     permissions: &mut Permissions,
-    state: &mut PumpState,
+    state: &mut PumpState<'_>,
     sender: &async_channel::Sender<Result<ycoding_schema::JsonValue, ycoding_ai::Error>>,
 ) -> Result<bool, ycoding_ai::Error> {
     let failed =
         |phase| ycoding_ai::Error::output(format!("ACP provider protocol failed: {phase}"));
     match event {
         Incoming::Notification(message) => {
-            handle_session_update(message, session, state, sender).await?;
+            handle_session_update(message, session, name_map, permissions, state, sender).await?;
             Ok(false)
         }
         Incoming::Request(message, responder) if message.method == "session/request_permission" => {
@@ -2003,8 +2448,9 @@ async fn finish_pump_response(
     client: &mut Client,
     response: agent_client_protocol::Result<PromptResponse>,
     session: &schema::SessionId,
+    name_map: &downstream::NameMap,
     permissions: &Permissions,
-    mut state: PumpState,
+    mut state: PumpState<'_>,
     sender: &async_channel::Sender<Result<ycoding_schema::JsonValue, ycoding_ai::Error>>,
 ) -> Result<PromptOutcome, ycoding_ai::Error> {
     let failed =
@@ -2012,7 +2458,8 @@ async fn finish_pump_response(
     while let Ok(event) = client.incoming.try_recv() {
         match event {
             Incoming::Notification(message) => {
-                handle_session_update(message, session, &mut state, sender).await?;
+                handle_session_update(message, session, name_map, permissions, &mut state, sender)
+                    .await?;
             }
             Incoming::Request(_, responder) => {
                 let _ = (*responder)
@@ -2028,6 +2475,7 @@ async fn finish_pump_response(
             }
             Ok(response)
         });
+    state.tools.retire();
     Ok(PromptOutcome::Finished {
         text: state.text,
         reasoning: state.reasoning,
@@ -2134,6 +2582,7 @@ async fn pump(
     tools: &[Value],
     name_map: &downstream::NameMap,
     permissions: &mut Permissions,
+    provider_tools: &mut ProviderTools,
     sender: &async_channel::Sender<Result<ycoding_schema::JsonValue, ycoding_ai::Error>>,
 ) -> Result<PromptOutcome, ycoding_ai::Error> {
     let failed =
@@ -2143,7 +2592,9 @@ async fn pump(
         reasoning: false,
         answered: false,
         context: None,
+        tools: provider_tools,
     };
+    state.tools.next_step();
     use futures_util::FutureExt;
     let mut batch: Vec<(String, Proposal)> = Vec::new();
     let mut settle_deadline: Option<std::time::Instant> = None;
@@ -2190,6 +2641,7 @@ async fn pump(
                         client,
                         response,
                         session,
+                        name_map,
                         permissions,
                         state,
                         sender,
@@ -2302,8 +2754,16 @@ async fn pump(
             }
             BatchEvent::Response(response) => {
                 cancel_batch(&mut batch, "ACP prompt ended before tool execution");
-                return finish_pump_response(client, response, session, permissions, state, sender)
-                    .await;
+                return finish_pump_response(
+                    client,
+                    response,
+                    session,
+                    name_map,
+                    permissions,
+                    state,
+                    sender,
+                )
+                .await;
             }
             BatchEvent::Timeout => {
                 return Ok(PromptOutcome::Tools {

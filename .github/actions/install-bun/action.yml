@@ -7,7 +7,7 @@ runs:
     - name: Pin Bun version
       id: bun-pin
       shell: bash
-      run: echo "version=1.4.4" >> "$GITHUB_OUTPUT"
+      run: echo "version=1.4.5" >> "$GITHUB_OUTPUT"
 
     - name: Get baseline download URL
       id: bun-url

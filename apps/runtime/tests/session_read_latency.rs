@@ -815,7 +815,7 @@ fn demand_session_usage(
     sessions: &ycoding_core::session::store::Service,
     id: &ycoding_core::ycoding_schema::session::Id,
 ) {
-    sessions.request_usage(Some(id), None).unwrap();
+    sessions.request_usage(Some(id), None, None).unwrap();
 }
 
 async fn health_request(origin: &str) -> u128 {
@@ -839,7 +839,7 @@ async fn health_request(origin: &str) -> u128 {
 }
 
 #[compio::test]
-async fn storage_bounded_growth_snapshot_retention_and_reclamation() {
+async fn storage_bounded_growth_snapshot_retention_and_page_reuse() {
     use ycoding_core::ycoding_store::{
         KeyPart, Metadata, Options, Store, native,
         project::{Project, ProjectTable},
@@ -965,15 +965,8 @@ async fn storage_bounded_growth_snapshot_retention_and_reclamation() {
     let after_churn = client.storage_metrics().unwrap();
     let held_snap = client.snapshot().unwrap();
     assert_eq!(client.active_snapshots(), 1);
-    assert!(
-        !client.reclaim_compacted().unwrap().await.unwrap(),
-        "reclaim_compacted must report false when an active snapshot prevents compaction"
-    );
     drop(held_snap);
     assert_eq!(client.active_snapshots(), 0);
-
-    let _ = client.reclaim_compacted().unwrap().await.unwrap();
-    let after_reclaim_1 = client.storage_metrics().unwrap();
 
     for round in rounds..(rounds * 2) {
         let idx = round % 20;
@@ -994,36 +987,219 @@ async fn storage_bounded_growth_snapshot_retention_and_reclamation() {
             .await
             .unwrap();
     }
-    let _ = client.reclaim_compacted().unwrap().await.unwrap();
-    let after_reclaim_2 = client.storage_metrics().unwrap();
+    let after_rechurn = client.storage_metrics().unwrap();
 
     let delta_bytes = after_churn
         .physical_bytes
         .saturating_sub(baseline.physical_bytes);
     let bytes_per_mutation = delta_bytes as f64 / rounds as f64;
     let amp_ratio =
-        after_reclaim_2.physical_bytes as f64 / after_reclaim_2.logical_live_bytes.max(1) as f64;
+        after_rechurn.physical_bytes as f64 / after_rechurn.logical_live_bytes.max(1) as f64;
     println!(
-        "storage_metrics baseline_phys={} baseline_live={} after_churn_phys={} reclaimable={} after_reclaim1_phys={} after_reclaim2_phys={} live_final={} index_bytes={} amp_ratio={:.2} bytes_per_mut={:.1} writes={}",
+        "storage_metrics baseline_phys={} baseline_live={} after_churn_phys={} reclaimable={} after_rechurn_phys={} live_final={} index_bytes={} amp_ratio={:.2} bytes_per_mut={:.1} writes={}",
         baseline.physical_bytes,
         baseline.logical_live_bytes,
         after_churn.physical_bytes,
         after_churn.estimated_reclaimable_bytes,
-        after_reclaim_1.physical_bytes,
-        after_reclaim_2.physical_bytes,
-        after_reclaim_2.logical_live_bytes,
-        after_reclaim_2.index_bytes,
+        after_rechurn.physical_bytes,
+        after_rechurn.logical_live_bytes,
+        after_rechurn.index_bytes,
         amp_ratio,
         bytes_per_mutation,
-        after_reclaim_2.committed_writes,
+        after_rechurn.committed_writes,
     );
     assert!(
-        after_reclaim_2.physical_bytes <= after_reclaim_1.physical_bytes.saturating_mul(2),
-        "repeated bounded-state mutations must stabilize after reclamation: r1={} r2={}",
-        after_reclaim_1.physical_bytes,
-        after_reclaim_2.physical_bytes
+        after_rechurn.physical_bytes <= after_churn.physical_bytes.saturating_mul(2),
+        "repeated bounded-state mutations must stabilize through page reuse: first={} second={}",
+        after_churn.physical_bytes,
+        after_rechurn.physical_bytes
     );
 
+    store.shutdown().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[compio::test]
+async fn session_snapshot_stays_prompt_while_retention_deletes_a_large_family() {
+    use std::time::Instant;
+    use ycoding_core::ycoding_store::{
+        Metadata, Options, Store, backup, native,
+        project::{Project, ProjectTable},
+        session::{Message, MessageTable, Session, SessionTable},
+    };
+
+    const DAY: i64 = 24 * 60 * 60 * 1000;
+    const NOW: i64 = 100 * DAY;
+    const STALE: i64 = NOW - 30 * DAY;
+    const CHILDREN: usize = 39;
+    const MESSAGES: usize = 150;
+    const BOUND: Duration = Duration::from_millis(250);
+
+    fn session(id: &str, parent: Option<&str>, updated: i64) -> Session {
+        Session {
+            id: id.into(),
+            project_id: "proj_family".into(),
+            workspace_id: None,
+            parent_id: parent.map(Into::into),
+            fork_session_id: None,
+            fork_message_id: None,
+            fork_seq: None,
+            directory: "/tmp/family".into(),
+            path: None,
+            title: id.into(),
+            cost: 0.0,
+            tokens_input: 0,
+            tokens_output: 0,
+            tokens_reasoning: 0,
+            tokens_cache_read: 0,
+            tokens_cache_write: 0,
+            revert: None,
+            permission: None,
+            autonomy: None,
+            autonomy_revision: 0,
+            orchestration_revision: 0,
+            agent: Some("build".into()),
+            model: None,
+            profile_binding: None,
+            daybreak: None,
+            time_created: updated,
+            time_updated: updated,
+            time_archived: None,
+            time_active: None,
+            time_pinned: None,
+            time_suspended: None,
+            usage_pruned_through: None,
+            origin: None,
+            scope: "bound".into(),
+        }
+    }
+
+    fn transcript(
+        client: &ycoding_core::ycoding_store::Client,
+        id: &str,
+        parent: Option<&str>,
+        updated: i64,
+        messages: usize,
+    ) {
+        let row = session(id, parent, updated);
+        let id = id.to_owned();
+        let pad = "x".repeat(8 * 1024);
+        client
+            .submit(move |tx| {
+                tx.put::<SessionTable>(&row)?;
+                for seq in 0..messages as i64 {
+                    tx.put::<MessageTable>(&Message {
+                        id: format!("msg_{id}_{seq:04}").as_str().into(),
+                        session_id: id.as_str().into(),
+                        type_: "assistant".into(),
+                        seq,
+                        time_created: updated,
+                        time_updated: updated,
+                        data: parse_json(&format!(r#"{{"pad":"{pad}"}}"#)).unwrap(),
+                    })?;
+                }
+                Ok(())
+            })
+            .unwrap()
+            .wait()
+            .unwrap();
+    }
+
+    let dir = std::env::temp_dir().join(format!(
+        "ycoding-retention-read-{}-{}",
+        std::process::id(),
+        now_ms()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let store = Store::initialize(
+        dir.join("core.redb"),
+        Options::core(),
+        native::catalog(native::DatabaseKind::Core),
+        Metadata::new([43; 16], 1),
+    )
+    .unwrap();
+    let client = store.client();
+    client
+        .submit(|tx| {
+            tx.put::<ProjectTable>(&Project {
+                id: "proj_family".into(),
+                worktree: "/tmp/family".into(),
+                vcs: None,
+                name: Some("family".into()),
+                icon_url: None,
+                icon_url_override: None,
+                icon_color: None,
+                commands: None,
+                sandboxes: Vec::new(),
+                time_created: 1,
+                time_updated: 1,
+                time_initialized: None,
+            })?;
+            tx.put::<SessionTable>(&session("ses_live", None, NOW))
+        })
+        .unwrap()
+        .wait()
+        .unwrap();
+    assert_eq!(
+        client.prepare_pruning(NOW, |_| Ok(u64::MAX)).unwrap(),
+        backup::Status::Ready
+    );
+    transcript(&client, "ses_stale_root", None, STALE, MESSAGES);
+    for child in 0..CHILDREN {
+        transcript(
+            &client,
+            &format!("ses_stale_child_{child:02}"),
+            Some("ses_stale_root"),
+            STALE,
+            MESSAGES,
+        );
+    }
+    transcript(&client, "ses_kept", None, NOW, 4 * MESSAGES);
+
+    let done = Arc::new(AtomicBool::new(false));
+    let reader = {
+        let client = client.clone();
+        let done = done.clone();
+        std::thread::spawn(move || {
+            let sessions = ycoding_core::session::store::Service::new(client);
+            let activity = ycoding_core::generation_activity::Service::new(0, 0);
+            let live = ycoding_core::ycoding_schema::session::Id::new("ses_live").unwrap();
+            let mut latencies = Vec::new();
+            while !done.load(Ordering::Acquire) {
+                let started = Instant::now();
+                let snapshot = sessions.snapshot(&live, 100, None, &activity).unwrap();
+                latencies.push(started.elapsed());
+                assert_eq!(snapshot.session.id, live);
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            latencies
+        })
+    };
+
+    let sessions = ycoding_core::session::store::Service::new(client.clone());
+    let started = Instant::now();
+    let sweep = sessions.retain(NOW, 7, Vec::new).await.unwrap();
+    let swept = started.elapsed();
+    done.store(true, Ordering::Release);
+    let mut latencies = reader.join().unwrap();
+    latencies.sort_unstable();
+    let slowest = *latencies.last().unwrap();
+    println!(
+        "retention_sweep_ms={} snapshot_reads={} snapshot_p50_us={} snapshot_max_ms={}",
+        swept.as_millis(),
+        latencies.len(),
+        latencies[latencies.len() / 2].as_micros(),
+        slowest.as_millis()
+    );
+
+    assert!(sweep.failures.is_empty(), "{:?}", sweep.failures);
+    assert_eq!(sweep.deleted, CHILDREN + 1);
+    assert!(
+        slowest < BOUND,
+        "session snapshot waited {slowest:?} behind retention maintenance"
+    );
+
+    drop((sessions, client));
     store.shutdown().unwrap();
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -1471,7 +1647,7 @@ async fn cqrs_scale_inventory_benchmark() {
         let (a0, _, c0) = alloc_snapshot();
         for _ in 0..read_iters {
             let t0 = Instant::now();
-            sessions.usage(&family).unwrap();
+            sessions.usage(&family, None).unwrap();
             session_samples.push(t0.elapsed().as_micros());
         }
         let (a1, _, c1) = alloc_snapshot();
@@ -1504,7 +1680,7 @@ async fn cqrs_scale_inventory_benchmark() {
             let t0 = Instant::now();
             assert!(views.publish().unwrap());
             republish_samples.push(t0.elapsed().as_micros());
-            sessions.usage(&family).unwrap();
+            sessions.usage(&family, None).unwrap();
             let t0 = Instant::now();
             engine.prepare_presentations().unwrap();
             refresh_samples.push(t0.elapsed().as_micros());
@@ -1877,12 +2053,6 @@ async fn cqrs_scale_inventory_benchmark() {
             client.active_snapshots(),
         );
         print_storage(&format!("t{tier}_churned"), &metrics);
-        let reclaimed = client.reclaim_compacted().unwrap().await.unwrap();
-        println!("scale_tier={tier} reclaim_compacted={reclaimed}");
-        print_storage(
-            &format!("t{tier}_reclaimed"),
-            &client.storage_metrics().unwrap(),
-        );
         print_resources(&format!("t{tier}_end"));
 
         drop(views);
@@ -2358,9 +2528,7 @@ async fn runtime_wire_scale_benchmark() {
             print_resources(&format!("sustained_cycles_{}", cycle + 1));
         }
     }
-    let reclaimed = store.reclaim_compacted().unwrap().await.unwrap();
-    println!("sustained reclaim_compacted={reclaimed}");
-    print_storage("sustained_reclaimed", &store.storage_metrics().unwrap());
+    print_storage("sustained_end", &store.storage_metrics().unwrap());
 
     server.shutdown().await.unwrap();
     fixture.close().await;

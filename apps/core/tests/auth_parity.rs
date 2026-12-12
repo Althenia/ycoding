@@ -378,8 +378,18 @@ sys.exit({exit})
 }
 
 #[cfg(unix)]
+fn now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis()
+        .try_into()
+        .unwrap()
+}
+
 #[compio::test]
 async fn registry_managed_cli_enrollment_persists_only_source_and_emits_after_storage() {
+    let base = now();
     use std::os::unix::fs::PermissionsExt;
     use ycoding_core::resources::{
         auth::integration::{Event, Registry},
@@ -452,7 +462,7 @@ if code == 'fixture#external\n':
             "claude-code".into(),
             ycoding_schema::integration::Inputs(ycoding_schema::JsonObject::new()),
             Some("Work".into()),
-            0,
+            base,
         )
         .await
         .unwrap();
@@ -469,12 +479,17 @@ if code == 'fixture#external\n':
             "claude-code".into(),
             ycoding_schema::integration::Inputs(ycoding_schema::JsonObject::new()),
             Some("Work".into()),
-            0,
+            base,
         )
         .await
         .unwrap();
     registry
-        .complete(&provider, &attempt.attempt_id, Some("fixture#state"), 1)
+        .complete(
+            &provider,
+            &attempt.attempt_id,
+            Some("fixture#state"),
+            base + 1,
+        )
         .await
         .unwrap();
     assert_eq!(
@@ -528,12 +543,17 @@ if code == 'fixture#external\n':
             "claude-code".into(),
             ycoding_schema::integration::Inputs(ycoding_schema::JsonObject::new()),
             selected.id().clone(),
-            2,
+            base + 2,
         )
         .await
         .unwrap();
     registry
-        .complete(&provider, &reconnect.attempt_id, Some("fixture#state"), 3)
+        .complete(
+            &provider,
+            &reconnect.attempt_id,
+            Some("fixture#state"),
+            base + 3,
+        )
         .await
         .unwrap();
     assert_eq!(
@@ -557,12 +577,17 @@ if code == 'fixture#external\n':
             "claude-code".into(),
             ycoding_schema::integration::Inputs(ycoding_schema::JsonObject::new()),
             Some("Personal".into()),
-            4,
+            base + 4,
         )
         .await
         .unwrap();
     registry
-        .complete(&provider, &attempt.attempt_id, Some("fixture#external"), 5)
+        .complete(
+            &provider,
+            &attempt.attempt_id,
+            Some("fixture#external"),
+            base + 5,
+        )
         .await
         .unwrap();
     let message = ycoding_core::exec::timeout(std::time::Duration::from_secs(5), async {

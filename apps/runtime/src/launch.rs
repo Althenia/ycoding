@@ -40,6 +40,7 @@ pub const EXIT_USAGE: u8 = 2;
 
 pub const USAGE: &str = "\
 Usage: ycoding-runtime [serve] [--hostname <host>] [--port <port>] [--service | --stdio] [--cors <origin>] [--meeting]
+       ycoding-runtime compact
        ycoding-runtime harness report <paired-json-file>
        ycoding-runtime harness validate <user|repository> <resource> <before-file> <after-file>
        ycoding-runtime harness adopt <user|repository> <resource> <before-file> <after-file>
@@ -243,6 +244,7 @@ pub enum Parsed {
     Help,
     Version(String),
     Paths(String),
+    Compact(Storage),
     HarnessReport(PathBuf),
     HarnessPluginInit {
         roots: Box<config::Roots>,
@@ -327,7 +329,11 @@ pub fn parse_launch(
     } else {
         None
     };
-    let mut position = if adoption.is_some() || plugin_init.is_some() {
+    let compact = args.first().is_some_and(|arg| arg == "compact");
+    if compact && args.len() > 1 {
+        return Err(LaunchError::Usage(format!("Unknown argument: {}", args[1])));
+    }
+    let mut position = if adoption.is_some() || plugin_init.is_some() || compact {
         args.len()
     } else {
         usize::from(args.first().is_some_and(|arg| arg == "serve"))
@@ -478,6 +484,15 @@ pub fn parse_launch(
     }
     let config_dir = roots.config.clone();
     let state_dir = roots.state.clone();
+    if compact {
+        let storage = select_storage(
+            &channel,
+            &roots,
+            database.as_deref(),
+            env("YCODING_DISABLE_CHANNEL_DB").is_some_and(|value| value == "1" || value == "true"),
+        )?;
+        return Ok(Parsed::Compact(storage));
+    }
     if paths {
         let mut object = JsonObject::new();
         for (key, path) in [
@@ -559,6 +574,47 @@ pub fn parse_launch(
             .filter(|value| !value.is_empty())
             .map(PathBuf::from),
     })))
+}
+
+pub fn compact_storage(storage: &Storage) -> Result<String, LaunchError> {
+    let Storage::File(file) = storage else {
+        return Err(LaunchError::Message(
+            "cannot compact an in-memory store".into(),
+        ));
+    };
+    if !file.file.try_exists()? {
+        return Err(LaunchError::Message("store file does not exist".into()));
+    }
+    let before = std::fs::metadata(&file.file)?.len();
+    let compacted = Store::compact(&file.file)
+        .map_err(|error| LaunchError::Message(error.startup_guidance()))?;
+    let after = std::fs::metadata(&file.file)?.len();
+    if compacted {
+        let reclaimed = before.saturating_sub(after);
+        Ok(format!(
+            "Compacted store: {} -> {} (reclaimed {})",
+            format_bytes(before),
+            format_bytes(after),
+            format_bytes(reclaimed)
+        ))
+    } else {
+        Ok(format!("Store already compact ({})", format_bytes(after)))
+    }
+}
+
+fn format_bytes(bytes: u64) -> String {
+    const UNITS: [&str; 4] = ["B", "KiB", "MiB", "GiB"];
+    let mut value = bytes as f64;
+    let mut unit = 0;
+    while value >= 1024.0 && unit + 1 < UNITS.len() {
+        value /= 1024.0;
+        unit += 1;
+    }
+    if unit == 0 {
+        format!("{bytes} B")
+    } else {
+        format!("{value:.1} {}", UNITS[unit])
+    }
 }
 
 pub async fn build_production_services(
@@ -779,6 +835,7 @@ pub fn run_inherited(
         CorePool::clear_global();
         pool.shutdown();
     }
+    crate::liveness::Deadline::process().disarm();
     launch_results([body, cleanup])
 }
 
@@ -1164,6 +1221,7 @@ struct ManagedLaunch {
     stopped: see::sync::Receiver<bool>,
     signals: Option<TaskHandle<io::Result<()>>>,
     watcher: Option<TaskHandle<()>>,
+    liveness: Option<crate::liveness::Supervisor>,
     _election: std::fs::File,
 }
 
@@ -1273,11 +1331,30 @@ impl ManagedLaunch {
             }
         };
         let watcher = spawn_registration_watch(registration.clone(), stop.clone());
+        let deadline = crate::liveness::Deadline::process();
+        let liveness = match CorePool::global() {
+            Some(pool) => {
+                let state = state.clone();
+                let stop = stop.clone();
+                Some(crate::liveness::Supervisor::start(
+                    pool,
+                    crate::liveness::Bounds::production(),
+                    deadline.clone(),
+                    move || {
+                        let _ = state.stopping();
+                        stop.wake();
+                    },
+                )?)
+            }
+            None => None,
+        };
         let (halted, stopped) = see::sync::channel(false);
         let signal_state = state.clone();
         let signal_stop = stop.clone();
+        let signal_deadline = deadline.clone();
         let signals = ycoding_core::exec::spawn(async move {
             wait_for_shutdown(Mode::Service, signal_stop, signals).await;
+            signal_deadline.arm();
             let result = signal_state.stopping();
             let _ = halted.send_replace(true);
             result
@@ -1292,6 +1369,7 @@ impl ManagedLaunch {
             stopped,
             signals: Some(signals),
             watcher: Some(watcher),
+            liveness,
             _election: election,
         }))
     }
@@ -1430,6 +1508,7 @@ impl ManagedLaunch {
             None => Ok(()),
         };
         drop(self.control.take());
+        drop(self.liveness.take());
         let local = self.close_http().await;
         let registration = self.registration.remove_if_owned();
         launch_results([signals, watcher, local, registration])

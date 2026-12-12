@@ -9,6 +9,7 @@ description: Linked concepts that summarize the YCoding engineering documentatio
 * [Component Architecture and Ownership](architecture.md) - YCoding runs one authoritative Rust runtime that owns Sessions, storage, tools and decisions, with presentation-only clients that reach it through the v5 protocol.
 * [Cue and Recall](cue-recall.md) - Cue and Recall selects skills and repository memories for a request from runtime cues, retrieves them with exact, BM25 and local BGE-small vector ranking, injects or abstains, and records a receipt that clients render.
 * [Harness² Guidance Revisions](harness.md) - YCoding implements Harness² as immutable, repository-shared guidance revisions that refine a task through baseline, propose, authorize, probe, compose, adopt and reflect, and that grant no tool access.
+* [Language Servers](language-servers.md) - YCoding starts language servers lazily per Location and workspace root, serves them through the permission-checked `lsp` tool, and appends new diagnostics to write, edit and patch results.
 * [Provider Integration and Cache](provider-integration.md) - Provider integration assigns inference and tool execution per route, makes one provider stream call per physical attempt, and optimizes cache reuse without changing semantic behavior.
 * [Repository Memory and OKF](memory.md) - YCoding memory stores durable knowledge as OKF v0.3 Markdown concepts per repository and in a shared knowledge bundle, written only through explicit authorized actions and recalled automatically from the repository scope alone.
 

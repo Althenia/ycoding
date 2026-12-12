@@ -74,6 +74,7 @@ pub fn run(name: &str, args: &str, scope: &Scope<'_>) -> Option<Effect> {
             | "rename"
             | "cd"
             | "daybreak"
+            | "copy"
     );
     if !session_command {
         return None;
@@ -97,6 +98,7 @@ pub fn run(name: &str, args: &str, scope: &Scope<'_>) -> Option<Effect> {
             forward: name == "next-child",
         }),
         "find" => Effect::Find(args.trim().to_owned()),
+        "copy" => Effect::CopyTranscript,
         "terminals" => Effect::SessionTool(SessionTool::Terminals),
         "session-actions" => Effect::SessionTool(SessionTool::Assist),
         "btw" => Effect::SessionTool(SessionTool::SideChat(args.into())),

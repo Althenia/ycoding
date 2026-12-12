@@ -26,6 +26,7 @@ It does not own the carrier processes, sockets and relay framing (`apps/runtime/
 - The relay carries only `dots.get`, `dots.set`, `dots.attach`, `dots.detach` and `dots.remove`; thread operations list `LOCAL_CLIENT` only.
 - The enrolled socket supplies the environment identity. Reject an incoming frame whose `env_id` differs, and retire connection and stream state together.
 - Secrets (tokens, signed URLs, registration IDs, Noise material) never reach logs, status or errors; report fixed categories.
+- Root listings, catalogs, the controller `session_list` page and root pending reads select candidates from `SessionIndex`; selection grants nothing. Their Channel validation and store-backed decision reads run through `Channel::off_reactor` (`exec::spawn_blocking`), never inline on a `compio` worker.
 - With access allowed, the native host executor runs as the host user without per-operation YCoding approval. Say so wherever you document it; ordinary executor clients keep Permission and Guardrail.
 
 ## Changing it

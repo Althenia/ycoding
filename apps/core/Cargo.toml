@@ -14,6 +14,10 @@ harness = false
 name = "cue_recall"
 harness = false
 
+[[test]]
+name = "lsp_service"
+harness = false
+
 [dependencies]
 agent-client-protocol.workspace = true
 arc-swap.workspace = true

@@ -8,9 +8,11 @@ publish.workspace = true
 
 [dependencies]
 duckdb.workspace = true
+flate2.workspace = true
 libduckdb-sys.workspace = true
 redb.workspace = true
 rusqlite.workspace = true
+tracing.workspace = true
 ycoding-schema = { path = "../schema" }
 
 [build-dependencies]

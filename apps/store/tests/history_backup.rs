@@ -342,7 +342,7 @@ fn copy_failure_leaves_no_partial_backup_and_retries() {
 }
 
 #[test]
-fn fixed_native_reclaim_releases_pages_without_changing_retained_data() {
+fn held_snapshot_keeps_its_rows_and_later_writes_reuse_the_freed_pages() {
     let scratch = Scratch::new();
     let store = scratch.store();
     store
@@ -371,7 +371,6 @@ fn fixed_native_reclaim_releases_pages_without_changing_retained_data() {
         .unwrap()
         .wait()
         .unwrap();
-    store.reclaim().unwrap().wait().unwrap();
     assert_eq!(
         held.scan::<Item>(Bound::Unbounded, Bound::Unbounded, 2000)
             .unwrap()
@@ -379,9 +378,6 @@ fn fixed_native_reclaim_releases_pages_without_changing_retained_data() {
         1000
     );
     drop(held);
-    for _ in 0..2 {
-        store.reclaim().unwrap().wait().unwrap();
-    }
     assert_eq!(
         store
             .snapshot()
@@ -390,15 +386,17 @@ fn fixed_native_reclaim_releases_pages_without_changing_retained_data() {
             .unwrap(),
         vec![(0, vec![1; 16 * 1024])]
     );
-    store
-        .submit(|tx| {
-            for id in 1..1000 {
-                tx.put::<Item>(&(id, vec![2; 16 * 1024]))?;
-            }
-            Ok(())
-        })
-        .unwrap()
-        .wait()
-        .unwrap();
+    for ids in [1u64..2, 2..1000] {
+        store
+            .submit(move |tx| {
+                for id in ids {
+                    tx.put::<Item>(&(id, vec![2; 16 * 1024]))?;
+                }
+                Ok(())
+            })
+            .unwrap()
+            .wait()
+            .unwrap();
+    }
     assert!(std::fs::metadata(scratch.database()).unwrap().len() <= before);
 }

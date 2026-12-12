@@ -45,7 +45,7 @@ fn speed_keeps_the_tail_percentiles_and_mean() {
 #[test]
 fn usage_summary_scope_round_trips_and_rejects_unknown_scopes() {
     let tokens = r#""tokens":{"input":1,"output":2,"reasoning":0,"cache":{"read":3,"write":4}}"#;
-    for scope in ["session", "family", "backend"] {
+    for scope in ["session", "family", "subtree", "backend"] {
         let value = parse_json(&format!(
             r#"{{"scope":"{scope}","logical":1,"physical":1,"helpers":0,"continued":0,"fallback":0,{tokens}}}"#
         ))
@@ -70,4 +70,46 @@ fn usage_summary_scope_round_trips_and_rejects_unknown_scopes() {
     ))
     .unwrap();
     assert!(provider_request::Summary::decode(&unknown).is_err());
+}
+
+#[test]
+fn usage_reports_name_their_scope_and_session_selection_accepts_only_own_or_subtree() {
+    let metrics = r#""logical":1,"physical":2,"helpers":0,"continued":0,"fallback":0,"tokens":{"input":1,"output":0,"reasoning":0,"cache":{"read":0,"write":0}}"#;
+    for scope in ["session", "family", "subtree", "backend"] {
+        let value = parse_json(&format!(
+            r#"{{"scope":"{scope}","group":"model","rows":[],"total":{{{metrics}}},"rowCount":0}}"#
+        ))
+        .unwrap();
+        let report = provider_request::Report::decode(&value).unwrap();
+        assert_eq!(
+            report.scope.as_ref().map(|scope| scope.0.clone()),
+            Some(scope.into())
+        );
+        assert_eq!(report.encode(), value);
+    }
+    let unscoped = parse_json(&format!(
+        r#"{{"group":"model","rows":[],"total":{{{metrics}}},"rowCount":0}}"#
+    ))
+    .unwrap();
+    assert_eq!(
+        provider_request::Report::decode(&unscoped).unwrap().scope,
+        None
+    );
+    for (label, selection) in [
+        ("session", provider_request::Selection::Session),
+        ("subtree", provider_request::Selection::Subtree),
+    ] {
+        let value = ycoding_schema::JsonValue::String(label.into());
+        assert_eq!(
+            provider_request::Selection::decode(&value).unwrap(),
+            selection
+        );
+        assert_eq!(selection.encode(), value);
+    }
+    for label in ["family", "backend", ""] {
+        assert!(
+            provider_request::Selection::decode(&ycoding_schema::JsonValue::String(label.into()))
+                .is_err()
+        );
+    }
 }

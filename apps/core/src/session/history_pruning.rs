@@ -356,23 +356,6 @@ impl Service {
         }
     }
 
-    pub(crate) async fn reclaim_history(&self) -> Result<(), Error> {
-        let mut compacted = false;
-        for _ in 0..2 {
-            crate::exec::yield_now().await;
-            if self.client.reclaim_compacted()?.await? {
-                compacted = true;
-            }
-        }
-        if !compacted {
-            tracing::debug!(
-                active_snapshots = self.client.active_snapshots(),
-                "history pruning compaction deferred by active snapshot"
-            );
-        }
-        Ok(())
-    }
-
     pub async fn prune_history<F, L>(&self, now: i64, active: F, limit: L) -> Result<Sweep, Error>
     where
         F: Fn() -> Vec<session::Id> + Clone + Send + 'static,
@@ -519,9 +502,6 @@ impl Service {
             )
             .await?
             .unwrap_or_default();
-        if messages > 0 || events > 0 {
-            self.reclaim_history().await?;
-        }
         Ok(Pruned { messages, events })
     }
 
@@ -829,11 +809,79 @@ fn eligible(tx: &mut Write<'_>, target: &Target, active: &[session::Id]) -> Resu
     Ok(true)
 }
 
-fn compacting(tx: &mut Write<'_>, status: &str, session: &LosslessString) -> Result<bool, Error> {
+trait ReadStore {
+    fn get<T: TableSpec>(&mut self, key: &[u8]) -> Result<Option<T::Record>, Error>;
+    fn index<T: TableSpec>(
+        &mut self,
+        index: &str,
+        prefix: &[u8],
+        after: Option<&[u8]>,
+        limit: usize,
+    ) -> Result<Vec<T::Record>, Error>;
+    fn index_range<T: TableSpec>(
+        &mut self,
+        index: &str,
+        query: IndexQuery<'_>,
+    ) -> Result<Vec<ycoding_store::IndexEntry<T::Record>>, Error>;
+}
+
+impl ReadStore for Write<'_> {
+    fn get<T: TableSpec>(&mut self, key: &[u8]) -> Result<Option<T::Record>, Error> {
+        Write::get::<T>(self, key)
+    }
+
+    fn index<T: TableSpec>(
+        &mut self,
+        index: &str,
+        prefix: &[u8],
+        after: Option<&[u8]>,
+        limit: usize,
+    ) -> Result<Vec<T::Record>, Error> {
+        Write::index::<T>(self, index, prefix, after, limit)
+    }
+
+    fn index_range<T: TableSpec>(
+        &mut self,
+        index: &str,
+        query: IndexQuery<'_>,
+    ) -> Result<Vec<ycoding_store::IndexEntry<T::Record>>, Error> {
+        Write::index_range::<T>(self, index, query)
+    }
+}
+
+impl ReadStore for Snapshot {
+    fn get<T: TableSpec>(&mut self, key: &[u8]) -> Result<Option<T::Record>, Error> {
+        Snapshot::get::<T>(self, key)
+    }
+
+    fn index<T: TableSpec>(
+        &mut self,
+        index: &str,
+        prefix: &[u8],
+        after: Option<&[u8]>,
+        limit: usize,
+    ) -> Result<Vec<T::Record>, Error> {
+        Snapshot::index::<T>(self, index, prefix, after, limit)
+    }
+
+    fn index_range<T: TableSpec>(
+        &mut self,
+        index: &str,
+        query: IndexQuery<'_>,
+    ) -> Result<Vec<ycoding_store::IndexEntry<T::Record>>, Error> {
+        Snapshot::index_range::<T>(self, index, query)
+    }
+}
+
+fn compacting<R: ReadStore + ?Sized>(
+    store: &mut R,
+    status: &str,
+    session: &LosslessString,
+) -> Result<bool, Error> {
     let prefix = key(&LosslessString::from(status));
     let mut after = None;
     loop {
-        let rows = tx.index_range::<JobTable>(
+        let rows = store.index_range::<JobTable>(
             "session_compaction_job_recovery_idx",
             IndexQuery {
                 lower: Bound::Unbounded,

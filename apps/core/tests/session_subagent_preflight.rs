@@ -729,10 +729,7 @@ mod switch {
                 .model,
             model_ref(target)
         );
-        assert_eq!(
-            std::fs::read_to_string(directory.0.join("launches")).unwrap(),
-            "launched\n"
-        );
+        assert!(!directory.0.join("launches").exists());
         let resolver = preflight.model_switch(
             compaction_policy::Resolved {
                 context_safety_margin_tokens: 4_096,

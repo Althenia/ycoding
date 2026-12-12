@@ -54,6 +54,9 @@ macro_rules! record {
         }
     };
 }
+pub(crate) const CODEC_V2: u8 = 2;
+pub(crate) const CODEC_V3: u8 = 3;
+
 macro_rules! table {
     ($table:ident, $row:ty, $name:literal, $key:expr) => {
         pub struct $table;
@@ -66,17 +69,19 @@ macro_rules! table {
             }
             fn encode(row: &$row) -> Result<Vec<u8>, Error> {
                 row.check()?;
-                let mut bytes = vec![2];
-                row.encode(&mut bytes)?;
-                Ok(bytes)
+                let mut body = Vec::new();
+                row.encode(&mut body)?;
+                Ok(crate::compression::encode_framed(CODEC_V3, &body))
             }
-            fn decode(mut bytes: &[u8]) -> Result<$row, Error> {
-                if bytes.first() != Some(&2) {
+            fn decode(bytes: &[u8]) -> Result<$row, Error> {
+                let (version, body) = crate::compression::decode_framed(bytes)
+                    .map_err(|_| Error::Incompatible("prepared Usage codec"))?;
+                if !matches!(version, CODEC_V2 | CODEC_V3) {
                     return Err(Error::Incompatible("prepared Usage codec"));
                 }
-                bytes = &bytes[1..];
-                let row = <$row as Field>::decode(&mut bytes)?;
-                if !bytes.is_empty() {
+                let mut slice: &[u8] = &body;
+                let row = <$row as Field>::decode(&mut slice)?;
+                if !slice.is_empty() {
                     return Err(Error::Incompatible("prepared Usage trailing bytes"));
                 }
                 row.check()?;
@@ -130,6 +135,20 @@ impl Cell {
         self.dimensions
             .encode(&mut dimensions)
             .expect("bounded prepared Usage dimensions");
+        let digest = crate::digest::Digest::of(&dimensions);
+        tuple_key(&[
+            KeyPart::String(&self.family),
+            KeyPart::I64(self.span),
+            KeyPart::I64(self.bucket),
+            KeyPart::String(&self.dimensions.session_id),
+            KeyPart::Bytes(&digest),
+        ])
+    }
+    pub(crate) fn legacy_v2_key(&self) -> Vec<u8> {
+        let mut dimensions = Vec::new();
+        self.dimensions
+            .encode(&mut dimensions)
+            .expect("bounded prepared Usage dimensions");
         tuple_key(&[
             KeyPart::String(&self.family),
             KeyPart::I64(self.span),
@@ -167,9 +186,30 @@ impl Leaf {
     }
 }
 impl Sample {
+    pub fn cell_prefix(cell_key: &[u8]) -> Vec<u8> {
+        cell_key.to_vec()
+    }
+
     pub(crate) fn key_for_cell(&self, cell_key: &[u8]) -> Vec<u8> {
-        let value = self
-            .value
+        let value = self.encoded_value();
+        let suffix = tuple_key(&[KeyPart::I64(self.metric), KeyPart::Bytes(&value)]);
+        let mut key = Vec::with_capacity(cell_key.len() + suffix.len());
+        key.extend_from_slice(cell_key);
+        key.extend_from_slice(&suffix);
+        key
+    }
+
+    pub(crate) fn legacy_v2_key_for_cell(&self, cell_key: &[u8]) -> Vec<u8> {
+        let value = self.encoded_value();
+        tuple_key(&[
+            KeyPart::Bytes(cell_key),
+            KeyPart::I64(self.metric),
+            KeyPart::Bytes(&value),
+        ])
+    }
+
+    fn encoded_value(&self) -> Vec<u8> {
+        self.value
             .as_ref()
             .map(|value| value.to_bytes().expect("validated sample decimal"))
             .unwrap_or_else(|| {
@@ -178,12 +218,7 @@ impl Sample {
                     .to_bits()
                     .to_be_bytes()
                     .to_vec()
-            });
-        tuple_key(&[
-            KeyPart::Bytes(cell_key),
-            KeyPart::I64(self.metric),
-            KeyPart::Bytes(&value),
-        ])
+            })
     }
 
     pub fn source_value(&self) -> Result<f64, Error> {
@@ -217,6 +252,31 @@ impl Sample {
     }
 }
 impl Unpriced {
+    pub(crate) fn key_for_cell(&self, cell_key: &[u8]) -> Vec<u8> {
+        let suffix = tuple_key(&[KeyPart::Bytes(
+            &self
+                .context
+                .to_bytes()
+                .expect("validated price context decimal"),
+        )]);
+        let mut key = Vec::with_capacity(cell_key.len() + suffix.len());
+        key.extend_from_slice(cell_key);
+        key.extend_from_slice(&suffix);
+        key
+    }
+
+    pub(crate) fn legacy_v2_key(&self) -> Vec<u8> {
+        tuple_key(&[
+            KeyPart::Bytes(&self.cell.legacy_v2_key()),
+            KeyPart::Bytes(
+                &self
+                    .context
+                    .to_bytes()
+                    .expect("validated price context decimal"),
+            ),
+        ])
+    }
+
     fn check(&self) -> Result<(), Error> {
         self.cell.check()?;
         if self.requests < 1 || self.tokens.len() != 5 {
@@ -248,14 +308,7 @@ table!(
     UnpricedTable,
     Unpriced,
     "usage_cell_unpriced",
-    |row: &Unpriced| tuple_key(&[
-        KeyPart::Bytes(&row.cell.key()),
-        KeyPart::Bytes(
-            &row.context
-                .to_bytes()
-                .expect("validated price context decimal")
-        )
-    ])
+    |row: &Unpriced| row.key_for_cell(&row.cell.key())
 );
 table!(
     BackfillTable,
@@ -271,7 +324,46 @@ pub const TABLES: &[TableDeclaration] = &[
     TableDeclaration::of::<BackfillTable>(),
 ];
 
-fn leaf_key(family: &LosslessString, source: &LosslessString, span: i64) -> Vec<u8> {
+fn decode_lowercase_hex(source: &LosslessString) -> Option<Vec<u8>> {
+    let hex = source.as_str()?;
+    let bytes = hex.as_bytes();
+    if !bytes.len().is_multiple_of(2) {
+        return None;
+    }
+    let mut out = Vec::with_capacity(bytes.len() / 2);
+    for pair in bytes.as_chunks::<2>().0 {
+        let hi = match pair[0] {
+            b'0'..=b'9' => pair[0] - b'0',
+            b'a'..=b'f' => pair[0] - b'a' + 10,
+            _ => return None,
+        };
+        let lo = match pair[1] {
+            b'0'..=b'9' => pair[1] - b'0',
+            b'a'..=b'f' => pair[1] - b'a' + 10,
+            _ => return None,
+        };
+        out.push((hi << 4) | lo);
+    }
+    Some(out)
+}
+
+pub(crate) fn leaf_key(family: &LosslessString, source: &LosslessString, span: i64) -> Vec<u8> {
+    if let Some(raw) = decode_lowercase_hex(source) {
+        tuple_key(&[
+            KeyPart::String(family),
+            KeyPart::Bytes(&raw),
+            KeyPart::I64(span),
+        ])
+    } else {
+        legacy_v2_leaf_key(family, source, span)
+    }
+}
+
+pub(crate) fn legacy_v2_leaf_key(
+    family: &LosslessString,
+    source: &LosslessString,
+    span: i64,
+) -> Vec<u8> {
     tuple_key(&[
         KeyPart::String(family),
         KeyPart::String(source),
@@ -902,5 +994,109 @@ mod tests {
         row.counts[0] = 0;
         row.generation_rate = f64::NAN;
         assert!(CellTable::encode(&row).is_err());
+    }
+
+    #[test]
+    fn v3_compact_keys_stay_bounded_and_prefix_aligned() {
+        let cell = Cell {
+            family: "session".into(),
+            span: 900_000,
+            bucket: 1_760_000_700_000,
+            dimensions: Dimensions {
+                session_id: "ses_01j9xyz0123456789abcdefgh".into(),
+                project_id: "prj_01j9xyz0123456789abcdefgh".into(),
+                directory: "/Users/example/Workspace/Project/long-repository-path-name".into(),
+                workspace_id: Some("wrk_01j9xyz0123456789abcdefgh".into()),
+                session_updated: 1_760_000_700_123,
+                agent: "orchestrator".into(),
+                source: "step".into(),
+                model: session::Document::new(
+                    ycoding_schema::parse_json(
+                        r#"{"providerID":"anthropic","id":"claude-sonnet-4-5","profile":"work-primary"}"#,
+                    )
+                    .unwrap(),
+                )
+                .unwrap(),
+                anchor_session_id: Some("ses_01j9anchor0123456789abcde".into()),
+                anchor_input_id: Some("inp_01j9anchor0123456789abcde".into()),
+                input_key: Some(r#"["ses_01j9xyz0123456789abcdefgh","inp_01j9xyz"]"#.into()),
+                task_path: vec![
+                    "ses_01j9parent0123456789abcde".into(),
+                    "ses_01j9child0123456789abcdef".into(),
+                ],
+            },
+            counts: {
+                let mut c = vec![0; COUNTS.len()];
+                c[0] = 1;
+                c[6] = 1;
+                c[16] = 1;
+                c
+            },
+            amounts: vec![Decimal::default(); AMOUNTS.len()],
+            generation_rate: 42.5,
+        };
+        let v3_cell_key = CellTable::primary_key(&cell);
+        let v2_cell_key = cell.legacy_v2_key();
+        assert!(
+            v3_cell_key.len() < 200,
+            "v3 cell key too large: {} (v2={})",
+            v3_cell_key.len(),
+            v2_cell_key.len()
+        );
+        assert!(v3_cell_key.len() * 4 < v2_cell_key.len());
+
+        let bucket_prefix = tuple_key(&[
+            KeyPart::String(&cell.family),
+            KeyPart::I64(cell.span),
+            KeyPart::I64(cell.bucket),
+        ]);
+        let session_prefix =
+            analytics::session_cell_prefix(&bucket_prefix, &cell.dimensions.session_id).unwrap();
+        assert!(v3_cell_key.starts_with(&session_prefix));
+
+        let sample = Sample {
+            cell: cell.clone(),
+            metric: 1,
+            value: Some(Decimal::from_i64(1234)),
+            generation_rate: None,
+            count: 2,
+        };
+        let v3_sample_key = SampleTable::primary_key(&sample);
+        let v2_sample_key = sample.legacy_v2_key_for_cell(&v2_cell_key);
+        assert!(
+            v3_sample_key.len() < 256,
+            "v3 sample key too large: {} (v2={})",
+            v3_sample_key.len(),
+            v2_sample_key.len()
+        );
+        assert!(v3_sample_key.starts_with(&Sample::cell_prefix(&v3_cell_key)));
+        assert!(v3_sample_key.len() * 6 < v2_sample_key.len());
+
+        let unpriced = Unpriced {
+            cell: cell.clone(),
+            context: Decimal::from_i64(100_000),
+            requests: 1,
+            tokens: vec![Decimal::default(); 5],
+        };
+        let v3_unpriced_key = UnpricedTable::primary_key(&unpriced);
+        let v2_unpriced_key = unpriced.legacy_v2_key();
+        assert!(v3_unpriced_key.len() < 220);
+        assert!(v3_unpriced_key.starts_with(&v3_cell_key));
+        assert!(v3_unpriced_key.len() * 6 < v2_unpriced_key.len());
+
+        let raw_request_pk = tuple_key(&[KeyPart::String(&"req_01j9xyz0123456789abcdefgh".into())]);
+        let leaf = Leaf {
+            family: cell.family.clone(),
+            source_id: source_id(&raw_request_pk),
+            span: cell.span,
+            contribution: cell,
+            samples: vec![Some(Decimal::from_i64(10)), Some(Decimal::from_i64(100))],
+            generation_sample: Some(42.5),
+            context: Decimal::default(),
+        };
+        let v3_leaf_key = LeafTable::primary_key(&leaf);
+        let v2_leaf_key = legacy_v2_leaf_key(&leaf.family, &leaf.source_id, leaf.span);
+        assert!(v3_leaf_key.len() < 200);
+        assert!(v3_leaf_key.len() * 3 < v2_leaf_key.len());
     }
 }

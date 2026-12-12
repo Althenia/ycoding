@@ -19,6 +19,7 @@ pub struct Edit {
     pub paths: Arc<Paths>,
     pub files: Arc<mutation::Service>,
     pub policy: Arc<LeafPolicy>,
+    pub lsp: Option<Arc<super::lsp::Hub>>,
 }
 
 impl Tool for Edit {
@@ -209,7 +210,7 @@ impl Tool for Edit {
                     .field("status", "modified")
                     .finish(),
             ];
-            Ok(ToolOutput {
+            let mut output = ToolOutput {
                 structured: ObjectEncoder::new()
                     .field("files", &files)
                     .field("replacements", &(replacements as f64))
@@ -226,7 +227,15 @@ impl Tool for Edit {
                     )
                     .into(),
                 })],
-            })
+            };
+            super::lsp::append_feedback(
+                &self.lsp,
+                &context,
+                vec![target.mutation.canonical.clone()],
+                &mut output,
+            )
+            .await;
+            Ok(output)
         })
     }
 }

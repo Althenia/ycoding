@@ -271,7 +271,7 @@ export async function launchBrowser(executable: string, width: number, height: n
           type,
           x,
           y,
-          button: type === "mouseMoved" ? "none" : "left",
+          button: type === "mouseMoved" && !held ? "none" : "left",
           buttons: type === "mousePressed" || held ? 1 : 0,
           clickCount: type === "mouseMoved" ? 0 : 1,
         }),
@@ -288,6 +288,10 @@ export async function launchBrowser(executable: string, width: number, height: n
         async pressKey(key: string, code: string, windowsVirtualKeyCode: number, text?: string) {
           await call("Input.dispatchKeyEvent", { type: "keyDown", key, code, windowsVirtualKeyCode, nativeVirtualKeyCode: windowsVirtualKeyCode, ...(text === undefined ? {} : { text }) })
           await call("Input.dispatchKeyEvent", { type: "keyUp", key, code, windowsVirtualKeyCode, nativeVirtualKeyCode: windowsVirtualKeyCode })
+        },
+        async copySelection() {
+          await call("Input.dispatchKeyEvent", { type: "rawKeyDown", key: "c", code: "KeyC", windowsVirtualKeyCode: 67, nativeVirtualKeyCode: 67, modifiers: 4, commands: ["copy"] })
+          await call("Input.dispatchKeyEvent", { type: "keyUp", key: "c", code: "KeyC", windowsVirtualKeyCode: 67, nativeVirtualKeyCode: 67, modifiers: 4 })
         },
         async pressEscape() {
           await call("Input.dispatchKeyEvent", { type: "keyDown", key: "Escape", code: "Escape", windowsVirtualKeyCode: 27, nativeVirtualKeyCode: 27 })

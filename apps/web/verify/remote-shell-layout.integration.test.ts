@@ -1057,7 +1057,8 @@ describe("remote shell layout", () => {
       try {
         await page.evaluate(`(() => { document.querySelector('.fixture__banner')?.remove(); document.querySelector('.fixture__controls')?.remove(); const fixture = document.querySelector('.fixture'); fixture.style.height = '100dvh'; fixture.style.minHeight = '0'; fixture.style.overflow = 'hidden'; })()`)
         for (let attempt = 0; attempt < 60 && !await page.evaluate(`document.querySelectorAll('.presentation-switch [role="radio"]').length === 2`); attempt += 1) await Bun.sleep(50)
-        await page.evaluate(`Promise.allSettled(document.getAnimations().filter(animation => animation.effect?.getComputedTiming().iterations !== Infinity).map(animation => animation.finished))`)
+        // Office keeps the retained Conversation panel under content-visibility: hidden, and Chrome never resolves `finished` for animations in that skipped subtree, so wait on play state instead.
+        await page.evaluate(`new Promise(resolve => { const settled = () => document.getAnimations().every(animation => animation.effect?.getComputedTiming().iterations === Infinity || animation.playState !== 'running'); const frame = () => settled() ? resolve(undefined) : requestAnimationFrame(frame); frame() })`)
         const label = `${width}px ${theme}`
         const initial = await page.evaluate(`(() => {
           const options = [...document.querySelectorAll('.presentation-switch [role="radio"]')], selected = document.querySelector('.presentation-switch [aria-checked="true"]'), indicator = document.querySelector('.presentation-switch__indicator')

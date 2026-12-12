@@ -259,16 +259,17 @@ macro_rules! table {
             fn primary_key($r: &Self::Record) -> Vec<u8> { $primary }
             fn encode($r: &Self::Record) -> Result<Vec<u8>, crate::Error> {
                 Self::validate($r)?;
-                let mut bytes = vec![$version];
-                $(super::codec::Field::encode(&$r.$field, &mut bytes)?;)*
-                $(super::codec::Field::encode(&$r.$added, &mut bytes)?;)*
-                Ok(bytes)
+                let mut bytes = Vec::new();
+                $(crate::session::codec::Field::encode(&$r.$field, &mut bytes)?;)*
+                $(crate::session::codec::Field::encode(&$r.$added, &mut bytes)?;)*
+                Ok(crate::compression::encode_framed($version, &bytes))
             }
-            fn decode(mut input: &[u8]) -> Result<Self::Record, crate::Error> {
-                let version = input.first().copied().ok_or(crate::Error::Incompatible("domain record version"))?;
+            fn decode(input: &[u8]) -> Result<Self::Record, crate::Error> {
+                let (version, body) = crate::compression::decode_framed(input)
+                    .map_err(|_| crate::Error::Incompatible("domain record version"))?;
                 if !matches!(version, $accepted) { return Err(crate::Error::Incompatible("domain record version")); }
-                input = &input[1..];
-                let record = $record { $($field: <$ty as super::codec::Field>::decode(&mut input)?,)* $($added: if version == 1 { None } else { <$added_ty as super::codec::Field>::decode(&mut input)? }),* };
+                let mut input: &[u8] = &body;
+                let record = $record { $($field: <$ty as crate::session::codec::Field>::decode(&mut input)?,)* $($added: if version == 1 { None } else { <$added_ty as crate::session::codec::Field>::decode(&mut input)? }),* };
                 if !input.is_empty() { return Err(crate::Error::Incompatible("trailing domain record bytes")); }
                 Self::validate(&record)?;
                 Ok(record)
@@ -294,3 +295,57 @@ macro_rules! table {
     };
 }
 pub(crate) use table;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::TableSpec;
+
+    #[allow(dead_code)]
+    mod inner {
+        use ycoding_schema::LosslessString;
+        table!(
+            versioned,
+            SampleTable,
+            SampleRow,
+            "test_codec_sample",
+            { id: LosslessString, body: LosslessString },
+            extra: Option<LosslessString>,
+            r,
+            super::key(&r.id),
+            &[],
+            index,
+            { let _ = (index, r); Err(crate::Error::UnregisteredIndex) },
+            Ok::<_, crate::Error>(()),
+            tx,
+            { let _ = tx; }
+        );
+    }
+
+    #[test]
+    fn domain_table_compresses_large_rows_and_decodes_legacy_uncompressed_v1_and_v2() {
+        let large = inner::SampleRow {
+            id: "row_large".into(),
+            body: "repeated assistant transcript payload ".repeat(64).into(),
+            extra: Some("v2-field".into()),
+        };
+        let encoded = inner::SampleTable::encode(&large).unwrap();
+        assert_eq!(encoded[0], 2 | crate::compression::COMPRESSED_FLAG);
+        assert!(encoded.len() < large.body.len());
+        assert_eq!(inner::SampleTable::decode(&encoded).unwrap(), large);
+
+        let mut legacy_v2 = vec![2];
+        large.id.encode(&mut legacy_v2).unwrap();
+        large.body.encode(&mut legacy_v2).unwrap();
+        large.extra.encode(&mut legacy_v2).unwrap();
+        assert_eq!(inner::SampleTable::decode(&legacy_v2).unwrap(), large);
+
+        let mut legacy_v1 = vec![1];
+        large.id.encode(&mut legacy_v1).unwrap();
+        large.body.encode(&mut legacy_v1).unwrap();
+        let decoded_v1 = inner::SampleTable::decode(&legacy_v1).unwrap();
+        assert_eq!(decoded_v1.id, large.id);
+        assert_eq!(decoded_v1.body, large.body);
+        assert_eq!(decoded_v1.extra, None);
+    }
+}

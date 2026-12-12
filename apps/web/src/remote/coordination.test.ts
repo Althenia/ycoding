@@ -124,12 +124,13 @@ describe("readers", () => {
   })
 
   test("reads root Session candidates with their directory and drops rows without an id", () => {
-    expect(readSessionCandidates({ data: [{ id: ses("x"), title: "Triage", location: { directory: "/work/web" }, time: { updated: 5, active: 7 } }, { title: "no id" }, { id: ses("y"), location: {}, time: {} }] })).toEqual([
+    expect(readSessionCandidates({ data: { data: [{ id: ses("x"), title: "Triage", location: { directory: "/work/web" }, time: { updated: 5, active: 7 } }, { title: "no id" }, { id: ses("y"), location: {}, time: {} }], cursor: {} } })).toEqual([
       { id: ses("x"), title: "Triage", directory: "/work/web", active: 7 },
       { id: ses("y"), title: ses("y"), directory: "", active: 0 },
     ])
     expect(readSessionCandidates({})).toEqual([])
-    expect(readSessionCandidates({ data: [{ id: "ses_child", parentID: "ses_root" }, { id: "ses_archived", time: { archived: 4 } }] })).toEqual([])
+    expect(readSessionCandidates({ data: [{ id: ses("x") }] })).toEqual([])
+    expect(readSessionCandidates({ data: { data: [{ id: "ses_child", parentID: "ses_root" }, { id: "ses_archived", time: { archived: 4 } }], cursor: {} } })).toEqual([])
   })
 })
 

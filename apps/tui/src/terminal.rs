@@ -99,6 +99,49 @@ pub(crate) enum SelectionArea {
     None,
 }
 
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub(crate) enum CopyMeta {
+    #[default]
+    Normal,
+    SoftWrap {
+        space: bool,
+    },
+    TableRow {
+        table: u64,
+        markdown: std::sync::Arc<str>,
+        row: usize,
+        rows: usize,
+        cells: Vec<std::ops::Range<usize>>,
+        continuation: bool,
+    },
+}
+
+impl CopyMeta {
+    pub(crate) fn shifted(&self, offset: usize) -> Self {
+        match self {
+            Self::TableRow {
+                table,
+                markdown,
+                row,
+                rows,
+                cells,
+                continuation,
+            } => Self::TableRow {
+                table: *table,
+                markdown: markdown.clone(),
+                row: *row,
+                rows: *rows,
+                cells: cells
+                    .iter()
+                    .map(|cell| cell.start + offset..cell.end + offset)
+                    .collect(),
+                continuation: *continuation,
+            },
+            other => other.clone(),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct Line {
     pub text: String,
@@ -108,6 +151,7 @@ pub(crate) struct Line {
     pub spans: Vec<(crossterm::style::ContentStyle, String)>,
     pub skill_dollars: Vec<usize>,
     pub selectable: SelectionArea,
+    pub copy: CopyMeta,
 }
 
 impl Line {
@@ -120,6 +164,7 @@ impl Line {
             spans: Vec::new(),
             skill_dollars: Vec::new(),
             selectable: SelectionArea::All,
+            copy: CopyMeta::Normal,
         }
     }
     pub fn action(mut self, hit: Hit) -> Self {
@@ -128,27 +173,152 @@ impl Line {
     }
 
     pub fn link_at(&self, col: usize) -> Option<&str> {
-        self.links
-            .iter()
-            .find(|link| link.cols.contains(&col))
-            .map(|link| link.url.as_str())
+        self.link_span_at(col).map(|link| link.url.as_str())
+    }
+
+    pub fn link_span_at(&self, col: usize) -> Option<&LinkSpan> {
+        self.links.iter().find(|link| {
+            link.cols.contains(&col) && (self.hit.is_none() || url::Url::parse(&link.url).is_ok())
+        })
     }
 }
 
 pub(crate) fn allowed_uri(raw: &str) -> Option<String> {
-    let parsed = url::Url::parse(raw).ok()?;
-    if !matches!(parsed.scheme(), "http" | "https" | "mailto") {
-        return None;
+    let trimmed = raw.trim();
+    if let Ok(parsed) = url::Url::parse(trimmed) {
+        return match parsed.scheme() {
+            "http" | "https" if parsed.has_host() => Some(parsed.to_string()),
+            "mailto" => Some(parsed.to_string()),
+            "file" if parsed.to_file_path().is_ok() => Some(parsed.to_string()),
+            _ => None,
+        };
     }
-    if matches!(parsed.scheme(), "http" | "https") && !parsed.has_host() {
-        return None;
+    is_file_reference(trimmed).then(|| trimmed.to_owned())
+}
+
+fn known_file_extension(ext: &str) -> bool {
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "rs" | "ts"
+            | "tsx"
+            | "js"
+            | "jsx"
+            | "mjs"
+            | "cjs"
+            | "json"
+            | "jsonc"
+            | "toml"
+            | "md"
+            | "mdx"
+            | "py"
+            | "go"
+            | "sh"
+            | "bash"
+            | "zsh"
+            | "yml"
+            | "yaml"
+            | "css"
+            | "scss"
+            | "html"
+            | "htm"
+            | "sql"
+            | "txt"
+            | "lock"
+            | "cfg"
+            | "ini"
+            | "env"
+            | "xml"
+            | "svg"
+            | "c"
+            | "h"
+            | "cc"
+            | "cpp"
+            | "hpp"
+            | "java"
+            | "kt"
+            | "swift"
+            | "rb"
+            | "php"
+            | "proto"
+            | "fbs"
+            | "nix"
+            | "zig"
+            | "lua"
+            | "vim"
+            | "panel"
+            | "tsv"
+            | "csv"
+            | "log"
+            | "pdf"
+            | "png"
+            | "jpg"
+            | "jpeg"
+            | "gif"
+            | "webp"
+    )
+}
+
+pub(crate) fn split_line_col(token: &str) -> (&str, Option<usize>, Option<usize>) {
+    if let Some((rest, last)) = token.rsplit_once(':')
+        && let Ok(last) = last.parse::<usize>()
+        && last > 0
+    {
+        if let Some((base, middle)) = rest.rsplit_once(':')
+            && let Ok(middle) = middle.parse::<usize>()
+            && middle > 0
+            && !base.is_empty()
+        {
+            return (base, Some(middle), Some(last));
+        }
+        if !rest.is_empty() {
+            return (rest, Some(last), None);
+        }
     }
-    Some(parsed.to_string())
+    (token, None, None)
+}
+
+fn is_file_reference(token: &str) -> bool {
+    if token.is_empty() || token.contains("://") || token.starts_with("//") {
+        return false;
+    }
+    let (path, line, _) = split_line_col(token);
+    let has_line = line.is_some();
+    if path.is_empty() || path == "/" || path == "." || path == ".." {
+        return false;
+    }
+    if path.chars().any(|ch| {
+        ch.is_whitespace() || ch.is_control() || matches!(ch, '<' | '>' | '"' | '\'' | '`' | '|')
+    }) {
+        return false;
+    }
+    let has_slash = path.contains('/');
+    let ext = std::path::Path::new(path)
+        .extension()
+        .and_then(|e| e.to_str());
+    let has_known_ext = ext.is_some_and(known_file_extension);
+    if path.starts_with("./") || path.starts_with("../") {
+        let rest = path.trim_start_matches("./").trim_start_matches("../");
+        return !rest.is_empty()
+            && (has_line || has_known_ext || rest.contains('/') || rest.contains('.'));
+    }
+    if path.starts_with('/') {
+        let segments = path.split('/').filter(|s| !s.is_empty()).count();
+        return segments >= 2 && (has_line || has_known_ext || segments >= 3);
+    }
+    if has_slash {
+        let mut parts = path.split('/');
+        let first = parts.next().unwrap_or_default();
+        if first.is_empty() || !first.chars().any(|ch| ch.is_ascii_alphanumeric()) {
+            return false;
+        }
+        return has_line || has_known_ext;
+    }
+    has_line && has_known_ext
 }
 
 pub(crate) fn scan_uris(text: &str) -> Vec<(std::ops::Range<usize>, String)> {
-    const PREFIXES: [&str; 3] = ["https://", "http://", "mailto:"];
-    let mut found = Vec::new();
+    const PREFIXES: [&str; 4] = ["https://", "http://", "mailto:", "file://"];
+    let mut found: Vec<(std::ops::Range<usize>, String)> = Vec::new();
     let mut cursor = 0;
     while cursor < text.len() {
         let Some((offset, prefix)) = PREFIXES
@@ -201,6 +371,66 @@ pub(crate) fn scan_uris(text: &str) -> Vec<(std::ops::Range<usize>, String)> {
             cursor = start + prefix.len();
         }
     }
+
+    let is_delim = |ch: char| {
+        ch.is_whitespace()
+            || ch.is_control()
+            || matches!(
+                ch,
+                '<' | '>' | '"' | '\'' | '`' | '[' | ']' | '(' | '{' | '}' | '|'
+            )
+    };
+    let mut idx = 0;
+    while idx < text.len() {
+        while let Some(ch) = text[idx..].chars().next() {
+            if is_delim(ch) {
+                idx += ch.len_utf8();
+            } else {
+                break;
+            }
+        }
+        if idx >= text.len() {
+            break;
+        }
+        let token_start = idx;
+        while let Some(ch) = text[idx..].chars().next() {
+            if is_delim(ch) {
+                break;
+            }
+            idx += ch.len_utf8();
+        }
+        let mut token_end = idx;
+        while token_end > token_start {
+            let candidate = &text[token_start..token_end];
+            let Some(last) = candidate.chars().next_back() else {
+                break;
+            };
+            let strip = if last == ')' {
+                let opens = candidate.bytes().filter(|&b| b == b'(').count();
+                let closes = candidate.bytes().filter(|&b| b == b')').count();
+                closes > opens
+            } else {
+                matches!(last, '.' | ',' | ';' | ':' | '!' | '?')
+            };
+            if !strip {
+                break;
+            }
+            token_end -= last.len_utf8();
+        }
+        if token_start < token_end {
+            let range = token_start..token_end;
+            let overlaps = found
+                .iter()
+                .any(|(existing, _)| existing.start < range.end && range.start < existing.end);
+            if !overlaps {
+                let slice = &text[range.clone()];
+                if is_file_reference(slice) {
+                    found.push((range, slice.to_owned()));
+                }
+            }
+        }
+    }
+    found.sort_by_key(|(range, _)| range.start);
     found
 }
 
@@ -359,6 +589,7 @@ pub(crate) enum Key {
     Click { col: usize, row: usize },
     MouseDown { col: usize, row: usize },
     MouseDrag { col: usize, row: usize },
+    MouseMove { col: usize, row: usize },
     ThemeMode(bool),
     Focus(bool),
     Tab,
@@ -429,6 +660,7 @@ impl Key {
             | Key::Click { .. }
             | Key::MouseDown { .. }
             | Key::MouseDrag { .. }
+            | Key::MouseMove { .. }
             | Key::ThemeMode(_)
             | Key::Focus(_) => None,
         }
@@ -651,6 +883,7 @@ fn mouse(sequence: &[u8]) -> Option<Key> {
     match (button, *end) {
         (0, b'M') => Some(Key::MouseDown { col, row }),
         (32, b'M') => Some(Key::MouseDrag { col, row }),
+        (35, b'M') => Some(Key::MouseMove { col, row }),
         (64 | 65, b'M') => Some(Key::Wheel {
             up: button == 64,
             row,
@@ -1125,10 +1358,10 @@ impl Decoder {
 }
 
 #[cfg(unix)]
-const MODES_ON: &[u8] = b"\x1b[?2004h\x1b[?1004h\x1b[?1000h\x1b[?1002h\x1b[?1006h\x1b[?2031h\x1b[?996n\x1b[>7u\x1b[?u\x1b[>4;1m";
+const MODES_ON: &[u8] = b"\x1b[?2004h\x1b[?1004h\x1b[?1000h\x1b[?1002h\x1b[?1003h\x1b[?1006h\x1b[?2031h\x1b[?996n\x1b[>7u\x1b[?u\x1b[>4;1m";
 #[cfg(unix)]
 const MODES_OFF: &[u8] =
-    b"\x1b[>4;0m\x1b[<u\x1b[?2031l\x1b[?1006l\x1b[?1002l\x1b[?1000l\x1b[?1004l\x1b[?2004l";
+    b"\x1b[>4;0m\x1b[<u\x1b[?2031l\x1b[?1006l\x1b[?1003l\x1b[?1002l\x1b[?1000l\x1b[?1004l\x1b[?2004l";
 
 #[cfg(unix)]
 pub(crate) const FRAME_INTERVAL: std::time::Duration = std::time::Duration::from_millis(35);
@@ -1655,9 +1888,9 @@ impl Terminal {
         use std::io::Write as _;
         if self.mouse != enabled {
             self.stdout.write_all(if enabled {
-                b"\x1b[?1000h\x1b[?1002h\x1b[?1006h"
+                b"\x1b[?1000h\x1b[?1002h\x1b[?1003h\x1b[?1006h"
             } else {
-                b"\x1b[?1006l\x1b[?1002l\x1b[?1000l"
+                b"\x1b[?1006l\x1b[?1003l\x1b[?1002l\x1b[?1000l"
             })?;
             self.stdout.flush()?;
             self.mouse = enabled;
@@ -1760,6 +1993,36 @@ impl Drop for Terminal {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn transcript_links_include_file_references_and_skip_prose() {
+        let text = "See apps/tui/src/view.rs:42:7, ./README.md and file:///tmp/notes.txt or https://example.test/a. Also e.g. 1.2.3 and/or v2.";
+        let found = scan_uris(text)
+            .into_iter()
+            .map(|(range, target)| (text[range].to_owned(), target))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            found,
+            vec![
+                (
+                    "apps/tui/src/view.rs:42:7".to_owned(),
+                    "apps/tui/src/view.rs:42:7".to_owned()
+                ),
+                ("./README.md".to_owned(), "./README.md".to_owned()),
+                (
+                    "file:///tmp/notes.txt".to_owned(),
+                    "file:///tmp/notes.txt".to_owned()
+                ),
+                (
+                    "https://example.test/a".to_owned(),
+                    "https://example.test/a".to_owned()
+                ),
+            ]
+        );
+        assert_eq!(allowed_uri("src/lib.rs:3").as_deref(), Some("src/lib.rs:3"));
+        assert_eq!(allowed_uri("javascript:alert(1)"), None);
+        assert_eq!(allowed_uri("rm -rf /"), None);
+    }
 
     #[cfg(unix)]
     #[test]
@@ -2573,6 +2836,7 @@ mod tests {
             ("\x1b[?1004h", "\x1b[?1004l"),
             ("\x1b[?1000h", "\x1b[?1000l"),
             ("\x1b[?1002h", "\x1b[?1002l"),
+            ("\x1b[?1003h", "\x1b[?1003l"),
             ("\x1b[?1006h", "\x1b[?1006l"),
             ("\x1b[?2031h", "\x1b[?2031l"),
             ("\x1b[>7u\x1b[?u", "\x1b[<u"),

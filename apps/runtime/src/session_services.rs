@@ -193,9 +193,11 @@ pub async fn file_change_list(
 ) -> Result<v5::SessionFileChangeListResult, Failure> {
     let core = invocation.core()?;
     let id = invocation.session(&request.params.session_id)?;
-    let changes = core
-        .sessions
-        .file_changes(&id)
+    let sessions = core.sessions.clone();
+    let read_id = id.clone();
+    let changes = ycoding_core::exec::spawn_blocking(move || sessions.file_changes(&read_id))
+        .await
+        .map_err(|_| Failure::Unavailable("Session file changes read worker unavailable".into()))?
         .map_err(|error| failure(error, &id))?;
     let count = |value| {
         u64::try_from(value)
@@ -255,12 +257,16 @@ pub async fn completions(
         .transpose()?;
     let limit = usize::try_from(request.query.limit.unwrap_or(COMPLETIONS_LIMIT as u64))
         .map_err(|_| Failure::Invalid("invalid completion page".into()))?;
-    let page = completion::Completion::new(core.sessions.clone(), core.execution.jobs().clone())
-        .latest(completion::Page { after, limit })
-        .map_err(|error| match error {
-            Error::Rejected(message) => Failure::Invalid(message.into()),
-            _ => Failure::Unavailable("Session completions unavailable".into()),
-        })?;
+    let reader = completion::Completion::new(core.sessions.clone(), core.execution.jobs().clone());
+    let page = ycoding_core::exec::spawn_blocking(move || {
+        reader.latest(completion::Page { after, limit })
+    })
+    .await
+    .map_err(|_| Failure::Unavailable("Session completions unavailable".into()))?
+    .map_err(|error| match error {
+        Error::Rejected(message) => Failure::Invalid(message.into()),
+        _ => Failure::Unavailable("Session completions unavailable".into()),
+    })?;
     Ok(v5::SessionCompletionsResult {
         data: v5::SessionWorkCompletionPage {
             data: v5::SessionWorkCompletionPageData {

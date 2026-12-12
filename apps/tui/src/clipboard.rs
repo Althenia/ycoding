@@ -106,13 +106,42 @@ pub(crate) fn read_with(reader: impl FnOnce() -> io::Result<Content>) -> io::Res
     reader()
 }
 
+pub(crate) fn is_remote_or_headless_env() -> bool {
+    let set = |key: &str| std::env::var_os(key).is_some_and(|value| !value.is_empty());
+    set("SSH_CONNECTION")
+        || set("SSH_TTY")
+        || set("SSH_CLIENT")
+        || (cfg!(all(unix, not(target_os = "macos"))) && !set("DISPLAY") && !set("WAYLAND_DISPLAY"))
+}
+
 pub(crate) fn write_with(
     text: &str,
     terminal: impl FnOnce(&str) -> io::Result<()>,
     platform: impl FnOnce(&str) -> io::Result<()>,
 ) -> io::Result<()> {
-    terminal(text)?;
-    platform(text)
+    write_with_mode(text, is_remote_or_headless_env(), terminal, platform)
+}
+
+pub(crate) fn write_with_mode(
+    text: &str,
+    osc52_sufficient: bool,
+    terminal: impl FnOnce(&str) -> io::Result<()>,
+    platform: impl FnOnce(&str) -> io::Result<()>,
+) -> io::Result<()> {
+    match terminal(text) {
+        Ok(()) => match platform(text) {
+            Ok(()) => Ok(()),
+            Err(_) if osc52_sufficient => Ok(()),
+            Err(error) => Err(error),
+        },
+        Err(error) => {
+            if osc52_sufficient && platform(text).is_ok() {
+                Ok(())
+            } else {
+                Err(error)
+            }
+        }
+    }
 }
 
 #[cfg(all(unix, not(target_os = "macos")))]
@@ -736,8 +765,9 @@ function run(argv) {
     #[test]
     fn write_propagates_terminal_and_platform_failures() {
         let called = std::cell::Cell::new(false);
-        let result = write_with(
+        let result = write_with_mode(
             "synthetic",
+            false,
             |_| Err(io::Error::other("terminal failed")),
             |_| {
                 called.set(true);
@@ -746,12 +776,33 @@ function run(argv) {
         );
         assert_eq!(result.unwrap_err().to_string(), "terminal failed");
         assert!(!called.get());
-        let result = write_with(
+        let result = write_with_mode(
             "synthetic",
+            false,
             |_| Ok(()),
             |_| Err(io::Error::other("platform failed")),
         );
         assert_eq!(result.unwrap_err().to_string(), "platform failed");
+    }
+
+    #[test]
+    fn write_succeeds_in_remote_or_headless_when_osc52_succeeds_and_platform_is_unavailable() {
+        assert!(
+            write_with_mode(
+                "remote text",
+                true,
+                |_| Ok(()),
+                |_| Err(io::Error::other("no display")),
+            )
+            .is_ok()
+        );
+        let both_failed = write_with_mode(
+            "remote text",
+            true,
+            |_| Err(io::Error::other("osc52 failed")),
+            |_| Err(io::Error::other("no display")),
+        );
+        assert_eq!(both_failed.unwrap_err().to_string(), "osc52 failed");
     }
 
     #[compio::test]

@@ -367,8 +367,13 @@ export function RemoteShell(props: { readonly path: () => string }): JSX.Element
     return project === undefined ? undefined : { id: project.detail.id, role: project.role, name: project.detail.name }
   }
   const projectContext = () => view() === "/remote/session" ? projects.membership() : undefined
-  const [projectSheet, setProjectSheet] = createSignal(false)
+  const [projectSheet, setProjectSheet] = createSignal<number>()
+  let projectSheetGeneration = 0
   let projectTrigger: HTMLButtonElement | undefined
+  let projectPhoneTrigger: HTMLButtonElement | undefined
+  let projectSheetOpener: HTMLButtonElement | undefined
+  const openProjectSheet = (trigger: HTMLButtonElement) => { projectSheetOpener = trigger; setProjectSheet(++projectSheetGeneration) }
+  const projectSheetFocus = () => [projectSheetOpener, projectPhoneTrigger, projectTrigger, projectContextTrigger].find((element) => element && element.getClientRects().length > 0)!
   const requested = () => view() === "/remote/session" ? readSessionSearch(search()) : undefined
   const ownsSessionRoute = () => {
     const target = requested()
@@ -643,16 +648,17 @@ export function RemoteShell(props: { readonly path: () => string }): JSX.Element
                         <h1>{master() ? context().detail.name : activeSession()?.title}</h1>
                         <Show when={!master()}><span class="project-meta">{context().detail.name}</span></Show>
                       </div>
+                      <button ref={projectPhoneTrigger} type="button" class="button button--ghost button--icon project-header-details" aria-label="Project details" aria-haspopup="dialog" data-stale={projects.freshness().stale} aria-description={projects.freshness().stale ? projects.freshness().text : undefined} onClick={(event) => openProjectSheet(event.currentTarget)}><Icon name="chevron-down" size={16} /></button>
                       <div class="project-actions project-heading__actions">
                         <Link to="/remote/projects" class="text-link">Projects</Link>
                         <button type="button" class="button button--ghost button--small" onClick={openTeam}>Session companion</button>
-                        <ProjectStatus project={{ active: context().detail.active }} />
+                        <ProjectStatus data={projects} project={{ active: context().detail.active }} />
                         <span class={`project-badge${master() ? " project-badge--master" : ""}`}>{role()}</span>
                         <button type="button" class="button button--ghost button--icon" aria-label="Project identity details" aria-expanded={identityOpen()} aria-controls="project-identity-details" data-tooltip="Project identity details" onClick={() => setIdentityOpen((open) => !open)}><Icon name={identityOpen() ? "chevron-up" : "chevron-down"} size={16} /></button>
                         <ProjectFreshness data={projects} />
                         <button type="button" class="button button--ghost button--small project-heading__refresh" aria-label="Refresh" disabled={projects.query().isFetching} onClick={projects.refresh}><Icon name="refresh" size={16} /><span>Refresh</span></button>
                         <button ref={projectContextTrigger} type="button" class="button button--secondary button--small project-context-toggle" aria-label={projectCollapsed() ? "Show project context" : "Hide project context"} aria-controls="project-context-panel" aria-expanded={!projectCollapsed()} onClick={toggleProjectContext}>{projectCollapsed() ? "Show context" : "Hide context"}<span class="project-live" data-state="waiting">{liveCounts(context().detail).waiting} waiting</span></button>
-                        <button ref={projectTrigger} type="button" class="button button--secondary button--small project-phone" aria-haspopup="dialog" onClick={() => setProjectSheet(true)}>Sessions {context().detail.members.length + 1}</button>
+                        <button ref={projectTrigger} type="button" class="button button--secondary button--small project-phone" aria-haspopup="dialog" onClick={(event) => openProjectSheet(event.currentTarget)}>Sessions {context().detail.members.length + 1}</button>
                         <Show when={!master()}><button type="button" class="button button--ghost button--small" onClick={() => openSession(context().detail.master.sessionID)}>Back to project chat</button></Show>
                       </div>
                     </div>
@@ -661,7 +667,7 @@ export function RemoteShell(props: { readonly path: () => string }): JSX.Element
                         <strong>{role()} of {context().detail.name}</strong>
                         <span class="project-meta">{master() ? "Master:" : "· master"} {context().detail.master.title}</span>
                         <Show when={!context().detail.active}>
-                          <Show when={context().detail.pausedReason}><ProjectStatus project={context().detail} /></Show>
+                          <Show when={context().detail.pausedReason}><ProjectStatus data={projects} project={context().detail} /></Show>
                           <span class="project-meta">Send a message in the Master chat to resume.</span>
                         </Show>
                       </div>
@@ -751,10 +757,13 @@ export function RemoteShell(props: { readonly path: () => string }): JSX.Element
                 </RoutePanel>
             </Show>
         </SharedWorkspaceFrame>
-        <Show when={projectSheet() && projectContext()}>{(context) => <Modal class="overlay--sheet project-sheet" label={context().detail.name} returnFocus={projectTrigger!} onClose={() => setProjectSheet(false)}><ProjectPanel data={projects} project={context().detail} onManage={() => {
-          setProjectSheet(false)
-          return projectTrigger
-        }} /></Modal>}</Show>
+        <Show when={projectContext() ? projectSheet() : undefined} keyed>{(generation) => <Show when={projectContext()}>{(context) => <Modal class="overlay--sheet project-sheet" label={context().detail.name} returnFocus={projectSheetFocus()} onClose={() => { if (projectSheet() === generation) setProjectSheet(undefined) }}><div class="project-sheet__phone-details">
+          <div class="project-context"><strong>{context().role === "master" ? "Master" : "Member"} of {context().detail.name}</strong><span class="project-meta">Master: {context().detail.master.title}</span><ProjectStatus data={projects} project={context().detail} /><ProjectFreshness data={projects} /><Show when={!context().detail.active}><span class="project-meta">Send a message in the Master chat to resume.</span></Show></div>
+          <div class="project-sheet__actions"><Link to="/remote/projects" class="button button--secondary" onClick={() => setProjectSheet(undefined)}>Projects</Link><button type="button" class="button button--secondary" onClick={() => { setProjectSheet(undefined); openTeam() }}>Session companion</button><button type="button" class="button button--secondary" disabled={projects.query().isFetching} onClick={projects.refresh}>Refresh project</button><Show when={context().role !== "master"}><button type="button" class="button button--secondary" onClick={() => { setProjectSheet(undefined); openSession(context().detail.master.sessionID) }}>Back to project chat</button></Show></div>
+        </div><ProjectPanel data={projects} project={context().detail} onManage={() => {
+          setProjectSheet(undefined)
+          return projectSheetFocus()
+        }} /></Modal>}</Show>}</Show>
         <ProjectsDialogs data={projects} />
 
         <Show when={providerConnect()}>{(connection) => <ProviderConnect target={connection().target} returnFocus={connection().returnFocus} onClose={() => setProviderConnect(undefined)} onConnected={() => { void remote.store.loadCatalog(connection().target, { refresh: true }) }} />}</Show>
@@ -1488,7 +1497,7 @@ function ConversationView(props: {
       if (!props.active || event.defaultPrevented || event.key !== "Escape") return
       const current = decisions()[0]
       if (current === undefined || collapsedKey() === current.key) return
-      if (document.querySelector("dialog[open], .mini-composer__suggestions, .mini-picker__surface, .session-status__popover")) return
+      if (document.querySelector("dialog[open], .mini-composer__suggestions, .mini-picker__surface, .session-status__popover, .message-action-overlay")) return
       event.preventDefault()
       setCollapsedKey(current.key)
     }

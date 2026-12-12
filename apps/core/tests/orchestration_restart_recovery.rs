@@ -719,6 +719,159 @@ async fn uncertain_dispatched_tools_hold_the_child_for_a_review_box_recovery_dec
     assert_eq!(items(&harness, &child).len(), 1);
 }
 
+fn assert_review_owned(harness: &Harness, child: &session::Id, question: &LosslessString) {
+    let parent = id("ses_one");
+    let listed = harness
+        .orchestration
+        .page(&parent, None, None)
+        .unwrap()
+        .data;
+    let tasks = [
+        listed
+            .into_iter()
+            .find(|task| task.session_id.as_lossless() == child.as_lossless())
+            .unwrap(),
+        harness.orchestration.get(&parent, child).unwrap(),
+        harness
+            .orchestration
+            .list(&parent)
+            .unwrap()
+            .into_iter()
+            .find(|task| task.session_id.as_lossless() == child.as_lossless())
+            .unwrap(),
+    ];
+    for task in tasks {
+        assert_eq!(task.state, State::Waiting);
+        let asked = task
+            .question
+            .expect("the held child keeps its waiting reason");
+        assert_eq!(&asked.id.0, question);
+        assert!(
+            text(&asked.text).contains("Await a Continue or Stop decision through the review box")
+        );
+        assert_eq!(
+            asked.deferred,
+            Some(true),
+            "a restart hold read as an answerable child question"
+        );
+    }
+    for rendered in [
+        harness.orchestration.team_view(&parent).unwrap(),
+        harness
+            .orchestration
+            .team_observation(&parent)
+            .unwrap()
+            .unwrap(),
+        ycoding_core::session::live_state::load(&harness.store.client(), &parent, || {
+            Ok::<_, ()>(ycoding_core::session::live_state::Source {
+                sequence: 0,
+                digest: "0".repeat(64),
+            })
+        })
+        .unwrap()
+        .team_view
+        .unwrap(),
+    ] {
+        assert!(
+            rendered.text.contains(r#""deferred":true"#),
+            "{}",
+            rendered.text
+        );
+    }
+    assert!(
+        harness
+            .orchestration
+            .question_snapshots(&parent)
+            .unwrap()
+            .is_empty()
+    );
+    let open = harness.review.list(&parent).unwrap();
+    assert_eq!(open.len(), 1, "{open:?}");
+    assert_eq!(open[0].deferral.kind, Kind::Recovery);
+}
+
+#[compio::test]
+async fn a_restart_hold_is_one_actionable_recovery_request_and_no_answerable_question() {
+    let harness = harness();
+    let (child, item) = held(&harness, "call_one_request").await;
+    let question = task_row(&harness.store, &child).question_id.unwrap();
+
+    let asked = events(&harness.store, &child, "session.task.updated.1")
+        .into_iter()
+        .filter(|(_, data)| {
+            string(field(data, &["change", "type"])).as_deref() == Some("question_asked")
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(asked.len(), 1);
+    assert_eq!(
+        field(&asked[0].1, &["change", "question", "deferred"]),
+        Some(&JsonValue::Bool(true)),
+        "the live hold event offers a free-text answer"
+    );
+    assert_review_owned(&harness, &child, &question);
+    assert!(
+        harness
+            .orchestration
+            .answer(
+                &id("ses_one"),
+                &child,
+                &QuestionId(question.clone()),
+                Some("retry"),
+                None,
+            )
+            .await
+            .is_err()
+    );
+
+    decide(&harness, &child, &item, RecoveryChoice::Continue)
+        .await
+        .unwrap();
+    assert_eq!(state(&harness, &child), State::Running);
+    assert!(harness.review.list(&id("ses_one")).unwrap().is_empty());
+}
+
+#[compio::test]
+async fn a_restart_question_persisted_before_the_fix_reads_as_owned_by_its_recovery_item() {
+    let harness = harness();
+    let (child, item) = held(&harness, "call_legacy_hold").await;
+    let question = task_row(&harness.store, &child).question_id.unwrap();
+    let (asked, _) = events(&harness.store, &child, "session.task.updated.1")
+        .into_iter()
+        .find(|(_, data)| {
+            string(field(data, &["change", "type"])).as_deref() == Some("question_asked")
+        })
+        .unwrap();
+    harness
+        .store
+        .submit(move |tx| {
+            let mut row = tx
+                .get::<EventTable>(&tuple_key(&[KeyPart::String(&asked)]))?
+                .unwrap();
+            let JsonValue::Object(data) = &mut row.data else {
+                panic!()
+            };
+            let Some(JsonValue::Object(change)) = data.get_mut(&"change".into()) else {
+                panic!()
+            };
+            let Some(JsonValue::Object(question)) = change.get_mut(&"question".into()) else {
+                panic!()
+            };
+            question.remove(&"deferred".into());
+            EventTable::put(tx, &row)
+        })
+        .unwrap()
+        .await
+        .unwrap();
+
+    assert_eq!(recover(&harness).await, 0);
+    assert_review_owned(&harness, &child, &question);
+
+    decide(&harness, &child, &item, RecoveryChoice::Stop)
+        .await
+        .unwrap();
+    assert_eq!(state(&harness, &child), State::Lost);
+}
+
 #[compio::test]
 async fn continue_on_the_open_hold_answers_once_with_a_provenance_input_and_no_tool_replay() {
     let harness = harness();
@@ -821,6 +974,20 @@ async fn stop_loses_the_child_and_only_one_later_human_continue_restarts_it() {
         .unwrap();
 
     assert_eq!(state(&harness, &child), State::Lost);
+    let stopped = |harness: &Harness| {
+        let listed = harness
+            .orchestration
+            .page(&id("ses_one"), None, None)
+            .unwrap()
+            .data
+            .into_iter()
+            .find(|task| task.session_id.as_lossless() == child.as_lossless())
+            .unwrap();
+        let got = harness.orchestration.get(&id("ses_one"), &child).unwrap();
+        assert_eq!(listed.stopped_recovery, got.stopped_recovery);
+        got.stopped_recovery.map(|recovery| recovery.item_id)
+    };
+    assert_eq!(stopped(&harness), Some(item.deferral.item_id.clone()));
     assert!(harness.recorder.woken().is_empty());
     assert!(harness.sessions.pending_list(&child).unwrap().is_empty());
     let lost = notices(&harness.store, &child)
@@ -860,6 +1027,7 @@ async fn stop_loses_the_child_and_only_one_later_human_continue_restarts_it() {
         .unwrap();
 
     assert_eq!(state(&harness, &child), State::Running);
+    assert_eq!(stopped(&harness), None);
     assert_eq!(harness.recorder.woken(), [text(child.as_lossless())]);
     assert_eq!(
         harness
@@ -930,6 +1098,18 @@ async fn recovery_decisions_reject_mismatched_or_settled_tasks() {
         .cancel(&id("ses_one"), &child)
         .await
         .unwrap();
+
+    assert!(
+        harness.review.list(&id("ses_one")).unwrap().is_empty(),
+        "a cancelled child left an undecidable recovery item in the review box"
+    );
+    assert!(!harness.review.has_open(&id("ses_one")).unwrap());
+    let withdrawn = events(&harness.store, &child, "session.review.withdrawn.1");
+    assert_eq!(withdrawn.len(), 1);
+    assert_eq!(
+        string(field(&withdrawn[0].1, &["reason"])).as_deref(),
+        Some("task_closed")
+    );
 
     let decided = decide(&harness, &child, &item, RecoveryChoice::Continue).await;
 

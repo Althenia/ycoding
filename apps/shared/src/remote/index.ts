@@ -980,9 +980,10 @@ function parseRequest(frame: Record<string, unknown>): ParseResult<RemoteRequest
   }
 }
 
-function validUsageReportInput(input: unknown): boolean {
+function validUsageReportInput(input: unknown, sessionScoped = false): boolean {
   if (!isRecord(input) || typeof input.group !== "string" || !["model", "hour", "day", "month", "session", "project", "agent", "provider", "provider-profile-model", "provider-model", "model-id", "profile", "prompt", "task"].includes(input.group) ||
-    Object.keys(input).some((key) => !["group", "timeZone", "from", "to", "offset", "limit", "sort", "order", "providerID", "profile", "modelID", "selectedEffort"].includes(key))) return false
+    Object.keys(input).some((key) => !["group", "timeZone", "from", "to", "offset", "limit", "sort", "order", "providerID", "profile", "modelID", "selectedEffort", ...(sessionScoped ? ["scope"] : [])].includes(key))) return false
+  if (input.scope !== undefined && input.scope !== "session" && input.scope !== "subtree") return false
   const integer = (value: unknown, minimum: number, maximum: number) => value === undefined ||
     (typeof value === "number" && Number.isSafeInteger(value) && value >= minimum && value <= maximum)
   return integer(input.from, 0, Number.MAX_SAFE_INTEGER) && integer(input.to, 0, Number.MAX_SAFE_INTEGER) &&
@@ -1091,7 +1092,8 @@ function validOperationInput(operation: RemoteOperation, input: unknown): boolea
     Object.keys(input).every((key) => key === "daily" || key === "monthly" || key === "breakdown" || key === "refresh") &&
     (input.refresh === undefined || typeof input.refresh === "boolean") &&
     [input.daily, input.monthly, input.breakdown].every((report) => report === undefined || validUsageReportInput(report))
-  if (operation === "usage.report" || operation === "session.usageReport") return validUsageReportInput(input)
+  if (operation === "usage.report") return validUsageReportInput(input)
+  if (operation === "session.usageReport") return validUsageReportInput(input, true)
   if (operation === "workspace.list") return input === undefined || (isRecord(input) && input.sessionsOnly === true && Object.keys(input).length === 1)
   if (operation === "session.subagent.list") return input === undefined || (isRecord(input) && typeof input.cursor === "string" && input.cursor.length > 0 && input.cursor.length <= 1_024 && Object.keys(input).length === 1)
   if (operation === "session.pin" || operation === "session.unpin") return input === undefined
@@ -1760,9 +1762,10 @@ export type RemoteUsageMetrics = { readonly logical: number; readonly physical: 
   readonly costCoverage?: RemoteUsageCostCoverage;
   readonly outcomes?: { readonly completed: number; readonly failed: number; readonly cancelled: number } }
 export type RemoteUsageCostCoverage = { readonly pricedRequests: number; readonly unpricedRequests: number }
+export type RemoteUsageScope = "session" | "family" | "subtree" | "backend"
 export type RemoteUsageSummaryValue = { readonly data: RemoteUsageMetrics & {
-  readonly scope?: "session" | "family" | "backend";
-  readonly models?: readonly { readonly model: { readonly providerID: string; readonly id: string; readonly variant?: string };
+  readonly scope?: RemoteUsageScope;
+  readonly models?: readonly { readonly model: { readonly providerID: string; readonly id: string; readonly variant?: string; readonly profile?: string };
     readonly requests: number; readonly tokens: RemoteUsageTokens; readonly cacheReadReported?: boolean;
     readonly cost?: number; readonly costProvenance?: "recorded" | "current_catalog" }[];
   readonly latestInvalidation?: string; readonly latestNamespace?: string;
@@ -1794,7 +1797,8 @@ export type RemoteUsageReportValue = { readonly data: { readonly group: RemoteUs
     readonly dimensions?: RemoteUsageDimensions;
     readonly concurrency?: number;
     readonly speed?: RemoteUsageSpeed })[];
-  readonly total: RemoteUsageMetrics; readonly rowCount: number; readonly nextOffset?: number; readonly speed?: RemoteUsageSpeed } }
+  readonly total: RemoteUsageMetrics; readonly rowCount: number; readonly nextOffset?: number; readonly speed?: RemoteUsageSpeed;
+  readonly scope?: RemoteUsageScope } }
 
 export type RemoteUsageCost = RemoteUsageCostCoverage & { readonly total?: number; readonly known?: number; readonly provenance?: "recorded" | "current_catalog" }
 export type RemoteUsageBreakdown = { readonly requests: number; readonly tokens: RemoteUsageTokens; readonly cost: RemoteUsageCost }

@@ -6,9 +6,9 @@ pub fn prepare(
     inputs: &[ycoding_schema::provider_request::ReportInput],
 ) -> Result<(), ycoding_core::ycoding_store::Error> {
     let sessions = ycoding_core::session::store::Service::new(client.clone());
-    sessions.request_usage(scope, None)?;
+    sessions.request_usage(scope, None, None)?;
     for input in inputs {
-        sessions.request_usage(scope, Some(input))?;
+        sessions.request_usage(scope, None, Some(input))?;
     }
     client
         .analytics()

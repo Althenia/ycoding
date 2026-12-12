@@ -37,7 +37,7 @@ fn physical_rows_preserve_recorded_attribution_without_relabeling() {
     for label in ["human", "client", "decision-model"] {
         let original = row(label);
         let bytes = IncidentTable::encode(&original).unwrap();
-        assert_eq!(bytes[0], 1);
+        assert_eq!(bytes[0] & !0x80, 1);
         assert_eq!(IncidentTable::decode(&bytes).unwrap(), original);
         let record = original.clone();
         store

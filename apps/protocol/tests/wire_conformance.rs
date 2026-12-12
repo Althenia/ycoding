@@ -304,7 +304,7 @@ fn reencode<T: Message + Default + prost::Name>(bytes: &[u8]) -> Vec<u8> {
     decode_strict::<T>(bytes).unwrap().encode_to_vec()
 }
 
-const GOLDEN_VECTORS: [&str; 60] = [
+const GOLDEN_VECTORS: [&str; 62] = [
     "empty-string",
     "scalar-string",
     "lone-high",
@@ -326,6 +326,8 @@ const GOLDEN_VECTORS: [&str; 60] = [
     "present-empty-list",
     "hello",
     "ready",
+    "hello-transfer-abort",
+    "ready-transfer-abort",
     "request",
     "result",
     "error",

@@ -1818,7 +1818,7 @@ Applies to:
   perlin2d 0.2.6 (LICENSE)
   polycool 0.4.0 (LICENSE-APACHE)
   quinn-proto 0.11.19 (LICENSE-APACHE)
-  redb 4.3.0 (LICENSE-APACHE)
+  redb 5.0.1 (LICENSE-APACHE)
   rustls-platform-verifier 0.7.1 (LICENSE-APACHE)
   safetensors 0.8.0 (LICENSE)
   see 0.1.2 (LICENSE-APACHE 2.0)
@@ -31133,7 +31133,7 @@ Apache License, version 2.0
 
 --------------------------------------------------------------------------------
 Applies to:
-  redb 4.3.0 (LICENSE-MIT)
+  redb 5.0.1 (LICENSE-MIT)
 
 Copyright (c) 2021 Christopher Berner
 

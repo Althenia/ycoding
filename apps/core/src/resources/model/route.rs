@@ -288,15 +288,21 @@ pub fn from_catalog_model(
         return Err(Error::InvalidSettings);
     }
     let key = match credential {
-        Some(credential::Value::Key(value)) => {
-            Some(value.key.to_utf8().map_err(|_| Error::InvalidSettings)?)
-        }
+        Some(credential::Value::Key(value)) => Some(
+            value
+                .key
+                .to_utf8()
+                .map_err(|_| Error::InvalidSettings)?
+                .trim()
+                .to_owned(),
+        ),
         Some(credential::Value::OAuth(value)) => {
             Some(value.access.to_utf8().map_err(|_| Error::InvalidSettings)?)
         }
         None => field(&settings, "apiKey")
             .or_else(|| field(&settings, "authToken"))
             .and_then(text)
+            .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_owned),
     };

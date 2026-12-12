@@ -8,7 +8,11 @@ use compio::{
 use futures_channel::oneshot;
 use prost::Message;
 use serde_json::{Value, json};
-use std::{collections::BTreeSet, time::Duration};
+use std::{
+    collections::BTreeSet,
+    sync::atomic::{AtomicU64, Ordering},
+    time::Duration,
+};
 use ycoding_moq::{Incoming, Listener};
 use ycoding_protocol::{
     OPERATIONS,
@@ -431,14 +435,14 @@ impl Drop for Install {
 
 impl Install {
     fn new(installed: &str) -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
         let root = std::env::temp_dir().join(format!(
             "ycoding-update-{}-{}",
             std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
+            NEXT.fetch_add(1, Ordering::Relaxed)
         ));
+        std::fs::create_dir(&root)
+            .unwrap_or_else(|error| panic!("{} is not a fresh root: {error}", root.display()));
         let install = Self { root };
         for directory in [
             "home/.local/bin",

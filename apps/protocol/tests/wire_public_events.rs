@@ -22,7 +22,7 @@ fn vector(name: &str) -> Vec<u8> {
 
 #[test]
 fn public_event_membership_and_durability_are_closed() {
-    assert_eq!(PUBLIC_EVENTS.len(), 152);
+    assert_eq!(PUBLIC_EVENTS.len(), 153);
     assert_eq!(PUBLIC_EVENTS.iter().filter(|event| event.1).count(), 88);
     assert_eq!(
         PUBLIC_EVENTS

@@ -31,11 +31,18 @@ pub async fn report(
     request: v5::UsageReportRequest,
 ) -> Result<v5::UsageReportResult, Failure> {
     let core = invocation.core()?;
+    if request.query.scope.is_some() {
+        return Err(Failure::InvalidField {
+            message: "scope applies only to Session usage".into(),
+            field: "scope",
+        });
+    }
     let input = session_read_models::report_input(&request.query)?;
     let sessions = core.sessions.clone();
     let report = ycoding_core::exec::spawn_blocking(move || {
         ycoding_core::session::usage_read::prepared_or_request(
             &sessions,
+            None,
             None,
             Some(&input),
             || sessions.usage_report_all(&input),

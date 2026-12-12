@@ -45,6 +45,7 @@ export function createRelayConnection(
     reservation,
     operations,
     eventTypes: remoteEventTypes,
+    transferAbort: true,
   })
 }
 

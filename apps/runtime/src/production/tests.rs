@@ -2158,7 +2158,7 @@ async fn analytics_outage_does_not_block_startup_admission_or_canonical_reads() 
             &parse_json(r#"{"group":"session"}"#).unwrap(),
         )
         .unwrap();
-        sessions.request_usage(None, Some(&input))?;
+        sessions.request_usage(None, None, Some(&input))?;
         sessions.usage_report_all(&input)
     };
     let (healthy, credentials) = start(client.clone());

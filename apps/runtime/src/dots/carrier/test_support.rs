@@ -139,6 +139,7 @@ impl native::Backend for Backend {
                 .validate(&self.sessions, Some(&root))
                 .map_err(|_| access::Error::Unavailable)?;
             let members = crate::handlers::removal_family(&self.client, &root)
+                .await
                 .map_err(|_| access::Error::Unavailable)?;
             Ok(Box::new(Removal(members)) as Box<dyn native::RemovalLease>)
         })

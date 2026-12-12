@@ -1109,6 +1109,10 @@ mod tests {
             "Family usage"
         );
         assert_eq!(
+            reads::usage_label(&Ok(json!({"scope":"subtree"}))),
+            "Subtree usage"
+        );
+        assert_eq!(
             reads::usage_label(&Ok(json!({"scope":"session"}))),
             "Session usage"
         );

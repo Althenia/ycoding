@@ -7,9 +7,7 @@ use std::{
     ops::Bound,
     os::unix::fs::MetadataExt,
     path::PathBuf,
-    sync::atomic::{AtomicBool, AtomicU64, Ordering},
-    thread,
-    time::Duration,
+    sync::atomic::{AtomicU64, Ordering},
 };
 use ycoding_store::{
     Catalog, Error, IndexDefinition, IndexOrder, IndexQuery, Metadata, Options, Store,
@@ -157,13 +155,13 @@ struct Step {
     rows: usize,
 }
 
-fn step(fixture: &Fixture, name: &'static str, side_peak: u64, rows: usize) -> Step {
+fn step(fixture: &Fixture, name: &'static str, rows: usize) -> Step {
     let (apparent, allocated) = fixture.database_bytes();
     Step {
         name,
         apparent,
         allocated,
-        side_peak: side_peak.max(fixture.side_bytes()),
+        side_peak: fixture.side_bytes(),
         used: fixture.used(),
         rows,
     }
@@ -234,23 +232,20 @@ fn delete_all_but_every_tenth(client: &ycoding_store::Client, rows: u64) {
         .unwrap();
 }
 
-fn reclaim_sampling_side_files(fixture: &Fixture, client: &ycoding_store::Client) -> u64 {
-    let stop = AtomicBool::new(false);
-    thread::scope(|scope| {
-        let sampler = scope.spawn(|| {
-            let mut peak = 0;
-            while !stop.load(Ordering::Acquire) {
-                peak = peak.max(fixture.side_bytes());
-                thread::sleep(Duration::from_micros(200));
-            }
-            peak
-        });
-        let outcome = client.reclaim().and_then(|receipt| receipt.wait());
-        stop.store(true, Ordering::Release);
-        let peak = sampler.join().unwrap();
-        outcome.expect("reclaim must be admitted and succeed");
-        peak
-    })
+fn refill_freed_pages(client: &ycoding_store::Client, first: u64, rows: u64) {
+    for batch in (first..first + rows).step_by(8) {
+        let end = (batch + 8).min(first + rows);
+        client
+            .submit(move |tx| {
+                for id in batch..end {
+                    tx.put::<Row>(&(id, payload(id)))?;
+                }
+                Ok(())
+            })
+            .unwrap()
+            .wait()
+            .unwrap();
+    }
 }
 
 fn assert_writes_admitted(client: &ycoding_store::Client, id: u64) {
@@ -267,9 +262,9 @@ fn assert_writes_admitted(client: &ycoding_store::Client, id: u64) {
 }
 
 fn exhaust(fixture: &Fixture, store: Store) -> (Store, Vec<Step>, u64) {
-    let created = step(fixture, "created", 0, 0);
+    let created = step(fixture, "created", 0);
     fixture.set_ballast_to_used(CANONICAL_LIMIT - HEADROOM);
-    let before = step(fixture, "before exhaustion", 0, 0);
+    let before = step(fixture, "before exhaustion", 0);
     let (rows, error) = fill_to_exhaustion(&store);
     eprintln!("exhaustion error: {error:?} / {error}");
     assert!(matches!(error, Error::StorageBudgetExceeded));
@@ -279,57 +274,56 @@ fn exhaust(fixture: &Fixture, store: Store) -> (Store, Vec<Step>, u64) {
     assert!(fixture.used() <= CANONICAL_LIMIT);
     let store = fixture.open(CATALOG);
     assert!(!store.is_fenced());
-    let exhausted = step(fixture, "at exhaustion", 0, digest(&store).0);
+    let exhausted = step(fixture, "at exhaustion", digest(&store).0);
     assert!(rows > 0);
     (store, vec![created, before, exhausted], rows)
 }
 
 #[test]
-fn reclaim_at_the_bound_frees_file_bytes_and_keeps_content() {
+fn writes_at_the_bound_reuse_pages_freed_by_deletes() {
     let fixture = Fixture::new("at-bound");
     let store = fixture.create(CATALOG);
     let (store, mut steps, rows) = exhaust(&fixture, store);
 
     delete_all_but_every_tenth(&store, rows);
-    let (kept, content) = digest(&store);
+    let (kept, _) = digest(&store);
     assert_eq!(kept as u64, rows.div_ceil(KEPT_EVERY));
-    let deleted = step(&fixture, "after deletes", 0, kept);
+    let deleted = step(&fixture, "after deletes", kept);
     assert_eq!(
         deleted.apparent, steps[2].apparent,
         "redb keeps freed pages inside the file"
     );
 
-    let side_peak = reclaim_sampling_side_files(&fixture, &store);
-    let reclaimed = step(&fixture, "after reclaim", side_peak, digest(&store).0);
-    assert!(
-        reclaimed.apparent < deleted.apparent / 2 && reclaimed.allocated < deleted.allocated / 2,
-        "reclaim must release file bytes"
-    );
-    assert_eq!(digest(&store), (kept, content));
-    assert_writes_admitted(&store, rows + 1);
-    assert_eq!(digest(&store), (kept, content));
+    let refill = (rows - kept as u64) / 2;
+    refill_freed_pages(&store, rows, refill);
+    assert!(!store.is_fenced());
+    let refilled = step(&fixture, "after refill", digest(&store).0);
+    assert_eq!(refilled.rows, kept + refill as usize);
+    assert_eq!(refilled.apparent, deleted.apparent);
+    assert!(refilled.used <= CANONICAL_LIMIT);
+    let content = digest(&store);
 
     store.shutdown().unwrap();
     let reopened = fixture.open(CATALOG);
-    assert_eq!(digest(&reopened), (kept, content));
-    let after_reopen = step(&fixture, "after reopen", side_peak, kept);
-    steps.extend([deleted, reclaimed, after_reopen]);
-    print("reclaim at the bound", &steps);
+    assert_eq!(digest(&reopened), content);
+    let after_reopen = step(&fixture, "after reopen", content.0);
+    steps.extend([deleted, refilled, after_reopen]);
+    print("refill at the bound", &steps);
     reopened.shutdown().unwrap();
 }
 
 #[test]
-fn reclaim_is_admitted_when_usage_is_over_the_bound() {
+fn writes_over_the_bound_are_refused_without_fencing_until_usage_drops() {
     let fixture = Fixture::new("over-bound");
     let store = fixture.create(CATALOG);
     let (store, mut steps, rows) = exhaust(&fixture, store);
 
     delete_all_but_every_tenth(&store, rows);
     let (kept, content) = digest(&store);
-    let deleted = step(&fixture, "after deletes", 0, kept);
+    let deleted = step(&fixture, "after deletes", kept);
 
     fixture.set_ballast_to_used(CANONICAL_LIMIT + OVER_BOUND);
-    let over = step(&fixture, "over the bound", 0, kept);
+    let over = step(&fixture, "over the bound", kept);
     assert!(over.used > CANONICAL_LIMIT);
     let rejected = store
         .submit(|tx| tx.put::<Row>(&(u64::MAX, payload(1))))
@@ -337,16 +331,14 @@ fn reclaim_is_admitted_when_usage_is_over_the_bound() {
         .wait();
     eprintln!("ordinary write over the bound: {rejected:?}");
     assert!(matches!(rejected, Err(Error::StorageBudgetExceeded)));
-
-    let side_peak = reclaim_sampling_side_files(&fixture, &store);
-    let reclaimed = step(&fixture, "after reclaim", side_peak, digest(&store).0);
-    assert!(reclaimed.apparent < deleted.apparent / 2);
-    assert!(
-        fixture.used() <= CANONICAL_LIMIT,
-        "reclaim must restore headroom"
-    );
+    assert!(!store.is_fenced());
     assert_eq!(digest(&store), (kept, content));
+
+    fixture.set_ballast_to_used(CANONICAL_LIMIT);
+    let released = step(&fixture, "usage back at bound", kept);
     assert_writes_admitted(&store, rows + 1);
+    assert_eq!(digest(&store), (kept, content));
+    assert_eq!(fixture.database_bytes().0, deleted.apparent);
 
     store.shutdown().unwrap();
     let reopened = fixture.open(CATALOG);
@@ -354,15 +346,15 @@ fn reclaim_is_admitted_when_usage_is_over_the_bound() {
     steps.extend([
         deleted,
         over,
-        reclaimed,
-        step(&fixture, "after reopen", side_peak, kept),
+        released,
+        step(&fixture, "after reopen", kept),
     ]);
-    print("reclaim over the bound", &steps);
+    print("writes over the bound", &steps);
     reopened.shutdown().unwrap();
 }
 
 #[test]
-fn held_snapshot_defers_compaction_to_a_later_reclaim_without_error() {
+fn held_snapshot_keeps_its_rows_and_writes_reuse_the_pages_after_release() {
     let fixture = Fixture::new("held-snapshot");
     let store = fixture.create(CATALOG);
     let (store, mut steps, rows) = exhaust(&fixture, store);
@@ -370,15 +362,8 @@ fn held_snapshot_defers_compaction_to_a_later_reclaim_without_error() {
     let held = store.snapshot().unwrap();
 
     delete_all_but_every_tenth(&store, rows);
-    let (kept, content) = digest(&store);
-    let deleted = step(&fixture, "after deletes", 0, kept);
-
-    fixture.set_ballast_to_used(CANONICAL_LIMIT + OVER_BOUND);
-    let over = step(&fixture, "over the bound", 0, kept);
-    for _ in 0..2 {
-        store.reclaim().unwrap().wait().unwrap();
-        assert_eq!(fixture.database_bytes(), (over.apparent, over.allocated));
-    }
+    let (kept, _) = digest(&store);
+    let deleted = step(&fixture, "after deletes", kept);
     assert_eq!(
         held.scan::<Row>(Bound::Unbounded, Bound::Unbounded, 100_000)
             .unwrap()
@@ -387,23 +372,21 @@ fn held_snapshot_defers_compaction_to_a_later_reclaim_without_error() {
     );
     drop(held);
 
-    let rejected = store
-        .submit(|tx| tx.put::<Row>(&(u64::MAX, payload(1))))
-        .unwrap()
-        .wait();
-    assert!(matches!(rejected, Err(Error::StorageBudgetExceeded)));
+    // Pages freed while a snapshot pinned them become allocatable only after
+    // the next commit, so that first commit needs headroom of its own.
+    fixture.set_ballast_to_used(CANONICAL_LIMIT - HEADROOM);
+    let refill = (rows - kept as u64) / 2;
+    assert!(refill > 1);
+    refill_freed_pages(&store, rows, 1);
+    let first = step(&fixture, "first commit after pin release", kept + 1);
+    refill_freed_pages(&store, rows + 1, refill - 1);
     assert!(!store.is_fenced());
-    let released = step(&fixture, "after pin release", 0, kept);
-    assert_eq!(released.used, over.used);
-
-    store.reclaim().unwrap().wait().unwrap();
-    let reclaimed = step(&fixture, "reclaim, snapshot gone", 0, kept);
-    assert!(reclaimed.apparent < deleted.apparent / 2);
-    assert!(reclaimed.used <= CANONICAL_LIMIT);
-    assert_eq!(digest(&store), (kept, content));
-    assert_writes_admitted(&store, rows + 1);
-    steps.extend([deleted, over, released, reclaimed]);
-    print("reclaim with a held snapshot", &steps);
+    let refilled = step(&fixture, "refill after pin release", digest(&store).0);
+    assert_eq!(refilled.rows, kept + refill as usize);
+    assert_eq!(refilled.apparent, first.apparent);
+    assert!(refilled.used <= CANONICAL_LIMIT);
+    steps.extend([deleted, refilled]);
+    print("refill after a held snapshot", &steps);
     store.shutdown().unwrap();
 }
 
@@ -469,7 +452,7 @@ fn mixed_size_indexed_churn_stays_within_the_canonical_budget() {
          {HEADROOM} bytes initial headroom under {CANONICAL_LIMIT}, {RETAINED} retained rows"
     );
     let measure = |cycle, name, rows| {
-        let s = step(&fixture, name, 0, rows);
+        let s = step(&fixture, name, rows);
         eprintln!(
             "cycle={cycle:2} {:<12} apparent={} allocated={} side={} family={} rows={}",
             s.name, s.apparent, s.allocated, s.side_peak, s.used, s.rows,
@@ -516,15 +499,9 @@ fn mixed_size_indexed_churn_stays_within_the_canonical_budget() {
             .unwrap();
         assert_indexed_rows(&store, &retained);
         measure(cycle, "deleted", retained.len());
-
-        if cycle % 8 == 0 {
-            assert!(written_payload > HEADROOM);
-            eprintln!("churn payload committed through cycle {cycle}: {written_payload}");
-            store.reclaim().unwrap().wait().unwrap();
-            assert_indexed_rows(&store, &retained);
-            measure(cycle, "reclaimed", retained.len());
-        }
     }
+    eprintln!("churn payload committed: {written_payload}");
+    assert!(written_payload > HEADROOM);
     store.shutdown().unwrap();
     let reopened = fixture.open(INDEXED);
     assert_indexed_rows(&reopened, &retained);

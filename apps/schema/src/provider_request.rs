@@ -18,7 +18,8 @@ crate::schema::record_type!(ReceivedOutput { estimated_tokens: PositiveInt => "e
 literal_type!(Invalidation["first-request","compaction-reset","model-switched","model-variant-switched","stable-hit","prefix-changed","system-prefix-changed","tool-prefix-changed","below-minimum","provider-not-reported","cache-disabled","retry-fallback"]);
 literal_type!(Continuation["full","continued","fallback"]);
 literal_type!(CostProvenance["recorded","current_catalog"]);
-literal_type!(Scope["session","family","backend"]);
+literal_type!(Scope["session","family","subtree","backend"]);
+crate::schema::literal_enum_type!(Selection, { Session => "session", Subtree => "subtree" });
 literal_type!(ReportGroup["model","hour","day","month","session","project","agent","provider","provider-profile-model","provider-model","model-id","profile","prompt","task"]);
 mod dimensions;
 pub use dimensions::{Attribution, ReportDimensions};
@@ -170,6 +171,7 @@ pub struct ReportRow {
 }
 #[derive(Clone, Debug, PartialEq)]
 pub struct Report {
+    pub scope: Option<Scope>,
     pub speed: Option<Speed>,
     pub group: ReportGroup,
     pub rows: Vec<ReportRow>,
@@ -637,6 +639,7 @@ impl DomainDecode for Report {
     fn decode_at(v: &JsonValue, p: &JsonPath) -> Result<Self, DecodeError> {
         let o = ObjectDecoder::new(v, p)?;
         let result = Self {
+            scope: o.optional("scope")?,
             group: o.field("group")?,
             speed: o.optional("speed")?,
             rows: o.field("rows")?,
@@ -671,6 +674,7 @@ impl DomainDecode for Report {
 impl DomainEncode for Report {
     fn encode(&self) -> JsonValue {
         ObjectEncoder::new()
+            .optional("scope", &self.scope)
             .field("group", &self.group)
             .field("rows", &self.rows)
             .field("total", &self.total)

@@ -1,1 +1,1 @@
-pub(crate) use crate::session::codec::{Field, key, table};
+pub(crate) use crate::session::codec::{key, table};

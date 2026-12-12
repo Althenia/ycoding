@@ -38,14 +38,14 @@ length and that stage length, so only stage growth beyond the database and any
 further stages count. A database at or over its budget therefore still recovers,
 opens and can reclaim.
 
-`Client::reclaim()` runs redb compaction on the writer thread and skips budget
-admission, so it succeeds when usage is at or over the bound and returns the
-freed file bytes to the budget. Core awaits two passes with yields after
-deletion. A retained snapshot or queued snapshot request holds the database;
-the pass then returns without compacting and a later pass completes it. A
-compaction I/O failure fences the writer until the Store is reopened. A write
-that exhausts the budget fails with `StorageBudgetExceeded`, and ordinary
-writes are admitted again once reclaim brings usage under the bound.
+An open Store never runs redb compaction. Compaction takes the database
+exclusively for its whole run, so every snapshot request, and with it every
+Session read, would wait behind it. Deleted rows return their pages to redb's
+free list, and later writes reuse those pages before the file grows; a held
+`Snapshot` keeps the pages it references until it is dropped. A write that
+exhausts the budget fails with `StorageBudgetExceeded` without fencing the
+writer, and ordinary writes are admitted again once the family's usage is back
+under the bound.
 
 Exact event replay and other successful submissions that make no durable changes close the redb write transaction without committing allocator pages. They preserve the journal head and produce no commit notification. Updating an indexed record verifies each unchanged index membership in place. Changes to membership and the primary record still commit atomically.
 
@@ -93,7 +93,7 @@ rechecks, concurrent new rows and durable-history preservation.
 - Construct, retain and shut down the `Store` lifecycle owner outside an async executor's ready-task loop. The owner is neither `Send` nor `Sync`; this prevents moving its destructor onto its writer thread. Share `store.client()` (`Client: Clone + Send + Sync`) with consumers. The owner dereferences to `Client` for local calls.
 - Use `Options::core()` for a 128 MiB cache or `Options::meeting()` for a 64 MiB cache. Both select 256 queued requests and 64 concurrent snapshots. Explicit overrides permit cache sizes from 1 byte through 128 MiB and queue/snapshot counts from 1 through 256. These are engine budgets, not process-RSS guarantees.
 - Call `Store::shutdown()` to close admission, drain accepted requests and join the one blocking writer. Owner drop also drains and joins. Surviving clients reject new work after shutdown. Drop snapshots to release their permits and database handles; a resident snapshot deliberately keeps its file locked and remains readable after owner shutdown.
-- Inspect physical vs logical storage via `Client::storage_metrics()` (`StorageMetrics`: physical bytes, logical live bytes, index bytes, committed write count, reclaimable estimate, and active snapshot count) and `Client::active_snapshots()`. Call `Client::reclaim_compacted() -> Result<Receipt<bool>, Error>` to compact obsolete redb pages outside normal reads and writes; it returns `false` immediately whenever any read `Snapshot` is active so long-lived readers never stall writers or lose MVCC isolation.
+- Inspect physical vs logical storage via `Client::storage_metrics()` (`StorageMetrics`: physical bytes, logical live bytes, index bytes, committed write count, reclaimable estimate, and active snapshot count) and `Client::active_snapshots()`. The reclaimable estimate counts free pages that later writes reuse; the file itself does not shrink while the Store is open.
 
 ## Transaction and cancellation contract
 

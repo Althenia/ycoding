@@ -270,7 +270,7 @@ impl Service {
                     text: truncate_utf8(&format!("The service restarted while these tool calls were running: {}. Their effects are unknown and they were not retried. Await a Continue or Stop decision through the review box.", names.iter().map(text).collect::<Vec<_>>().join(", ")), 8 * 1024).into(),
                     data: None,
                     time: non_negative(created)?,
-                    deferred: None,
+                    deferred: Some(true),
                 };
                 events.push(restart_event(
                     row,

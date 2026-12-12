@@ -29,7 +29,7 @@ export function createProjectsData(enabled: () => boolean, open: (sessionID: str
   const remote = useRemote()
   const connected = () => remote.state().transport.kind === "open" && remote.state().connection.kind === "connected"
   const query = createRemoteQuery(remote.store.queryClient, () => remote.queries.coordination(remote.scope(), connected() && enabled()))
-  const ready = () => { const value = query().data; return value?.status === "ready" ? value : undefined }
+  const ready = () => query().data
   const groups = () => ready()?.groups ?? []
   const [now, setNow] = createSignal(Date.now())
   const timer = setInterval(() => setNow(Date.now()), 5_000)
@@ -69,7 +69,7 @@ export function createProjectsData(enabled: () => boolean, open: (sessionID: str
   }
   const refresh = () => { const scope = remote.scope(); if (scope) void remote.queries.refreshCoordination(scope) }
   const membership = () => projectOf(groups(), remote.state().activeSessionID ?? "")
-  const freshness = () => freshnessLabel({ updatedAt: query().dataUpdatedAt, failedAt: query().isError ? query().errorUpdatedAt : undefined }, now())
+  const freshness = () => ({ ...freshnessLabel({ updatedAt: query().dataUpdatedAt, failedAt: query().isError ? query().errorUpdatedAt : undefined }, now()), cause: query().isError ? query().error?.message : undefined, lastGood: freshnessLabel({ updatedAt: query().dataUpdatedAt, failedAt: undefined }, now()).text })
   return { remote, query, connected, ready, groups, now, creating, setCreating, pending, setPending, notice, setNotice, dialog, setDialog, overviewOpen, toggleOverview, run, report, refresh, membership, freshness, open }
 }
 export type ProjectsData = ReturnType<typeof createProjectsData>
@@ -81,22 +81,33 @@ function Feedback(props: { readonly data: ProjectsData }) {
 function ProjectState(props: { readonly data: ProjectsData; readonly children: JSX.Element }) {
   const data = props.data
   return <Show when={data.connected()} fallback={<p class="projects__empty" role="status">Connect a machine in Settings to open Projects.</p>}>
-    <Show when={data.query().data?.status !== "unsupported"} fallback={<p class="projects__empty" role="status">This machine does not offer Projects yet. Update YCoding on it, then reload.</p>}>
-      <Show when={data.ready()} fallback={data.query().isError
-        ? <div role="alert"><p>{data.query().error?.message}</p><button class="button button--secondary" onClick={data.refresh}>Retry</button></div>
-        : <div class="project-skeleton" role="status" aria-busy="true"><span /><span /><span /><p>Loading projects…</p></div>}>
-        {props.children}
-      </Show>
+    <Show when={data.ready()} fallback={data.query().isError
+      ? <div role="alert"><p>{data.query().error?.message}</p><button class="button button--secondary" onClick={data.refresh}>Retry</button></div>
+      : <div class="project-skeleton" role="status" aria-busy="true"><span /><span /><span /><p>Loading projects…</p></div>}>
+      {props.children}
     </Show>
   </Show>
 }
 
-export function ProjectStatus(props: { readonly project: Pick<ProjectDetail, "active" | "pausedReason"> }) {
-  return <span class="project-status" data-active={props.project.active}><span aria-hidden="true">{props.project.active ? "●" : "Ⅱ"}</span>{statusLabel(props.project.active, props.project.pausedReason)}</span>
+export function ProjectStatus(props: { readonly project: Pick<ProjectDetail, "active" | "pausedReason">; readonly data: Pick<ProjectsData, "freshness"> }) {
+  const freshness = () => props.data.freshness()
+  const [open, setOpen] = createSignal(false)
+  const id = createUniqueId()
+  let details: HTMLSpanElement | undefined
+  createEffect(() => {
+    if (!open()) return
+    const dismiss = (event: Event) => { if (!(event.target instanceof Node && details?.contains(event.target))) setOpen(false) }
+    document.addEventListener("pointerdown", dismiss, true)
+    onCleanup(() => document.removeEventListener("pointerdown", dismiss, true))
+  })
+  createEffect(() => { if (!freshness().stale) setOpen(false) })
+  return <span class="project-status" data-active={props.project.active} data-stale={freshness().stale}><Show when={freshness().stale} fallback={<span aria-hidden="true">{props.project.active ? "●" : "Ⅱ"}</span>}>
+    <span ref={details} class="project-status__details" data-open={open()}><button type="button" aria-label="Project data may be stale" aria-describedby={id} aria-expanded={open()} onClick={() => setOpen((value) => !value)}>{props.project.active ? "●" : "Ⅱ"}</button><span id={id} class="project-status__explanation">{freshness().text}. {freshness().lastGood}. <Show when={freshness().cause}>{(cause) => <>{cause()}. </>}</Show>Refresh to try again.</span></span>
+  </Show>{statusLabel(props.project.active, props.project.pausedReason)}</span>
 }
 
-export function ProjectFreshness(props: { readonly data: ProjectsData }) {
-  return <span class="project-freshness" data-stale={props.data.freshness().stale} role="status">{props.data.freshness().text}</span>
+export function ProjectFreshness(props: { readonly data: Pick<ProjectsData, "freshness"> }) {
+  return <span class="project-freshness" data-stale={props.data.freshness().stale} role="status"><Show when={props.data.freshness().stale} fallback={props.data.freshness().text}><span class="visually-hidden">{props.data.freshness().text}</span></Show></span>
 }
 
 function Meter(props: { readonly project: ProjectDetail }) {
@@ -129,10 +140,10 @@ export function ProjectsPage(props: { readonly data: ProjectsData }) {
     <ProjectState data={data}><Show when={data.groups().length > 0} fallback={<div class="project-empty"><h2>No projects</h2><p>A Project is one master Session plus the Sessions it directs.</p><NewProjectButton data={data} onNew={() => data.setCreating(true)} /></div>}>
       <ul class="project-list"><For each={[...groups().keys()]}>{(id) => {
         const group = () => groups().get(id)!
-        return <li class="project-card"><div class="project-card__head"><h2><span class="project-card__name">{group().detail.name}</span><button type="button" class="project-card__inspect" aria-label={`View project ${group().detail.name}`} onClick={(event) => setInspection({ id, trigger: event.currentTarget })}>{group().detail.name}<Icon name="chevron-right" size={16} /></button></h2><ProjectStatus project={group().detail} /></div><div class="project-actions"><span class="project-badge project-badge--master">Master</span><span>{group().detail.master.title}</span></div><p class="project-meta">{summaryLine(liveCounts(group().detail))} · {sessionsLabel(group().detail)}</p><Meter project={group().detail} /><Sparkline project={group().detail} now={data.now()} /><div class="project-actions"><button class="button button--primary" aria-label={`Open project ${group().detail.name}`} onClick={() => data.open(group().detail.master.sessionID)}>Open project<Icon name="chevron-right" size={16} /></button><button class="button button--danger button--small" aria-label={`Delete project ${group().detail.name}`} onClick={(event) => data.setDialog({ kind: "delete-project", project: group().detail, trigger: event.currentTarget })}>Delete…</button></div></li>
+        return <li class="project-card"><div class="project-card__head"><h2><span class="project-card__name">{group().detail.name}</span><button type="button" class="project-card__inspect" aria-label={`View project ${group().detail.name}`} onClick={(event) => setInspection({ id, trigger: event.currentTarget })}>{group().detail.name}<Icon name="chevron-right" size={16} /></button></h2><ProjectStatus project={group().detail} data={data} /></div><div class="project-actions"><span class="project-badge project-badge--master">Master</span><span>{group().detail.master.title}</span></div><p class="project-meta">{summaryLine(liveCounts(group().detail))} · {sessionsLabel(group().detail)}</p><Meter project={group().detail} /><Sparkline project={group().detail} now={data.now()} /><div class="project-actions"><button class="button button--primary" aria-label={`Open project ${group().detail.name}`} onClick={() => data.open(group().detail.master.sessionID)}>Open project<Icon name="chevron-right" size={16} /></button><button class="button button--danger button--small" aria-label={`Delete project ${group().detail.name}`} onClick={(event) => data.setDialog({ kind: "delete-project", project: group().detail, trigger: event.currentTarget })}>Delete…</button></div></li>
       }}</For></ul>
     </Show></ProjectState>
-  </Show><Show when={inspected()}>{(project) => <Modal class="overlay--sheet project-sheet" label={project().name} returnFocus={inspection()!.trigger} onClose={() => setInspection(undefined)}><ProjectPanel data={data} project={project()} onManage={() => { const trigger = inspection()?.trigger; setInspection(undefined); return trigger }} /></Modal>}</Show></div>
+  </Show><Show when={inspected() ? inspection() : undefined} keyed>{(opened) => <Show when={inspected()}>{(project) => <Modal class="overlay--sheet project-sheet" label={project().name} returnFocus={opened.trigger} onClose={() => { if (inspection() === opened) setInspection(undefined) }}><ProjectPanel data={data} project={project()} onManage={() => { setInspection(undefined); return opened.trigger }} /></Modal>}</Show>}</Show></div>
 }
 
 export function Segmented<Value extends string>(props: { readonly label: string; readonly value: Value; readonly options: readonly { readonly id: Value; readonly label: string }[]; readonly onChange: (value: Value) => void; readonly disabled?: boolean }) {
@@ -247,9 +258,8 @@ export function ProjectPanel(props: { readonly data: ProjectsData; readonly proj
   const [removed, setRemoved] = createSignal<ParticipantView>()
   const counts = createMemo(() => liveCounts(props.project))
   const participants = createMemo(() => new Map([props.project.master, ...props.project.members].map((entry) => [entry.sessionID, entry])))
-  const [expanded, setExpanded] = createSignal<HTMLButtonElement>()
+  const [expanded, setExpanded] = createSignal<{ readonly trigger: HTMLButtonElement }>()
   const [boardOpen, setBoardOpen] = createSignal(false)
-  const board = createRemoteQuery(data.remote.store.queryClient, () => data.remote.queries.swarmBoard(data.remote.scope(), data.connected() && !!expanded() && boardOpen(), props.project.master.sessionID, props.project.id))
   const [selected, setSelected] = createSignal<string>()
   const inspected = () => participants().get(selected() ?? "")
   let memberTrigger: HTMLButtonElement | undefined
@@ -266,8 +276,8 @@ export function ProjectPanel(props: { readonly data: ProjectsData; readonly proj
   }
   const remove = async (entry: ParticipantView) => { if (await data.run("coordination.detach", removeMemberInput(props.project, entry.sessionID), `${entry.title} removed. The Session keeps running and keeps its history.`)) setRemoved(entry) }
   return <><section class="project-panel" aria-label="Project panel"><div class="project-panel__body"><Feedback data={data} />
-    <div class="project-phone project-actions"><ProjectStatus project={props.project} /><button type="button" class="button button--ghost button--small" disabled={data.query().isFetching} onClick={data.refresh}><Icon name="refresh" size={16} />Refresh project</button></div>
-    <button type="button" class="button button--secondary button--small" aria-label="Expand project coordination" onClick={(event) => setExpanded(event.currentTarget)}><Icon name="team" size={16} />Project coordination<Icon name="external" size={16} /></button>
+    <div class="project-phone project-actions"><ProjectStatus project={props.project} data={data} /><button type="button" class="button button--ghost button--small" disabled={data.query().isFetching} onClick={data.refresh}><Icon name="refresh" size={16} />Refresh project</button></div>
+    <button type="button" class="button button--secondary button--small" aria-label="Expand project coordination" onClick={(event) => setExpanded({ trigger: event.currentTarget })}><Icon name="team" size={16} />Project coordination<Icon name="external" size={16} /></button>
     <div>
       <h2 class="project-section-heading"><button type="button" class="project-tab" aria-label="Project overview details" aria-expanded={overviewOpen()} aria-controls={`${sectionsID}-overview`} onClick={() => data.toggleOverview(props.project.id)}>Overview details<Icon name={overviewOpen() ? "chevron-up" : "chevron-down"} size={16} /></button></h2>
       <Collapsible id={`${sectionsID}-overview`} open={overviewOpen()}><div class="project-summary"><div class="project-actions"><For each={["running", "waiting", "idle", "failed"] as const}>{(state) => <span class="project-live" data-state={state}><span aria-hidden="true">{state === "running" ? "●" : state === "waiting" ? "△" : state === "failed" ? "×" : "○"}</span>{counts()[state]} {state}</span>}</For></div><Meter project={props.project} /><Sparkline project={props.project} now={data.now()} /></div></Collapsible>
@@ -285,12 +295,8 @@ export function ProjectPanel(props: { readonly data: ProjectsData; readonly proj
     <Collapsible id={`${sectionsID}-settings`} open={settingsOpen()}><ProjectSettings data={data} project={props.project} onMaster={(trigger) => manage("master", trigger)} onMembers={() => { setSessionsOpen(true); queueMicrotask(() => sessionsTrigger?.focus({ preventScroll: true })) }} /></Collapsible>
     <ProjectFreshness data={data} /></div>
   </section>
-    <Show when={expanded()}>{(trigger) => <Modal class="overlay--team-overview overlay--project-coordination" label="Project coordination" returnFocus={trigger()} onClose={() => setExpanded(undefined)} header={<div class="project-heading"><h2>{props.project.name}</h2><ProjectStatus project={props.project} /><ProjectFreshness data={data} /></div>}>
-      <details aria-label="Swarm Board" onToggle={(event) => setBoardOpen(event.currentTarget.open)}><summary>Swarm Board</summary><Show when={boardOpen()}>
-        <Show when={board().isPending}><p role="status">Reading Swarm Board…</p></Show>
-        <Show when={board().isError}><p role="alert">{board().error?.message ?? "Swarm Board could not be read."}</p><button type="button" class="button button--secondary button--small" onClick={() => void board().refetch()}>Refresh Board</button></Show>
-        <Show when={!board().isError ? board().data : undefined}>{(value) => <SwarmBoard view={() => swarmBoardView(value())} onOpenSession={(id) => { setExpanded(undefined); props.onManage?.(); data.open(id) }} />}</Show>
-      </Show></details>
+    <Show when={expanded()} keyed>{(opened) => <Modal class="overlay--team-overview overlay--project-coordination" label="Project coordination" returnFocus={opened.trigger} onClose={() => { if (expanded() === opened) setExpanded(undefined) }} header={<div class="project-heading"><h2>{props.project.name}</h2><ProjectStatus project={props.project} data={data} /><ProjectFreshness data={data} /></div>}>
+      <details class="project-coordination__board" aria-label="Swarm Board" onToggle={(event) => setBoardOpen(event.currentTarget.open)}><summary>Swarm Board</summary><Show when={boardOpen()}><ProjectBoard data={data} project={props.project} onOpenSession={(id) => { setExpanded(undefined); props.onManage?.(); data.open(id) }} /></Show></details>
       <div class="project-coordination" classList={{ "project-coordination--inspecting": inspected() !== undefined }}>
         <section class="project-coordination__master" aria-label="Project master"><span class="project-badge project-badge--master">Master</span><h3>{props.project.master.title}</h3><LiveState participant={props.project.master} /><p class="project-meta">{props.project.master.directory}</p><Meter project={props.project} /><p class="field__hint">The master owns this Project. Members retain their own Sessions and histories.</p></section>
         <section class="project-coordination__members" aria-label="Project member sessions"><div class="project-pagehead"><h3>Member sessions</h3><span class="project-meta">{sessionsLabel(props.project)}</span></div>
@@ -303,6 +309,16 @@ export function ProjectPanel(props: { readonly data: ProjectsData; readonly proj
         <Show when={inspected()}>{(entry) => <aside class="project-coordination__inspector" aria-label="Selected project member"><div class="project-pagehead"><span class="project-meta">Selected member</span><button type="button" class="button button--ghost button--icon project-coordination__close" aria-label="Close member inspector" onClick={backToMembers}><Icon name="close" size={16} /></button></div><button type="button" class="button button--ghost project-coordination__back" onClick={backToMembers}><Icon name="arrow-left" size={16} />Back to members</button><h3>{entry().title}</h3><LiveState participant={entry()} /><p class="project-meta">{entry().directory}</p><Show when={entry().drivenBy}>{(driver) => <p>Driven by {driver().title} · master subagent</p>}</Show><For each={entry().pending}>{(request) => <p class="project-member__ask">{request.summary}</p>}</For><button type="button" class="button button--primary" onClick={() => { const id = entry().sessionID; setExpanded(undefined); props.onManage?.(); data.open(id) }}>Open session<Icon name="external" size={16} /></button></aside>}</Show>
       </div>
     </Modal>}</Show>
+  </>
+}
+
+function ProjectBoard(props: { readonly data: ProjectsData; readonly project: ProjectDetail; readonly onOpenSession: (sessionID: string) => void }) {
+  const data = props.data
+  const board = createRemoteQuery(data.remote.store.queryClient, () => data.remote.queries.swarmBoard(data.remote.scope(), data.connected(), props.project.master.sessionID, props.project.id))
+  return <>
+    <Show when={board().isPending}><p role="status">Reading Swarm Board…</p></Show>
+    <Show when={board().isError}><p role="alert">{board().error?.message ?? "Swarm Board could not be read."}</p><button type="button" class="button button--secondary button--small" onClick={() => void board().refetch()}>Refresh Board</button></Show>
+    <Show when={!board().isError ? board().data : undefined}>{(value) => <SwarmBoard view={() => swarmBoardView(value())} onOpenSession={props.onOpenSession} />}</Show>
   </>
 }
 

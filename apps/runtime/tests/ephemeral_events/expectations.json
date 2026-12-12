@@ -22,6 +22,7 @@
     "installation.updated",
     "integration.connection.updated",
     "integration.updated",
+    "lsp.updated",
     "mcp.resources.changed",
     "mcp.status.changed",
     "models-dev.refreshed",
@@ -3587,6 +3588,43 @@
         }
       },
       "hex": "ca08d6010a130a116576745f657068656d6572616c5f3134341100000000000045401a630a610a04120200d812593a570a160a060a0474657874120c220a120800d83dd800deffdf0a130a060a047a65726f12091900000000000000000a0a0a040a026e6f120210000a0d0a070a05656d707479120232000a0d0a070a0576616c756512020a0022130a11736f757263652d65706f63682d746573742801321b0a0a0a082f70726f6a656374120d0a0b77726b5f666978747572653a1d0a0c0a0a7365735f70726f6d7074120d0a0b7065725f66697874757265"
+    },
+    {
+      "name": "lsp.updated/absent",
+      "type": "lsp.updated",
+      "event": {
+        "id": "evt_ephemeral_145",
+        "created": 42,
+        "sourceEpoch": "source-epoch-test",
+        "type": "lsp.updated",
+        "data": {}
+      },
+      "hex": "da09370a130a116576745f657068656d6572616c5f31343511000000000000454022130a11736f757263652d65706f63682d7465737428013a00"
+    },
+    {
+      "name": "lsp.updated/present",
+      "type": "lsp.updated",
+      "event": {
+        "id": "evt_ephemeral_146",
+        "created": 42,
+        "sourceEpoch": "source-epoch-test",
+        "type": "lsp.updated",
+        "data": {},
+        "location": {
+          "directory": "/project",
+          "workspaceID": "wrk_fixture"
+        },
+        "metadata": {
+          "\ud800": {
+            "text": "\ud800😀\udfff",
+            "zero": 0,
+            "no": false,
+            "empty": [],
+            "value": null
+          }
+        }
+      },
+      "hex": "da09b9010a130a116576745f657068656d6572616c5f3134361100000000000045401a630a610a04120200d812593a570a160a060a0474657874120c220a120800d83dd800deffdf0a130a060a047a65726f12091900000000000000000a0a0a040a026e6f120210000a0d0a070a05656d707479120232000a0d0a070a0576616c756512020a0022130a11736f757263652d65706f63682d746573742801321b0a0a0a082f70726f6a656374120d0a0b77726b5f666978747572653a00"
     }
   ]
 }

@@ -135,6 +135,7 @@ async fn first_usage_read_returns_the_persisted_totals_without_a_warmup_request(
             params: v5::SessionUsageRequestParams {
                 session_id: text(&id),
             },
+            query: None,
         },
     )
     .await;

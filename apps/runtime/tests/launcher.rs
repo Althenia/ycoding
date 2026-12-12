@@ -2805,10 +2805,15 @@ async fn damaged_prepared_histogram_serves_session_inventory_and_recovers_dashbo
             SampleTable::primary_key(row)
         }
         fn encode(row: &Sample) -> Result<Vec<u8>, Error> {
-            let mut bytes = SampleTable::encode(row)?;
-            let n = bytes.len();
-            bytes[n - 8..].fill(0);
-            Ok(bytes)
+            let encoded = SampleTable::encode(row)?;
+            let (version, body) =
+                ycoding_core::ycoding_store::compression::decode_framed(&encoded)?;
+            let mut body = body.into_owned();
+            let n = body.len();
+            body[n - 8..].fill(0);
+            Ok(ycoding_core::ycoding_store::compression::encode_framed(
+                version, &body,
+            ))
         }
         fn decode(bytes: &[u8]) -> Result<Sample, Error> {
             SampleTable::decode(bytes)

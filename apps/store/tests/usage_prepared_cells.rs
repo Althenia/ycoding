@@ -321,7 +321,7 @@ fn nonnegative_recorded_cost_appends_measures_without_replacing_signed_cost() {
         .scan::<CellTable>(Bound::Unbounded, Bound::Unbounded, 10)
         .unwrap()
     {
-        assert_eq!(CellTable::encode(&cell).unwrap()[0], 2);
+        assert_eq!(CellTable::encode(&cell).unwrap()[0] & !0x80, 3);
         assert_eq!((cell.counts.len(), cell.amounts.len()), (17, 11));
     }
     drop(snapshot);
@@ -767,7 +767,8 @@ fn legacy_backfill_is_bounded_resumable_and_handles_writes_behind_its_cursor() {
         for index in 0..10_001 {
             let row = fact(&format!("fact-{index:05}"), index);
             let primary = UsageAnalyticsRequestTable::primary_key(&row);
-            let mut bytes = UsageAnalyticsRequestTable::encode(&row).unwrap();
+            let mut bytes =
+                common::unwrap_framed(&UsageAnalyticsRequestTable::encode(&row).unwrap());
             assert_eq!(bytes.pop(), Some(0));
             bytes[0] = 1;
             write
@@ -909,7 +910,8 @@ fn seed_legacy_backend_facts(fixture: &mut Fixture, identity: u8, count: i64) ->
         for index in 0..count {
             let row = fact(&format!("fact-{index:05}"), index);
             let primary = UsageAnalyticsRequestTable::primary_key(&row);
-            let mut bytes = UsageAnalyticsRequestTable::encode(&row).unwrap();
+            let mut bytes =
+                common::unwrap_framed(&UsageAnalyticsRequestTable::encode(&row).unwrap());
             assert_eq!(bytes.pop(), Some(0));
             bytes[0] = 1;
             write
@@ -1131,11 +1133,12 @@ fn damaged_current_sample_rebuilds_exact_totals_after_interruption() {
         let mut table = write
             .open_table(TableDefinition::<&[u8], &[u8]>::new(SampleTable::NAME))
             .unwrap();
-        let (key, mut value) = table
+        let (key, raw) = table
             .last()
             .unwrap()
             .map(|(k, v)| (k.value().to_vec(), v.value().to_vec()))
             .unwrap();
+        let mut value = common::unwrap_framed(&raw);
         let n = value.len();
         value[n - 8..].fill(0);
         assert!(SampleTable::decode(&value).is_err());

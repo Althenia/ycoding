@@ -31,6 +31,17 @@ export const enumLabels: Readonly<Record<string, Readonly<Record<number, string>
     "1": "session",
     "2": "family",
     "3": "backend",
+    "4": "subtree",
+  },
+  "ycoding.v5.ProviderRequest_Report_scope": {
+    "1": "session",
+    "2": "family",
+    "3": "backend",
+    "4": "subtree",
+  },
+  "ycoding.v5.SessionUsageScope": {
+    "1": "session",
+    "2": "subtree",
   },
   "ycoding.v5.ProviderRequest_Summary_latestInvalidation": {
     "1": "first-request",
@@ -2120,6 +2131,9 @@ export const enumLabels: Readonly<Record<string, Readonly<Record<number, string>
   },
   "ycoding.v5.PublicEvent_mcp_resources_changed_type": {
     "1": "mcp.resources.changed",
+  },
+  "ycoding.v5.PublicEvent_lsp_updated_type": {
+    "1": "lsp.updated",
   },
   "ycoding.v5.AutonomyDefaults_Mode": {
     "1": "manual",

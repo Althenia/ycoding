@@ -17,7 +17,7 @@ use ycoding_store::{
 
 pub type Active = Arc<dyn Fn() -> Vec<session::Id> + Send + Sync>;
 
-const COMPLETED: &str = "session.work.completed.1";
+pub(super) const COMPLETED: &str = "session.work.completed.1";
 const EXECUTION_STARTED: &str = "session.execution.started.1";
 const EXECUTION_SUCCEEDED: &str = "session.execution.succeeded.1";
 const EXECUTION_PREFIX: &str = "session.execution.";
@@ -156,28 +156,21 @@ impl Completion {
         if page.limit < 1 || page.limit > MAX_COMPLETIONS {
             return Err(Error::Rejected("Invalid completion page"));
         }
+        let index = self.sessions.index_snapshot()?;
         let snapshot = self.sessions.client.snapshot()?;
         let mut found = Vec::new();
-        let mut lower = page.after.as_ref().map(|id| key(id.as_lossless()));
-        loop {
-            let rows = snapshot.scan::<SessionTable>(
-                lower.as_deref().map_or(Bound::Unbounded, Bound::Excluded),
-                Bound::Unbounded,
-                PAGE,
-            )?;
-            let Some(last) = rows.last() else { break };
-            lower = Some(key(&last.id));
-            let exhausted = rows.len() < PAGE;
-            for row in rows.into_iter().filter(|row| row.parent_id.is_none()) {
-                if let Some(event) = Reader::Snapshot(&snapshot).latest(&row.id, COMPLETED)? {
-                    found.push(receipt(&event)?);
-                }
+        for id in index.completed_after(page.after.as_ref().map(session::Id::as_lossless)) {
+            let Some(row) = snapshot.get::<SessionTable>(&key(id))? else {
+                continue;
+            };
+            if row.parent_id.is_some() {
+                continue;
+            }
+            if let Some(event) = Reader::Snapshot(&snapshot).latest(id, COMPLETED)? {
+                found.push(receipt(&event)?);
                 if found.len() > page.limit {
                     break;
                 }
-            }
-            if exhausted || found.len() > page.limit {
-                break;
             }
         }
         let more = found.len() > page.limit;

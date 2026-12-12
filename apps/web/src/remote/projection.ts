@@ -266,7 +266,9 @@ export type AssistantPart =
       readonly kind: "tool"
       readonly callID: string
       readonly name: string
-      readonly status: "streaming" | "running" | "completed" | "failed"
+      readonly status: "streaming" | "running" | "completed" | "failed" | "unknown"
+      readonly rawStatus?: string
+      readonly providerExecuted?: boolean
       readonly inputText?: string
       readonly input?: Readonly<Record<string, unknown>>
       readonly content: readonly ToolContentBlock[]
@@ -633,13 +635,14 @@ export function toolSummary(part: Extract<AssistantPart, { kind: "tool" }>): str
   if (name === "grep" || name === "glob") return `${name === "grep" ? "Grep" : "Glob"} "${field("pattern") ?? ""}"${field("path") ? ` in ${field("path")}` : ""}`
   if (name === "subagent") return `${field("agent") ?? field("subagent_type") ?? "General"} Subagent — ${field("description") ?? "Subagent"}`
   if (name === "skill") return `Skill "${field("id") ?? "skill"}"`
-  return part.name
+  return toolDisplayName(part.name, part.structured)
 }
 
 export function toolTone(part: Extract<AssistantPart, { kind: "tool" }>): "success" | "error" | "attention" | "running" {
   if (part.name.toLowerCase() === "subagent" && part.structured?.status === "running") return "running"
   if (part.status === "completed") return "success"
   if (part.status === "streaming" || part.status === "running") return "running"
+  if (part.status === "unknown") return "attention"
   return /abort|cancel|interrupt|kill/i.test(part.error ?? "") ? "attention" : "error"
 }
 
@@ -1280,6 +1283,7 @@ export function applySessionEvent(view: SessionView, payload: unknown, now: numb
         ...part,
         status: "running",
         ran: part.ran ?? now,
+        ...(data.executed === true ? { providerExecuted: true } : {}),
         input: recordField(data.input) ?? part.input,
       }))
     case "session.tool.invocation-settled": {
@@ -1300,6 +1304,7 @@ export function applySessionEvent(view: SessionView, payload: unknown, now: numb
         ...part,
         status: "completed",
         completed: now,
+        ...(data.executed === true ? { providerExecuted: true } : {}),
         content: readToolContent(data.content),
         input: recordField(data.input) ?? part.input,
         structured: part.name === "execute" ? ToolInvocation.mergeStructured(part.structured, data.structured) : recordField(data.structured) ?? part.structured,
@@ -1309,6 +1314,7 @@ export function applySessionEvent(view: SessionView, payload: unknown, now: numb
         ...part,
         status: "failed",
         completed: now,
+        ...(data.executed === true ? { providerExecuted: true } : {}),
         error: readError(data.error)?.message ?? "The tool failed",
       }))
     case "session.shell.started":
@@ -1479,13 +1485,20 @@ export function readSnapshotParts(content: unknown): readonly AssistantPart[] {
     }
     if (item.type === "tool") {
       const state = isRecord(item.state) ? item.state : {}
-      const status = stringField(state.status)
+      const rawStatus = stringField(state.status)
+      const status = rawStatus === "error" || rawStatus === "failed"
+        ? "failed"
+        : rawStatus === "streaming" || rawStatus === "running" || rawStatus === "completed"
+          ? rawStatus
+          : "unknown"
       const time = recordField(item.time)
       parts.push({
         kind: "tool",
         callID: stringField(item.id) ?? `tool-${parts.length}`,
         name: stringField(item.name) ?? "tool",
-        status: status === "error" ? "failed" : status === "streaming" || status === "running" ? status : "completed",
+        status,
+        ...(status === "unknown" && rawStatus !== undefined ? { rawStatus } : {}),
+        ...(item.executed === true ? { providerExecuted: true } : {}),
         ...(stringField(state.input) === undefined ? {} : { inputText: stringField(state.input) }),
         ...(recordField(state.input) === undefined ? {} : { input: recordField(state.input) }),
         content: readToolContent(state.content),

@@ -130,6 +130,8 @@ macro_rules! storage_error {
     )+ };
 }
 storage_error!(
+    redb::BackendError,
+    redb::CompactionError,
     redb::DatabaseError,
     redb::StorageError,
     redb::TableError,

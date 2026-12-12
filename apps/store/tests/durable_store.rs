@@ -1638,7 +1638,7 @@ fn selected_writer_queue_and_snapshot_bounds_reject_one_past_capacity() {
 
 #[test]
 fn missing_corrupt_empty_existing_and_incompatible_fail_closed() {
-    use redb::ReadableDatabase;
+    use redb::{ReadableDatabase, ReadableTable};
     let root = Root::new();
     assert!(Store::open(root.file(), options(), CATALOG).is_err());
     assert!(!root.file().exists());

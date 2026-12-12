@@ -18,6 +18,7 @@ pub struct Write {
     pub paths: Arc<Paths>,
     pub files: Arc<mutation::Service>,
     pub policy: Arc<LeafPolicy>,
+    pub lsp: Option<Arc<super::lsp::Hub>>,
 }
 impl Tool for Write {
     fn external_support(&self) -> crate::tools::registry::ExternalSupport {
@@ -85,7 +86,7 @@ impl Tool for Write {
                 if result.existed { "Wrote" } else { "Created" },
                 result.resource
             );
-            Ok(ToolOutput {
+            let mut output = ToolOutput {
                 structured: ObjectEncoder::new()
                     .field("operation", "write")
                     .field("target", path_text(&result.target).as_str())
@@ -93,7 +94,15 @@ impl Tool for Write {
                     .field("existed", &result.existed)
                     .finish(),
                 content: vec![ToolContent::Text(ToolTextContent { text: text.into() })],
-            })
+            };
+            super::lsp::append_feedback(
+                &self.lsp,
+                &context,
+                vec![result.target.clone()],
+                &mut output,
+            )
+            .await;
+            Ok(output)
         })
     }
 }

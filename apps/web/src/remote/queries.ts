@@ -1,4 +1,4 @@
-import { QueryClient, queryOptions, skipToken } from "@tanstack/solid-query"
+import { QueryClient, queryOptions, skipToken, type QueryKey } from "@tanstack/solid-query"
 import type { CoordinationBoard } from "./presentation/contracts"
 import type {
   RemoteIncidentGuidance,
@@ -69,9 +69,7 @@ export const remoteKeys = {
   childTeam: (scope: QueryScope, familyID: string, parentID: string, cursor?: string) => [...remoteKeys.scope(scope), "child-team", familyID, parentID, cursor ?? ""] as const,
 }
 
-export type CoordinationOverview =
-  | { readonly status: "ready"; readonly groups: readonly ProjectBundle[]; readonly central: CentralPolicy | undefined }
-  | { readonly status: "unsupported" }
+export type CoordinationOverview = { readonly groups: readonly ProjectBundle[]; readonly central: CentralPolicy | undefined }
 export type CoordinationOperation = "coordination.create" | "coordination.update" | "coordination.delete" | "coordination.attach" | "coordination.detach"
 export type CoordinationFailure = { readonly reached: false; readonly message: string; readonly unconfirmed?: true }
 export type CoordinationChange = { readonly reached: true } | CoordinationFailure
@@ -179,6 +177,8 @@ export function createRemoteQueries(link: RemoteLink, client: QueryClient) {
   const usageStage = (scope: QueryScope | undefined) => queryOptions<UsageStage>({
     queryKey: remoteKeys.usageStage(scope ?? idleScope), queryFn: skipToken, enabled: false, gcTime: Infinity,
   })
+  const usageStageOwner = (options: ReturnType<typeof usageStage>) =>
+    client.getQueryCache().build<UsageStage, Error, UsageStage, QueryKey>(client, options)
 
   type Settlement = {
     selection?: { readonly key: string }
@@ -200,7 +200,7 @@ export function createRemoteQueries(link: RemoteLink, client: QueryClient) {
   }
 
   const selectUsageDashboardInput = (scope: QueryScope, input: DashboardInput) => {
-    const owner = client.getQueryCache().build(client, usageStage(scope))
+    const owner = usageStageOwner(usageStage(scope))
     const settlement = settlementFor(owner)
     const key = JSON.stringify(usageReportKeys(input))
     if (settlement.selection?.key === key) return false
@@ -215,7 +215,7 @@ export function createRemoteQueries(link: RemoteLink, client: QueryClient) {
 
   const loadUsageDashboard = async (scope: QueryScope, input: DashboardInput, reason: "entry" | "filter" | "refresh" | "retry" | "settle", target?: UsageSectionName): Promise<void> => {
     const options = usageStage(scope)
-    const owner = client.getQueryCache().build(client, options)
+    const owner = usageStageOwner(options)
     const active = () => client.getQueryCache().find({ queryKey: options.queryKey, exact: true }) === owner
     const settlement = reason === "settle" ? settlementFor(owner) : undefined
     if (settlement?.active !== undefined || settlement?.waiting === true) return
@@ -500,7 +500,7 @@ export function createRemoteQueries(link: RemoteLink, client: QueryClient) {
           })))
         }
         const settings = await link.request(current, "coordination.settings", { timeoutMs: 10_000 })
-        return { status: "ready", groups, central: settings.status === "ok" ? readCentralPolicy(settings.value) : undefined }
+        return { groups, central: settings.status === "ok" ? readCentralPolicy(settings.value) : undefined }
       },
     })
   }

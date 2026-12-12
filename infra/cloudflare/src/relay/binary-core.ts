@@ -9,6 +9,7 @@ import {
   ResultSchema,
   ScopeSchema,
   TypedPayloadSchema,
+  BulkEndSchema,
   Connector_ErrorSchema,
   Connector_Error_code,
   ConnectorNoticeBeforeSchema,
@@ -843,18 +844,17 @@ export function createRelay(deps: RelayDeps) {
           cancelHttp(admission)
           continue
         }
-        if (admission.clientTransferID !== undefined) {
-          drop(admission.peer, 1012, "EPOCH", "agent-lost-transfer")
-          continue
-        }
-        failRequest(
-          admission,
-          admission.dispatch.operation.mutation === MutationClass.MUTATION &&
-            !untransmitted.has(`request:${admission.agentID}`)
-            ? Connector_Error_code.CONNECTOR_ERROR_CODE_OUTCOME_UNKNOWN
-            : Connector_Error_code.CONNECTOR_ERROR_CODE_AGENT_UNAVAILABLE,
-          "agent-lost",
+        if (
+          !failRequest(
+            admission,
+            admission.dispatch.operation.mutation === MutationClass.MUTATION &&
+              !untransmitted.has(`request:${admission.agentID}`)
+              ? Connector_Error_code.CONNECTOR_ERROR_CODE_OUTCOME_UNKNOWN
+              : Connector_Error_code.CONNECTOR_ERROR_CODE_AGENT_UNAVAILABLE,
+            "agent-lost",
+          )
         )
+          drop(admission.peer, 1012, "EPOCH", "agent-lost-transfer")
       }
       trackAgentRequests.clear()
       for (const liveTrack of [...liveTracks.values()]) {
@@ -874,21 +874,24 @@ export function createRelay(deps: RelayDeps) {
       budget.release(acceptedInterests.size * RelayLimits.forwardingMetadataBytes)
       acceptedInterests.clear()
       acceptedLogSubscriptions.clear()
-      for (const client of [...peers.values()]) {
-        if (client.identity.role !== "client" || !alive(client)) continue
-        for (const [id, subscription] of [...client.subscriptions]) {
-          if (subscription.accepted) {
-            client.subscriptions.delete(id)
-            budget.release(RelayLimits.forwardingMetadataBytes)
-            queued(client, { case: "streamEnd", value: create(StreamEndSchema, { subscriptionId: id }) })
-          } else {
-            subscription.orphaned = true
-          }
-        }
-      }
+      for (const client of [...peers.values()])
+        if (client.identity.role === "client" && alive(client)) endSubscriptions(client, () => true)
     }
     notifyBulk()
     wakeAgentWaiters()
+  }
+  /** Ends a browser's matching subscriptions on its own connection; one whose Result is still queued ends right after it. */
+  function endSubscriptions(client: Peer, matches: (subscription: PeerSubscription) => boolean) {
+    for (const [id, subscription] of [...client.subscriptions]) {
+      if (!matches(subscription)) continue
+      if (subscription.accepted) {
+        client.subscriptions.delete(id)
+        budget.release(RelayLimits.forwardingMetadataBytes)
+        queued(client, { case: "streamEnd", value: create(StreamEndSchema, { subscriptionId: id }) })
+      } else {
+        subscription.orphaned = true
+      }
+    }
   }
   function authorize(peer: Peer) {
     return authorizeRelayPeer(peer, authority)
@@ -976,6 +979,14 @@ export function createRelay(deps: RelayDeps) {
     stage: string,
   ) {
     const unknown = code === Connector_Error_code.CONNECTOR_ERROR_CODE_OUTCOME_UNKNOWN
+    const transferID = admission.clientTransferID
+    const sent = transferID === undefined ? undefined : admission.peer.connection.outgoingTransferBytes(transferID)
+    if (
+      sent !== undefined &&
+      !admission.peer.connection.transferAbort &&
+      !admission.dispatch.operation.errorTypes.includes(Connector_ErrorSchema.typeName)
+    )
+      return false
     diagnose({
       event: "request.failed",
       operation: admission.dispatch.operation.diagnosticName,
@@ -985,23 +996,30 @@ export function createRelay(deps: RelayDeps) {
       code: unknown ? "outcome_unknown" : "agent_unavailable",
     })
     settleTrace(admission, "error", Connector_ErrorSchema.typeName)
-    reply(
-      admission,
-      Connector_ErrorSchema.typeName,
-      encodeStrict(
-        Connector_ErrorSchema,
-        create(Connector_ErrorSchema, {
-          code,
-          message: encodeLossless(
-            `${stage}: ${unknown ? "The machine disconnected after receiving this request" : "The machine could not take this request"}`,
-          ),
-        }),
-      ),
-      true,
-      Settlement.COMPLETED,
+    const payload = encodeStrict(
+      Connector_ErrorSchema,
+      create(Connector_ErrorSchema, {
+        code,
+        message: encodeLossless(
+          `${stage}: ${unknown ? "The machine disconnected after receiving this request" : "The machine could not take this request"}`,
+        ),
+      }),
     )
+    if (sent === undefined) reply(admission, Connector_ErrorSchema.typeName, payload, true, Settlement.COMPLETED)
+    else {
+      queued(admission.peer, {
+        case: "bulkEnd",
+        value: create(BulkEndSchema, {
+          transferId: transferID!,
+          byteCount: sent,
+          outcome: { case: "error", value: create(TypedPayloadSchema, { typeName: Connector_ErrorSchema.typeName, payload }) },
+        }),
+      })
+      finish(admission)
+    }
     if (admission.interest) sendInterestSnapshot(admission.peer)
     flush(admission.peer)
+    return true
   }
   function noticeError(admission: Admission) {
     reply(
@@ -1682,6 +1700,10 @@ export function createRelay(deps: RelayDeps) {
         epoch: subscription.epoch,
         operation: admission.dispatch.operation,
         requestID: admission.dispatch.requestID,
+        ...(subscription.scope.target.case === "session" &&
+        backendEpochs.get(subscription.scope.target.value)?.epoch !== subscription.epoch
+          ? { orphaned: true }
+          : {}),
       })
     }
     forward(peer, frame, admission.peer, {
@@ -1701,12 +1723,20 @@ export function createRelay(deps: RelayDeps) {
     }
     const previous = backendEpochs.get(scope.target.value)
     if (previous && previous.epoch !== epoch) {
+      const bytes = epoch.length * 3 + RelayLimits.forwardingMetadataBytes
+      budget.release(previous.bytes)
+      if (!budget.reserve(bytes)) {
+        backendEpochs.delete(sessionID)
+        drop(peer, 1009, "LIMIT", "budget-epoch")
+        return
+      }
+      backendEpochs.set(sessionID, { epoch, bytes })
+      const affected = [...peers.values()].filter(
+        (client) => client.identity.role === "client" && alive(client) && interestSessions(client).includes(sessionID),
+      )
       const trackKey = `session/${sessionID}/live`
       const liveTrack = liveTracks.get(trackKey)
-      if (liveTrack && liveTrack.upstream?.mode === "legacy") {
-        for (const [browserID, pending] of liveTrack.pendingBrowsers)
-          if (alivePeer(browserID))
-            deps.rejectTrack?.(browserID, pending.requestID, MOQ_REQUEST_ERROR_DOES_NOT_EXIST, "epoch changed")
+      if (liveTrack?.state === "active" && liveTrack.upstream?.mode === "legacy") {
         for (const [browserID, active] of liveTrack.browsers) {
           const browser = peers.get(browserID)
           if (!browser || !alive(browser)) continue
@@ -1715,9 +1745,12 @@ export function createRelay(deps: RelayDeps) {
         }
         deleteLiveTrack(trackKey)
       }
-      for (const client of peers.values())
-        if (client.identity.role === "client" && interestSessions(client).includes(scope.target.value))
-          drop(client, 1012, "EPOCH", "source-epoch-changed")
+      for (const client of affected)
+        endSubscriptions(
+          client,
+          (subscription) => subscription.scope.target.case === "session" && subscription.scope.target.value === sessionID,
+        )
+      for (const client of affected) sendInterestSnapshot(client)
       return
     }
     if (previous) return
@@ -2223,7 +2256,10 @@ export function createRelay(deps: RelayDeps) {
                 if (
                   client.identity.role !== "client" ||
                   client.connection.state !== "established" ||
-                  !subscriptions.some((id) => client.subscriptions.has(id)) ||
+                  !subscriptions.some((id) => {
+                    const held = client.subscriptions.get(id)
+                    return held !== undefined && !held.orphaned
+                  }) ||
                   !(await authorize(client))
                 )
                   continue

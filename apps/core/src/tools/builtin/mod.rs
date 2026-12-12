@@ -9,6 +9,7 @@ pub mod filesystem;
 pub mod goal;
 pub mod http_body;
 pub mod interaction;
+pub mod lsp;
 pub mod mcp;
 pub mod memory;
 mod native;

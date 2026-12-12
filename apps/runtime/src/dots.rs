@@ -1183,6 +1183,7 @@ impl native::Backend for Backend {
             let mut locations = Vec::new();
             loop {
                 let family = crate::handlers::removal_family(self.locations.client(), &root)
+                    .await
                     .map_err(|_| access::Error::Unavailable)?;
                 let Some(member) = family.into_iter().find(|member| !members.contains(member))
                 else {

@@ -272,6 +272,7 @@ struct Desktop {
     suspended_answer_field: Option<Input>,
     find: bool,
     scroll: ScrollHandle,
+    transcript_ui: gpui_view::TranscriptUi,
     retained_transcript: Option<Arc<State>>,
     palette: palette::PaletteState,
     return_focus: Option<FocusHandle>,
@@ -423,6 +424,7 @@ impl Desktop {
         let focus = cx.focus_handle();
         let mode_focus = cx.focus_handle().tab_stop(true);
         let settings_scroll = ScrollHandle::new();
+        let transcript_scroll = ScrollHandle::new();
         let initial_focus = match state.page {
             Page::Chat => composer.focus_handle(cx),
             Page::Settings => mode_focus.clone(),
@@ -558,7 +560,8 @@ impl Desktop {
             suspended_answer: None,
             suspended_answer_field: None,
             find: false,
-            scroll: ScrollHandle::new(),
+            scroll: transcript_scroll.clone(),
+            transcript_ui: gpui_view::TranscriptUi::new(transcript_scroll),
             retained_transcript: None,
             palette: Default::default(),
             return_focus: None,
@@ -2642,6 +2645,7 @@ impl Desktop {
             palette::Effect::Panel(tab) => self.open_system(tab),
             palette::Effect::Processes => self.dispatch(Intent::Show(Page::Team)),
             palette::Effect::Stash => self.stash(window, cx),
+            palette::Effect::CopyTranscript => self.copy_transcript(cx),
             palette::Effect::ComposeCommand(name) => {
                 if self.draft.locked()
                     || !self.draft.text().trim().is_empty()
@@ -2679,6 +2683,36 @@ impl Desktop {
                 |_, _, cx| cx.quit(),
             ),
         }
+    }
+
+    fn copy_transcript(&mut self, cx: &mut App) {
+        let ui::Read::Ready(messages) = &self.state.chat.transcript else {
+            self.notice = Some("Open a Session with a loaded transcript to copy it.".into());
+            return;
+        };
+        self.transcript_ui
+            .copy(view::transcript_markdown(&messages.value), cx);
+    }
+
+    fn restore_withdrawn(&mut self, text: String, window: &mut Window, cx: &mut Context<Root>) {
+        if self.draft.locked() || self.composer.is_composing() {
+            cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
+            self.notice = Some(
+                "The message was withdrawn. Its text is on the clipboard because the composer is busy."
+                    .into(),
+            );
+            return;
+        }
+        self.read_composer();
+        let draft = self.draft.text().to_owned();
+        self.draft.edit(if draft.trim().is_empty() {
+            text
+        } else {
+            format!("{draft}\n\n{text}")
+        });
+        self.caret = self.draft.text().encode_utf16().count();
+        self.draft_sync = true;
+        window.focus(&self.composer.focus_handle(cx), cx);
     }
 
     fn stash(&mut self, window: &mut Window, cx: &mut App) {
@@ -3482,7 +3516,11 @@ impl Desktop {
                         (state.page == Page::Team && composer_on_page(&state)).then(|| {
                             column()
                                 .flex_none()
-                                .child(gpui_view::pending_inputs(&state, submit.clone()))
+                                .child(gpui_view::pending_inputs(
+                                    &state,
+                                    submit.clone(),
+                                    &self.transcript_ui,
+                                ))
                                 .children(self.inline_child_answer(window, cx))
                                 .child(self.composer(palette))
                                 .into_any_element()
@@ -3687,6 +3725,10 @@ impl Desktop {
         palette: presentation::ShellPalette,
     ) -> AnyElement {
         let state = self.state.clone();
+        self.transcript_ui.observe(&state);
+        if let Some(text) = self.transcript_ui.take_confirmed_edit() {
+            self.restore_withdrawn(text, window, cx);
+        }
         if let Some(dot) = state.dot_thread.clone()
             && (state.connection.revision() == Some(dot.revision)
                 || matches!(state.connection.phase, ui::ConnectionPhase::Reconnecting)
@@ -3873,7 +3915,7 @@ impl Desktop {
                     save,
                     open,
                     composer.into_any_element(),
-                    Some(&self.scroll),
+                    &self.transcript_ui,
                 );
                 return body
                     .child(div().flex_1().min_h_0().child(content))
@@ -3888,7 +3930,11 @@ impl Desktop {
             }
         };
         body.child(div().flex_1().min_h_0().flex().flex_col().child(pane))
-            .child(gpui_view::pending_inputs(&state, submit))
+            .child(gpui_view::pending_inputs(
+                &state,
+                submit,
+                &self.transcript_ui,
+            ))
             .child(composer)
             .into_any_element()
     }

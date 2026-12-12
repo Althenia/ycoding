@@ -62,7 +62,8 @@ impl ScopeServices for RuntimeScopeServices {
         Box::pin(async move {
             let services = self
                 .locations
-                .location(&directory, None)
+                .location_async(&directory, None)
+                .await
                 .map_err(|_| unavailable())?;
             self.locations
                 .record(&services.info, false)
@@ -143,7 +144,11 @@ impl ScopeServices for RuntimeScopeServices {
     ) -> BoxFuture<'_, Result<Arc<dyn Authorize>, ExecutorError>> {
         let id = session.id.clone();
         Box::pin(async move {
-            let (_, services) = self.locations.session(&id).map_err(|_| unavailable())?;
+            let (_, services) = self
+                .locations
+                .session_async(&id)
+                .await
+                .map_err(|_| unavailable())?;
             let locations = self.locations.clone();
             let held = services.clone();
             let upstream = current;

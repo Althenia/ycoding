@@ -1,5 +1,6 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test"
 import { launchBrowser, decodeArray, decodeBoolean, decodeRecord, decodeString } from "./cdp"
+import { freePort } from "./free-port"
 import { sessionPage } from "../test/session-pages"
 import { startRelayDouble } from "../test/relay-double"
 
@@ -13,14 +14,6 @@ const directory = "/workspace/picker"
 let port = 0
 let server: ReturnType<typeof Bun.spawn> | undefined
 let browser: Awaited<ReturnType<typeof launchBrowser>> | undefined
-
-const freePort = async () => {
-  const probe = Bun.serve({ port: 0, fetch: () => new Response("") })
-  const chosen = probe.port
-  await probe.stop(true)
-  if (chosen === undefined) throw new Error("No free port was assigned for the picker fixture server")
-  return chosen
-}
 
 beforeAll(async () => {
   port = await freePort()

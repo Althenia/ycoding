@@ -306,3 +306,67 @@ fn codex_rounded_money_rejects_scaling_overflow_and_preserves_finite_bounds() {
         );
     }
 }
+
+#[test]
+fn antigravity_cli_groups_preserve_reported_quota_and_resets() {
+    use ycoding_core::resources::model::quota::normalize_antigravity;
+    let response = parse_json(r#"{"status":"success","command":{"data":{"description":"Quota","groups":[{"name":"Models","description":"Limits","buckets":[{"id":"model-week","name":"Model","window":"weekly","remaining_fraction":0.25,"reset_time":"2026-01-01T00:00:00Z"},{"id":"model-short","name":"Model","window":"5h","remaining_fraction":0.8},{"id":"other","name":"person@example.test","window":"monthly"},{"id":"model-week","window":"7d","remaining_fraction":"0"}]}]}}}"#).unwrap();
+    let snapshot = normalize_antigravity(100, &response).unwrap();
+    assert_eq!(snapshot.provider_id, provider::Id("antigravity".into()));
+    assert_eq!(snapshot.source, "local_client_rpc".into());
+    assert_eq!(snapshot.stability, "client_contract".into());
+    assert_eq!(snapshot.status, "available".into());
+    assert_eq!(snapshot.profile, None);
+    let windows = &snapshot.windows;
+    assert_eq!(windows.len(), 4);
+    assert_eq!(
+        windows.iter().map(|w| w.id.clone()).collect::<Vec<_>>(),
+        [
+            "antigravity-model-week".into(),
+            "antigravity-model-short".into(),
+            "antigravity-other".into(),
+            "antigravity-model-week-0-3".into(),
+        ]
+    );
+    assert_eq!(windows[0].group, Some("Models".into()));
+    assert_eq!(windows[0].label, "Model · weekly".into());
+    assert_eq!(windows[0].unit, "percent".into());
+    assert_eq!(windows[0].limit, Some(100.0));
+    assert_eq!(windows[0].remaining, Some(25.0));
+    assert_eq!(windows[0].used, Some(75.0));
+    assert_eq!(windows[0].reset_at.unwrap().get(), 1767225600000);
+    assert_eq!(windows[0].period_seconds.unwrap().get(), 604_800);
+    assert_eq!(windows[1].period_seconds.unwrap().get(), 18_000);
+    assert_eq!(windows[1].reset_at, None);
+    assert_eq!(windows[2].label, "Quota · monthly".into());
+    assert_eq!(windows[2].period_seconds, None);
+    assert_eq!(
+        (windows[2].used, windows[2].remaining, windows[2].limit),
+        (None, None, None)
+    );
+    assert_eq!(windows[3].period_seconds.unwrap().get(), 604_800);
+    assert_eq!(windows[3].remaining, Some(0.0));
+    assert_eq!(windows[3].used, Some(100.0));
+
+    let empty = parse_json(r#"{"status":"success","command":{"data":{"groups":[]}}}"#).unwrap();
+    assert!(
+        normalize_antigravity(100, &empty)
+            .unwrap()
+            .windows
+            .is_empty()
+    );
+    for invalid in [
+        r#"{"status":"error","command":{"data":{"groups":[]}}}"#,
+        r#"{"command":{"data":{"groups":[]}}}"#,
+        r#"{"status":"success","command":{"data":{}}}"#,
+        r#"{"status":"success","command":{"data":{"groups":[{"name":"Models"}]}}}"#,
+        r#"{"status":"success","command":{"data":{"groups":[{"buckets":[{"remaining_fraction":1.5}]}]}}}"#,
+        r#"{"status":"success","command":{"data":{"groups":[{"buckets":[{"remaining_fraction":-0.1}]}]}}}"#,
+        r#"{"status":"success","command":{"data":{"groups":[{"buckets":[{"reset_time":"not a time"}]}]}}}"#,
+    ] {
+        assert!(
+            normalize_antigravity(100, &parse_json(invalid).unwrap()).is_err(),
+            "{invalid}"
+        );
+    }
+}

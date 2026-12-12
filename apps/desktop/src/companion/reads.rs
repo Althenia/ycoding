@@ -248,6 +248,7 @@ fn section(label: &'static str, result: Result<Value>) -> Section {
 pub(super) fn usage_label(usage: &Result<Value>) -> &'static str {
     match usage.as_ref().map(|data| data["scope"].as_str()) {
         Ok(Some("family")) => "Family usage",
+        Ok(Some("subtree")) => "Subtree usage",
         _ => "Session usage",
     }
 }
@@ -281,21 +282,35 @@ async fn context(
         }
         Ok(json!({"tasks":values,"history":if partial { "partial" } else { "retained" }}))
     };
-    let (todos, diagnostics, usage, tasks, compact, guardrails, policy, defaults) = futures_util::join!(
+    let tree = session_data(
+        workspace,
+        lease,
+        id,
+        "session.usage",
+        json!({"scope":"subtree"}),
+    );
+    let (todos, diagnostics, usage, tree, tasks, compact, guardrails, policy, defaults) = futures_util::join!(
         load("session.todo.list"),
         load("session.diagnostics"),
         load("session.usage"),
+        tree,
         costs,
         load("session.compaction.list"),
         load("session.guardrail.status"),
         load("session.autonomy.get"),
         crate::application::autonomy_defaults(workspace, lease),
     );
-    let mut sections = vec![
-        section(usage_label(&usage), usage),
+    let mut sections = vec![section(usage_label(&usage), usage)];
+    if let Ok(tree) = tree
+        && matches!(tree["scope"].as_str(), Some("family" | "subtree"))
+    {
+        let label = usage_label(&Ok(tree.clone()));
+        sections.push(section(label, Ok(tree)));
+    }
+    sections.extend([
         section("Session tasks", todos),
         section("Diagnostics", diagnostics),
-    ];
+    ]);
     if !child_ids.is_empty() {
         sections.push(section("Loaded child task costs", tasks));
     }

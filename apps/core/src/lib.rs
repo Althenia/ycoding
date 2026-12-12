@@ -13,6 +13,7 @@ pub mod generation_activity;
 pub mod harness;
 pub mod instructions;
 pub mod job;
+pub mod lsp;
 pub mod mcp_events;
 pub mod meeting;
 pub mod model_incident;

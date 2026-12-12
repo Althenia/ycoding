@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test"
-import { compensatesSizeChange, sameKeys, withPinnedIndex } from "./virtual-rows"
+import { compensatesSizeChange, sameKeys, withPinnedIndex, withPinnedIndexes } from "./virtual-rows"
 
 test("compares row keys by order and value", () => {
   expect(sameKeys(["a", "b"], ["a", "b"])).toBe(true)
@@ -15,6 +15,7 @@ test("keeps the focused row mounted and the mounted rows in document order", () 
   expect(withPinnedIndex(range, 90)).toEqual([18, 19, 20, 21, 22, 23, 24, 25, 26, 90])
   expect(withPinnedIndex(range, -1)).toEqual([18, 19, 20, 21, 22, 23, 24, 25, 26])
   expect(withPinnedIndex(range, 100)).toEqual([18, 19, 20, 21, 22, 23, 24, 25, 26])
+  expect(withPinnedIndexes(range, [4, 21, 88, 4, -2, 120])).toEqual([4, 18, 19, 20, 21, 22, 23, 24, 25, 26, 88])
 })
 
 const row = { start: 100, end: 300, offset: 200 }

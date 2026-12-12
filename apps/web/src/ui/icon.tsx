@@ -73,6 +73,7 @@ export type IconName =
   | "arrow-up-right"
   | "code"
   | "wrap"
+  | "edit"
 
 const paths: Record<IconName, readonly string[]> = {
   terminal: ["M4 7l4 5-4 5", "M12 17h8"],
@@ -147,6 +148,7 @@ const paths: Record<IconName, readonly string[]> = {
   "arrow-up-right": ["M7 17L17 7", "M7 7h10v10"],
   code: ["M8 7l-5 5 5 5", "M16 7l5 5-5 5", "M14 4l-4 16"],
   wrap: ["M4 6h16", "M4 12h12a3 3 0 0 1 0 6h-4", "M14 15.5l-2 2.5 2 2.5", "M4 18h4"],
+  edit: ["M4 20h4l10.5-10.5-4-4L4 16v4z", "M13.5 6.5l4 4"],
 }
 
 export function Icon(props: { readonly name: IconName; readonly size?: number; readonly class?: string }): JSX.Element {

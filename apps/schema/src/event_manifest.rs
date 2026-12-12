@@ -306,6 +306,7 @@ pub const SERVER: &[&str] = &[
     "todo.updated",
     "provider.quota.pace",
     "session.interaction.changed",
+    "lsp.updated",
     "session.status",
     "session.idle",
     "tui.prompt.append",

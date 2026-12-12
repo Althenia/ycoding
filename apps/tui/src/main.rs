@@ -73,6 +73,8 @@ mod mcp_stdio;
 #[cfg(unix)]
 mod message;
 #[cfg(unix)]
+mod message_menu;
+#[cfg(unix)]
 mod model;
 #[cfg(unix)]
 mod navigate;
@@ -245,7 +247,9 @@ fn main() -> ExitCode {
                 println!("MCP stdio bridge: ycoding mcp --help");
                 #[cfg(any(target_os = "macos", target_os = "linux"))]
                 {
-                    println!("Service commands: ycoding service <start|stop|restart|status>");
+                    println!(
+                        "Service commands: ycoding service <start|stop|restart|status|compact>"
+                    );
                     println!("Update: ycoding update [--version <version>] [--force]");
                 }
             }

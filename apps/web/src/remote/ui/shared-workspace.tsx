@@ -1,8 +1,8 @@
-import { createMemo, createSignal, createUniqueId, For, onCleanup, Show, type JSX } from "solid-js"
+import { createMemo, createSignal, createUniqueId, For, onCleanup, Show, useContext, type JSX } from "solid-js"
 import { parseUnifiedPatch, summarizeFileChanges } from "../file-change-diff"
 import { CustomSelect } from "../../ui/custom-select"
 import { Icon, type IconName } from "../../ui/icon"
-import { Markdown } from "./markdown"
+import { Markdown, MarkdownClipboard } from "./markdown"
 import { ProviderLogo } from "./provider-logo"
 import { copyText } from "./clipboard"
 import "../../styles/workspace-shell.css"
@@ -293,23 +293,26 @@ export function SharedDeliveryStatus(props: { readonly state: SharedDeliveryStat
 }
 
 export function SharedCopyButton(props: { readonly text: string; readonly class?: string }): JSX.Element {
+  const nativeCopy = useContext(MarkdownClipboard)
   const [state, setState] = createSignal<"idle" | "copied" | "failed">("idle")
   let timer: ReturnType<typeof setTimeout> | undefined
   onCleanup(() => clearTimeout(timer))
   const copy = async () => {
-    setState(await copyText(props.text) ? "copied" : "failed")
+    const ok = nativeCopy ? await nativeCopy(props.text).then(() => true, () => false) : await copyText(props.text)
+    setState(ok ? "copied" : "failed")
     clearTimeout(timer)
-    timer = setTimeout(() => setState("idle"), 1600)
+    timer = setTimeout(() => setState("idle"), ok ? 1600 : 3000)
   }
-  return <button type="button" class={props.class ? `transcript-message__copy ${props.class}` : "transcript-message__copy"} aria-label={state() === "copied" ? "Copied" : state() === "failed" ? "Copy failed" : "Copy message"} aria-live="polite" data-state={state()} onClick={() => void copy()}><Icon name={state() === "copied" ? "check" : state() === "failed" ? "alert" : "copy"} size={14} /></button>
+  const label = () => state() === "copied" ? "Copied" : state() === "failed" ? "Copy failed" : "Copy message"
+  return <button type="button" class={props.class ? `transcript-message__copy ${props.class}` : "transcript-message__copy"} aria-label={label()} data-tooltip={state() === "failed" ? "Copy failed" : undefined} aria-live="polite" data-state={state()} onClick={(event) => { event.stopPropagation(); void copy() }}><Icon name={state() === "copied" ? "check" : state() === "failed" ? "alert" : "copy"} size={14} /></button>
 }
 
-export function SharedMessageTurn(props: { readonly kind: string; readonly bubble?: boolean; readonly articleLabel?: string; readonly deliveryState?: string; readonly markdownText?: string; readonly origin?: "chatgpt"; readonly steer?: boolean; readonly copyText?: string; readonly bubbleAttachments?: JSX.Element; readonly attachments?: JSX.Element; readonly receipt?: JSX.Element; readonly receiptLabel?: string; readonly receiptTitle?: string; readonly sendError?: JSX.Element; readonly actions?: JSX.Element; readonly head?: JSX.Element; readonly agent?: JSX.Element; readonly body?: JSX.Element; readonly error?: JSX.Element; readonly fileChanges?: JSX.Element; readonly shellHeader?: JSX.Element; readonly shellOutput?: JSX.Element; readonly unavailable?: JSX.Element; readonly onRetry?: () => void; readonly peerLabel?: string; readonly peerText?: string; readonly content?: JSX.Element; readonly compaction?: JSX.Element; readonly recall?: JSX.Element; readonly lifecycle?: JSX.Element }): JSX.Element {
+export function SharedMessageTurn(props: { readonly kind: string; readonly bubble?: boolean; readonly articleLabel?: string; readonly deliveryState?: string; readonly markdownText?: string; readonly origin?: "chatgpt"; readonly steer?: boolean; readonly copyText?: string; readonly bubbleAttachments?: JSX.Element; readonly attachments?: JSX.Element; readonly receipt?: JSX.Element; readonly receiptLabel?: string; readonly receiptTitle?: string; readonly sendError?: JSX.Element; readonly actions?: JSX.Element; readonly head?: JSX.Element; readonly agent?: JSX.Element; readonly body?: JSX.Element; readonly error?: JSX.Element; readonly fileChanges?: JSX.Element; readonly shellHeader?: JSX.Element; readonly shellOutput?: JSX.Element; readonly unavailable?: JSX.Element; readonly onRetry?: () => void; readonly peerLabel?: string; readonly peerText?: string; readonly content?: JSX.Element; readonly compaction?: JSX.Element; readonly recall?: JSX.Element; readonly lifecycle?: JSX.Element; readonly onPointerDown?: JSX.EventHandlerUnion<HTMLElement, PointerEvent>; readonly onClick?: JSX.EventHandlerUnion<HTMLElement, MouseEvent> }): JSX.Element {
   const promptBubble = () => props.kind === "user" || props.bubble === true
-  return <article class={`transcript-message transcript-message--${props.kind}${props.bubble && props.kind !== "user" ? " transcript-message--user" : ""}`} aria-label={props.articleLabel} data-delivery-state={props.deliveryState}>
+  return <article class={`transcript-message transcript-message--${props.kind}${props.bubble && props.kind !== "user" ? " transcript-message--user" : ""}`} aria-label={props.articleLabel} data-delivery-state={props.deliveryState} onPointerDown={props.onPointerDown} onClick={props.onClick}>
     <Show when={promptBubble()}>
       <Show when={props.markdownText !== undefined || props.bubbleAttachments !== undefined}><div class="transcript-message__bubble"><Show when={props.origin === "chatgpt"}><span class="transcript-message__origin" role="img" aria-label="ChatGPT" title="Sent via ChatGPT"><ProviderLogo providerID="openai" /></span><Show when={props.steer}><span class="transcript-message__steer">Steer</span></Show></Show><Show when={props.markdownText}>{(text) => <div class="transcript-message__bubble-text"><Markdown text={text()} /></div>}</Show>{props.bubbleAttachments}</div></Show>
-      {props.attachments}<Show when={props.receipt !== undefined || props.copyText !== undefined || props.actions !== undefined}><div class="transcript-message__meta">{props.actions}<Show when={props.copyText !== undefined}><SharedCopyButton text={props.copyText!} /></Show><Show when={props.receipt !== undefined}><span class="transcript-message__receipt" role="status" aria-label={props.receiptLabel} data-tooltip={props.receiptTitle} tabindex={props.receiptTitle ? 0 : undefined}>{props.receipt}</span></Show></div></Show>{props.sendError}
+      {props.attachments}<Show when={props.receipt !== undefined || props.copyText !== undefined || props.actions !== undefined}><div class="transcript-message__meta" data-copy-skip>{props.actions}<Show when={props.copyText !== undefined}><SharedCopyButton text={props.copyText!} /></Show><Show when={props.receipt !== undefined}><span class="transcript-message__receipt" role="status" aria-label={props.receiptLabel} data-tooltip={props.receiptTitle} tabindex={props.receiptTitle ? 0 : undefined}>{props.receipt}</span></Show></div></Show>{props.sendError}
     </Show>
     <Show when={props.kind === "assistant"}>{props.head}<Show when={props.agent}><h3 class="transcript-message__agent">{props.agent}</h3></Show>{props.body}{props.error}{props.fileChanges}<span class="transcript-message__copy-slot"><Show when={props.copyText}>{(text) => <SharedCopyButton class="transcript-message__copy--assistant" text={text()} />}</Show></span></Show>
     <Show when={props.kind === "shell"}><div class="shell"><div class="shell__header">{props.shellHeader}</div>{props.shellOutput}</div></Show>

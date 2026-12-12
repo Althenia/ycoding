@@ -111,6 +111,7 @@ const variants = [
   "harness.reflected",
   "harness.proposed",
   "harness.composed",
+  "autonomy.updated",
 ]
 const itemID = "rvw_fixture"
 const fingerprint = "a".repeat(64)
@@ -336,6 +337,35 @@ const extra: Record<number, Record<string, unknown>> = {
   },
   79: { skipReason: lossless },
   83: { experiences: ["exp_fixture"] },
+  86: {
+    effectiveChanged: true,
+    state: {
+      mode: "normal",
+      permissions: "auto",
+      guardrails: "approve_for_me",
+      answers: "manual",
+      goalRequest: { generation: 1, text: lossless, maxNoProgress: 3, failure: "model_unavailable", status: "failed" },
+      goal: {
+        text: lossless,
+        rawText: lossless,
+        status: "active",
+        iteration: 9007199254740991,
+        noProgress: 0,
+        maxNoProgress: 3,
+        lastProgressDigest: "sha256:fixture",
+        phase: "rework",
+        wait: "review",
+        rework: 1,
+        reworkOpen: [{ unit: lossless, reason: "" }],
+        stalls: 0,
+        failure: { fingerprint, class: "check", unit: lossless, count: 1, recovering: true },
+        recovery: { condition: lossless, seen: [{ fingerprint, count: 2 }] },
+        accepted: 0,
+      },
+      defer: {},
+      execution: "full_access",
+    },
+  },
   62: {
     outcome: "escalate",
     via: "yolo",
@@ -946,10 +976,30 @@ for (const [variant, data] of [
   [83, { ...base, experiences: [] }],
   [84, { ...base, candidates: 0 }],
   [85, { ...base, kept: 0, dropped: 0 }],
+  [86, { ...base, revision: 0, state: { mode: "normal", permissions: "manual", guardrails: "manual", answers: "manual" } }],
 ] as const) {
   add(variant, "absent", data)
   add(variant, "present", { ...data, ...extra[variant] }, true)
 }
+const autonomy = (state: Record<string, unknown>) => ({
+  ...base,
+  revision: 1,
+  state: { mode: "normal", permissions: "approve_for_me", guardrails: "auto", answers: "auto", ...state },
+})
+const goal = { text: "goal", status: "active", iteration: 0, noProgress: 0, maxNoProgress: 1 }
+for (const status of ["completed", "stopped", "exhausted"])
+  add(86, `goal-${status}`, autonomy({ goal: { ...goal, status } }))
+for (const [phase, wait] of [
+  ["active", "child"],
+  ["waiting", "shell"],
+  ["stalled", undefined],
+])
+  add(86, `goal-phase-${phase}`, autonomy({ goal: { ...goal, phase, ...(wait === undefined ? {} : { wait }) } }))
+for (const status of ["accepted", "generating", "active"])
+  add(86, `request-${status}`, autonomy({ goalRequest: { generation: 2, text: "", maxNoProgress: 1, status } }))
+for (const failure of ["calculation_failed", "interrupted", "superseded"])
+  add(86, `request-${failure}`, autonomy({ goalRequest: { generation: 2, text: "", maxNoProgress: 1, failure, status: "failed" } }))
+add(86, "sandboxed", { ...autonomy({ execution: "sandboxed" }), effectiveChanged: false })
 const mapping = variants.flatMap((name, index) =>
   name === undefined
     ? []
@@ -992,7 +1042,12 @@ const synced = [undefined, 0, 9007199254740991].map((seq) => {
 })
 const generated = JSON.stringify({ mapping, cases, synced }, null, 2) + "\n"
 const expected = await Bun.file(new URL("expectations.json", import.meta.url)).text()
-if (generated !== expected) throw new Error("Durable fixture differs from canonical bytes")
+if (process.argv.includes("--update")) {
+  const previous = JSON.parse(expected) as { cases: typeof cases }
+  if (JSON.stringify(cases.slice(0, previous.cases.length)) !== JSON.stringify(previous.cases))
+    throw new Error("Existing durable cases changed")
+  await Bun.write(new URL("expectations.json", import.meta.url), generated)
+} else if (generated !== expected) throw new Error("Durable fixture differs from canonical bytes")
 const inventory = mapping.map((item) => item.type).sort()
 if (JSON.stringify(inventory) !== JSON.stringify(Object.keys(definitions).sort()))
   throw new Error("Public durable event inventory differs")

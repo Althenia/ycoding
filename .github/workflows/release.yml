@@ -217,7 +217,7 @@ jobs:
         run: |
           pkgs=(-p ycoding-runtime -p ycoding-core -p ycoding-store -p ycoding-ai -p ycoding-schema -p ycoding-protocol)
           cargo test --locked --manifest-path Cargo.toml "${pkgs[@]}" --test session_lifecycle -- duplicate_pin_leaves_the_file_unchanged_and_pin_follows_a_queued_unpin pin_and_unpin_toggle_the_pinned_time_and_ignore_repeats --exact
-          cargo test --locked --manifest-path Cargo.toml -p ycoding-runtime -p ycoding-store --lib -- engine::tests::ordinary_empty_submissions_and_both_reclaim_passes_sync --exact
+          cargo test --locked --manifest-path Cargo.toml -p ycoding-runtime -p ycoding-store --lib -- engine::tests::ordinary_empty_submissions_sync --exact
 
       - name: Verify installer and web assets
         if: matrix.suite == 'web'

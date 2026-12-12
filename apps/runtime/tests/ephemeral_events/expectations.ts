@@ -381,6 +381,7 @@ const additional: Record<string, Record<string, unknown>> = {
     assessment: { mode: "yolo", sourceSessionID: "ses_judge", fields: [{ key: "ok", status: "not_assessed", reason: "skipped" }] },
   },
   "permission.cancelled": { sessionID, requestID: "per_fixture" },
+  "lsp.updated": {},
 }
 for (const [type, sample] of Object.entries(additional)) {
   add(type, "absent", sample)

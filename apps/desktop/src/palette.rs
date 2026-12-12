@@ -657,6 +657,7 @@ pub enum Effect {
     Panel(crate::management::Tab),
     Note(String),
     ManageSession(crate::ui::SessionManage),
+    CopyTranscript,
     ConfirmQuit,
 }
 

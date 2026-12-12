@@ -43,6 +43,19 @@ enum ProviderRequest_Summary_scope {
   PROVIDERREQUEST_SUMMARY_SCOPE_SESSION = 1 [(ycoding.v5.domain_label) = "session"];
   PROVIDERREQUEST_SUMMARY_SCOPE_FAMILY = 2 [(ycoding.v5.domain_label) = "family"];
   PROVIDERREQUEST_SUMMARY_SCOPE_BACKEND = 3 [(ycoding.v5.domain_label) = "backend"];
+  PROVIDERREQUEST_SUMMARY_SCOPE_SUBTREE = 4 [(ycoding.v5.domain_label) = "subtree"];
+}
+
+enum ProviderRequest_Report_scope {
+  PROVIDERREQUEST_REPORT_SCOPE_SESSION = 1 [(ycoding.v5.domain_label) = "session"];
+  PROVIDERREQUEST_REPORT_SCOPE_FAMILY = 2 [(ycoding.v5.domain_label) = "family"];
+  PROVIDERREQUEST_REPORT_SCOPE_BACKEND = 3 [(ycoding.v5.domain_label) = "backend"];
+  PROVIDERREQUEST_REPORT_SCOPE_SUBTREE = 4 [(ycoding.v5.domain_label) = "subtree"];
+}
+
+enum SessionUsageScope {
+  SESSIONUSAGESCOPE_SESSION = 1 [(ycoding.v5.domain_label) = "session"];
+  SESSIONUSAGESCOPE_SUBTREE = 2 [(ycoding.v5.domain_label) = "subtree"];
 }
 
 enum ProviderRequest_Summary_latestInvalidation {
@@ -341,6 +354,7 @@ message ProviderRequest_Report {
   required uint64 rowCount = 4 [(ycoding.v5.constraints) = { domain_obligations: "packages/schema/src/provider-request.ts#ProviderRequest.Report" integer_min: "0" integer_max: "9007199254740991" }];
   optional uint64 nextOffset = 5 [(ycoding.v5.constraints) = { domain_obligations: "packages/schema/src/provider-request.ts#ProviderRequest.Report" integer_min: "0" integer_max: "9007199254740991" }];
   optional ProviderRequest_Speed speed = 6;
+  optional ProviderRequest_Report_scope scope = 7;
 }
 
 message ProviderRequest_Report_rows {
@@ -478,6 +492,7 @@ message SessionUsageReportQuery {
   optional uint64 limit = 10 [(ycoding.v5.constraints) = { domain_obligations: "packages/protocol/src/groups/session.ts#SessionUsageReportQuery" integer_min: "1" integer_max: "200" }];
   optional SessionUsageReportQuery_sort sort = 11;
   optional SessionUsageReportQuery_order order = 12;
+  optional SessionUsageScope scope = 13;
 }
 
 enum SessionNotFoundError__tag {

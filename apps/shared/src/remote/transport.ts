@@ -922,6 +922,7 @@ export function createRemoteTransport(options: RemoteTransportOptions): RemoteTr
         eventTypes: [...remoteEventTypes, IndexNoticeSchema.typeName],
         now: now(),
         budgets: { pendingRequests: options.maxInFlight ?? 32, pingIntervalMs: options.pingIntervalMs ?? 20_000 },
+        transferAbort: true,
       }),
       pending: new Map(),
       logs: new Map(),

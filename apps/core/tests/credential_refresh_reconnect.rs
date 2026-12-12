@@ -327,8 +327,18 @@ async fn refresh_refuses_keys_unknown_profiles_and_sign_ins_without_a_refresh_me
     harness.finish().await;
 }
 
+fn now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis()
+        .try_into()
+        .unwrap()
+}
+
 #[compio::test]
 async fn reconnect_replaces_only_the_targeted_profile_in_place_after_success() {
+    let base = now();
     let harness = harness();
     let work = harness.profile("work", oauth("at-1", "rt-1", FUTURE)).await;
     let personal = harness
@@ -342,13 +352,13 @@ async fn reconnect_replaces_only_the_targeted_profile_in_place_after_success() {
             "browser".into(),
             inputs(),
             work.id().clone(),
-            10,
+            base,
         )
         .await
         .unwrap();
     harness
         .registry
-        .complete(&"acme".into(), &attempt.attempt_id, Some("good"), 11)
+        .complete(&"acme".into(), &attempt.attempt_id, Some("good"), base + 1)
         .await
         .unwrap();
 
@@ -374,6 +384,7 @@ async fn reconnect_replaces_only_the_targeted_profile_in_place_after_success() {
 
 #[compio::test]
 async fn cancelled_or_failed_reconnect_keeps_the_existing_credential() {
+    let base = now();
     let harness = harness();
     let work = harness.profile("work", oauth("at-1", "rt-1", FUTURE)).await;
 
@@ -384,7 +395,7 @@ async fn cancelled_or_failed_reconnect_keeps_the_existing_credential() {
             "browser".into(),
             inputs(),
             work.id().clone(),
-            10,
+            base,
         )
         .await
         .unwrap();
@@ -400,13 +411,13 @@ async fn cancelled_or_failed_reconnect_keeps_the_existing_credential() {
             "browser".into(),
             inputs(),
             work.id().clone(),
-            20,
+            base + 10,
         )
         .await
         .unwrap();
     let outcome = harness
         .registry
-        .complete(&"acme".into(), &rejected.attempt_id, Some("bad"), 21)
+        .complete(&"acme".into(), &rejected.attempt_id, Some("bad"), base + 11)
         .await;
 
     assert_eq!(outcome, Err(Error::Rejected));

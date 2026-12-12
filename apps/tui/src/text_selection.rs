@@ -2,6 +2,20 @@ use crate::terminal::{self, Frame};
 use crossterm::style::Color;
 use std::ops::Range;
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct Point {
+    pub id: String,
+    pub line: usize,
+    pub col: usize,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct Anchors {
+    pub anchor: Point,
+    pub head: Point,
+    pub size: (usize, usize),
+}
+
 pub(crate) struct Selection {
     frame: Frame,
     start: (usize, usize),
@@ -9,7 +23,8 @@ pub(crate) struct Selection {
     pub(crate) dragging: bool,
     pub(crate) dialog: bool,
     pub(crate) chrome: bool,
-    columns: Range<usize>,
+    pub(crate) columns: Range<usize>,
+    pub(crate) transcript: Option<Anchors>,
 }
 
 impl Selection {
@@ -33,6 +48,24 @@ impl Selection {
             dialog,
             chrome: false,
             columns,
+            transcript: None,
+        }
+    }
+
+    pub(crate) fn transcript(
+        frame: Frame,
+        (row, col): (usize, usize),
+        columns: Range<usize>,
+        point: Point,
+        size: (usize, usize),
+    ) -> Self {
+        Self {
+            transcript: Some(Anchors {
+                anchor: point.clone(),
+                head: point,
+                size,
+            }),
+            ..Self::within(frame, row, col, false, columns)
         }
     }
 
@@ -48,111 +81,59 @@ impl Selection {
         self.dragging |= self.end != self.start;
     }
 
+    pub(crate) fn extend(&mut self, head: Point) {
+        if let Some(anchors) = &mut self.transcript {
+            anchors.head = head;
+            self.dragging |= anchors.head != anchors.anchor;
+        }
+    }
+
+    pub(crate) fn span(&mut self, anchor: Point, head: Point) {
+        if let Some(anchors) = &mut self.transcript {
+            anchors.anchor = anchor;
+            anchors.head = head;
+            self.dragging = true;
+        }
+    }
+
     pub(crate) fn refresh_frame(&mut self, frame: &Frame) {
         self.frame.clone_from(frame);
     }
 
     fn bounds(&self) -> ((usize, usize), (usize, usize)) {
-        if self.start <= self.end {
-            (self.start, self.end)
-        } else {
-            (self.end, self.start)
-        }
-    }
-
-    fn row_bounds(
-        &self,
-        row: usize,
-        line: &terminal::Line,
-        cells: &[(crossterm::style::ContentStyle, String)],
-    ) -> Range<usize> {
-        let allowed = match (&line.selectable, self.dialog || self.chrome) {
-            (terminal::SelectionArea::Text(range), false) => range.clone(),
-            (terminal::SelectionArea::None, false) => return 0..0,
-            _ => self.columns.clone(),
-        };
-        let (start, end) = self.bounds();
-        let mut first = if row == start.0 {
-            start.1
-        } else {
-            self.columns.start
-        }
-        .max(self.columns.start.max(allowed.start))
-        .min(cells.len());
-        let mut last = if row == end.0 {
-            end.1.saturating_add(1)
-        } else {
-            self.columns.end
-        }
-        .min(self.columns.end.min(allowed.end))
-        .min(cells.len());
-        if !self.dialog {
-            while first < last
-                && cells[first].1.chars().all(char::is_whitespace)
-                && !cells[first].1.is_empty()
-            {
-                first += 1;
-            }
-            while last > first
-                && cells[last - 1].1.chars().all(char::is_whitespace)
-                && !cells[last - 1].1.is_empty()
-            {
-                last -= 1;
-            }
-        }
-        while first > self.columns.start.max(allowed.start)
-            && first < cells.len()
-            && cells[first].1.is_empty()
-        {
-            first -= 1;
-        }
-        while last < self.columns.end.min(allowed.end).min(cells.len()) && cells[last].1.is_empty()
-        {
-            last += 1;
-        }
-        first..last.max(first)
+        ordered(self.start, self.end)
     }
 
     pub(crate) fn text(&self) -> String {
         let (start, end) = self.bounds();
-        self.frame
-            .lines
-            .iter()
-            .enumerate()
-            .filter(|(row, _)| *row >= start.0 && *row <= end.0)
-            .filter(|(_, line)| {
-                self.dialog || self.chrome || line.selectable != terminal::SelectionArea::None
-            })
-            .map(|(row, line)| {
-                let cells = terminal::cells(line, self.frame.width);
-                let range = self.row_bounds(row, line, &cells);
-                let (first, last) = (range.start, range.end);
-                let text = if first < last {
-                    cells[first..last]
-                        .iter()
-                        .enumerate()
-                        .map(|(column, (_, text))| {
-                            if line.skill_dollars.contains(&(first + column)) {
-                                "$"
-                            } else {
-                                text.as_str()
-                            }
-                        })
-                        .collect::<String>()
-                } else {
-                    String::new()
-                };
-                text.trim_end().to_owned()
-            })
-            .collect::<Vec<_>>()
-            .join("\n")
+        extract_lines(
+            &self.frame.lines,
+            self.frame.width,
+            (start, end),
+            &self.columns,
+            self.dialog,
+            self.chrome,
+        )
     }
 
     pub(crate) fn highlight(&self, frame: &mut Frame) {
-        if !self.dragging || frame.width != self.frame.width {
+        if self.transcript.is_some() || frame.width != self.frame.width {
             return;
         }
         let (start, end) = self.bounds();
+        self.highlight_rows(frame, start, end);
+    }
+
+    pub(crate) fn highlight_rows(
+        &self,
+        frame: &mut Frame,
+        start: (usize, usize),
+        end: (usize, usize),
+    ) {
+        if !self.dragging {
+            return;
+        }
+        let (start, end) = ordered(start, end);
         for (row, line) in frame
             .lines
             .iter_mut()
@@ -160,20 +141,317 @@ impl Selection {
             .filter(|(row, _)| *row >= start.0 && *row <= end.0)
         {
             let mut cells = terminal::cells(line, frame.width);
-            let range = self.row_bounds(row, line, &cells);
+            let range = row_bounds(
+                (start, end),
+                &self.columns,
+                self.dialog || self.chrome,
+                self.dialog,
+                row,
+                line,
+                &cells,
+            );
             for (style, _) in cells.iter_mut().take(range.end).skip(range.start) {
                 if self.chrome {
                     style.background_color = Some(crate::dialog::FOCUSED);
                     style.foreground_color = Some(crate::dialog::FOCUSED_TEXT);
-                    style.underline_color = None;
                 } else {
                     style.background_color = Some(Color::DarkGrey);
-                    style.foreground_color = Some(Color::White);
                 }
             }
+            line.text = cells.iter().map(|(_, text)| text.as_str()).collect();
             line.spans = cells;
         }
     }
+}
+
+fn ordered(a: (usize, usize), b: (usize, usize)) -> ((usize, usize), (usize, usize)) {
+    if a <= b { (a, b) } else { (b, a) }
+}
+
+fn row_bounds(
+    (start, end): ((usize, usize), (usize, usize)),
+    columns: &Range<usize>,
+    unrestricted: bool,
+    dialog: bool,
+    row: usize,
+    line: &terminal::Line,
+    cells: &[(crossterm::style::ContentStyle, String)],
+) -> Range<usize> {
+    let allowed = match (&line.selectable, unrestricted) {
+        (terminal::SelectionArea::Text(range), false) => range.clone(),
+        (terminal::SelectionArea::None, false) => return 0..0,
+        _ => columns.clone(),
+    };
+    let floor = columns.start.max(allowed.start);
+    let ceiling = columns.end.min(allowed.end).min(cells.len());
+    let mut first = if row == start.0 {
+        start.1
+    } else {
+        columns.start
+    }
+    .max(floor)
+    .min(cells.len());
+    let mut last = if row == end.0 {
+        end.1.saturating_add(1)
+    } else {
+        columns.end
+    }
+    .min(ceiling);
+    let blank = |cell: &(crossterm::style::ContentStyle, String)| {
+        cell.1.chars().all(char::is_whitespace) && !cell.1.is_empty()
+    };
+    if !dialog {
+        if unrestricted || !matches!(line.selectable, terminal::SelectionArea::Text(_)) {
+            while first < last && blank(&cells[first]) {
+                first += 1;
+            }
+        }
+        while last > first && blank(&cells[last - 1]) {
+            last -= 1;
+        }
+    }
+    while first > floor && first < cells.len() && cells[first].1.is_empty() {
+        first -= 1;
+    }
+    while last < ceiling && cells[last].1.is_empty() {
+        last += 1;
+    }
+    first..last.max(first)
+}
+
+fn row_text(
+    cells: &[(crossterm::style::ContentStyle, String)],
+    range: Range<usize>,
+    skill_dollars: &[usize],
+) -> String {
+    cells[range.clone()]
+        .iter()
+        .enumerate()
+        .map(|(column, (_, text))| {
+            if skill_dollars.contains(&(range.start + column)) {
+                "$"
+            } else {
+                text.as_str()
+            }
+        })
+        .collect()
+}
+
+pub(crate) fn extract_lines(
+    lines: &[terminal::Line],
+    width: usize,
+    bounds: ((usize, usize), (usize, usize)),
+    columns: &Range<usize>,
+    dialog: bool,
+    chrome: bool,
+) -> String {
+    let (start, end) = ordered(bounds.0, bounds.1);
+    let unrestricted = dialog || chrome;
+    let selected = lines
+        .iter()
+        .enumerate()
+        .filter(|(row, _)| *row >= start.0 && *row <= end.0)
+        .filter(|(_, line)| unrestricted || line.selectable != terminal::SelectionArea::None)
+        .map(|(row, line)| {
+            let cells = terminal::cells(line, width);
+            let range = row_bounds(
+                (start, end),
+                columns,
+                unrestricted,
+                dialog,
+                row,
+                line,
+                &cells,
+            );
+            (line, cells, range)
+        })
+        .collect::<Vec<_>>();
+    let mut output = String::new();
+    let mut written = false;
+    let mut index = 0;
+    while index < selected.len() {
+        let (line, cells, range) = &selected[index];
+        if !unrestricted
+            && let terminal::CopyMeta::TableRow {
+                table,
+                markdown,
+                rows,
+                ..
+            } = &line.copy
+        {
+            let group_end = selected[index..]
+                .iter()
+                .position(|(line, _, _)| {
+                    !matches!(&line.copy, terminal::CopyMeta::TableRow { table: other, .. } if other == table)
+                })
+                .map_or(selected.len(), |offset| index + offset);
+            let text = table_text(&selected[index..group_end], *rows, markdown);
+            if written {
+                output.push('\n');
+            }
+            output.push_str(&text);
+            written = true;
+            index = group_end;
+            continue;
+        }
+        let text = if range.start < range.end {
+            row_text(cells, range.clone(), &line.skill_dollars)
+        } else {
+            String::new()
+        };
+        if written {
+            match line.copy {
+                terminal::CopyMeta::SoftWrap { space } if !unrestricted => {
+                    if space {
+                        output.push(' ');
+                    }
+                }
+                _ => output.push('\n'),
+            }
+        }
+        output.push_str(text.trim_end());
+        written = true;
+        index += 1;
+    }
+    output
+}
+
+type Selected<'a> = (
+    &'a terminal::Line,
+    Vec<(crossterm::style::ContentStyle, String)>,
+    Range<usize>,
+);
+
+fn table_text(group: &[Selected<'_>], rows: usize, markdown: &str) -> String {
+    let mut logical: Vec<(usize, Vec<String>)> = Vec::new();
+    let mut first_full = false;
+    let mut last_full = false;
+    for (line, cells, range) in group {
+        let terminal::CopyMeta::TableRow {
+            row, cells: spans, ..
+        } = &line.copy
+        else {
+            continue;
+        };
+        if range.start >= range.end {
+            continue;
+        }
+        if logical.is_empty() {
+            first_full = *row == 0 && spans.first().is_some_and(|cell| range.start <= cell.start);
+        }
+        if logical.last().is_none_or(|(last, _)| last != row) {
+            logical.push((*row, vec![String::new(); spans.len()]));
+        }
+        if *row + 1 == rows {
+            last_full = spans.last().is_some_and(|cell| range.end >= cell.end);
+        }
+        let entry = &mut logical.last_mut().expect("logical row").1;
+        for (column, cell) in spans.iter().enumerate() {
+            let lo = range.start.max(cell.start).min(cells.len());
+            let hi = range.end.min(cell.end).min(cells.len());
+            if lo >= hi {
+                continue;
+            }
+            let text = row_text(cells, lo..hi, &[]);
+            let text = text.trim();
+            if text.is_empty() {
+                continue;
+            }
+            if !entry[column].is_empty() {
+                entry[column].push(' ');
+            }
+            entry[column].push_str(text);
+        }
+    }
+    let covered = (0..rows).all(|row| logical.iter().any(|(seen, _)| *seen == row));
+    if covered && first_full && last_full {
+        return markdown.to_owned();
+    }
+    logical
+        .into_iter()
+        .map(|(_, cells)| {
+            cells
+                .into_iter()
+                .filter(|cell| !cell.is_empty())
+                .collect::<Vec<_>>()
+                .join("\t")
+        })
+        .filter(|row| !row.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn word_class(text: &str) -> Option<bool> {
+    if text.chars().all(char::is_whitespace) {
+        return None;
+    }
+    Some(
+        text.chars()
+            .all(|ch| ch.is_alphanumeric() || matches!(ch, '_' | '-' | '.' | '/' | ':' | '~')),
+    )
+}
+
+pub(crate) fn word_bounds(
+    line: &terminal::Line,
+    width: usize,
+    col: usize,
+    columns: &Range<usize>,
+) -> Option<Range<usize>> {
+    let allowed = match &line.selectable {
+        terminal::SelectionArea::Text(range) => range.clone(),
+        terminal::SelectionArea::None => return None,
+        terminal::SelectionArea::All => columns.clone(),
+    };
+    let cells = terminal::cells(line, width);
+    let floor = columns.start.max(allowed.start);
+    let ceiling = columns.end.min(allowed.end).min(cells.len());
+    if col < floor || col >= ceiling {
+        return None;
+    }
+    let mut target = col;
+    while target > floor && cells[target].1.is_empty() {
+        target -= 1;
+    }
+    let class = word_class(&cells[target].1)?;
+    let mut start = target;
+    while start > floor {
+        let mut previous = start - 1;
+        while previous > floor && cells[previous].1.is_empty() {
+            previous -= 1;
+        }
+        if word_class(&cells[previous].1) != Some(class) {
+            break;
+        }
+        start = previous;
+    }
+    let mut end = target + 1;
+    loop {
+        while end < ceiling && cells[end].1.is_empty() {
+            end += 1;
+        }
+        if end >= ceiling || word_class(&cells[end].1) != Some(class) {
+            break;
+        }
+        end += 1;
+    }
+    Some(start..end)
+}
+
+pub(crate) fn line_bounds(
+    line: &terminal::Line,
+    width: usize,
+    columns: &Range<usize>,
+) -> Option<Range<usize>> {
+    let row = row_bounds(
+        ((0, 0), (0, usize::MAX - 1)),
+        columns,
+        false,
+        false,
+        0,
+        line,
+        &terminal::cells(line, width),
+    );
+    (row.start < row.end).then_some(row)
 }
 
 #[cfg(test)]

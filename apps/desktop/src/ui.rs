@@ -1017,6 +1017,19 @@ pub struct Message {
     pub parts: Vec<MessagePart>,
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct ToolTime {
+    pub created: Option<u64>,
+    pub ran: Option<u64>,
+    pub completed: Option<u64>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ToolError {
+    pub kind: Option<String>,
+    pub message: String,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum MessagePart {
     Text(String),
@@ -1027,6 +1040,11 @@ pub enum MessagePart {
         status: String,
         input: String,
         content: Vec<String>,
+        executed: Option<bool>,
+        time: ToolTime,
+        structured: Option<String>,
+        result: Option<String>,
+        error: Option<ToolError>,
     },
     Attachment {
         name: String,

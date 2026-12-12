@@ -855,6 +855,7 @@ function createFixtureStore(): Fixture {
     const staleOutcome: RemoteRequestOutcome = { status: "failed", error: { code: "invalid_message", message: "Group revision changed" } }
     if (operation === "coordination.list") {
       if (coordinationMode === "error") return { status: "failed", error: { code: "internal_error", message: "Projects are unavailable" } }
+      if ((window as typeof window & { coordinationListFailure?: boolean }).coordinationListFailure) return { status: "failed", error: { code: "internal_error", message: "Synthetic refresh failure" } }
       if (coordinationMode === "loading") return new Promise(() => {})
       return { status: "ok", value: { data: coordinationGroups.map((entry) => ({ ...coordinationInfo(entry), masterSessionID: entry.masterSessionID, memberCount: entry.memberSessionIDs.length })) } }
     }
@@ -1042,9 +1043,10 @@ function createFixtureStore(): Fixture {
         await new Promise((resolve) => setTimeout(resolve, 2_500))
         return { status: "ok", value: { data: { output: "", cursor: 0, size: byteLength(liveCapture), truncated: false } } }
       }
+      const bytes = new TextEncoder().encode(liveCapture)
       return {
         status: "ok",
-        value: { data: { output: liveCapture, cursor: byteLength(liveCapture), size: byteLength(liveCapture), truncated: false } },
+        value: { data: { output: new TextDecoder().decode(bytes.subarray(cursor)), cursor: bytes.length, size: bytes.length, truncated: false } },
       }
     }
     if (shellID === "sh_paged") {
@@ -1184,7 +1186,7 @@ function createFixtureStore(): Fixture {
       sessions = sessions.map((session) => session.id !== targetSessionID ? session : { ...session, time: { ...session.time, pinned: operation === "session.pin" ? Date.now() : undefined } })
       return { status: "ok", value: null }
     }
-    if (operation === "session.delete") {
+    if (operation === "session.remove") {
       mutationRequests.push({ operation, input: { sessionID: targetSessionID } })
       coordinationGroups = coordinationGroups.filter((group) => group.masterSessionID !== targetSessionID).map((group) => ({ ...group, memberSessionIDs: group.memberSessionIDs.filter((id) => id !== targetSessionID), revision: group.revision + 1 }))
       createdSessions.delete(targetSessionID)

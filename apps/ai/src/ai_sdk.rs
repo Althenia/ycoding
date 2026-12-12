@@ -5,7 +5,7 @@ use crate::{
     llm::{
         BlockEvent, DeltaEvent, Event, Finish, FinishReason, Media, MediaData, Message, Part,
         Request, ResponseFormat, Role, ToolCall, ToolChoice, ToolDefinition, ToolInputEvent,
-        ToolResult, ToolResultValue, Usage,
+        ToolOutput, ToolResult, ToolResultValue, Usage,
     },
     provider_error::{Failure, HttpContext, Reason, classify, rate_limit_details, retry_after_ms},
     route::{self, InputUsageSemantics, StreamParser, normalize_input_usage},
@@ -704,16 +704,50 @@ impl Parser {
                     .ok_or_else(|| Error::output("AI SDK tool-result part requires a result"))?;
                 let result =
                     tool_result(result, optional_bool(event, kind, "isError")? == Some(true))?;
+                let provider_executed =
+                    optional_bool(event, kind, "providerExecuted")?.or(Some(true));
+                let output = get(event, "output")
+                    .filter(|value| !matches!(value, JsonValue::Null))
+                    .map(parsed_tool_output)
+                    .transpose()?;
                 self.tools.remove(&id);
                 Event::ToolResult(ToolResult {
                     id,
                     name,
                     result,
                     cache: None,
-                    provider_executed: Some(true),
+                    provider_executed,
                     provider_metadata: metadata,
-                    output: None,
+                    output,
                 })
+            }
+            "tool-error" => {
+                let id = required("toolCallId")?;
+                let name = required("toolName")?;
+                let error = get(event, "error")
+                    .filter(|error| !matches!(error, JsonValue::Null))
+                    .cloned();
+                let message = get(event, "message")
+                    .and_then(json::string)
+                    .cloned()
+                    .or_else(|| {
+                        error.as_ref().map(|value| match value {
+                            JsonValue::String(text) => text.clone(),
+                            JsonValue::Object(_) => get(value, "message")
+                                .and_then(json::string)
+                                .cloned()
+                                .unwrap_or_else(|| stringify_json(value).into()),
+                            _ => stringify_json(value).into(),
+                        })
+                    })
+                    .unwrap_or_else(|| "Tool execution failed".into());
+                self.tools.remove(&id);
+                Event::ToolError {
+                    id,
+                    name,
+                    message,
+                    error,
+                }
             }
             "finish" => {
                 let usage = get(event, "usage")
@@ -826,6 +860,22 @@ fn tool_result(result: &JsonValue, error: bool) -> Result<ToolResultValue, Error
         ToolResultValue::Error(result.clone())
     } else {
         ToolResultValue::Json(result.clone())
+    })
+}
+
+fn parsed_tool_output(value: &JsonValue) -> Result<ToolOutput, Error> {
+    let structured = get(value, "structured")
+        .filter(|structured| matches!(structured, JsonValue::Object(_)))
+        .cloned()
+        .ok_or_else(|| Error::output("AI SDK tool-result output requires a structured object"))?;
+    let content = match get(value, "content") {
+        None | Some(JsonValue::Null) => Vec::new(),
+        Some(content) => Vec::<ToolContent>::decode(content)
+            .map_err(|_| Error::output("AI SDK tool-result output content is invalid"))?,
+    };
+    Ok(ToolOutput {
+        structured,
+        content,
     })
 }
 

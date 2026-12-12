@@ -21,7 +21,8 @@ use ycoding_store::{
     model_incident,
     session::{
         CLEANUP_BATCH, CLEANUP_ROWS, CleanupCursor, Projection, cleanup_batch, cleanup_sessions,
-        delete_expired_facts, has_cleanup_rows, has_expired_facts,
+        delete_expired_external_invocations, delete_expired_facts, has_cleanup_rows,
+        has_expired_external_invocations, has_expired_facts,
     },
 };
 
@@ -138,6 +139,26 @@ impl Cleanups {
         }
         Ok(deleted)
     }
+    pub async fn external_invocations(&self) -> Result<usize, Error> {
+        let cutoff = self.cutoff((self.settings)().records_days);
+        let mut deleted = 0;
+        if has_expired_external_invocations(&self.client.snapshot()?, cutoff)?
+            && self.backup_ready().await?
+        {
+            loop {
+                let removed = self
+                    .client
+                    .submit(move |tx| delete_expired_external_invocations(tx, cutoff))?
+                    .await?;
+                deleted += removed;
+                if removed < CLEANUP_ROWS {
+                    break;
+                }
+                crate::exec::yield_now().await;
+            }
+        }
+        Ok(deleted)
+    }
     async fn purge_pending(&self) -> Result<(), Error> {
         let client = self.client.clone();
         crate::exec::spawn_blocking(move || {
@@ -193,7 +214,6 @@ impl Cleanups {
     }
     async fn projections(&self, projection: Projection) -> Result<usize, Error> {
         let cutoff = self.cutoff((self.settings)().records_days);
-        let snapshot = Arc::new(self.client.snapshot()?);
         let initial: Vec<_> = (self.active)()
             .into_iter()
             .map(|id| id.as_lossless().clone())
@@ -202,11 +222,20 @@ impl Cleanups {
         let mut after = None;
         let mut deleted = 0;
         loop {
-            let sessions = cleanup_sessions(&snapshot, cutoff, after.as_ref())?;
-            for session in &sessions {
-                if !has_cleanup_rows(&snapshot, session, projection)? {
-                    continue;
+            let (len, last, candidates) = {
+                let snapshot = self.client.snapshot()?;
+                let sessions = cleanup_sessions(&snapshot, cutoff, after.as_ref())?;
+                let len = sessions.len();
+                let last = sessions.last().cloned();
+                let mut candidates = Vec::new();
+                for session in sessions {
+                    if has_cleanup_rows(&snapshot, &session, projection)? {
+                        candidates.push(session);
+                    }
                 }
+                (len, last, candidates)
+            };
+            for session in &candidates {
                 if !backup {
                     if !self.backup_ready().await? {
                         return Ok(deleted);
@@ -215,7 +244,7 @@ impl Cleanups {
                 }
                 let mut cursor = CleanupCursor::default();
                 loop {
-                    let snapshot = snapshot.clone();
+                    let snapshot = self.client.snapshot()?;
                     let initial = initial.clone();
                     let active = self.active.clone();
                     let target = session.clone();
@@ -233,6 +262,7 @@ impl Cleanups {
                                 projection,
                                 &mut cursor,
                             )?;
+                            drop(snapshot);
                             Ok((batch, cursor))
                         })?
                         .await?;
@@ -249,10 +279,10 @@ impl Cleanups {
                 }
                 crate::exec::yield_now().await;
             }
-            if sessions.len() < CLEANUP_BATCH {
+            if len < CLEANUP_BATCH {
                 return Ok(deleted);
             }
-            after = sessions.last().cloned();
+            after = last;
         }
     }
     pub async fn sweep(&self) -> Sweep {
@@ -263,6 +293,7 @@ impl Cleanups {
             (Kind::Usage, self.usage().await),
             (Kind::UsageFacts, self.usage_facts().await),
             (Kind::Incidents, self.incidents().await),
+            (Kind::ExternalInvocations, self.external_invocations().await),
             (Kind::ToolOutputs, self.tool_outputs().await.map(|()| 0)),
         ] {
             match result {
@@ -272,6 +303,7 @@ impl Cleanups {
                     Kind::Usage => sweep.requests = count,
                     Kind::UsageFacts => sweep.facts = count,
                     Kind::Incidents => sweep.incidents = count,
+                    Kind::ExternalInvocations => sweep.external_invocations = count,
                     Kind::ToolOutputs => {}
                 },
                 Err(error) => {
@@ -289,6 +321,7 @@ impl Cleanups {
             Kind::Usage => self.usage().await,
             Kind::UsageFacts => self.usage_facts().await,
             Kind::Incidents => self.incidents().await,
+            Kind::ExternalInvocations => self.external_invocations().await,
             Kind::ToolOutputs => self.tool_outputs().await.map(|()| 0),
         }
     }
@@ -301,6 +334,7 @@ pub enum Kind {
     Usage,
     UsageFacts,
     Incidents,
+    ExternalInvocations,
     ToolOutputs,
 }
 #[derive(Debug, Default)]
@@ -310,6 +344,7 @@ pub struct Sweep {
     pub requests: usize,
     pub facts: usize,
     pub incidents: usize,
+    pub external_invocations: usize,
     pub failures: Vec<(Kind, Error)>,
 }
 
@@ -345,6 +380,7 @@ impl Maintenance {
                 Kind::Usage,
                 Kind::UsageFacts,
                 Kind::Incidents,
+                Kind::ExternalInvocations,
                 Kind::ToolOutputs,
             ] {
                 let cleanups = cleanups.clone();

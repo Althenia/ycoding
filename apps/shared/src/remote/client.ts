@@ -27,6 +27,7 @@ export function createRemoteConnection(options: RemoteConnectionOptions) {
     now: options.now,
     budgets: options.budgets,
     reservation: options.reservation,
+    transferAbort: true,
   })
 }
 

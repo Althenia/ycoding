@@ -122,6 +122,16 @@ fn main() -> ExitCode {
             println!("{paths}");
             ExitCode::from(EXIT_OK)
         }
+        Parsed::Compact(storage) => match ycoding_runtime::launch::compact_storage(&storage) {
+            Ok(summary) => {
+                println!("{summary}");
+                ExitCode::from(EXIT_OK)
+            }
+            Err(error) => {
+                eprintln!("{error}");
+                ExitCode::from(EXIT_FAILURE)
+            }
+        },
     }
 }
 

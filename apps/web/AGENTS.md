@@ -21,6 +21,10 @@ YCODING_WEB_CHROME="$browser" bun test --cwd apps/web verify/public-fidelity.int
 
 Use native wheel, touch, keyboard, or jump controls to leave latest-follow before positioning a conversation reader. Do not use `scrollIntoView()` alone for this transition. Await the reader's visible navigation state before measuring hover, focus, or hit targets.
 
+## Transcript selection, copy, overlay and links
+
+`verify/transcript-interactions.integration.test.ts` drives native mouse drag, wheel, copy command, Escape and clicks against the remote fixture. Run it after changing `src/remote/ui/{virtual-rows,transcript-nav,transcript-copy,markdown,transcript-links,conversation}` or `verify/cdp.ts` (`bun test --cwd apps/web verify/transcript-interactions.integration.test.ts` with `YCODING_WEB_CHROME` set).
+
 ## Managed image reuse
 
 Bound resolved managed-image reuse to 32 sources and 8 MiB of data-URL text, evicting least-recently used sources without invalidating mounted previews or lightboxes. Coalesce pending reads independently of that resolved budget; never abort a pending read for cache eviction. Preserve MIME validation, explicit retry, and selection/connection teardown. Evicted sources may be fetched again.

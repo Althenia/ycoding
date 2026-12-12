@@ -34,6 +34,8 @@ cases = [
     ("present-empty-list", "StringList", "", 0),
     ("hello", "Frame", f'revision: 5 hello {{ revision: 5 contract_digest: "{digest_text}" role: LOCAL_CLIENT {windows} }}', 1),
     ("ready", "Frame", f'{header.replace("delivery_ordinal: 1", "")} ready {{ revision: 5 contract_digest: "{digest_text}" role: SERVER {windows} source_epoch: "source" connection_epoch: "epoch" }}', 5),
+    ("hello-transfer-abort", "Frame", f'revision: 5 hello {{ revision: 5 contract_digest: "{digest_text}" role: REMOTE_CLIENT {windows} capabilities {{ transfer_abort: true }} }}', 2),
+    ("ready-transfer-abort", "Frame", f'{header.replace("delivery_ordinal: 1", "")} ready {{ revision: 5 contract_digest: "{digest_text}" role: RELAY {windows} source_epoch: "source" connection_epoch: "epoch" capabilities {{ transfer_abort: true }} }}', 3),
     ("request", "Frame", f'{header} ledger: NORMAL request {{ request_id: "r" operation_id: 1 scope {{ machine {{}} }} payload: "" }}', 1),
     ("result", "Frame", f'{header} ledger: NORMAL result {{ request_id: "r" operation_id: 1 settlement: COMPLETED success {{ type_name: "ycoding.v5.Empty" payload: "" }} }}', 5),
     ("error", "Frame", f'{header} ledger: NORMAL result {{ request_id: "r" operation_id: 1 settlement: DURABLY_ADMITTED error {{ type_name: "ycoding.v5.ProtocolFailure" payload: "\\010\\001" }} }}', 5),

@@ -63,7 +63,7 @@ YCoding's ACP client answers that request with `allow_once` for a call to a tool
 
 YCoding approves and records only the bridged Antigravity calls, so the native file, shell, URL, download and subagent actions of `agy` and its calls to MCP servers other than the bridged `ycoding` server bypass YCoding permissions and guardrails, open no YCoding review, and leave no YCoding tool record.[^arch-doc][^acp-contract]
 
-The YCoding transcript shows the text and reasoning that `agy` reports and not the native actions behind them, because YCoding ignores ACP updates other than message and thought chunks and usage.[^acp-contract]
+The YCoding transcript shows the text and reasoning that `agy` reports and records each native or non-bridged MCP tool call that `agy` reports through ACP `tool_call` and `tool_call_update` as a provider-executed tool part with its input, ACP title, kind and locations, and its reported result or failure, without inferring an outcome the provider never reported.[^acp-contract]
 
 YCoding refuses the Antigravity ACP route for a standalone Session, asks the `sandbox_escalation` permission once per turn for the resolved `agy` executable while the Session family's execution mode is `sandboxed`, and never applies a paid API-key model fallback to a subscription primary selection (Antigravity, Claude Code OAuth/ACP, or OpenAI Codex OAuth).[^arch-doc]
 

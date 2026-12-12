@@ -327,14 +327,12 @@ describe("Projects reads and changes", () => {
     "coordination.list": { status: "ok", value: { data: [summary] } },
     "coordination.get": { status: "ok", value: { data: detail } },
     "coordination.settings": { status: "ok", value: { data: central } },
-    "session.list": { status: "ok", value: { data: [{ id: "ses_x", title: "Triage", location: { directory: "/work/web" }, time: { updated: 1, active: 2 } }] } },
+    "session.list": { status: "ok", value: { data: { data: [{ id: "ses_x", title: "Triage", location: { directory: "/work/web" }, time: { updated: 1, active: 2 } }], cursor: {} } } },
   } as Record<string, RemoteRequestOutcome>)[operation] ?? { status: "ok", value: { data: {} } }
 
   test("the overview reads each project's detail and the central policy once, with no lifecycle, capacity or receipt reads", async () => {
     const { calls, client, queries } = incidents(answers())
     const overview = await client.fetchQuery(queries.coordination(scope, true))
-    expect(overview.status).toBe("ready")
-    if (overview.status !== "ready") return
     expect(overview.groups.map((group) => [group.summary.id, group.detail.master.sessionID, group.detail.members.length])).toEqual([["cgrp_1", "ses_lead", 1]])
     expect(overview.central).toEqual(central)
     expect(calls.map((call) => call.operation).sort()).toEqual(["coordination.get", "coordination.list", "coordination.settings"])
@@ -351,9 +349,9 @@ describe("Projects reads and changes", () => {
     const older = incidents(answers({ "coordination.list": unknown }))
     await expect(older.client.fetchQuery(older.queries.coordination(scope, true))).rejects.toThrow("Projects: unknown")
     const noSettings = incidents(answers({ "coordination.settings": unknown }))
-    expect(await noSettings.client.fetchQuery(noSettings.queries.coordination(scope, true))).toMatchObject({ status: "ready", central: undefined })
+    expect(await noSettings.client.fetchQuery(noSettings.queries.coordination(scope, true))).toMatchObject({ central: undefined })
     const garbled = incidents(answers({ "coordination.settings": { status: "ok", value: { data: { enabled: "maybe" } } } }))
-    expect(await garbled.client.fetchQuery(garbled.queries.coordination(scope, true))).toMatchObject({ status: "ready", central: undefined })
+    expect(await garbled.client.fetchQuery(garbled.queries.coordination(scope, true))).toMatchObject({ central: undefined })
   })
 
   test("an unreadable project answer fails the read instead of showing a partial project", async () => {
@@ -363,7 +361,7 @@ describe("Projects reads and changes", () => {
 
   test("an empty list is ready with no projects and reads no detail", async () => {
     const { calls, client, queries } = incidents(answers({ "coordination.list": { status: "ok", value: { data: [] } } }))
-    expect(await client.fetchQuery(queries.coordination(scope, true))).toMatchObject({ status: "ready", groups: [] })
+    expect(await client.fetchQuery(queries.coordination(scope, true))).toMatchObject({ groups: [] })
     expect(calls.some((call) => call.operation === "coordination.get")).toBe(false)
   })
 

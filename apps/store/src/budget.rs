@@ -412,7 +412,7 @@ impl Backend {
     pub(crate) fn new(budget: Budget, path: &Path, file: File) -> io::Result<Self> {
         let path = budget.check_file(path, &file)?;
         let len = file.metadata()?.len();
-        let inner = FileBackend::new(file.try_clone()?).map_err(io::Error::other)?;
+        let inner = FileBackend::new(file.try_clone()?);
         Ok(Self {
             inner,
             file,
@@ -427,14 +427,14 @@ impl Backend {
         &self,
         end: u64,
         exact: bool,
-        operation: impl FnOnce() -> io::Result<()>,
-    ) -> io::Result<()> {
+        operation: impl FnOnce() -> Result<(), BackendError>,
+    ) -> Result<(), BackendError> {
         let _lock = self.budget.lock()?;
         let current = match check_identity(&self.path, &self.file) {
             Ok(metadata) => metadata.len(),
             Err(error) => {
                 self.cached_len.store(0, Ordering::Release);
-                return Err(error);
+                return Err(error.into());
             }
         };
         if end > current {
@@ -451,43 +451,44 @@ impl Backend {
 }
 
 impl StorageBackend for Backend {
-    fn len(&self) -> io::Result<u64> {
+    fn len(&self) -> Result<u64, BackendError> {
         let len = self.inner.len()?;
         if self.existing_only && len == 0 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "existing redb database is empty",
-            ));
+            )
+            .into());
         }
         Ok(len)
     }
 
-    fn read(&self, offset: u64, out: &mut [u8]) -> io::Result<()> {
+    fn read(&self, offset: u64, out: &mut [u8]) -> Result<(), BackendError> {
         self.inner.read(offset, out)
     }
 
-    fn set_len(&self, len: u64) -> io::Result<()> {
+    fn set_len(&self, len: u64) -> Result<(), BackendError> {
         self.change(len, true, || self.inner.set_len(len))
     }
 
-    fn sync_data(&self) -> io::Result<()> {
+    fn sync_data(&self) -> Result<(), BackendError> {
         self.inner.sync_data()
     }
 
-    fn write(&self, offset: u64, data: &[u8]) -> io::Result<()> {
+    fn write(&self, offset: u64, data: &[u8]) -> Result<(), BackendError> {
         if data.is_empty() {
             return self.inner.write(offset, data);
         }
         let end = offset
             .checked_add(data.len() as u64)
-            .ok_or(io::ErrorKind::InvalidInput)?;
+            .ok_or(io::Error::from(io::ErrorKind::InvalidInput))?;
         if end <= self.cached_len.load(Ordering::Acquire) {
             return self.inner.write(offset, data);
         }
         self.change(end, false, || self.inner.write(offset, data))
     }
 
-    fn close(&self) -> io::Result<()> {
+    fn close(&self) -> Result<(), BackendError> {
         self.inner.close()
     }
 

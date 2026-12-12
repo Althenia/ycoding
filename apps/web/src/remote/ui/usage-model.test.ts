@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test"
-import { compactUsageTotal, reportNeedsNewerConnector, unsupportedReportMessage, dailySpend, donutGeometry, matchingQuotaForecast, modelIdentity, money, providerDistribution, providerHeading, quotaGroupHeading, quotaWindow, relativeFreshness, reportKey, reportCostText, reportIdentity, reportLabel, spendCostText, spendMetrics, tooltipPosition, usageBounds, settleUsageSection, usageReportInputs, visibleProviders, type UsageProvider } from "./usage-model"
+import { breakdownRowNote, compactUsageTotal, reportNeedsNewerConnector, unsupportedReportMessage, dailySpend, donutGeometry, matchingQuotaForecast, modelIdentity, money, providerDistribution, providerFilterOptions, providerHeading, quotaGroupHeading, quotaWindow, relativeFreshness, reportKey, reportCostText, reportIdentity, reportLabel, spendCostText, spendMetrics, tooltipPosition, usageBounds, settleUsageSection, usageReportInputs, usageScopeLabel, visibleProviders, type UsageProvider } from "./usage-model"
 
 const tokens = { input: 900, output: 100, reasoning: 20, cache: { read: 300, write: 40 } }
 const row = (label: string, cost?: number, costProvenance?: "recorded" | "current_catalog") => ({
@@ -74,7 +74,7 @@ test("daily spend uses UTC days, all token buckets, zeroes unknown cost, and lab
   expect(reportKey({ group: "model", limit: 25, sort: "cost", order: "desc" })).toBe(reportKey({ order: "desc", sort: "cost", limit: 25, group: "model" }))
 })
 
-test("quota cards include snapshots with windows, an error message, or any unauthorized status, and hide unsupported ones", () => {
+test("quota cards include snapshots with windows or a stale or error observation, and hide unsupported and unauthorized no-quota ones", () => {
   const snapshot = (providerID: string, status: UsageProvider["status"], windows: UsageProvider["windows"], message?: string): UsageProvider => ({
     providerID, label: providerID, status, windows, message, source: "provider_api", stability: "stable", updatedAt: 1,
   })
@@ -84,8 +84,20 @@ test("quota cards include snapshots with windows, an error message, or any unaut
     snapshot("unsupported", "unsupported", window), snapshot("unauthorized", "unauthorized", window),
     snapshot("unauthorized-message", "unauthorized", [], "Reconnect this provider"), snapshot("unauthorized-empty", "unauthorized", []),
     snapshot("available-empty", "available", []), snapshot("stale-empty", "stale", []), snapshot("error-empty", "error", []),
-  ]).map((item) => item.providerID)).toEqual(["connected", "stale", "failed", "unauthorized", "unauthorized-message", "unauthorized-empty", "available-empty", "stale-empty", "error-empty"])
+  ]).map((item) => item.providerID)).toEqual(["connected", "stale", "failed", "unauthorized", "stale-empty", "error-empty"])
   expect(visibleProviders([snapshot("unsupported", "unsupported", [])])).toEqual([])
+})
+
+test("provider filter options list each provider once, named by its first shown quota card", () => {
+  const snapshot = (providerID: string, label: string, overrides: Partial<UsageProvider> = {}): UsageProvider => ({
+    providerID, label, status: "available", source: "provider_api", stability: "stable", updatedAt: 1, windows: [{ id: "week", label: "Week", unit: "percent", used: 25 }], ...overrides,
+  })
+  expect(providerFilterOptions([
+    snapshot("openai", "Local spend", { source: "local_session" }), snapshot("openai", "Codex", { profile: "Personal" }), snapshot("openai", "Codex app-server", { status: "stale" }),
+    snapshot("openai", "Unauthorized OpenAI", { status: "unauthorized", windows: [] }), snapshot("openrouter", "OpenRouter · Pay as you go"),
+    snapshot("other", "Other provider", { status: "unsupported", windows: [] }),
+  ])).toEqual([{ id: "openai", label: "Codex" }, { id: "openrouter", label: "OpenRouter" }, { id: "other", label: "Other provider" }])
+  expect(providerFilterOptions([])).toEqual([])
 })
 
 test("typed unsupported snapshots stay hidden even when response-observed, while reported windows remain visible", () => {
@@ -169,6 +181,7 @@ test("quota headers separate a reported plan and show truthful relative freshnes
   expect(providerHeading({ label: "OpenRouter · Pay as you go" })).toEqual({ name: "OpenRouter", plan: "Pay as you go" })
   expect(providerHeading({ label: "Codex", profile: "Pro" })).toEqual({ name: "Codex", plan: "Pro" })
   expect(providerHeading({ label: "Claude" })).toEqual({ name: "Claude", plan: undefined })
+  expect(providerHeading({ providerID: "antigravity", label: "Google · Pro" })).toEqual({ name: "Antigravity", plan: "Pro" })
   const now = Date.UTC(2026, 8, 27, 12)
   expect(relativeFreshness(now - 35_000, now)).toBe("just now")
   expect(relativeFreshness(now - 2 * 60_000, now)).toBe("2m ago")
@@ -180,7 +193,10 @@ test("model breakdown uses the encoded provider and model rather than guessing f
   expect(modelIdentity("open%2Frouter/deepseek%2Fv4/high", providers)).toEqual({ providerID: "open/router", provider: "OpenRouter", model: "deepseek/v4 · selected effort high" })
   expect(modelIdentity("openai/gpt-6-sol", [])).toEqual({ providerID: "openai", provider: "openai", model: "gpt-6-sol" })
   expect(modelIdentity("openai/gpt-6-sol/high/work", [], { providerID: "openai", id: "gpt-6-sol", variant: "high", profile: "work" })?.model).toBe("gpt-6-sol · selected effort high · profile work")
-  expect(modelIdentity("openai/gpt-6-sol/work", [], { providerID: "openai", id: "gpt-6-sol", profile: "work" })?.model).toBe("gpt-6-sol · profile work")
+  expect(modelIdentity("openai/gpt-6-sol//work", [], { providerID: "openai", id: "gpt-6-sol", profile: "work" })?.model).toBe("gpt-6-sol · profile work")
+  expect(modelIdentity("openai/gpt//same", [])?.model).toBe("gpt · profile same")
+  expect(modelIdentity("openai/gpt/same", [])?.model).toBe("gpt · selected effort same")
+  expect(modelIdentity("openai/gpt/same/same", [])?.model).toBe("gpt · selected effort same · profile same")
   expect(modelIdentity("model_without_separator", providers)).toBeUndefined()
 })
 
@@ -289,4 +305,37 @@ test("the daily report follows the provider and model selection and no other bre
   expect(filtered.daily).not.toHaveProperty("selectedEffort")
   expect(reportKey(filtered.daily)).not.toBe(reportKey(usageReportInputs(now, undefined).daily))
   expect(filtered.monthly).not.toHaveProperty("providerID")
+})
+
+test("breakdown scope names own versus recursive aggregation and row notes say which groups recurse", () => {
+  expect(usageScopeLabel("backend")).toBe("Backend · every retained request")
+  expect(usageScopeLabel("session")).toBe("Session · its own requests")
+  expect(usageScopeLabel("family")).toBe("Family · root and descendants")
+  expect(usageScopeLabel("subtree")).toBe("Subtree · Session and descendants")
+  expect(usageScopeLabel(undefined)).toBeUndefined()
+  expect(breakdownRowNote("session")).toContain("own requests")
+  expect(breakdownRowNote("prompt")).toContain("descendant work")
+  expect(breakdownRowNote("task")).toBe("Inclusive task rows overlap; do not add them for a family total.")
+  expect(breakdownRowNote("model")).toBeUndefined()
+})
+
+test("quota presentation removes local spend without losing provider windows or diagnostics", () => {
+  const base: UsageProvider = { providerID: "openrouter", label: "OpenRouter", status: "available", source: "provider_api", stability: "stable", updatedAt: 1, windows: [
+    { id: "daily", label: "Today", unit: "usd", used: 0 },
+    { id: "weekly", label: "This Week", unit: "usd", used: 8 },
+    { id: "monthly", label: "This Month", unit: "usd", used: 20 },
+    { id: "credits", label: "Credits", unit: "usd", used: 0, limit: 50 },
+    { id: "balance", label: "Balance", unit: "usd", remaining: 0 },
+    { id: "daily", label: "Daily limit", unit: "usd", used: 1, limit: 5 },
+  ] }
+  expect(visibleProviders([base])[0]?.windows.map((window) => window.label)).toEqual(["Today", "This Week", "This Month", "Credits", "Balance", "Daily limit"])
+  expect(visibleProviders([{ ...base, source: "local_session" }])).toEqual([])
+  expect(visibleProviders([{ ...base, windows: base.windows.slice(0, 3) }])[0]?.windows).toEqual(base.windows.slice(0, 3))
+  expect(visibleProviders([{ ...base, status: "stale", windows: [], message: "Refresh failed" }])).toHaveLength(1)
+  expect(visibleProviders([{ ...base, status: "error", windows: [], message: "Provider usage refresh failed" }])).toHaveLength(1)
+  for (const providerID of ["openai", "anthropic"]) {
+    const unauthorized: UsageProvider = { ...base, providerID, source: "provider_internal_api", status: "unauthorized", windows: [], message: "Provider usage credentials are unauthorized" }
+    expect(visibleProviders([unauthorized])).toEqual([])
+    expect(visibleProviders([{ ...unauthorized, windows: [{ id: "week", label: "Week", unit: "percent", used: 25 }] }])).toHaveLength(1)
+  }
 })

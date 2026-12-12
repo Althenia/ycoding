@@ -1076,6 +1076,51 @@ impl Locations {
         Ok((info, services))
     }
 
+    pub(crate) fn cached_session_services(
+        &self,
+        info: &session::Info,
+    ) -> Result<Option<Arc<LocationServices>>, Failure> {
+        if self.0.closed.load(std::sync::atomic::Ordering::Acquire) {
+            return Err(Failure::Unavailable("Location map is closed".into()));
+        }
+        if info.scope == ycoding_core::ycoding_schema::session_scope::Scope::Standalone {
+            return self.cached_standalone(&info.id);
+        }
+        let directory = canonical(info.location.directory.as_lossless())?;
+        let workspace = info
+            .location
+            .workspace_id
+            .as_ref()
+            .map(|id| id.as_lossless().clone());
+        Ok(self.cached_lease(&(directory, workspace)))
+    }
+
+    pub(crate) async fn session_services_async(
+        &self,
+        info: &session::Info,
+    ) -> Result<Arc<LocationServices>, Failure> {
+        if info.scope == ycoding_core::ycoding_schema::session_scope::Scope::Standalone {
+            if let Some(services) = self.cached_standalone(&info.id)? {
+                return Ok(services);
+            }
+            let locations = self.clone();
+            let target = info.clone();
+            return ycoding_core::exec::spawn_blocking(move || {
+                locations.standalone_session(&target)
+            })
+            .await
+            .map_err(|_| Failure::Unavailable("Standalone Session worker failed".into()))?;
+        }
+        self.location_async(
+            info.location.directory.as_lossless(),
+            info.location
+                .workspace_id
+                .as_ref()
+                .map(|id| id.as_lossless()),
+        )
+        .await
+    }
+
     fn cached_standalone(
         &self,
         id: &session::Id,

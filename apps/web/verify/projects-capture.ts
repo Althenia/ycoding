@@ -49,7 +49,7 @@ try {
       await click(page, "Open project Release train")
       await wait(page, "document.querySelector('.project-context')?.textContent.includes('Master of Release train')")
       await capture(page, "chat", width, theme, ".workspace")
-      if (width === 390) { await click(page, "Sessions 5"); await capture(page, "sessions-sheet", width, theme, "dialog") }
+      if (width === 390) { await click(page, "Project details"); await capture(page, "sessions-sheet", width, theme, "dialog") }
       await page.evaluate(`document.querySelector('${width === 390 ? "dialog" : ".project-desktop"} [aria-label="Project settings"]').click()`)
       await capture(page, "settings", width, theme, width === 390 ? "dialog" : ".project-desktop")
       await page.evaluate(`document.querySelector('${width === 390 ? "dialog" : ".project-desktop"} [aria-label="Project settings"]').click()`)
@@ -57,7 +57,7 @@ try {
       await capture(page, "new-session", width, theme, "dialog")
       await page.pressKey("Escape", "Escape", 27)
       await wait(page, "!document.querySelector('dialog[open]')")
-      if (width === 390) await click(page, "Sessions 5")
+      if (width === 390) await click(page, "Project details")
       await click(page, "Delete session Audit dashboards")
       await capture(page, "delete-session", width, theme, "dialog")
       await page.pressKey("Escape", "Escape", 27)

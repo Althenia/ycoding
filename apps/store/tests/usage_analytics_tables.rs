@@ -1,3 +1,5 @@
+mod common;
+
 use std::{
     ops::Bound,
     path::PathBuf,
@@ -93,13 +95,13 @@ fn optional_outcomes_roundtrip_and_legacy_rows_stay_unreported() {
         );
         row.outcome = outcome.map(Into::into);
         let bytes = resources::UsageAnalyticsRequestTable::encode(&row).unwrap();
-        assert_eq!(bytes[0], 2);
+        assert_eq!(bytes[0] & !0x80, 2);
         assert_eq!(
             resources::UsageAnalyticsRequestTable::decode(&bytes).unwrap(),
             row
         );
         if outcome.is_none() {
-            let mut legacy = bytes.clone();
+            let mut legacy = common::unwrap_framed(&bytes);
             legacy[0] = 1;
             assert_eq!(legacy.pop(), Some(0));
             let decoded = resources::UsageAnalyticsRequestTable::decode(&legacy).unwrap();

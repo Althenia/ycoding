@@ -4,6 +4,7 @@ import {
   FrameSchema,
   HelloSchema,
   ReadySchema,
+  PeerCapabilitiesSchema,
   ReceiveWindowsSchema,
   PeerRole,
   LedgerClass,
@@ -78,6 +79,8 @@ export type Options = {
   budgets?: Partial<ConfigurableBudgets>
   reservation?: ReservationBudget
   tracks?: boolean
+  /** A remote client offers, and a relay acknowledges, early terminal settlement of a started relay transfer. */
+  transferAbort?: boolean
 }
 
 export type Decision =
@@ -183,6 +186,7 @@ export type ConnectionSnapshot = {
   now: number
   started: boolean
   tracks?: boolean
+  transferAbort?: true
   ledgers: LedgerState[]
   trackLedgers?: TrackLedgerState[]
   trackRotations?: (string | undefined)[]
@@ -228,6 +232,7 @@ export class Connection {
   private incoming = new Set<Incoming>()
   private notifications: Decision[] = []
   private tracksEnabled: boolean
+  private transferAbortNegotiated = false
   private ledgers: Map<LedgerClass, Ledger>
   private trackLedgers = new Map<string, TrackState>()
   private trackRotations: (string | undefined)[] = [undefined, undefined, undefined, undefined]
@@ -316,6 +321,42 @@ export class Connection {
 
   get tracks() {
     return this.tracksEnabled
+  }
+
+  /** True once this relay-to-browser leg negotiated early terminal settlement of a started transfer. */
+  get transferAbort() {
+    return this.transferAbortNegotiated
+  }
+
+  /** The bytes already queued for an open outgoing transfer, or undefined when none is open. */
+  outgoingTransferBytes(transferID: string) {
+    const transfer = this.outgoingTransfers.get(transferID)
+    return transfer && !transfer.complete ? transfer.offset : undefined
+  }
+
+  private get offersTransferAbort() {
+    return (
+      Boolean(this.options.transferAbort) &&
+      this.options.role === PeerRole.REMOTE_CLIENT &&
+      this.options.peer === PeerRole.RELAY
+    )
+  }
+
+  private get acknowledgesTransferAbort() {
+    return (
+      Boolean(this.options.transferAbort) &&
+      this.options.role === PeerRole.RELAY &&
+      this.options.peer === PeerRole.REMOTE_CLIENT
+    )
+  }
+
+  private abortTerminal(error: TypedPayload) {
+    if (!this.transferAbortNegotiated || error.typeName !== Connector_ErrorSchema.typeName) return false
+    try {
+      return transferAbortCodes.has(decodeCompatible(Connector_ErrorSchema, error.payload).code)
+    } catch {
+      return false
+    }
   }
 
   setTracks(enabled: boolean) {
@@ -827,6 +868,9 @@ export class Connection {
           contractDigest: digest(),
           role: this.options.role,
           receiveWindows: this.windows(),
+          ...(this.offersTransferAbort
+            ? { capabilities: create(PeerCapabilitiesSchema, { transferAbort: true }) }
+            : {}),
         }),
       },
     })
@@ -906,6 +950,8 @@ export class Connection {
       if (this.phase !== "hello" || has(frame, "connectionEpoch")) return this.close(FailureCategory.EPOCH)
       this.epoch = this.options.epoch!
       this.sourceEpoch = this.options.sourceEpoch!
+      this.transferAbortNegotiated =
+        this.acknowledgesTransferAbort && frame.body.value.capabilities?.transferAbort === true
       const ready = create(FrameSchema, {
         revision: 5,
         connectionEpoch: this.epoch,
@@ -918,6 +964,9 @@ export class Connection {
             receiveWindows: this.windows(),
             connectionEpoch: this.epoch,
             sourceEpoch: this.sourceEpoch,
+            ...(this.transferAbortNegotiated
+              ? { capabilities: create(PeerCapabilitiesSchema, { transferAbort: true }) }
+              : {}),
           }),
         },
       })
@@ -944,6 +993,9 @@ export class Connection {
       !frame.body.value.sourceEpoch
     )
       return this.close(FailureCategory.EPOCH)
+    const acknowledged = frame.body.value.capabilities?.transferAbort === true
+    if (acknowledged && !this.offersTransferAbort) return this.close(FailureCategory.MALFORMED)
+    this.transferAbortNegotiated = acknowledged
     this.epoch = frame.body.value.connectionEpoch
     this.sourceEpoch = frame.body.value.sourceEpoch
     this.phase = "established"
@@ -1587,6 +1639,7 @@ export class Connection {
       now: this.now,
       started: this.started,
       ...(this.tracksEnabled ? { tracks: true } : {}),
+      ...(this.transferAbortNegotiated ? { transferAbort: true as const } : {}),
       ledgers: [...this.ledgers.values()].map((ledger) => ({
         kind: ledger.kind,
         window: ledger.window,
@@ -1642,6 +1695,7 @@ export class Connection {
     this.sourceEpoch = snapshot.sourceEpoch
     this.started = snapshot.started
     this.tracksEnabled = Boolean(this.options.tracks ?? snapshot.tracks)
+    this.transferAbortNegotiated = snapshot.transferAbort === true
     this.readyHanded = true
     this.helloHanded = true
     for (const state of snapshot.ledgers) {
@@ -2423,11 +2477,18 @@ export class Connection {
       transfer.offset += BigInt(piece.data.length)
       return undefined
     }
+    const outcome = frame.body.value.outcome
     if (
       frame.body.value.byteCount !== transfer.offset ||
       (this.httpSending.has(frame.body.value.transferId) && !this.httpBulkConsumed(frame.body.value.transferId)) ||
-      (frame.body.value.outcome.case === "success" &&
-        (transfer.index !== transfer.start.chunkCount || transfer.offset !== transfer.start.byteCount))
+      (outcome.case === "success" &&
+        (transfer.index !== transfer.start.chunkCount || transfer.offset !== transfer.start.byteCount)) ||
+      (outcome.case === "error" &&
+        outcome.value.typeName === Connector_ErrorSchema.typeName &&
+        !this.options.operations
+          .find((operation) => operation.operationId === transfer.start.operationId)
+          ?.errorTypes.includes(outcome.value.typeName) &&
+        !(this.options.role === PeerRole.RELAY && this.abortTerminal(outcome.value)))
     )
       return FailureCategory.MALFORMED
     transfer.complete = true
@@ -2515,7 +2576,10 @@ export class Connection {
       return this.close(FailureCategory.MALFORMED)
     if (
       end.outcome.case === "error" &&
-      (!pending.operation.errorTypes.includes(end.outcome.value.typeName) ||
+      (!(
+        pending.operation.errorTypes.includes(end.outcome.value.typeName) ||
+        (this.options.role === PeerRole.REMOTE_CLIENT && this.abortTerminal(end.outcome.value))
+      ) ||
         !validPayload(end.outcome.value.typeName, end.outcome.value.payload, this.remote))
     )
       return this.close(FailureCategory.MALFORMED)
@@ -3107,6 +3171,11 @@ function logDigestMismatch(digest: Uint8Array) {
   if (peerDigest !== CONTRACT_DIGEST)
     console.warn("Contract digest differs", { localDigest: CONTRACT_DIGEST, peerDigest })
 }
+
+const transferAbortCodes: ReadonlySet<Connector_Error_code> = new Set([
+  Connector_Error_code.CONNECTOR_ERROR_CODE_AGENT_UNAVAILABLE,
+  Connector_Error_code.CONNECTOR_ERROR_CODE_OUTCOME_UNKNOWN,
+])
 
 export const remoteSettlementCodes: ReadonlySet<Connector_Error_code> = new Set([
   Connector_Error_code.CONNECTOR_ERROR_CODE_UNKNOWN_OPERATION,

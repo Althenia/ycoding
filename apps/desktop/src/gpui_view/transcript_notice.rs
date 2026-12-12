@@ -232,7 +232,7 @@ mod tests {
     };
     use serde_json::{Value, json};
 
-    struct Conversation(ui::State);
+    struct Conversation(ui::State, super::super::TranscriptUi);
     impl Render for Conversation {
         fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
             div()
@@ -246,7 +246,7 @@ mod tests {
                     false,
                     Rc::new(|_| {}),
                     Rc::new(|_, _, _, _| {}),
-                    None,
+                    &self.1,
                 ))
         }
     }
@@ -370,7 +370,7 @@ mod tests {
                 json!({"type":"session.recall.recorded","id":"recall_fixture","created":1,"data":{"key":"recall-fixture","methods":["exact","bm25"],"outcome":"injected","trigger":"prompt","items":items,"elapsedMs":7,"injectedTokens":8}}),
             ],
         );
-        let (view, cx) = cx.add_window_view(move |_, _| Conversation(state));
+        let (view, cx) = cx.add_window_view(move |_, _| Conversation(state, Default::default()));
         let viewport = size(px(300.), px(1000.));
         cx.simulate_resize(viewport);
         let header = cx.debug_bounds("recall-summary").unwrap();
@@ -443,7 +443,7 @@ mod tests {
             vec![message("msg_first", 10), message("msg_second", 40)],
             records,
         );
-        let (_, cx) = cx.add_window_view(move |_, _| Conversation(state));
+        let (_, cx) = cx.add_window_view(move |_, _| Conversation(state, Default::default()));
         let restart = cx
             .debug_bounds("lifecycle-summary-b")
             .expect("recovery row");

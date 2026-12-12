@@ -1,8 +1,9 @@
 use super::{
     Arc, BTreeMap, Bound, CONTEXT_OBSERVED, ContextStateTable, DAY, EVENT_BATCH, Error, Event,
     EventTable, IndexCursor, IndexOrder, IndexQuery, JsonValue, KeyPart, LATEST_TYPES,
-    LosslessString, MESSAGE_EVENT_TYPES, ManifestTable, MessageTable, Pruned, Service,
-    SessionTable, TableSpec, Write, compacting, field, key, session, session_message, tuple_key,
+    LosslessString, MESSAGE_EVENT_TYPES, ManifestTable, Message, MessageTable, Pruned, ReadStore,
+    Service, SessionTable, Snapshot, TableSpec, Write, compacting, field, key, session,
+    session_message, tuple_key,
 };
 use crate::session::message_updater;
 use ycoding_store::{
@@ -20,13 +21,15 @@ pub const TERMINALS: [&str; 3] = [
 ];
 const PROGRESS: &str = "session.tool.progress.1";
 
-fn latest(
-    tx: &mut Write<'_>,
+const IMAGE_SCAN_PAGE: usize = 64;
+
+fn latest<R: ReadStore + ?Sized>(
+    store: &mut R,
     session: &LosslessString,
     kind: &str,
 ) -> Result<Option<Event>, Error> {
     let prefix = tuple_key(&[KeyPart::String(session), KeyPart::String(&kind.into())]);
-    Ok(tx
+    Ok(store
         .index_range::<EventTable>(
             "event_aggregate_type_seq_idx",
             IndexQuery {
@@ -42,10 +45,13 @@ fn latest(
         .map(|r| r.record))
 }
 
-fn terminal(tx: &mut Write<'_>, session: &LosslessString) -> Result<Option<Event>, Error> {
+fn terminal<R: ReadStore + ?Sized>(
+    store: &mut R,
+    session: &LosslessString,
+) -> Result<Option<Event>, Error> {
     let mut newest: Option<Event> = None;
     for kind in TERMINALS {
-        if let Some(row) = latest(tx, session, kind)?
+        if let Some(row) = latest(store, session, kind)?
             && newest.as_ref().is_none_or(|old| row.seq > old.seq)
         {
             newest = Some(row);
@@ -54,8 +60,8 @@ fn terminal(tx: &mut Write<'_>, session: &LosslessString) -> Result<Option<Event
     Ok(newest)
 }
 
-fn boundary(
-    tx: &mut Write<'_>,
+fn boundary<R: ReadStore + ?Sized>(
+    store: &mut R,
     id: &session::Id,
     end: &Event,
     now: i64,
@@ -64,19 +70,19 @@ fn boundary(
     let session = id.as_lossless();
     if active.contains(id)
         || end.created > now.saturating_sub(SETTLE_GRACE_MS)
-        || latest(tx, session, "session.execution.started.1")?.is_none_or(|e| e.seq >= end.seq)
-        || tx
+        || latest(store, session, "session.execution.started.1")?.is_none_or(|e| e.seq >= end.seq)
+        || store
             .get::<SessionTable>(&key(session))?
             .is_none_or(|row| row.revert.is_some())
-        || compacting(tx, "pending", session)?
-        || compacting(tx, "running", session)?
+        || compacting(store, "pending", session)?
+        || compacting(store, "running", session)?
     {
         return Ok(None);
     }
-    let state = tx.get::<ContextStateTable>(&key(session))?;
+    let state = store.get::<ContextStateTable>(&key(session))?;
     if let Some(state) = state.filter(|s| s.status.as_str() == Some("active")) {
         if let Some(digest) = &state.manifest_digest
-            && tx
+            && store
                 .get::<ManifestTable>(&key(digest))?
                 .is_none_or(|blob| field(blob.content.value(), "remote").is_some())
         {
@@ -92,7 +98,6 @@ struct Batch {
     events: usize,
     images: usize,
     next: Option<IndexCursor>,
-    backup: bool,
     configure: Option<LosslessString>,
 }
 
@@ -101,6 +106,15 @@ enum Pass {
     Progress,
     Events,
     Images,
+}
+
+enum Probe {
+    Done,
+    Skip(IndexCursor),
+    Submit {
+        after: Option<IndexCursor>,
+        directory: Option<LosslessString>,
+    },
 }
 
 impl Service {
@@ -115,16 +129,18 @@ impl Service {
         F: Fn() -> Vec<session::Id> + Clone + Send + 'static,
         L: Fn(&LosslessString) -> Result<usize, Error> + Clone + Send + 'static,
     {
+        let client = self.client.clone();
         let owner = id.clone();
-        let Some(end) = self
-            .client
-            .submit(move |tx| terminal(tx, owner.as_lossless()))?
-            .await?
+        let Some(end) = crate::exec::spawn_blocking(move || {
+            let mut snapshot = client.snapshot()?;
+            terminal(&mut snapshot, owner.as_lossless())
+        })
+        .await
+        .map_err(|_| Error::WriterPanicked)??
         else {
             return Ok(Pruned::default());
         };
         let mut result = Pruned::default();
-        let mut ready = false;
         let mut configured = None;
         for pass in [Pass::Progress, Pass::Events, Pass::Images] {
             if pass == Pass::Events
@@ -196,12 +212,89 @@ impl Service {
                 };
             let mut after = None;
             loop {
+                let probe = {
+                    let client = self.client.clone();
+                    let owner = id.clone();
+                    let active = active.clone();
+                    let end = end.clone();
+                    let cursor = after.clone();
+                    let shells = shells.clone();
+                    crate::exec::spawn_blocking(move || {
+                        let mut snapshot = client.snapshot()?;
+                        if terminal(&mut snapshot, owner.as_lossless())?.is_none_or(|row| {
+                            row.id != end.id || row.seq != end.seq || row.created != end.created
+                        }) {
+                            return Ok::<_, Error>(Probe::Done);
+                        }
+                        if pass == Pass::Progress {
+                            return probe_event_batch(
+                                &mut snapshot,
+                                &end,
+                                pass,
+                                false,
+                                cursor.as_ref(),
+                                &shells,
+                            );
+                        }
+                        let Some(floor) = boundary(&mut snapshot, &owner, &end, now, &active())?
+                        else {
+                            return Ok(Probe::Done);
+                        };
+                        match pass {
+                            Pass::Images => {
+                                probe_image_batch(&mut snapshot, &end, floor, cursor.as_ref())
+                            }
+                            _ => probe_event_batch(
+                                &mut snapshot,
+                                &end,
+                                pass,
+                                end.created <= now.saturating_sub(DAY),
+                                cursor.as_ref(),
+                                &shells,
+                            ),
+                        }
+                    })
+                    .await
+                    .map_err(|_| Error::WriterPanicked)??
+                };
+                let submit_after = match probe {
+                    Probe::Done => break,
+                    Probe::Skip(next) => {
+                        after = Some(next);
+                        crate::exec::yield_now().await;
+                        continue;
+                    }
+                    Probe::Submit {
+                        after: submit_after,
+                        directory,
+                    } => {
+                        if let Some(directory) = directory
+                            && !configured
+                                .as_ref()
+                                .is_some_and(|(current, _)| *current == directory)
+                        {
+                            let limit = limit.clone();
+                            configured = Some(
+                                crate::exec::spawn_blocking(move || {
+                                    limit(&directory).map(|bytes| (directory, bytes))
+                                })
+                                .await
+                                .map_err(|_| Error::WriterPanicked)??,
+                            );
+                        }
+                        if !self.prepare_history_pruning(now).await? {
+                            return Ok(result);
+                        }
+                        submit_after
+                    }
+                };
                 let shells = shells.clone();
-                let (owner, active, end, cursor) =
-                    (id.clone(), active.clone(), end.clone(), after.clone());
-                if ready && !self.prepare_history_pruning(now).await? {
-                    return Ok(result);
-                }
+                let (owner, active, end, cursor) = (
+                    id.clone(),
+                    active.clone(),
+                    end.clone(),
+                    submit_after.clone(),
+                );
                 let configured_at: Option<(LosslessString, usize)> = configured.clone();
                 let batch = self
                     .client
@@ -212,15 +305,7 @@ impl Service {
                             return Ok(Batch::default());
                         }
                         if pass == Pass::Progress {
-                            return event_batch(
-                                tx,
-                                &end,
-                                pass,
-                                false,
-                                ready,
-                                cursor.as_ref(),
-                                &shells,
-                            );
+                            return event_batch(tx, &end, pass, false, cursor.as_ref(), &shells);
                         }
                         let Some(floor) = boundary(tx, &owner, &end, now, &active())? else {
                             return Ok(Batch::default());
@@ -230,7 +315,6 @@ impl Service {
                                 tx,
                                 &end,
                                 floor,
-                                ready,
                                 configured_at.as_ref(),
                                 cursor.as_ref(),
                             ),
@@ -239,7 +323,6 @@ impl Service {
                                 &end,
                                 pass,
                                 end.created <= now.saturating_sub(DAY),
-                                ready,
                                 cursor.as_ref(),
                                 &shells,
                             ),
@@ -255,10 +338,7 @@ impl Service {
                         .await
                         .map_err(|_| Error::WriterPanicked)??,
                     );
-                    continue;
-                }
-                if batch.backup {
-                    ready = true;
+                    after = submit_after;
                     continue;
                 }
                 result.events += batch.events;
@@ -268,11 +348,98 @@ impl Service {
                 crate::exec::yield_now().await;
             }
         }
-        if result != Pruned::default() {
-            self.reclaim_history().await?;
-        }
         Ok(result)
     }
+}
+
+fn probe_event_batch(
+    snapshot: &mut Snapshot,
+    end: &Event,
+    pass: Pass,
+    idle: bool,
+    after: Option<&IndexCursor>,
+    shells: &BTreeMap<LosslessString, LosslessString>,
+) -> Result<Probe, Error> {
+    let session = &end.aggregate_id;
+    let mut parts = vec![KeyPart::String(session)];
+    let progress = PROGRESS.into();
+    if pass == Pass::Progress {
+        parts.push(KeyPart::String(&progress));
+    }
+    let prefix = tuple_key(&parts);
+    parts.push(KeyPart::I64(end.seq));
+    let upper = tuple_key(&parts);
+    let index = if pass == Pass::Progress {
+        "event_aggregate_type_seq_idx"
+    } else {
+        "event_aggregate_seq_idx"
+    };
+    let member = pass == Pass::Events
+        && !snapshot
+            .index::<MemberTable>("coordination_member_session_idx", &key(session), None, 1)?
+            .is_empty();
+    let admission = if member {
+        snapshot
+            .index_range::<PendingTable>(
+                "session_pending_session_admitted_seq_idx",
+                IndexQuery {
+                    lower: Bound::Unbounded,
+                    upper: Bound::Unbounded,
+                    prefix: Some(&key(session)),
+                    order: IndexOrder::Ascending,
+                    after: None,
+                    limit: 1,
+                },
+            )?
+            .first()
+            .map(|row| row.record.admitted_seq)
+    } else {
+        None
+    };
+    let mut cursor = after.cloned();
+    let mut bytes = 0usize;
+    for _ in 0..EVENT_BATCH {
+        let Some(IndexEntry {
+            record,
+            cursor: row_cursor,
+            ..
+        }) = snapshot
+            .index_range::<EventTable>(
+                index,
+                IndexQuery {
+                    lower: Bound::Unbounded,
+                    upper: Bound::Included(&upper),
+                    prefix: Some(&prefix),
+                    order: IndexOrder::Ascending,
+                    after: cursor.as_ref(),
+                    limit: 1,
+                },
+            )?
+            .pop()
+        else {
+            return Ok(Probe::Done);
+        };
+        bytes = bytes.saturating_add(EventTable::encode(&record)?.len());
+        if pass == Pass::Progress
+            || is_dispensable(
+                snapshot,
+                &record,
+                idle,
+                admission.is_some_and(|seq| record.seq > seq),
+                shells,
+            )?
+        {
+            return Ok(Probe::Submit {
+                after: after.cloned(),
+                directory: None,
+            });
+        }
+        cursor = Some(row_cursor);
+        if bytes >= 2 * 1024 * 1024 {
+            break;
+        }
+    }
+    Ok(cursor.map_or(Probe::Done, Probe::Skip))
 }
 
 fn event_batch(
@@ -280,7 +447,6 @@ fn event_batch(
     end: &Event,
     pass: Pass,
     idle: bool,
-    ready: bool,
     after: Option<&IndexCursor>,
     shells: &BTreeMap<LosslessString, LosslessString>,
 ) -> Result<Batch, Error> {
@@ -349,14 +515,9 @@ fn event_batch(
                 &record,
                 idle,
                 admission.is_some_and(|seq| record.seq > seq),
-                ready,
                 shells,
             )?
         {
-            if !ready {
-                batch.backup = true;
-                break;
-            }
             tx.delete::<EventTable>(&EventTable::primary_key(&record))?;
             batch.events += 1;
         }
@@ -373,23 +534,13 @@ fn dispensable(
     event: &Event,
     idle: bool,
     delivery: bool,
-    ready: bool,
     shells: &BTreeMap<LosslessString, LosslessString>,
 ) -> Result<bool, Error> {
-    let session = &event.aggregate_id;
-    let kind = event.type_.as_str().unwrap_or_default();
-    if kind == CONTEXT_OBSERVED || kind == PROGRESS {
+    if !is_dispensable(tx, event, idle, delivery, shells)? {
         return Ok(false);
     }
-    if LATEST_TYPES.contains(&kind) {
-        if delivery || latest(tx, session, kind)?.is_none_or(|row| row.seq <= event.seq) {
-            return Ok(false);
-        }
-        if kind.starts_with("session.execution.") {
-            return Ok(true);
-        }
-    }
-    if kind == "session.provider.request.recorded.1" {
+    let session = &event.aggregate_id;
+    if event.type_.as_str() == Some("session.provider.request.recorded.1") {
         let Some(JsonValue::String(id)) = field(&event.data, "id") else {
             return Ok(false);
         };
@@ -399,21 +550,20 @@ fn dispensable(
         else {
             return Ok(false);
         };
-        if ready
-            && tx
-                .index_range::<RequestTable>(
-                    "session_provider_request_session_request_idx",
-                    IndexQuery {
-                        lower: Bound::Unbounded,
-                        upper: Bound::Unbounded,
-                        prefix: Some(&key(session)),
-                        order: IndexOrder::Descending,
-                        after: None,
-                        limit: 1,
-                    },
-                )?
-                .first()
-                .is_some_and(|r| r.record.request == request.request)
+        if tx
+            .index_range::<RequestTable>(
+                "session_provider_request_session_request_idx",
+                IndexQuery {
+                    lower: Bound::Unbounded,
+                    upper: Bound::Unbounded,
+                    prefix: Some(&key(session)),
+                    order: IndexOrder::Descending,
+                    after: None,
+                    limit: 1,
+                },
+            )?
+            .first()
+            .is_some_and(|r| r.record.request == request.request)
         {
             set_kv(
                 tx,
@@ -427,7 +577,37 @@ fn dispensable(
                 event.created,
             )?;
         }
-        return Ok(true);
+    }
+    Ok(true)
+}
+
+fn is_dispensable<R: ReadStore + ?Sized>(
+    store: &mut R,
+    event: &Event,
+    idle: bool,
+    delivery: bool,
+    shells: &BTreeMap<LosslessString, LosslessString>,
+) -> Result<bool, Error> {
+    let session = &event.aggregate_id;
+    let kind = event.type_.as_str().unwrap_or_default();
+    if kind == CONTEXT_OBSERVED || kind == PROGRESS {
+        return Ok(false);
+    }
+    if LATEST_TYPES.contains(&kind) {
+        if delivery || latest(store, session, kind)?.is_none_or(|row| row.seq <= event.seq) {
+            return Ok(false);
+        }
+        if kind.starts_with("session.execution.") {
+            return Ok(true);
+        }
+    }
+    if kind == "session.provider.request.recorded.1" {
+        let Some(JsonValue::String(id)) = field(&event.data, "id") else {
+            return Ok(false);
+        };
+        return Ok(store
+            .get::<RequestTable>(&key(id))?
+            .is_some_and(|r| &r.session_id == session));
     }
     if kind == "session.file-change.recorded.1" {
         let Some(JsonValue::String(path)) =
@@ -435,7 +615,7 @@ fn dispensable(
         else {
             return Ok(false);
         };
-        return Ok(tx
+        return Ok(store
             .get::<FileChangeTable>(&tuple_key(&[
                 KeyPart::String(session),
                 KeyPart::String(path),
@@ -453,7 +633,7 @@ fn dispensable(
             let JsonValue::String(id) = id else {
                 return Ok(false);
             };
-            if tx
+            if store
                 .get::<MessageTable>(&key(id))?
                 .is_none_or(|r| &r.session_id != session)
             {
@@ -482,15 +662,17 @@ fn dispensable(
         let Some(message) = shells.get(shell_id) else {
             return Ok(false);
         };
-        return Ok(tx.get::<MessageTable>(&key(message))?.is_some_and(|row| {
-            row.session_id == *session
-                && row.seq <= event.seq
-                && row.type_.as_str() == Some("shell")
-                && field(&row.data, "shellID") == Some(&JsonValue::String(shell_id.clone()))
-                && field(&row.data, "output")
-                    .zip(field(&event.data, "output"))
-                    .is_some_and(|(a, b)| equal_json(a, b))
-        }));
+        return Ok(store
+            .get::<MessageTable>(&key(message))?
+            .is_some_and(|row| {
+                row.session_id == *session
+                    && row.seq <= event.seq
+                    && row.type_.as_str() == Some("shell")
+                    && field(&row.data, "shellID") == Some(&JsonValue::String(shell_id.clone()))
+                    && field(&row.data, "output")
+                        .zip(field(&event.data, "output"))
+                        .is_some_and(|(a, b)| equal_json(a, b))
+            }));
     }
     let derived;
     let id = match field(&event.data, "assistantMessageID")
@@ -505,7 +687,7 @@ fn dispensable(
             &derived
         }
     };
-    let Some(row) = tx
+    let Some(row) = store
         .get::<MessageTable>(&key(id))?
         .filter(|r| &r.session_id == session && r.seq <= event.seq)
     else {
@@ -659,11 +841,91 @@ fn replace_images(value: &mut JsonValue) -> bool {
     }
 }
 
+fn assistant_has_prunable_image(record: &Message) -> Result<bool, Error> {
+    if !image_payload(&record.data) {
+        return Ok(false);
+    }
+    let session_message::Info::Assistant(message) = record.info()? else {
+        return Ok(false);
+    };
+    use ycoding_schema::DomainEncode;
+    for part in &message.content {
+        let session_message::AssistantContent::Tool(tool) = part else {
+            continue;
+        };
+        let session_message::ToolState::Completed(state) = &tool.state else {
+            continue;
+        };
+        if state
+            .content
+            .iter()
+            .any(|content| image_text(&content.encode()).is_some())
+            || state.result.as_ref().is_some_and(image_payload)
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn probe_image_batch(
+    snapshot: &mut Snapshot,
+    end: &Event,
+    floor: i64,
+    after: Option<&IndexCursor>,
+) -> Result<Probe, Error> {
+    let assistant = "assistant".into();
+    let parts = [
+        KeyPart::String(&end.aggregate_id),
+        KeyPart::String(&assistant),
+    ];
+    let prefix = tuple_key(&parts);
+    let bound = |seq| {
+        tuple_key(&[
+            KeyPart::String(&end.aggregate_id),
+            KeyPart::String(&assistant),
+            KeyPart::I64(seq),
+        ])
+    };
+    let lower = bound(floor);
+    let upper = bound(end.seq);
+    let mut prev = after.cloned();
+    loop {
+        let rows = snapshot.index_range::<MessageTable>(
+            "session_message_session_type_seq_idx",
+            IndexQuery {
+                lower: Bound::Excluded(&lower),
+                upper: Bound::Included(&upper),
+                prefix: Some(&prefix),
+                order: IndexOrder::Ascending,
+                after: prev.as_ref(),
+                limit: IMAGE_SCAN_PAGE,
+            },
+        )?;
+        let count = rows.len();
+        for row in rows {
+            if assistant_has_prunable_image(&row.record)? {
+                let Some(session_row) = snapshot.get::<SessionTable>(&key(&end.aggregate_id))?
+                else {
+                    return Ok(Probe::Done);
+                };
+                return Ok(Probe::Submit {
+                    after: prev,
+                    directory: Some(session_row.directory),
+                });
+            }
+            prev = Some(row.cursor);
+        }
+        if count < IMAGE_SCAN_PAGE {
+            return Ok(Probe::Done);
+        }
+    }
+}
+
 fn image_batch(
     tx: &mut Write<'_>,
     end: &Event,
     floor: i64,
-    ready: bool,
     configured: Option<&(LosslessString, usize)>,
     after: Option<&IndexCursor>,
 ) -> Result<Batch, Error> {
@@ -741,16 +1003,12 @@ fn image_batch(
         }
     }
     if changed {
-        if ready {
-            message_updater::update_message(
-                tx,
-                &row.record,
-                &session_message::Info::Assistant(message),
-            )?;
-            batch.images = 1;
-        } else {
-            batch.backup = true;
-        }
+        message_updater::update_message(
+            tx,
+            &row.record,
+            &session_message::Info::Assistant(message),
+        )?;
+        batch.images = 1;
     }
     Ok(batch)
 }

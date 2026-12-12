@@ -96,7 +96,7 @@ oxc_span = { version = "0.153", default-features = false }
 prost = { version = "0.14", default-features = false, features = ["derive", "no-recursion-limit"] }
 prost-build = { version = "0.14", default-features = false }
 qrcodegen = { version = "=1.8.0", default-features = false }
-redb = { version = "4.3", default-features = false }
+redb = { version = "5.0.1", default-features = false, features = ["std"] }
 rusqlite = { version = "0.40", default-features = false, features = ["bundled"] }
 serde = { version = "1", default-features = false, features = ["derive"] }
 serde_json = { version = "1", default-features = false, features = ["std"] }

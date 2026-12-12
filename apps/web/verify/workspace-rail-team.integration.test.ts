@@ -1,13 +1,15 @@
 import { afterAll, beforeAll, expect, test } from "bun:test"
 import { launchBrowser, decodeArray, decodeBoolean, decodeNumber, decodeRecord, decodeString } from "./cdp"
+import { freePort } from "./free-port"
 
-const port = 4637
+let port = 0
 const executable = process.env.YCODING_WEB_CHROME
 if (!executable) throw new Error("Set YCODING_WEB_CHROME to the provisioned Chrome for Testing executable")
 let server: ReturnType<typeof Bun.spawn>
 let browser: Awaited<ReturnType<typeof launchBrowser>>
 
 beforeAll(async () => {
+  port = await freePort()
   server = Bun.spawn(["bun", "run", "dev", "--", "--host", "127.0.0.1", "--port", String(port), "--strictPort"], {
     cwd: new URL("..", import.meta.url).pathname,
     env: { ...process.env, YCODING_WEB_VERIFY: "1" },

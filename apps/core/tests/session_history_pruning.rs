@@ -897,6 +897,20 @@ async fn prepared_usage_invalidates_when_admission_receipts_are_backfilled() {
     let views = usage_view::Service::new(sessions.clone(), None);
     prepared_support::publish(&client, &views);
     assert!(views.read_prepared(&[]).unwrap().is_some());
+    let attribution = || {
+        client
+            .analytics()
+            .unwrap()
+            .usage_data()
+            .unwrap()
+            .map(|data| {
+                data.hints
+                    .values()
+                    .find(|hint| hint.input.input_id.as_lossless().as_str() == Some(input.as_str()))
+                    .and_then(|hint| hint.resolved.clone())
+            })
+    };
+    assert_eq!(attribution(), Some(None));
     let source_versions = client
         .snapshot()
         .unwrap()
@@ -914,10 +928,23 @@ async fn prepared_usage_invalidates_when_admission_receipts_are_backfilled() {
             .is_some()
     );
     drop(snapshot);
-    assert!(
-        views.read_prepared(&[]).unwrap().is_none(),
+    assert_eq!(
+        attribution(),
+        None,
         "prepared Usage must not survive an admission-receipt source change"
     );
+    assert!(
+        views.read_prepared(&[]).unwrap().is_some(),
+        "reads serve the last good revision until republication"
+    );
+
+    prepared_support::publish(&client, &views);
+    let anchor = attribution().unwrap().unwrap();
+    assert_eq!(
+        anchor.session_id.as_lossless().as_str(),
+        Some("ses_usage_receipt")
+    );
+    assert_eq!(anchor.input_id.as_lossless().as_str(), Some(input.as_str()));
 }
 
 #[test]
@@ -2433,4 +2460,54 @@ async fn settled_sweep_prunes_shell_updates_by_shell_identity_and_preserves_outp
     assert!(sweep.failures.is_empty());
     assert_eq!(sweep.pruned.events, 2);
     assert_eq!(service.transcript(&id).unwrap(), transcript);
+}
+
+#[compio::test]
+async fn settled_image_pass_skips_write_transactions_for_messages_without_images() {
+    let store = support::store();
+    let client = store.client();
+    let service = Service::new(client.clone());
+    let name = "ses_no_images_noop";
+    let id = checkpoint::id(name);
+    checkpoint::session(&client, name);
+    checkpoint::run(&service, name, "first", checkpoint::Outcome::Succeeded, 1).await;
+    checkpoint::run(&service, name, "second", checkpoint::Outcome::Succeeded, 2).await;
+    assert_eq!(
+        service
+            .prune_settled(&id, 60_003, none, image_limit)
+            .await
+            .unwrap()
+            .messages,
+        0
+    );
+
+    let before_writes = client.storage_metrics().unwrap().committed_writes;
+    let (entered_tx, entered_rx) = std::sync::mpsc::sync_channel(1);
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let held_writer = client
+        .submit(move |_| {
+            entered_tx.send(()).unwrap();
+            release_rx.recv().unwrap();
+            Ok(())
+        })
+        .unwrap();
+    entered_rx.recv().unwrap();
+
+    let pruned = ycoding_core::exec::timeout(
+        std::time::Duration::from_secs(2),
+        service.prune_settled(&id, DAY + 3, none, image_limit),
+    )
+    .await
+    .expect("no-op settled image pass must not submit a write transaction")
+    .unwrap();
+    assert_eq!(pruned.events, 0);
+    assert_eq!(pruned.messages, 0);
+
+    release_tx.send(()).unwrap();
+    held_writer.await.unwrap();
+    assert_eq!(
+        client.storage_metrics().unwrap().committed_writes,
+        before_writes
+    );
+    assert_eq!(client.active_snapshots(), 0);
 }

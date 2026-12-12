@@ -9,7 +9,7 @@ use maitake_sync::WaitQueue;
 use std::collections::HashSet;
 use std::{
     cell::{Cell, RefCell},
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     fmt,
     future::Future,
     io,
@@ -17,7 +17,7 @@ use std::{
     path::{Path, PathBuf},
     pin::{Pin, pin},
     sync::{
-        Arc, LazyLock, Mutex, RwLock, Weak,
+        Arc, Condvar, LazyLock, Mutex, RwLock, Weak,
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
     task::{Context, Poll},
@@ -26,6 +26,9 @@ use std::{
 };
 
 pub const CORE_JOB_QUEUE_CAPACITY: usize = 4096;
+pub const BLOCKING_THREAD_LIMIT: usize = 512;
+const BLOCKING_KEEP_ALIVE: Duration = Duration::from_secs(60);
+const CORE_HEARTBEAT: Duration = Duration::from_millis(500);
 const SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 const DEFAULT_HTTP_CLIENT_ID: u64 = 1;
 const NO_REDIRECT_HTTP_CLIENT_ID: u64 = 2;
@@ -356,6 +359,7 @@ type CoreJob = Box<dyn FnOnce(&Arc<CoreState>) + Send + 'static>;
 struct CoreState {
     active_tasks: AtomicUsize,
     drain: WaitQueue,
+    beat_ms: AtomicU64,
 }
 
 impl CoreState {
@@ -363,6 +367,7 @@ impl CoreState {
         Arc::new(Self {
             active_tasks: AtomicUsize::new(0),
             drain: WaitQueue::new(),
+            beat_ms: AtomicU64::new(0),
         })
     }
 }
@@ -398,6 +403,7 @@ pub struct PoolDiagnostics {
 pub struct CorePool {
     senders: Vec<async_channel::Sender<CoreJob>>,
     core_states: Vec<Arc<CoreState>>,
+    epoch: Instant,
     threads: Mutex<Vec<ThreadHandle<()>>>,
     next_core: AtomicUsize,
     driver_type: compio::driver::DriverType,
@@ -439,6 +445,7 @@ impl CorePool {
         let mut core_states = Vec::with_capacity(cores);
         let mut threads: Vec<ThreadHandle<()>> = Vec::with_capacity(cores);
         let mut driver_type = compio::driver::DriverType::Poll;
+        let epoch = Instant::now();
 
         for core_id in 0..cores {
             let (tx, rx) = async_channel::bounded::<CoreJob>(queue_capacity);
@@ -470,6 +477,16 @@ impl CorePool {
                         }
                     };
                     runtime.block_on(async move {
+                        let beat_state = worker_state.clone();
+                        compio::runtime::spawn(async move {
+                            loop {
+                                beat_state
+                                    .beat_ms
+                                    .store(elapsed_ms(epoch), Ordering::Release);
+                                compio::time::sleep(CORE_HEARTBEAT).await;
+                            }
+                        })
+                        .detach();
                         while let Ok(job) = rx.recv().await {
                             job(&worker_state);
                         }
@@ -539,6 +556,7 @@ impl CorePool {
         Ok(Arc::new(Self {
             senders,
             core_states,
+            epoch,
             threads: Mutex::new(threads),
             next_core: AtomicUsize::new(0),
             driver_type,
@@ -580,6 +598,19 @@ impl CorePool {
             queue_depths,
             rejected_jobs: self.rejected_jobs.load(Ordering::Relaxed),
         }
+    }
+
+    /// Cores whose reactor has not completed a heartbeat within `bound`. A core that is
+    /// blocked by synchronous work or a busy loop stops beating; idle cores keep beating.
+    pub fn stalled_cores(&self, bound: Duration) -> Vec<usize> {
+        let now = elapsed_ms(self.epoch);
+        let bound = u64::try_from(bound.as_millis()).unwrap_or(u64::MAX);
+        self.core_states
+            .iter()
+            .enumerate()
+            .filter(|(_, state)| now.saturating_sub(state.beat_ms.load(Ordering::Acquire)) > bound)
+            .map(|(core, _)| core)
+            .collect()
     }
 
     pub fn current_core_id() -> Option<usize> {
@@ -650,58 +681,6 @@ impl CorePool {
                         }
                     }
                     Err(_) => Err(TaskError::Panicked),
-                };
-                done_flag.store(true, Ordering::Release);
-                let _ = result_tx.send(outcome);
-            })
-            .detach();
-        });
-        let handle = TaskHandle {
-            kind: HandleKind::Remote {
-                result: result_rx,
-                cancel: Some(cancel_tx),
-                cancelled,
-                finished,
-            },
-        };
-        (job, handle)
-    }
-
-    fn build_remote_blocking_job<F, T>(&self, f: F) -> (CoreJob, TaskHandle<T>)
-    where
-        F: FnOnce() -> T + Send + 'static,
-        T: Send + 'static,
-    {
-        let (result_tx, result_rx) = oneshot::channel();
-        let (cancel_tx, cancel_rx) = oneshot::channel::<()>();
-        let cancelled = Arc::new(AtomicBool::new(false));
-        let cancelled_worker = cancelled.clone();
-        let finished = Arc::new(AtomicBool::new(false));
-        let done_flag = finished.clone();
-        let job: CoreJob = Box::new(move |core_state: &Arc<CoreState>| {
-            if cancelled_worker.load(Ordering::Acquire) {
-                done_flag.store(true, Ordering::Release);
-                let _ = result_tx.send(Err(TaskError::Cancelled));
-                return;
-            }
-            let guard = ActiveTaskGuard::new(core_state.clone());
-            compio::runtime::spawn(async move {
-                let _guard = guard;
-                if cancelled_worker.load(Ordering::Acquire) {
-                    done_flag.store(true, Ordering::Release);
-                    let _ = result_tx.send(Err(TaskError::Cancelled));
-                    return;
-                }
-                let mut blocking = compio::runtime::spawn_blocking(f);
-                let mut cancel_rx = cancel_rx;
-                let outcome = match select(Pin::new(&mut cancel_rx), Pin::new(&mut blocking)).await
-                {
-                    Either::Left((Ok(()), _)) => {
-                        drop(blocking);
-                        Err(TaskError::Cancelled)
-                    }
-                    Either::Left((Err(_), _)) => blocking.await.map_err(TaskError::from),
-                    Either::Right((res, _)) => res.map_err(TaskError::from),
                 };
                 done_flag.store(true, Ordering::Release);
                 let _ = result_tx.send(outcome);
@@ -834,20 +813,6 @@ impl CorePool {
         Ok(handle)
     }
 
-    pub fn try_spawn_blocking_round_robin<F, T>(&self, f: F) -> Result<TaskHandle<T>, DispatchError>
-    where
-        F: FnOnce() -> T + Send + 'static,
-        T: Send + 'static,
-    {
-        let start = self.next_core.fetch_add(1, Ordering::Relaxed) % self.senders.len();
-        if CURRENT_CORE.get() == Some(start) && compio::runtime::Runtime::try_current().is_some() {
-            return Ok(TaskHandle::from_local(compio::runtime::spawn_blocking(f)));
-        }
-        let (job, handle) = self.build_remote_blocking_job(f);
-        self.try_dispatch_round_robin(start, job)?;
-        Ok(handle)
-    }
-
     pub async fn spawn_for_session_bounded<F>(
         &self,
         session_id: &str,
@@ -919,15 +884,6 @@ impl CorePool {
         F::Output: Send + 'static,
     {
         self.try_spawn_round_robin(future)
-            .unwrap_or_else(TaskHandle::from_dispatch_error)
-    }
-
-    pub fn spawn_blocking_round_robin<F, T>(&self, f: F) -> TaskHandle<T>
-    where
-        F: FnOnce() -> T + Send + 'static,
-        T: Send + 'static,
-    {
-        self.try_spawn_blocking_round_robin(f)
             .unwrap_or_else(TaskHandle::from_dispatch_error)
     }
 
@@ -1035,6 +991,30 @@ where
     try_spawn(future).unwrap_or_else(TaskHandle::from_dispatch_error)
 }
 
+pub fn try_spawn_on_pool<F>(future: F) -> Result<TaskHandle<F::Output>, DispatchError>
+where
+    F: Future + Send + 'static,
+    F::Output: Send + 'static,
+{
+    if let Some(pool) = CorePool::global() {
+        pool.try_spawn_round_robin(future)
+    } else if compio::runtime::Runtime::try_current().is_some() {
+        Ok(TaskHandle::from_local(compio::runtime::spawn(Box::pin(
+            future,
+        ))))
+    } else {
+        Err(DispatchError::Closed)
+    }
+}
+
+pub fn spawn_on_pool<F>(future: F) -> TaskHandle<F::Output>
+where
+    F: Future + Send + 'static,
+    F::Output: Send + 'static,
+{
+    try_spawn_on_pool(future).unwrap_or_else(TaskHandle::from_dispatch_error)
+}
+
 pub fn spawn_local<F>(future: F) -> TaskHandle<F::Output>
 where
     F: Future + 'static,
@@ -1084,18 +1064,125 @@ where
     try_spawn_pinned(session_id, future).unwrap_or_else(TaskHandle::from_dispatch_error)
 }
 
+type BlockingJob = Box<dyn FnOnce() + Send + 'static>;
+
+struct BlockingQueue {
+    jobs: VecDeque<BlockingJob>,
+    threads: usize,
+    idle: usize,
+}
+
+// Blocking work never shares a pool with the core reactors: compio's shared asyncify pool
+// spins the submitting reactor thread while every worker is busy, so long-held blocking jobs
+// could stop a core from polling anything else. This pool queues instead, and a submitting
+// thread only ever takes the queue lock.
+struct BlockingPool {
+    queue: Mutex<BlockingQueue>,
+    ready: Condvar,
+    limit: usize,
+    capacity: usize,
+}
+
+static BLOCKING: LazyLock<Arc<BlockingPool>> = LazyLock::new(|| {
+    Arc::new(BlockingPool {
+        queue: Mutex::new(BlockingQueue {
+            jobs: VecDeque::new(),
+            threads: 0,
+            idle: 0,
+        }),
+        ready: Condvar::new(),
+        limit: BLOCKING_THREAD_LIMIT,
+        capacity: CORE_JOB_QUEUE_CAPACITY,
+    })
+});
+
+impl BlockingPool {
+    fn submit(self: &Arc<Self>, job: BlockingJob) -> Result<(), DispatchError> {
+        let mut queue = self.queue.lock().unwrap_or_else(|error| error.into_inner());
+        if queue.jobs.len() >= self.capacity {
+            return Err(DispatchError::Full);
+        }
+        queue.jobs.push_back(job);
+        if queue.idle >= queue.jobs.len() || queue.threads >= self.limit {
+            self.ready.notify_one();
+            return Ok(());
+        }
+        let pool = self.clone();
+        match thread::Builder::new()
+            .name("ycoding-blocking".into())
+            .spawn(move || pool.work())
+        {
+            Ok(_) => {
+                queue.threads += 1;
+                Ok(())
+            }
+            Err(_) if queue.threads == 0 => {
+                queue.jobs.pop_back();
+                Err(DispatchError::Closed)
+            }
+            Err(_) => Ok(()),
+        }
+    }
+
+    fn work(&self) {
+        let mut queue = self.queue.lock().unwrap_or_else(|error| error.into_inner());
+        loop {
+            if let Some(job) = queue.jobs.pop_front() {
+                drop(queue);
+                job();
+                queue = self.queue.lock().unwrap_or_else(|error| error.into_inner());
+                continue;
+            }
+            queue.idle += 1;
+            let (next, wait) = self
+                .ready
+                .wait_timeout(queue, BLOCKING_KEEP_ALIVE)
+                .unwrap_or_else(|error| error.into_inner());
+            queue = next;
+            queue.idle -= 1;
+            if wait.timed_out() && queue.jobs.is_empty() {
+                queue.threads -= 1;
+                return;
+            }
+        }
+    }
+}
+
+fn elapsed_ms(epoch: Instant) -> u64 {
+    u64::try_from(epoch.elapsed().as_millis()).unwrap_or(u64::MAX)
+}
+
 pub fn try_spawn_blocking<F, T>(f: F) -> Result<TaskHandle<T>, DispatchError>
 where
     F: FnOnce() -> T + Send + 'static,
     T: Send + 'static,
 {
-    if compio::runtime::Runtime::try_current().is_some() {
-        Ok(TaskHandle::from_local(compio::runtime::spawn_blocking(f)))
-    } else if let Some(pool) = CorePool::global() {
-        pool.try_spawn_blocking_round_robin(f)
-    } else {
-        Ok(TaskHandle::from_local(compio::runtime::spawn_blocking(f)))
-    }
+    let (result_tx, result_rx) = oneshot::channel();
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let finished = Arc::new(AtomicBool::new(false));
+    let job: BlockingJob = Box::new({
+        let cancelled = cancelled.clone();
+        let finished = finished.clone();
+        move || {
+            let outcome = if cancelled.load(Ordering::Acquire) {
+                Err(TaskError::Cancelled)
+            } else {
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(f))
+                    .map_err(|_| TaskError::Panicked)
+            };
+            finished.store(true, Ordering::Release);
+            let _ = result_tx.send(outcome);
+        }
+    });
+    BLOCKING.submit(job)?;
+    Ok(TaskHandle {
+        kind: HandleKind::Remote {
+            result: result_rx,
+            cancel: None,
+            cancelled,
+            finished,
+        },
+    })
 }
 
 pub fn spawn_blocking<F, T>(f: F) -> TaskHandle<T>
@@ -1850,8 +1937,6 @@ mod tests {
                 .unwrap();
             assert_eq!(handle.await, Ok((1, value)));
         }
-        let blocking = pool.try_spawn_blocking_round_robin(|| 99usize).unwrap();
-        assert_eq!(blocking.await, Ok(99));
         assert_eq!(pool.diagnostics().rejected_jobs, 0);
 
         let (started1_tx, started1_rx) = std::sync::mpsc::channel();
@@ -1945,6 +2030,123 @@ mod tests {
         pool.shutdown();
     }
 
+    #[test]
+    fn blocking_saturation_never_stalls_the_dispatching_core() {
+        let pool = CorePool::new(2).unwrap();
+        let held = 96usize;
+        let (release_tx, release_rx) = async_channel::unbounded::<()>();
+        let (started_tx, started_rx) = std::sync::mpsc::channel::<()>();
+        let saturating = pool.spawn_on_core(0, async move {
+            let handles = (0..held)
+                .map(|_| {
+                    let release = release_rx.clone();
+                    let started = started_tx.clone();
+                    spawn_blocking(move || {
+                        let _ = started.send(());
+                        release.recv_blocking().is_ok()
+                    })
+                })
+                .collect::<Vec<_>>();
+            let mut released = 0usize;
+            for handle in handles {
+                released += usize::from(handle.await == Ok(true));
+            }
+            released
+        });
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut started = 0usize;
+        while started < 32 && Instant::now() < deadline {
+            if started_rx.recv_timeout(Duration::from_millis(50)).is_ok() {
+                started += 1;
+            }
+        }
+        let runtime = compio::runtime::Runtime::new().unwrap();
+        let probe = runtime.block_on(timeout(
+            Duration::from_secs(5),
+            pool.spawn_on_core(0, async { CorePool::current_core_id() }),
+        ));
+        if probe.is_err() {
+            std::mem::forget(pool);
+            panic!("core 0 stopped polling while {started} blocking jobs held the shared pool");
+        }
+        assert_eq!(probe.unwrap(), Ok(Some(0)));
+        let released = runtime.block_on(timeout(Duration::from_secs(10), async {
+            let release = pool.spawn_on_core(0, async move {
+                for _ in 0..held {
+                    release_tx.send(()).await.unwrap();
+                }
+            });
+            release.await.unwrap();
+            saturating.await
+        }));
+        assert_eq!(released, Ok(Ok(held)));
+        pool.shutdown();
+    }
+
+    #[test]
+    fn stalled_cores_names_only_a_blocked_reactor() {
+        let pool = CorePool::new(2).unwrap();
+        let bound = Duration::from_secs(1);
+        std::thread::sleep(Duration::from_millis(1200));
+        assert!(pool.stalled_cores(bound).is_empty());
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let wedge = pool.spawn_on_core(1, async move {
+            let _ = release_rx.recv();
+        });
+        std::thread::sleep(Duration::from_millis(1700));
+        assert_eq!(pool.stalled_cores(bound), vec![1]);
+        release_tx.send(()).unwrap();
+        let runtime = compio::runtime::Runtime::new().unwrap();
+        runtime.block_on(wedge).unwrap();
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(pool.stalled_cores(bound).is_empty());
+        pool.shutdown();
+    }
+
+    #[compio::test]
+    async fn blocking_jobs_return_values_and_contain_panics() {
+        assert_eq!(spawn_blocking(|| 7usize).await, Ok(7));
+        let panicked = spawn_blocking(|| -> usize { panic!("synthetic blocking panic") }).await;
+        assert_eq!(panicked, Err(TaskError::Panicked));
+        assert_eq!(spawn_blocking(|| 8usize).await, Ok(8));
+    }
+
+    #[test]
+    fn spawn_on_pool_dispatches_to_global_pool_and_falls_back_to_current_runtime() {
+        struct GlobalGuard(Arc<CorePool>);
+        impl Drop for GlobalGuard {
+            fn drop(&mut self) {
+                CorePool::clear_global();
+                self.0.shutdown();
+            }
+        }
+
+        assert_eq!(
+            try_spawn_on_pool(async { 1usize }).unwrap_err(),
+            DispatchError::Closed
+        );
+
+        let runtime = compio::runtime::Runtime::new().unwrap();
+        let caller_thread = thread::current().id();
+        let (fallback_core, fallback_thread) = runtime
+            .block_on(async {
+                spawn_on_pool(async { (CorePool::current_core_id(), thread::current().id()) }).await
+            })
+            .unwrap();
+        assert_eq!(fallback_core, None);
+        assert_eq!(fallback_thread, caller_thread);
+
+        let pool = CorePool::new(2).unwrap();
+        CorePool::install_global(pool.clone());
+        let _guard = GlobalGuard(pool);
+        let (pool_core, pool_thread) = runtime
+            .block_on(async {
+                spawn_on_pool(async { (CorePool::current_core_id(), thread::current().id()) }).await
+            })
+            .unwrap();
+        assert!(pool_core.is_some());
+        assert_ne!(pool_thread, caller_thread);
+    }
     #[compio::test]
     async fn exec_fs_write_owned_and_read_round_trip() {
         let nanos = std::time::SystemTime::now()

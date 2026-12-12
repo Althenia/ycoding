@@ -4,7 +4,7 @@
 
 ## Owns
 
-- The engine: `Store` (lifecycle owner), `Client` (shared handle), `Write`, `Snapshot`, `Receipt`, budgets, `StorageMetrics` (`storage_metrics`, `active_snapshots`), backup and snapshot-aware `reclaim_compacted`.
+- The engine: `Store` (lifecycle owner, offline `Store::compact` via `redb::CompactionMode::Maximum`), `Client` (shared handle), `Write`, `Snapshot`, `Receipt`, budgets, `StorageMetrics` (`storage_metrics`, `active_snapshots`), `compression` (framed `flate2` raw deflate), and backup.
 - `TableSpec`, `IndexDefinition`, `Catalog`, the ordered key codec (`tuple_key`) and the record codecs, with the compiled catalogs in `src/native/mod.rs` (`Core`, `Bootstrap`, `Meeting`).
 - Typed operations per domain: sessions and events, projects, coordination, resources and key-value rows, model incidents, MCP events, usage cells, workspace views and Meeting.
 - Upgrades between recognized catalog manifests and the DuckDB analytics engine (`src/analytics`, with C++ units compiled by `build.rs`).
@@ -15,7 +15,8 @@ It does not own the events' meaning (`apps/schema`), projection, retention eligi
 
 | Path | Responsibility |
 | --- | --- |
-| `src/engine.rs` | Writer thread, queue and snapshot limits, `Durability::Immediate` commits, observers, index maintenance, reclaim |
+| `src/engine.rs` | Writer thread, queue and snapshot limits, `Durability::Immediate` commits (aborting `!dirty` transactions), `Database::close()`, offline `Store::compact`, observers, index maintenance |
+| `src/compression.rs` | Transparent version-flagged (`0x80`) `flate2` raw-deflate framing (`>= 256 B`, bounded inflate) for domain tables and `usage_cells` |
 | `src/catalog.rs`, `src/key.rs`, `src/metadata.rs` | Table and index declarations, key codec, `storage_metadata` verification |
 | `src/native/mod.rs` | `catalog(DatabaseKind)`: the exact table set of each database |
 | `src/upgrade.rs`, `src/upgrade/` | Pinned predecessor manifests, backed-up upgrade to the current catalog, row converters |
@@ -38,8 +39,12 @@ It does not own the events' meaning (`apps/schema`), projection, retention eligi
 - The compiled catalog manifest is part of the file. Adding, removing or reindexing a table changes the manifest, so an existing file opens only through a pinned `Predecessor` in `upgrade.rs`. Open errors fail closed: never reset data, never fall back to memory.
 - Key strings order by UTF-16 code units and keep lone surrogates. Do not compare IDs through `str` ordering where a tuple key is used.
 - Analytics is derived and rebuildable. Source of truth stays in the redb tables; source mutations append to `usage_fact` in the same write transaction, downstream consumers (`usage_cells`, `workspace_view`) advance durable positions in `consumer_cursor`, and `facts::retire_batch` retires entries only up to the minimum cursor across all registered consumers. Prepared presentations retain `last_good` across failed/pending refreshes (subject to privacy/deletion fences), separate protected `Standard` (24) from LRU `Custom` (32) entries, expose pure side-effect-free readers (`usage_data_latest`, `read_presentation`, `read_presentations_in`), and enforce deadlines on one persistent `Watchdog` thread. Close the analytics engine before the store.
-- Release read `Snapshot`s promptly so obsolete redb pages stay reclaimable; `Client::reclaim_compacted()` skips compaction while any `Snapshot` is active (`active_snapshots() > 0`) and never runs on normal reads or writes.
-- Keep each domain cascade in its single delete entry point (`project::delete`, `session::delete`); do not add parallel cleanup paths.
+- Release read `Snapshot`s promptly so redb (`5.0.1`) can reuse freed pages: never hold a `Snapshot` across delete sweeps, backup copies, DuckDB rebuild slices (`analytics/worker.rs` takes a short-lived snapshot per `copy_slice`), or DuckDB IPC.
+- Always abort clean (`!dirty`) write transactions (`transaction.abort()`): committing an empty transaction without `set_quick_repair(true)` deletes redb's `ALLOCATOR_STATE_TABLE` and forces a multi-minute full-DB `do_repair()` after an unclean exit. On shutdown, unwrap `Arc<Database>` to call `Database::close()` and warn if surviving snapshots prevent exclusive close.
+- Never compact an open serving `Store`: `Database::compact` holds the database exclusively and stalls every read for its whole run. Physical space reclamation runs only offline on a closed file via `Store::compact` (`CompactionMode::Maximum`, `RepairSession::abort`), exposed through `ycoding-runtime compact` / `ycoding service compact`.
+- Keep redb B-tree keys short and non-redundant (never double-escape `tuple_key` inside `KeyPart::Bytes` or embed bulky UTF-16 structs in keys; `usage_cells` v3 keys hash `Dimensions` to 32-byte SHA-256 after `session_id` and store raw bytes in `LeafTable`, automatically rebuilding legacy v2 rows in the background). Compress large values (`>= 256 B`) transparently through `compression::encode_framed` / `decode_framed` so existing uncompressed records remain readable without catalog breaks.
+- Never hold `.storage-budget.lock` across multi-GiB file copies (`backup::verify` clones via `fclonefileat` on macOS or reserves length and streams outside the lock); stage `backup::copy` batches with `Durability::None` followed by one `Durability::Immediate` + `set_quick_repair(true)` commit; reclaim abandoned recovery stages immediately once `.storage-recovery.lock` and the whole-file redb lock prove no active recovery owns them.
+- Analytics maintenance (`Handle::maintain`) uses `MAINTENANCE_DEADLINE` (60s) with bounded `MAINTENANCE_SLICE_BUDGET` (2.5s) copy slices while interactive reports keep `REPORT_DEADLINE` (5s). Keep each domain cascade in its single delete entry point (`project::delete`, `session::delete`) and prune expired terminal `external_invocation` rows via `session::cleanup`.
 
 ## Changing it
 

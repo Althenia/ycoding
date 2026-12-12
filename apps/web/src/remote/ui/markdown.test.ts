@@ -1,7 +1,8 @@
 import { expect, test } from "bun:test"
 import { createComponent } from "solid-js"
 import { renderToString } from "solid-js/web"
-import { Markdown, safeHref } from "./markdown"
+import { Markdown, MarkdownLinkContext, fencedMarkdown, safeHref, tableToMarkdown } from "./markdown"
+import { detectTranscriptLinks, parseFileReference, resolveFileReference } from "./transcript-links"
 
 const render = (text: string) => renderToString(() => createComponent(Markdown, { text }))
 
@@ -72,4 +73,60 @@ test("a fenced block's text content equals the raw code", () => {
   const body = html.slice(html.indexOf("<pre"), html.indexOf("</pre>"))
   const decoded = body.replace(/<[^>]+>/g, "").replaceAll("&lt;", "<").replaceAll("&gt;", ">").replaceAll("&quot;", "\"").replaceAll("&#39;", "'").replaceAll("&amp;", "&")
   expect(decoded).toBe(code)
+})
+
+test("preserves column alignment on th/td and renders a Copy table button", () => {
+  const html = render("| Left | Center | Right |\n| :--- | :---: | ---: |\n| a | b | c |")
+  expect(html).toContain('data-action="copy-table"')
+  expect(html).toContain("Copy table")
+  expect(html).toContain('data-align="left"')
+  expect(html).toContain('data-align="center"')
+  expect(html).toContain('data-align="right"')
+  expect(html).toContain("text-align:center")
+  expect(html).toContain("text-align:right")
+})
+
+test("serializes canonical Markdown tables and fences with literal content", () => {
+  const md = tableToMarkdown({
+    header: [{ text: "Name" }, { text: "Count" }, { text: "Notes" }],
+    align: ["left", "right", "center"],
+    rows: [
+      [{ text: "alpha" }, { text: "12" }, { text: "a | b" }],
+      [{ text: "beta" }, { text: "3" }, { text: "line1\nline2" }],
+    ],
+  })
+  expect(md).toBe(
+    "| Name | Count | Notes |\n| :--- | ---: | :---: |\n| alpha | 12 | a \\| b |\n| beta | 3 | line1<br>line2 |",
+  )
+  expect(fencedMarkdown("a\n  b", "ts")).toBe("```ts\na\n  b\n```")
+  expect(fencedMarkdown("x ``` y", undefined)).toBe("````\nx ``` y\n````")
+})
+
+test("detects https URLs, file URLs, and relative/absolute path:line:col references safely", () => {
+  const segments = detectTranscriptLinks("See https://example.com/docs, file:///repo/src/a.ts:10:2, and apps/web/src/app.tsx:42:7.")
+  expect(segments.filter((segment) => segment.kind !== "text")).toEqual([
+    { kind: "url", text: "https://example.com/docs", href: "https://example.com/docs" },
+    { kind: "file", text: "file:///repo/src/a.ts:10:2", reference: { raw: "file:///repo/src/a.ts:10:2", path: "/repo/src/a.ts", line: 10, column: 2 } },
+    { kind: "file", text: "apps/web/src/app.tsx:42:7", reference: { raw: "apps/web/src/app.tsx:42:7", path: "apps/web/src/app.tsx", line: 42, column: 7 } },
+  ])
+
+  const relative = parseFileReference("./src/remote/ui/markdown.tsx:120")
+  expect(relative).toEqual({ raw: "./src/remote/ui/markdown.tsx:120", path: "./src/remote/ui/markdown.tsx", line: 120 })
+  expect(resolveFileReference(relative!, "/Users/dev/ycoding")).toMatchObject({
+    resolvedPath: "/Users/dev/ycoding/src/remote/ui/markdown.tsx",
+    display: "/Users/dev/ycoding/src/remote/ui/markdown.tsx:120",
+  })
+
+  const linked = renderToString(() => createComponent(MarkdownLinkContext.Provider, {
+    value: { onOpenFile: () => undefined },
+    get children() { return createComponent(Markdown, { text: "Open [local](file:///etc/hosts) or `src/index.ts:12:4` or https://ycoding.ai or /help or 1/2.5" }) },
+  }))
+  expect(linked).not.toMatch(/<a\b[^>]*href="file:/i)
+  expect(linked).toContain('data-file-ref="/etc/hosts"')
+  expect(linked).toContain('data-file-ref="src/index.ts:12:4"')
+  expect(linked).toContain('href="https://ycoding.ai/"')
+  expect(linked).not.toContain('data-file-ref="/help"')
+  expect(linked).not.toContain('data-file-ref="1/2.5"')
+  expect(render("Open `src/index.ts:12:4`")).not.toContain("data-file-ref")
+  expect(render("Visit https://ycoding.ai/docs and [label](https://ycoding.ai/a) now").match(/<a\b/g)?.length).toBe(2)
 })

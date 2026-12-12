@@ -690,7 +690,7 @@ fn rewrite(write: &WriteTransaction, name: &'static str, convert: Convert) -> Re
     let mut after: Option<Vec<u8>> = None;
     loop {
         let batch = table
-            .range::<&[u8]>((
+            .range((
                 after.as_deref().map_or(Bound::Unbounded, Bound::Excluded),
                 Bound::Unbounded,
             ))?
@@ -788,7 +788,7 @@ fn backfill(write: &WriteTransaction) -> Result<(), Error> {
     let mut after: Option<Vec<u8>> = None;
     loop {
         let batch = requests
-            .range::<&[u8]>((
+            .range((
                 after.as_deref().map_or(Bound::Unbounded, Bound::Excluded),
                 Bound::Unbounded,
             ))?
@@ -1045,11 +1045,13 @@ fn stored_manifest(read: &ReadTransaction) -> Result<Vec<u8>, Error> {
 
 macro_rules! frozen {
     ($convert:ident, $table:ident, $record:ident, { $($added:ident: $value:expr),* $(,)? }, { $($field:ident: $ty:ty),* $(,)? }) => {
-        fn $convert(mut input: &[u8]) -> Result<Vec<u8>, Error> {
-            if input.first() != Some(&1) {
+        fn $convert(input: &[u8]) -> Result<Vec<u8>, Error> {
+            let (version, body) = crate::compression::decode_framed(input)
+                .map_err(|_| Error::Incompatible("domain record version"))?;
+            if version != 1 {
                 return Err(Error::Incompatible("domain record version"));
             }
-            input = &input[1..];
+            let mut input: &[u8] = &body;
             let record = $record {
                 $($field: <$ty as Field>::decode(&mut input)?,)*
                 $($added: $value,)*
@@ -1107,11 +1109,13 @@ fn task_without_usage(input: &[u8]) -> Result<Vec<u8>, Error> {
     task_record(input, false)
 }
 
-fn task_record(mut input: &[u8], has_usage_anchor: bool) -> Result<Vec<u8>, Error> {
-    if input.first() != Some(&1) {
+fn task_record(input: &[u8], has_usage_anchor: bool) -> Result<Vec<u8>, Error> {
+    let (version, body) = crate::compression::decode_framed(input)
+        .map_err(|_| Error::Incompatible("domain record version"))?;
+    if version != 1 {
         return Err(Error::Incompatible("domain record version"));
     }
-    input = &input[1..];
+    let mut input: &[u8] = &body;
     macro_rules! field {
         ($type:ty) => {
             <$type as Field>::decode(&mut input)?
@@ -1382,7 +1386,11 @@ mod mcp_events_tests {
         put::<UsageAnalyticsRequestTable>(&write, &fact);
         {
             let mut table = write.open_table(definition(SessionTable::NAME)).unwrap();
-            let mut legacy = SessionTable::encode(&owner).unwrap();
+            let encoded = SessionTable::encode(&owner).unwrap();
+            let (version, body) = crate::compression::decode_framed(&encoded).unwrap();
+            let mut legacy = Vec::with_capacity(1 + body.len());
+            legacy.push(version);
+            legacy.extend_from_slice(&body);
             assert!(legacy.ends_with(BOUND));
             legacy.truncate(legacy.len() - BOUND.len());
             assert_eq!(legacy.pop(), Some(0));

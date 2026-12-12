@@ -1793,11 +1793,12 @@ async fn test_042_named_profiles_replacement_usage_report_and_privacy() {
         std::slice::from_ref(&model_report),
     )
     .unwrap();
-    let absent = service.usage(&one).unwrap();
+    let absent = service.usage(&one, None).unwrap();
     assert_eq!(absent.cache_read_reported, Some(false));
     let absent_report = service
         .usage_report(
             &one,
+            None,
             &provider_request::ReportInput::decode(&parse_json(r#"{"group":"model"}"#).unwrap())
                 .unwrap(),
         )
@@ -1877,11 +1878,15 @@ async fn test_042_named_profiles_replacement_usage_report_and_privacy() {
     assert_eq!(report.total.tokens.reasoning.get(), 2.0);
     assert_eq!(report.total.tokens.output.get(), 3.0);
     assert_eq!(report.total.cache_read_reported, Some(false));
-    assert_eq!(service.usage(&two).unwrap().cache_read_reported, Some(true));
+    assert_eq!(
+        service.usage(&two, None).unwrap().cache_read_reported,
+        Some(true)
+    );
     assert_eq!(
         service
             .usage_report(
                 &two,
+                None,
                 &provider_request::ReportInput::decode(
                     &parse_json(r#"{"group":"model"}"#).unwrap()
                 )
@@ -1984,7 +1989,7 @@ async fn test_040_runner_retry_agrees_with_physical_requests_and_terminal_consum
     assert_eq!(requests[0].attempts, 2);
     prepared_support::publish(&store.client(), &views);
     demand_support::prepare(&store.client(), Some(&id), &[]).unwrap();
-    let usage = service.usage(&id).unwrap();
+    let usage = service.usage(&id, None).unwrap();
     assert_eq!((usage.logical.get(), usage.physical.get()), (1, 2));
     let events = support::events(&store, "ses_one");
     assert_eq!(

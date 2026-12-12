@@ -14,7 +14,7 @@ pub async fn current(
     invocation: Invocation,
     request: v5::ProjectCurrentRequest,
 ) -> Result<v5::ProjectCurrentResult, Failure> {
-    let identity = location_identity(&invocation, request.query.location.as_ref())?;
+    let identity = location_identity(&invocation, request.query.location.as_ref()).await?;
     Ok(v5::ProjectCurrentResult {
         data: v5::ProjectCurrent {
             id: convert::wire(identity.id.as_lossless()),
@@ -23,7 +23,7 @@ pub async fn current(
     })
 }
 
-fn location_identity(
+async fn location_identity(
     invocation: &Invocation,
     requested: Option<&v5::LocationQueryLocation>,
 ) -> Result<location::Project, Failure> {
@@ -47,7 +47,9 @@ fn location_identity(
     invocation
         .core()?
         .locations
-        .identity(&directory, workspace.as_ref())
+        .info_async(&directory, workspace.as_ref())
+        .await
+        .map(|info| info.project)
 }
 
 pub async fn list(
@@ -68,7 +70,7 @@ pub async fn directories(
     invocation: Invocation,
     request: v5::ProjectDirectoriesRequest,
 ) -> Result<v5::ProjectDirectoriesResult, Failure> {
-    location_identity(&invocation, request.query.location.as_ref())?;
+    location_identity(&invocation, request.query.location.as_ref()).await?;
     let project_id = convert::domain(&request.params.project_id)?;
     let directories = invocation
         .core()?
@@ -124,7 +126,10 @@ pub async fn forget(
             )),
         });
     }
-    core.locations.retire_directory(&directory)?;
+    let locations = core.locations.clone();
+    ycoding_core::exec::spawn_blocking(move || locations.retire_directory(&directory))
+        .await
+        .map_err(|_| Failure::Unavailable("Location retirement worker failed".into()))??;
     Ok(v5::ProjectForgetResult { data: v5::Empty {} })
 }
 
@@ -158,14 +163,15 @@ pub async fn inventory(
             })?,
         None => 50,
     };
-    let page = invocation
-        .core()?
-        .sessions
-        .project_inventory(&InventoryQuery {
-            limit,
-            search: search.clone(),
-            after,
-        })
+    let sessions = invocation.core()?.sessions.clone();
+    let query = InventoryQuery {
+        limit,
+        search: search.clone(),
+        after,
+    };
+    let page = ycoding_core::exec::spawn_blocking(move || sessions.project_inventory(&query))
+        .await
+        .map_err(|_| Failure::Unavailable("Project inventory unavailable".into()))?
         .map_err(|_| Failure::Unavailable("Project inventory unavailable".into()))?;
     let next = page
         .next

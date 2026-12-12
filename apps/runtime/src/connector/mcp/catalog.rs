@@ -438,7 +438,7 @@ const ROWS: &[Row] = &[
     (
         "session_usage_report",
         Some("session.usageReport"),
-        "Read a usage report for one Session's tree grouped by the chosen dimension.",
+        "Read a usage report for one Session grouped by the chosen dimension: its own requests by default, or with its descendants for scope subtree and the prompt and task groups.",
         &[],
     ),
     (
@@ -976,7 +976,7 @@ const DIRECT_ROWS: &[Row] = &[
     (
         "session_usage",
         Some("session.usage"),
-        "Read token and cost usage for a Session.",
+        "Read token and cost usage for a Session's own requests, or with its descendants for scope subtree.",
         &[],
     ),
     (

@@ -278,6 +278,11 @@ mod tests {
                     status: "completed".into(),
                     input: "{}".into(),
                     content: vec![],
+                    executed: None,
+                    time: crate::ui::ToolTime::default(),
+                    structured: None,
+                    result: None,
+                    error: None,
                 },
                 MessagePart::Tool {
                     id: "call_second".into(),
@@ -285,6 +290,11 @@ mod tests {
                     status: "completed".into(),
                     input: "{}".into(),
                     content: vec![],
+                    executed: None,
+                    time: crate::ui::ToolTime::default(),
+                    structured: None,
+                    result: None,
+                    error: None,
                 },
             ],
         };

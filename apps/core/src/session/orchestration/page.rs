@@ -2,7 +2,7 @@ use super::{
     service::{Error, Service, non_negative},
     view::task_from_row,
 };
-use crate::session::key;
+use crate::session::{key, review_fold};
 use std::ops::Bound;
 use ycoding_schema::{
     session,
@@ -116,6 +116,9 @@ impl Service {
             window.truncate(limit);
             window
         };
+        for task in &mut window {
+            review_fold::present_task(&snapshot, task)?;
+        }
         let previous = window
             .first()
             .filter(|_| if backward { has_more } else { cursor.is_some() })

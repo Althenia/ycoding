@@ -302,6 +302,7 @@ pub struct ShellPalette {
     pub code_number: u32,
     pub code_property: u32,
     pub code_string: u32,
+    pub selection: u32,
 }
 
 include!(concat!(env!("OUT_DIR"), "/shell_palette.rs"));
@@ -555,6 +556,20 @@ mod tests {
                     "{theme} must use the documented {role}"
                 );
             }
+            let selection = palette.selection;
+            let prefix = format!(
+                "{indentation}selection: \"rgba({}, {}, {}, ",
+                (selection >> 24) & 0xff,
+                (selection >> 16) & 0xff,
+                (selection >> 8) & 0xff
+            );
+            let alpha = colors
+                .lines()
+                .take_while(|line| line.starts_with(indentation))
+                .find_map(|line| line.strip_prefix(&prefix)?.strip_suffix(")\""))
+                .and_then(|alpha| alpha.parse::<f32>().ok())
+                .unwrap_or_else(|| panic!("{theme} must use the documented selection"));
+            assert_eq!((alpha * 255.).round() as u32, selection & 0xff);
         }
         assert_eq!(
             shell_palette("system", false),

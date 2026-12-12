@@ -101,6 +101,7 @@ export async function harness(
     overrides: Partial<RelayConnection> = {},
     budgets?: Options["budgets"],
     handshake = true,
+    transferAbort = false,
   ) {
     const peer = new Connection({
       role: role === "agent" ? PeerRole.AGENT : PeerRole.REMOTE_CLIENT,
@@ -109,6 +110,7 @@ export async function harness(
       eventTypes: remoteEventTypes,
       now,
       budgets,
+      transferAbort,
     })
     connections.set(id, peer)
     await relay.attach({

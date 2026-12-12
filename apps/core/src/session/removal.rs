@@ -6,8 +6,8 @@ use super::{
 use std::{collections::BTreeSet, ops::Bound};
 use ycoding_schema::{LosslessString, ObjectEncoder, session};
 use ycoding_store::{
-    Error, IndexOrder, IndexQuery, Write,
-    session::{NewEvent, SessionTable},
+    Error, IndexEntry, IndexOrder, IndexQuery, Snapshot, Write,
+    session::{NewEvent, Session, SessionTable},
 };
 
 const PAGE: usize = 128;
@@ -59,6 +59,24 @@ pub(super) fn family(
     tx: &mut Write<'_>,
     id: &LosslessString,
 ) -> Result<Vec<LosslessString>, Error> {
+    family_with(id, |query| {
+        tx.index_range::<SessionTable>("session_parent_idx", query)
+    })
+}
+
+pub(super) fn family_in_snapshot(
+    snapshot: &Snapshot,
+    id: &LosslessString,
+) -> Result<Vec<LosslessString>, Error> {
+    family_with(id, |query| {
+        snapshot.index_range::<SessionTable>("session_parent_idx", query)
+    })
+}
+
+fn family_with(
+    id: &LosslessString,
+    mut query_index: impl FnMut(IndexQuery<'_>) -> Result<Vec<IndexEntry<Session>>, Error>,
+) -> Result<Vec<LosslessString>, Error> {
     let mut ordered = vec![id.clone()];
     let mut seen = BTreeSet::from([id.clone()]);
     let mut cursor = 0;
@@ -66,17 +84,14 @@ pub(super) fn family(
         let prefix = key(&ordered[cursor]);
         let mut after = None;
         loop {
-            let page = tx.index_range::<SessionTable>(
-                "session_parent_idx",
-                IndexQuery {
-                    lower: Bound::Unbounded,
-                    upper: Bound::Unbounded,
-                    prefix: Some(&prefix),
-                    order: IndexOrder::Ascending,
-                    after: after.as_ref(),
-                    limit: PAGE,
-                },
-            )?;
+            let page = query_index(IndexQuery {
+                lower: Bound::Unbounded,
+                upper: Bound::Unbounded,
+                prefix: Some(&prefix),
+                order: IndexOrder::Ascending,
+                after: after.as_ref(),
+                limit: PAGE,
+            })?;
             if page.is_empty() {
                 break;
             }

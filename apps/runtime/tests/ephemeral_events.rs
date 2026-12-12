@@ -157,6 +157,18 @@ async fn interaction_changes_keep_the_generation_and_session_scope_on_the_wire()
     .unwrap();
 }
 
+// Deltas ride their own droppable subgroups, so only order within a lane is guaranteed.
+fn lane(name: &str) -> &str {
+    match name {
+        "session.text.delta"
+        | "session.reasoning.delta"
+        | "session.tool.input.delta"
+        | "session.tool.progress"
+        | "session.compaction.delta" => name,
+        _ => "ordered",
+    }
+}
+
 #[compio::test]
 async fn all_ephemerals_cross_real_subscription_with_global_and_session_filtering() {
     let _serial = SERIAL.lock().await;
@@ -166,6 +178,15 @@ async fn all_ephemerals_cross_real_subscription_with_global_and_session_filterin
         let global = subscribe(&mut client, global()).await;
         let own = subscribe(&mut client, session_scope("ses_prompt")).await;
         let fixtures = fixtures();
+        let names = fixtures
+            .iter()
+            .map(|(input, _)| {
+                (
+                    input.id.as_str().unwrap().to_owned(),
+                    input.data.name().to_owned(),
+                )
+            })
+            .collect::<std::collections::HashMap<_, _>>();
         let own_count = fixtures
             .iter()
             .filter(|(input, _)| input.session.is_some())
@@ -202,17 +223,32 @@ async fn all_ephemerals_cross_real_subscription_with_global_and_session_filterin
                 .filter(|(input, _)| !own_only || input.session.is_some())
                 .collect::<Vec<_>>();
             assert_eq!(records.len(), expected.len());
-            for (record, (input, expected)) in records.iter().zip(expected) {
-                assert_eq!(record.event_id, input.id.as_str().unwrap());
-                assert_eq!(record.created_ms, 42);
-                assert!(record.durable.is_none());
-                let public = v5::PublicEvent::decode(record.event.payload.as_slice()).unwrap();
-                assert_eq!(
-                    std::mem::discriminant(public.kind.as_ref().unwrap()),
-                    std::mem::discriminant(expected.kind.as_ref().unwrap()),
-                    "{}",
-                    input.data.name()
-                );
+            let lanes = expected
+                .iter()
+                .map(|(input, _)| lane(input.data.name()))
+                .collect::<std::collections::BTreeSet<_>>();
+            for lane_name in lanes {
+                let received = records
+                    .iter()
+                    .filter(|record| lane(&names[record.event_id.as_str()]) == lane_name)
+                    .collect::<Vec<_>>();
+                let in_lane = expected
+                    .iter()
+                    .filter(|(input, _)| lane(input.data.name()) == lane_name)
+                    .collect::<Vec<_>>();
+                assert_eq!(received.len(), in_lane.len(), "{lane_name}");
+                for (record, (input, expected)) in received.into_iter().zip(in_lane) {
+                    assert_eq!(record.event_id, input.id.as_str().unwrap());
+                    assert_eq!(record.created_ms, 42);
+                    assert!(record.durable.is_none());
+                    let public = v5::PublicEvent::decode(record.event.payload.as_slice()).unwrap();
+                    assert_eq!(
+                        std::mem::discriminant(public.kind.as_ref().unwrap()),
+                        std::mem::discriminant(expected.kind.as_ref().unwrap()),
+                        "{}",
+                        input.data.name()
+                    );
+                }
             }
         }
         let request = client
@@ -668,6 +704,28 @@ async fn project_directory_forget_publishes_after_storage_change_and_only_to_glo
         assert!(publications(&client, &own).is_empty());
         let _: v5::ProjectForgetResult = support::wire::ask(&mut client, "project.forget", support::machine(), request).await;
         assert_eq!(publications(&client, &global).len(), 1);
+        server.shutdown().await.unwrap();
+    }).await.unwrap();
+}
+
+#[compio::test]
+async fn lsp_updates_keep_the_location_ref_on_the_real_wire() {
+    let _serial = SERIAL.lock().await;
+    ycoding_core::exec::timeout(Duration::from_secs(30), async {
+        let server = start(services(LocalAuth::disabled(), true), standard().unwrap()).await;
+        let mut client = Client::open(server.address(), &[]).await.unwrap();
+        let global = subscribe(&mut client, global()).await;
+        let own = subscribe(&mut client, session_scope("ses_prompt")).await;
+        let location = location::Ref::decode(&parse_json(r#"{"directory":"/project"}"#).unwrap()).unwrap();
+        let data = Data::decode("lsp.updated", &parse_json("{}").unwrap()).unwrap();
+        assert!(matches!(data, Data::LspUpdated(_)));
+        assert_eq!(data.name(), "lsp.updated");
+        world().core.events.publish(Ephemeral { id: "evt_lsp_updated".into(), created: 42, session: data.session().unwrap(), data, location: Some(location), metadata: None });
+        until(&mut client, |client| !publications(client, &global).is_empty()).await;
+        let events = publications(&client, &global);
+        assert_eq!(events.len(), 1);
+        assert!(matches!(&events[0], v5::public_event::Kind::LspUpdated(value) if value.location.as_ref().is_some_and(|location| support::units(&location.directory) == "/project")));
+        assert!(publications(&client, &own).is_empty());
         server.shutdown().await.unwrap();
     }).await.unwrap();
 }

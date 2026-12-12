@@ -1,0 +1,164 @@
+export type TranscriptLinkSegment =
+  | { readonly kind: "text"; readonly text: string }
+  | { readonly kind: "url"; readonly text: string; readonly href: string }
+  | { readonly kind: "file"; readonly text: string; readonly reference: FileReference }
+
+export type FileReference = {
+  readonly raw: string
+  readonly path: string
+  readonly line?: number
+  readonly column?: number
+}
+
+export type ResolvedFileReference = FileReference & {
+  readonly resolvedPath: string
+  readonly display: string
+}
+
+export function safeHref(href: string): string | undefined {
+  if (!URL.canParse(href)) return undefined
+  const url = new URL(href)
+  return url.protocol === "http:" || url.protocol === "https:" || url.protocol === "mailto:" ? url.href : undefined
+}
+
+const fileExtensionPattern = /\.[A-Za-z][A-Za-z0-9]{0,11}$/
+const windowsAbsPattern = /^[A-Za-z]:[\\/]/
+const schemePattern = /^[A-Za-z][A-Za-z0-9+.-]*:/
+
+function decodePath(value: string): string {
+  return value.replace(/%([0-9A-Fa-f]{2})/g, (match, hex: string) => {
+    const code = Number.parseInt(hex, 16)
+    return Number.isNaN(code) || code < 0x20 ? match : String.fromCharCode(code)
+  })
+}
+
+function splitPathAndPosition(raw: string): { readonly path: string; readonly line?: number; readonly column?: number } {
+  const hashMatch = raw.match(/^(.*?)#L(\d+)(?:C(\d+))?$/)
+  if (hashMatch) {
+    return {
+      path: hashMatch[1]!,
+      line: Number(hashMatch[2]),
+      ...(hashMatch[3] === undefined ? {} : { column: Number(hashMatch[3]) }),
+    }
+  }
+  const colonMatch = raw.match(/^(.*?):(\d+)(?::(\d+))?$/)
+  if (colonMatch) {
+    return {
+      path: colonMatch[1]!,
+      line: Number(colonMatch[2]),
+      ...(colonMatch[3] === undefined ? {} : { column: Number(colonMatch[3]) }),
+    }
+  }
+  return { path: raw }
+}
+
+export function parseFileReference(raw: string): FileReference | undefined {
+  const trimmed = raw.trim()
+  if (trimmed.length === 0) return undefined
+  if (trimmed.startsWith("file://")) {
+    const withoutScheme = trimmed.slice("file://".length)
+    const strippedHost = withoutScheme.startsWith("localhost/") ? withoutScheme.slice("localhost".length) : withoutScheme
+    const parsed = splitPathAndPosition(decodePath(strippedHost))
+    if (parsed.path.length === 0) return undefined
+    return { raw: trimmed, path: parsed.path, ...(parsed.line === undefined ? {} : { line: parsed.line }), ...(parsed.column === undefined ? {} : { column: parsed.column }) }
+  }
+  if (schemePattern.test(trimmed) && !windowsAbsPattern.test(trimmed)) return undefined
+  const parsed = splitPathAndPosition(trimmed)
+  const candidate = parsed.path
+  if (candidate.length === 0 || /^\d+$/.test(candidate)) return undefined
+  const looksAbsolute = candidate.startsWith("/") || candidate.startsWith("~/") || windowsAbsPattern.test(candidate)
+  const looksRelativeWithSlash = (candidate.startsWith("./") || candidate.startsWith("../") || candidate.includes("/"))
+    && !candidate.startsWith("//")
+    && !candidate.endsWith("/")
+  const looksFileWithLine = parsed.line !== undefined && fileExtensionPattern.test(candidate)
+  const hasValidSegments = looksAbsolute
+    ? (candidate.split(/[\\/]/).filter((segment) => segment.length > 0 && segment !== "~").length > 1 || fileExtensionPattern.test(candidate) || parsed.line !== undefined)
+    : looksRelativeWithSlash
+      ? fileExtensionPattern.test(candidate) || parsed.line !== undefined || candidate.startsWith("./") || candidate.startsWith("../")
+      : looksFileWithLine
+  if (!hasValidSegments) return undefined
+  return {
+    raw: trimmed,
+    path: candidate,
+    ...(parsed.line === undefined ? {} : { line: parsed.line }),
+    ...(parsed.column === undefined ? {} : { column: parsed.column }),
+  }
+}
+
+function normalizePosix(path: string): string {
+  const absolute = path.startsWith("/")
+  const stack: string[] = []
+  for (const segment of path.split("/")) {
+    if (segment === "" || segment === ".") continue
+    if (segment === "..") {
+      if (stack.length > 0 && stack.at(-1) !== "..") stack.pop()
+      else if (!absolute) stack.push("..")
+      continue
+    }
+    stack.push(segment)
+  }
+  return `${absolute ? "/" : ""}${stack.join("/")}` || (absolute ? "/" : ".")
+}
+
+export function resolveFileReference(reference: FileReference, baseDirectory?: string): ResolvedFileReference {
+  const path = reference.path
+  const isAbsolute = path.startsWith("/") || path.startsWith("~/") || windowsAbsPattern.test(path)
+  const resolvedPath = isAbsolute || !baseDirectory
+    ? path
+    : normalizePosix(`${baseDirectory.replace(/\/+$/, "")}/${path}`)
+  const suffix = reference.line === undefined ? "" : `:${reference.line}${reference.column === undefined ? "" : `:${reference.column}`}`
+  return { ...reference, resolvedPath, display: `${resolvedPath}${suffix}` }
+}
+
+const linkTokenPattern = /\bhttps?:\/\/[^\s<>"'`]+|file:\/\/[^\s<>"'`]+|(?:(?:\.\.?\/|~\/|\/)(?:[A-Za-z0-9._@-]+\/)*[A-Za-z0-9._@-]+(?:(?::\d+(?::\d+)?)|(?:#L\d+(?:C\d+)?))?)|(?:[A-Za-z0-9._@-]+(?:\/[A-Za-z0-9._@-]+)+\.[A-Za-z][A-Za-z0-9]{0,11}(?::\d+(?::\d+)?)?)|(?:[A-Za-z0-9._@-]+\.[A-Za-z][A-Za-z0-9]{0,11}:\d+(?::\d+)?)/g
+
+function trimTrailingPunctuation(token: string): string {
+  let end = token.length
+  while (end > 0) {
+    const ch = token[end - 1]!
+    if (/[.,;:!?]/.test(ch)) {
+      end -= 1
+      continue
+    }
+    if (ch === ")" && (token.slice(0, end).match(/\(/g)?.length ?? 0) < (token.slice(0, end).match(/\)/g)?.length ?? 0)) {
+      end -= 1
+      continue
+    }
+    if (ch === "]" && (token.slice(0, end).match(/\[/g)?.length ?? 0) < (token.slice(0, end).match(/\]/g)?.length ?? 0)) {
+      end -= 1
+      continue
+    }
+    break
+  }
+  return token.slice(0, end)
+}
+
+export function detectTranscriptLinks(text: string): readonly TranscriptLinkSegment[] {
+  if (text.length === 0) return []
+  const segments: TranscriptLinkSegment[] = []
+  let cursor = 0
+  for (const match of text.matchAll(linkTokenPattern)) {
+    const start = match.index ?? 0
+    if (start < cursor) continue
+    const raw = match[0]
+    const prev = start > 0 ? text[start - 1]! : ""
+    if (prev !== "" && /[A-Za-z0-9_@=]/.test(prev) && !raw.startsWith("http") && !raw.startsWith("file://")) continue
+    const candidate = trimTrailingPunctuation(raw)
+    if (candidate.length === 0) continue
+    if (candidate.startsWith("http://") || candidate.startsWith("https://")) {
+      const href = safeHref(candidate)
+      if (!href) continue
+      if (start > cursor) segments.push({ kind: "text", text: text.slice(cursor, start) })
+      segments.push({ kind: "url", text: candidate, href })
+      cursor = start + candidate.length
+      continue
+    }
+    const file = parseFileReference(candidate)
+    if (!file) continue
+    if (start > cursor) segments.push({ kind: "text", text: text.slice(cursor, start) })
+    segments.push({ kind: "file", text: candidate, reference: file })
+    cursor = start + candidate.length
+  }
+  if (cursor < text.length) segments.push({ kind: "text", text: text.slice(cursor) })
+  return segments
+}

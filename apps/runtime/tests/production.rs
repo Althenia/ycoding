@@ -756,15 +756,15 @@ async fn production_flow(host: &production_owner::Host) {
         loop {
             publication.tick().await;
             core.sessions
-                .request_usage(Some(&usage_session), None)
+                .request_usage(Some(&usage_session), None, None)
                 .unwrap();
             core.sessions
-                .request_usage(Some(&usage_session), Some(&usage_report))
+                .request_usage(Some(&usage_session), None, Some(&usage_report))
                 .unwrap();
-            let summary = core.sessions.usage(&usage_session).map(|_| ());
+            let summary = core.sessions.usage(&usage_session, None).map(|_| ());
             let report = core
                 .sessions
-                .usage_report(&usage_session, &usage_report)
+                .usage_report(&usage_session, None, &usage_report)
                 .map(|_| ());
             let mut ready = true;
             for result in [summary, report] {
@@ -792,6 +792,7 @@ async fn production_flow(host: &production_owner::Host) {
                 params: v5::SessionUsageRequestParams {
                     session_id: support::text("ses_production"),
                 },
+                query: None,
             }
             .encode_to_vec(),
         )
@@ -1138,6 +1139,7 @@ async fn production_flow(host: &production_owner::Host) {
             "goal",
             "grep",
             "interaction",
+            "lsp",
             "meeting_history",
             "memory",
             "patch",

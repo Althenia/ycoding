@@ -1,4 +1,5 @@
-import { For, Show, createEffect, createMemo, createSignal, createUniqueId, onCleanup, type JSX } from "solid-js"
+import { For, Show, createEffect, createMemo, createSignal, createUniqueId, onCleanup, useContext, type JSX } from "solid-js"
+import { Portal } from "solid-js/web"
 import { Icon } from "../../ui/icon"
 import { Collapsible } from "../../ui/collapsible"
 import { remoteDotsPeerLabel } from "@ycoding-ai/remote"
@@ -26,7 +27,24 @@ import {
   type ShellOutputView,
   type ToolContentBlock,
 } from "../projection"
-import { assistantCopyText, capturedChangesVisible, dotSteerReceipt, familyTaskActivity, latestPromptProcessing, promptReceipt, reasoningSummary, shellOutputPaging, transcriptActivity, userMessageDisplay } from "../view-model"
+import { ToolInvocation } from "../presentation/tool-invocation"
+import { escapeDisplayText, toolDisplayName, toolSourceLabel } from "../presentation/tool-display"
+import {
+  canUndoOrEditMessage,
+  capturedChangesVisible,
+  clampOverlayPosition,
+  draftWithEditedMessage,
+  dotSteerReceipt,
+  familyTaskActivity,
+  latestPromptProcessing,
+  messageCopyText,
+  promptReceipt,
+  reasoningSummary,
+  shellOutputPaging,
+  shouldOpenMessageOverlay,
+  transcriptActivity,
+  userMessageDisplay,
+} from "../view-model"
 import { parentAnswer, questionAnswerState, questionHistory } from "../question-history"
 import { FormAssessment } from "./form-request"
 import { DecisionActions } from "./decision-actions"
@@ -36,7 +54,9 @@ import { humanReviewText, readGradedAnswers } from "../decision-grades"
 import { DecisionGrades, DecisionProvenance } from "./decision-grades"
 import { ProjectEscalationNote } from "./project-escalation"
 import { guardrailWaiting } from "../guardrail-wait"
-import { Markdown } from "./markdown"
+import { LinkifiedText, Markdown, MarkdownClipboard, MarkdownLinkContext } from "./markdown"
+import type { ResolvedFileReference } from "./transcript-links"
+import { copyText as copyToClipboard } from "./clipboard"
 import { DotTrail } from "./dot-trail"
 import { SharedCompactionDivider, SharedDeliveryStatus, SharedMessageTurn, SharedTurnHead } from "./shared-workspace"
 import { FileChangeCard } from "./file-change-card"
@@ -102,6 +122,33 @@ export function toolPartExpanded(input: {
   return false
 }
 
+export function toolInputDisplay(part: Pick<ToolPartView, "status" | "input" | "inputText">): string | undefined {
+  const hasParsed = part.input !== undefined && Object.keys(part.input).length > 0
+  if (part.status !== "streaming" && hasParsed) return JSON.stringify(part.input, null, 2)
+  if (part.inputText !== undefined) return part.inputText
+  if (part.input !== undefined) return JSON.stringify(part.input, null, 2)
+  return undefined
+}
+
+export function toolStatusLabel(part: Pick<ToolPartView, "name" | "status" | "rawStatus" | "structured">): string {
+  if (part.name.toLowerCase() === "subagent" && part.structured?.status === "running") return "Background"
+  if (part.status === "streaming") return "Preparing input"
+  if (part.status === "running") return "Running"
+  if (part.status === "completed") return "Completed"
+  if (part.status === "unknown") return part.rawStatus ? escapeDisplayText(part.rawStatus) : "Unknown"
+  return "Failed"
+}
+
+export function toolNestedInvocations(part: Pick<ToolPartView, "callID" | "name" | "status" | "input" | "structured">): readonly ToolInvocation.Invocation[] {
+  if (!Array.isArray(part.structured?.toolCalls) || part.structured.toolCalls.length === 0) return []
+  return ToolInvocation.list({
+    type: "tool",
+    id: part.callID,
+    name: "execute",
+    state: { status: part.status, input: part.input, structured: part.structured },
+  })
+}
+
 /**
  * Renders the text the client holds: a collapsed preview by default, the whole
  * available page once expanded. The toggle appears only when the preview is shorter
@@ -113,10 +160,10 @@ function BoundedText(props: { readonly text: string }): JSX.Element {
   return (
     <>
       <pre class="output" tabindex="0">
-        <code>{expanded() ? props.text : preview().text}</code>
+        <code><LinkifiedText text={expanded() ? props.text : preview().text} /></code>
       </pre>
       <Show when={preview().hasMore}>
-        <button type="button" class="button button--ghost button--small" onClick={() => setExpanded(!expanded())}>
+        <button type="button" class="button button--ghost button--small" onClick={(event) => { event.stopPropagation(); setExpanded(!expanded()) }}>
           {expanded() ? "Show less" : "Show more"}
         </button>
       </Show>
@@ -204,13 +251,10 @@ function ToolPart(props: { readonly part: () => ToolPartView; readonly messageID
   const markdownOutput = () => props.part().name === "subagent" || props.part().name === "question"
   const tone = () => toolTone(props.part())
   const graded = () => props.part().name === "decision" ? readGradedAnswers(props.part().structured) : []
-  const statusLabel = () => {
-    if (props.part().name.toLowerCase() === "subagent" && props.part().structured?.status === "running") return "Background"
-    if (props.part().status === "streaming") return "Preparing input"
-    if (props.part().status === "running") return "Running"
-    if (props.part().status === "completed") return "Completed"
-    return "Failed"
-  }
+  const invocations = createMemo(() => toolNestedInvocations(props.part()))
+  const sourceBadge = () => toolSourceLabel(props.part().name, props.part().structured, props.part().providerExecuted)
+  const inputDisplay = () => toolInputDisplay(props.part())
+  const statusLabel = () => toolStatusLabel(props.part())
   const duration = () => props.part().completed === undefined ? undefined : formatPartDuration(props.part().completed! - (props.part().ran ?? props.part().started ?? props.part().completed!))
   return (
     <article class={`transcript-tool transcript-tool--${tone()}`}>
@@ -220,13 +264,15 @@ function ToolPart(props: { readonly part: () => ToolPartView; readonly messageID
           class="transcript-tool__toggle"
           aria-expanded={expanded()}
           aria-controls={bodyID}
-          onClick={() => {
+          onClick={(event) => {
+            event.stopPropagation()
             setManual(!expanded())
             setTouched(true)
           }}
         >
           <span class="transcript-tool__tag" aria-hidden="true">{tone() === "running" ? <DotTrail /> : <Icon name={tone() === "success" ? "check" : "alert"} size={16} />}</span>
           <span class="transcript-tool__name">{toolSummary(props.part())}</span>
+          <Show when={sourceBadge()}>{(badge) => <span class="transcript-tool__source">{badge()}</span>}</Show>
           <span class="transcript-tool__status">{statusLabel()}{duration() ? ` · ${duration()}` : ""}</span>
           <Icon name={expanded() ? "chevron-down" : "chevron-right"} size={16} />
         </button>
@@ -238,10 +284,22 @@ function ToolPart(props: { readonly part: () => ToolPartView; readonly messageID
             load={() => remote.store.loadMcpApp(remote.state().activeSessionID!, props.messageID, props.part().callID)}
             onOpen={(app) => window.dispatchEvent(new CustomEvent("ycoding:companion-app", { detail: app }))} />
         </Show>
-        <Show when={props.part().input !== undefined || props.part().inputText !== undefined}>
-          <pre class="output" tabindex="0">
-            <code>{props.part().inputText ?? JSON.stringify(props.part().input, null, 2)}</code>
-          </pre>
+        <Show when={inputDisplay() !== undefined}>
+          <BoundedText text={inputDisplay()!} />
+        </Show>
+        <Show when={invocations().length > 0}>
+          <ul class="transcript-tool__invocations" aria-label="Nested tool calls">
+            <For each={invocations()}>{(invocation) => {
+              const inputSummary = invocation.input === undefined ? undefined : typeof invocation.input === "string" ? invocation.input : JSON.stringify(invocation.input)
+              return (
+                <li class="transcript-tool__invocation" data-status={invocation.status}>
+                  <span class="transcript-tool__invocation-name">{toolDisplayName(invocation.name, invocation.structured)}</span>
+                  <Show when={invocation.status}><span class="transcript-tool__invocation-status">{invocation.status}</span></Show>
+                  <Show when={inputSummary}><code class="transcript-tool__invocation-input">{inputSummary!.length > 120 ? `${inputSummary!.slice(0, 117)}…` : inputSummary}</code></Show>
+                </li>
+              )
+            }}</For>
+          </ul>
         </Show>
         <For each={graded()}>{(answer) => <section aria-label={`Graded choice ${answer.name}`}><h4 class="decision-grades__title">{answer.name}</h4><DecisionGrades grades={answer.grades} /></section>}</For>
         <For each={output().content.map(toolContentKey)}>
@@ -251,7 +309,7 @@ function ToolPart(props: { readonly part: () => ToolPartView; readonly messageID
             const image = () => { const current = block(); return current.kind === "image" ? current : undefined }
             const other = () => { const current = block(); return current.kind === "other" ? current : undefined }
             return key.startsWith("text:") ? (
-              <Show when={markdownOutput()} fallback={<pre class="output" tabindex="0"><code>{text()}</code></pre>}><Markdown text={text()} /></Show>
+              <Show when={markdownOutput()} fallback={<pre class="output" tabindex="0"><code><LinkifiedText text={text()} /></code></pre>}><Markdown text={text()} /></Show>
             ) : key.startsWith("image:") ? (
               <ImagePreview src={image()?.uri ?? ""} name={image()?.name ?? "Image"} />
             ) : (
@@ -272,7 +330,7 @@ function ToolPart(props: { readonly part: () => ToolPartView; readonly messageID
         </Show>
         </div>
       </Collapsible>
-      <Show when={props.part().error}><p class="transcript-tool__error" role="status"><span aria-hidden="true">↳ </span>{props.part().error}</p></Show>
+      <Show when={props.part().error}><p class="transcript-tool__error" role="status"><span aria-hidden="true">↳ </span><LinkifiedText text={props.part().error!} /></p></Show>
     </article>
   )
 }
@@ -365,10 +423,159 @@ function TurnHead(props: { readonly children: JSX.Element }): JSX.Element {
   return <SharedTurnHead>{props.children}</SharedTurnHead>
 }
 
+function MessageActionOverlay(props: {
+  readonly anchor: { readonly x: number; readonly y: number }
+  readonly copyText?: string
+  readonly canUndoEdit: boolean
+  readonly onCopy: () => Promise<boolean>
+  readonly onUndo: () => Promise<string | undefined>
+  readonly onEdit: () => Promise<string | undefined>
+  readonly onClose: () => void
+}): JSX.Element {
+  const [busy, setBusy] = createSignal(false)
+  const [error, setError] = createSignal<string>()
+  const [position, setPosition] = createSignal(clampOverlayPosition({
+    x: props.anchor.x,
+    y: props.anchor.y,
+    width: props.canUndoEdit ? 232 : 112,
+    height: 44,
+    viewportWidth: typeof window === "undefined" ? 1280 : window.innerWidth,
+    viewportHeight: typeof window === "undefined" ? 800 : window.innerHeight,
+  }))
+  let surface: HTMLDivElement | undefined
+
+  createEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== "Escape") return
+      event.preventDefault()
+      event.stopPropagation()
+      props.onClose()
+    }
+    const onPointerDown = (event: PointerEvent) => {
+      const target = event.target instanceof Node ? event.target : null
+      if (surface && target && surface.contains(target)) return
+      props.onClose()
+    }
+    window.addEventListener("keydown", onKeyDown, { capture: true })
+    window.addEventListener("pointerdown", onPointerDown, { capture: true })
+    onCleanup(() => {
+      window.removeEventListener("keydown", onKeyDown, { capture: true })
+      window.removeEventListener("pointerdown", onPointerDown, { capture: true })
+    })
+  })
+
+  const measure = (element: HTMLDivElement) => {
+    surface = element
+    queueMicrotask(() => {
+      const rect = element.getBoundingClientRect()
+      if (rect.width === 0 || rect.height === 0) return
+      setPosition(clampOverlayPosition({
+        x: props.anchor.x,
+        y: props.anchor.y,
+        width: rect.width,
+        height: rect.height,
+        viewportWidth: window.innerWidth,
+        viewportHeight: window.innerHeight,
+      }))
+    })
+  }
+
+  const runCopy = async () => {
+    if (busy()) return
+    setBusy(true)
+    setError(undefined)
+    const ok = await props.onCopy()
+    setBusy(false)
+    if (ok) props.onClose()
+    else setError("Copy failed — clipboard unavailable.")
+  }
+
+  const runUndo = async () => {
+    if (busy()) return
+    setBusy(true)
+    setError(undefined)
+    const message = await props.onUndo()
+    setBusy(false)
+    if (message === undefined) props.onClose()
+    else setError(message)
+  }
+
+  const runEdit = async () => {
+    if (busy()) return
+    setBusy(true)
+    setError(undefined)
+    const message = await props.onEdit()
+    setBusy(false)
+    if (message === undefined) props.onClose()
+    else setError(message)
+  }
+
+  return (
+    <Portal>
+      <div
+        ref={measure}
+        class="message-action-overlay"
+        role="menu"
+        aria-label="Message actions"
+        style={{ "inset-inline-start": `${position().left}px`, "inset-block-start": `${position().top}px` }}
+        onClick={(event) => event.stopPropagation()}
+      >
+        <div class="message-action-overlay__actions">
+          <Show when={props.copyText !== undefined}>
+            <button type="button" role="menuitem" class="message-action-overlay__button" disabled={busy()} onClick={() => void runCopy()}>
+              <Icon name="copy" size={14} /><span>Copy</span>
+            </button>
+          </Show>
+          <Show when={props.canUndoEdit}>
+            <button type="button" role="menuitem" class="message-action-overlay__button" disabled={busy()} onClick={() => void runEdit()}>
+              <Icon name="edit" size={14} /><span>Edit</span>
+            </button>
+            <button type="button" role="menuitem" class="message-action-overlay__button message-action-overlay__button--danger" disabled={busy()} onClick={() => void runUndo()}>
+              <Icon name="undo" size={14} /><span>Undo</span>
+            </button>
+          </Show>
+        </div>
+        <Show when={error()}>{(text) => <p class="message-action-overlay__error" role="alert">{text()}</p>}</Show>
+      </div>
+    </Portal>
+  )
+}
+
 export function MessageRow(props: { readonly message: () => RemoteMessageView; readonly continued?: boolean; readonly head?: boolean }): JSX.Element {
   const kind = () => props.message().kind
   const remote = useRemote()
+  const nativeCopy = useContext(MarkdownClipboard)
   const selectedView = () => remote.state().view
+  const sessionDirectory = () => remote.state().selectedSessionInfo?.directory
+    ?? remote.state().sessions.find((session) => session.id === remote.state().activeSessionID)?.directory
+  const [overlayAnchor, setOverlayAnchor] = createSignal<{ readonly x: number; readonly y: number }>()
+  const [linkNotice, setLinkNotice] = createSignal<string>()
+  let linkNoticeTimer: ReturnType<typeof setTimeout> | undefined
+  let pointerOrigin: { readonly x: number; readonly y: number } | undefined
+  onCleanup(() => clearTimeout(linkNoticeTimer))
+
+  const showLinkNotice = (text: string) => {
+    setLinkNotice(text)
+    clearTimeout(linkNoticeTimer)
+    linkNoticeTimer = setTimeout(() => setLinkNotice(undefined), 2800)
+  }
+
+  const writeClipboard = async (text: string): Promise<boolean> => {
+    if (nativeCopy) return nativeCopy(text).then(() => true, () => false)
+    return copyToClipboard(text)
+  }
+
+  const handleOpenFile = (reference: ResolvedFileReference) => {
+    const changed = selectedView()?.capturedChanges?.some((file) =>
+      file.path === reference.path || file.path === reference.resolvedPath || reference.resolvedPath.endsWith(`/${file.path}`))
+    if (changed) {
+      window.dispatchEvent(new CustomEvent("ycoding:open-companion", { detail: "changes" }))
+      showLinkNotice(`Opened ${reference.display} in Changes`)
+      return
+    }
+    showLinkNotice(`Cannot open ${reference.display}: the browser has no file access on the machine running this Session`)
+  }
+
   const fileChanges = () => selectedView()?.capturedChanges?.filter((group) => group.placementMessageID === props.message().id) ?? []
   const showFileChanges = () => remote.state().activeSessionID === selectedView()?.id && fileChanges().length > 0 &&
     capturedChangesVisible(selectedView()?.status, selectedView()?.messages ?? [], props.message().id)
@@ -389,6 +596,8 @@ export function MessageRow(props: { readonly message: () => RemoteMessageView; r
   const guardrail = () => { const message = props.message(); return message.kind === "system" ? message.guardrail : undefined }
   const display = createMemo(() => { const message = props.message(); return message.kind === "user" ? userMessageDisplay(message) : userMessageDisplay({ text: "" }) })
   const sendMutation = () => remote.state().mutations.find((mutation) => (mutation.kind === "prompt" || mutation.kind === "command") && mutation.id === props.message().id && mutation.sessionID === remote.state().activeSessionID)
+  const unadmittedIDs = createMemo(() => new Set(remote.state().mutations.filter((mutation) => mutation.kind === "prompt" || mutation.kind === "command").map((mutation) => mutation.id)))
+  const canUndoEdit = () => canUndoOrEditMessage(props.message(), unadmittedIDs())
   const receipt = () => {
     const message = props.message()
     const processing = latestPromptProcessing(selectedView()?.status, selectedView()?.messages ?? [], message.id)
@@ -400,11 +609,7 @@ export function MessageRow(props: { readonly message: () => RemoteMessageView; r
     const time = "created" in message && typeof message.created === "number" ? new Date(message.created).toLocaleTimeString(undefined, { timeStyle: "short" }) : undefined
     return time === undefined ? receipt()?.detail : `${receipt()?.detail} · ${time}`
   }
-  const copyText = () => {
-    const message = props.message()
-    const text = message.kind === "user" ? message.text : message.kind === "assistant" ? assistantCopyText(message) : steer()?.text ?? ""
-    return text.trim() === "" ? undefined : text
-  }
+  const copyText = () => messageCopyText(props.message())
   const turnDetail = () => {
     const message = assistantOf(props.message())
     if (!message) return ""
@@ -424,10 +629,32 @@ export function MessageRow(props: { readonly message: () => RemoteMessageView; r
     const message = props.message()
     return steer() !== undefined && message.kind === "synthetic" && message.pending ? (message.delivery ?? "steer") : undefined
   }
+  const supportsOverlay = () => {
+    const message = props.message()
+    return (message.kind === "user" || message.kind === "assistant" || message.kind === "synthetic" || message.kind === "system" || message.kind === "shell")
+      && (copyText() !== undefined || canUndoEdit())
+  }
+  const onPointerDown = (event: PointerEvent) => {
+    if (event.button !== 0) return
+    pointerOrigin = { x: event.clientX, y: event.clientY }
+  }
+  const onMessageClick = (event: MouseEvent) => {
+    if (!supportsOverlay()) return
+    const origin = pointerOrigin
+    pointerOrigin = undefined
+    const target = event.target instanceof HTMLElement ? event.target : undefined
+    const interactiveTarget = target?.closest("a, button, summary, input, textarea, select, pre, table, img, dialog, .transcript-image, .transcript-tool, [role='button'], [role='link'], [contenteditable='true']") !== null
+    const selection = typeof window === "undefined" ? null : window.getSelection()
+    const selectionCollapsed = !selection || selection.isCollapsed
+    const distancePx = origin ? Math.hypot(event.clientX - origin.x, event.clientY - origin.y) : 0
+    if (!shouldOpenMessageOverlay({ distancePx, selectionCollapsed, interactiveTarget })) return
+    setOverlayAnchor({ x: event.clientX, y: event.clientY })
+  }
   return (
     <Show when={kind() !== "notice"} fallback={<p class="notice">{noticeText(props.message())}</p>}>
       <Show when={!hiddenEmptySteer()}>
-      <SharedMessageTurn kind={kind()} bubble={steer() !== undefined} origin={dotOrigin() ? "chatgpt" : undefined} steer={steer() !== undefined || dotsDelivery() === "steer"} copyText={copyText()} actions={<Show when={ownMessage()}><MessageDelete eligible={userState(props.message()) === "promoted"} onDelete={() => remote.store.deleteMessage(props.message().id)} /></Show>} articleLabel={steer() !== undefined ? "Dot steer prompt" : undefined} deliveryState={steerDeliveryState()} markdownText={steer()?.text ?? (display().text || undefined)} bubbleAttachments={display().images.length > 0 || display().files.length > 0 ? <>
+      <MarkdownLinkContext.Provider value={{ baseDirectory: sessionDirectory, onOpenFile: handleOpenFile }}>
+      <SharedMessageTurn kind={kind()} bubble={steer() !== undefined} origin={dotOrigin() ? "chatgpt" : undefined} steer={steer() !== undefined || dotsDelivery() === "steer"} copyText={copyText()} onPointerDown={onPointerDown} onClick={onMessageClick} actions={<Show when={ownMessage()}><MessageDelete eligible={userState(props.message()) === "promoted"} onDelete={() => remote.store.deleteMessage(props.message().id)} /></Show>} articleLabel={steer() !== undefined ? "Dot steer prompt" : undefined} deliveryState={steerDeliveryState()} markdownText={steer()?.text ?? (display().text || undefined)} bubbleAttachments={display().images.length > 0 || display().files.length > 0 ? <>
             <Show when={display().images.length > 0}><span class="transcript-message__images" aria-label={`${display().images.length} attached image${display().images.length === 1 ? "" : "s"}`} role="group">
               <For each={imageKeys()}>{(key) => {
                 const image = () => display().images[Number(key.slice(0, key.indexOf(":")))]!
@@ -448,6 +675,31 @@ export function MessageRow(props: { readonly message: () => RemoteMessageView; r
         </Show>
 
       </>} unavailable={oversized()?.state === "error" ? "Content too large or unavailable" : oversized()?.state === "pending" ? "Waiting for content" : "Loading content"} onRetry={oversized()?.state === "error" ? () => void remote.store.loadOversizedMessage(props.message().id) : undefined} peerLabel={peer()} peerText={systemText(props.message())} compaction={<CompactionDivider message={props.message} />} recall={<Show when={recallOf(props.message())}>{(entry) => <RecallEntryView entry={entry()} />}</Show>} lifecycle={<Show when={lifecycleOf(props.message())}>{(entry) => <LifecycleEntryView entry={entry()} />}</Show>} />
+      <Show when={linkNotice()}>{(text) => <p class="transcript-link-toast" role="status" aria-live="polite">{text()}</p>}</Show>
+      <Show when={overlayAnchor()}>{(anchor) => (
+        <MessageActionOverlay
+          anchor={anchor()}
+          copyText={copyText()}
+          canUndoEdit={canUndoEdit()}
+          onCopy={async () => {
+            const text = copyText()
+            return text === undefined ? false : writeClipboard(text)
+          }}
+          onUndo={() => remote.store.settlePendingInput("remove", props.message().id)}
+          onEdit={async () => {
+            const message = props.message()
+            const sessionID = remote.state().activeSessionID
+            const result = await remote.store.settlePendingInput("remove", message.id)
+            if (result === undefined && message.kind === "user" && sessionID !== undefined) {
+              remote.store.setDraft(sessionID, draftWithEditedMessage(remote.state().drafts[sessionID] ?? "", message.text))
+              window.dispatchEvent(new Event("ycoding:composer-expand"))
+            }
+            return result
+          }}
+          onClose={() => setOverlayAnchor(undefined)}
+        />
+      )}</Show>
+      </MarkdownLinkContext.Provider>
       </Show>
     </Show>
   )

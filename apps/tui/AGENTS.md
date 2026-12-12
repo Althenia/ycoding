@@ -18,6 +18,7 @@ The crate is one binary (`src/main.rs`) with no library target. Almost every mod
 | `src/session.rs` | The `App` state, the event loop, reconnect and prompt submission |
 | `src/feed.rs`, `src/wire.rs`, `src/transcript.rs` | The `index` and per-Session `session/<id>/live` event tracks (with legacy fallback), JSON field access to client results, the resident transcript, watermark and `LiveOverlay` delta state |
 | `src/view.rs`, `src/message.rs`, `src/rail.rs`, `src/chrome.rs` | Frame composition, transcript rows, sidebar and footer |
+| `src/text_selection.rs`, `src/message_menu.rs` | Content-anchored transcript selection and canonical copy, and the message action menu |
 | `src/terminal.rs`, `src/terminal_text.rs`, `src/theme.rs` | The `Frame` cell model, the ratatui draw backend, escaping of untrusted text, theme resolution |
 | `src/dialog.rs`, `src/dock.rs`, `src/decision.rs`, `src/review_dialog.rs` | Dialog panels, the decision dock and typed decision settlement |
 | `src/composer.rs`, `src/composer_editor.rs`, `src/keymap.rs`, `src/palette.rs`, `src/slash.rs` | Prompt editing, key bindings, command palette and slash commands |
@@ -40,6 +41,7 @@ The crate is one binary (`src/main.rs`) with no library target. Almost every mod
 - `assets/cli-surface.json` maps `ycoding api` names to operations; `api.rs` resolves each against `OPERATIONS` and accepts only operations whose roles include `LocalClient`.
 - Do not add a keybinding without an entry in `keymap.rs`; `docs/configuration.md` names that file as the authority for `keybinds`.
 - `ycoding update` runs only the installer embedded from `script/install.sh`; never add a second archive, checksum or signature check here or execute a downloaded script. Restart the service through the newly installed `ycoding service restart`, never in-process, because this process carries the previous `VERSION`.
+- `ycoding service compact` stops the managed runtime if running, invokes the bundled sibling `ycoding-runtime compact` binary to compact the closed store offline (`CompactionMode::Maximum`), and restarts the service if it was running; `ycoding-tui` never opens or depends on `ycoding-store`.
 - `main` installs the `ycoding-crash` panic hook first (component `tui`). It records only a fatal main-thread panic, once, and keeps the original panic report and exit behavior; never add panic text, paths or payloads to it ([crash records](../../docs/runtime.md#crash-records)).
 
 ## Changing it

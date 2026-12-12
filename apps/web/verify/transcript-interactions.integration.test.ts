@@ -1,0 +1,470 @@
+import { afterAll, beforeAll, describe, expect, test } from "bun:test"
+import { launchBrowser, decodeArray, decodeBoolean, decodeNumber, decodeRecord, decodeString, type Page } from "./cdp"
+
+const port = 4877
+const browserPath = process.env.YCODING_WEB_CHROME
+if (!browserPath) throw new Error("Set YCODING_WEB_CHROME to an installed Chromium or Chrome executable.")
+const origin = `http://127.0.0.1:${port}`
+let server: ReturnType<typeof Bun.spawn> | undefined
+let browser: Awaited<ReturnType<typeof launchBrowser>> | undefined
+
+beforeAll(async () => {
+  server = Bun.spawn(["bun", "run", "dev", "--", "--host", "127.0.0.1", "--port", `${port}`, "--strictPort"], { cwd: import.meta.dir.replace(/\/verify$/, ""), env: { ...process.env, YCODING_WEB_VERIFY: "1" }, stdout: "ignore", stderr: "ignore" })
+  for (let index = 0; index < 100 && !(await ready()); index++) await Bun.sleep(100)
+  if (!(await ready())) throw new Error("Vite did not start")
+  browser = await launchBrowser(browserPath, 1440, 900)
+}, 30_000)
+afterAll(async () => { await browser?.close(); server?.kill(); if (server) await server.exited })
+
+async function ready() { return fetch(`${origin}/verify/remote.html`).then((response) => response.ok, () => false) }
+async function wait(page: Page, expression: string) {
+  for (let count = 0; count < 200; count++) {
+    if (await page.evaluate(`Boolean(${expression})`)) return
+    await Bun.sleep(50)
+  }
+  throw new Error(`Condition did not settle: ${expression}`)
+}
+const frames = (page: Page, count = 4) => page.evaluate(`new Promise(resolve => { let left=${count}; const tick=()=>--left ? requestAnimationFrame(tick) : resolve(true); requestAnimationFrame(tick) })`)
+const point = async (page: Page, selector: string, dx = 0.5, dy = 0.5) => {
+  const at = decodeRecord(await page.evaluate(`(() => { const r = document.querySelector(${JSON.stringify(selector)}).getBoundingClientRect(); return { x: r.x + r.width * ${dx}, y: r.y + r.height * ${dy} } })()`))
+  return { x: decodeNumber(at["x"]), y: decodeNumber(at["y"]) }
+}
+async function clickAt(page: Page, x: number, y: number) {
+  await page.mouse("mouseMoved", x, y)
+  await page.mouse("mousePressed", x, y)
+  await page.mouse("mouseReleased", x, y)
+}
+async function click(page: Page, selector: string, dx = 0.5, dy = 0.5) {
+  const at = await point(page, selector, dx, dy)
+  await clickAt(page, at.x, at.y)
+}
+const model = { providerID: "openai", id: "gpt-6" }
+const userRow = (id: string, text: string, created: number) => ({ id, type: "user", text, time: { created, consumed: created + 1 } })
+const assistantRow = (id: string, content: readonly unknown[], created: number) => ({ id, type: "assistant", agent: "god", model, content, time: { created, completed: created + 1 } })
+const textPart = (text: string) => ({ type: "text", text })
+const url = (extra = "") => `${origin}/verify/remote.html?view=chat&team=two&transcriptProbe=1${extra}`
+
+async function open(page: Page, width = 1440, height = 900) {
+  await page.setViewport(width, height)
+  await page.setReducedMotion(true)
+  await page.navigate(url())
+  await wait(page, `document.querySelector('[data-message-id="probe_tail"]') !== null && typeof window.remoteSetSentMessages === 'function'`)
+  await page.evaluate(`(() => { document.querySelector('.fixture__banner')?.remove(); document.querySelector('.fixture__controls')?.remove(); const fixture = document.querySelector('.fixture'); fixture.style.height = '100dvh'; fixture.style.minHeight = '0' })()`)
+  await frames(page)
+}
+async function inject(page: Page, rows: readonly unknown[], ready: string) {
+  await page.evaluate(`window.remoteSetSentMessages(${JSON.stringify(rows)}).then(() => true)`)
+  await wait(page, ready)
+  await frames(page, 6)
+}
+
+const richMarkdown = [
+  "Intro with [docs](https://example.com/docs), https://example.org/bare, src/probe.ts:3:7 and docs/missing.md:12. Slash command /help and ratio 1/2.5 stay text.",
+  "",
+  "| Name | Count |",
+  "| :--- | ---: |",
+  "| alpha | 12 |",
+  "| beta | 3 |",
+  "",
+  "```ts",
+  "const a = 1",
+  "  const b = 2",
+  "```",
+  "",
+  "Outro line.",
+].join("\n")
+const richRows = [userRow("msg_ask", "Show me the table", 1), assistantRow("probe_reply_4", [textPart(richMarkdown)], 3)]
+const richReady = `document.querySelector('[data-message-id="probe_reply_4"] .transcript-md table') !== null`
+
+describe("native selection and canonical copy", () => {
+  test("a drag selection across virtualized rows keeps every row between its ends mounted while the edge scrolls the transcript", async () => {
+    const page = await browser!.openPage()
+    try {
+      await open(page, 1440, 560)
+      await wait(page, `document.querySelector('.workspace__scroll').scrollTop > 500`)
+      const scroller = decodeRecord(await page.evaluate(`(() => { const root = document.querySelector('.workspace__scroll'), box = root.getBoundingClientRect(); return { x: (box.left + box.right) / 2, y: (box.top + box.bottom) / 2, bottom: box.bottom - Number.parseFloat(getComputedStyle(root).paddingBottom) } })()`))
+      await page.wheel(decodeNumber(scroller["x"]), decodeNumber(scroller["y"]), 0, -20_000)
+      await wait(page, `document.querySelector('.workspace__scroll').scrollTop === 0`)
+      await frames(page, 6)
+      const start = await point(page, `li[data-index="1"] .transcript-md p`, 0.1, 0.5)
+      const edge = decodeNumber(scroller["bottom"]) - 12
+      await page.mouse("mouseMoved", start.x, start.y)
+      await page.mouse("mousePressed", start.x, start.y)
+      await page.mouse("mouseMoved", start.x + 40, start.y + 40, true)
+      await page.mouse("mouseMoved", start.x + 40, edge, true)
+      const startedAt = decodeNumber(await page.evaluate(`document.querySelector('.workspace__scroll').scrollTop`))
+      for (let step = 0; step < 16; step++) {
+        await page.mouse("mouseMoved", start.x + 40 + (step % 2), edge - (step % 2), true)
+        await Bun.sleep(60)
+      }
+      expect(decodeNumber(await page.evaluate(`document.querySelector('.workspace__scroll').scrollTop`))).toBeGreaterThan(startedAt + 150)
+      for (let step = 0; step < 3; step++) await page.wheel(start.x + 40, edge, 0, 1_500)
+      await Bun.sleep(300)
+      const end = decodeRecord(await page.evaluate(`(() => { const limit = ${edge} - 24; const paragraph = [...document.querySelectorAll('li[data-index] .transcript-md p')].filter((node) => node.getBoundingClientRect().bottom < limit && node.getBoundingClientRect().top > 120).at(-1); const box = paragraph.getBoundingClientRect(); return { x: box.left + 200, y: box.top + box.height / 2 } })()`))
+      await page.mouse("mouseMoved", decodeNumber(end["x"]), decodeNumber(end["y"]), true)
+      await frames(page, 6)
+      const state = decodeRecord(await page.evaluate(`(() => {
+        const selection = getSelection()
+        const index = (node) => { const row = (node instanceof Element ? node : node?.parentElement)?.closest('[data-index]'); return row ? Number(row.dataset.index) : -1 }
+        const anchor = index(selection.anchorNode), focus = index(selection.focusNode)
+        const mounted = [...document.querySelectorAll('li[data-index]')].map((row) => Number(row.dataset.index))
+        return { collapsed: selection.isCollapsed, anchor, focus, anchorConnected: selection.anchorNode?.isConnected === true, between: Array.from({ length: Math.max(0, focus - anchor + 1) }, (_, offset) => anchor + offset).every((row) => mounted.includes(row)) }
+      })()`))
+      const selected = decodeString(await page.evaluate(`getSelection().toString()`))
+      await page.mouse("mouseReleased", decodeNumber(end["x"]), decodeNumber(end["y"]))
+      for (const part of [3, 6, 9]) expect(selected).toContain(`Investigate part ${part}`)
+      expect(decodeBoolean(state["collapsed"])).toBe(false)
+      expect(decodeNumber(state["anchor"])).toBe(1)
+      expect(decodeNumber(state["focus"])).toBeGreaterThan(15)
+      expect(decodeBoolean(state["anchorConnected"])).toBe(true)
+      expect(decodeBoolean(state["between"])).toBe(true)
+      const settled = decodeNumber(await page.evaluate(`document.querySelector('.workspace__scroll').scrollTop`))
+      await frames(page, 12)
+      expect(decodeNumber(await page.evaluate(`document.querySelector('.workspace__scroll').scrollTop`))).toBe(settled)
+    } finally { await page.close() }
+  }, 90_000)
+
+  test("an active selection at the bottom keeps the reading position while output streams in", async () => {
+    const page = await browser!.openPage()
+    try {
+      await open(page)
+      await wait(page, `document.querySelector('.workspace__scroll').scrollTop > 500`)
+      await frames(page, 6)
+      await page.evaluate(`(() => { const reply = [...document.querySelectorAll('[data-message-id^="probe_reply_"] p')].at(-1); getSelection().selectAllChildren(reply) })()`)
+      await frames(page, 4)
+      const before = decodeNumber(await page.evaluate(`document.querySelector('.workspace__scroll').scrollTop`))
+      await page.evaluate(`window.transcriptDelta('\\n' + 'Streaming output grows live. '.repeat(120))`)
+      await frames(page, 12)
+      expect(decodeNumber(await page.evaluate(`document.querySelector('.workspace__scroll').scrollTop`))).toBe(before)
+      expect(decodeBoolean(await page.evaluate(`getSelection().isCollapsed`))).toBe(false)
+      expect(decodeBoolean(await page.evaluate(`document.querySelector('[aria-label="Jump to latest"]') !== null`))).toBe(true)
+      await page.evaluate(`document.querySelector('[aria-label="Jump to latest"]').click()`)
+      await wait(page, `(() => { const root = document.querySelector('.workspace__scroll'); return root.scrollHeight - root.clientHeight - root.scrollTop <= 2 })()`)
+      await page.evaluate(`getSelection().removeAllRanges()`)
+      await page.evaluate(`window.transcriptDelta('\\n' + 'Streaming output grows live. '.repeat(120))`)
+      await frames(page, 8)
+      expect(decodeNumber(await page.evaluate(`(() => { const root = document.querySelector('.workspace__scroll'); return root.scrollHeight - root.clientHeight - root.scrollTop })()`))).toBeLessThanOrEqual(2)
+    } finally { await page.close() }
+  }, 60_000)
+
+  test("a wheel scroll away from the bottom keeps the reader's row while output streams in", async () => {
+    const page = await browser!.openPage()
+    try {
+      await open(page)
+      await wait(page, `document.querySelector('.workspace__scroll').scrollTop > 500`)
+      const scroller = decodeRecord(await page.evaluate(`(() => { const box = document.querySelector('.workspace__scroll').getBoundingClientRect(); return { x: (box.left + box.right) / 2, y: (box.top + box.bottom) / 2 } })()`))
+      await page.wheel(decodeNumber(scroller["x"]), decodeNumber(scroller["y"]), 0, -700)
+      await frames(page, 10)
+      await page.evaluate(`(() => { const box = document.querySelector('.workspace__scroll').getBoundingClientRect(); const row = [...document.querySelectorAll('li[data-message-id]')].find((item) => item.getBoundingClientRect().top >= box.top + 8); window.readingRow = row; window.readingTop = row.getBoundingClientRect().top })()`)
+      await page.evaluate(`window.transcriptDelta('\\n' + 'Streaming output grows live. '.repeat(120))`)
+      await frames(page, 12)
+      expect(decodeNumber(await page.evaluate(`Math.abs(window.readingRow.getBoundingClientRect().top - window.readingTop)`))).toBeLessThanOrEqual(1)
+      expect(decodeBoolean(await page.evaluate(`document.querySelector('[aria-label="Jump to latest"]') !== null`))).toBe(true)
+    } finally { await page.close() }
+  }, 60_000)
+
+  test("native copy yields canonical Markdown for whole tables and code and cell text for partial tables, without decorations", async () => {
+    const page = await browser!.openPage()
+    try {
+      await open(page)
+      await inject(page, richRows, richReady)
+      await page.evaluate(`(() => {
+        window.copied = []
+        const original = DataTransfer.prototype.setData
+        DataTransfer.prototype.setData = function (type, text) { window.copied.push({ type, text }); return original.call(this, type, text) }
+        window.addEventListener('copy', (event) => { window.copyPrevented = event.defaultPrevented })
+      })()`)
+      const copied = async () => decodeArray((value: unknown) => decodeRecord(value))(await page.evaluate(`window.copied.splice(0)`)).map((entry) => decodeString(entry["text"]))
+      const select = (script: string) => page.evaluate(`(() => { const message = document.querySelector('[data-message-id="probe_reply_4"]'); const md = message.querySelector('.transcript-md'); const range = document.createRange(); ${script}; getSelection().removeAllRanges(); getSelection().addRange(range) })()`)
+
+      await select(`range.selectNodeContents(md)`)
+      await page.copySelection()
+      await wait(page, `window.copied.length > 0`)
+      expect(await copied()).toEqual([[
+        "Intro with docs, https://example.org/bare, src/probe.ts:3:7 and docs/missing.md:12. Slash command /help and ratio 1/2.5 stay text.",
+        "",
+        "| Name | Count |",
+        "| :--- | ---: |",
+        "| alpha | 12 |",
+        "| beta | 3 |",
+        "",
+        "```ts",
+        "const a = 1",
+        "  const b = 2",
+        "```",
+        "",
+        "Outro line.",
+      ].join("\n")])
+
+      await select(`range.selectNode(md.querySelector('.transcript-md__table'))`)
+      await page.copySelection()
+      await wait(page, `window.copied.length > 0`)
+      expect(await copied()).toEqual(["| Name | Count |\n| :--- | ---: |\n| alpha | 12 |\n| beta | 3 |"])
+
+      await select(`range.selectNode(md.querySelector('.transcript-md__code'))`)
+      await page.copySelection()
+      await wait(page, `window.copied.length > 0`)
+      expect(await copied()).toEqual(["```ts\nconst a = 1\n  const b = 2\n```"])
+
+      await select(`const cells = md.querySelectorAll('tbody td'); range.setStart(cells[0].firstChild, 0); range.setEnd(cells[2].firstChild, 4)`)
+      await page.copySelection()
+      await frames(page, 4)
+      expect(await copied()).toEqual([])
+      expect(decodeBoolean(await page.evaluate(`window.copyPrevented`))).toBe(false)
+      const partial = decodeString(await page.evaluate(`getSelection().toString()`))
+      expect(partial).toContain("alpha")
+      expect(partial).toContain("beta")
+      expect(partial).not.toContain("Copy table")
+      expect(partial).not.toContain("---")
+
+      await select(`const code = md.querySelector('.transcript-md__code'); range.setStart(md.querySelector('p').firstChild, 0); range.setEnd(code.querySelector('code'), 1)`)
+      const decorated = decodeString(await page.evaluate(`getSelection().toString()`))
+      expect(decorated).toContain("const")
+      expect(decorated).not.toContain("Copy code")
+      expect(decorated).not.toContain("Wrap lines")
+      expect(decorated).not.toContain("Copy table")
+    } finally { await page.close() }
+  }, 60_000)
+})
+
+describe("message bubble overlay", () => {
+  const queuedText = "Queued **markdown** text"
+  const queuedRow = { id: "msg_queued", sessionID: "ses_fixture", admittedSeq: 9, timeCreated: Date.now(), type: "user", delivery: "queue", data: { text: queuedText } }
+  const rows = [userRow("msg_sent", "Dispatched prompt", 1), assistantRow("probe_reply_4", [textPart("Agent **reply** with `code`")], 3)]
+  const bubble = (id: string) => `[data-message-id="${id}"] .transcript-message__bubble-text p`
+  const overlay = `.message-action-overlay`
+  const menuLabels = async (page: Page) => decodeArray(decodeString)(await page.evaluate(`[...document.querySelectorAll('.message-action-overlay [role="menuitem"]')].map((item) => item.textContent.trim())`))
+  const stubClipboard = (page: Page, mode: "ok" | "fail") => page.evaluate(`(() => {
+    window.written = []
+    navigator.clipboard.writeText = (text) => ${mode === "ok" ? "{ window.written.push(text); return Promise.resolve() }" : "Promise.reject(new Error('blocked'))"}
+    document.execCommand = () => false
+  })()`)
+  const operations = async (page: Page) => decodeArray((value: unknown) => decodeRecord(value))(await page.evaluate(`window.remotePendingOperations.map((entry) => ({ operation: entry.operation, messageID: entry.input?.messageID }))`))
+
+  test("a click opens Copy for dispatched and agent messages, writes the clipboard and dismisses; drag, selection and links never open it", async () => {
+    const page = await browser!.openPage()
+    try {
+      await open(page)
+      await inject(page, richRows.slice(0, 1).concat([assistantRow("probe_reply_4", [textPart(`${richMarkdown}\n\nAgent **reply**`)], 3)]), richReady)
+      await stubClipboard(page, "ok")
+
+      await click(page, `[data-message-id="probe_reply_4"] .transcript-md > p:last-of-type`, 0.5, 0.5)
+      await wait(page, `document.querySelector('${overlay}') !== null`)
+      expect(await menuLabels(page)).toEqual(["Copy"])
+      await click(page, `${overlay} [role="menuitem"]`)
+      await wait(page, `document.querySelector('${overlay}') === null`)
+      expect(decodeArray(decodeString)(await page.evaluate(`window.written`))).toEqual([`${richMarkdown}\n\nAgent **reply**`])
+
+      const text = await point(page, `[data-message-id="msg_ask"] .transcript-message__bubble-text p`, 0.2, 0.5)
+      await page.mouse("mouseMoved", text.x, text.y)
+      await page.mouse("mousePressed", text.x, text.y)
+      await page.mouse("mouseMoved", text.x + 60, text.y, true)
+      await page.mouse("mouseReleased", text.x + 60, text.y)
+      await frames(page, 4)
+      expect(decodeBoolean(await page.evaluate(`document.querySelector('${overlay}') === null`))).toBe(true)
+
+      await page.evaluate(`getSelection().selectAllChildren(document.querySelector('[data-message-id="probe_reply_4"] .transcript-md > p:last-of-type'))`)
+      await click(page, `[data-message-id="probe_reply_4"] .transcript-md > p:last-of-type`, 0.5, 0.5)
+      await frames(page, 4)
+      expect(decodeBoolean(await page.evaluate(`document.querySelector('${overlay}') === null`))).toBe(true)
+      await page.evaluate(`getSelection().removeAllRanges()`)
+
+      await click(page, `[data-message-id="probe_reply_4"] .transcript-md__table table tbody td`)
+      await click(page, `[data-message-id="probe_reply_4"] .transcript-md__code code`)
+      await frames(page, 4)
+      expect(decodeBoolean(await page.evaluate(`document.querySelector('${overlay}') === null`))).toBe(true)
+    } finally { await page.close() }
+  }, 60_000)
+
+  test("a refused clipboard write keeps the overlay open with an accurate failure and Escape or an outside press dismisses it", async () => {
+    const page = await browser!.openPage()
+    try {
+      await open(page)
+      await inject(page, rows, `document.querySelector('[data-message-id="msg_sent"]') !== null`)
+      await stubClipboard(page, "fail")
+      await click(page, bubble("msg_sent"))
+      await wait(page, `document.querySelector('${overlay}') !== null`)
+      await click(page, `${overlay} [role="menuitem"]`)
+      await wait(page, `document.querySelector('${overlay} [role="alert"]') !== null`)
+      expect(decodeString(await page.evaluate(`document.querySelector('${overlay} [role="alert"]').textContent`))).toBe("Copy failed — clipboard unavailable.")
+      expect(decodeBoolean(await page.evaluate(`document.querySelector('${overlay}') !== null`))).toBe(true)
+
+      await page.pressEscape()
+      await wait(page, `document.querySelector('${overlay}') === null`)
+
+      await click(page, bubble("msg_sent"))
+      await wait(page, `document.querySelector('${overlay}') !== null`)
+      await clickAt(page, 700, 880)
+      await wait(page, `document.querySelector('${overlay}') === null`)
+    } finally { await page.close() }
+  }, 60_000)
+
+  test("the overlay stays inside the viewport at the edges of a phone and a desktop window", async () => {
+    const page = await browser!.openPage()
+    try {
+      for (const [width, height] of [[390, 700], [1440, 900]] as const) {
+        await open(page, width, height)
+        await inject(page, rows, `document.querySelector('[data-message-id="msg_sent"]') !== null`)
+        const box = decodeRecord(await page.evaluate(`(() => { const r = document.querySelector(${JSON.stringify(bubble("msg_sent"))}).getBoundingClientRect(); return { right: r.right - 2, top: r.top + 2, bottom: r.bottom - 2 } })()`))
+        await clickAt(page, decodeNumber(box["right"]), decodeNumber(box["top"]))
+        await wait(page, `document.querySelector('${overlay}') !== null`)
+        await frames(page, 4)
+        const rect = decodeRecord(await page.evaluate(`(() => { const r = document.querySelector('${overlay}').getBoundingClientRect(); return { left: r.left, right: r.right, top: r.top, bottom: r.bottom, width: innerWidth, height: innerHeight } })()`))
+        expect(decodeNumber(rect["left"])).toBeGreaterThanOrEqual(0)
+        expect(decodeNumber(rect["top"])).toBeGreaterThanOrEqual(0)
+        expect(decodeNumber(rect["right"])).toBeLessThanOrEqual(decodeNumber(rect["width"]))
+        expect(decodeNumber(rect["bottom"])).toBeLessThanOrEqual(decodeNumber(rect["height"]))
+        await page.pressEscape()
+        await wait(page, `document.querySelector('${overlay}') === null`)
+      }
+    } finally { await page.close() }
+  }, 60_000)
+
+  test("Undo and Edit appear only for a queued message and Undo removes it only after session.pending.remove succeeds", async () => {
+    const page = await browser!.openPage()
+    try {
+      await open(page)
+      await inject(page, rows, `document.querySelector('[data-message-id="msg_sent"]') !== null`)
+      await page.evaluate(`window.remoteSetPendingInputs(${JSON.stringify([queuedRow])}).then(() => true)`)
+      await wait(page, `document.querySelector('[data-message-id="msg_queued"]') !== null`)
+
+      await click(page, bubble("msg_sent"))
+      await wait(page, `document.querySelector('${overlay}') !== null`)
+      expect(await menuLabels(page)).toEqual(["Copy"])
+      await page.pressEscape()
+      await wait(page, `document.querySelector('${overlay}') === null`)
+
+      await click(page, bubble("msg_queued"))
+      await wait(page, `document.querySelector('${overlay}') !== null`)
+      expect(await menuLabels(page)).toEqual(["Copy", "Edit", "Undo"])
+      expect(await operations(page)).toEqual([])
+      await click(page, `${overlay} .message-action-overlay__button--danger`)
+      await wait(page, `document.querySelector('${overlay}') === null && document.querySelector('[data-message-id="msg_queued"]') === null`)
+      expect(await operations(page)).toEqual([{ operation: "session.pending.remove", messageID: "msg_queued" }])
+    } finally { await page.close() }
+  }, 60_000)
+
+  test("a message the device already dispatched is never reported as withdrawn", async () => {
+    const page = await browser!.openPage()
+    try {
+      await open(page)
+      await inject(page, rows, `document.querySelector('[data-message-id="msg_sent"]') !== null`)
+      await page.evaluate(`window.remoteSetPendingInputs(${JSON.stringify([queuedRow])}).then(() => true)`)
+      await wait(page, `document.querySelector('[data-message-id="msg_queued"]') !== null`)
+      await page.evaluate(`window.remoteStaleInput('msg_queued')`)
+      await click(page, bubble("msg_queued"))
+      await wait(page, `document.querySelector('${overlay}') !== null`)
+      await click(page, `${overlay} .message-action-overlay__button--danger`)
+      await wait(page, `window.remotePendingOperations.length === 1`)
+      await frames(page, 8)
+      expect(await operations(page)).toEqual([{ operation: "session.pending.remove", messageID: "msg_queued" }])
+      const outcome = decodeString(await page.evaluate(`document.querySelector('${overlay} [role="alert"]')?.textContent ?? document.querySelector('[data-message-id="msg_queued"]') === null ? 'settled' : ''`))
+      expect(outcome === "settled" || outcome === "That input is no longer pending.").toBe(true)
+      expect(decodeString(await page.evaluate(`document.body.innerText`))).not.toMatch(/withdrawn|undone/i)
+    } finally { await page.close() }
+  }, 60_000)
+
+  test("Edit withdraws the queued message and puts its text ahead of the unsent composer draft", async () => {
+    const page = await browser!.openPage()
+    try {
+      await open(page)
+      await inject(page, rows, `document.querySelector('[data-message-id="msg_sent"]') !== null`)
+      await page.evaluate(`window.remoteSetPendingInputs(${JSON.stringify([queuedRow])}).then(() => true)`)
+      await wait(page, `document.querySelector('[data-message-id="msg_queued"]') !== null && document.querySelector('.composer-resident .composer__input') !== null`)
+      await click(page, `.composer-resident .composer__input`)
+      for (const character of "draft") await page.pressKey(character, "Key", character.charCodeAt(0), character)
+      await click(page, bubble("msg_queued"))
+      await wait(page, `document.querySelector('${overlay}') !== null`)
+      await click(page, `${overlay} [role="menuitem"]:nth-child(2)`)
+      await wait(page, `document.querySelector('${overlay}') === null`)
+      expect(await operations(page)).toEqual([{ operation: "session.pending.remove", messageID: "msg_queued" }])
+      await wait(page, `document.querySelector('.composer-resident .composer__input').value === ${JSON.stringify(`${queuedText}\n\ndraft`)}`)
+    } finally { await page.close() }
+  }, 60_000)
+})
+
+describe("transcript links and tool display", () => {
+  const overlay = `.message-action-overlay`
+  const reply = `[data-message-id="probe_reply_4"]`
+
+  test("web links open safely in a new tab and never open the overlay", async () => {
+    const page = await browser!.openPage()
+    try {
+      await open(page)
+      await inject(page, richRows, richReady)
+      const links = decodeArray((value: unknown) => decodeRecord(value))(await page.evaluate(`[...document.querySelectorAll('${reply} .transcript-md a')].map((link) => ({ href: link.href, target: link.target, rel: link.rel, text: link.textContent }))`))
+      expect(links.map((link) => link["href"])).toEqual(["https://example.com/docs", "https://example.org/bare"])
+      for (const link of links) {
+        expect(link["target"]).toBe("_blank")
+        expect(decodeString(link["rel"])).toContain("noopener")
+      }
+      await page.evaluate(`window.activated = []; window.addEventListener('click', (event) => { const link = event.target.closest('a'); if (link) { window.activated.push(link.href); event.preventDefault() } }, true)`)
+      await click(page, `${reply} .transcript-md a`)
+      await frames(page, 4)
+      expect(decodeArray(decodeString)(await page.evaluate(`window.activated`))).toEqual(["https://example.com/docs"])
+      expect(decodeBoolean(await page.evaluate(`document.querySelector('${overlay}') === null`))).toBe(true)
+      expect(decodeString(await page.evaluate(`document.querySelector('${reply} .transcript-md p').textContent`))).toContain("Slash command /help and ratio 1/2.5 stay text.")
+      expect(decodeBoolean(await page.evaluate(`[...document.querySelectorAll('${reply} [data-file-ref]')].every((node) => !/help|1\\/2\\.5/.test(node.textContent))`))).toBe(true)
+    } finally { await page.close() }
+  }, 60_000)
+
+  test("a file reference opens the captured Changes or says plainly that it cannot be opened, by mouse and keyboard, without the overlay", async () => {
+    const page = await browser!.openPage()
+    try {
+      await open(page)
+      await inject(page, richRows, richReady)
+      const refs = decodeArray(decodeString)(await page.evaluate(`[...document.querySelectorAll('${reply} [data-file-ref]')].map((node) => node.dataset.fileRef)`))
+      expect(refs).toEqual(["/workspace/ycoding/src/probe.ts:3:7", "/workspace/ycoding/docs/missing.md:12"])
+
+      await click(page, `${reply} [data-file-ref="/workspace/ycoding/docs/missing.md:12"]`)
+      await wait(page, `document.querySelector('.transcript-link-toast') !== null`)
+      expect(decodeString(await page.evaluate(`document.querySelector('.transcript-link-toast').textContent`))).toContain("Cannot open /workspace/ycoding/docs/missing.md:12")
+      expect(decodeBoolean(await page.evaluate(`document.querySelector('${overlay}') === null`))).toBe(true)
+      expect(decodeBoolean(await page.evaluate(`document.querySelector('.rl-pane-tab[data-tab="changes"] [role="tab"][aria-selected="true"]') === null`))).toBe(true)
+
+      await page.evaluate(`document.querySelector('${reply} [data-file-ref="/workspace/ycoding/src/probe.ts:3:7"]').focus()`)
+      await page.pressKey("Enter", "Enter", 13, "\r")
+      await wait(page, `document.querySelector('.rl-pane-tab[data-tab="changes"] [role="tab"][aria-selected="true"]') !== null`)
+      expect(decodeString(await page.evaluate(`document.querySelector('.transcript-link-toast').textContent`))).toContain("Opened /workspace/ycoding/src/probe.ts:3:7 in Changes")
+      expect(decodeBoolean(await page.evaluate(`document.querySelector('${overlay}') === null`))).toBe(true)
+    } finally { await page.close() }
+  }, 60_000)
+
+  test("tool rows show real status, source and duration, link their results and never fabricate success", async () => {
+    const page = await browser!.openPage()
+    try {
+      await open(page)
+      const tool = (id: string, name: string, state: Record<string, unknown>, executed?: boolean) => ({ type: "tool", id, name, ...(executed === undefined ? {} : { executed }), state, time: { created: 100, ran: 101, completed: state["status"] === "running" ? undefined : 2_601 } })
+      await inject(page, [
+        userRow("msg_ask", "Run the tools", 1),
+        assistantRow("probe_reply_4", [
+          tool("call_ok", "shell", { status: "completed", input: { command: "bun test" }, content: [{ type: "text", text: "see https://example.net/result and src/probe.ts:9" }] }),
+          tool("call_mcp", "mcp__github__list_issues", { status: "completed", input: { repo: "ycoding" }, content: [{ type: "text", text: "3 issues" }] }),
+          tool("call_hosted", "web_search", { status: "completed", input: { q: "ycoding" }, content: [{ type: "text", text: "hosted result" }] }, true),
+          tool("call_run", "read", { status: "running", input: { path: "a.ts" }, content: [] }),
+          tool("call_fail", "edit", { status: "error", input: { path: "b.ts" }, content: [], error: { type: "tool", message: "Patch failed near src/probe.ts:4" } }),
+          tool("call_odd", "custom_op", { status: "queued_remote", content: [] }),
+        ], 3),
+      ], `document.querySelectorAll('${reply} .transcript-tool').length === 6`)
+      const rows = decodeArray((value: unknown) => decodeRecord(value))(await page.evaluate(`[...document.querySelectorAll('${reply} .transcript-tool')].map((row) => ({ name: row.querySelector('.transcript-tool__name').textContent, status: row.querySelector('.transcript-tool__status').textContent, source: row.querySelector('.transcript-tool__source')?.textContent ?? '', tone: row.className }))`))
+      expect(rows.map((row) => [row["name"], row["status"], row["source"]])).toEqual([
+        ["bun test", "Completed · 2s", ""],
+        ["Github · List Issues", "Completed · 2s", "MCP"],
+        ["Web Search", "Completed · 2s", "Provider"],
+        ["Read a.ts", "Running", ""],
+        ["Edit b.ts", "Failed · 2s", ""],
+        ["Custom Op", "queued_remote · 2s", ""],
+      ])
+      expect(decodeString(rows[5]!["tone"])).toContain("transcript-tool--attention")
+      expect(decodeString(rows[4]!["tone"])).toContain("transcript-tool--error")
+
+      await click(page, `${reply} .transcript-tool:nth-of-type(1) .transcript-tool__toggle`)
+      await wait(page, `document.querySelector('${reply} .transcript-tool__content a') !== null`)
+      expect(decodeString(await page.evaluate(`document.querySelector('${reply} .transcript-tool__content a').href`))).toBe("https://example.net/result")
+      expect(decodeBoolean(await page.evaluate(`document.querySelector('${reply} .transcript-tool__content [data-file-ref]') !== null`))).toBe(true)
+      expect(decodeString(await page.evaluate(`document.querySelector('${reply} .transcript-tool--error .transcript-tool__error').textContent`))).toContain("Patch failed near")
+      expect(decodeBoolean(await page.evaluate(`document.querySelector('${reply} .transcript-tool--error .transcript-tool__error [data-file-ref]') !== null`))).toBe(true)
+      expect(decodeBoolean(await page.evaluate(`document.querySelector('${overlay}') === null`))).toBe(true)
+    } finally { await page.close() }
+  }, 60_000)
+})

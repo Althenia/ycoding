@@ -24,6 +24,7 @@ pub struct Patch {
     pub paths: Arc<filesystem::Paths>,
     pub files: Arc<mutation::Service>,
     pub policy: Arc<LeafPolicy>,
+    pub lsp: Option<Arc<super::lsp::Hub>>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -214,7 +215,12 @@ impl Tool for Patch {
                     )
                 })
                 .collect::<Vec<_>>();
-            Ok(ToolOutput {
+            let changed = applied
+                .iter()
+                .filter(|item| item.kind != Kind::Delete)
+                .map(|item| std::path::PathBuf::from(&item.target))
+                .collect::<Vec<_>>();
+            let mut output = ToolOutput {
                 structured: ObjectEncoder::new()
                     .field("applied", &applied_values)
                     .field("files", &file_values)
@@ -223,7 +229,9 @@ impl Tool for Patch {
                     text: format!("Success. Updated the following files:\n{}", text.join("\n"))
                         .into(),
                 })],
-            })
+            };
+            super::lsp::append_feedback(&self.lsp, &context, changed, &mut output).await;
+            Ok(output)
         })
     }
 }

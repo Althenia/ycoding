@@ -19,7 +19,7 @@ test("Project rows keep waiting requests and navigation visible while details mo
   })
   const data: ProjectsData = {
     now: () => 1, notice: () => undefined, pending: () => false,
-    freshness: () => ({ stale: false, text: "Updated just now" }),
+    freshness: () => ({ stale: false, text: "Updated just now", cause: undefined, lastGood: "Updated just now" }),
     get remote(): never { throw new Error("Initial Project rows do not read the connection") },
     query: () => query.getCurrentResult(),
     connected: () => true,

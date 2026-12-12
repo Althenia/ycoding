@@ -296,6 +296,8 @@ fn builtin_permission_rules_match_ts_tool_policy_in_order() {
         ("read", "*.env", "ask"),
         ("read", "*.env.*", "ask"),
         ("read", "*.env.example", "allow"),
+        ("lsp_server", "project:*", "ask"),
+        ("lsp_command", "*", "ask"),
     ]
     .map(|(action, resource, effect)| permission::Rule {
         action: action.into(),
@@ -417,7 +419,7 @@ fn user_then_project_overrides_preserve_builtin_identity_and_unspecified_values(
         Some(format!("{}\n\nproject", prompts::PROJECT).into())
     );
     assert_eq!(
-        god.permissions[18..]
+        god.permissions[20..]
             .iter()
             .map(|rule| (&rule.action, &rule.resource, &rule.effect.0))
             .collect::<Vec<_>>(),

@@ -95,6 +95,8 @@ pub struct Composed {
     watch_stop: watch::Sender<bool>,
     mcp_tools: maitake_sync::Mutex<Option<ycoding_core::tools::builtin::mcp::McpTools>>,
     mcp_owner: Arc<mcp_owner::Owner>,
+    lsp: Arc<ycoding_core::lsp::service::Service>,
+    lsp_location: std::path::PathBuf,
     pending: crate::locations::Pending,
     closed: std::sync::atomic::AtomicBool,
     _registration: Registration,
@@ -540,15 +542,7 @@ impl Core {
             }
         };
         let feed = events.clone();
-        let antigravity = ycoding_core::tools::builtin::antigravity::CatalogSource::local(
-            production
-                .configuration
-                .env
-                .get("PATH")
-                .map(Into::into)
-                .unwrap_or_default(),
-            Some(production.configuration.roots.home.clone()),
-        );
+        let antigravity = globals.antigravity.clone();
         let factory = Arc::new(Factory {
             parent_plugins: context.parent_plugins(),
             settings,
@@ -2520,6 +2514,8 @@ impl Factory {
                 watch_stop,
                 mcp_tools: maitake_sync::Mutex::new(Some(mcp_tools)),
                 mcp_owner,
+                lsp: self.globals.lsp.clone(),
+                lsp_location: directory.clone(),
                 pending,
                 closed: std::sync::atomic::AtomicBool::new(false),
                 _registration: registration,
@@ -2686,17 +2682,19 @@ impl Factory {
                 .tasks
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
-                .push(ycoding_core::exec::spawn(watcher));
+                .push(ycoding_core::exec::spawn_on_pool(watcher));
             if !composed.activation.extensions().await.is_empty() {
                 composed
                     .tasks
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
-                    .push(ycoding_core::exec::spawn(self.forward_plugin_events(
-                        composed.activation.clone(),
-                        reference.clone(),
-                        composed.watch_stop.subscribe(),
-                    )));
+                    .push(ycoding_core::exec::spawn_on_pool(
+                        self.forward_plugin_events(
+                            composed.activation.clone(),
+                            reference.clone(),
+                            composed.watch_stop.subscribe(),
+                        ),
+                    ));
             }
             if boot {
                 let copies = composed.platform.copies.clone();
@@ -2705,7 +2703,7 @@ impl Factory {
                     .tasks
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
-                    .push(ycoding_core::exec::spawn(async move {
+                    .push(ycoding_core::exec::spawn_on_pool(async move {
                         if copies.refresh(project).await.is_err() {
                             tracing::warn!("project copy refresh failed");
                         }
@@ -2973,11 +2971,11 @@ impl Factory {
             })
             .collect::<Vec<_>>();
         let locations = self.locations.get().cloned();
-        let mut models = prepared.models_updated.clone();
-        let mut wellknown = prepared.wellknown_updated.clone();
+        let models = prepared.models_updated.clone();
+        let wellknown = prepared.wellknown_updated.clone();
         let notify = Arc::new(maitake_sync::WaitQueue::new());
         let notified = notify.clone();
-        let mut connections = self
+        let connections = self
             .events
             .subscribe_types(
                 ycoding_core::event_feed::Scope::Global,
@@ -2989,6 +2987,7 @@ impl Factory {
         Ok(Box::pin(async move {
             let Some(locations) = locations else { return };
             let (sender, updates) = async_channel::unbounded();
+            let updates_open = !subscriptions.is_empty();
             let mut forwarders = ycoding_core::exec::JoinSet::new();
             for mut subscription in subscriptions {
                 let sender = sender.clone();
@@ -3001,119 +3000,184 @@ impl Factory {
                 });
             }
             drop(sender);
-            loop {
-                enum WatchWake {
-                    Stop,
-                    Continue,
-                    Models(Result<(), see::error::RecvError>),
-                    WellKnown(Result<(), see::error::RecvError>),
-                    Connections,
-                    Update(Result<(), async_channel::RecvError>),
-                }
-                let wake = {
-                    let mut stop = std::pin::pin!(stopped.changed().fuse());
-                    let mut catalog = std::pin::pin!(
-                        async {
-                            match catalog_start.as_deref() {
-                                Some(notify) => {
-                                    let _ = notify.wait().await;
-                                }
-                                None => std::future::pending().await,
+            run_watch_loop(
+                stopped,
+                catalog_start,
+                models,
+                wellknown,
+                events,
+                connections,
+                notify,
+                updates,
+                updates_open,
+                move || {
+                    let locations = locations.clone();
+                    let info = info.clone();
+                    async move {
+                        let Some(locations) = locations.upgrade() else {
+                            return true;
+                        };
+                        match ycoding_core::exec::spawn_blocking(move || {
+                            locations.reload_generation(&info, generation)
+                        })
+                        .await
+                        {
+                            Ok(Ok(_)) => true,
+                            Ok(Err(_)) => {
+                                tracing::error!(
+                                    "configuration reload failed; the current Location generation stays active"
+                                );
+                                false
                             }
-                        }
-                        .fuse()
-                    );
-                    let mut models_wait = std::pin::pin!(models.changed().fuse());
-                    let mut wellknown_wait = std::pin::pin!(wellknown.changed().fuse());
-                    let mut conn_wait = std::pin::pin!(notify.wait().fuse());
-                    let mut update_wait = std::pin::pin!(updates.recv().fuse());
-                    futures_util::select! {
-                        _ = stop => WatchWake::Stop,
-                        _ = catalog => WatchWake::Continue,
-                        result = models_wait => WatchWake::Models(result),
-                        result = wellknown_wait => WatchWake::WellKnown(result),
-                        _ = conn_wait => WatchWake::Connections,
-                        result = update_wait => WatchWake::Update(result),
-                    }
-                };
-                match wake {
-                    WatchWake::Stop => break,
-                    WatchWake::Continue => {}
-                    WatchWake::Models(Ok(())) => models.mark_unchanged(),
-                    WatchWake::Models(Err(_)) => break,
-                    WatchWake::WellKnown(Ok(())) => wellknown.mark_unchanged(),
-                    WatchWake::WellKnown(Err(_)) => break,
-                    WatchWake::Connections => {
-                        let mut overflowed = false;
-                        loop {
-                            match connections.next() {
-                                Ok(Some(_)) => {}
-                                Ok(None) => break,
-                                Err(_) => {
-                                    overflowed = true;
-                                    break;
-                                }
-                            }
-                        }
-                        if overflowed {
-                            tracing::warn!(
-                                "connection update subscription overflowed; resubscribing and reloading configuration"
-                            );
-                            let notified = notify.clone();
-                            match events.subscribe_types(
-                                ycoding_core::event_feed::Scope::Global,
-                                &["integration.connection.updated"],
-                                move || notified.wake(),
-                            ) {
-                                Ok(resubscribed) => connections = resubscribed,
-                                Err(_) => {
-                                    tracing::error!("connection source resubscription failed");
-                                    break;
-                                }
+                            Err(_) => {
+                                tracing::error!("configuration reload worker failed");
+                                false
                             }
                         }
                     }
-                    WatchWake::Update(Err(_)) => continue,
-                    WatchWake::Update(Ok(())) => {}
-                }
-                loop {
-                    let mut stop = std::pin::pin!(stopped.changed().fuse());
-                    let mut debounce = std::pin::pin!(
-                        ycoding_core::exec::sleep(Duration::from_millis(100)).fuse()
-                    );
-                    let mut update_wait = std::pin::pin!(updates.recv().fuse());
-                    futures_util::select! {
-                        _ = stop => break,
-                        _ = debounce => break,
-                        result = update_wait => {
-                            if result.is_err() {
-                                break;
-                            }
-                        }
-                    }
-                }
-                if *stopped.borrow() {
-                    break;
-                }
-                let Some(locations) = locations.upgrade() else {
-                    break;
-                };
-                let info = info.clone();
-                match ycoding_core::exec::spawn_blocking(move || {
-                    locations.reload_generation(&info, generation)
-                })
-                .await
-                {
-                    Ok(Ok(_)) => break,
-                    Ok(Err(_)) => tracing::error!(
-                        "configuration reload failed; the current Location generation stays active"
-                    ),
-                    Err(_) => tracing::error!("configuration reload worker failed"),
-                }
-            }
+                },
+            )
+            .await;
             forwarders.abort_all();
             while forwarders.join_next().await.is_some() {}
         }))
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_watch_loop<F, Fut>(
+    stopped: watch::Receiver<bool>,
+    catalog_start: Option<Arc<maitake_sync::WaitQueue>>,
+    mut models: watch::Receiver<u64>,
+    mut wellknown: watch::Receiver<u64>,
+    events: ycoding_core::event_feed::Feed,
+    mut connections: ycoding_core::event_feed::Subscriber,
+    notify: Arc<maitake_sync::WaitQueue>,
+    updates: async_channel::Receiver<()>,
+    mut updates_open: bool,
+    mut on_reload: F,
+) where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = bool>,
+{
+    loop {
+        enum WatchWake {
+            Stop,
+            Continue,
+            Models(Result<(), see::error::RecvError>),
+            WellKnown(Result<(), see::error::RecvError>),
+            Connections,
+            Update(Result<(), async_channel::RecvError>),
+        }
+        let wake = {
+            let mut stop = std::pin::pin!(stopped.changed().fuse());
+            let mut catalog = std::pin::pin!(
+                async {
+                    match catalog_start.as_deref() {
+                        Some(notify) => {
+                            let _ = notify.wait().await;
+                        }
+                        None => std::future::pending().await,
+                    }
+                }
+                .fuse()
+            );
+            let mut models_wait = std::pin::pin!(models.changed().fuse());
+            let mut wellknown_wait = std::pin::pin!(wellknown.changed().fuse());
+            let mut conn_wait = std::pin::pin!(notify.wait().fuse());
+            let mut update_wait = std::pin::pin!(
+                async {
+                    if updates_open {
+                        updates.recv().await
+                    } else {
+                        std::future::pending().await
+                    }
+                }
+                .fuse()
+            );
+            futures_util::select! {
+                _ = stop => WatchWake::Stop,
+                _ = catalog => WatchWake::Continue,
+                result = models_wait => WatchWake::Models(result),
+                result = wellknown_wait => WatchWake::WellKnown(result),
+                _ = conn_wait => WatchWake::Connections,
+                result = update_wait => WatchWake::Update(result),
+            }
+        };
+        match wake {
+            WatchWake::Stop => break,
+            WatchWake::Continue => {}
+            WatchWake::Models(Ok(())) => models.mark_unchanged(),
+            WatchWake::Models(Err(_)) => break,
+            WatchWake::WellKnown(Ok(())) => wellknown.mark_unchanged(),
+            WatchWake::WellKnown(Err(_)) => break,
+            WatchWake::Connections => {
+                let mut overflowed = false;
+                loop {
+                    match connections.next() {
+                        Ok(Some(_)) => {}
+                        Ok(None) => break,
+                        Err(_) => {
+                            overflowed = true;
+                            break;
+                        }
+                    }
+                }
+                if overflowed {
+                    tracing::warn!(
+                        "connection update subscription overflowed; resubscribing and reloading configuration"
+                    );
+                    let notified = notify.clone();
+                    match events.subscribe_types(
+                        ycoding_core::event_feed::Scope::Global,
+                        &["integration.connection.updated"],
+                        move || notified.wake(),
+                    ) {
+                        Ok(resubscribed) => connections = resubscribed,
+                        Err(_) => {
+                            tracing::error!("connection source resubscription failed");
+                            break;
+                        }
+                    }
+                }
+            }
+            WatchWake::Update(Err(_)) => {
+                updates_open = false;
+                continue;
+            }
+            WatchWake::Update(Ok(())) => {}
+        }
+        loop {
+            let open = updates_open;
+            let mut stop = std::pin::pin!(stopped.changed().fuse());
+            let mut debounce =
+                std::pin::pin!(ycoding_core::exec::sleep(Duration::from_millis(100)).fuse());
+            let mut update_wait = std::pin::pin!(
+                async {
+                    if open {
+                        updates.recv().await
+                    } else {
+                        std::future::pending().await
+                    }
+                }
+                .fuse()
+            );
+            futures_util::select! {
+                _ = stop => break,
+                _ = debounce => break,
+                result = update_wait => {
+                    if result.is_err() {
+                        updates_open = false;
+                    }
+                }
+            }
+        }
+        if *stopped.borrow() {
+            break;
+        }
+        if on_reload().await {
+            break;
+        }
     }
 }
 
@@ -3181,39 +3245,96 @@ impl Factory {
     }
 }
 
+fn location_unavailable() -> run_coordinator::Error {
+    run_coordinator::Error::Runner(ycoding_core::ycoding_schema::session_error::Error {
+        r#type: "location.unavailable".into(),
+        message: "Location services unavailable".into(),
+    })
+}
+
 impl execution::Locations for Locations {
     fn get(
         &self,
         session: &ycoding_core::ycoding_schema::session::Info,
     ) -> Result<Arc<dyn execution::Runner>, run_coordinator::Error> {
-        let services =
-            if session.scope == ycoding_core::ycoding_schema::session_scope::Scope::Standalone {
-                self.standalone_session(session)
-            } else {
-                self.location(
-                    session.location.directory.as_lossless(),
-                    session
-                        .location
-                        .workspace_id
-                        .as_ref()
-                        .map(|id| id.as_lossless()),
-                )
+        match self
+            .cached_session_services(session)
+            .map_err(|_| location_unavailable())?
+        {
+            Some(services) => {
+                if services.production.is_none() && services.standalone.is_none() {
+                    return Err(run_coordinator::Error::Closed);
+                }
+                Ok(Arc::new(LocationRunner::ready(services)))
             }
-            .map_err(|_| {
-                run_coordinator::Error::Runner(ycoding_core::ycoding_schema::session_error::Error {
-                    r#type: "location.unavailable".into(),
-                    message: "Location services unavailable".into(),
-                })
-            })?;
-        if services.production.is_none() && services.standalone.is_none() {
-            return Err(run_coordinator::Error::Closed);
+            None => Ok(Arc::new(LocationRunner::deferred(
+                self.clone(),
+                session.clone(),
+            ))),
         }
-        Ok(Arc::new(LocationRunner(services)))
     }
 }
 
-struct LocationRunner(Arc<LocationServices>);
+struct LocationRunner {
+    resolved: Arc<Mutex<Option<Arc<LocationServices>>>>,
+    init: Arc<maitake_sync::Mutex<()>>,
+    deferred: Option<(Locations, ycoding_core::ycoding_schema::session::Info)>,
+}
+
 impl LocationRunner {
+    fn ready(services: Arc<LocationServices>) -> Self {
+        Self {
+            resolved: Arc::new(Mutex::new(Some(services))),
+            init: Arc::new(maitake_sync::Mutex::new(())),
+            deferred: None,
+        }
+    }
+
+    fn deferred(
+        locations: Locations,
+        session: ycoding_core::ycoding_schema::session::Info,
+    ) -> Self {
+        Self {
+            resolved: Arc::new(Mutex::new(None)),
+            init: Arc::new(maitake_sync::Mutex::new(())),
+            deferred: Some((locations, session)),
+        }
+    }
+
+    async fn acquire(
+        resolved: &Arc<Mutex<Option<Arc<LocationServices>>>>,
+        init: &Arc<maitake_sync::Mutex<()>>,
+        deferred: Option<&(Locations, ycoding_core::ycoding_schema::session::Info)>,
+    ) -> Result<Arc<LocationServices>, run_coordinator::Error> {
+        if let Some(services) = resolved
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+        {
+            return Ok(services);
+        }
+        let _guard = init.lock().await;
+        if let Some(services) = resolved
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+        {
+            return Ok(services);
+        }
+        let Some((locations, session)) = deferred else {
+            return Err(run_coordinator::Error::Closed);
+        };
+        let services = locations
+            .session_services_async(session)
+            .await
+            .map_err(|_| location_unavailable())?;
+        if services.production.is_none() && services.standalone.is_none() {
+            return Err(run_coordinator::Error::Closed);
+        }
+        *resolved.lock().unwrap_or_else(PoisonError::into_inner) = Some(services.clone());
+        Ok(services)
+    }
+
     fn runner(services: &LocationServices) -> &runner::Local {
         match &services.standalone {
             Some(standalone) => &standalone.runner,
@@ -3232,19 +3353,37 @@ impl execution::Runner for LocationRunner {
         &self,
         input: ycoding_core::ycoding_schema::session_pending::Message,
     ) -> execution::PrepareInputFuture<'_> {
-        execution::Runner::prepare_input(Self::runner(&self.0), input)
+        let resolved = self.resolved.clone();
+        let init = self.init.clone();
+        let deferred = self.deferred.clone();
+        Box::pin(async move {
+            let lease = Self::acquire(&resolved, &init, deferred.as_ref()).await?;
+            execution::Runner::prepare_input(Self::runner(&lease), input).await
+        })
     }
     fn drain(&self, request: DrainRequest) -> RunFuture {
-        let lease = self.0.clone();
-        Box::pin(async move { execution::Runner::drain(Self::runner(&lease), request).await })
+        let resolved = self.resolved.clone();
+        let init = self.init.clone();
+        let deferred = self.deferred.clone();
+        Box::pin(async move {
+            let lease = Self::acquire(&resolved, &init, deferred.as_ref()).await?;
+            execution::Runner::drain(Self::runner(&lease), request).await
+        })
     }
     fn settled(
         &self,
         id: ycoding_core::ycoding_schema::session::Id,
         outcome: run_coordinator::Outcome,
     ) -> RunFuture {
-        let lease = self.0.clone();
+        let lease = self
+            .resolved
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
         Box::pin(async move {
+            let Some(lease) = lease else {
+                return Ok(());
+            };
             if let Some(standalone) = &lease.standalone {
                 let result =
                     execution::Runner::settled(&standalone.runner, id.clone(), outcome).await;
@@ -4274,6 +4413,9 @@ impl Composed {
         } else {
             Ok(())
         };
+        if last {
+            self.lsp.close_location(&self.lsp_location).await;
+        }
         let shell = if last {
             self.platform
                 .shell
@@ -4543,5 +4685,122 @@ fn global_configuration_error(error: config::Error) -> Failure {
     Failure::ServiceUnavailable {
         service: GLOBAL_CONFIGURATION,
         message: format!("{cause}. Check the global configuration and any files it references."),
+    }
+}
+
+#[cfg(test)]
+mod watch_tests {
+    use super::run_watch_loop;
+    use see::sync as watch;
+    use std::{
+        future::Future,
+        pin::Pin,
+        sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        },
+        task::{Context, Poll},
+        time::{Duration, Instant},
+    };
+    use ycoding_core::ycoding_store::{Catalog, Metadata, Options, Store};
+
+    struct CountPolls<F> {
+        inner: Pin<Box<F>>,
+        polls: Arc<AtomicUsize>,
+    }
+
+    impl<F: Future> Future for CountPolls<F> {
+        type Output = F::Output;
+
+        fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+            self.polls.fetch_add(1, Ordering::Relaxed);
+            self.inner.as_mut().poll(cx)
+        }
+    }
+
+    #[compio::test]
+    async fn closed_file_watch_channel_does_not_busy_spin_and_preserves_debounce_and_stop() {
+        let dir = std::env::temp_dir().join(format!(
+            "ycoding-watch-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = Store::initialize(
+            dir.join("store.redb"),
+            Options::core(),
+            Catalog::new(1, &[]),
+            Metadata::new([2; 16], 1),
+        )
+        .unwrap();
+        let events = ycoding_core::event_feed::Feed::attach(&store.client());
+        let notify = Arc::new(maitake_sync::WaitQueue::new());
+        let notified = notify.clone();
+        let connections = events
+            .subscribe_types(
+                ycoding_core::event_feed::Scope::Global,
+                &["integration.connection.updated"],
+                move || notified.wake(),
+            )
+            .unwrap();
+        let (stop_tx, stop_rx) = watch::channel(false);
+        let (models_tx, models_rx) = watch::channel(0u64);
+        let (_wellknown_tx, wellknown_rx) = watch::channel(0u64);
+        let (updates_tx, updates_rx) = async_channel::unbounded::<()>();
+        drop(updates_tx);
+
+        let polls = Arc::new(AtomicUsize::new(0));
+        let (reload_tx, reload_rx) = async_channel::unbounded::<Instant>();
+        let watcher = CountPolls {
+            inner: Box::pin(run_watch_loop(
+                stop_rx,
+                None,
+                models_rx,
+                wellknown_rx,
+                events,
+                connections,
+                notify,
+                updates_rx,
+                true,
+                move || {
+                    let reload_tx = reload_tx.clone();
+                    async move {
+                        let _ = reload_tx.send(Instant::now()).await;
+                        false
+                    }
+                },
+            )),
+            polls: polls.clone(),
+        };
+        let task = ycoding_core::exec::spawn_local(watcher);
+
+        ycoding_core::exec::sleep(Duration::from_millis(60)).await;
+        let idle_polls = polls.load(Ordering::Relaxed);
+        assert!(
+            idle_polls <= 4,
+            "watch loop busy-spun with a closed file-watch channel ({idle_polls} polls in 60ms)"
+        );
+
+        let triggered_at = Instant::now();
+        let _ = models_tx.send_replace(1);
+        let reloaded_at = ycoding_core::exec::timeout(Duration::from_secs(2), reload_rx.recv())
+            .await
+            .expect("models update should still trigger reload")
+            .expect("reload channel should stay open");
+        assert!(
+            reloaded_at.duration_since(triggered_at) >= Duration::from_millis(80),
+            "closed file-watch channel broke the 100ms debounce early"
+        );
+
+        let _ = stop_tx.send_replace(true);
+        ycoding_core::exec::timeout(Duration::from_secs(2), task)
+            .await
+            .expect("watch loop should stop cleanly")
+            .expect("watch task should not panic");
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

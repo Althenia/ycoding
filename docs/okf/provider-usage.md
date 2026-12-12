@@ -18,7 +18,7 @@ sources:
   resource: repo:///docs/runtime.md
 generated:
   by: ycoding/0.14.0
-  at: '2026-12-05T09:06:45Z'
+  at: '2026-12-09T04:52:07Z'
 verified: []
 ---
 
@@ -62,6 +62,8 @@ The source and stability pairs are `provider_api` as stable, `local_client_rpc` 
 
 A newer response observation takes precedence over overlapping API windows, and only recognized quota fields are observed.[^spec-v2]
 
+On the `acp` route the refresh worker reads Antigravity quota by running the signed-in official CLI as `agy usage --json`, and prepared reads never start it; the result is one unbound Antigravity snapshot with source `local_client_rpc`.[^spec-v2][^guardrail-ops]
+
 Successful snapshots are cached by provider and credential identity, and no cache key contains a credential secret.[^spec-v2]
 
 Credentials, credential IDs, account emails, key fragments, OAuth tokens, and raw provider response bodies are not returned through Protocol or rendered in the Usage screen.[^guardrail-ops]
@@ -78,9 +80,11 @@ The quota view hides unsupported snapshots, while unauthorized and failed provid
 
 Displayed report costs are estimates and not provider bills, and missing prices remain unreported; a partial cost shows its known subtotal qualified `incomplete`, `$0.00 · incomplete` when nothing is priced, never a bare `$0.00`.[^spec-v2][^guardrail-ops]
 
-Every usage summary names what it aggregates in `scope` (`session`, `family` or `backend`), and the terminal labels cumulative cost and cache totals with that scope while latest-Step cache values carry a separate `Step` label.[^spec-v2][^runtime-doc]
+Every usage summary and report names what it aggregates in `scope` (`session`, `family`, `subtree` or `backend`); a Session read covers its own requests by default, and the recursive family or subtree total is an explicit selection, and the terminal labels cumulative cost and cache totals with that scope while latest-Step cache values carry a separate `Step` label.[^spec-v2][^runtime-doc]
 
-Usage publication stages prompt and task costs per Session subtree and prompt anchor, and `session.promptCosts` and `session.taskCosts` serve those entries from the current or last good revision by keyed lookup, returning `unavailable` with the preparation state until a publication covers the Session.[^runtime-doc]
+Usage publication stages prompt and task costs per Session subtree and prompt anchor, and `session.promptCosts` and `session.taskCosts` serve those entries from the current or last good revision by keyed lookup, returning `unavailable` with the preparation state until a publication covers the requested Session.[^runtime-doc]
+
+A published Usage revision stays current only while its source tables are unchanged, and admission receipts are among them because prompt attribution resolves through them and receipt backfill or re-admission after a revert can change the attribution of retained requests; event, message and credential writes do not invalidate it.[^runtime-doc]
 
 Usage reads never register, queue, or refresh a prepared presentation: the publisher registers the backend summary and standard reports, each publication that replaces the revision queues refreshes for retained Session-scoped and custom presentations while reads serve the last good revision, and a custom presentation is prepared only on an explicit request, which `session.usage`, `session.usageReport`, and `usage.report` issue only when no presentation exists for their scope and input, and which `usage.dashboard` issues with `refresh: true`.[^runtime-doc]
 

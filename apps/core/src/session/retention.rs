@@ -6,7 +6,7 @@ use std::{
 };
 use ycoding_schema::{JsonValue, LosslessString, session};
 use ycoding_store::{
-    Error, IndexOrder, IndexQuery, KeyPart, TableSpec, Write, resources,
+    Error, IndexEntry, IndexOrder, IndexQuery, KeyPart, Snapshot, TableSpec, Write, resources,
     session::{
         ContextStateTable, EventTable, ExclusionTable, InstructionBlobTable, InstructionStateTable,
         JobTable, ManifestTable, PendingTable, RevisionTable, SequenceTable, SessionTable,
@@ -123,7 +123,6 @@ impl Service {
         }
         if sweep.deleted > 0 {
             self.remove_unreferenced_instructions(instructions).await?;
-            self.reclaim_history().await?;
         }
         Ok(sweep)
     }
@@ -202,13 +201,14 @@ impl Service {
     {
         let root = root.as_lossless().clone();
         let candidate = root.clone();
-        let (eligible, active) = self
-            .client
-            .submit(move |tx| {
-                let eligible = eligible_family(tx, &candidate, cutoff, &active)?.is_some();
-                Ok((eligible, active))
-            })?
-            .await?;
+        let client = self.client.clone();
+        let (eligible, active) = crate::exec::spawn_blocking(move || {
+            let mut snapshot = client.snapshot()?;
+            let eligible = eligible_family(&mut snapshot, &candidate, cutoff, &active)?.is_some();
+            Ok::<_, Error>((eligible, active))
+        })
+        .await
+        .map_err(|_| Error::WriterPanicked)??;
         if !eligible || !self.prepare_history_pruning(now).await? {
             return Ok(Removal::default());
         }
@@ -270,24 +270,94 @@ impl Service {
     }
 }
 
-fn eligible_family(
-    tx: &mut Write<'_>,
+trait ReadStore {
+    fn get<T: TableSpec>(&mut self, key: &[u8]) -> Result<Option<T::Record>, Error>;
+    fn scan<T: TableSpec>(
+        &mut self,
+        lower: Bound<&[u8]>,
+        upper: Bound<&[u8]>,
+        limit: usize,
+    ) -> Result<Vec<T::Record>, Error>;
+    fn index_range<T: TableSpec>(
+        &mut self,
+        index: &str,
+        query: IndexQuery<'_>,
+    ) -> Result<Vec<IndexEntry<T::Record>>, Error>;
+    fn family(&mut self, root: &LosslessString) -> Result<Vec<LosslessString>, Error>;
+}
+
+impl ReadStore for Write<'_> {
+    fn get<T: TableSpec>(&mut self, key: &[u8]) -> Result<Option<T::Record>, Error> {
+        Write::get::<T>(self, key)
+    }
+
+    fn scan<T: TableSpec>(
+        &mut self,
+        lower: Bound<&[u8]>,
+        upper: Bound<&[u8]>,
+        limit: usize,
+    ) -> Result<Vec<T::Record>, Error> {
+        Write::scan::<T>(self, lower, upper, limit)
+    }
+
+    fn index_range<T: TableSpec>(
+        &mut self,
+        index: &str,
+        query: IndexQuery<'_>,
+    ) -> Result<Vec<IndexEntry<T::Record>>, Error> {
+        Write::index_range::<T>(self, index, query)
+    }
+
+    fn family(&mut self, root: &LosslessString) -> Result<Vec<LosslessString>, Error> {
+        removal::family(self, root)
+    }
+}
+
+impl ReadStore for Snapshot {
+    fn get<T: TableSpec>(&mut self, key: &[u8]) -> Result<Option<T::Record>, Error> {
+        Snapshot::get::<T>(self, key)
+    }
+
+    fn scan<T: TableSpec>(
+        &mut self,
+        lower: Bound<&[u8]>,
+        upper: Bound<&[u8]>,
+        limit: usize,
+    ) -> Result<Vec<T::Record>, Error> {
+        Snapshot::scan::<T>(self, lower, upper, limit)
+    }
+
+    fn index_range<T: TableSpec>(
+        &mut self,
+        index: &str,
+        query: IndexQuery<'_>,
+    ) -> Result<Vec<IndexEntry<T::Record>>, Error> {
+        Snapshot::index_range::<T>(self, index, query)
+    }
+
+    fn family(&mut self, root: &LosslessString) -> Result<Vec<LosslessString>, Error> {
+        removal::family_in_snapshot(self, root)
+    }
+}
+
+fn eligible_family<R: ReadStore + ?Sized>(
+    store: &mut R,
     root: &LosslessString,
     cutoff: i64,
     active: impl FnOnce() -> Vec<session::Id>,
 ) -> Result<Option<Vec<LosslessString>>, Error> {
-    let Some(row) = tx.get::<SessionTable>(&key(root))? else {
+    let Some(row) = store.get::<SessionTable>(&key(root))? else {
         return Ok(None);
     };
     if row.parent_id.is_some() {
         return Ok(None);
     }
-    let family = removal::family(tx, root)?;
-    Ok((!exempt(tx, &family, cutoff, &active())?).then_some(family))
+    let family = store.family(root)?;
+    Ok((!exempt(store, &family, cutoff, &active())?).then_some(family))
 }
 
-fn exempt(
-    tx: &mut Write<'_>,
+fn exempt<R: ReadStore + ?Sized>(
+    store: &mut R,
     family: &[LosslessString],
     cutoff: i64,
     active: &[session::Id],
@@ -297,7 +367,7 @@ fn exempt(
         return Ok(true);
     }
     for member in family {
-        let Some(row) = tx.get::<SessionTable>(&key(member))? else {
+        let Some(row) = store.get::<SessionTable>(&key(member))? else {
             return Ok(true);
         };
         if row.time_updated.max(row.time_active.unwrap_or(0)) >= cutoff
@@ -307,7 +377,7 @@ fn exempt(
         {
             return Ok(true);
         }
-        if !tx
+        if !store
             .index_range::<PendingTable>(
                 "session_pending_session_admitted_seq_idx",
                 prefixed(&key(member), 1),
@@ -319,7 +389,7 @@ fn exempt(
     }
     let mut after: Option<Vec<u8>> = None;
     loop {
-        let page = tx.scan::<SessionTable>(
+        let page = store.scan::<SessionTable>(
             after.as_deref().map_or(Bound::Unbounded, Bound::Excluded),
             Bound::Unbounded,
             PAGE,

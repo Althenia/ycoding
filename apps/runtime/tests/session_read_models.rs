@@ -9,7 +9,10 @@ use ycoding_core::ycoding_store::{
     resources::{Request, RequestTable},
     session::{Document, Session, SessionTable},
 };
-use ycoding_protocol::{connection::Outcome, v5};
+use ycoding_protocol::{
+    connection::{Outcome, ProtocolError},
+    v5,
+};
 use ycoding_runtime::{LocalAuth, standard};
 
 async fn bounded<F: std::future::Future>(future: F) -> F::Output {
@@ -217,7 +220,7 @@ fn report_request(session: &str, query: v5::SessionUsageReportQuery) -> Vec<u8> 
 }
 
 #[compio::test]
-async fn usage_summarizes_the_root_family_and_scopes_a_child_to_itself() {
+async fn usage_scopes_root_and_child_to_own_requests_and_subtree_adds_descendants_once() {
     bounded(async {
         seed_sessions(vec![
             session_row("ses_wire_usage_root", None),
@@ -260,13 +263,43 @@ async fn usage_summarizes_the_root_family_and_scopes_a_child_to_itself() {
         let usage = |session: &str| {
             v5::SessionUsageRequest {
                 params: usage_params(session),
+                query: None,
+            }
+            .encode_to_vec()
+        };
+        let subtree = |session: &str| {
+            v5::SessionUsageRequest {
+                params: usage_params(session),
+                query: Some(v5::SessionUsageRequestQuery {
+                    scope: Some(v5::SessionUsageScope::SessionusagescopeSubtree as i32),
+                }),
             }
             .encode_to_vec()
         };
 
-        let root: v5::SessionUsageResult = success(
+        let own: v5::SessionUsageResult = success(
             ready_call(
                 &mut client,"session.usage", session_scope("ses_wire_usage_root"), usage("ses_wire_usage_root"))
+                .await,
+        );
+        let own = own.data;
+        assert_eq!(
+            own.scope,
+            Some(v5::ProviderRequestSummaryScope::ProviderrequestSummaryScopeSession as i32)
+        );
+        assert_eq!((own.logical, own.physical, own.helpers), (2, 2, 0));
+        assert_eq!(own.cost, Some(2.0));
+        assert_eq!(own.tokens.input, 200.0);
+        let models = own.models.unwrap().items;
+        assert_eq!(
+            models.iter().map(|model| (units(&model.model.id), model.requests)).collect::<Vec<_>>(),
+            [("gpt".to_owned(), 1), ("other".to_owned(), 1)]
+        );
+        assert!(own.latest_timing.is_none());
+
+        let root: v5::SessionUsageResult = success(
+            ready_call(
+                &mut client,"session.usage", session_scope("ses_wire_usage_root"), subtree("ses_wire_usage_root"))
                 .await,
         );
         let root = root.data;
@@ -306,6 +339,12 @@ async fn usage_summarizes_the_root_family_and_scopes_a_child_to_itself() {
             child.data.scope,
             Some(v5::ProviderRequestSummaryScope::ProviderrequestSummaryScopeSession as i32)
         );
+        let leaf: v5::SessionUsageResult = success(
+            ready_call(
+                &mut client,"session.usage", session_scope("ses_wire_usage_child"), subtree("ses_wire_usage_child"))
+                .await,
+        );
+        assert_eq!(leaf.data, child.data);
 
         let empty: v5::SessionUsageResult = success(
             ready_call(
@@ -339,6 +378,7 @@ async fn session_usage_totals(client: &mut Client, session: &str) -> (u64, u64) 
                 session_scope(session),
                 v5::SessionUsageRequest {
                     params: usage_params(session),
+                    query: None,
                 }
                 .encode_to_vec(),
             )
@@ -385,6 +425,7 @@ async fn a_stale_usage_read_serves_the_last_good_revision_until_publication_refr
                 session_scope(session),
                 v5::SessionUsageRequest {
                     params: usage_params(session),
+                    query: None,
                 }
                 .encode_to_vec(),
             )
@@ -498,6 +539,7 @@ async fn usage_report_groups_sorts_pages_and_rejects_invalid_zones() {
                         v5::SessionUsageReportQuery {
                             sort: Some(v5::SessionUsageReportQuerySort::SessionusagereportquerySortCost as i32),
                             order: Some(v5::SessionUsageReportQueryOrder::SessionusagereportqueryOrderDesc as i32),
+                            scope: Some(v5::SessionUsageScope::SessionusagescopeSubtree as i32),
                             ..report_query(v5::SessionUsageReportQueryGroup::SessionusagereportqueryGroupSession)
                         },
                     ),
@@ -523,6 +565,82 @@ async fn usage_report_groups_sorts_pages_and_rejects_invalid_zones() {
         assert!(report.rows.items[1].speed.is_none());
         assert_eq!(report.total.logical, 2);
         assert_eq!(report.total.cost, Some(4.0));
+        assert_eq!(
+            report.scope,
+            Some(v5::ProviderRequestReportScope::ProviderrequestReportScopeFamily as i32)
+        );
+
+        let own: v5::SessionUsageReportResult = success(
+            ready_call(
+                &mut client,
+                "session.usageReport",
+                scope(),
+                report_request(
+                    "ses_wire_report_root",
+                    report_query(v5::SessionUsageReportQueryGroup::SessionusagereportqueryGroupSession),
+                ),
+            )
+            .await,
+        );
+        let own = own.data;
+        assert_eq!(
+            own.scope,
+            Some(v5::ProviderRequestReportScope::ProviderrequestReportScopeSession as i32)
+        );
+        let keys = own.rows.items.iter().map(|row| units(&row.key)).collect::<Vec<_>>();
+        assert_eq!(keys, ["ses_wire_report_root"]);
+        assert_eq!((own.total.logical, own.total.cost), (1, Some(1.0)));
+
+        let tasks: v5::SessionUsageReportResult = success(
+            ready_call(
+                &mut client,
+                "session.usageReport",
+                scope(),
+                report_request(
+                    "ses_wire_report_root",
+                    report_query(v5::SessionUsageReportQueryGroup::SessionusagereportqueryGroupTask),
+                ),
+            )
+            .await,
+        );
+        assert_eq!(
+            tasks.data.scope,
+            Some(v5::ProviderRequestReportScope::ProviderrequestReportScopeFamily as i32)
+        );
+        assert_eq!(tasks.data.total.logical, 2);
+
+        assert_eq!(
+            client
+                .try_send(
+                    "session.usageReport",
+                    scope(),
+                    report_request(
+                        "ses_wire_report_root",
+                        v5::SessionUsageReportQuery {
+                            scope: Some(9),
+                            ..report_query(v5::SessionUsageReportQueryGroup::SessionusagereportqueryGroupModel)
+                        },
+                    ),
+                )
+                .await,
+            Err(ProtocolError::Malformed)
+        );
+        let backend_scope = rejected(
+            ready_call(
+                &mut client,
+                "usage.report",
+                machine(),
+                v5::UsageReportRequest {
+                    query: v5::SessionUsageReportQuery {
+                        scope: Some(v5::SessionUsageScope::SessionusagescopeSession as i32),
+                        ..report_query(v5::SessionUsageReportQueryGroup::SessionusagereportqueryGroupModel)
+                    },
+                }
+                .encode_to_vec(),
+            )
+            .await,
+        );
+        assert_eq!(backend_scope.type_name, v5::InvalidRequestError::full_name());
 
         let paged: v5::SessionUsageReportResult = success(
             ready_call(
@@ -533,6 +651,7 @@ async fn usage_report_groups_sorts_pages_and_rejects_invalid_zones() {
                         "ses_wire_report_root",
                         v5::SessionUsageReportQuery {
                             limit: Some(1),
+                            scope: Some(v5::SessionUsageScope::SessionusagescopeSubtree as i32),
                             ..report_query(v5::SessionUsageReportQueryGroup::SessionusagereportqueryGroupDay)
                         },
                     ),
@@ -552,6 +671,7 @@ async fn usage_report_groups_sorts_pages_and_rejects_invalid_zones() {
                         "ses_wire_report_root",
                         v5::SessionUsageReportQuery {
                             from: Some(86_400_000),
+                            scope: Some(v5::SessionUsageScope::SessionusagescopeSubtree as i32),
                             ..report_query(v5::SessionUsageReportQueryGroup::SessionusagereportqueryGroupModel)
                         },
                     ),

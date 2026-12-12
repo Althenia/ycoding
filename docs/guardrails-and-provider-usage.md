@@ -236,6 +236,7 @@ Unknown quota values render as `Not reported`; unreported report values render a
 | Claude subscription | OAuth usage snapshot for cold start and model-specific buckets | best-effort provider-internal API |
 | Codex / Spark | Configured Codex app-server `account/rateLimits/read` | official local client contract |
 | Codex / Spark | ChatGPT OAuth backend usage fallback | best-effort provider-internal API |
+| Antigravity (`acp` route) | Signed-in official CLI `agy usage --json`, run by the refresh worker only | official local client contract |
 | YCoding local Today spend | Retained priced provider requests for available Claude and OpenAI/Codex providers; separate from account quotas and credential profiles | stable local Session records |
 
 Provider results are cached by provider and credential identity. Credentials, account email addresses, key fragments, OAuth tokens, and provider response bodies are not returned through Protocol or rendered in the Usage screen.

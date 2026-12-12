@@ -187,13 +187,24 @@ fn decode<T: Field>(bytes: &[u8]) -> Result<T, Error> {
     decode_record(bytes, 1)
 }
 
-fn decode_record<T: Field>(bytes: &[u8], tag: u8) -> Result<T, Error> {
-    if bytes.first() != Some(&tag) || bytes.len() > crate::analytics::ROW_BYTES {
+fn decode_record_versioned<T: Field>(bytes: &[u8]) -> Result<(u8, T), Error> {
+    if bytes.len() > crate::analytics::ROW_BYTES {
         return Err(unproven());
     }
-    let mut bytes = &bytes[1..];
-    let row = T::decode(&mut bytes)?;
-    if !bytes.is_empty() {
+    let (version, body) =
+        crate::compression::decode_framed_bounded(bytes, crate::analytics::ROW_BYTES as u64)
+            .map_err(|_| unproven())?;
+    let mut slice: &[u8] = &body;
+    let row = T::decode(&mut slice)?;
+    if !slice.is_empty() {
+        return Err(unproven());
+    }
+    Ok((version, row))
+}
+
+fn decode_record<T: Field>(bytes: &[u8], tag: u8) -> Result<T, Error> {
+    let (version, row) = decode_record_versioned(bytes)?;
+    if version != tag {
         return Err(unproven());
     }
     Ok(row)
@@ -247,7 +258,7 @@ impl LegacyCell {
 
 fn sample_key(cell: &Cell, metric: i64, value: f64) -> Vec<u8> {
     tuple_key(&[
-        KeyPart::Bytes(&cell.key()),
+        KeyPart::Bytes(&cell.legacy_v2_key()),
         KeyPart::I64(metric),
         KeyPart::Bytes(&value.to_bits().to_be_bytes()),
     ])
@@ -255,7 +266,7 @@ fn sample_key(cell: &Cell, metric: i64, value: f64) -> Vec<u8> {
 
 fn unpriced_key(cell: &Cell, context: f64) -> Vec<u8> {
     tuple_key(&[
-        KeyPart::Bytes(&cell.key()),
+        KeyPart::Bytes(&cell.legacy_v2_key()),
         KeyPart::Bytes(&context.to_bits().to_be_bytes()),
     ])
 }
@@ -290,34 +301,82 @@ fn prior_cell(mut cell: Cell, empty: bool) -> Result<Cell, Error> {
     Ok(cell)
 }
 
-fn validate_current_row(name: &str, key: &[u8], bytes: &[u8]) -> Result<(), Error> {
-    if bytes.first() != Some(&2) || bytes.len() > crate::analytics::ROW_BYTES {
+fn validate_row_version(name: &str, key: &[u8], bytes: &[u8]) -> Result<u8, Error> {
+    if bytes.len() > crate::analytics::ROW_BYTES {
+        return Err(unproven());
+    }
+    let (version, _) =
+        crate::compression::decode_framed_bounded(bytes, crate::analytics::ROW_BYTES as u64)
+            .map_err(|_| unproven())?;
+    if !matches!(version, cells::CODEC_V2 | cells::CODEC_V3) {
         return Err(unproven());
     }
     let actual = match name {
-        CellTable::NAME => CellTable::primary_key(&CellTable::decode(bytes)?),
-        LeafTable::NAME => LeafTable::primary_key(&LeafTable::decode(bytes)?),
-        SampleTable::NAME => SampleTable::primary_key(&SampleTable::decode(bytes)?),
-        UnpricedTable::NAME => UnpricedTable::primary_key(&UnpricedTable::decode(bytes)?),
+        CellTable::NAME => {
+            let row = CellTable::decode(bytes)?;
+            if version == cells::CODEC_V3 {
+                CellTable::primary_key(&row)
+            } else {
+                row.legacy_v2_key()
+            }
+        }
+        LeafTable::NAME => {
+            let row = LeafTable::decode(bytes)?;
+            if version == cells::CODEC_V3 {
+                LeafTable::primary_key(&row)
+            } else {
+                cells::legacy_v2_leaf_key(&row.family, &row.source_id, row.span)
+            }
+        }
+        SampleTable::NAME => {
+            let row = SampleTable::decode(bytes)?;
+            if version == cells::CODEC_V3 {
+                SampleTable::primary_key(&row)
+            } else {
+                row.legacy_v2_key_for_cell(&row.cell.legacy_v2_key())
+            }
+        }
+        UnpricedTable::NAME => {
+            let row = UnpricedTable::decode(bytes)?;
+            if version == cells::CODEC_V3 {
+                UnpricedTable::primary_key(&row)
+            } else {
+                row.legacy_v2_key()
+            }
+        }
         BackfillTable::NAME => BackfillTable::primary_key(&BackfillTable::decode(bytes)?),
         _ => return Err(unproven()),
     };
     if actual != key {
         return Err(unproven());
     }
-    Ok(())
+    Ok(version)
+}
+
+fn validate_current_row(name: &str, key: &[u8], bytes: &[u8]) -> Result<(), Error> {
+    validate_row_version(name, key, bytes).map(|_| ())
 }
 
 pub(crate) fn repairable_row(name: &str, key: &[u8], bytes: &[u8]) -> Result<bool, Error> {
-    match validate_current_row(name, key, bytes) {
-        Ok(()) => Ok(false),
+    match validate_row_version(name, key, bytes) {
+        Ok(cells::CODEC_V3) => Ok(false),
+        Ok(cells::CODEC_V2) => Ok(true),
+        Ok(_) => Err(unproven()),
         Err(Error::Incompatible("invalid prepared Usage histogram"))
             if name == SampleTable::NAME =>
         {
-            let mut sample: Sample = decode_record(bytes, 2)?;
+            let (version, mut sample): (u8, Sample) = decode_record_versioned(bytes)?;
+            if !matches!(version, cells::CODEC_V2 | cells::CODEC_V3) {
+                return Err(unproven());
+            }
             sample.count = 1;
             SampleTable::encode(&sample)?;
-            if SampleTable::primary_key(&sample) != key {
+            let expected = if version == cells::CODEC_V3 {
+                SampleTable::primary_key(&sample)
+            } else {
+                sample.legacy_v2_key_for_cell(&sample.cell.legacy_v2_key())
+            };
+            if expected != key {
                 return Err(unproven());
             }
             Ok(true)
@@ -327,21 +386,29 @@ pub(crate) fn repairable_row(name: &str, key: &[u8], bytes: &[u8]) -> Result<boo
 }
 
 pub(crate) fn validate_current_decimal(read: &ReadTransaction) -> Result<(), Error> {
-    let cuts = [
+    let spans = [
         ("backend", 60_000),
         ("backend", 900_000),
         ("session", 1),
         ("session", 60_000),
         ("session", 900_000),
-    ]
-    .map(|(family, span)| {
+    ];
+    let mut cuts = Vec::with_capacity(spans.len() * 2 + 1);
+    for (family, span) in spans {
         let cell_prefix = tuple_key(&[
             KeyPart::String(&family.into()),
             KeyPart::I64(span),
             KeyPart::I64(i64::MIN),
         ]);
-        tuple_key(&[KeyPart::Bytes(&cell_prefix)])
-    });
+        cuts.push(tuple_key(&[KeyPart::Bytes(&cell_prefix)]));
+    }
+    for (family, span) in [("backend", 1)].into_iter().chain(spans) {
+        cuts.push(tuple_key(&[
+            KeyPart::String(&family.into()),
+            KeyPart::I64(span),
+            KeyPart::I64(i64::MIN),
+        ]));
+    }
     if cuts.windows(2).any(|pair| pair[0] >= pair[1]) {
         return Err(unproven());
     }
@@ -365,7 +432,7 @@ pub(crate) fn validate_current_decimal(read: &ReadTransaction) -> Result<(), Err
             .map(|(name, range)| {
                 thread::Builder::new().spawn_scoped(scope, move || {
                     let table = read.open_table(definition(name))?;
-                    for entry in table.range::<&[u8]>(range)? {
+                    for entry in table.range(range)? {
                         let (key, value) = entry?;
                         validate_current_row(name, key.value(), value.value())?;
                     }
@@ -392,23 +459,39 @@ pub(super) fn current_layout(read: &ReadTransaction) -> Result<bool, Error> {
             let (key, value) = entry;
             witnessed = true;
             if name == CellTable::NAME {
-                let row = decode_record::<Cell>(value.value(), 2)?;
+                let (version, row) = decode_record_versioned::<Cell>(value.value())?;
+                if !matches!(version, cells::CODEC_V2 | cells::CODEC_V3) {
+                    return Err(unproven());
+                }
                 if row.counts.len() != cells::COUNTS.len()
                     || row.amounts.len() != cells::AMOUNTS.len()
                 {
                     return Ok(false);
                 }
-                if row.key() != key.value() {
+                let expected = if version == cells::CODEC_V3 {
+                    row.key()
+                } else {
+                    row.legacy_v2_key()
+                };
+                if expected != key.value() {
                     return Err(unproven());
                 }
             } else {
-                let row = decode_record::<Leaf>(value.value(), 2)?;
+                let (version, row) = decode_record_versioned::<Leaf>(value.value())?;
+                if !matches!(version, cells::CODEC_V2 | cells::CODEC_V3) {
+                    return Err(unproven());
+                }
                 if row.contribution.counts.len() != cells::COUNTS.len()
                     || row.contribution.amounts.len() != cells::AMOUNTS.len()
                 {
                     return Ok(false);
                 }
-                if LeafTable::primary_key(&row) != key.value() {
+                let expected = if version == cells::CODEC_V3 {
+                    LeafTable::primary_key(&row)
+                } else {
+                    cells::legacy_v2_leaf_key(&row.family, &row.source_id, row.span)
+                };
+                if expected != key.value() {
                     LeafTable::decode(value.value())?;
                     return Err(unproven());
                 }
@@ -424,19 +507,28 @@ fn prior_decimal_shape(read: &ReadTransaction) -> Result<bool, Error> {
         for entry in read.open_table(definition(name))?.iter()? {
             let (_, value) = entry?;
             let bytes = value.value();
-            let cell = match *name {
-                CellTable::NAME => decode_record::<Cell>(bytes, 2)?,
-                LeafTable::NAME => decode_record::<Leaf>(bytes, 2)?.contribution,
-                SampleTable::NAME => decode_record::<Sample>(bytes, 2)?.cell,
-                UnpricedTable::NAME => decode_record::<Unpriced>(bytes, 2)?.cell,
+            let (version, cell) = match *name {
+                CellTable::NAME => decode_record_versioned::<Cell>(bytes)?,
+                LeafTable::NAME => {
+                    let (version, leaf) = decode_record_versioned::<Leaf>(bytes)?;
+                    (version, leaf.contribution)
+                }
+                SampleTable::NAME => {
+                    let (version, sample) = decode_record_versioned::<Sample>(bytes)?;
+                    (version, sample.cell)
+                }
+                UnpricedTable::NAME => {
+                    let (version, unpriced) = decode_record_versioned::<Unpriced>(bytes)?;
+                    (version, unpriced.cell)
+                }
                 _ => return Err(unproven()),
             };
-            match (cell.counts.len(), cell.amounts.len()) {
-                (16, 10) => {
+            match (version, cell.counts.len(), cell.amounts.len()) {
+                (cells::CODEC_V2, 16, 10) => {
                     prior_cell(cell, false)?;
                     prior = true;
                 }
-                (17, 11) if !prior => {
+                (cells::CODEC_V2 | cells::CODEC_V3, 17, 11) if !prior => {
                     validate_current_decimal(read)?;
                     return Ok(false);
                 }
@@ -464,7 +556,7 @@ fn prepare_decimal(read: &ReadTransaction, budget: &mut Budget) -> Result<Option
     for entry in read.open_table(definition(CellTable::NAME))?.iter()? {
         let (key, value) = entry?;
         let cell = prior_cell(decode_record(value.value(), 2)?, true)?;
-        if key.value() != cell.key() {
+        if key.value() != cell.legacy_v2_key() {
             return Err(unproven());
         }
         plan.put::<CellTable>(&cell, budget)?;
@@ -478,7 +570,7 @@ fn prepare_decimal(read: &ReadTransaction, budget: &mut Budget) -> Result<Option
         leaf.contribution = prior_cell(leaf.contribution, false)?;
         LeafTable::encode(&leaf)?;
         let contribution = &leaf.contribution;
-        if key.value() != LeafTable::primary_key(&leaf)
+        if key.value() != cells::legacy_v2_leaf_key(&leaf.family, &leaf.source_id, leaf.span)
             || leaf.context
                 != contribution.amounts[1]
                     .checked_add(&contribution.amounts[4])?
@@ -538,30 +630,28 @@ fn prepare_decimal(read: &ReadTransaction, budget: &mut Budget) -> Result<Option
                 None
             };
             if value.is_some() || generation_rate.is_some() {
+                let sample = Sample {
+                    cell: contribution.clone(),
+                    metric: metric as i64,
+                    value,
+                    generation_rate,
+                    count: 1,
+                };
                 witness(
                     &mut samples,
-                    SampleTable::primary_key(&Sample {
-                        cell: contribution.clone(),
-                        metric: metric as i64,
-                        value,
-                        generation_rate,
-                        count: 1,
-                    }),
+                    sample.legacy_v2_key_for_cell(&contribution.legacy_v2_key()),
                     budget,
                 )?;
             }
         }
         if contribution.counts[7] == 1 {
-            witness(
-                &mut unpriced,
-                UnpricedTable::primary_key(&Unpriced {
-                    cell: contribution.clone(),
-                    context: leaf.context.clone(),
-                    requests: 1,
-                    tokens: contribution.amounts[1..6].to_vec(),
-                }),
-                budget,
-            )?;
+            let row = Unpriced {
+                cell: contribution.clone(),
+                context: leaf.context.clone(),
+                requests: 1,
+                tokens: contribution.amounts[1..6].to_vec(),
+            };
+            witness(&mut unpriced, row.legacy_v2_key(), budget)?;
         }
         plan.contribute(&leaf, budget)?;
     }
@@ -569,9 +659,10 @@ fn prepare_decimal(read: &ReadTransaction, budget: &mut Budget) -> Result<Option
         return Err(unproven());
     }
     for entry in read.open_table(definition(CellTable::NAME))?.iter()? {
-        let (key, value) = entry?;
+        let (_, value) = entry?;
         let old: Cell = decode_record(value.value(), 2)?;
-        let rebuilt = plan.get::<CellTable>(key.value())?.ok_or_else(unproven)?;
+        let rebuilt_key = prior_cell(old.clone(), true)?.key();
+        let rebuilt = plan.get::<CellTable>(&rebuilt_key)?.ok_or_else(unproven)?;
         if old.counts[0] == 0
             || rebuilt.counts[..16] != old.counts
             || rebuilt.amounts[..10] != old.amounts
@@ -585,7 +676,7 @@ fn prepare_decimal(read: &ReadTransaction, budget: &mut Budget) -> Result<Option
         let mut row: Sample = decode_record(value.value(), 2)?;
         row.cell = prior_cell(row.cell, false)?;
         SampleTable::encode(&row)?;
-        if key.value() != SampleTable::primary_key(&row)
+        if key.value() != row.legacy_v2_key_for_cell(&row.cell.legacy_v2_key())
             || samples.remove(key.value()) != Some(row.count)
         {
             return Err(unproven());
@@ -598,9 +689,9 @@ fn prepare_decimal(read: &ReadTransaction, budget: &mut Budget) -> Result<Option
         row.cell = prior_cell(row.cell, false)?;
         UnpricedTable::encode(&row)?;
         let rebuilt = plan
-            .get::<UnpricedTable>(key.value())?
+            .get::<UnpricedTable>(&UnpricedTable::primary_key(&row))?
             .ok_or_else(unproven)?;
-        if key.value() != UnpricedTable::primary_key(&row)
+        if key.value() != row.legacy_v2_key()
             || unpriced.remove(key.value()) != Some(row.requests)
             || row.tokens != rebuilt.tokens
         {
@@ -642,7 +733,7 @@ pub(super) fn prepare(
         if old.counts[0] == 0 {
             return Err(unproven());
         }
-        if key.value() != cell.key() {
+        if key.value() != cell.legacy_v2_key() {
             return Err(unproven());
         }
         plan.put::<CellTable>(&cell, budget)?;
@@ -679,7 +770,7 @@ pub(super) fn prepare(
                 .collect::<Result<Vec<_>, _>>()?,
             generation_sample: old.samples[2],
         };
-        if key.value() != LeafTable::primary_key(&leaf)
+        if key.value() != cells::legacy_v2_leaf_key(&leaf.family, &leaf.source_id, leaf.span)
             || contribution.counts[6].checked_add(contribution.counts[7]) != Some(1)
         {
             return Err(unproven());
@@ -747,12 +838,13 @@ pub(super) fn prepare(
         return Err(unproven());
     }
     for entry in read.open_table(definition(CellTable::NAME))?.iter()? {
-        let (key, value) = entry?;
+        let (_, value) = entry?;
+        let old = decode::<LegacyCell>(value.value())?;
         if plan
-            .get::<CellTable>(key.value())?
+            .get::<CellTable>(&old.native(true)?.key())?
             .ok_or_else(unproven)?
             .counts[..16]
-            != decode::<LegacyCell>(value.value())?.counts
+            != old.counts
         {
             return Err(unproven());
         }
@@ -834,6 +926,7 @@ mod tests {
     struct Fixture {
         root: PathBuf,
         key: Vec<u8>,
+        legacy_key: Vec<u8>,
     }
 
     fn previous() -> Catalog {
@@ -884,6 +977,7 @@ mod tests {
             let database = redb::Database::open(&path).unwrap();
             let write = database.begin_write().unwrap();
             let mut key = Vec::new();
+            let mut legacy_key = Vec::new();
             for span in [1, 60_000, 900_000] {
                 let mut aggregate = LegacyCell {
                     family: "backend".into(),
@@ -974,9 +1068,11 @@ mod tests {
                         *target += value;
                     }
                 }
-                let cell_key = aggregate.native(true).unwrap().key();
+                let native_aggregate = aggregate.native(true).unwrap();
+                let cell_key = native_aggregate.legacy_v2_key();
                 if span == 1 {
-                    key = cell_key.clone();
+                    key = native_aggregate.key();
+                    legacy_key = cell_key.clone();
                 }
                 write
                     .open_table(definition(CellTable::NAME))
@@ -1013,7 +1109,11 @@ mod tests {
                 .unwrap();
             write.commit().unwrap();
             drop(database);
-            Self { root, key }
+            Self {
+                root,
+                key,
+                legacy_key,
+            }
         }
         fn path(&self) -> PathBuf {
             self.root.join("synthetic.redb")
@@ -1068,35 +1168,47 @@ mod tests {
                     })
                     .collect::<Vec<_>>();
                 for (key, value) in rows {
+                    table.remove(key.as_slice()).unwrap();
                     let mut bytes = vec![2];
                     let strip = |cell: &mut Cell| {
                         cell.counts.truncate(16);
                         cell.amounts.truncate(10);
                     };
-                    match *name {
+                    let legacy_key = match *name {
                         CellTable::NAME => {
                             let mut row = CellTable::decode(&value).unwrap();
+                            let legacy = row.legacy_v2_key();
                             strip(&mut row);
                             row.encode(&mut bytes).unwrap();
+                            legacy
                         }
                         LeafTable::NAME => {
                             let mut row = LeafTable::decode(&value).unwrap();
+                            let legacy =
+                                cells::legacy_v2_leaf_key(&row.family, &row.source_id, row.span);
                             strip(&mut row.contribution);
                             row.encode(&mut bytes).unwrap();
+                            legacy
                         }
                         SampleTable::NAME => {
                             let mut row = SampleTable::decode(&value).unwrap();
+                            let legacy = row.legacy_v2_key_for_cell(&row.cell.legacy_v2_key());
                             strip(&mut row.cell);
                             row.encode(&mut bytes).unwrap();
+                            legacy
                         }
                         UnpricedTable::NAME => {
                             let mut row = UnpricedTable::decode(&value).unwrap();
+                            let legacy = row.legacy_v2_key();
                             strip(&mut row.cell);
                             row.encode(&mut bytes).unwrap();
+                            legacy
                         }
                         _ => unreachable!(),
-                    }
-                    table.insert(key.as_slice(), bytes.as_slice()).unwrap();
+                    };
+                    table
+                        .insert(legacy_key.as_slice(), bytes.as_slice())
+                        .unwrap();
                 }
             }
             let catalog = native::catalog(DatabaseKind::Core);
@@ -1157,7 +1269,7 @@ mod tests {
             .unwrap()
             .open_table(definition(CellTable::NAME))
             .unwrap()
-            .get(fixture.key.as_slice())
+            .get(fixture.legacy_key.as_slice())
             .unwrap()
             .unwrap()
             .value()
@@ -1186,7 +1298,12 @@ mod tests {
             );
             assert_eq!(cell.counts[16], 2);
             assert_eq!(cell.amounts[10], Decimal::from_f64(3.0).unwrap());
-            assert_eq!(CellTable::encode(&cell).unwrap()[0], 2);
+            assert_eq!(
+                crate::compression::decode_framed(&CellTable::encode(&cell).unwrap())
+                    .unwrap()
+                    .0,
+                cells::CODEC_V3
+            );
             assert_eq!(cell.amounts[0], Decimal::from_f64(2.0).unwrap());
             assert_eq!(
                 cell.amounts[1],
@@ -1308,8 +1425,9 @@ mod tests {
                 .unwrap();
             assert_eq!(sample.cell.span, 900_000);
             sample.count = 0;
-            let mut malformed = vec![2];
-            sample.encode(&mut malformed).unwrap();
+            let mut body = Vec::new();
+            sample.encode(&mut body).unwrap();
+            let malformed = crate::compression::encode_framed(cells::CODEC_V3, &body);
             samples
                 .insert(key.as_slice(), malformed.as_slice())
                 .unwrap();
@@ -1445,6 +1563,15 @@ mod tests {
         );
         store.shutdown().unwrap();
         damage_last_sample(&backup::path(&path));
+        let mut marker = std::fs::read(backup::marker(&path)).unwrap();
+        let tail = marker.len() - 8;
+        marker[tail..].copy_from_slice(
+            &std::fs::metadata(backup::path(&path))
+                .unwrap()
+                .len()
+                .to_be_bytes(),
+        );
+        std::fs::write(backup::marker(&path), &marker).unwrap();
         let files = [path.clone(), backup::path(&path), backup::marker(&path)];
         let before = files.each_ref().map(|f| std::fs::read(f).unwrap());
         assert_eq!(
@@ -1482,7 +1609,7 @@ mod tests {
                     .map(|(_, value)| LeafTable::decode(value.value()).unwrap())
                     .unwrap();
                 leaf.contribution.counts[0] = 2;
-                let mut malformed = vec![2];
+                let mut malformed = vec![cells::CODEC_V3];
                 leaf.encode(&mut malformed).unwrap();
                 leaves
                     .insert(edge.as_slice(), malformed.as_slice())
@@ -1828,5 +1955,163 @@ mod tests {
             assert!(!backup::upgrade_path(&path).exists());
             assert!(!backup::upgrade_path(&pruned).exists());
         }
+    }
+
+    #[test]
+    fn v2_usage_cells_pass_startup_as_current_and_rebuild_to_compact_v3_in_background() {
+        use crate::resources::{UsageAnalyticsRequest, UsageAnalyticsRequestTable};
+        let root = std::env::temp_dir().join(format!(
+            "ycoding-v2-to-v3-rebuild-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir(&root).unwrap();
+        let path = root.join("synthetic.redb");
+        let catalog = native::catalog(DatabaseKind::Core);
+        let store =
+            Store::initialize(&path, Options::core(), catalog, Metadata::new([91; 16], 1)).unwrap();
+        let fact = UsageAnalyticsRequest {
+            id: "req_v2_rebuild".into(),
+            session_id: "ses_v2_rebuild".into(),
+            project_id: "prj_v2_rebuild".into(),
+            directory: "/workspace/v2-rebuild".into(),
+            workspace_id: None,
+            session_updated: 100,
+            agent: "build".into(),
+            source: "step".into(),
+            model: Document::new(
+                parse_json(r#"{"providerID":"anthropic","id":"claude-sonnet-4-5"}"#).unwrap(),
+            )
+            .unwrap(),
+            usage_anchor: None,
+            task_path: Document::new(parse_json("[]").unwrap()).unwrap(),
+            request: 1,
+            attempts: 1,
+            continuation: "initial".into(),
+            invalidation: "none".into(),
+            prompt_cache_key: "cache_v2".into(),
+            cache_read_reported: Some(1),
+            tokens: Document::new(
+                parse_json(
+                    r#"{"input":100,"output":25,"reasoning":0,"cache":{"read":50,"write":0}}"#,
+                )
+                .unwrap(),
+            )
+            .unwrap(),
+            cost: Some(0.125),
+            timing: Some(
+                Document::new(parse_json(r#"{"firstOutputMs":40,"totalMs":250}"#).unwrap())
+                    .unwrap(),
+            ),
+            time_created: 1_760_000_000_000,
+            outcome: Some("completed".into()),
+        };
+        store
+            .submit(move |tx| UsageAnalyticsRequestTable::insert(tx, &fact))
+            .unwrap()
+            .wait()
+            .unwrap();
+        while !cells::maintain(&store.client()).unwrap() {}
+        while cells::consume(&store.client()).unwrap().position.behind() > 0 {}
+        store.shutdown().unwrap();
+
+        let v2_cell_key_len;
+        {
+            let db = redb::Database::open(&path).unwrap();
+            let write = db.begin_write().unwrap();
+            for name in TABLES {
+                let mut table = write.open_table(definition(name)).unwrap();
+                let rows = table
+                    .iter()
+                    .unwrap()
+                    .map(|entry| {
+                        let (k, v) = entry.unwrap();
+                        (k.value().to_vec(), v.value().to_vec())
+                    })
+                    .collect::<Vec<_>>();
+                for (key, value) in rows {
+                    table.remove(key.as_slice()).unwrap();
+                    let mut v2_bytes = vec![cells::CODEC_V2];
+                    let v2_key = match name {
+                        CellTable::NAME => {
+                            let row = CellTable::decode(&value).unwrap();
+                            row.encode(&mut v2_bytes).unwrap();
+                            row.legacy_v2_key()
+                        }
+                        LeafTable::NAME => {
+                            let row = LeafTable::decode(&value).unwrap();
+                            row.encode(&mut v2_bytes).unwrap();
+                            cells::legacy_v2_leaf_key(&row.family, &row.source_id, row.span)
+                        }
+                        SampleTable::NAME => {
+                            let row = SampleTable::decode(&value).unwrap();
+                            row.encode(&mut v2_bytes).unwrap();
+                            row.legacy_v2_key_for_cell(&row.cell.legacy_v2_key())
+                        }
+                        UnpricedTable::NAME => {
+                            let row = UnpricedTable::decode(&value).unwrap();
+                            row.encode(&mut v2_bytes).unwrap();
+                            row.legacy_v2_key()
+                        }
+                        BackfillTable::NAME => {
+                            let row = BackfillTable::decode(&value).unwrap();
+                            row.encode(&mut v2_bytes).unwrap();
+                            BackfillTable::primary_key(&row)
+                        }
+                        _ => unreachable!(),
+                    };
+                    table
+                        .insert(v2_key.as_slice(), v2_bytes.as_slice())
+                        .unwrap();
+                }
+            }
+            v2_cell_key_len = write
+                .open_table(definition(CellTable::NAME))
+                .unwrap()
+                .first()
+                .unwrap()
+                .unwrap()
+                .0
+                .value()
+                .len();
+            write.commit().unwrap();
+            db.close().unwrap();
+        }
+
+        assert_eq!(
+            upgrade::core(&path, Options::core(), |_| panic!(
+                "v2 store must not trigger blocking upgrade"
+            ))
+            .unwrap(),
+            Outcome::Current
+        );
+
+        let store = Store::open(&path, Options::core(), catalog).unwrap();
+        let client = store.client();
+        for _ in 0..100 {
+            cells::consume(&client).unwrap();
+            if cells::maintain(&client).unwrap()
+                && cells::position(&client.snapshot().unwrap())
+                    .unwrap()
+                    .behind()
+                    == 0
+            {
+                break;
+            }
+        }
+        assert!(cells::ready(&client.snapshot().unwrap()).unwrap());
+        let snapshot = client.snapshot().unwrap();
+        let cells_after = snapshot
+            .scan::<CellTable>(Bound::Unbounded, Bound::Unbounded, 16)
+            .unwrap();
+        assert_eq!(cells_after.len(), 3);
+        let v3_cell_key_len = CellTable::primary_key(&cells_after[0]).len();
+        assert!(v3_cell_key_len < 200);
+        assert!(v3_cell_key_len * 3 < v2_cell_key_len);
+        assert_eq!(cells_after[0].counts[0], 1);
+        assert_eq!(cells_after[0].amounts[0], Decimal::from_f64(0.125).unwrap());
+        drop(snapshot);
+        store.shutdown().unwrap();
+        std::fs::remove_dir_all(&root).unwrap();
     }
 }

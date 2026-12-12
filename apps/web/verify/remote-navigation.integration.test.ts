@@ -2,8 +2,9 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test"
 import { mkdirSync } from "node:fs"
 import { launchBrowser, decodeArray, decodeBoolean, decodeDictionary, decodeNullable, decodeNumber, decodeOptional, decodeRecord, decodeString, type Page } from "./cdp"
 import { chooseWorkspace } from "./workspace-controls"
+import { freePort } from "./free-port"
 
-const port = 4231
+let port = 0
 const browserPath = process.env.YCODING_WEB_CHROME
 if (!browserPath) throw new Error("Set YCODING_WEB_CHROME to an installed Chromium or Chrome executable.")
 
@@ -16,6 +17,7 @@ let browser: Awaited<ReturnType<typeof launchBrowser>> | undefined
 
 beforeAll(async () => {
   mkdirSync(captures, { recursive: true })
+  port = await freePort()
   server = Bun.spawn(["bunx", "vite", "--host", "127.0.0.1", "--port", `${port}`, "--strictPort"], {
     cwd: import.meta.dir.replace(/\/verify$/, ""),
     env: { ...process.env, YCODING_WEB_VERIFY: "1" },
@@ -393,8 +395,7 @@ describe("remote navigation", () => {
         if (reduced) expect(entrance.frames.every((opacity) => opacity === 1)).toBe(true)
         else expect(new Set(entrance.frames).size).toBeGreaterThan(1)
         await until(page, `document.querySelector('.team-control__panel [aria-label="Close Session companion"]') !== null`)
-        await page.evaluate(`document.querySelector('.team-control__panel [aria-label="Close Session companion"]').click()`)
-        const exit = await page.evaluate(`(() => { const layer=document.querySelector('.team-control--exiting'); return {inert:layer?.inert === true, hidden:layer?.getAttribute('aria-hidden') === 'true', focused:document.activeElement === document.querySelector('[aria-label="Open Team"]'), duration:layer ? getComputedStyle(layer).transitionDuration : '', contentVisibility:layer ? getComputedStyle(layer).contentVisibility : ''} })()`, (value: unknown) => { const record = decodeRecord(value); return { ...record, inert: (decodeBoolean)(record["inert"]), hidden: (decodeBoolean)(record["hidden"]), focused: (decodeBoolean)(record["focused"]), duration: (decodeString)(record["duration"]), contentVisibility: (decodeString)(record["contentVisibility"]) } })
+        const exit = await page.evaluate(`(() => { document.querySelector('.team-control__panel [aria-label="Close Session companion"]').click(); const layer=document.querySelector('.team-control--exiting'); return {inert:layer?.inert === true, hidden:layer?.getAttribute('aria-hidden') === 'true', focused:document.activeElement === document.querySelector('[aria-label="Open Team"]'), duration:layer ? getComputedStyle(layer).transitionDuration : '', contentVisibility:layer ? getComputedStyle(layer).contentVisibility : ''} })()`, (value: unknown) => { const record = decodeRecord(value); return { ...record, inert: (decodeBoolean)(record["inert"]), hidden: (decodeBoolean)(record["hidden"]), focused: (decodeBoolean)(record["focused"]), duration: (decodeString)(record["duration"]), contentVisibility: (decodeString)(record["contentVisibility"]) } })
         expect(exit.inert && exit.hidden && exit.focused).toBe(true)
         expect(motionDurations(exit.duration, reduced)).toBe(true)
         expect(exit.contentVisibility).toBe(reduced ? "hidden" : "visible")

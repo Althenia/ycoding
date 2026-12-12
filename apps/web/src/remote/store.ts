@@ -855,9 +855,7 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
   const masterIDs = (): ReadonlySet<string> | undefined => {
     const scope = currentScope()
     const overview = scope === undefined ? undefined : queryClient.getQueryData<CoordinationOverview>(remoteKeys.coordination(scope))
-    return overview?.status === "ready"
-      ? new Set(overview.groups.map((group) => group.detail.master.sessionID))
-      : undefined
+    return overview === undefined ? undefined : new Set(overview.groups.map((group) => group.detail.master.sessionID))
   }
 
   const ensureMasters = () => {

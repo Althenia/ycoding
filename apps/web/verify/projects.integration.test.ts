@@ -51,7 +51,7 @@ async function openProject(page: Page, width = 1440) {
   await until(page, `document.querySelectorAll('.project-card').length===2`)
   await click(page, "Open project Release train")
   await until(page, `document.querySelector('.project-context')?.textContent.includes('Master of Release train')`)
-  if (width < 1024) await click(page, "Sessions 5")
+  if (width < 1024) await click(page, width < 768 ? "Project details" : "Sessions 5")
   await until(page, `document.querySelectorAll('${panel(width)} .project-member').length===5`)
 }
 
@@ -71,6 +71,47 @@ async function disclosure(page: Page, name: string, open: boolean) {
 }
 
 describe("Projects", () => {
+  test("the status mark alone signals a failed refresh and exposes its details", async () => {
+    const page = await browser!.openPage()
+    try {
+      await page.navigate(`http://127.0.0.1:${port}/verify/projects-freshness.html`)
+      await until(page, `!!document.querySelector('.project-freshness')`)
+      expect(await page.evaluate(`document.querySelector('.project-freshness').textContent`)).toBe("Updating…")
+      expect(await page.evaluate(`!!document.querySelector('.project-status button')`)).toBe(false)
+      await click(page, "Finish initial read")
+      await until(page, `!!document.querySelector('.project-status')`)
+      expect(await page.evaluate(`document.querySelector('.project-status').textContent`)).toContain("Active")
+      expect(await page.evaluate(`!!document.querySelector('.project-status button')`)).toBe(false)
+      await click(page, "Fail refresh")
+      const mark = `document.querySelector('.project-status button')`
+      await until(page, `!!${mark}`)
+      expect(await page.evaluate(`document.querySelector('h1').textContent`)).toBe("Release train")
+      expect(await page.evaluate(`document.querySelector('.project-badge').textContent`)).toBe("Master")
+      expect(await page.evaluate(`${mark}.textContent`)).toBe("●")
+      expect(await page.evaluate(`(() => { const probe = document.createElement('span'); probe.style.color = 'var(--yc-amber-ink)'; document.body.append(probe); const matches = getComputedStyle(${mark}).color === getComputedStyle(probe).color; probe.remove(); return matches })()`)).toBe(true)
+      const rect = await page.evaluate(`(() => { const rect = ${mark}.getBoundingClientRect(); return { x: rect.x + rect.width / 2, y: rect.y + rect.height / 2 } })()`, (value: unknown) => { const record = decodeRecord(value); return { x: decodeNumber(record.x), y: decodeNumber(record.y) } })
+      await page.mouse("mouseMoved", rect.x, rect.y)
+      expect(await page.evaluate(`getComputedStyle(document.querySelector('.project-status__explanation')).display`)).toBe("block")
+      await page.mouse("mouseMoved", 0, 0)
+      await page.evaluate(`${mark}.focus()`)
+      expect(await page.evaluate(`getComputedStyle(document.querySelector('.project-status__explanation')).display`)).toBe("block")
+      expect(await page.evaluate(`document.querySelector('.project-status__explanation').textContent`)).toContain("showing earlier data")
+      expect(await page.evaluate(`document.querySelector('.project-status__explanation').textContent`)).toContain("Updated 10 s ago")
+      expect(await page.evaluate(`document.querySelector('.project-status__explanation').textContent`)).toContain("Synthetic read failure")
+      expect(await page.evaluate(`document.querySelector('.project-freshness').textContent`)).toContain("Update failed")
+      expect(await page.evaluate(`getComputedStyle(document.querySelector('.project-freshness .visually-hidden')).position`)).toBe("absolute")
+      await page.evaluate(`${mark}.click()`)
+      expect(await page.evaluate(`${mark}.getAttribute('aria-expanded')`)).toBe("true")
+      await page.evaluate(`document.querySelector('h1').dispatchEvent(new PointerEvent('pointerdown', { bubbles: true }))`)
+      expect(await page.evaluate(`${mark}.getAttribute('aria-expanded')`)).toBe("false")
+      await page.evaluate(`${mark}.click()`)
+      expect(await page.evaluate(`${mark}.getAttribute('aria-expanded')`)).toBe("true")
+      await click(page, "Refresh succeeds")
+      expect(await page.evaluate(`!!document.querySelector('.project-status button')`)).toBe(false)
+      expect(await page.evaluate(`document.querySelector('.project-status').textContent`)).toContain("Active")
+    } finally { await page.close() }
+  }, 30_000)
+
   test("Swarm Board rereads for both versions of the authorized Master Session event", async () => {
     const page = await open()
     try {
@@ -79,12 +120,13 @@ describe("Projects", () => {
       await page.evaluate(`document.querySelector('[aria-label="Swarm Board"] summary').click()`)
       const board = `document.querySelector('[aria-label="Swarm Board"] .swarm-board')`
       await until(page, `${board}?.textContent.includes('Release task 0')`)
+      const reads = await page.evaluate(`window.remoteOperationReport().operations['coordination.board']`, decodeNumber)
       expect(await page.evaluate(`window.remoteBoardUpdate('ses_tests')`)).toBe(false)
       expect(await page.evaluate(`window.remoteBoardUpdate('ses_lead')`)).toBe(true)
       await until(page, `${board}?.textContent.includes('Release task 1')`)
       expect(await page.evaluate(`window.remoteBoardUpdate('ses_lead', 'ses_lead')`)).toBe(true)
       await until(page, `${board}?.textContent.includes('Release task 2')`)
-      expect(await page.evaluate(`window.remoteOperationReport().operations['coordination.board']`)).toBe(3)
+      expect(await page.evaluate(`window.remoteOperationReport().operations['coordination.board']`)).toBe(reads + 2)
     } finally { await page.close() }
   })
 
@@ -148,8 +190,8 @@ describe("Projects", () => {
         await openProject(page, width)
         const overviewID = await disclosure(page, overview, true)
         if (width === 390) { await page.pressEscape(); await until(page, `!document.querySelector('dialog.project-sheet')`) }
-        const identityID = await disclosure(page, identity, true)
-        if (width === 390) { await click(page, "Sessions 5"); await until(page, `!!${button(overview)}`) }
+        const identityID = width === 1440 ? await disclosure(page, identity, true) : undefined
+        if (width === 390) { await click(page, "Project details"); await until(page, `!!${button(overview)}`) }
         const currentOverviewID = await disclosure(page, overview, true)
         if (width === 1440) expect(currentOverviewID).toBe(overviewID)
         expect(currentOverviewID).not.toBe(identityID)
@@ -179,10 +221,12 @@ describe("Projects", () => {
           await page.pressEscape()
           await until(page, `!document.querySelector('dialog.project-sheet')`)
         }
-        expect(await disclosure(page, identity, true)).toBe(identityID)
-        await click(page, identity)
-        expect(await disclosure(page, identity, false)).toBe(identityID)
-        await click(page, width === 1440 ? "Show project context" : "Sessions 5")
+        if (width === 1440) {
+          expect(await disclosure(page, identity, true)).toBe(identityID)
+          await click(page, identity)
+          expect(await disclosure(page, identity, false)).toBe(identityID)
+        }
+        await click(page, width === 1440 ? "Show project context" : "Project details")
         await until(page, `!!${button(overview)}`)
         const reopenedID = await disclosure(page, overview, false)
         if (width === 1440) expect(reopenedID).toBe(currentOverviewID)
@@ -191,12 +235,11 @@ describe("Projects", () => {
         expect(await disclosure(page, overview, true)).toBe(reopenedID)
         expect(await page.evaluate(`${controlled(overview)}.querySelector('[role="meter"]').getAttribute('aria-valuetext')`)).toBe("1 of 2 running")
         if (width === 390) { await page.pressEscape(); await until(page, `!document.querySelector('dialog.project-sheet')`) }
-        expect(await disclosure(page, identity, false)).toBe(identityID)
+        if (width === 1440) expect(await disclosure(page, identity, false)).toBe(identityID)
         expect(await page.evaluate("window.remoteMutationReport()")).toEqual(requests)
-        await click(page, identity)
-        await disclosure(page, identity, true)
+        if (width === 1440) { await click(page, identity); await disclosure(page, identity, true) }
         if (width === 1440) await click(page, memberOpen)
-        else { await click(page, "Sessions 5"); await until(page, `!!${button(memberOpen)}`); await click(page, memberOpen) }
+        else { await click(page, "Project details"); await until(page, `!!${button(memberOpen)}`); await click(page, memberOpen) }
         await until(page, `new URL(location.href).searchParams.get('session_id') === 'ses_api' && document.querySelector('.project-topbar h1')?.textContent === 'Update checkout API'`)
         expect(await page.evaluate("window.remoteMutationReport()")).toEqual(requests)
       } finally { await page.close() }
@@ -333,7 +376,7 @@ describe("Projects", () => {
   }, 120_000)
 
   test("loading, empty, error and unsupported lists retain orientation", async () => {
-    for (const [mode, text] of [["loading", "Loading projects…"], ["empty", "No projects"], ["error", "Projects are unavailable"], ["unsupported", "This machine does not offer Projects yet."]]) {
+    for (const [mode, text] of [["loading", "Loading projects…"], ["empty", "No projects"], ["error", "Projects are unavailable"], ["unsupported", "Update YCoding on this machine"]]) {
       const page = await open(390, `coordination=${mode}`)
       try { await until(page, `document.querySelector('.projects').textContent.includes(${JSON.stringify(text)})`); expect(await page.evaluate(`document.querySelector('.projects h1').textContent`)).toBe("Projects") } finally { await page.close() }
     }
@@ -482,10 +525,10 @@ describe("Projects", () => {
       expect(await mutations(page, "coordination.update")).toHaveLength(0)
       await click(page, "Details for Audit dashboards")
       await click(page, "Delete session Audit dashboards")
-      expect(await mutations(page, "session.delete")).toHaveLength(0)
+      expect(await mutations(page, "session.remove")).toHaveLength(0)
       await click(page, "Delete Session")
       await until(page, `!document.querySelector('dialog[open]')`)
-      expect((await mutations(page, "session.delete"))[0]?.input).toEqual({ sessionID: "ses_audit" })
+      expect((await mutations(page, "session.remove"))[0]?.input).toEqual({ sessionID: "ses_audit" })
     } finally { await page.close() }
   }, 30_000)
 
@@ -498,7 +541,7 @@ describe("Projects", () => {
       await click(page, "Create and add")
       await until(page, `!document.querySelector('dialog[open]')`)
       const created = await mutations(page, "session.create")
-      expect(created.map((request) => request.input)).toEqual([{ id: expect.stringMatching(/^ses_/), directory: "/external/review-notes" }])
+      expect(created.map((request) => request.input)).toEqual([{ id: expect.stringMatching(/^ses_/), location: { directory: "/external/review-notes" } }])
       expect((await mutations(page, "coordination.attach")).map((request) => request.input)).toEqual([{ groupID: "cgrp_release", sessionID: created[0]?.input.id }])
       expect(await mutations(page, "coordination.update")).toHaveLength(0)
       await click(page, "Details for New session")
@@ -516,7 +559,7 @@ describe("Projects", () => {
         await click(page, "Create and add")
         await until(page, `!document.querySelector('dialog[open]')`)
         const created = await mutations(page, "session.create")
-        expect(created.map((request) => request.input)).toEqual([{ id: expect.stringMatching(/^ses_/), directory: typed.trim() }])
+        expect(created.map((request) => request.input)).toEqual([{ id: expect.stringMatching(/^ses_/), location: { directory: typed.trim() } }])
         expect((await mutations(page, "coordination.attach")).map((request) => request.input)).toEqual([{ groupID: "cgrp_release", sessionID: created[0]?.input.id }])
         expect(await mutations(page, "coordination.update")).toHaveLength(0)
       } finally { await page.close() }
@@ -534,7 +577,7 @@ describe("Projects", () => {
       await click(page, "Create project")
       await until(page, `document.querySelector('.project-context')?.textContent.includes('Master of Windows project')`)
       const created = await mutations(page, "session.create")
-      expect(created.map((request) => request.input)).toEqual([{ id: expect.stringMatching(/^ses_/), directory: "C:\\Work\\Repo", title: "Windows project" }])
+      expect(created.map((request) => request.input)).toEqual([{ id: expect.stringMatching(/^ses_/), location: { directory: "C:\\Work\\Repo" }, title: "Windows project" }])
       expect((await mutations(page, "coordination.create"))[0]?.input).toEqual({ name: "Windows project", masterSessionID: created[0]?.input.id, memberSessionIDs: [] })
     } finally { await page.close() }
   }, 30_000)
@@ -605,7 +648,7 @@ describe("Projects", () => {
       await click(page, "Delete project")
       await until(page, `document.querySelectorAll('.project-card').length===1`)
       expect((await mutations(page, "coordination.delete"))[0]?.input).toEqual({ groupID: "cgrp_release" })
-      expect(await mutations(page, "session.delete")).toHaveLength(0)
+      expect(await mutations(page, "session.remove")).toHaveLength(0)
     } finally { await page.close() }
   }, 30_000)
 
@@ -618,7 +661,29 @@ describe("Projects", () => {
       expect(await page.evaluate(`!!document.activeElement.closest('dialog')`)).toBe(true)
       await page.pressKey("Escape", "Escape", 27)
       await until(page, `!document.querySelector('dialog[open]')`)
-      expect(await page.evaluate(`document.activeElement.textContent`)).toBe("Sessions 5")
+      expect(await page.evaluate(`document.activeElement.getAttribute('aria-label')`)).toBe("Project details")
+    } finally { await page.close() }
+  }, 30_000)
+
+  test("project sheet returns focus to the visible opener across responsive changes", async () => {
+    const page = await open(1023)
+    try {
+      await openProject(page, 1023)
+      await page.pressEscape()
+      await until(page, `!document.querySelector('dialog[open]')`)
+      expect(await page.evaluate(`document.activeElement.textContent.trim()`)).toBe("Sessions 5")
+      await click(page, "Sessions 5")
+      await until(page, `!!document.querySelector('dialog[open].project-sheet')`)
+      await page.setViewport(390, 900)
+      await page.pressEscape()
+      await until(page, `!document.querySelector('dialog[open]')`)
+      expect(await page.evaluate(`document.activeElement.getAttribute('aria-label')`)).toBe("Project details")
+      await click(page, "Project details")
+      await until(page, `!!document.querySelector('dialog[open].project-sheet')`)
+      await page.setViewport(1440, 900)
+      await page.pressEscape()
+      await until(page, `!document.querySelector('dialog[open]')`)
+      expect(await page.evaluate(`document.activeElement.classList.contains('project-context-toggle')`)).toBe(true)
     } finally { await page.close() }
   }, 30_000)
 
@@ -658,7 +723,7 @@ describe("Projects", () => {
       expect(await page.evaluate(`document.querySelectorAll('dialog[open]').length`)).toBe(1)
       await page.pressKey("Escape", "Escape", 27)
       await until(page, `!document.querySelector('dialog[open]')`)
-      expect(await page.evaluate(`document.activeElement.textContent`)).toBe("Sessions 5")
+      expect(await page.evaluate(`document.activeElement.getAttribute('aria-label')`)).toBe("Project details")
     } finally { await page.close() }
   }, 30_000)
 })

@@ -143,7 +143,6 @@ fn run(
     ];
     let mut maintenance = Instant::now();
     let mut blocked_until: Option<Instant> = None;
-    let mut reclaimed_rows = false;
     let mut retired_since_log = 0usize;
     while !stopped.load(Ordering::Acquire) {
         let mut behind = false;
@@ -185,7 +184,6 @@ fn run(
             ) {
                 Ok(Retirement::Retired(count)) => {
                     retired_since_log = retired_since_log.saturating_add(count);
-                    reclaimed_rows = true;
                     continue;
                 }
                 Ok(Retirement::Idle) => {
@@ -195,20 +193,6 @@ fn run(
                             "change journal facts retired"
                         );
                         retired_since_log = 0;
-                    }
-                    if reclaimed_rows {
-                        match client
-                            .reclaim_compacted()
-                            .and_then(|receipt| receipt.wait())
-                        {
-                            Ok(true) => reclaimed_rows = false,
-                            Ok(false) => {
-                                tracing::debug!(
-                                    "change journal compaction deferred by active snapshot"
-                                );
-                            }
-                            Err(error) => tracing::warn!(%error, "change journal reclaim failed"),
-                        }
                     }
                     maintenance = Instant::now() + IDLE;
                 }

@@ -83,6 +83,7 @@ pub(crate) const INDEX_EVENT_TYPES: &[&str] = &[
     "command.updated",
     "config.updated",
     "skill.updated",
+    "lsp.updated",
     "plugin.added",
     "plugin.updated",
     "models-dev.refreshed",
@@ -798,6 +799,7 @@ fn build_index_notice(item: &Item) -> Option<(String, i64, v5::IndexNotice, Opti
                 | Data::CommandUpdated(_)
                 | Data::ConfigUpdated(_)
                 | Data::SkillUpdated(_)
+                | Data::LspUpdated(_)
                 | Data::PluginAdded(_)
                 | Data::PluginUpdated(_)
                 | Data::ModelsDevRefreshed(_)

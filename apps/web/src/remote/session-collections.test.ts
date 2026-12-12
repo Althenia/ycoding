@@ -25,6 +25,6 @@ test("root collections exclude child rows without changing direct Session or sna
 })
 
 test("Project root candidates use the ordinary collection policy and retain legitimate named roots", () => {
-  const candidates = readSessionCandidates({ data: [root, { ...helper, parentID: undefined }, { ...roleHelper, parentID: undefined }, child, btw, fork] })
+  const candidates = readSessionCandidates({ data: { data: [root, { ...helper, parentID: undefined }, { ...roleHelper, parentID: undefined }, child, btw, fork], cursor: {} } })
   expect(candidates.map(row => row.id)).toEqual([root.id, fork.id])
 })

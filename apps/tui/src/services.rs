@@ -947,6 +947,173 @@ pub(crate) fn browse(url: &str) -> std::io::Result<()> {
         .map(drop)
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum LinkTarget {
+    Web(String),
+    File {
+        path: String,
+        line: Option<usize>,
+        col: Option<usize>,
+    },
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum OpenLinkOutcome {
+    Opened,
+    RemotePath(String),
+}
+
+pub(crate) fn parse_link_target(raw: &str) -> Option<LinkTarget> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Ok(parsed) = url::Url::parse(trimmed) {
+        match parsed.scheme() {
+            "http" | "https" | "mailto" => return Some(LinkTarget::Web(parsed.to_string())),
+            "file" => {
+                let path = parsed.to_file_path().ok()?;
+                let mut line = None;
+                let mut col = None;
+                if let Some(fragment) = parsed.fragment() {
+                    let rest = fragment
+                        .strip_prefix('L')
+                        .or_else(|| fragment.strip_prefix('l'))
+                        .unwrap_or(fragment);
+                    let mut parts = rest.split([':', ',']);
+                    if let Some(first) = parts.next().and_then(|v| v.parse::<usize>().ok())
+                        && first > 0
+                    {
+                        line = Some(first);
+                        if let Some(second) = parts.next().and_then(|v| v.parse::<usize>().ok())
+                            && second > 0
+                        {
+                            col = Some(second);
+                        }
+                    }
+                }
+                return Some(LinkTarget::File {
+                    path: path.to_string_lossy().into_owned(),
+                    line,
+                    col,
+                });
+            }
+            _ => {}
+        }
+    }
+    let (path, line, col) = crate::terminal::split_line_col(trimmed);
+    if path.is_empty() {
+        return None;
+    }
+    Some(LinkTarget::File {
+        path: path.to_owned(),
+        line,
+        col,
+    })
+}
+
+pub(crate) fn resolve_file_path(path: &str, cwd: &std::path::Path) -> std::path::PathBuf {
+    let candidate = std::path::Path::new(path);
+    if candidate.is_absolute() {
+        candidate.to_path_buf()
+    } else {
+        cwd.join(candidate)
+    }
+}
+
+pub(crate) fn file_open_command(
+    path: &std::path::Path,
+    line: Option<usize>,
+    col: Option<usize>,
+    editor_env: Option<&str>,
+) -> (String, Vec<String>) {
+    let location = match (line, col) {
+        (Some(line), Some(col)) => format!("{}:{line}:{col}", path.display()),
+        (Some(line), None) => format!("{}:{line}", path.display()),
+        _ => path.display().to_string(),
+    };
+    if let Some(editor) = editor_env
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .and_then(|value| value.split_whitespace().next())
+    {
+        let bin = std::path::Path::new(editor)
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or(editor)
+            .to_ascii_lowercase();
+        if matches!(
+            bin.as_str(),
+            "code" | "code-insiders" | "cursor" | "windsurf" | "codium"
+        ) {
+            let mut args = Vec::new();
+            if line.is_some() {
+                args.push("--goto".to_owned());
+            }
+            args.push(location);
+            return (editor.to_owned(), args);
+        }
+        if matches!(bin.as_str(), "zed" | "subl" | "sublime_text") {
+            return (editor.to_owned(), vec![location]);
+        }
+    }
+    let opener = if cfg!(target_os = "macos") {
+        "open"
+    } else {
+        "xdg-open"
+    };
+    (opener.to_owned(), vec![path.display().to_string()])
+}
+
+pub(crate) fn open_link(
+    target: &str,
+    cwd: &std::path::Path,
+    remote: bool,
+) -> std::io::Result<OpenLinkOutcome> {
+    let Some(parsed) = parse_link_target(target) else {
+        return Err(std::io::Error::other("Unsupported link target"));
+    };
+    match parsed {
+        LinkTarget::Web(url) => {
+            browse(&url)?;
+            Ok(OpenLinkOutcome::Opened)
+        }
+        LinkTarget::File { path, line, col } => {
+            let resolved = resolve_file_path(&path, cwd);
+            let formatted = match (line, col) {
+                (Some(line), Some(col)) => format!("{}:{line}:{col}", resolved.display()),
+                (Some(line), None) => format!("{}:{line}", resolved.display()),
+                _ => resolved.display().to_string(),
+            };
+            if remote {
+                return Ok(OpenLinkOutcome::RemotePath(formatted));
+            }
+            if !resolved.exists() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    format!("{formatted} does not exist"),
+                ));
+            }
+            let editor = std::env::var("VISUAL")
+                .ok()
+                .filter(|v| !v.trim().is_empty())
+                .or_else(|| {
+                    std::env::var("EDITOR")
+                        .ok()
+                        .filter(|v| !v.trim().is_empty())
+                });
+            let (program, args) = file_open_command(&resolved, line, col, editor.as_deref());
+            std::process::Command::new(program)
+                .args(args)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .map(|_| OpenLinkOutcome::Opened)
+        }
+    }
+}
+
 fn keep_awake(app: &mut App) -> Next {
     let Some(current) = &app.services.keep_awake else {
         return Next::None;
@@ -2595,6 +2762,64 @@ mod tests {
     };
 
     const SIZE: (usize, usize) = (110, 50);
+
+    #[test]
+    fn transcript_links_resolve_against_the_session_directory_and_keep_line_and_column() {
+        use super::{LinkTarget, OpenLinkOutcome, file_open_command, open_link, parse_link_target};
+        use std::path::Path;
+        assert_eq!(
+            parse_link_target("src/lib.rs:12:4"),
+            Some(LinkTarget::File {
+                path: "src/lib.rs".into(),
+                line: Some(12),
+                col: Some(4),
+            })
+        );
+        assert_eq!(
+            parse_link_target("file:///tmp/notes.rs#L7"),
+            Some(LinkTarget::File {
+                path: "/tmp/notes.rs".into(),
+                line: Some(7),
+                col: None,
+            })
+        );
+        assert_eq!(
+            parse_link_target("https://example.test/docs"),
+            Some(LinkTarget::Web("https://example.test/docs".into()))
+        );
+        assert_eq!(
+            open_link("src/lib.rs:12:4", Path::new("/repo/project"), true).unwrap(),
+            OpenLinkOutcome::RemotePath("/repo/project/src/lib.rs:12:4".into())
+        );
+        assert_eq!(
+            open_link("/abs/main.rs:3", Path::new("/repo/project"), true).unwrap(),
+            OpenLinkOutcome::RemotePath("/abs/main.rs:3".into())
+        );
+        let missing = open_link(
+            "missing/never.rs:3",
+            Path::new("/nonexistent-ycoding-root"),
+            false,
+        )
+        .unwrap_err();
+        assert_eq!(missing.kind(), std::io::ErrorKind::NotFound);
+        assert!(
+            missing
+                .to_string()
+                .contains("/nonexistent-ycoding-root/missing/never.rs:3")
+        );
+        assert_eq!(
+            file_open_command(
+                Path::new("/repo/a.rs"),
+                Some(3),
+                Some(2),
+                Some("code --wait")
+            ),
+            (
+                "code".to_owned(),
+                vec!["--goto".to_owned(), "/repo/a.rs:3:2".to_owned()]
+            )
+        );
+    }
 
     #[test]
     fn isolated_browser_prompt_keeps_insets_and_confirmation_visible() {

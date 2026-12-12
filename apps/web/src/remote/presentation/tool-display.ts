@@ -34,6 +34,19 @@ export function browserScriptPermission(metadata?: unknown) {
   }
 }
 
+export function isMcpTool(name: string, metadata?: unknown): boolean {
+  if (name.startsWith("mcp__") || /^(chatgpt|claude)_.*_[a-f0-9]{12}$/.test(name)) return true
+  return metadata !== null && typeof metadata === "object" && !Array.isArray(metadata) && "connector" in metadata && typeof metadata.connector === "string" && metadata.connector.length > 0
+}
+
+export function toolSourceLabel(name: string, metadata: unknown, providerExecuted: boolean | undefined): string | undefined {
+  if (isMcpTool(name, metadata)) {
+    const label = metadata !== null && typeof metadata === "object" && !Array.isArray(metadata) && "connectorLabel" in metadata && typeof metadata.connectorLabel === "string" ? metadata.connectorLabel.trim() : ""
+    return label.length > 0 ? `MCP · ${escapeDisplayText(label)}` : "MCP"
+  }
+  return providerExecuted === true ? "Provider" : undefined
+}
+
 export function escapeDisplayText(value: string) {
   return value.replace(
     /[\u0000-\u001f\u007f-\u009f\u061c\u200e\u200f\u2028-\u202e\u2066-\u2069]/g,

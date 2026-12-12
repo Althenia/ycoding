@@ -19,6 +19,12 @@
 .project-badge--master { background:var(--yc-green-tonal); color:var(--yc-green-ink); font-weight:var(--yc-weight-bold); }
 .project-freshness { color:var(--yc-ink-secondary); font:var(--yc-size-2xs)/var(--yc-leading-2xs) var(--yc-font-mono); }
 .project-freshness[data-stale="true"] { color:var(--yc-amber-ink); }
+.project-status__details { position:relative; display:inline-flex; }
+.project-status__details button { position:relative; padding:0; border:0; background:transparent; color:var(--yc-amber-ink); font:inherit; }
+.project-status__details button::before { position:absolute; inset:calc((var(--yc-hit-min) - 1em) / -2); content:""; }
+.project-status__details button:focus-visible { outline:2px solid var(--yc-focus); outline-offset:2px; }
+.project-status__explanation { position:absolute; z-index:var(--yc-z-overlay); inset-block-start:100%; inset-inline-start:0; display:none; inline-size:max-content; max-inline-size:min(24rem, 80vw); padding:var(--yc-space-2) var(--yc-space-3); border:var(--yc-border-width) solid var(--yc-line-subtle); border-radius:var(--yc-radius-control); background:var(--yc-plane-raised); color:var(--yc-ink); box-shadow:var(--yc-elevation-float); white-space:normal; }
+.project-status__details:is([data-open="true"], :hover, :focus-within) .project-status__explanation { display:block; }
 .project-live { display:inline-flex; align-items:center; gap:var(--yc-space-1); color:var(--yc-ink-secondary); font:var(--yc-weight-medium) var(--yc-size-2xs)/var(--yc-leading-2xs) var(--yc-font-mono); font-variant-numeric:tabular-nums; white-space:nowrap; }
 .project-live[data-state="running"] { color:var(--yc-green-ink); }
 .project-live[data-state="waiting"] { color:var(--yc-amber-ink); }
@@ -145,5 +151,6 @@
   .project-coordination__master, .project-coordination__members, .project-coordination__pending { margin:0; }
   .project-coordination--inspecting { grid-template-columns:minmax(0,1fr); grid-template-areas:"inspector"; }
   .project-coordination--inspecting > :not(.project-coordination__inspector) { display:none; }
+  .project-coordination__board:has(+ .project-coordination--inspecting) { display:none; }
   .project-coordination__inspector { margin:0; border:0; padding:0; }
 }

@@ -170,6 +170,7 @@ fn tool_world() -> ToolWorld {
         (
             "write".into(),
             Arc::new(Write {
+                lsp: None,
                 paths: fixture.paths(),
                 files: files.clone(),
                 policy: fixture.policy.clone(),
@@ -178,6 +179,7 @@ fn tool_world() -> ToolWorld {
         (
             "edit".into(),
             Arc::new(Edit {
+                lsp: None,
                 paths: fixture.paths(),
                 files: files.clone(),
                 policy: fixture.policy.clone(),
@@ -186,6 +188,7 @@ fn tool_world() -> ToolWorld {
         (
             "patch".into(),
             Arc::new(Patch {
+                lsp: None,
                 paths: fixture.paths(),
                 files,
                 policy: fixture.policy.clone(),
@@ -1065,6 +1068,7 @@ async fn test046_runner_revert_restores_real_edit_and_write_tool_effects() {
                 (
                     "edit".into(),
                     Arc::new(Edit {
+                        lsp: None,
                         paths: paths.clone(),
                         files: files.clone(),
                         policy: fixture.policy.clone(),
@@ -1073,6 +1077,7 @@ async fn test046_runner_revert_restores_real_edit_and_write_tool_effects() {
                 (
                     "write".into(),
                     Arc::new(Write {
+                        lsp: None,
                         paths,
                         files,
                         policy: fixture.policy.clone(),

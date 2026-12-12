@@ -1,18 +1,22 @@
-use std::{ops::Range, rc::Rc, time::Duration};
+use std::{rc::Rc, time::Duration};
 
 use gpui::{
-    AnimationExt as _, AnyElement, App, ClipboardItem, Div, ElementId, FocusHandle, HighlightStyle,
-    MouseButton, Role, ScrollHandle, SharedString, Stateful, StyledText, Toggled, Window, div,
-    prelude::*, px, rgb,
+    AnimationExt as _, AnyElement, App, ClipboardItem, Div, ElementId, FocusHandle, Role,
+    ScrollHandle, SharedString, Stateful, Toggled, Window, div, prelude::*, px, rgb,
 };
 
 use crate::ui::{self, Intent, PendingDelivery, PendingInputAction, Read};
 mod project_page;
 mod team_page;
 mod transcript_notice;
+mod transcript_selection;
 mod usage_page;
 pub use crate::view::RailFilter;
 pub use crate::view::RequestKey;
+pub use transcript_selection::TranscriptUi;
+use transcript_selection::{
+    Scope, Scoper, TranscriptText, bubble_click, feedback_view, message_overlay, tracker,
+};
 
 pub(crate) const ACTIVITY_RAIL_WIDTH: f32 = 80.;
 
@@ -108,7 +112,10 @@ fn action_button_with_context(
                 cx.stop_propagation();
             }
         })
-        .on_click(move |_, _, cx| activate(cx))
+        .on_click(move |_, _, cx| {
+            activate(cx);
+            cx.stop_propagation();
+        })
 }
 
 pub fn navigation(state: &ui::State, submit: Rc<dyn Fn(Intent)>) -> Stateful<Div> {
@@ -294,7 +301,7 @@ pub fn chat(
     save_attachment: Rc<dyn Fn(u64, String, String, String)>,
     _open_request: Rc<dyn Fn(RequestKey)>,
     composer: AnyElement,
-    scroll: Option<&ScrollHandle>,
+    interaction: &TranscriptUi,
 ) -> Div {
     div()
         .flex()
@@ -308,9 +315,9 @@ pub fn chat(
             animate,
             submit.clone(),
             save_attachment,
-            scroll,
+            interaction,
         ))
-        .child(pending_inputs(state, submit))
+        .child(pending_inputs(state, submit, interaction))
         .child(conversation_inset().child(composer))
 }
 
@@ -1567,7 +1574,11 @@ pub fn session_rail(
     panel
 }
 
-pub fn pending_inputs(state: &ui::State, submit: Rc<dyn Fn(Intent)>) -> impl IntoElement {
+pub fn pending_inputs(
+    state: &ui::State,
+    submit: Rc<dyn Fn(Intent)>,
+    interaction: &TranscriptUi,
+) -> impl IntoElement {
     let mut panel = div()
         .id("pending-inputs")
         .role(Role::Group)
@@ -1596,6 +1607,9 @@ pub fn pending_inputs(state: &ui::State, submit: Rc<dyn Fn(Intent)>) -> impl Int
             panel = panel.child(format!("Pending messages ({})", items.len()));
             for item in items {
                 let mut row = div()
+                    .id(format!("pending-row-{}", item.id))
+                    .on_click(bubble_click(interaction, item.id.clone()))
+                    .cursor_pointer()
                     .flex()
                     .flex_col()
                     .gap_1()
@@ -1648,27 +1662,47 @@ pub fn transcript(
     animate: bool,
     submit: Rc<dyn Fn(Intent)>,
     save_attachment: Rc<dyn Fn(u64, String, String, String)>,
-    scroll: Option<&ScrollHandle>,
+    interaction: &TranscriptUi,
 ) -> impl IntoElement {
+    interaction.begin(
+        state
+            .chat
+            .session
+            .as_ref()
+            .and_then(|session| session.directory.as_deref()),
+        palette.selection,
+    );
+    let overlay = message_overlay(state, interaction, &submit, palette);
     div()
-        .id("transcript")
-        .scene_probe("transcript-scroll")
-        .role(Role::Group)
-        .aria_label("Transcript")
+        .relative()
         .flex()
         .flex_col()
         .flex_1()
         .min_h_0()
-        .when_some(scroll, |element, scroll| element.track_scroll(scroll))
-        .overflow_y_scroll()
-        .child(conversation_inset().child(transcript_rows(
-            state,
-            presentation,
-            palette,
-            animate,
-            submit,
-            save_attachment,
-        )))
+        .child(
+            div()
+                .id("transcript")
+                .scene_probe("transcript-scroll")
+                .role(Role::Group)
+                .aria_label("Transcript")
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_h_0()
+                .track_scroll(interaction.scroll())
+                .overflow_y_scroll()
+                .child(conversation_inset().child(transcript_rows(
+                    state,
+                    presentation,
+                    palette,
+                    animate,
+                    submit,
+                    save_attachment,
+                    interaction,
+                ))),
+        )
+        .children(overlay)
+        .children(feedback_view(interaction, palette))
 }
 
 fn transcript_rows(
@@ -1678,6 +1712,7 @@ fn transcript_rows(
     animate: bool,
     submit: Rc<dyn Fn(Intent)>,
     save_attachment: Rc<dyn Fn(u64, String, String, String)>,
+    interaction: &TranscriptUi,
 ) -> Div {
     let mut panel = div()
         .scene_probe("conversation-track")
@@ -1804,14 +1839,17 @@ fn transcript_rows(
                 .w_full()
                 .min_w_0()
                 .when(message.from_user, |row| row.items_end());
+            let scoper = Scoper::new(interaction, message.id.clone());
             if message.from_user {
                 let mut bubble = user_bubble_shell(&message.id, palette);
                 for block in crate::view::transcript_blocks(message, presentation) {
                     if let crate::view::TranscriptBlock::Text { index, text } = block {
                         let id = format!("transcript-{}-{}-{index}", messages.revision, message.id);
                         let (markdown, links) = crate::reasoning_markdown::plain_text_links(&text);
+                        let key = index.to_string();
                         bubble = bubble.child(TranscriptText {
                             id: id.into(),
+                            scope: Some(scoper.scope(&key, &key, text.clone(), None)),
                             text: text.into(),
                             markdown,
                             links,
@@ -1870,12 +1908,18 @@ fn transcript_rows(
                         }
                     }
                 }
-                row = row.child(bubble).child(delivery_status_view(
-                    &message.id,
-                    message.delivery,
-                    palette,
-                    animate,
-                ));
+                row = row
+                    .child(
+                        bubble
+                            .id(format!("bubble-{}", message.id))
+                            .on_click(bubble_click(interaction, message.id.clone())),
+                    )
+                    .child(delivery_status_view(
+                        &message.id,
+                        message.delivery,
+                        palette,
+                        animate,
+                    ));
             } else {
                 row = row.child(crate::view::safe_text(&message.author));
                 for block in crate::view::transcript_blocks(message, presentation) {
@@ -1884,11 +1928,12 @@ fn transcript_rows(
                         TranscriptBlock::Text { index, text } => {
                             let id =
                                 format!("transcript-{}-{}-{index}", messages.revision, message.id);
-                            row = row.child(markdown_evidence(
+                            row = row.child(scoped_markdown(
                                 &id,
                                 &text,
                                 presentation.theme,
                                 "Assistant table",
+                                Some(&scoper.nested(&index.to_string())),
                             ));
                         }
                         TranscriptBlock::Reasoning {
@@ -1908,24 +1953,27 @@ fn transcript_rows(
                                     || label.into(),
                                     |seconds| format!("{label} · {seconds}s"),
                                 ),
-                                evidence: vec![text],
+                                sections: vec![Section::Markdown(text)],
                                 reasoning: true,
                                 theme: presentation.theme,
                                 initially_open: presentation.thinking,
+                                scoper: Some(scoper.nested(&format!("r{index}"))),
                             });
                         }
                         TranscriptBlock::Tools {
                             index,
                             summary,
-                            evidence,
+                            items,
+                            ..
                         } => {
                             row = row.child(TranscriptDisclosure {
                                 id: format!("tools-{session_key}-{}-{index}", message.id).into(),
                                 summary,
-                                evidence,
+                                sections: tool_sections(&items),
                                 reasoning: false,
                                 theme: presentation.theme,
                                 initially_open: false,
+                                scoper: Some(scoper.nested(&format!("t{index}"))),
                             });
                         }
                     }
@@ -1945,7 +1993,7 @@ fn transcript_rows(
                         group.additions,
                         group.deletions,
                     );
-                    let evidence = group
+                    let evidence: Vec<String> = group
                         .files
                         .iter()
                         .map(|file| {
@@ -1963,14 +2011,20 @@ fn transcript_rows(
                         )
                         .into(),
                         summary,
-                        evidence,
+                        sections: evidence.into_iter().map(Section::Plain).collect(),
                         reasoning: false,
                         theme: presentation.theme,
                         initially_open: false,
+                        scoper: Some(scoper.nested(&format!("c{index}"))),
                     });
                 }
             }
-            panel = panel.child(row);
+            panel = panel.child(
+                row.id(format!("message-{}", message.id))
+                    .when(!message.from_user, |row| {
+                        row.on_click(bubble_click(interaction, message.id.clone()))
+                    }),
+            );
         }
         if captured.is_some_and(|data| data.partial) {
             panel = panel.child("Only the first three pages of captured change groups are shown.");
@@ -2002,12 +2056,22 @@ fn transcript_rows(
         let text_id = format!("transcript-outbox-{}-0", item.id);
         let safe = crate::view::safe_text(&item.text);
         let (markdown, links) = crate::reasoning_markdown::plain_text_links(&safe);
-        let bubble = user_bubble_shell(&item.id, palette).child(TranscriptText {
-            id: text_id.into(),
-            text: safe.into(),
-            markdown,
-            links,
-        });
+        let scope = Scoper::new(interaction, format!("outbox-{}", item.id)).scope(
+            "0",
+            "0",
+            safe.clone(),
+            None,
+        );
+        let bubble = user_bubble_shell(&item.id, palette)
+            .child(TranscriptText {
+                id: text_id.into(),
+                scope: Some(scope),
+                text: safe.into(),
+                markdown,
+                links,
+            })
+            .id(format!("bubble-{}", item.id))
+            .on_click(bubble_click(interaction, item.id.clone()));
         panel = panel.child(
             div()
                 .scene_probe(&format!("transcript-message-{}", item.id))
@@ -2027,17 +2091,65 @@ fn transcript_rows(
                 )),
         );
     }
-    panel
+    panel.child(tracker(interaction))
+}
+
+fn tool_sections(items: &[crate::view::ToolItem]) -> Vec<Section> {
+    let json = crate::reasoning_markdown::language_label("json");
+    let mut sections = Vec::new();
+    for item in items {
+        if items.len() > 1 {
+            let mut header = format!("{} ({}) · {}", item.display_name, item.status, item.source);
+            if let Some(duration) = &item.duration {
+                header.push_str(&format!(" · {duration}"));
+            }
+            sections.push(Section::Plain(header));
+        }
+        if let Some(input) = &item.input {
+            sections.push(Section::Plain("Arguments".into()));
+            sections.push(Section::Code {
+                language: json,
+                text: input.clone(),
+            });
+        }
+        if let Some(output) = &item.output {
+            sections.push(Section::Plain(output.clone()));
+        }
+        if let Some(structured) = &item.structured {
+            sections.push(Section::Plain("Structured result".into()));
+            sections.push(Section::Code {
+                language: json,
+                text: structured.clone(),
+            });
+        }
+        if let Some(error) = &item.error {
+            sections.push(Section::Plain(match &error.kind {
+                Some(kind) => format!("Error ({kind}): {}", error.message),
+                None => format!("Error: {}", error.message),
+            }));
+        }
+    }
+    sections
+}
+
+enum Section {
+    Markdown(String),
+    Plain(String),
+    Code {
+        language: &'static str,
+        text: String,
+    },
 }
 
 #[derive(IntoElement)]
 struct TranscriptDisclosure {
     id: SharedString,
     summary: String,
-    evidence: Vec<String>,
+    sections: Vec<Section>,
     reasoning: bool,
     theme: &'static str,
     initially_open: bool,
+    scoper: Option<Scoper>,
 }
 
 impl RenderOnce for TranscriptDisclosure {
@@ -2093,6 +2205,7 @@ impl RenderOnce for TranscriptDisclosure {
                             *open = !*open;
                             cx.notify();
                         });
+                        cx.stop_propagation();
                     }),
             );
         if open {
@@ -2104,23 +2217,52 @@ impl RenderOnce for TranscriptDisclosure {
                     .min_w_0()
                     .gap_2()
                     .px_2()
-                    .children(self.evidence.into_iter().enumerate().map(|(index, text)| {
-                        let id = format!("{}-evidence-{index}", self.id);
-                        if self.reasoning {
-                            markdown_evidence(&id, &text, self.theme, "Reasoning table")
-                                .into_any_element()
-                        } else {
-                            let (markdown, links) =
-                                crate::reasoning_markdown::plain_text_links(&text);
-                            TranscriptText {
-                                id: id.into(),
-                                text: text.into(),
-                                markdown,
-                                links,
-                            }
-                            .into_any_element()
-                        }
-                    })),
+                    .children(
+                        self.sections
+                            .into_iter()
+                            .enumerate()
+                            .map(|(index, section)| {
+                                let id = format!("{}-evidence-{index}", self.id);
+                                let scoper = self
+                                    .scoper
+                                    .as_ref()
+                                    .map(|scoper| scoper.nested(&index.to_string()));
+                                match section {
+                                    Section::Markdown(text) => scoped_markdown(
+                                        &id,
+                                        &text,
+                                        self.theme,
+                                        "Reasoning table",
+                                        scoper.as_ref(),
+                                    )
+                                    .into_any_element(),
+                                    Section::Plain(text) => {
+                                        let (markdown, links) =
+                                            crate::reasoning_markdown::plain_text_links(&text);
+                                        TranscriptText {
+                                            id: id.into(),
+                                            scope: scoper.map(|scoper| {
+                                                scoper.scope("0", "0", text.clone(), None)
+                                            }),
+                                            text: text.into(),
+                                            markdown,
+                                            links,
+                                        }
+                                        .into_any_element()
+                                    }
+                                    Section::Code { language, text } => ReasoningCode {
+                                        id: id.into(),
+                                        language,
+                                        theme: self.theme,
+                                        scope: scoper.map(|scoper| {
+                                            scoper.scope("0", "0", fenced(language, &text), None)
+                                        }),
+                                        text: text.into(),
+                                    }
+                                    .into_any_element(),
+                                }
+                            }),
+                    ),
             );
         }
         row
@@ -2166,7 +2308,21 @@ fn markdown_evidence(
     theme: &'static str,
     table_label: &'static str,
 ) -> Div {
-    use crate::reasoning_markdown::Block;
+    scoped_markdown(id, source, theme, table_label, None)
+}
+
+fn fenced(language: &str, text: &str) -> String {
+    format!("```{}\n{text}\n```", language.to_ascii_lowercase())
+}
+
+fn scoped_markdown(
+    id: &str,
+    source: &str,
+    theme: &'static str,
+    table_label: &'static str,
+    scoper: Option<&Scoper>,
+) -> Div {
+    use crate::reasoning_markdown::{Block, canonical_source};
 
     let mut body = div().flex().flex_col().min_w_0().gap_2();
     for (index, block) in crate::reasoning_markdown::parse(source)
@@ -2174,36 +2330,79 @@ fn markdown_evidence(
         .enumerate()
     {
         let id = format!("{id}-{index}");
+        let local = index.to_string();
         body = body.child(match block {
-            Block::Text { text, spans, links } => TranscriptText {
-                id: id.into(),
-                text: text.into(),
-                markdown: spans,
+            Block::Text {
+                text,
+                spans,
                 links,
+                quote_depth,
+                heading_level,
+                source: range,
+            } => {
+                let canonical = canonical_source(source, &range, quote_depth, &text);
+                let content = TranscriptText {
+                    id: id.into(),
+                    text: text.into(),
+                    markdown: spans,
+                    links,
+                    scope: scoper.map(|scoper| scoper.scope(&local, &local, canonical, None)),
+                };
+                quoted_reasoning_block(
+                    quote_depth,
+                    div()
+                        .min_w_0()
+                        .when_some(heading_level, |heading, level| {
+                            heading.text_size(px(match level {
+                                1 => 17.,
+                                2 => 15.,
+                                _ => 13.,
+                            }))
+                        })
+                        .child(content),
+                )
             }
-            .into_any_element(),
+            Block::Rule { quote_depth } => {
+                quoted_reasoning_block(quote_depth, div().h(px(1.)).w_full().bg(rgb(0x888888)))
+            }
             Block::Table {
                 quote_depth,
                 alignment,
                 header,
                 rows,
-            } => quoted_reasoning_block(
-                quote_depth,
-                reasoning_table(&id, &alignment, header, rows, table_label),
-            ),
+                source: range,
+            } => {
+                let canonical = canonical_source(source, &range, quote_depth, "");
+                quoted_reasoning_block(
+                    quote_depth,
+                    reasoning_table(
+                        &id,
+                        &alignment,
+                        header,
+                        rows,
+                        table_label,
+                        scoper.map(|scoper| (scoper, local.as_str(), canonical.as_str())),
+                    ),
+                )
+            }
             Block::Code {
                 language,
                 text,
                 quote_depth,
-            } => quoted_reasoning_block(
-                quote_depth,
-                ReasoningCode {
-                    id: id.into(),
-                    language: crate::reasoning_markdown::language_label(&language),
-                    theme,
-                    text: text.into(),
-                },
-            ),
+                source: range,
+            } => {
+                let canonical = canonical_source(source, &range, quote_depth, &text);
+                quoted_reasoning_block(
+                    quote_depth,
+                    ReasoningCode {
+                        id: id.into(),
+                        language: crate::reasoning_markdown::language_label(&language),
+                        theme,
+                        text: text.into(),
+                        scope: scoper.map(|scoper| scoper.scope(&local, &local, canonical, None)),
+                    },
+                )
+            }
         });
     }
     body
@@ -2213,12 +2412,20 @@ fn quoted_reasoning_block(depth: usize, content: impl IntoElement) -> AnyElement
     if depth == 0 {
         return content.into_any_element();
     }
-    div()
+    let mut block = div()
         .flex()
         .min_w_0()
-        .child(div().flex_none().child("│ ".repeat(depth)))
-        .child(div().flex_1().min_w_0().child(content))
-        .into_any_element()
+        .child(div().flex_1().min_w_0().child(content));
+    for _ in 0..depth {
+        block = div()
+            .flex()
+            .min_w_0()
+            .pl_2()
+            .border_l_2()
+            .border_color(rgb(0x888888))
+            .child(block);
+    }
+    block.into_any_element()
 }
 
 fn reasoning_table(
@@ -2227,6 +2434,7 @@ fn reasoning_table(
     header: Vec<crate::reasoning_markdown::Text>,
     rows: Vec<Vec<crate::reasoning_markdown::Text>>,
     label: &'static str,
+    scope: Option<(&Scoper, &str, &str)>,
 ) -> impl IntoElement {
     use crate::reasoning_markdown::Alignment;
     let table = div()
@@ -2276,6 +2484,14 @@ fn reasoning_table(
                     })
                     .child(TranscriptText {
                         id: format!("{id}-{row}-{column}").into(),
+                        scope: scope.map(|(scoper, local, markdown)| {
+                            scoper.scope(
+                                &format!("{local}/{row}/{column}"),
+                                local,
+                                markdown.to_owned(),
+                                Some((row, column)),
+                            )
+                        }),
                         text: cell.value.into(),
                         markdown: cell.spans,
                         links: cell.links,
@@ -2293,6 +2509,7 @@ struct ReasoningCode {
     language: &'static str,
     theme: &'static str,
     text: SharedString,
+    scope: Option<Scope>,
 }
 
 struct ReasoningCodeState {
@@ -2403,263 +2620,23 @@ impl RenderOnce for ReasoningCode {
                         div().font_family("JetBrains Mono")
                             .when(!wrapped, |text| text.flex_none().whitespace_nowrap())
                             .when(wrapped, |text| text.flex_1().min_w_0().whitespace_normal())
-                            .child(TranscriptText { id: self.id, text: self.text, markdown, links: Vec::new() }),
+                            .child(TranscriptText { id: self.id, scope: self.scope, text: self.text, markdown, links: Vec::new() }),
                     ),
             )
-    }
-}
-
-#[derive(IntoElement)]
-struct TranscriptText {
-    id: SharedString,
-    text: SharedString,
-    markdown: Vec<(Range<usize>, crate::reasoning_markdown::Style)>,
-    links: Vec<crate::reasoning_markdown::Link>,
-}
-
-struct TextSelection {
-    focus: FocusHandle,
-    text: SharedString,
-    anchor: usize,
-    end: usize,
-}
-
-impl TextSelection {
-    fn range(&self, text: &SharedString) -> Range<usize> {
-        if self.text != *text {
-            return 0..0;
-        }
-        self.anchor.min(self.end)..self.anchor.max(self.end)
-    }
-}
-
-impl RenderOnce for TranscriptText {
-    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
-        let selection = window.use_keyed_state(self.id.clone(), cx, |_, cx| TextSelection {
-            focus: cx.focus_handle(),
-            text: self.text.clone(),
-            anchor: 0,
-            end: 0,
-        });
-        let state = selection.read(cx);
-        let focus = state.focus.clone();
-        let range = state.range(&self.text);
-        let link_targets = self
-            .links
-            .iter()
-            .filter_map(|link| {
-                let label = link.label(&self.text)?;
-                let id = format!("{}-link-{}-{}", self.id, link.range.start, link.target);
-                let handle = window
-                    .use_keyed_state(id.clone(), cx, |_, cx| cx.focus_handle().tab_stop(true));
-                Some((id, handle.read(cx).clone(), label.to_owned(), link))
-            })
-            .collect::<Vec<_>>();
-        let focused_link = link_targets
-            .iter()
-            .find(|(_, handle, _, _)| handle.is_focused(window));
-        let selected_range = focused_link
-            .map(|(_, _, _, link)| link.range.clone())
-            .or_else(|| (focus.is_focused(window) && !range.is_empty()).then_some(range));
-        let selected = selected_range.map(|range| {
-            (
-                range,
-                HighlightStyle {
-                    color: Some(rgb(0xffffff).into()),
-                    background_color: Some(rgb(0x2459a8).into()),
-                    ..Default::default()
-                },
-            )
-        });
-        let text = if self.markdown.is_empty() {
-            StyledText::new(self.text.clone()).with_highlights(selected)
-        } else {
-            let mut highlights = Vec::new();
-            for (span, style) in &self.markdown {
-                let base = HighlightStyle {
-                    color: style.color.map(|color| rgb(color).into()),
-                    font_weight: style.strong.then_some(gpui::FontWeight::SEMIBOLD),
-                    font_style: style.italic.then_some(gpui::FontStyle::Italic),
-                    underline: style.link.then_some(gpui::UnderlineStyle {
-                        thickness: px(1.),
-                        ..Default::default()
-                    }),
-                    strikethrough: style.struck.then_some(gpui::StrikethroughStyle {
-                        thickness: px(1.),
-                        ..Default::default()
-                    }),
-                    ..Default::default()
-                };
-                if let Some((selection, color)) = &selected {
-                    let start = selection.start.clamp(span.start, span.end);
-                    let end = selection.end.clamp(span.start, span.end);
-                    if span.start < start {
-                        highlights.push((span.start..start, base));
-                    }
-                    if start < end {
-                        highlights.push((
-                            start..end,
-                            HighlightStyle {
-                                color: color.color,
-                                background_color: color.background_color,
-                                ..base
-                            },
-                        ));
-                    }
-                    if end < span.end {
-                        highlights.push((end..span.end, base));
-                    }
-                } else {
-                    highlights.push((span.clone(), base));
-                }
-            }
-            let mono = self
-                .markdown
-                .iter()
-                .filter(|(_, style)| style.monospace)
-                .map(|(range, _)| (range.clone(), SharedString::from("JetBrains Mono")));
-            StyledText::new(self.text.clone())
-                .with_highlights(highlights)
-                .with_font_family_overrides(mono)
-        };
-        let layout = text.layout().clone();
-        let keyboard_links = link_targets
-            .into_iter()
-            .map(|(id, focus, label, link)| {
-                let target = link.target.clone();
-                div()
-                    .id(id)
-                    .absolute()
-                    .size(px(1.))
-                    .track_focus(&focus)
-                    .role(Role::Link)
-                    .aria_label(label)
-                    .on_key_down(move |event, _, cx| {
-                        if event.keystroke.key == "enter"
-                            && !event.is_held
-                            && event.keystroke.modifiers == gpui::Modifiers::default()
-                        {
-                            cx.open_url(target.as_str());
-                            cx.stop_propagation();
-                        }
-                    })
-            })
-            .collect::<Vec<_>>();
-        div()
-            .relative()
-            .debug_selector(|| self.id.to_string())
-            .id(self.id)
-            .track_focus(&focus)
-            .cursor_text()
-            .child(text)
-            .children(keyboard_links)
-            .when(!self.links.is_empty(), |element| {
-                let layout = layout.clone();
-                let selection = selection.clone();
-                let text = self.text.clone();
-                let links = self.links;
-                element.on_click(move |event, _, cx| {
-                    let gpui::ClickEvent::Mouse(click) = event else {
-                        return;
-                    };
-                    if event.modifiers() != gpui::Modifiers::default()
-                        || !selection.read(cx).range(&text).is_empty()
-                    {
-                        return;
-                    }
-                    let (Ok(start), Ok(end)) = (
-                        layout.index_for_position(click.down.position),
-                        layout.index_for_position(click.up.position),
-                    ) else {
-                        return;
-                    };
-                    if let Some(link) = links
-                        .iter()
-                        .find(|link| link.range.contains(&start) && link.range.contains(&end))
-                    {
-                        cx.open_url(link.target.as_str());
-                        cx.stop_propagation();
-                    }
-                })
-            })
-            .on_mouse_down(MouseButton::Left, {
-                let selection = selection.clone();
-                let layout = layout.clone();
-                let text = self.text.clone();
-                move |event, window, cx| {
-                    let index = layout
-                        .index_for_position(event.position)
-                        .unwrap_or_else(|i| i);
-                    let index = text.floor_char_boundary(index.min(text.len()));
-                    window.focus(&focus, cx);
-                    selection.update(cx, |state, cx| {
-                        if state.text != text || !event.modifiers.shift {
-                            state.anchor = index;
-                        }
-                        state.text = text.clone();
-                        state.end = index;
-                        cx.notify();
-                    });
-                }
-            })
-            .on_mouse_move({
-                let text = self.text.clone();
-                let selection = selection.clone();
-                move |event, window, cx| {
-                    if event.pressed_button != Some(MouseButton::Left)
-                        || !selection.read(cx).focus.is_focused(window)
-                    {
-                        return;
-                    }
-                    let index = layout
-                        .index_for_position(event.position)
-                        .unwrap_or_else(|i| i);
-                    let index = text.floor_char_boundary(index.min(text.len()));
-                    selection.update(cx, |state, cx| {
-                        if state.text == text && state.end != index {
-                            state.end = index;
-                            cx.notify();
-                        }
-                    });
-                }
-            })
-            .on_key_down(move |event, _, cx| {
-                let modifiers = event.keystroke.modifiers;
-                if !modifiers.platform || modifiers.control || modifiers.alt || modifiers.shift {
-                    return;
-                }
-                match event.keystroke.key.as_str() {
-                    "a" => selection.update(cx, |state, cx| {
-                        state.text = self.text.clone();
-                        state.anchor = 0;
-                        state.end = self.text.len();
-                        cx.notify();
-                    }),
-                    "c" => {
-                        let range = selection.read(cx).range(&self.text);
-                        if !range.is_empty() {
-                            cx.write_to_clipboard(ClipboardItem::new_string(
-                                self.text[range].to_owned(),
-                            ));
-                        }
-                    }
-                    _ => return,
-                }
-                cx.stop_propagation();
-            })
     }
 }
 
 #[cfg(test)]
 mod conversation_layout_tests {
     use super::*;
-    use gpui::{Context, TestAppContext, px, size};
+    use gpui::{Context, MouseButton, TestAppContext, px, size};
 
     #[gpui::test]
     fn load_older_button_emits_the_resident_owner_and_cursor(cx: &mut TestAppContext) {
         struct Fixture {
             state: ui::State,
             actions: Rc<std::cell::RefCell<Vec<Intent>>>,
+            interaction: TranscriptUi,
         }
         impl Render for Fixture {
             fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
@@ -2671,7 +2648,7 @@ mod conversation_layout_tests {
                     false,
                     Rc::new(move |intent| actions.borrow_mut().push(intent)),
                     Rc::new(|_, _, _, _| {}),
-                    None,
+                    &self.interaction,
                 ))
             }
         }
@@ -2705,11 +2682,86 @@ mod conversation_layout_tests {
         let (_, cx) = cx.add_window_view(move |_, _| Fixture {
             state,
             actions: output,
+            interaction: TranscriptUi::default(),
         });
         let button = cx.debug_bounds("more-transcript").unwrap();
         cx.simulate_click(button.center(), Default::default());
         assert!(
             matches!(&actions.borrow()[..], [Intent::MoreTranscript { revision: 4, session_id, cursor }] if session_id == "ses_fixture" && cursor == "cursor")
+        );
+    }
+
+    #[gpui::test]
+    fn dragging_past_the_bottom_edge_scrolls_the_transcript_and_extends_the_selection(
+        cx: &mut TestAppContext,
+    ) {
+        struct Fixture {
+            state: ui::State,
+            interaction: TranscriptUi,
+        }
+        impl Render for Fixture {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div().size_full().flex().child(transcript(
+                    &self.state,
+                    Default::default(),
+                    crate::presentation::shell_palette("dark", true),
+                    false,
+                    Rc::new(|_| {}),
+                    Rc::new(|_, _, _, _| {}),
+                    &self.interaction,
+                ))
+            }
+        }
+        let mut state = ui::State::default();
+        state.connection.phase = ui::ConnectionPhase::Ready {
+            revision: 4,
+            version: "test".into(),
+            pid: 1,
+        };
+        state.chat.transcript = ui::Read::Ready(ui::AtRevision {
+            revision: 4,
+            value: (0..60)
+                .map(|index| ui::Message {
+                    id: format!("msg_{index}"),
+                    created: index,
+                    streaming: false,
+                    author: "You".into(),
+                    text: format!("line {index}"),
+                    from_user: true,
+                    delivery: ui::DeliveryStatus::Sent,
+                    parts: vec![],
+                })
+                .collect(),
+        });
+        let interaction = TranscriptUi::default();
+        let shared = interaction.clone();
+        let background = cx.clone();
+        let (_, window) = cx.add_window_view(move |_, _| Fixture { state, interaction });
+        window.simulate_resize(size(px(600.), px(300.)));
+        let first = window.debug_bounds("transcript-4-msg_0-0").unwrap();
+        window.simulate_mouse_down(
+            gpui::point(first.origin.x + px(2.), first.center().y),
+            MouseButton::Left,
+            Default::default(),
+        );
+        let edge = gpui::point(first.origin.x + px(40.), px(296.));
+        window.simulate_mouse_move(edge, MouseButton::Left, Default::default());
+        for _ in 0..12 {
+            background
+                .executor()
+                .advance_clock(Duration::from_millis(20));
+            window.run_until_parked();
+        }
+        window.simulate_mouse_up(edge, MouseButton::Left, Default::default());
+        assert!(shared.scroll().offset().y < px(0.));
+        let copied = shared.selected_markdown().unwrap();
+        assert!(copied.starts_with("line 0\n\nline 1\n\n"));
+        assert!(
+            copied
+                .lines()
+                .filter(|line| line.starts_with("line "))
+                .count()
+                > 5
         );
     }
 
@@ -2757,7 +2809,7 @@ mod conversation_layout_tests {
             fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
                 markdown_evidence(
                     "links",
-                    "[🧪 source](https://example.test/a) [unsafe](file:///private) [✉ mail](mailto:user@example.test)",
+                    "[🧪 source](https://example.test/a) [unsafe](javascript:alert) [✉ mail](mailto:user@example.test)",
                     "dark",
                     "Reasoning table",
                 )
@@ -2793,10 +2845,13 @@ mod conversation_layout_tests {
                 TranscriptDisclosure {
                     id: "reasoning-fixture".into(),
                     summary: "Thinking".into(),
-                    evidence: vec![fixture["source"].as_str().unwrap().into()],
+                    sections: vec![Section::Markdown(
+                        fixture["source"].as_str().unwrap().into(),
+                    )],
                     reasoning: true,
                     theme: "dark",
                     initially_open: false,
+                    scoper: None,
                 }
             }
         }
@@ -2832,6 +2887,7 @@ mod conversation_layout_tests {
                         language: "TypeScript",
                         theme: "dark",
                         text: self.0.clone(),
+                        scope: None,
                     }))
             }
         }
@@ -2874,7 +2930,7 @@ mod conversation_layout_tests {
 
     #[gpui::test]
     fn composer_and_transcript_share_the_conversation_gutters(cx: &mut TestAppContext) {
-        struct Fixture;
+        struct Fixture(TranscriptUi);
         impl Render for Fixture {
             fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
                 chat(
@@ -2890,12 +2946,12 @@ mod conversation_layout_tests {
                         .w_full()
                         .h(px(44.))
                         .into_any_element(),
-                    None,
+                    &self.0,
                 )
             }
         }
 
-        let (_, cx) = cx.add_window_view(|_, _| Fixture);
+        let (_, cx) = cx.add_window_view(|_, _| Fixture(TranscriptUi::default()));
         for (viewport, expected) in [(632., 562.), (812., 742.), (469., 399.), (1094., 1024.)] {
             cx.simulate_resize(size(px(viewport), px(500.)));
             let reading = cx.debug_bounds("conversation-track").unwrap();

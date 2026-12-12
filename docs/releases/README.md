@@ -41,7 +41,7 @@ These rules bind every change to `.github/workflows/release.yml`, `.github/workf
 
 | Component | Artifact | Identifier | Options |
 | --- | --- | --- | --- |
-| `cli` | `ycoding` in the CLI archive | `app.ycoding.cli` | none |
+| `cli` | `ycoding-native` in the CLI archive, installed as `ycoding` | `app.ycoding.cli` | none |
 | `runtime` | `ycoding-runtime` in the CLI archive and in `YCoding Desktop.app/Contents/Resources/backend/` | `app.ycoding.runtime` | none |
 | `chrome-host` | `ycoding-chrome-host` | `app.ycoding.chrome-host` | none |
 | `interaction` | `YCoding Interaction.app` | `app.ycoding.interaction` | hardened runtime |

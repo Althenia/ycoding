@@ -92,7 +92,7 @@ impl Invocation {
             return self.remote_location_async(requested).await;
         }
         let core = self.core()?;
-        let (directory, workspace) = self.location_key(requested)?;
+        let (directory, workspace) = self.local_location_key(requested)?;
         core.locations
             .location_async(&directory, workspace.as_ref())
             .await
@@ -200,7 +200,7 @@ impl Invocation {
                 .prepare_usage_location(directory, workspace, refresh)
         };
         if !self.remote && !matches!(&self.scope.target, Some(v5::scope::Target::Machine(_))) {
-            let (directory, workspace) = self.location_key(requested)?;
+            let (directory, workspace) = self.local_location_key(requested)?;
             return load(&directory, workspace.as_ref());
         }
         if self.remote

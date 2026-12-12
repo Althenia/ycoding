@@ -7,17 +7,25 @@ use ycoding_core::platform::browser::{bridge::Error, isolated::Service};
 use ycoding_core::ycoding_schema::{isolated_browser, session};
 use ycoding_protocol::v5;
 
-fn service(invocation: &Invocation, id: &session::Id) -> Result<Arc<Service>, Failure> {
+async fn service(invocation: &Invocation, id: &session::Id) -> Result<Arc<Service>, Failure> {
     let core = invocation.core()?;
     let info = core
         .sessions
         .get(id)
         .map_err(|_| Failure::Unavailable("Session store unavailable".into()))?
         .ok_or_else(|| Failure::SessionNotFound(convert::readable(id.as_lossless())))?;
-    core.isolated_browser.as_ref().ok_or_else(|| {
-        unavailable("Location-scoped isolated browser resolver is not composed".into())
-    })?(&info.location)
-    .map_err(unavailable)
+    let resolver = core
+        .isolated_browser
+        .as_ref()
+        .ok_or_else(|| {
+            unavailable("Location-scoped isolated browser resolver is not composed".into())
+        })?
+        .clone();
+    let location = info.location;
+    ycoding_core::exec::spawn_blocking(move || resolver(&location))
+        .await
+        .map_err(|_| unavailable("Isolated browser resolver worker failed".into()))?
+        .map_err(unavailable)
 }
 
 fn unavailable(message: String) -> Failure {
@@ -43,7 +51,8 @@ pub async fn status(
     let id = invocation.session(&request.params.session_id)?;
     Ok(v5::IsolatedBrowserStatusResult {
         data: browser_convert::isolated_status(
-            &service(&invocation, &id)?
+            &service(&invocation, &id)
+                .await?
                 .status(&id)
                 .await
                 .map_err(failure)?,
@@ -58,7 +67,8 @@ pub async fn tabs(
     let id = invocation.session(&request.params.session_id)?;
     Ok(v5::IsolatedBrowserTabsResult {
         data: v5::IsolatedBrowserTabsResultData {
-            items: service(&invocation, &id)?
+            items: service(&invocation, &id)
+                .await?
                 .list(&id)
                 .map_err(failure)?
                 .iter()
@@ -76,7 +86,8 @@ pub async fn start(
     let input = browser_convert::start_input(request.payload)?;
     Ok(v5::IsolatedBrowserStartResult {
         data: browser_convert::isolated_status(
-            &service(&invocation, &id)?
+            &service(&invocation, &id)
+                .await?
                 .start(&id, input)
                 .await
                 .map_err(failure)?,
@@ -98,7 +109,8 @@ pub async fn observe(
     };
     Ok(v5::IsolatedBrowserObserveResult {
         data: browser_convert::isolated_observation(
-            &service(&invocation, &input.session_id)?
+            &service(&invocation, &input.session_id)
+                .await?
                 .observe(input)
                 .await
                 .map_err(failure)?,
@@ -122,7 +134,8 @@ pub async fn action(
     };
     Ok(v5::IsolatedBrowserActionReply {
         data: browser_convert::isolated_action_result(
-            &service(&invocation, &input.session_id)?
+            &service(&invocation, &input.session_id)
+                .await?
                 .action(input)
                 .await
                 .map_err(failure)?,
@@ -137,7 +150,8 @@ pub async fn control(
     let id = invocation.session(&request.params.session_id)?;
     Ok(v5::IsolatedBrowserControlResult {
         data: browser_convert::isolated_status(
-            &service(&invocation, &id)?
+            &service(&invocation, &id)
+                .await?
                 .control(&id, browser_convert::resume(request.payload.action)?)
                 .await
                 .map_err(failure)?,
@@ -150,7 +164,8 @@ pub async fn stop(
     request: v5::IsolatedBrowserStopRequest,
 ) -> Result<v5::IsolatedBrowserStopResult, Failure> {
     let id = invocation.session(&request.params.session_id)?;
-    service(&invocation, &id)?
+    service(&invocation, &id)
+        .await?
         .stop(&id)
         .await
         .map_err(failure)?;

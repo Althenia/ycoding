@@ -1,9 +1,9 @@
 use super::numeric;
 use super::{
     BATCH_SIZE, Cancellation, ColumnType, Command, Delivery, DeliveryTable, Error, Intent,
-    IntentTable, Maintenance, Operation, Phase, Query, REBUILD_SLICE_PAGES, REPORT_BYTES,
-    REPORT_DEADLINE, REPORT_ROWS, ROW_BYTES, ReportRows, Request, Source, SourceRow, identifier,
-    state,
+    IntentTable, MAINTENANCE_SLICE_BUDGET, Maintenance, Operation, Phase, Query,
+    REBUILD_SLICE_PAGES, REPORT_BYTES, REPORT_ROWS, ROW_BYTES, ReportRows, Request, Source,
+    SourceRow, identifier, state,
 };
 use crate::engine::SnapshotView;
 use crate::{Snapshot, TableSpec};
@@ -187,7 +187,6 @@ fn serve<T>(
 
 struct Progress {
     captured: Delivery,
-    snapshot: Snapshot,
     connection: numeric::Native,
     committed: CopyCursor,
     pending: Option<CopyWindow>,
@@ -223,6 +222,7 @@ impl Progress {
 
     fn copy_slice(
         &mut self,
+        snapshot: Snapshot,
         sources: &[Source],
         schema: &[u8],
         cancellation: &Cancellation,
@@ -256,8 +256,7 @@ impl Progress {
             let mut ingress = None;
             while fits_slice(pages, window) {
                 cancellation.enter(Phase::SourceRead, Some(source.name), deadline)?;
-                let rows =
-                    (source.page)(&self.snapshot, window.cursor.after.as_deref(), BATCH_SIZE)?;
+                let rows = (source.page)(&snapshot, window.cursor.after.as_deref(), BATCH_SIZE)?;
                 if rows.len() > BATCH_SIZE {
                     return Err(Error::Limit);
                 }
@@ -281,7 +280,7 @@ impl Progress {
                     }
                     let bytes = validate_row(source, &row)?;
                     window.cursor.after = Some(row.identity.clone());
-                    if !(source.allowed)(&self.snapshot, &row.scope)? {
+                    if !(source.allowed)(&snapshot, &row.scope)? {
                         continue;
                     }
                     batch.push(values(row, self.captured.order));
@@ -304,6 +303,7 @@ impl Progress {
                 ingress.finish()?;
             }
         }
+        drop(snapshot);
         cancellation.check(deadline)?;
         window.slices += 1;
         let complete = window.cursor.source == sources.len();
@@ -694,7 +694,8 @@ impl Worker {
         let active = match self.synchronize_existing(cancellation, deadline)? {
             Some(active) => active,
             None => {
-                match self.rebuild_slice(cancellation, deadline, deadline - REPORT_DEADLINE / 2)? {
+                let yield_at = maintenance_yield_at(Instant::now(), deadline);
+                match self.rebuild_slice(cancellation, deadline, yield_at)? {
                     Some(active) => active,
                     None => return Ok(Maintenance::Pending),
                 }
@@ -818,9 +819,9 @@ impl Worker {
         cleanup(&self.root, None)?;
         cleanup_spill(&self.root)?;
         cancellation.enter(Phase::GenerationCapture, None, deadline)?;
-        let (captured, snapshot) = self
+        let captured = self
             .store
-            .submit_with_snapshot(move |tx| {
+            .submit(move |tx| {
                 let mut current = state::current(tx)?;
                 current.generation = state::increment(current.generation)?;
                 current.applied = 0;
@@ -839,7 +840,6 @@ impl Worker {
         create(&connection, self.sources)?;
         self.progress = Some(Progress {
             captured,
-            snapshot,
             connection,
             committed: CopyCursor::default(),
             pending: None,
@@ -853,9 +853,16 @@ impl Worker {
         deadline: Instant,
         yield_at: Instant,
     ) -> Result<bool, Error> {
+        let snapshot = self.store.snapshot()?;
         let progress = self.progress.as_mut().ok_or(Error::Unavailable)?;
-        let result =
-            progress.copy_slice(self.sources, &self.schema, cancellation, deadline, yield_at);
+        let result = progress.copy_slice(
+            snapshot,
+            self.sources,
+            &self.schema,
+            cancellation,
+            deadline,
+            yield_at,
+        );
         if result.is_err()
             && progress.pending.take().is_some()
             && progress.connection.execute_batch("ROLLBACK").is_err()
@@ -976,6 +983,11 @@ impl Worker {
         }
         Ok(())
     }
+}
+
+fn maintenance_yield_at(now: Instant, deadline: Instant) -> Instant {
+    let remaining = deadline.saturating_duration_since(now);
+    now + (remaining / 2).min(MAINTENANCE_SLICE_BUDGET)
 }
 
 fn complete_boundary(state: &Delivery, intents: &[Intent]) -> Result<bool, Error> {
@@ -1858,7 +1870,7 @@ mod watchdog_tests {
     }
 
     #[test]
-    fn deadline_during_rebuild_releases_progress_snapshot_for_compaction() {
+    fn deadline_during_rebuild_releases_progress_snapshot() {
         let nanos = SystemTime::now()
             .duration_since(SystemTime::UNIX_EPOCH)
             .unwrap()
@@ -1890,13 +1902,17 @@ mod watchdog_tests {
             lease: None,
         };
         let mut watchdog = Some(Watchdog::start().unwrap());
-        let start_deadline = Instant::now() + REPORT_DEADLINE;
+        let start_deadline = Instant::now() + crate::analytics::REPORT_DEADLINE;
         worker
             .start_rebuild(&Cancellation::default(), start_deadline)
             .unwrap();
         assert!(worker.progress.is_some());
-        assert!(store.client().active_snapshots() >= 1);
-        assert!(!store.reclaim_compacted().unwrap().wait().unwrap());
+        assert_eq!(store.client().active_snapshots(), 0);
+        let copy_deadline = Instant::now() + crate::analytics::REPORT_DEADLINE;
+        worker
+            .copy_slice(&Cancellation::default(), copy_deadline, copy_deadline)
+            .unwrap();
+        assert_eq!(store.client().active_snapshots(), 0);
 
         let cancellation = Cancellation::default();
         let expired = Instant::now()
@@ -1908,11 +1924,32 @@ mod watchdog_tests {
         assert!(matches!(result, Err(Error::Deadline)));
         assert!(worker.progress.is_none());
         assert_eq!(store.client().active_snapshots(), 0);
-        assert!(store.reclaim_compacted().unwrap().wait().unwrap());
 
         drop(watchdog);
         store.shutdown().unwrap();
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn maintenance_yield_bounds_copy_slice_while_preserving_commit_headroom() {
+        let now = Instant::now();
+        assert_eq!(
+            maintenance_yield_at(now, now + crate::analytics::MAINTENANCE_DEADLINE)
+                .duration_since(now),
+            MAINTENANCE_SLICE_BUDGET
+        );
+        assert_eq!(
+            maintenance_yield_at(now, now + crate::analytics::REPORT_DEADLINE).duration_since(now),
+            MAINTENANCE_SLICE_BUDGET
+        );
+        assert_eq!(
+            maintenance_yield_at(now, now + Duration::from_millis(200)).duration_since(now),
+            Duration::from_millis(100)
+        );
+        assert_eq!(
+            maintenance_yield_at(now, now.checked_sub(Duration::from_secs(1)).unwrap_or(now)),
+            now
+        );
     }
 
     #[test]

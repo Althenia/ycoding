@@ -6,7 +6,7 @@ use crate::resources::catalog::{
     field,
     models_dev::{date_millis, text},
 };
-use crate::{event_feed::Data, resources::credential::Info};
+use crate::{event_feed::Data, resources::credential::Info, tools::builtin::antigravity};
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     sync::{Arc, Mutex},
@@ -42,6 +42,7 @@ pub struct Service {
     history: Arc<Mutex<super::forecast::History>>,
     user_agent: String,
     app_server: Option<super::AppServerCommand>,
+    antigravity: Option<antigravity::CatalogSource>,
     store: Option<ycoding_store::Client>,
     auxiliary_errors: Arc<Mutex<BTreeMap<&'static str, Error>>>,
     preparation: crate::resources::auth::Preparation,
@@ -214,6 +215,7 @@ impl Service {
             history: Arc::new(Mutex::new(super::forecast::History::new(256, 256))),
             user_agent: "ycoding".into(),
             app_server: None,
+            antigravity: None,
             store: None,
             auxiliary_errors: Arc::new(Mutex::new(BTreeMap::new())),
             preparation: Default::default(),
@@ -924,18 +926,21 @@ impl Service {
                 .and_then(|_| self.snapshots(providers, now.get()))
                 .map(|mut snapshots| {
                     if let Some(polled) = state.polled.get(&publication_key(location)) {
-                        let auxiliary = polled
-                            .auxiliary
-                            .iter()
-                            .filter(|(snapshot, _)| {
-                                !snapshots.iter().any(|(current, _)| {
-                                    current.provider_id == snapshot.provider_id
-                                        && current.profile == snapshot.profile
-                                })
-                            })
-                            .cloned()
-                            .collect::<Vec<_>>();
-                        snapshots.extend(auxiliary);
+                        for auxiliary in &polled.auxiliary {
+                            let current = snapshots.iter().position(|(current, _)| {
+                                current.provider_id == auxiliary.0.provider_id
+                                    && current.profile == auxiliary.0.profile
+                            });
+                            match current {
+                                None => snapshots.push(auxiliary.clone()),
+                                Some(index)
+                                    if snapshots[index].0.status == "unsupported".into() =>
+                                {
+                                    snapshots[index] = auxiliary.clone();
+                                }
+                                Some(_) => {}
+                            }
+                        }
                     }
                     snapshots
                 });
@@ -1115,6 +1120,18 @@ impl Service {
         self.preparation = preparation;
         self.claude = claude;
         self
+    }
+    pub fn with_antigravity(mut self, source: antigravity::CatalogSource) -> Self {
+        self.antigravity = Some(source);
+        self
+    }
+    pub fn for_catalog(&self, catalog: &crate::resources::catalog::Catalog) -> Self {
+        let mut scoped = self.clone();
+        scoped.antigravity = scoped
+            .antigravity
+            .take()
+            .filter(|source| catalog.antigravity_route().uses_cli() && source.permitted(catalog));
+        scoped
     }
     pub fn with_store(mut self, store: ycoding_store::Client) -> Self {
         self.store = Some(store);
@@ -1498,8 +1515,16 @@ impl Service {
             .filter(|id| !retired(id))
             .cloned()
             .collect::<BTreeSet<_>>();
+        let antigravity_id = provider::Id(antigravity::PROVIDER_ID.into());
+        let antigravity = self
+            .antigravity
+            .clone()
+            .filter(|_| available.contains(&antigravity_id));
         let mut targets = Vec::new();
         for provider in available.iter().cloned() {
+            if antigravity.is_some() && provider == antigravity_id {
+                continue;
+            }
             let saved = match self.credentials.list(&provider.0) {
                 Ok(saved) => saved,
                 Err(_) => {
@@ -1622,6 +1647,48 @@ impl Service {
                     }
                 }
             }
+        }
+        if let Some(source) = antigravity {
+            let result = self
+                .cache
+                .get(
+                    "antigravity:cli-usage".into(),
+                    0,
+                    now,
+                    60000,
+                    refresh,
+                    move || async move { super::load_antigravity(&source, now).await },
+                )
+                .await;
+            let snapshot = match result {
+                Ok(snapshot) => {
+                    if let Ok(mut errors) = self.auxiliary_errors.lock() {
+                        errors.remove("antigravity-cli");
+                    }
+                    snapshot
+                }
+                Err(error) => {
+                    if let Ok(mut errors) = self.auxiliary_errors.lock() {
+                        errors.insert("antigravity-cli", error);
+                    }
+                    let (status, message) = match error {
+                        Error::ClientUnavailable => {
+                            ("unsupported", "The Antigravity CLI is unavailable")
+                        }
+                        Error::ClientUnauthorized => (
+                            "unauthorized",
+                            "Sign in with the Antigravity CLI to read usage",
+                        ),
+                        _ => ("error", "Provider usage refresh failed"),
+                    };
+                    let mut snapshot =
+                        unavailable(antigravity_id, "Antigravity", now, status, message);
+                    snapshot.source = "local_client_rpc".into();
+                    snapshot.stability = "client_contract".into();
+                    snapshot
+                }
+            };
+            snapshots.push((snapshot, None));
         }
         if let Some(store) = &self.store {
             let store = store.clone();

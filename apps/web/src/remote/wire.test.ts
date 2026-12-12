@@ -238,6 +238,27 @@ test("usage accounting requests carry their ID arrays in the declared query and 
   }
 })
 
+test("Session usage reports carry the explicit recursive selector and name the aggregated scope by label", () => {
+  const codec = remotePayloadCodecs.get("session.usageReport")!
+  for (const scope of ["session", "subtree"] as const) {
+    const request = prepareRemoteRequest("session.usageReport", { sessionID: "ses_root", input: { group: "model", scope } })
+    expect(readWireMessage(codec.request.schema, decodeStrict(codec.request.schema, request.payload))).toEqual({
+      params: { sessionID: "ses_root" },
+      query: { group: "model", scope },
+    })
+  }
+  const unscoped = prepareRemoteRequest("session.usageReport", { sessionID: "ses_root", input: { group: "task" } })
+  expect(readWireMessage(codec.request.schema, decodeStrict(codec.request.schema, unscoped.payload))).toEqual({
+    params: { sessionID: "ses_root" },
+    query: { group: "task" },
+  })
+  const metrics = { logical: 1, physical: 2, helpers: 0, continued: 0, fallback: 0, tokens: breakdown.tokens }
+  for (const scope of ["session", "family", "subtree", "backend"]) {
+    const data = { group: "model", rows: [], total: metrics, rowCount: 0, scope }
+    expect(readWireMessage(codec.result.schema, writeWireMessage(codec.result.schema, { data }))).toEqual({ data })
+  }
+})
+
 test("the native forecast and report requests encode their scope, groups and filters by label", () => {
   const forecast = prepareRemoteRequest("providerUsage.forecast", { input: { localScope: "backend" } })
   const forecastCodec = remotePayloadCodecs.get("providerUsage.forecast")!

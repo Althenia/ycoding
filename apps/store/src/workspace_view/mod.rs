@@ -1,8 +1,6 @@
 mod tables;
 pub use tables::*;
 
-use crate::session::codec;
-
 use crate::{
     Client, Error, IndexOrder, IndexQuery, Snapshot, TableDeclaration, TableSpec, Write,
     analytics::facts::{self, Change, Fact, Position},

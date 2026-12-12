@@ -9,7 +9,7 @@ use std::ops::Bound;
 use ycoding_ai::llm::Message;
 use ycoding_schema::{
     DomainEncode, JsonObject, JsonValue, LosslessString, permission::Ruleset,
-    schema::NonNegativeInt, session,
+    schema::NonNegativeInt, session, session_orchestration,
 };
 use ycoding_store::{
     Client, Error, IndexEntry, IndexOrder, IndexQuery, KeyPart, Snapshot, TableSpec, Write,
@@ -163,13 +163,22 @@ pub fn load<E>(
         if before != current {
             continue;
         }
+        let tasks = tasks
+            .iter()
+            .map(|row| {
+                let mut task = orchestration::task_from_row(row)?;
+                super::review_fold::present_task(&snapshot, &mut task)?;
+                Ok(task)
+            })
+            .collect::<Result<Vec<_>, Error>>()
+            .map_err(LoadError::Store)?;
         return render(capture, &tasks, current).map_err(LoadError::Store);
     }
 }
 
 fn render(
     capture: DatabaseCapture,
-    tasks: &[Task],
+    tasks: &[session_orchestration::Task],
     guardrails: Source,
 ) -> Result<LiveState, Error> {
     let state = object([
@@ -203,15 +212,8 @@ fn render(
     .flatten()
     .collect::<Vec<_>>()
     .join("\n\n");
-    let team_view = (!tasks.is_empty())
-        .then(|| {
-            tasks
-                .iter()
-                .map(orchestration::task_from_row)
-                .collect::<Result<Vec<_>, Error>>()
-                .map(|tasks| orchestration::render_team_observation(&tasks, TEAM_VIEW_BYTES))
-        })
-        .transpose()?;
+    let team_view =
+        (!tasks.is_empty()).then(|| orchestration::render_team_observation(tasks, TEAM_VIEW_BYTES));
     let mut rendered = Message::system(text.as_str());
     rendered.volatile = true;
     let approve_for_me_notice = capture.autonomy.approve_for_me_notice();

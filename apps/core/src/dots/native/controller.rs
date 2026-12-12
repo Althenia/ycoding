@@ -1,16 +1,12 @@
 use super::{Channel, Error, NativeFuture, RootSnapshot, Waiting};
 use crate::{
     resources::config::capabilities::ConfigCapabilities,
-    session::key,
     tools::registry::controller::{Arguments, Entry, Kind, Parameter, Registry},
 };
-use std::ops::Bound;
 use ycoding_ai::llm::ToolDefinition;
 use ycoding_schema::{JsonValue, LosslessString, ObjectEncoder, session};
-use ycoding_store::session::SessionTable;
 
 const PAGE_SIZE: usize = 25;
-const SCAN_SIZE: usize = 64;
 const ID_LIMIT: u32 = 256;
 const DIRECTORY_LIMIT: u32 = 4096;
 const TITLE_LIMIT: u32 = 240;
@@ -75,7 +71,9 @@ impl Channel {
         name: &str,
         arguments: JsonValue,
     ) -> Result<JsonValue, Error> {
-        let policy = self.controller_policy()?;
+        let policy = self
+            .off_reactor(|channel| channel.controller_policy())
+            .await?;
         TOOLS
             .invoke(
                 &NativeController(self.clone()),
@@ -99,52 +97,51 @@ impl NativeController {
     fn list<'a>(&'a self, arguments: Arguments<'a>) -> NativeFuture<'a, JsonValue> {
         Box::pin(async move {
             let anchor = arguments.text("after").map(session_id).transpose()?;
-            let snapshot = self
+            let index = self
                 .0
                 .host()
                 .0
                 .options
-                .client
-                .snapshot()
+                .sessions
+                .index_snapshot()
                 .map_err(|_| Error::Unavailable)?;
-            let mut start = anchor.as_ref().map(|id| key(id.as_lossless()));
-            let mut sessions = Vec::with_capacity(PAGE_SIZE);
-            let mut last = None;
-            let next = 'pages: loop {
-                let rows = snapshot
-                    .scan::<SessionTable>(
-                        start.as_deref().map_or(Bound::Unbounded, Bound::Excluded),
-                        Bound::Unbounded,
-                        SCAN_SIZE,
-                    )
-                    .map_err(|_| Error::Unavailable)?;
-                let end = rows.len() < SCAN_SIZE;
-                start = rows.last().map(|row| key(&row.id));
-                for row in rows {
-                    if row.parent_id.as_ref().is_some_and(|id| !id.is_empty())
-                        || row.time_archived.is_some()
-                    {
-                        continue;
-                    }
-                    let Some(id) = row.id.as_str().and_then(|value| session_id(value).ok()) else {
-                        continue;
-                    };
-                    let Ok(session) = self.0.session(&id) else {
-                        continue;
-                    };
-                    if sessions.len() == PAGE_SIZE {
-                        break 'pages last;
-                    }
-                    sessions.push(session_record(&session).finish());
-                    last = Some(id);
+            let mut cursor = anchor.map(|id| id.as_lossless().clone());
+            let mut admitted = Vec::with_capacity(PAGE_SIZE + 1);
+            loop {
+                let need = PAGE_SIZE + 1 - admitted.len();
+                let batch = index
+                    .roots_after(cursor.as_ref())
+                    .filter(|entry| {
+                        !entry.archived
+                            && entry
+                                .info
+                                .id
+                                .as_lossless()
+                                .as_str()
+                                .is_some_and(|value| session_id(value).is_ok())
+                    })
+                    .take(need)
+                    .cloned()
+                    .collect::<Vec<_>>();
+                let exhausted = batch.len() < need;
+                cursor = batch
+                    .last()
+                    .map(|entry| entry.info.id.as_lossless().clone());
+                admitted.extend(self.0.admitted_roots(batch).await?);
+                if exhausted || admitted.len() > PAGE_SIZE {
+                    break;
                 }
-                if end {
-                    break None;
-                }
-                crate::exec::yield_now().await;
-                self.0.validate(None)?;
-            };
-            self.0.validate(None)?;
+                self.0.validated(None).await?;
+            }
+            drop(index);
+            let next =
+                (admitted.len() > PAGE_SIZE).then(|| admitted[PAGE_SIZE - 1].info.id.clone());
+            let sessions = admitted
+                .iter()
+                .take(PAGE_SIZE)
+                .map(|entry| session_record(&entry.info).finish())
+                .collect::<Vec<_>>();
+            self.0.validated(None).await?;
             Ok(ObjectEncoder::new()
                 .field("sessions", &sessions)
                 .optional("nextCursor", &next)

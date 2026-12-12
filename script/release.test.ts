@@ -120,7 +120,7 @@ test("release source verification selects duplicate-pin and reclaim durability c
     run: [
       "pkgs=(-p ycoding-runtime -p ycoding-core -p ycoding-store -p ycoding-ai -p ycoding-schema -p ycoding-protocol)",
       'cargo test --locked --manifest-path Cargo.toml "${pkgs[@]}" --test session_lifecycle -- duplicate_pin_leaves_the_file_unchanged_and_pin_follows_a_queued_unpin pin_and_unpin_toggle_the_pinned_time_and_ignore_repeats --exact',
-      "cargo test --locked --manifest-path Cargo.toml -p ycoding-runtime -p ycoding-store --lib -- engine::tests::ordinary_empty_submissions_and_both_reclaim_passes_sync --exact",
+      "cargo test --locked --manifest-path Cargo.toml -p ycoding-runtime -p ycoding-store --lib -- engine::tests::ordinary_empty_submissions_sync --exact",
     ].join("\n") + "\n",
   })
 })
@@ -1128,7 +1128,7 @@ test("every Bun-installing job installs the pinned Bun through the hardened inst
 
 test("install pins one Bun version for the release download, the setup action and the npm fallback", () => {
   const pins = installBun.match(/version=\d+\.\d+\.\d+/g) ?? []
-  expect(pins).toEqual(["version=1.4.4"])
+  expect(pins).toEqual(["version=1.4.5"])
   expect(installBun).toContain("      id: bun-pin\n")
   expect(installBun).toContain("releases/download/bun-v${{ steps.bun-pin.outputs.version }}/bun-${OS}-x64-baseline.zip")
   expect(installBun).not.toContain("releases/latest")

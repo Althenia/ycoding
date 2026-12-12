@@ -14,7 +14,10 @@ use ycoding_core::{
 };
 use ycoding_schema::{
     DecodeError, DomainDecode, DomainEncode, JsonValue, LosslessString, model,
-    money::UsdPerMillionTokens, parse_json, provider, provider_request, session,
+    money::UsdPerMillionTokens,
+    parse_json, provider,
+    provider_request::{self, Selection},
+    session,
 };
 use ycoding_store::{
     Error, Store,
@@ -277,10 +280,59 @@ fn report(store: &ReportStore, service: &Service, session: &str, input: &str) ->
             std::slice::from_ref(&report_input(input)),
         )
         .unwrap();
-        service.usage_report(&id(session), &report_input(input))
+        service.usage_report(&id(session), None, &report_input(input))
     }
     .unwrap()
     .encode()
+}
+
+fn unscoped(report: &JsonValue) -> JsonValue {
+    provider_request::Report {
+        scope: None,
+        ..provider_request::Report::decode(report).unwrap()
+    }
+    .encode()
+}
+
+fn selected(
+    store: &ReportStore,
+    service: &Service,
+    session: &str,
+    selection: Option<Selection>,
+) -> JsonValue {
+    service
+        .request_usage(Some(&id(session)), selection, None)
+        .unwrap();
+    store
+        .client()
+        .analytics()
+        .unwrap()
+        .prepare_presentations()
+        .unwrap();
+    service.usage(&id(session), selection).unwrap().encode()
+}
+
+fn selected_report(
+    store: &ReportStore,
+    service: &Service,
+    session: &str,
+    selection: Option<Selection>,
+    input: &str,
+) -> JsonValue {
+    let input = report_input(input);
+    service
+        .request_usage(Some(&id(session)), selection, Some(&input))
+        .unwrap();
+    store
+        .client()
+        .analytics()
+        .unwrap()
+        .prepare_presentations()
+        .unwrap();
+    service
+        .usage_report(&id(session), selection, &input)
+        .unwrap()
+        .encode()
 }
 
 fn setup() -> (ReportStore, Service) {
@@ -372,12 +424,18 @@ fn a_root_family_pages_high_cardinality_session_groups_with_exact_totals() {
             .collect(),
     );
 
-    let scoped = report(
+    let root = report(&store, &service, "ses_usage_root", r#"{"group":"session"}"#);
+    assert_eq!(string(&root, "scope"), "session");
+    assert_eq!(number(&root, "total.logical"), 0.0);
+    assert_eq!(number(&root, "rowCount"), 0.0);
+    let scoped = selected_report(
         &store,
         &service,
         "ses_usage_root",
+        Some(Selection::Subtree),
         r#"{"group":"session","offset":300,"limit":3}"#,
     );
+    assert_eq!(string(&scoped, "scope"), "family");
     assert_eq!(number(&scoped, "total.logical"), 405.0);
     assert_eq!(number(&scoped, "total.physical"), 405.0);
     assert_eq!(number(&scoped, "total.cost"), 405.0);
@@ -398,10 +456,11 @@ fn a_root_family_pages_high_cardinality_session_groups_with_exact_totals() {
             r#"{"generationSamples":1,"providerTimedSamples":1,"observedSamples":0,"firstOutputP50Ms":300,"firstOutputP95Ms":300,"firstOutputP99Ms":300,"totalP50Ms":600,"totalP95Ms":600,"totalP99Ms":600,"outputTokensPerSecond":1,"samples":1}"#
         )
     );
-    let past = report(
+    let past = selected_report(
         &store,
         &service,
         "ses_usage_root",
+        Some(Selection::Subtree),
         r#"{"group":"session","offset":999999,"limit":3}"#,
     );
     assert_eq!(at(&past, "rows"), &json("[]"));
@@ -426,7 +485,8 @@ fn a_root_family_pages_high_cardinality_session_groups_with_exact_totals() {
     }
     .unwrap()
     .encode();
-    assert_eq!(global, scoped);
+    assert_eq!(string(&global, "scope"), "backend");
+    assert_eq!(unscoped(&global), unscoped(&scoped));
     for group in ["session", "model"] {
         let wide = {
             demand_support::prepare(
@@ -480,7 +540,7 @@ fn model_keys_use_encode_uri_component_and_sort_bytewise() {
     );
     let mut expected = [
         "custom/space%20model/high",
-        "custom/quote'()!*/named%20profile",
+        "custom/quote'()!*//named%20profile",
         "custom/unicode-%E0%B9%84%E0%B8%97%E0%B8%A2-%F0%9F%98%80",
         "custom/slash%2Fmodel",
         "custom/percent%25model",
@@ -512,17 +572,50 @@ fn model_keys_use_encode_uri_component_and_sort_bytewise() {
 }
 
 #[test]
-fn ambiguous_model_keys_use_the_first_family_observation_and_global_session_order() {
+fn a_variant_and_a_profile_with_the_same_name_stay_distinct_model_rows() {
     let (store, service) = setup();
     sessions(&store, vec![("ses_encoded_child", Some("ses_one"), 0)]);
     let mut root = Spec::new("ses_one", "prq_variant", 1);
     root.variant = Some("same");
+    root.cost = Some(1.0);
     let mut child = Spec::new("ses_encoded_child", "prq_profile", 1);
     child.profile = Some("same");
-    insert(&store, vec![root, child]);
-    let scoped = report(&store, &service, "ses_one", r#"{"group":"model"}"#);
-    assert_eq!(keys(&scoped), ["openai/gpt/same"]);
-    assert_eq!(string(&scoped, "rows.0.label"), "openai/gpt (same)");
+    child.cost = Some(2.0);
+    let mut both = Spec::new("ses_encoded_child", "prq_both", 2);
+    both.variant = Some("same");
+    both.profile = Some("same");
+    both.cost = Some(4.0);
+    insert(&store, vec![root, child, both]);
+    let expected = [
+        ("openai/gpt//same", "openai/gpt · same", 2.0),
+        ("openai/gpt/same", "openai/gpt (same)", 1.0),
+        ("openai/gpt/same/same", "openai/gpt (same) · same", 4.0),
+    ];
+    let rows = |report: &JsonValue| {
+        (0..3)
+            .map(|index| {
+                (
+                    string(report, &format!("rows.{index}.key")),
+                    string(report, &format!("rows.{index}.label")),
+                    number(report, &format!("rows.{index}.cost")),
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    let expected = expected
+        .map(|(key, label, cost)| (key.to_owned(), label.to_owned(), cost))
+        .to_vec();
+    let scoped = selected_report(
+        &store,
+        &service,
+        "ses_one",
+        Some(Selection::Subtree),
+        r#"{"group":"model"}"#,
+    );
+    assert_eq!(number(&scoped, "rowCount"), 3.0);
+    assert_eq!(rows(&scoped), expected);
+    let encoded = ycoding_schema::stringify_json(&scoped);
+    assert!(!encoded.contains("prq_") && !encoded.contains("cachekey"));
     let global = {
         demand_support::prepare(
             &store.client(),
@@ -534,7 +627,9 @@ fn ambiguous_model_keys_use_the_first_family_observation_and_global_session_orde
     }
     .unwrap()
     .encode();
-    assert_eq!(string(&global, "rows.0.label"), "openai/gpt · same");
+    assert_eq!(rows(&global), expected);
+    let own = report(&store, &service, "ses_one", r#"{"group":"model"}"#);
+    assert_eq!(keys(&own), ["openai/gpt/same"]);
 }
 
 #[test]
@@ -545,10 +640,10 @@ fn usage_reads_fail_without_the_canonical_engine() {
         _reports, store, ..
     } = fixture;
     drop(_reports);
-    assert!(service.usage(&id("ses_one")).is_err());
+    assert!(service.usage(&id("ses_one"), None).is_err());
     assert!(
         service
-            .usage_report(&id("ses_one"), &report_input(r#"{"group":"model"}"#))
+            .usage_report(&id("ses_one"), None, &report_input(r#"{"group":"model"}"#))
             .is_err()
     );
     drop(store);
@@ -764,7 +859,7 @@ fn report_pricing_selects_strict_context_tiers_before_base_and_router_prices() {
             std::slice::from_ref(&report_input(r#"{"group":"model"}"#)),
         )
         .unwrap();
-        service.usage_report(&id("ses_one"), &report_input(r#"{"group":"model"}"#))
+        service.usage_report(&id("ses_one"), None, &report_input(r#"{"group":"model"}"#))
     }
     .unwrap()
     .encode();
@@ -819,7 +914,7 @@ fn report_pricing_preserves_router_gaps_strict_boundaries_and_tier_order() {
                 std::slice::from_ref(&input),
             )
             .unwrap();
-            service.usage_report(&id("ses_one"), &input)
+            service.usage_report(&id("ses_one"), None, &input)
         }
         .unwrap(),
         {
@@ -888,6 +983,7 @@ fn time_groups_follow_utc_and_fixed_offset_zones_and_reject_unknown_zones() {
     assert!(matches!(
         service.usage_report(
             &id("ses_one"),
+            None,
             &report_input(r#"{"group":"hour","timeZone":"Mars/Olympus_Mons"}"#),
         ),
         Err(Error::Rejected(_))
@@ -972,14 +1068,14 @@ fn iana_reports_match_intl_dst_days_repeated_hours_and_fractional_offset_boundar
             millis(from),
             millis(to)
         ));
-        let local = {
+        let mut local = {
             demand_support::prepare(
                 &store.client(),
                 Some(&id("ses_one")),
                 std::slice::from_ref(&input),
             )
             .unwrap();
-            service.usage_report(&id("ses_one"), &input)
+            service.usage_report(&id("ses_one"), None, &input)
         }
         .unwrap();
         let global = {
@@ -987,6 +1083,15 @@ fn iana_reports_match_intl_dst_days_repeated_hours_and_fractional_offset_boundar
             service.usage_report_all(&input)
         }
         .unwrap();
+        assert_eq!(
+            local.scope.as_ref().map(DomainEncode::encode),
+            Some(JsonValue::String("session".into()))
+        );
+        assert_eq!(
+            global.scope.as_ref().map(DomainEncode::encode),
+            Some(JsonValue::String("backend".into()))
+        );
+        local.scope = global.scope.clone();
         assert_eq!(local, global);
         assert_eq!(keys(&global.encode()), expected);
         if group == "hour" {
@@ -1020,7 +1125,7 @@ fn iana_reports_match_intl_dst_days_repeated_hours_and_fractional_offset_boundar
     .unwrap();
     let session = {
         demand_support::prepare(&store.client(), Some(&id("ses_one")), &[]).unwrap();
-        service.usage(&id("ses_one"))
+        service.usage(&id("ses_one"), None)
     }
     .unwrap();
     assert_eq!(string(&backend.encode(), "scope"), "backend");
@@ -1344,7 +1449,15 @@ fn project_groups_label_global_named_and_unnamed_projects() {
             .map(|(index, name)| Spec::new(name, &format!("prq_project_{index}"), 1))
             .collect(),
     );
-    let report = report(&store, &service, "ses_one", r#"{"group":"project"}"#);
+    let own = report(&store, &service, "ses_one", r#"{"group":"project"}"#);
+    assert_eq!(keys(&own), ["prj_one"]);
+    let report = selected_report(
+        &store,
+        &service,
+        "ses_one",
+        Some(Selection::Subtree),
+        r#"{"group":"project"}"#,
+    );
     assert_eq!(keys(&report), ["global", "prj_named", "prj_one"]);
     assert_eq!(string(&report, "rows.0.label"), "Global (no project)");
     assert_eq!(string(&report, "rows.1.label"), "Named · /named");
@@ -1398,7 +1511,7 @@ fn unpriced_requests_are_priced_from_the_catalog_with_current_catalog_provenance
     store.publish();
     let summary = {
         demand_support::prepare(&store.client(), Some(&id("ses_one")), &[]).unwrap();
-        service.usage(&id("ses_one"))
+        service.usage(&id("ses_one"), None)
     }
     .unwrap()
     .encode();
@@ -1417,7 +1530,7 @@ fn unpriced_requests_are_priced_from_the_catalog_with_current_catalog_provenance
             std::slice::from_ref(&report_input(r#"{"group":"model"}"#)),
         )
         .unwrap();
-        service.usage_report(&id("ses_one"), &report_input(r#"{"group":"model"}"#))
+        service.usage_report(&id("ses_one"), None, &report_input(r#"{"group":"model"}"#))
     }
     .unwrap()
     .encode();
@@ -1431,7 +1544,11 @@ fn unpriced_requests_are_priced_from_the_catalog_with_current_catalog_provenance
             std::slice::from_ref(&report_input(r#"{"group":"model","to":1}"#)),
         )
         .unwrap();
-        service.usage_report(&id("ses_one"), &report_input(r#"{"group":"model","to":1}"#))
+        service.usage_report(
+            &id("ses_one"),
+            None,
+            &report_input(r#"{"group":"model","to":1}"#),
+        )
     }
     .unwrap()
     .encode();
@@ -1444,7 +1561,7 @@ fn without_catalog_pricing_unpriced_requests_report_no_cost() {
     unpriced(&store);
     let summary = {
         demand_support::prepare(&store.client(), Some(&id("ses_one")), &[]).unwrap();
-        service.usage(&id("ses_one"))
+        service.usage(&id("ses_one"), None)
     }
     .unwrap()
     .encode();
@@ -1455,7 +1572,7 @@ fn without_catalog_pricing_unpriced_requests_report_no_cost() {
     store.publish();
     let unresolved = {
         demand_support::prepare(&store.client(), Some(&id("ses_one")), &[]).unwrap();
-        service.usage(&id("ses_one"))
+        service.usage(&id("ses_one"), None)
     }
     .unwrap()
     .encode();
@@ -1470,7 +1587,7 @@ fn a_read_holds_one_coherent_snapshot_while_pricing_resolves() {
     store.publish();
     let summary = {
         demand_support::prepare(&store.client(), Some(&id("ses_one")), &[]).unwrap();
-        service.usage(&id("ses_one"))
+        service.usage(&id("ses_one"), None)
     }
     .unwrap()
     .encode();
@@ -1489,14 +1606,14 @@ fn a_read_holds_one_coherent_snapshot_while_pricing_resolves() {
     })));
     assert!(!store.views.publish().unwrap());
     assert_eq!(writes.load(Ordering::SeqCst), 1);
-    assert!(service.usage(&id("ses_one")).is_err());
+    assert!(service.usage(&id("ses_one"), None).is_err());
     store.price(None);
     store.publish();
     assert_eq!(
         number(
             &{
                 demand_support::prepare(&store.client(), Some(&id("ses_one")), &[]).unwrap();
-                service.usage(&id("ses_one"))
+                service.usage(&id("ses_one"), None)
             }
             .unwrap()
             .encode(),
@@ -1548,7 +1665,7 @@ fn summary_pricing_retains_negative_results_for_every_published_reference() {
     store.publish();
     let summary = {
         demand_support::prepare(&store.client(), Some(&id("ses_one")), &[]).unwrap();
-        service.usage(&id("ses_one"))
+        service.usage(&id("ses_one"), None)
     }
     .unwrap()
     .encode();
@@ -1557,7 +1674,7 @@ fn summary_pricing_retains_negative_results_for_every_published_reference() {
     assert_eq!(
         {
             demand_support::prepare(&store.client(), Some(&id("ses_one")), &[]).unwrap();
-            service.usage(&id("ses_one"))
+            service.usage(&id("ses_one"), None)
         }
         .unwrap()
         .encode(),
@@ -1580,7 +1697,7 @@ fn a_report_excludes_writes_during_pricing_and_the_next_read_includes_them() {
             std::slice::from_ref(&input),
         )
         .unwrap();
-        service.usage_report(&id("ses_one"), &input)
+        service.usage_report(&id("ses_one"), None, &input)
     }
     .unwrap();
     assert_eq!(result.total.logical.get(), 3);
@@ -1602,7 +1719,7 @@ fn a_report_excludes_writes_during_pricing_and_the_next_read_includes_them() {
     })));
     assert!(!store.views.publish().unwrap());
     assert_eq!(calls.load(Ordering::SeqCst), 1);
-    assert!(service.usage_report(&id("ses_one"), &input).is_err());
+    assert!(service.usage_report(&id("ses_one"), None, &input).is_err());
     store.price(None);
     store.publish();
     let next = {
@@ -1612,7 +1729,7 @@ fn a_report_excludes_writes_during_pricing_and_the_next_read_includes_them() {
             std::slice::from_ref(&input),
         )
         .unwrap();
-        service.usage_report(&id("ses_one"), &input)
+        service.usage_report(&id("ses_one"), None, &input)
     }
     .unwrap();
     assert_eq!(next.total.logical.get(), 4);
@@ -1762,7 +1879,7 @@ fn sparse_report_filters_and_unpriced_references_cross_source_pages() {
         )
         .unwrap();
         let report = if scoped {
-            service.usage_report(&id("ses_one"), &input)
+            service.usage_report(&id("ses_one"), None, &input)
         } else {
             service.usage_report_all(&input)
         }
@@ -1808,7 +1925,7 @@ fn unrepresentable_price_identities_never_alias_native_text_projection() {
 }
 
 #[test]
-fn summaries_rank_models_by_cost_and_describe_the_latest_request_and_family_scope() {
+fn summaries_rank_models_by_cost_and_keep_the_root_default_to_its_own_requests() {
     let (store, service) = setup();
     sessions(&store, vec![("ses_child", Some("ses_one"), 5)]);
     insert(&store, {
@@ -1832,45 +1949,51 @@ fn summaries_rank_models_by_cost_and_describe_the_latest_request_and_family_scop
         child.reported = None;
         vec![cheap, dear, free, child]
     });
-    let summary = {
-        demand_support::prepare(&store.client(), Some(&id("ses_one")), &[]).unwrap();
-        service.usage(&id("ses_one"))
-    }
-    .unwrap()
-    .encode();
-    assert_eq!(string(&summary, "scope"), "family");
-    assert_eq!(number(&summary, "logical"), 4.0);
-    assert_eq!(number(&summary, "cost"), 8.0);
-    assert_eq!(at(&summary, "cacheReadReported"), &JsonValue::Bool(false));
+    let family = selected(&store, &service, "ses_one", Some(Selection::Subtree));
+    assert_eq!(string(&family, "scope"), "family");
+    assert_eq!(number(&family, "logical"), 4.0);
+    assert_eq!(number(&family, "cost"), 8.0);
+    assert_eq!(at(&family, "cacheReadReported"), &JsonValue::Bool(false));
     let order = (0..3)
-        .map(|index| string(&summary, &format!("models.{index}.model.id")))
+        .map(|index| string(&family, &format!("models.{index}.model.id")))
         .collect::<Vec<_>>();
     assert_eq!(order, ["dear", "cheap", "free"]);
-    assert_eq!(number(&summary, "models.0.requests"), 2.0);
-    assert_eq!(number(&summary, "models.0.cost"), 7.0);
-    assert!(!has(&summary, "models.2.cost"));
-    assert_eq!(string(&summary, "latestInvalidation"), "first-request");
-    assert_eq!(string(&summary, "latestNamespace"), "cachekey");
+    assert_eq!(number(&family, "models.0.requests"), 2.0);
+    assert_eq!(number(&family, "models.0.cost"), 7.0);
+    assert!(!has(&family, "models.2.cost"));
+    assert_eq!(string(&family, "latestInvalidation"), "first-request");
+    assert_eq!(string(&family, "latestNamespace"), "cachekey");
     assert_eq!(
-        at(&summary, "latestTiming"),
+        at(&family, "latestTiming"),
         &json(r#"{"firstOutputMs":12,"totalMs":34}"#)
     );
 
-    let child = {
-        demand_support::prepare(&store.client(), Some(&id("ses_child")), &[]).unwrap();
-        service.usage(&id("ses_child"))
-    }
-    .unwrap()
-    .encode();
+    let own = selected(&store, &service, "ses_one", None);
+    assert_eq!(
+        own,
+        selected(&store, &service, "ses_one", Some(Selection::Session))
+    );
+    assert_eq!(string(&own, "scope"), "session");
+    assert_eq!(number(&own, "logical"), 3.0);
+    assert_eq!(number(&own, "cost"), 6.0);
+    assert_eq!(at(&own, "cacheReadReported"), &JsonValue::Bool(true));
+    let order = (0..3)
+        .map(|index| string(&own, &format!("models.{index}.model.id")))
+        .collect::<Vec<_>>();
+    assert_eq!(order, ["dear", "cheap", "free"]);
+    assert_eq!(number(&own, "models.0.requests"), 1.0);
+    assert_eq!(number(&own, "models.0.cost"), 5.0);
+    assert!(!has(&own, "latestTiming"));
+
+    let child = selected(&store, &service, "ses_child", None);
     assert_eq!(string(&child, "scope"), "session");
     assert_eq!(number(&child, "logical"), 1.0);
     assert_eq!(number(&child, "cost"), 2.0);
-    let empty = {
-        demand_support::prepare(&store.client(), Some(&id("ses_two")), &[]).unwrap();
-        service.usage(&id("ses_two"))
-    }
-    .unwrap()
-    .encode();
+    assert_eq!(
+        selected(&store, &service, "ses_child", Some(Selection::Subtree)),
+        child
+    );
+    let empty = selected(&store, &service, "ses_two", None);
     assert_eq!(
         empty,
         json(
@@ -1887,17 +2010,158 @@ fn summaries_rank_models_by_cost_and_describe_the_latest_request_and_family_scop
 }
 
 #[test]
+fn nested_session_scopes_count_each_physical_request_once_and_keep_profiles_distinct() {
+    let (store, service) = setup();
+    sessions(
+        &store,
+        vec![
+            ("ses_child", Some("ses_one"), 5),
+            ("ses_grand", Some("ses_child"), 6),
+            ("ses_sibling", Some("ses_one"), 7),
+        ],
+    );
+    insert(&store, {
+        let mut work = Spec::new("ses_one", "prq_root_work", 1);
+        work.profile = Some("work");
+        work.attempts = 2;
+        work.continuation = "continued";
+        work.cost = Some(1.0);
+        work.time = 10;
+        let mut personal = Spec::new("ses_one", "prq_root_personal", 2);
+        personal.profile = Some("personal");
+        personal.continuation = "fallback";
+        personal.cost = Some(2.0);
+        personal.time = 20;
+        let mut child = Spec::new("ses_child", "prq_child", 1);
+        child.profile = Some("work");
+        child.attempts = 3;
+        child.cost = Some(4.0);
+        child.time = 30;
+        let mut grand = Spec::new("ses_grand", "prq_grand", 1);
+        grand.profile = Some("work");
+        grand.cost = None;
+        grand.time = 40;
+        let mut sibling = Spec::new("ses_sibling", "prq_sibling", 1);
+        sibling.cost = Some(8.0);
+        sibling.time = 50;
+        vec![work, personal, child, grand, sibling]
+    });
+
+    let own = selected(&store, &service, "ses_one", None);
+    assert_eq!(string(&own, "scope"), "session");
+    assert_eq!(
+        [
+            number(&own, "logical"),
+            number(&own, "physical"),
+            number(&own, "continued"),
+            number(&own, "fallback"),
+            number(&own, "cost"),
+        ],
+        [2.0, 3.0, 1.0, 1.0, 3.0]
+    );
+    let profiles = (0..2)
+        .map(|index| string(&own, &format!("models.{index}.model.profile")))
+        .collect::<Vec<_>>();
+    assert_eq!(profiles, ["personal", "work"]);
+
+    let family = selected(&store, &service, "ses_one", Some(Selection::Subtree));
+    assert_eq!(string(&family, "scope"), "family");
+    assert_eq!(
+        [
+            number(&family, "logical"),
+            number(&family, "physical"),
+            number(&family, "cost"),
+            number(&family, "tokens.input"),
+        ],
+        [5.0, 8.0, 15.0, 50.0]
+    );
+    let work = (0..3)
+        .map(|index| at(&family, &format!("models.{index}")))
+        .find(|model| has(model, "model.profile") && string(model, "model.profile") == "work")
+        .unwrap();
+    assert_eq!(number(work, "requests"), 3.0);
+    assert_eq!(number(work, "cost"), 5.0);
+
+    let child = selected(&store, &service, "ses_child", None);
+    assert_eq!(string(&child, "scope"), "session");
+    assert_eq!(
+        [
+            number(&child, "logical"),
+            number(&child, "physical"),
+            number(&child, "cost")
+        ],
+        [1.0, 3.0, 4.0]
+    );
+    let subtree = selected(&store, &service, "ses_child", Some(Selection::Subtree));
+    assert_eq!(string(&subtree, "scope"), "subtree");
+    assert_eq!(
+        [
+            number(&subtree, "logical"),
+            number(&subtree, "physical"),
+            number(&subtree, "cost")
+        ],
+        [2.0, 4.0, 4.0]
+    );
+    assert_eq!(number(&subtree, "models.0.requests"), 2.0);
+    let leaf = selected(&store, &service, "ses_grand", Some(Selection::Subtree));
+    assert_eq!(string(&leaf, "scope"), "session");
+    assert_eq!(number(&leaf, "logical"), 1.0);
+    assert!(!has(&leaf, "cost"));
+    assert!(!has(&leaf, "models.0.cost"));
+
+    let models = selected_report(&store, &service, "ses_one", None, r#"{"group":"model"}"#);
+    assert_eq!(string(&models, "scope"), "session");
+    assert_eq!(number(&models, "total.logical"), 2.0);
+    let labels = (0..2)
+        .map(|index| string(&models, &format!("rows.{index}.label")))
+        .collect::<Vec<_>>();
+    assert_eq!(labels, ["openai/gpt · personal", "openai/gpt · work"]);
+    assert_ne!(string(&models, "rows.0.key"), string(&models, "rows.1.key"));
+    let encoded = ycoding_schema::stringify_json(&models);
+    assert!(!encoded.contains("prq_") && !encoded.contains("cachekey"));
+
+    let tasks = selected_report(&store, &service, "ses_one", None, r#"{"group":"task"}"#);
+    assert_eq!(string(&tasks, "scope"), "family");
+    assert_eq!(number(&tasks, "total.logical"), 5.0);
+    let own_tasks = selected_report(
+        &store,
+        &service,
+        "ses_one",
+        Some(Selection::Session),
+        r#"{"group":"task"}"#,
+    );
+    assert_eq!(string(&own_tasks, "scope"), "session");
+    assert_eq!(number(&own_tasks, "total.logical"), 2.0);
+    let prompts = selected_report(&store, &service, "ses_child", None, r#"{"group":"prompt"}"#);
+    assert_eq!(string(&prompts, "scope"), "subtree");
+    assert_eq!(number(&prompts, "total.logical"), 2.0);
+    let backend = {
+        let input = report_input(r#"{"group":"model"}"#);
+        demand_support::prepare(&store.client(), None, std::slice::from_ref(&input)).unwrap();
+        service.usage_report_all(&input)
+    }
+    .unwrap()
+    .encode();
+    assert_eq!(string(&backend, "scope"), "backend");
+    assert_eq!(number(&backend, "total.logical"), 5.0);
+}
+
+#[test]
 fn a_missing_session_is_not_found_and_invalid_inputs_do_not_decode() {
     let (_store, service) = setup();
     assert!(matches!(
-        service.usage(&id("ses_missing")),
+        service.usage(&id("ses_missing"), None),
         Err(Error::Domain {
             kind: "not_found",
             ..
         })
     ));
     assert!(matches!(
-        service.usage_report(&id("ses_missing"), &report_input(r#"{"group":"day"}"#),),
+        service.usage_report(
+            &id("ses_missing"),
+            None,
+            &report_input(r#"{"group":"day"}"#),
+        ),
         Err(Error::Domain {
             kind: "not_found",
             ..
@@ -1937,21 +2201,23 @@ fn ordinary_reads_never_schedule_preparation_and_publication_refreshes_requested
     let input = report_input(r#"{"group":"model"}"#);
 
     for _ in 0..3 {
-        assert!(unprepared(service.usage(&session)));
-        assert!(unprepared(service.usage_report(&session, &input)));
+        assert!(unprepared(service.usage(&session, None)));
+        assert!(unprepared(service.usage_report(&session, None, &input)));
         assert!(unprepared(service.usage_report_all(&input)));
     }
     handle.prepare_presentations().unwrap();
-    assert!(unprepared(service.usage(&session)));
+    assert!(unprepared(service.usage(&session, None)));
     assert_eq!(queued.load(Ordering::SeqCst), 0);
 
-    service.request_usage(Some(&session), None).unwrap();
-    service.request_usage(Some(&session), Some(&input)).unwrap();
-    service.request_usage(None, None).unwrap();
+    service.request_usage(Some(&session), None, None).unwrap();
+    service
+        .request_usage(Some(&session), None, Some(&input))
+        .unwrap();
+    service.request_usage(None, None, None).unwrap();
     assert_eq!(queued.load(Ordering::SeqCst), 2);
     handle.prepare_presentations().unwrap();
-    assert_eq!(service.usage(&session).unwrap().logical.get(), 1);
-    let first = service.usage_report(&session, &input).unwrap();
+    assert_eq!(service.usage(&session, None).unwrap().logical.get(), 1);
+    let first = service.usage_report(&session, None, &input).unwrap();
     assert_eq!(first.total.logical.get(), 1);
 
     write_rows(&client, vec![Spec::new("ses_one", "prq_second", 2).row()]);
@@ -1968,10 +2234,10 @@ fn ordinary_reads_never_schedule_preparation_and_publication_refreshes_requested
     assert!(published > 2, "publication queues the requested views");
 
     for _ in 0..3 {
-        assert_eq!(service.usage(&session).unwrap().logical.get(), 1);
+        assert_eq!(service.usage(&session, None).unwrap().logical.get(), 1);
         assert_eq!(
             service
-                .usage_report(&session, &input)
+                .usage_report(&session, None, &input)
                 .unwrap()
                 .total
                 .logical
@@ -1982,10 +2248,10 @@ fn ordinary_reads_never_schedule_preparation_and_publication_refreshes_requested
     assert_eq!(queued.load(Ordering::SeqCst), published);
 
     handle.prepare_presentations().unwrap();
-    assert_eq!(service.usage(&session).unwrap().logical.get(), 2);
+    assert_eq!(service.usage(&session, None).unwrap().logical.get(), 2);
     assert_eq!(
         service
-            .usage_report(&session, &input)
+            .usage_report(&session, None, &input)
             .unwrap()
             .total
             .logical
@@ -2149,7 +2415,7 @@ async fn backend_reads_keep_recorded_requests_after_session_removal_while_sessio
 
     let two = {
         demand_support::prepare(&store.client(), Some(&id("ses_two")), &[]).unwrap();
-        service.usage(&id("ses_two"))
+        service.usage(&id("ses_two"), None)
     }
     .unwrap();
     assert_eq!(two.logical.get(), 1);
@@ -2158,7 +2424,7 @@ async fn backend_reads_keep_recorded_requests_after_session_removal_while_sessio
     assert_eq!(
         {
             demand_support::prepare(&store.client(), Some(&id("ses_two")), &[]).unwrap();
-            service.usage(&id("ses_two"))
+            service.usage(&id("ses_two"), None)
         }
         .unwrap()
         .logical
@@ -2208,7 +2474,7 @@ async fn a_repeated_request_id_never_rewrites_the_retained_request() {
     assert_eq!((all.logical.get(), all.cost.unwrap().get()), (1, 1.0));
     let one = {
         demand_support::prepare(&store.client(), Some(&id("ses_one")), &[]).unwrap();
-        service.usage(&id("ses_one"))
+        service.usage(&id("ses_one"), None)
     }
     .unwrap();
     assert_eq!((one.logical.get(), one.cost.unwrap().get()), (1, 1.0));
@@ -2226,7 +2492,7 @@ async fn a_repeated_request_id_never_rewrites_the_retained_request() {
     assert_eq!((all.logical.get(), all.cost.unwrap().get()), (1, 1.0));
     let one = {
         demand_support::prepare(&store.client(), Some(&id("ses_one")), &[]).unwrap();
-        service.usage(&id("ses_one"))
+        service.usage(&id("ses_one"), None)
     }
     .unwrap();
     assert_eq!((one.logical.get(), one.cost.unwrap().get()), (1, 1.0));
@@ -2246,7 +2512,7 @@ async fn a_repeated_request_id_never_rewrites_the_retained_request() {
     assert_eq!((all.logical.get(), all.cost.unwrap().get()), (1, 1.0));
     let one = {
         demand_support::prepare(&store.client(), Some(&id("ses_one")), &[]).unwrap();
-        service.usage(&id("ses_one"))
+        service.usage(&id("ses_one"), None)
     }
     .unwrap();
     assert_eq!((one.logical.get(), one.cost.unwrap().get()), (1, 9.0));

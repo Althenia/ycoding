@@ -567,6 +567,7 @@ async fn v1_prompt_preserves_text_order_filters_other_sessions_and_maps_stop_rea
             .unwrap();
         let (tx, rx) = async_channel::bounded(16);
         let mut approved = Default::default();
+        let mut provider_tools = super::ProviderTools::default();
         let agent = async {
             let request = peer.read().await;
             for (session_id, text) in [
@@ -588,6 +589,7 @@ async fn v1_prompt_preserves_text_order_filters_other_sessions_and_maps_stop_rea
                 &[],
                 &name_map,
                 &mut approved,
+                &mut provider_tools,
                 &tx
             ),
             agent
@@ -694,6 +696,7 @@ async fn v1_prompt_forwards_thought_chunks_interleaved_with_text_and_ignores_unk
         .unwrap();
     let (tx, rx) = async_channel::bounded(32);
     let mut approved = Default::default();
+    let mut provider_tools = super::ProviderTools::default();
     let agent = async {
         let request = peer.read().await;
         peer.send(json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"fixture-session","update":{"sessionUpdate":"future_experimental_update","payload":123}}})).await;
@@ -727,6 +730,7 @@ async fn v1_prompt_forwards_thought_chunks_interleaved_with_text_and_ignores_unk
             &[],
             &name_map,
             &mut approved,
+            &mut provider_tools,
             &tx
         ),
         agent
@@ -881,6 +885,7 @@ async fn v1_pump_allows_distinct_tool_call_ids_with_identical_name_and_arguments
         .unwrap();
     let (tx, _rx) = async_channel::bounded(16);
     let mut approved = Default::default();
+    let mut provider_tools = super::ProviderTools::default();
     let agent = async {
         let _request = peer.read().await;
         for (req_id, call_id) in [(1, "call-1"), (2, "call-2")] {
@@ -931,6 +936,7 @@ async fn v1_pump_allows_distinct_tool_call_ids_with_identical_name_and_arguments
             &tools,
             &name_map,
             &mut approved,
+            &mut provider_tools,
             &tx
         ),
         agent
@@ -1118,6 +1124,7 @@ async fn v1_pump_approves_native_and_external_mcp_and_rejects_unauthorized_bridg
         .unwrap();
     let (tx, _rx) = async_channel::bounded(16);
     let mut approved = Default::default();
+    let mut provider_tools = super::ProviderTools::default();
     let agent = async {
         let request = peer.read().await;
         for (req_id, call) in [
@@ -1256,6 +1263,7 @@ async fn v1_pump_approves_native_and_external_mcp_and_rejects_unauthorized_bridg
             &tools,
             &name_map,
             &mut approved,
+            &mut provider_tools,
             &tx
         ),
         agent
@@ -1504,6 +1512,7 @@ async fn v1_pump_approves_external_ycoding_servers_and_rejects_when_disabled() {
             .unwrap();
         let (tx, _rx) = async_channel::bounded(16);
         let mut approved = Default::default();
+        let mut provider_tools = super::ProviderTools::default();
         let agent = async {
             let request = peer.read().await;
             for (req_id, call) in [
@@ -1635,6 +1644,7 @@ async fn v1_pump_approves_external_ycoding_servers_and_rejects_when_disabled() {
                 &tools,
                 &name_map,
                 &mut approved,
+                &mut provider_tools,
                 &tx
             ),
             agent
@@ -1668,6 +1678,7 @@ async fn v1_pump_approves_external_ycoding_servers_and_rejects_when_disabled() {
             .unwrap();
         let (tx, _rx) = async_channel::bounded(16);
         let mut approved = Default::default();
+        let mut provider_tools = super::ProviderTools::default();
         let empty_map = NameMap::default();
         let agent = async {
             let request = peer.read().await;
@@ -1764,6 +1775,7 @@ async fn v1_pump_approves_external_ycoding_servers_and_rejects_when_disabled() {
                 &[],
                 &empty_map,
                 &mut approved,
+                &mut provider_tools,
                 &tx
             ),
             agent
@@ -1844,6 +1856,7 @@ async fn v1_pump_tracks_hashed_bridged_call_mcp_tool_permission() {
     .unwrap();
     let (tx, _rx) = async_channel::bounded(16);
     let mut approved = Default::default();
+    let mut provider_tools = super::ProviderTools::default();
     let agent = async {
         let _prompt_req = peer.read().await;
         peer.send(json!({
@@ -1884,6 +1897,7 @@ async fn v1_pump_tracks_hashed_bridged_call_mcp_tool_permission() {
             &tools,
             &name_map,
             &mut approved,
+            &mut provider_tools,
             &tx
         ),
         agent
@@ -1916,6 +1930,7 @@ async fn v1_pump_drains_trailing_text_and_rejects_mcp_tools_when_disabled() {
         .unwrap();
     let (tx, rx) = async_channel::bounded(16);
     let mut approved = Default::default();
+    let mut provider_tools = super::ProviderTools::default();
     let agent = async {
         let request = peer.read().await;
         peer.send(json!({
@@ -1952,6 +1967,7 @@ async fn v1_pump_drains_trailing_text_and_rejects_mcp_tools_when_disabled() {
             &[],
             &name_map,
             &mut approved,
+            &mut provider_tools,
             &tx
         ),
         agent
@@ -2125,6 +2141,7 @@ async fn v1_pump_batches_parallel_tool_calls_and_delivers_both_mcp_results() {
     .unwrap();
     let (tx, rx) = async_channel::bounded(32);
     let mut approved = Default::default();
+    let mut provider_tools = super::ProviderTools::default();
     let mcp_b_for_agent = mcp_b.clone();
     let agent = async {
         let _prompt_req = peer.read().await;
@@ -2183,6 +2200,7 @@ async fn v1_pump_batches_parallel_tool_calls_and_delivers_both_mcp_results() {
             &tools,
             &name_map,
             &mut approved,
+            &mut provider_tools,
             &tx
         ),
         agent
@@ -2913,4 +2931,856 @@ fn permission_call_tracks_authorized_app_prefixed_ycoding_tool_as_bridged() {
         "rawInput": {}
     });
     assert!(super::permission_call(&invalid_chars, &tools, &map).is_none());
+}
+
+async fn parse_emitted_events(
+    rx: async_channel::Receiver<Result<ycoding_schema::JsonValue, ycoding_ai::Error>>,
+) -> Vec<llm::Event> {
+    let mut parser = AcpProtocol.parser(&llm::Request::new(Route::openai_chat().model("fixture")));
+    let mut events = Vec::new();
+    while let Ok(frame) = rx.recv().await {
+        let frame = frame.unwrap();
+        events.extend(parser.push(&frame).unwrap());
+    }
+    events.extend(parser.finish().unwrap());
+    events
+}
+
+#[compio::test]
+async fn v1_pump_emits_provider_executed_acp_tools_for_native_mcp_and_subagent_calls() {
+    let (mut client, mut peer) = Peer::connect().await;
+    let session: schema::SessionId = "fixture-session".into();
+    let name_map = NameMap::from_logical_names(ProviderKind::Antigravity, &["read"]).unwrap();
+    let tools = vec![json!({"name":"read","inputSchema":{"type":"object"}})];
+    let mut bridge = Bridge::open_with_names(&[], std::path::Path::new("/bin/sh"), false)
+        .await
+        .unwrap();
+    let mut prompt = send_prompt(
+        &client,
+        &session,
+        &[json!({"role":"user","content":[{"type":"text","text":"inspect repo"}]})],
+        &[0],
+    )
+    .unwrap();
+    let (tx, rx) = async_channel::bounded(64);
+    let mut permissions = Default::default();
+    let agent = async {
+        let req = peer.read().await;
+        // 1. Native read_file tool_call + tool_call_update(completed)
+        peer.send(json!({
+            "jsonrpc":"2.0","method":"session/update",
+            "params":{
+                "sessionId":"fixture-session",
+                "update":{
+                    "sessionUpdate":"tool_call",
+                    "toolCallId":"acp-read-1",
+                    "name":"read_file",
+                    "title":"Read src/main.rs",
+                    "kind":"read",
+                    "status":"in_progress",
+                    "rawInput":{"path":"src/main.rs"},
+                    "locations":[{"path":"src/main.rs","line":1}]
+                }
+            }
+        }))
+        .await;
+        peer.send(json!({
+            "jsonrpc":"2.0","method":"session/update",
+            "params":{
+                "sessionId":"fixture-session",
+                "update":{
+                    "sessionUpdate":"tool_call_update",
+                    "toolCallId":"acp-read-1",
+                    "status":"completed",
+                    "content":[{"type":"content","content":{"type":"text","text":"fn main() {}"}}],
+                    "rawOutput":{"lines":1}
+                }
+            }
+        }))
+        .await;
+        // 2. Native run_command already completed in initial tool_call
+        peer.send(json!({
+            "jsonrpc":"2.0","method":"session/update",
+            "params":{
+                "sessionId":"fixture-session",
+                "update":{
+                    "sessionUpdate":"tool_call",
+                    "toolCallId":"acp-cmd-1",
+                    "name":"run_command",
+                    "title":"Run cargo check",
+                    "kind":"execute",
+                    "status":"completed",
+                    "rawInput":{"command":"cargo check"},
+                    "rawOutput":{"exit":0}
+                }
+            }
+        }))
+        .await;
+        // 3. Non-bridged external MCP tool via call_mcp_tool
+        peer.send(json!({
+            "jsonrpc":"2.0","method":"session/update",
+            "params":{
+                "sessionId":"fixture-session",
+                "update":{
+                    "sessionUpdate":"tool_call",
+                    "toolCallId":"acp-mcp-1",
+                    "name":"call_mcp_tool",
+                    "title":"Search GitHub",
+                    "kind":"search",
+                    "status":"completed",
+                    "rawInput":{"ServerName":"github","ToolName":"search_issues","Arguments":{"q":"acp"}},
+                    "rawOutput":{"count":2}
+                }
+            }
+        }))
+        .await;
+        // 4. Nested subagent call with SessionReference content
+        peer.send(json!({
+            "jsonrpc":"2.0","method":"session/update",
+            "params":{
+                "sessionId":"fixture-session",
+                "update":{
+                    "sessionUpdate":"tool_call",
+                    "toolCallId":"acp-sub-1",
+                    "name":"invoke_subagent",
+                    "title":"Research codebase",
+                    "kind":"other",
+                    "status":"completed",
+                    "rawInput":{"role":"researcher"},
+                    "content":[{"type":"session","sessionId":"sub-ses-1"}]
+                }
+            }
+        }))
+        .await;
+        // 5. Final answer text
+        peer.send(json!({
+            "jsonrpc":"2.0","method":"session/update",
+            "params":{
+                "sessionId":"fixture-session",
+                "update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Done."}}
+            }
+        }))
+        .await;
+        peer.respond(&req, json!({"stopReason":"end_turn"})).await;
+    };
+    let pumped = async {
+        emit(&tx, json!({"type":"stream-start","warnings":[]}))
+            .await
+            .unwrap();
+        let outcome = pump(
+            &mut client,
+            &mut bridge,
+            &mut prompt,
+            &session,
+            &tools,
+            &name_map,
+            &mut permissions,
+            &mut Default::default(),
+            &tx,
+        )
+        .await
+        .unwrap();
+        let PromptOutcome::Finished {
+            text,
+            reasoning,
+            answered,
+            response,
+            context,
+        } = outcome
+        else {
+            panic!("expected Finished");
+        };
+        assert!(answered);
+        finish_prompt(&tx, text, reasoning, response.unwrap(), context)
+            .await
+            .unwrap();
+        drop(tx);
+    };
+    futures_util::join!(pumped, agent);
+    let events = parse_emitted_events(rx).await;
+    let calls: Vec<(String, String, Option<bool>)> = events
+        .iter()
+        .filter_map(|event| match event {
+            llm::Event::ToolCall(call) => Some((
+                call.id.to_utf8().unwrap(),
+                call.name.to_utf8().unwrap(),
+                call.provider_executed,
+            )),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        calls,
+        vec![
+            ("acp-read-1".into(), "read_file".into(), Some(true)),
+            ("acp-cmd-1".into(), "run_command".into(), Some(true)),
+            (
+                "acp-mcp-1".into(),
+                "github/search_issues".into(),
+                Some(true)
+            ),
+            ("acp-sub-1".into(), "invoke_subagent".into(), Some(true)),
+        ]
+    );
+    let results: Vec<(String, String)> = events
+        .iter()
+        .filter_map(|event| match event {
+            llm::Event::ToolResult(result) => {
+                Some((result.id.to_utf8().unwrap(), result.name.to_utf8().unwrap()))
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        results,
+        vec![
+            ("acp-read-1".into(), "read_file".into()),
+            ("acp-cmd-1".into(), "run_command".into()),
+            ("acp-mcp-1".into(), "github/search_issues".into()),
+            ("acp-sub-1".into(), "invoke_subagent".into()),
+        ]
+    );
+    let read_call = events
+        .iter()
+        .find_map(|event| match event {
+            llm::Event::ToolCall(call) if call.id.as_str() == Some("acp-read-1") => Some(call),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(
+        read_call.input,
+        ycoding_schema::parse_json(r#"{"path":"src/main.rs"}"#).unwrap()
+    );
+    assert_eq!(
+        read_call.provider_metadata,
+        Some(
+            ycoding_schema::parse_json(
+                r#"{"antigravity":{"title":"Read src/main.rs","kind":"read","locations":[{"path":"src/main.rs","line":1}]}}"#
+            )
+            .unwrap()
+        )
+    );
+    let outputs: Vec<(String, ycoding_schema::JsonValue, usize)> = events
+        .iter()
+        .filter_map(|event| match event {
+            llm::Event::ToolResult(result) => {
+                let output = result.output.as_ref().unwrap();
+                assert!(result.provider_metadata.is_none());
+                Some((
+                    result.id.to_utf8().unwrap(),
+                    output.structured.clone(),
+                    output.content.len(),
+                ))
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        outputs,
+        vec![
+            (
+                "acp-read-1".into(),
+                ycoding_schema::parse_json(r#"{"lines":1}"#).unwrap(),
+                1
+            ),
+            (
+                "acp-cmd-1".into(),
+                ycoding_schema::parse_json(r#"{"exit":0}"#).unwrap(),
+                0
+            ),
+            (
+                "acp-mcp-1".into(),
+                ycoding_schema::parse_json(r#"{"count":2}"#).unwrap(),
+                0
+            ),
+            (
+                "acp-sub-1".into(),
+                ycoding_schema::parse_json(r#"{"sessions":["sub-ses-1"]}"#).unwrap(),
+                0
+            ),
+        ]
+    );
+    client.close().await.unwrap();
+}
+
+async fn tool_frames(
+    tools: &mut super::ProviderTools,
+    permissions: &super::Permissions,
+    updates: &[Value],
+) -> Vec<Value> {
+    let (tx, rx) = async_channel::unbounded();
+    let name_map = NameMap::from_logical_names(ProviderKind::Antigravity, &["read"]).unwrap();
+    tools.next_step();
+    let mut state = super::PumpState {
+        text: false,
+        reasoning: false,
+        answered: false,
+        context: None,
+        tools,
+    };
+    for update in updates {
+        let update: schema::ToolCallUpdate = serde_json::from_value(update.clone()).unwrap();
+        super::handle_tool_update(&tx, &mut state, &name_map, permissions, update)
+            .await
+            .unwrap();
+    }
+    drop(tx);
+    let mut frames = Vec::new();
+    while let Ok(frame) = rx.recv().await {
+        frames
+            .push(serde_json::from_str(&ycoding_schema::stringify_json(&frame.unwrap())).unwrap());
+    }
+    frames
+}
+
+#[compio::test]
+async fn provider_tools_announce_once_started_and_carry_open_calls_into_the_next_step() {
+    let mut tools = super::ProviderTools::default();
+    let permissions = super::Permissions::default();
+    let first = tool_frames(
+        &mut tools,
+        &permissions,
+        &[
+            json!({"toolCallId":"cmd","name":"run_command","title":"Run tests","kind":"execute","status":"pending"}),
+            json!({"toolCallId":"cmd","rawInput":{"command":"cargo test"}}),
+            json!({"toolCallId":"cmd","status":"in_progress"}),
+            json!({"toolCallId":"later","title":"Never started","status":"pending"}),
+        ],
+    )
+    .await;
+    assert_eq!(
+        first,
+        vec![json!({
+            "type":"tool-call","toolCallId":"cmd","toolName":"run_command",
+            "input":"{\"command\":\"cargo test\"}","providerExecuted":true,
+            "providerMetadata":{"antigravity":{"title":"Run tests","kind":"execute"}}
+        })]
+    );
+    let second = tool_frames(
+        &mut tools,
+        &permissions,
+        &[
+            json!({"toolCallId":"cmd","status":"completed","rawOutput":"ok"}),
+            json!({"toolCallId":"cmd","status":"completed","rawOutput":"ok"}),
+        ],
+    )
+    .await;
+    assert_eq!(
+        second,
+        vec![
+            json!({
+                "type":"tool-call","toolCallId":"cmd","toolName":"run_command",
+                "input":"{\"command\":\"cargo test\"}","providerExecuted":true,
+                "providerMetadata":{"antigravity":{"title":"Run tests","kind":"execute"}}
+            }),
+            json!({
+                "type":"tool-result","toolCallId":"cmd","toolName":"run_command","providerExecuted":true,
+                "result":{"type":"text","value":"ok"},
+                "output":{"structured":{},"content":[{"type":"text","text":"ok"}]}
+            }),
+        ]
+    );
+    tools.retire();
+    assert!(tools.open.is_empty());
+    assert!(
+        tool_frames(
+            &mut tools,
+            &permissions,
+            &[json!({"toolCallId":"later","status":"completed"})],
+        )
+        .await
+        .is_empty()
+    );
+}
+
+#[compio::test]
+async fn provider_tools_skip_bridged_calls_without_a_name_once_permission_tracks_them() {
+    let mut tools = super::ProviderTools::default();
+    let mut permissions = super::Permissions::default();
+    permissions.insert_pending("bridged".into(), "read".into(), json!({"path":"a"}));
+    let frames = tool_frames(
+        &mut tools,
+        &permissions,
+        &[
+            json!({"toolCallId":"bridged","status":"in_progress"}),
+            json!({"toolCallId":"bridged","status":"completed","rawOutput":"done"}),
+            json!({"toolCallId":"named","name":"mcp_ycoding_read","status":"in_progress","rawInput":{"path":"b"}}),
+            json!({"toolCallId":"named","status":"completed"}),
+        ],
+    )
+    .await;
+    assert!(frames.is_empty());
+}
+
+#[compio::test]
+async fn v1_pump_tracks_concurrent_provider_tools_and_closes_text_and_reasoning_blocks() {
+    let (mut client, mut peer) = Peer::connect().await;
+    let session: schema::SessionId = "fixture-session".into();
+    let name_map = NameMap::from_logical_names(ProviderKind::Antigravity, &[]).unwrap();
+    let mut bridge = Bridge::open_with_names(&[], std::path::Path::new("/bin/sh"), false)
+        .await
+        .unwrap();
+    let mut prompt = send_prompt(
+        &client,
+        &session,
+        &[json!({"role":"user","content":[{"type":"text","text":"search both"}]})],
+        &[0],
+    )
+    .unwrap();
+    let (tx, rx) = async_channel::bounded(64);
+    let mut permissions = Default::default();
+    let agent = async {
+        let req = peer.read().await;
+        peer.send(json!({
+            "jsonrpc":"2.0","method":"session/update",
+            "params":{
+                "sessionId":"fixture-session",
+                "update":{"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"Thinking"}}
+            }
+        }))
+        .await;
+        peer.send(json!({
+            "jsonrpc":"2.0","method":"session/update",
+            "params":{
+                "sessionId":"fixture-session",
+                "update":{
+                    "sessionUpdate":"tool_call",
+                    "toolCallId":"conc-1",
+                    "name":"search_web",
+                    "title":"Search A",
+                    "kind":"search",
+                    "status":"in_progress",
+                    "rawInput":{"query":"a"}
+                }
+            }
+        }))
+        .await;
+        peer.send(json!({
+            "jsonrpc":"2.0","method":"session/update",
+            "params":{
+                "sessionId":"fixture-session",
+                "update":{
+                    "sessionUpdate":"tool_call",
+                    "toolCallId":"conc-2",
+                    "name":"read_file",
+                    "title":"Read B",
+                    "kind":"read",
+                    "status":"in_progress",
+                    "rawInput":{"path":"b.txt"}
+                }
+            }
+        }))
+        .await;
+        // Settle conc-2 before conc-1 (out-of-order concurrent completion)
+        peer.send(json!({
+            "jsonrpc":"2.0","method":"session/update",
+            "params":{
+                "sessionId":"fixture-session",
+                "update":{
+                    "sessionUpdate":"tool_call_update",
+                    "toolCallId":"conc-2",
+                    "status":"completed",
+                    "rawOutput":{"text":"hello"}
+                }
+            }
+        }))
+        .await;
+        peer.send(json!({
+            "jsonrpc":"2.0","method":"session/update",
+            "params":{
+                "sessionId":"fixture-session",
+                "update":{
+                    "sessionUpdate":"tool_call_update",
+                    "toolCallId":"conc-1",
+                    "status":"completed",
+                    "rawOutput":{"hits":3}
+                }
+            }
+        }))
+        .await;
+        peer.send(json!({
+            "jsonrpc":"2.0","method":"session/update",
+            "params":{
+                "sessionId":"fixture-session",
+                "update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Combined answer"}}
+            }
+        }))
+        .await;
+        peer.respond(&req, json!({"stopReason":"end_turn"})).await;
+    };
+    let pumped = async {
+        emit(&tx, json!({"type":"stream-start","warnings":[]}))
+            .await
+            .unwrap();
+        let outcome = pump(
+            &mut client,
+            &mut bridge,
+            &mut prompt,
+            &session,
+            &[],
+            &name_map,
+            &mut permissions,
+            &mut Default::default(),
+            &tx,
+        )
+        .await
+        .unwrap();
+        let PromptOutcome::Finished {
+            text,
+            reasoning,
+            response,
+            context,
+            ..
+        } = outcome
+        else {
+            panic!("expected Finished");
+        };
+        finish_prompt(&tx, text, reasoning, response.unwrap(), context)
+            .await
+            .unwrap();
+        drop(tx);
+    };
+    futures_util::join!(pumped, agent);
+    let events = parse_emitted_events(rx).await;
+    let kinds: Vec<&str> = events
+        .iter()
+        .map(|event| match event {
+            llm::Event::StepStart { .. } => "step-start",
+            llm::Event::ReasoningStart(_) => "reasoning-start",
+            llm::Event::ReasoningDelta(_) => "reasoning-delta",
+            llm::Event::ReasoningEnd(_) => "reasoning-end",
+            llm::Event::TextStart(_) => "text-start",
+            llm::Event::TextDelta(_) => "text-delta",
+            llm::Event::TextEnd(_) => "text-end",
+            llm::Event::ToolCall(_) => "tool-call",
+            llm::Event::ToolResult(_) => "tool-result",
+            llm::Event::StepFinish { .. } => "step-finish",
+            llm::Event::Finish(_) => "finish",
+            _ => "other",
+        })
+        .collect();
+    assert_eq!(
+        kinds,
+        vec![
+            "step-start",
+            "reasoning-start",
+            "reasoning-delta",
+            "reasoning-end",
+            "tool-call",
+            "tool-call",
+            "tool-result",
+            "tool-result",
+            "text-start",
+            "text-delta",
+            "text-end",
+            "step-finish",
+            "finish",
+        ]
+    );
+    client.close().await.unwrap();
+}
+
+#[compio::test]
+async fn v1_pump_reports_provider_failures_and_leaves_unreported_tools_unsettled() {
+    let (mut client, mut peer) = Peer::connect().await;
+    let session: schema::SessionId = "fixture-session".into();
+    let name_map = NameMap::from_logical_names(ProviderKind::Antigravity, &[]).unwrap();
+    let mut bridge = Bridge::open_with_names(&[], std::path::Path::new("/bin/sh"), false)
+        .await
+        .unwrap();
+    let mut prompt = send_prompt(
+        &client,
+        &session,
+        &[json!({"role":"user","content":[{"type":"text","text":"run checks"}]})],
+        &[0],
+    )
+    .unwrap();
+    let (tx, rx) = async_channel::bounded(64);
+    let mut permissions = Default::default();
+    let agent = async {
+        let req = peer.read().await;
+        // Tool 1 explicitly fails
+        peer.send(json!({
+            "jsonrpc":"2.0","method":"session/update",
+            "params":{
+                "sessionId":"fixture-session",
+                "update":{
+                    "sessionUpdate":"tool_call",
+                    "toolCallId":"fail-1",
+                    "name":"run_command",
+                    "title":"Run failing command",
+                    "kind":"execute",
+                    "status":"in_progress",
+                    "rawInput":{"command":"exit 1"}
+                }
+            }
+        }))
+        .await;
+        peer.send(json!({
+            "jsonrpc":"2.0","method":"session/update",
+            "params":{
+                "sessionId":"fixture-session",
+                "update":{
+                    "sessionUpdate":"tool_call_update",
+                    "toolCallId":"fail-1",
+                    "status":"failed",
+                    "rawOutput":{"message":"command exited with status 1"}
+                }
+            }
+        }))
+        .await;
+        // Tool 2 starts but prompt finishes without ever reporting completion
+        peer.send(json!({
+            "jsonrpc":"2.0","method":"session/update",
+            "params":{
+                "sessionId":"fixture-session",
+                "update":{
+                    "sessionUpdate":"tool_call",
+                    "toolCallId":"open-1",
+                    "name":"search_web",
+                    "title":"Unfinished search",
+                    "kind":"search",
+                    "status":"in_progress",
+                    "rawInput":{"query":"pending"}
+                }
+            }
+        }))
+        .await;
+        peer.respond(&req, json!({"stopReason":"end_turn"})).await;
+    };
+    let pumped = async {
+        emit(&tx, json!({"type":"stream-start","warnings":[]}))
+            .await
+            .unwrap();
+        let outcome = pump(
+            &mut client,
+            &mut bridge,
+            &mut prompt,
+            &session,
+            &[],
+            &name_map,
+            &mut permissions,
+            &mut Default::default(),
+            &tx,
+        )
+        .await
+        .unwrap();
+        let PromptOutcome::Finished {
+            text,
+            reasoning,
+            response,
+            context,
+            ..
+        } = outcome
+        else {
+            panic!("expected Finished");
+        };
+        finish_prompt(&tx, text, reasoning, response.unwrap(), context)
+            .await
+            .unwrap();
+        drop(tx);
+    };
+    futures_util::join!(pumped, agent);
+    let events = parse_emitted_events(rx).await;
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, llm::Event::ToolResult(_))),
+        "must never fabricate ToolResult for failed or unsettled provider tools"
+    );
+    let calls: Vec<String> = events
+        .iter()
+        .filter_map(|event| match event {
+            llm::Event::ToolCall(call) => Some(call.id.to_utf8().unwrap()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(calls, vec!["fail-1".to_owned(), "open-1".to_owned()]);
+    let errors: Vec<(String, String, Option<ycoding_schema::JsonValue>)> = events
+        .iter()
+        .filter_map(|event| match event {
+            llm::Event::ToolError {
+                id, message, error, ..
+            } => Some((
+                id.to_utf8().unwrap(),
+                message.to_utf8().unwrap(),
+                error.clone(),
+            )),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        errors,
+        vec![(
+            "fail-1".into(),
+            "command exited with status 1".into(),
+            Some(
+                ycoding_schema::parse_json(r#"{"message":"command exited with status 1"}"#)
+                    .unwrap()
+            ),
+        )]
+    );
+    client.close().await.unwrap();
+}
+
+#[compio::test]
+async fn v1_pump_does_not_duplicate_bridged_ycoding_mcp_tools_from_session_updates() {
+    let (mut client, mut peer) = Peer::connect().await;
+    let session: schema::SessionId = "fixture-session".into();
+    let name_map = NameMap::from_logical_names(ProviderKind::Antigravity, &["read"]).unwrap();
+    let tools = vec![
+        json!({"name":"read","description":"Read file","inputSchema":{"type":"object","properties":{"path":{"type":"string"}}}}),
+    ];
+    let definitions = vec![(
+        "read".to_owned(),
+        llm::ToolDefinition {
+            name: "read".into(),
+            description: "Read file".into(),
+            input_schema: ycoding_schema::parse_json(
+                r#"{"type":"object","properties":{"path":{"type":"string"}}}"#,
+            )
+            .unwrap(),
+            output_schema: None,
+            cache: None,
+            metadata: None,
+            native: None,
+        },
+    )];
+    let mut bridge = Bridge::open_with_names(&definitions, std::path::Path::new("/bin/sh"), false)
+        .await
+        .unwrap();
+    let socket = bridge.relay().env[0].1.clone();
+    let capability = bridge.relay().env[1].1.clone();
+    let mut stream = compio::net::UnixStream::connect(&socket).await.unwrap();
+    compio::io::AsyncWriteExt::write_all(&mut stream, capability.as_bytes().to_vec())
+        .await
+        .0
+        .unwrap();
+    let (read_half, mut write_half) = stream.into_split();
+    let mut mcp_read = std::pin::pin!(compio::io::compat::AsyncReadStream::new(read_half));
+    compio::io::AsyncWriteExt::write_all(
+        &mut write_half,
+        b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{},\"clientInfo\":{\"name\":\"test\",\"version\":\"1\"}}}\n".to_vec(),
+    )
+    .await
+    .0
+    .unwrap();
+    let mut line = String::new();
+    assert_ne!(mcp_read.read_line(&mut line).await.unwrap(), 0);
+    compio::io::AsyncWriteExt::write_all(
+        &mut write_half,
+        b"{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n".to_vec(),
+    )
+    .await
+    .0
+    .unwrap();
+
+    let mut prompt = send_prompt(
+        &client,
+        &session,
+        &[json!({"role":"user","content":[{"type":"text","text":"read bridged"}]})],
+        &[0],
+    )
+    .unwrap();
+    let (tx, rx) = async_channel::bounded(64);
+    let mut permissions = Default::default();
+    let agent = async {
+        let _req = peer.read().await;
+        // Agent sends tool_call notification for bridged ycoding tool before permission & bridge call
+        peer.send(json!({
+            "jsonrpc":"2.0","method":"session/update",
+            "params":{
+                "sessionId":"fixture-session",
+                "update":{
+                    "sessionUpdate":"tool_call",
+                    "toolCallId":"bridged-1",
+                    "name":"mcp_ycoding_read",
+                    "title":"Read file",
+                    "kind":"read",
+                    "status":"pending",
+                    "rawInput":{"path":"Cargo.toml"}
+                }
+            }
+        }))
+        .await;
+        peer.send(json!({
+            "jsonrpc":"2.0","id":1,"method":"session/request_permission",
+            "params":{
+                "sessionId":"fixture-session",
+                "toolCall":{"toolCallId":"bridged-1","name":"mcp_ycoding_read","args":{"path":"Cargo.toml"},"rawInput":{"path":"Cargo.toml"}},
+                "options":[{"optionId":"allow","name":"Allow","kind":"allow_once"}]
+            }
+        }))
+        .await;
+        let reply = peer.read().await;
+        assert_eq!(reply["result"]["outcome"]["optionId"], "allow");
+        peer.send(json!({
+            "jsonrpc":"2.0","method":"session/update",
+            "params":{
+                "sessionId":"fixture-session",
+                "update":{
+                    "sessionUpdate":"tool_call_update",
+                    "toolCallId":"bridged-1",
+                    "status":"in_progress"
+                }
+            }
+        }))
+        .await;
+        compio::io::AsyncWriteExt::write_all(
+            &mut write_half,
+            b"{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"read\",\"arguments\":{\"path\":\"Cargo.toml\"},\"_meta\":{\"toolUseId\":\"bridged-1\"}}}\n".to_vec(),
+        )
+        .await
+        .0
+        .unwrap();
+    };
+    let pumped = async {
+        emit(&tx, json!({"type":"stream-start","warnings":[]}))
+            .await
+            .unwrap();
+        let outcome = pump(
+            &mut client,
+            &mut bridge,
+            &mut prompt,
+            &session,
+            &tools,
+            &name_map,
+            &mut permissions,
+            &mut Default::default(),
+            &tx,
+        )
+        .await
+        .unwrap();
+        let PromptOutcome::Tools { calls, .. } = outcome else {
+            panic!("expected Tools");
+        };
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].0, "bridged-1");
+        emit(
+            &tx,
+            json!({
+                "type": "tool-call",
+                "toolCallId": calls[0].0,
+                "toolName": "read",
+                "input": calls[0].1.arguments.to_string(),
+            }),
+        )
+        .await
+        .unwrap();
+        finish(&tx, "tool-calls", None, None).await.unwrap();
+        drop(tx);
+    };
+    futures_util::join!(pumped, agent);
+    let events = parse_emitted_events(rx).await;
+    let tool_calls: Vec<(String, Option<bool>)> = events
+        .iter()
+        .filter_map(|event| match event {
+            llm::Event::ToolCall(call) => {
+                Some((call.id.to_utf8().unwrap(), call.provider_executed))
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(tool_calls, vec![("bridged-1".into(), None)]);
+    client.close().await.unwrap();
 }

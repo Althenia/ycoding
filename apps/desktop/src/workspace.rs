@@ -880,13 +880,70 @@ impl Workspace {
                                         }
                                     }
                                 }
-                                if let Some(message) = state
-                                    .get("error")
-                                    .and_then(|error| error.get("message"))
-                                    .and_then(Value::as_str)
-                                {
-                                    content.push(message.into());
-                                }
+                                let executed = item
+                                    .get("executed")
+                                    .or_else(|| state.get("executed"))
+                                    .and_then(Value::as_bool);
+                                let time_obj = item.get("time").or_else(|| state.get("time"));
+                                let time = crate::ui::ToolTime {
+                                    created: time_obj
+                                        .and_then(|t| t.get("created"))
+                                        .and_then(Value::as_u64),
+                                    ran: time_obj
+                                        .and_then(|t| t.get("ran"))
+                                        .and_then(Value::as_u64),
+                                    completed: time_obj
+                                        .and_then(|t| t.get("completed"))
+                                        .and_then(Value::as_u64),
+                                };
+                                let structured = state
+                                    .get("structured")
+                                    .filter(|value| {
+                                        !value.is_null()
+                                            && !matches!(value, Value::Object(map) if map.is_empty())
+                                    })
+                                    .map(|value| {
+                                        let sanitized = sanitize(value);
+                                        let formatted = serde_json::to_string_pretty(&sanitized)
+                                            .unwrap_or_else(|_| sanitized.to_string());
+                                        crate::view::safe_text(&formatted)
+                                    });
+                                let result = state
+                                    .get("result")
+                                    .filter(|value| !value.is_null())
+                                    .map(|value| match value.as_str() {
+                                        Some(s) => crate::view::safe_text(s),
+                                        None => {
+                                            let sanitized = sanitize(value);
+                                            let formatted =
+                                                serde_json::to_string_pretty(&sanitized)
+                                                    .unwrap_or_else(|_| sanitized.to_string());
+                                            crate::view::safe_text(&formatted)
+                                        }
+                                    })
+                                    .filter(|value| !value.trim().is_empty());
+                                let error = state.get("error").and_then(|err| match err {
+                                    Value::Object(map) => {
+                                        let message = map
+                                            .get("message")
+                                            .and_then(Value::as_str)
+                                            .map(crate::view::safe_text)
+                                            .filter(|msg| !msg.trim().is_empty())?;
+                                        let kind = map
+                                            .get("type")
+                                            .and_then(Value::as_str)
+                                            .map(crate::view::safe_text)
+                                            .filter(|k| !k.trim().is_empty());
+                                        Some(crate::ui::ToolError { kind, message })
+                                    }
+                                    Value::String(msg) if !msg.trim().is_empty() => {
+                                        Some(crate::ui::ToolError {
+                                            kind: None,
+                                            message: crate::view::safe_text(msg),
+                                        })
+                                    }
+                                    _ => None,
+                                });
                                 parts.push(MessagePart::Tool {
                                     id: text(item, "id")?.into(),
                                     name: text(item, "name")?.into(),
@@ -895,6 +952,11 @@ impl Workspace {
                                         &sanitize(field(state, "input")?).to_string(),
                                     ),
                                     content,
+                                    executed,
+                                    time,
+                                    structured,
+                                    result,
+                                    error,
                                 });
                             }
                             _ => {}

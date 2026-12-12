@@ -1092,6 +1092,7 @@ pub(crate) fn apply(app: &mut App, outcome: Outcome) {
             } else {
                 None
             };
+            app.reconcile_child_answers();
             app.refresh_child_answer();
             if app.id.as_deref() == Some(parent.as_str()) {
                 app.subagents = app

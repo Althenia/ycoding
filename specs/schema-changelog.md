@@ -2,6 +2,10 @@
 
 Status: **Historical pre-release compatibility ledger.** Older entries retain the names and behavior that were accurate when written; current contracts live in Protocol, Schema, Core, and the indexed specifications.
 
+## 2026-12-08: Language-server update event
+
+- Add the public ephemeral event `lsp.updated` (PublicEvent tag 155, `PublicEvent_lsp_updated`) with empty data and the Location `Ref`. Core publishes it when a Location's language-server set, health or diagnostics change; clients re-read. Additive only. Regenerate the TypeScript bindings and handshake vectors from Protocol.
+
 ## 2026-12-05: Execution modes, YOLO removal, config-only guardrails, durable approvals, and Goal acceptance time
 
 - Add `SessionAutonomy_ExecutionMode` (`sandboxed` | `full_access`), optional `execution` on `SessionAutonomyView` (field 15) and `SessionAutonomyState` (field 13), required `execution` on `SessionAutonomyEffective` (field 14), and `SessionAutonomySetValue9 { execution }` (field 9) on `SessionAutonomySet`. Absent durable `execution` defaults to `sandboxed`.

@@ -11,6 +11,7 @@ use ycoding_desktop::{
 struct Tray {
     state: ui::State,
     actions: Rc<RefCell<Vec<Intent>>>,
+    interaction: gpui_view::TranscriptUi,
 }
 
 impl Render for Tray {
@@ -19,6 +20,7 @@ impl Render for Tray {
         gpui_view::pending_inputs(
             &self.state,
             Rc::new(move |intent| actions.borrow_mut().push(intent)),
+            &self.interaction,
         )
     }
 }
@@ -58,6 +60,7 @@ fn pending_actions_are_keyboard_accessible(cx: &mut TestAppContext) {
     let (_, cx) = cx.add_window_view(move |_, _| Tray {
         state,
         actions: captured,
+        interaction: Default::default(),
     });
     cx.update(|window, cx| window.focus_next(cx));
     cx.simulate_keystrokes("enter");

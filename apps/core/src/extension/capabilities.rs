@@ -39,6 +39,7 @@ pub const PRE: &[&str] = &[
     "ycoding.tool.browser",
     "ycoding.tool.interaction",
     "ycoding.tool.worktree",
+    "ycoding.tool.lsp",
 ];
 
 pub const POST: &[&str] = &[
@@ -83,6 +84,7 @@ pub const DISABLEABLE: &[&str] = &[
     "ycoding.tool.interaction",
     "ycoding.tool.computer",
     "ycoding.tool.worktree",
+    "ycoding.tool.lsp",
     "ycoding.variant",
 ];
 
@@ -111,6 +113,7 @@ pub fn tool_name(id: &str) -> Option<&'static str> {
         "ycoding.tool.interaction" => "interaction",
         "ycoding.tool.computer" => "computer",
         "ycoding.tool.worktree" => "worktree",
+        "ycoding.tool.lsp" => "lsp",
         _ => return None,
     })
 }

@@ -13,7 +13,8 @@ use std::{
 };
 
 pub const HEADROOM_BYTES: u64 = 1024 * 1024 * 1024;
-const BYTE_BUDGET: usize = 2 * 1024 * 1024;
+const BYTE_BUDGET: usize = 4 * 1024 * 1024;
+const COPY_BATCH_ROWS: usize = 1024;
 const CACHE_BYTES: usize = 8 * 1024 * 1024;
 const NOTICE_INTERVAL: i64 = 60 * 60 * 1000;
 
@@ -61,7 +62,7 @@ pub(crate) fn recover<T>(
         return Err(Error::Rejected("recovery source is not a regular file"));
     }
     let mut source = OpenOptions::new().read(true).write(true).open(database)?;
-    let locked = FileBackend::new(source.try_clone()?)?;
+    let locked = FileBackend::new(source.try_clone()?);
     if !locked
         .try_lock_range(Bound::Unbounded, Bound::Unbounded)
         .map_err(DatabaseError::from)?
@@ -122,7 +123,6 @@ pub(crate) fn recover<T>(
 pub(crate) fn reclaim_recovery_stages(database: &Path, budget: &Budget) -> Result<(), Error> {
     use std::fs;
     use std::os::unix::fs::MetadataExt;
-    use std::time::{Duration, SystemTime};
 
     let parent = fs::canonicalize(
         database
@@ -160,12 +160,7 @@ pub(crate) fn reclaim_recovery_stages(database: &Path, budget: &Budget) -> Resul
                 .parse::<u64>()
                 .is_ok_and(|n| n.to_string() == counter)
     };
-    let cutoff = SystemTime::now() - Duration::from_secs(7 * 86_400);
-    let eligible = |meta: &fs::Metadata| {
-        meta.uid() == original.uid()
-            && meta.mode() & 0o077 == 0
-            && meta.modified().is_ok_and(|time| time < cutoff)
-    };
+    let eligible = |meta: &fs::Metadata| meta.uid() == original.uid() && meta.mode() & 0o077 == 0;
     let same = |a: &fs::Metadata, b: &fs::Metadata| (a.dev(), a.ino()) == (b.dev(), b.ino());
     let mut entries = fs::read_dir(&parent)?;
     let mut lease = None;
@@ -192,7 +187,7 @@ pub(crate) fn reclaim_recovery_stages(database: &Path, budget: &Budget) -> Resul
             if !same(&original, &source.metadata()?) {
                 return Ok(());
             }
-            let locked = FileBackend::new(source)?;
+            let locked = FileBackend::new(source);
             if !locked
                 .try_lock_range(Bound::Unbounded, Bound::Unbounded)
                 .map_err(DatabaseError::from)?
@@ -457,7 +452,10 @@ impl State {
             if target.try_exists()? {
                 if !completion.try_exists()? {
                     let snapshot = snapshot()?;
-                    seal_first_backup(source, &snapshot.read, catalog, metadata, &budget)?;
+                    let (bytes, _locked) =
+                        verify(&target, catalog, metadata, &budget, Some(&snapshot.read))?;
+                    drop(snapshot);
+                    publish_marker(&completion, &seal(metadata, bytes), &budget)?;
                     self.verified = true;
                     return Ok(());
                 }
@@ -499,6 +497,7 @@ impl State {
             let result = (|| {
                 let snapshot = snapshot()?;
                 copy(&snapshot.read, &temporary, file, catalog, metadata, &budget)?;
+                drop(snapshot);
                 sync_staged_file(&temporary)?;
                 publish_link(&budget, &temporary, &target)?;
                 sync_parent(&target)?;
@@ -624,7 +623,7 @@ fn verify(
         return Err(Error::Rejected("backup is not a regular file"));
     }
     let mut source = File::open(path)?;
-    let locked = FileBackend::new(source.try_clone()?)?;
+    let locked = FileBackend::new(source.try_clone()?);
     if !locked
         .try_lock_shared_range(Bound::Unbounded, Bound::Unbounded)
         .map_err(DatabaseError::from)?
@@ -632,14 +631,15 @@ fn verify(
         return Err(DatabaseError::DatabaseAlreadyOpen.into());
     }
     let temporary = temporary(path);
-    let mut file = private_file(&temporary)?;
     let result = (|| -> Result<u64, Error> {
         let bytes = source.metadata()?.len();
-        budget.with_growth(bytes, || {
-            io::copy(&mut Read::by_ref(&mut source).take(bytes), &mut file)?;
-            Ok(())
-        })?;
-        drop(file);
+        #[cfg(target_os = "macos")]
+        let cloned = budget.with_growth(bytes, || clone_recovery(&source, &temporary))?;
+        #[cfg(not(target_os = "macos"))]
+        let cloned = false;
+        if !cloned {
+            copy_reserved(&mut source, &temporary, bytes, budget)?;
+        }
         let candidate = budget.open(
             &temporary,
             Database::builder()
@@ -666,6 +666,21 @@ fn verify(
     let bytes = result?;
     cleanup?;
     Ok((bytes, locked))
+}
+
+fn copy_reserved(
+    source: &mut impl Read,
+    temporary: &Path,
+    bytes: u64,
+    budget: &Budget,
+) -> Result<(), Error> {
+    let mut file = private_file(temporary)?;
+    budget.with_growth(bytes, || file.set_len(bytes))?;
+    let copied = io::copy(&mut Read::by_ref(source).take(bytes), &mut file)?;
+    if copied != bytes {
+        return Err(io::Error::from(io::ErrorKind::UnexpectedEof).into());
+    }
+    Ok(())
 }
 
 fn verify_candidate(
@@ -702,7 +717,8 @@ fn copy(
         let mut rows = table.iter()?;
         let mut pending = rows.next().transpose()?;
         loop {
-            let transaction = database.begin_write()?;
+            let mut transaction = database.begin_write()?;
+            transaction.set_durability(redb::Durability::None)?;
             {
                 let mut target = transaction.open_table(definition(name))?;
                 let mut bytes = 0;
@@ -717,7 +733,7 @@ fn copy(
                     bytes += size;
                     count += 1;
                     pending = rows.next().transpose()?;
-                    if count == 100 {
+                    if count == COPY_BATCH_ROWS {
                         break;
                     }
                 }
@@ -731,7 +747,11 @@ fn copy(
             std::thread::yield_now();
         }
     }
-    drop(database);
+    let mut final_tx = database.begin_write()?;
+    final_tx.set_durability(redb::Durability::Immediate)?;
+    final_tx.set_quick_repair(true);
+    final_tx.commit().map_err(crate::metadata::commit_error)?;
+    database.close()?;
     let candidate = budget.open(path, Database::builder().set_cache_size(CACHE_BYTES))?;
     let candidate = verify_candidate(candidate, catalog, metadata)?;
     same_rows(source, &candidate.begin_read()?, catalog)
@@ -984,6 +1004,115 @@ mod tests {
             229
         );
         restored.shutdown().unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn verify_fallback_copy_releases_budget_lock_while_reserving_bytes() {
+        use std::io::{self, Read};
+
+        struct PausingReader {
+            data: Vec<u8>,
+            offset: usize,
+            entered: Option<std::sync::mpsc::Sender<()>>,
+            release: Option<std::sync::mpsc::Receiver<()>>,
+        }
+
+        impl Read for PausingReader {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                if let Some(entered) = self.entered.take() {
+                    entered.send(()).unwrap();
+                }
+                if let Some(release) = self.release.take() {
+                    release
+                        .recv_timeout(std::time::Duration::from_secs(10))
+                        .unwrap();
+                }
+                let remaining = &self.data[self.offset..];
+                let n = remaining.len().min(buf.len());
+                buf[..n].copy_from_slice(&remaining[..n]);
+                self.offset += n;
+                Ok(n)
+            }
+        }
+
+        let dir =
+            std::env::temp_dir().join(format!("storage-bounds-verify-copy-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("core.redb");
+        std::fs::write(&path, [0_u8; 4096]).unwrap();
+        let temporary = dir.join("core.redb.pre-prune-backup.tmp-1-1");
+        let payload = vec![0x5a_u8; 8192];
+        let budget = Budget::new(&path, 4096 + payload.len() as u64).unwrap();
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let copy_budget = budget.clone();
+        let copy_temp = temporary.clone();
+        let copy_payload = payload.clone();
+        let worker = std::thread::spawn(move || {
+            let mut reader = PausingReader {
+                data: copy_payload,
+                offset: 0,
+                entered: Some(entered_tx),
+                release: Some(release_rx),
+            };
+            super::copy_reserved(&mut reader, &copy_temp, 8192, &copy_budget)
+        });
+        entered_rx
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .unwrap();
+        budget.admit().unwrap();
+        assert_eq!(budget.used().unwrap(), 4096 + 8192);
+        release_tx.send(()).unwrap();
+        worker.join().unwrap().unwrap();
+        assert_eq!(std::fs::read(&temporary).unwrap(), payload);
+
+        let over = dir.join("core.redb.pre-prune-backup.tmp-1-2");
+        let mut cursor = io::Cursor::new(vec![1_u8; 64]);
+        assert!(matches!(
+            super::copy_reserved(&mut cursor, &over, 64, &budget),
+            Err(crate::Error::StorageBudgetExceeded)
+        ));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fresh_abandoned_recovery_stage_is_reclaimed_immediately_when_unlocked() {
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+
+        let dir = std::env::temp_dir().join(format!(
+            "storage-bounds-reclaim-fresh-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let path = dir.join("core.redb");
+        std::fs::write(&path, [0_u8; 4096]).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+        let stage = dir.join("core.redb.tmp-999-1");
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&stage)
+            .unwrap();
+        let marker = stage.join(".owned");
+        std::fs::write(&marker, super::RECOVERY_OWNER).unwrap();
+        std::fs::set_permissions(&marker, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let recovered = stage.join(crate::budget::RECOVERY_STAGE_FILE);
+        std::fs::write(&recovered, [0x33_u8; 4096]).unwrap();
+        std::fs::set_permissions(&recovered, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+        let budget = Budget::canonical(&path).unwrap();
+        let lease = budget.lock_file(super::RECOVERY_LEASE).unwrap();
+        super::reclaim_recovery_stages(&path, &budget).unwrap();
+        assert!(stage.exists());
+        drop(lease);
+
+        super::reclaim_recovery_stages(&path, &budget).unwrap();
+        assert!(!stage.exists());
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

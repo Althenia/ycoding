@@ -20,6 +20,7 @@ fn register_patch(
             vec![(
                 "patch".into(),
                 Arc::new(Patch {
+                    lsp: None,
                     paths: fixture.paths(),
                     files: Arc::new(
                         ycoding_core::platform::filesystem::mutation::Service::default(),

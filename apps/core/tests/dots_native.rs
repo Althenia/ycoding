@@ -1481,6 +1481,130 @@ async fn controller_tools_list_pages_without_loading_root_snapshots() {
     assert_eq!(fixture.backend.calls.load(Ordering::Relaxed), 0);
 }
 
+fn archive_row(fixture: &NativeFixture, id: &str) {
+    let id = LosslessString::from(id);
+    fixture
+        .fixture
+        .store
+        .submit(move |tx| {
+            let key = ycoding_store::tuple_key(&[ycoding_store::KeyPart::String(&id)]);
+            let mut row = tx
+                .get::<ycoding_store::session::SessionTable>(&key)?
+                .expect("synthetic session row");
+            row.time_archived = Some(2);
+            tx.put::<ycoding_store::session::SessionTable>(&row)
+        })
+        .unwrap()
+        .wait()
+        .unwrap();
+}
+
+#[compio::test]
+async fn controller_tools_list_pages_eligible_roots_past_interleaved_children_and_archives() {
+    let fixture = NativeFixture::new().await;
+    for index in 0..49 {
+        let root = format!("ses_sparse_{index:02}");
+        fixture.fixture.session(&root, None, 0, false, None);
+        for child in 0..8 {
+            fixture.fixture.session(
+                &format!("{root}_child_{child}"),
+                Some(root.as_str()),
+                0,
+                false,
+                None,
+            );
+        }
+        let archived = format!("{root}_archived");
+        fixture.fixture.session(&archived, None, 0, false, None);
+        archive_row(&fixture, &archived);
+    }
+    let channel = fixture.channel("stream_controller_sparse");
+    let path = ycoding_schema::JsonPath::default();
+    let first = channel
+        .invoke_controller_tool("session_list", parse_json("{}").unwrap())
+        .await
+        .unwrap();
+    let first = ycoding_schema::ObjectDecoder::new(&first, &path).unwrap();
+    let cursor: session::Id = first.field("nextCursor").unwrap();
+    let second = channel
+        .invoke_controller_tool(
+            "session_list",
+            ObjectEncoder::new().field("after", &cursor).finish(),
+        )
+        .await
+        .unwrap();
+    let second = ycoding_schema::ObjectDecoder::new(&second, &path).unwrap();
+    assert_eq!(second.optional::<session::Id>("nextCursor").unwrap(), None);
+    let mut seen = Vec::new();
+    for page in [first, second] {
+        let sessions: Vec<JsonValue> = page.field("sessions").unwrap();
+        assert_eq!(sessions.len(), 25);
+        for session in sessions {
+            let id: session::Id = ycoding_schema::ObjectDecoder::new(&session, &path)
+                .unwrap()
+                .field("sessionID")
+                .unwrap();
+            seen.push(id.as_lossless().to_utf8().unwrap());
+        }
+    }
+    assert_eq!(cursor.as_lossless().to_utf8().unwrap(), seen[24]);
+    assert!(seen.windows(2).all(|pair| pair[0] < pair[1]));
+    assert!(
+        seen.iter()
+            .all(|id| !id.contains("_child_") && !id.ends_with("_archived"))
+    );
+    assert_eq!(seen.len(), 50);
+    assert_eq!(fixture.backend.calls.load(Ordering::Relaxed), 0);
+}
+
+#[compio::test]
+async fn native_pending_reads_only_admitted_members_of_the_requested_root_family() {
+    let fixture = NativeFixture::new().await;
+    let other = fixture
+        .fixture
+        .session("ses_other_root", None, 0, false, None);
+    let task = fixture
+        .orchestration
+        .launch(orchestration::LaunchInput {
+            parent_id: fixture.root.clone(),
+            source: ycoding_schema::tool_invocation::Source::Assistant(
+                ycoding_schema::tool_invocation::AssistantSource {
+                    message_id: ycoding_schema::session_message::Id::new("msg_synthetic_scope")
+                        .unwrap(),
+                    call_id: "call_synthetic_scope".into(),
+                },
+            ),
+            invocation_id: "call_synthetic_scope".into(),
+            description: "Synthetic scoped child".into(),
+            prompt: "Inspect synthetic input".into(),
+            depth_limit: 2,
+            prepared: orchestration::Prepared {
+                agent: "explore".into(),
+                caller_permissions: permission::Ruleset::decode(&parse_json("[]").unwrap())
+                    .unwrap(),
+                model: model::Ref::decode(
+                    &parse_json(r#"{"providerID":"fixture","id":"fixture"}"#).unwrap(),
+                )
+                .unwrap(),
+                profile_binding: None,
+            },
+            guardrails: fixture.guardrails.clone(),
+        })
+        .await
+        .unwrap();
+    fixture
+        .orchestration
+        .question(&task.session_id, "Which synthetic scope?", None)
+        .await
+        .unwrap();
+    let channel = fixture.channel("stream_scope");
+    assert_eq!(channel.pending(&fixture.root).await.unwrap().len(), 1);
+    assert!(channel.pending(&other).await.unwrap().is_empty());
+    archive_row(&fixture, task.session_id.as_lossless().as_str().unwrap());
+    assert!(channel.pending(&fixture.root).await.unwrap().is_empty());
+    assert_eq!(channel.list_roots().await.unwrap().len(), 2);
+}
+
 #[compio::test]
 async fn controller_tools_validate_arguments_and_use_normal_native_creation() {
     let fixture = NativeFixture::new().await;

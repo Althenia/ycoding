@@ -19,6 +19,10 @@ import {
   ConflictError__tag,
   Connector_Error_code,
   event_unsubscribe_RequestSchema,
+  BulkStartSchema,
+  BulkPieceSchema,
+  ContentKind,
+  session_status_RequestSchema,
 } from "../../../apps/shared/src/protocol/v5"
 import type { Connection, Decision } from "../../../apps/shared/src/protocol/v5/connection"
 import { defaultBudgets } from "../../../apps/shared/src/protocol/v5/connection"
@@ -502,6 +506,297 @@ test("losing the agent settles each in-flight request with a typed result and ke
   expect(h.diagnostics.filter((record) => record.event === "request.failed")).toEqual(
     [1, 2, 3].map(() => expect.objectContaining({ operation: "session.todo.list", stage: "agent-lost", code: "agent_unavailable" })),
   )
+})
+
+test.each(["session.todo.list", "session.create"] as const)(
+  "losing the agent mid-transfer of %s to an older browser closes only that browser with the documented reason, replays nothing, and keeps sibling browsers connected",
+  async (name) => {
+    const h = await harness({ start: 1_000 })
+    const agent = await h.attach("agent", "agent")
+    const client = await h.attach("client")
+    const sibling = await h.attach("sibling")
+    const operation = operations.find((item) => item.diagnosticName === name)!
+    if (name === "session.create")
+      client.request(
+        operation.operationId,
+        create(ScopeSchema, { target: { case: "workspace", value: "wsp_test" } }),
+        encodeStrict(session_create_RequestSchema, create(session_create_RequestSchema, { payload: { id: encodeLossless("ses_new") } })),
+        512,
+        h.now(),
+      )
+    else h.request(client)
+    h.request(client)
+    const siblingWaiting = h.request(sibling)
+    await h.send("client")
+    await h.send("sibling")
+    const [upstream, ...others] = dispatches(h, "agent")
+    if (!upstream) throw new Error("Missing upstream dispatch")
+    expect(others).toHaveLength(2)
+    agent.consume(LedgerClass.NORMAL, upstream.ordinal, h.now())
+    const start = {
+      case: "bulkStart" as const,
+      value: create(BulkStartSchema, {
+        requestId: upstream.requestID,
+        transferId: "agent-transfer",
+        operationId: operation.operationId,
+        typeName: operation.resultType,
+        contentKind: ContentKind.TYPED_MESSAGE,
+        byteCount: 8n,
+        chunkCount: 2,
+      }),
+    }
+    agent.enqueue(start, frameReservation(start), h.now())
+    await h.send("agent")
+    expect(h.receive("client").map((entry) => entry.frame?.body.case)).toEqual(["bulkStart"])
+    h.at(h.now() + defaultBudgets.creditDelayMs)
+    client.advance(h.now())
+    await h.send("client")
+    const piece = {
+      case: "bulkPiece" as const,
+      value: create(BulkPieceSchema, { transferId: "agent-transfer", index: 0, offset: 0n, data: new Uint8Array(4) }),
+    }
+    agent.enqueue(piece, frameReservation(piece), h.now())
+    await h.send("agent")
+    expect(h.receive("client").map((entry) => entry.frame?.body.case)).toEqual(["bulkPiece"])
+
+    await h.relay.agentClosed(agentIdentity("agent"), 1006)
+    expect(h.close.filter((entry) => entry.id !== "agent")).toEqual([{ id: "client", code: 1012, reason: "EPOCH:agent-lost-transfer" }])
+    expect(relayFailures(h.receive("sibling"))).toEqual([
+      { requestID: siblingWaiting, code: Connector_Error_code.CONNECTOR_ERROR_CODE_AGENT_UNAVAILABLE, message: "agent-lost: The machine could not take this request" },
+    ])
+    expect(sibling.state).toBe("established")
+
+    const next = await h.attach("agent-2", "agent")
+    const reopened = await h.attach("client-2")
+    const after = h.request(reopened)
+    await h.send("client-2")
+    const [input, ...replayed] = dispatches(h, "agent-2")
+    expect(replayed).toEqual([])
+    if (!input) throw new Error("Missing replacement dispatch")
+    await answer(h, "agent-2", next, input)
+    expect(settled(h.receive("client-2"))).toEqual([expect.objectContaining({ requestID: after, status: "success" })])
+    expect(h.close.filter((entry) => entry.id !== "agent" && entry.id !== "client")).toEqual([])
+    h.relay.closeDevice()
+    expect(h.relay.reservation.used).toBe(0)
+  },
+)
+
+function bodies(received: ReturnType<Awaited<ReturnType<typeof harness>>["receive"]>) {
+  return received
+    .filter(({ frame }) => !(frame?.body.case === "control" && frame.body.value.kind.case === "credit"))
+    .map(({ frame }) => frame?.body.case)
+}
+
+async function streamPiece(
+  h: Awaited<ReturnType<typeof harness>>,
+  agentName: string,
+  agent: Connection,
+  client: Connection,
+  upstream: Extract<Decision, { type: "dispatch" }>,
+  transferID: string,
+) {
+  agent.consume(LedgerClass.NORMAL, upstream.ordinal, h.now())
+  const start = {
+    case: "bulkStart" as const,
+    value: create(BulkStartSchema, {
+      requestId: upstream.requestID,
+      transferId: transferID,
+      operationId: upstream.operation.operationId,
+      typeName: upstream.operation.resultType,
+      contentKind: ContentKind.TYPED_MESSAGE,
+      byteCount: 8n,
+      chunkCount: 2,
+    }),
+  }
+  agent.enqueue(start, frameReservation(start), h.now())
+  await h.send(agentName)
+  expect(bodies(h.receive("client"))).toEqual(["bulkStart"])
+  h.at(h.now() + defaultBudgets.creditDelayMs)
+  client.advance(h.now())
+  await h.send("client")
+  const piece = {
+    case: "bulkPiece" as const,
+    value: create(BulkPieceSchema, { transferId: transferID, index: 0, offset: 0n, data: new Uint8Array(4) }),
+  }
+  agent.enqueue(piece, frameReservation(piece), h.now())
+  await h.send(agentName)
+  expect(bodies(h.receive("client"))).toEqual(["bulkPiece"])
+}
+
+function consumeSettled(h: Awaited<ReturnType<typeof harness>>, connection: Connection, received: ReturnType<Awaited<ReturnType<typeof harness>>["receive"]>) {
+  for (const { frame } of received)
+    if (frame?.ledger === LedgerClass.NORMAL && (frame.body.case === "result" || frame.body.case === "control"))
+      expect(connection.consume(LedgerClass.NORMAL, frame.deliveryOrdinal, h.now())).not.toContainEqual(expect.objectContaining({ type: "closed" }))
+}
+
+async function subscribeSession(
+  h: Awaited<ReturnType<typeof harness>>,
+  agentName: string,
+  agent: Connection,
+  client: Connection,
+  subscriptionID: string,
+) {
+  const scope = create(ScopeSchema, { target: { case: "session", value: "ses_1" } })
+  const operation = operations.find((item) => item.diagnosticName === "event.subscribe")!
+  const before = dispatches(h, agentName).length
+  const requestID = client.request(
+    operation.operationId,
+    scope,
+    encodeStrict(event_subscribe_RequestSchema, create(event_subscribe_RequestSchema, { scope })),
+    512,
+    h.now(),
+  ).requestID!
+  await h.send("client")
+  const input = dispatches(h, agentName)[before]
+  if (!input) throw new Error("Missing subscription dispatch")
+  const epoch = {
+    case: "control" as const,
+    value: create(ControlSchema, { kind: { case: "resyncRequired", value: { scope, sourceEpoch: "backend-epoch" } } }),
+  }
+  agent.enqueue(epoch, frameReservation(epoch), h.now())
+  await h.send(agentName)
+  agent.consume(LedgerClass.NORMAL, input.ordinal, h.now())
+  agent.enqueue(
+    {
+      case: "result",
+      value: create(ResultSchema, {
+        requestId: input.requestID,
+        operationId: operation.operationId,
+        settlement: operation.settlement,
+        outcome: {
+          case: "success",
+          value: {
+            typeName: operation.resultType,
+            payload: encodeStrict(
+              event_subscribe_ResultSchema,
+              create(event_subscribe_ResultSchema, { subscriptionId: encodeLossless(subscriptionID) }),
+            ),
+          },
+        },
+      }),
+    },
+    512,
+    h.now(),
+  )
+  await h.send(agentName)
+  const received = h.receive("client")
+  expect(settled(received)).toContainEqual(expect.objectContaining({ requestID, status: "success" }))
+  consumeSettled(h, client, received)
+  expect(client.acceptSubscription(requestID, subscriptionID, scope, h.now(), "receive", "backend-epoch")).toEqual([])
+  return requestID
+}
+
+test.each([
+  ["session.todo.list", Connector_Error_code.CONNECTOR_ERROR_CODE_AGENT_UNAVAILABLE, "agent-lost: The machine could not take this request"],
+  [
+    "session.create",
+    Connector_Error_code.CONNECTOR_ERROR_CODE_OUTCOME_UNKNOWN,
+    "agent-lost: The machine disconnected after receiving this request",
+  ],
+] as const)(
+  "an older agent lost mid-transfer of %s settles only that transfer on a negotiated browser, repeatedly, without replay",
+  async (name, code, message) => {
+    const h = await harness({ start: 1_000 })
+    const client = await h.attach("client", "client", {}, undefined, true, true)
+    const sibling = await h.attach("sibling", "client", {}, undefined, true, true)
+    expect([client.transferAbort, h.relay.connection("client")!.transferAbort]).toEqual([true, true])
+    const operation = operations.find((item) => item.diagnosticName === name)!
+    const issue = () =>
+      name === "session.create"
+        ? client.request(
+            operation.operationId,
+            create(ScopeSchema, { target: { case: "workspace", value: "wsp_test" } }),
+            encodeStrict(session_create_RequestSchema, create(session_create_RequestSchema, { payload: { id: encodeLossless("ses_new") } })),
+            512,
+            h.now(),
+          ).requestID!
+        : h.request(client)
+    let agentName = "agent-0"
+    let agent = await h.attach(agentName, "agent")
+    expect([agent.transferAbort, h.relay.connection(agentName)!.transferAbort]).toEqual([false, false])
+    await subscribeSession(h, agentName, agent, client, "sub_before")
+
+    for (const round of [1, 2, 3]) {
+      const before = dispatches(h, agentName).length
+      const streaming = issue()
+      const waiting = h.request(client)
+      const siblingWaiting = h.request(sibling)
+      await h.send("client")
+      await h.send("sibling")
+      const [upstream, ...others] = dispatches(h, agentName).slice(before)
+      if (!upstream) throw new Error("Missing upstream dispatch")
+      expect(others).toHaveLength(2)
+      await streamPiece(h, agentName, agent, client, upstream, `agent-transfer-${round}`)
+
+      await h.relay.agentClosed(agentIdentity(agentName), 1006)
+      const received = h.receive("client")
+      expect(relayFailures(received)).toEqual([
+        { requestID: streaming, code, message },
+        { requestID: waiting, code: Connector_Error_code.CONNECTOR_ERROR_CODE_AGENT_UNAVAILABLE, message: "agent-lost: The machine could not take this request" },
+      ])
+      expect(received.flatMap((entry) => entry.decisions).filter((entry) => entry.type === "bulkComplete")).toEqual([])
+      if (round === 1)
+        expect(received.flatMap((entry) => entry.decisions)).toContainEqual({ type: "streamEnded", subscriptionID: "sub_before" })
+      const siblingReceived = h.receive("sibling")
+      expect(relayFailures(siblingReceived)).toEqual([
+        { requestID: siblingWaiting, code: Connector_Error_code.CONNECTOR_ERROR_CODE_AGENT_UNAVAILABLE, message: "agent-lost: The machine could not take this request" },
+      ])
+      consumeSettled(h, client, received)
+      consumeSettled(h, sibling, siblingReceived)
+      expect(h.close.filter((entry) => !entry.id.startsWith("agent-"))).toEqual([])
+      expect([client.state, sibling.state]).toEqual(["established", "established"])
+
+      h.at(h.now() + defaultBudgets.creditDelayMs)
+      client.advance(h.now())
+      await h.send("client")
+      agentName = `agent-${round}`
+      agent = await h.attach(agentName, "agent")
+      expect(dispatches(h, agentName)).toEqual([])
+    }
+
+    await subscribeSession(h, agentName, agent, client, "sub_after")
+    const after = h.request(client)
+    await h.send("client")
+    const [input, ...replayed] = dispatches(h, agentName).slice(1)
+    if (!input) throw new Error("Missing replacement dispatch")
+    expect(replayed).toEqual([])
+    await answer(h, agentName, agent, input)
+    expect(settled(h.receive("client"))).toEqual([expect.objectContaining({ requestID: after, status: "success" })])
+    expect(h.close.filter((entry) => !entry.id.startsWith("agent-"))).toEqual([])
+    h.relay.closeDevice()
+    expect(h.relay.reservation.used).toBe(0)
+  },
+)
+
+test("an older browser keeps a narrow terminal for an operation that already declares Connector_Error", async () => {
+  const h = await harness({ start: 1_000 })
+  const agent = await h.attach("agent", "agent")
+  const client = await h.attach("client")
+  expect([client.transferAbort, h.relay.connection("client")!.transferAbort]).toEqual([false, false])
+  const operation = operations.find((item) => item.diagnosticName === "session.status")!
+  const requestID = client.request(
+    operation.operationId,
+    create(ScopeSchema, { target: { case: "machine", value: {} } }),
+    encodeStrict(session_status_RequestSchema, create(session_status_RequestSchema)),
+    512,
+    h.now(),
+  ).requestID!
+  const waiting = h.request(client)
+  await h.send("client")
+  const [upstream, ...others] = dispatches(h, "agent")
+  if (!upstream) throw new Error("Missing upstream dispatch")
+  expect(others).toHaveLength(1)
+  await streamPiece(h, "agent", agent, client, upstream, "agent-transfer")
+
+  await h.relay.agentClosed(agentIdentity("agent"), 1006)
+  expect(relayFailures(h.receive("client"))).toEqual([
+    { requestID, code: Connector_Error_code.CONNECTOR_ERROR_CODE_AGENT_UNAVAILABLE, message: "agent-lost: The machine could not take this request" },
+    { requestID: waiting, code: Connector_Error_code.CONNECTOR_ERROR_CODE_AGENT_UNAVAILABLE, message: "agent-lost: The machine could not take this request" },
+  ])
+  expect(h.close.filter((entry) => entry.id !== "agent")).toEqual([])
+  expect(client.state).toBe("established")
+  h.relay.closeDevice()
+  expect(h.relay.reservation.used).toBe(0)
 })
 
 test("an unsubscribe held through the reconnect window settles once on the replacement agent", async () => {

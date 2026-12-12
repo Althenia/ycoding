@@ -60,6 +60,12 @@ A producer that drops one overflowing subscriber ends only that subscription wit
 
 StreamEnd senders are exactly SERVER, AGENT and RELAY. RELAY reception releases the accepted identity but leaves its event-ledger receipt unconsumed; forward completion behind prior responsibility and consume only after downstream release. Endpoint roles retain applied-completion consumption.
 
+## Early transfer settlement
+
+A remote client built with `transferAbort: true` offers `PeerCapabilities.transfer_abort` in Hello; a relay built with `transferAbort: true` acknowledges it in Ready only to a remote client that offered it. No other role offers or acknowledges it, and neither side infers support from the contract digest or revision. A client that receives an acknowledgment it did not offer closes the handshake (1008). `transferAbort` reports the negotiated state, and a relay snapshot carries it across restore.
+
+On a negotiated leg the relay may end an open transfer it forwards with a `BulkEnd` whose error is a `Connector_Error` of code `agent_unavailable` or `outcome_unknown` and whose byte count equals the bytes already queued (`outgoingTransferBytes(transferID)`), even when the operation does not declare `Connector_Error`. The client settles that one request `rejected` with the error, releases the partial assembly and the transfer slot, emits no `bulkComplete`, and keeps every other request, transfer and subscription. Without negotiation, with another code, with a mismatched byte count, or in any other direction, that terminal is a protocol failure on both the sending and the receiving side.
+
 ## HTTP bulk ownership
 
 `Credit.transfer_id` (field 3) selects a connection-owned HTTP transfer and requires BULK. Its consumed-through value is a cumulative virtual-piece prefix, bounded by actual HTTP handoff, not a frame ordinal. Unknown transfers, future prefixes and non-increasing grants close the connection without granting credit to socket delivery. Credits without transfer identity retain their frame-ledger meaning. Raw HTTP bytes share the negotiated BULK window, aggregate reservation and relay peer cap; each handed piece retains its exact byte charge until its transfer Credit or teardown. The oldest unconsumed HTTP piece enforces the same 30-second deadline as socket delivery.

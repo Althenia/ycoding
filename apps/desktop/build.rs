@@ -89,6 +89,29 @@ fn main() {
                 .unwrap_or_else(|| panic!("Desktop {name} theme lacks valid {role}"));
             writeln!(output, "    {field}: 0x{hex},").unwrap();
         }
+        let read_rgba = |colors: &str, indentation: &str| -> Option<u32> {
+            let prefix = format!("{indentation}selection: \"rgba(");
+            let raw = colors
+                .lines()
+                .take_while(|line| line.starts_with(indentation))
+                .find_map(|line| line.strip_prefix(&prefix)?.strip_suffix(")\""))?;
+            let parts: Vec<&str> = raw.split(',').map(str::trim).collect();
+            if parts.len() != 4 {
+                return None;
+            }
+            let r: u8 = parts[0].parse().ok()?;
+            let g: u8 = parts[1].parse().ok()?;
+            let b: u8 = parts[2].parse().ok()?;
+            let a_f: f32 = parts[3].parse().ok()?;
+            if !(0.0..=1.0).contains(&a_f) {
+                return None;
+            }
+            let a = (a_f * 255.0).round().clamp(0.0, 255.0) as u8;
+            Some(((r as u32) << 24) | ((g as u32) << 16) | ((b as u32) << 8) | (a as u32))
+        };
+        let selection = read_rgba(colors, indentation)
+            .unwrap_or_else(|| panic!("Desktop {name} theme lacks valid selection rgba"));
+        writeln!(output, "    selection: 0x{selection:08x},").unwrap();
         writeln!(output, "}};").unwrap();
     }
     let out_dir = PathBuf::from(env::var_os("OUT_DIR").expect("Cargo OUT_DIR"));

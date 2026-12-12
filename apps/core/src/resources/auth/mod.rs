@@ -238,7 +238,7 @@ impl Client {
         ensure_supported(integration.as_str().unwrap_or_default())?;
         let secret = Secret::new(
             credential::Value::Key(credential::Key {
-                key,
+                key: trimmed_key(key),
                 metadata: None,
             })
             .encode(),
@@ -1217,6 +1217,12 @@ fn token_secret(
         })
         .or_else(|| current.and_then(|value| value.metadata.clone()));
     oauth_secret(method, access, refresh, expires, metadata).map_err(|_| Error::UnknownOutcome)
+}
+pub(super) fn trimmed_key(key: LosslessString) -> LosslessString {
+    match key.as_str() {
+        Some(text) if text.trim().len() != text.len() => text.trim().to_owned().into(),
+        _ => key,
+    }
 }
 fn oauth_secret(
     method: &str,

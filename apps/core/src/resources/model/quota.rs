@@ -19,9 +19,13 @@ pub mod pace_alerts;
 mod service;
 pub use service::{Endpoints, Service};
 mod normalize;
-pub use normalize::{normalize_claude, normalize_codex, normalize_organization};
+pub use normalize::{
+    normalize_antigravity, normalize_claude, normalize_codex, normalize_organization,
+};
 mod app_server;
 pub use app_server::{AppServerCommand, load_app_server};
+mod antigravity;
+pub use antigravity::load_antigravity;
 mod spend;
 pub use spend::{LocalSpendRow, local_spend_from_store, local_spend_snapshots};
 
@@ -37,6 +41,9 @@ pub enum Error {
     BufferLimit,
     Storage,
     ProviderRetired,
+    ClientUnavailable,
+    ClientUnauthorized,
+    Client,
 }
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -50,6 +57,9 @@ impl fmt::Display for Error {
             Self::BufferLimit => "Codex app-server response exceeded 1 MiB",
             Self::Storage => "Provider usage storage failed",
             Self::ProviderRetired => provider::RETIRED_DIAGNOSTIC,
+            Self::ClientUnavailable => "Local usage client is unavailable",
+            Self::ClientUnauthorized => "Local usage client is not signed in",
+            Self::Client => "Local usage client failed",
         })
     }
 }
