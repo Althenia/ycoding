@@ -22,8 +22,10 @@ export const interactionApplication = {
 function layoutLevel(version: string) {
   const match = /^([0-9]+)[.]([0-9]+)[.]([0-9]+)(?=$|[+-])/.exec(version)
   if (!match) return -1
+  if (Number(match[1]) !== 0) return 16
   const minor = Number(match[2])
-  return Number(match[1]) === 0 && minor >= 7 && minor < 15 ? minor : 15
+  if (minor >= 7 && minor <= 15) return minor
+  return minor === 0 || (minor === 1 && Number(match[3]) < 2) ? 15 : 16
 }
 
 export function usesInteractionLayout(version: string) {
@@ -44,5 +46,5 @@ export function usesSplitLayout(version: string) {
 
 export function includesDesktopArchive(version: string) {
   const level = layoutLevel(version)
-  return level >= 0 && level < 15
+  return level >= 0 && level !== 15
 }

@@ -30,7 +30,7 @@ pub(crate) enum StageError {
     Download,
     #[error("The update exceeds its download size limit.")]
     TooLarge,
-    #[error("The checksum file does not contain exactly one entry for the Desktop archive.")]
+    #[error("The checksum file must list the Desktop and CLI archives exactly once each.")]
     ChecksumEntry,
     #[error("Checksum verification failed for the Desktop archive.")]
     ChecksumMismatch,
@@ -39,7 +39,10 @@ pub(crate) enum StageError {
 }
 
 #[derive(Debug)]
-pub(super) struct StageDirectory(PathBuf);
+struct StageDirectory {
+    path: PathBuf,
+    keep: bool,
+}
 
 impl StageDirectory {
     fn adjacent_to(installed: &Path) -> Result<Self, StageError> {
@@ -62,13 +65,15 @@ impl StageDirectory {
             .mode(0o700)
             .create(&path)
             .map_err(|_| StageError::Staging)?;
-        Ok(Self(path))
+        Ok(Self { path, keep: false })
     }
 }
 
 impl Drop for StageDirectory {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
+        if !self.keep {
+            let _ = std::fs::remove_dir_all(&self.path);
+        }
     }
 }
 
@@ -76,17 +81,32 @@ impl Drop for StageDirectory {
 pub(super) struct StagedArchive {
     directory: StageDirectory,
     path: PathBuf,
+    pub(super) cli_sha256: String,
 }
 
 impl StagedArchive {
     pub(super) fn directory(&self) -> &Path {
-        &self.directory.0
+        &self.directory.path
     }
 
     pub(super) fn path(&self) -> &Path {
         // The private stage is retained for the lifetime of this receipt.
-        debug_assert_eq!(self.path.parent(), Some(self.directory.0.as_path()));
+        debug_assert_eq!(self.path.parent(), Some(self.directory()));
         &self.path
+    }
+
+    pub(super) fn retain_backup(&mut self) {
+        self.directory.keep = true;
+    }
+
+    #[cfg(test)]
+    pub(super) fn fixture(installed: &Path) -> Self {
+        let directory = StageDirectory::adjacent_to(installed).unwrap();
+        Self {
+            path: directory.path.join("archive.zip"),
+            directory,
+            cli_sha256: "ab".repeat(32),
+        }
     }
 }
 
@@ -104,11 +124,13 @@ fn checksum_entry(manifest: &str, asset: &str) -> Option<String> {
         let (digest, rest) = line.trim().split_once(char::is_whitespace)?;
         let name = rest.trim_start();
         let name = name.strip_prefix('*').unwrap_or(name);
-        (name == asset && digest.len() == 64 && digest.bytes().all(|byte| byte.is_ascii_hexdigit()))
-            .then(|| digest.to_ascii_lowercase())
+        (name == asset).then_some(digest)
     });
     let digest = matching.next()?;
-    matching.next().is_none().then_some(digest)
+    (matching.next().is_none()
+        && digest.len() == 64
+        && digest.bytes().all(|byte| byte.is_ascii_hexdigit()))
+    .then(|| digest.to_ascii_lowercase())
 }
 
 async fn receive(
@@ -221,7 +243,7 @@ async fn prepare(
     fetch: impl for<'a> AsyncFn(&'a str, &'a Path, u64, Duration) -> Result<String, StageError>,
 ) -> Result<StagedArchive, StageError> {
     let directory = StageDirectory::adjacent_to(installed)?;
-    let checksums = directory.0.join("checksums");
+    let checksums = directory.path.join("checksums");
     fetch(
         &release.checksums_url,
         &checksums,
@@ -232,14 +254,21 @@ async fn prepare(
     let manifest = compio::fs::read(&checksums)
         .await
         .map_err(|_| StageError::Staging)?;
-    let expected = checksum_entry(&String::from_utf8_lossy(&manifest), &release.archive_name)
-        .ok_or(StageError::ChecksumEntry)?;
-    let path = directory.0.join(&release.archive_name);
+    let manifest = std::str::from_utf8(&manifest).map_err(|_| StageError::ChecksumEntry)?;
+    let expected =
+        checksum_entry(manifest, &release.archive_name).ok_or(StageError::ChecksumEntry)?;
+    let cli_sha256 =
+        checksum_entry(manifest, &release.cli_name).ok_or(StageError::ChecksumEntry)?;
+    let path = directory.path.join(&release.archive_name);
     let actual = fetch(&release.archive_url, &path, MAX_ARCHIVE, ARCHIVE_TIMEOUT).await?;
     if actual != expected {
         return Err(StageError::ChecksumMismatch);
     }
-    Ok(StagedArchive { directory, path })
+    Ok(StagedArchive {
+        directory,
+        path,
+        cli_sha256,
+    })
 }
 
 pub(super) async fn stage(
@@ -265,16 +294,17 @@ mod tests {
             .mode(0o700)
             .create(&path)
             .unwrap();
-        StageDirectory(path)
+        StageDirectory { path, keep: false }
     }
 
     fn assets() -> ReleaseAssets {
         super::super::release_assets(
             &serde_json::from_value(serde_json::json!({
-                "tag_name": "desktop-v1.2.3", "draft": false, "prerelease": false,
+                "tag_name": "v1.2.3", "draft": false, "prerelease": false,
                 "assets": [
-                    {"name":"YCoding-Desktop-v1.2.3-darwin-arm64.zip","browser_download_url":"https://github.com/Althenia/ycoding/releases/download/desktop-v1.2.3/YCoding-Desktop-v1.2.3-darwin-arm64.zip"},
-                    {"name":"ycoding-desktop-1.2.3-checksums.txt","browser_download_url":"https://github.com/Althenia/ycoding/releases/download/desktop-v1.2.3/ycoding-desktop-1.2.3-checksums.txt"}
+                    {"name":"YCoding-Desktop-v1.2.3-darwin-arm64.zip","browser_download_url":"https://github.com/Althenia/ycoding/releases/download/v1.2.3/YCoding-Desktop-v1.2.3-darwin-arm64.zip"},
+                    {"name":"ycoding-1.2.3-darwin-arm64.tar.gz","browser_download_url":"https://github.com/Althenia/ycoding/releases/download/v1.2.3/ycoding-1.2.3-darwin-arm64.tar.gz"},
+                    {"name":"ycoding-1.2.3-checksums.txt","browser_download_url":"https://github.com/Althenia/ycoding/releases/download/v1.2.3/ycoding-1.2.3-checksums.txt"}
                 ]
             })).unwrap(),
         ).unwrap()
@@ -283,18 +313,29 @@ mod tests {
     #[compio::test]
     async fn staging_only_retains_a_verified_archive_and_cleans_up_failures() {
         let root = fixture_directory();
-        let installed = root.0.join("Desktop.app");
+        let installed = root.path.join("Desktop.app");
         std::fs::create_dir(&installed).unwrap();
         let release = assets();
         let good_digest = digest_hex(ring::digest::digest(&SHA256, ARCHIVE).as_ref());
-        let correct = format!(
+        let desktop = format!(
             "{}  *{}\r\n",
             good_digest.to_uppercase(),
             release.archive_name
         );
-        let wrong = format!("{}  {}\n", "0".repeat(64), release.archive_name);
-        let duplicate = format!("{correct}{correct}");
-        for manifest in [&correct, &wrong, &duplicate] {
+        let cli = format!("{}  ycoding-1.2.3-darwin-arm64.tar.gz\n", "AB".repeat(32));
+        let correct = format!("{desktop}{cli}");
+        let wrong = format!("{}  {}\n{cli}", "0".repeat(64), release.archive_name);
+        let duplicate = format!("{correct}{desktop}");
+        let duplicate_cli = format!("{correct}{cli}");
+        let malformed = format!("{desktop}invalid  ycoding-1.2.3-darwin-arm64.tar.gz\n");
+        for manifest in [
+            &correct,
+            &wrong,
+            &duplicate,
+            &desktop,
+            &duplicate_cli,
+            &malformed,
+        ] {
             let receipt = prepare(&installed, &release, async |url, path, maximum, timeout| {
                 if url == release.checksums_url {
                     assert_eq!((maximum, timeout), (MAX_CHECKSUMS, CHECKSUM_TIMEOUT));
@@ -302,7 +343,10 @@ mod tests {
                 } else {
                     assert_eq!(url, release.archive_url);
                     assert_eq!((maximum, timeout), (MAX_ARCHIVE, ARCHIVE_TIMEOUT));
-                    assert_ne!(manifest, &duplicate);
+                    assert!(
+                        manifest == &correct || manifest == &wrong,
+                        "both archives need unique checksums before downloading"
+                    );
                     receive(ARCHIVE, path, maximum).await
                 }
             })
@@ -310,6 +354,7 @@ mod tests {
             if manifest == &correct {
                 let receipt = receipt.unwrap();
                 assert_eq!(std::fs::read(receipt.path()).unwrap(), ARCHIVE);
+                assert_eq!(receipt.cli_sha256, "ab".repeat(32));
                 let permissions =
                     |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
                 assert_eq!(permissions(receipt.path()), 0o600);
@@ -319,7 +364,7 @@ mod tests {
             } else {
                 assert!(matches!(receipt, Err(StageError::ChecksumEntry)));
             }
-            assert_eq!(std::fs::read_dir(&root.0).unwrap().count(), 1);
+            assert_eq!(std::fs::read_dir(&root.path).unwrap().count(), 1);
         }
     }
 
@@ -334,7 +379,7 @@ mod tests {
     #[compio::test]
     async fn archive_receive_is_bounded_and_will_not_reopen_existing_file() {
         let root = fixture_directory();
-        let file = root.0.join("archive");
+        let file = root.path.join("archive");
         assert!(matches!(
             receive(ARCHIVE, &file, 1).await,
             Err(StageError::TooLarge)

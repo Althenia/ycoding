@@ -48,8 +48,8 @@ const native = [
   "script/install.sh",
 ]
 const tui = [...rust, ...crates(["crash", "schema", "jsonc", "protocol", "moq", "client", "tui"]), "assets/", "script/install.sh"]
-const appkit = [...rust, ...crates(["crash", "schema", "jsonc", "protocol", "moq", "client", "desktop"]), "assets/"]
-const clients = [...appkit, "apps/tui/", "apps/native-executor/", "script/install.sh"]
+const appkit = [...rust, ...crates(["crash", "schema", "jsonc", "protocol", "moq", "client", "desktop"]), "assets/", "script/install.sh"]
+const clients = [...appkit, "apps/tui/", "apps/native-executor/"]
 const rustAudit = [
   ...rust, ...native.filter((input) => input.startsWith("apps/")), "apps/desktop/", "NOTICE", "script/rust-notices.ts",
   "script/rust-notices.test.ts", "script/rust-notices/", "script/rust-workspace-check.py", "script/rust_test_layout.py",

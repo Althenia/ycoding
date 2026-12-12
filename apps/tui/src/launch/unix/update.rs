@@ -324,6 +324,8 @@ fn installer(version: Option<&str>, check: bool) -> Command {
     command.arg("-c").arg(INSTALLER).arg("install.sh");
     if check {
         command.arg("--check");
+    } else {
+        command.arg("--cli-only");
     }
     match version {
         Some(version) => command.env("YCODING_VERSION", version),
@@ -331,6 +333,8 @@ fn installer(version: Option<&str>, check: bool) -> Command {
     };
     command
         .env_remove("YCODING_REPLACE_BUN")
+        .env_remove("YCODING_EXPECTED_CLI_SHA256")
+        .env_remove("YCODING_EXPECTED_RUNTIME_SHA256")
         .env_remove("YCODING_PROGRESS")
         .stdin(Stdio::null());
     command
@@ -514,7 +518,8 @@ mod tests {
                     assert_eq!(args, ["-c", INSTALLER, "install.sh", "--check"]);
                     assert!(pin.is_none());
                 } else {
-                    assert_eq!(args, ["-c", INSTALLER, "install.sh"]);
+                    assert_eq!(&args[3..], ["--cli-only"]);
+                    assert_eq!(&args[..3], ["-c", INSTALLER, "install.sh"]);
                     assert_eq!(pin.unwrap(), "1.1.0");
                 }
                 Ok(std::process::Output {

@@ -78,7 +78,12 @@ impl Backend for NativeBackend {
     }
 
     fn prepare(&self) -> ClientFuture<'_, Result<VerifiedRuntime, BackendError>> {
-        Box::pin(async { Ok(self.bundle.verify().await?) })
+        Box::pin(async {
+            let runtime = self.bundle.verify().await?;
+            #[cfg(target_os = "macos")]
+            let runtime = runtime.with_login_environment().await;
+            Ok(runtime)
+        })
     }
 
     fn spawn(&self, runtime: &VerifiedRuntime) -> Result<Spawned, BackendError> {

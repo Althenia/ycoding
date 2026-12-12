@@ -22,6 +22,17 @@ export type ReleaseEntry = {
 
 export const RELEASES: readonly ReleaseEntry[] = [
   {
+    version: "0.1.2",
+    date: "2026-12-12",
+    title: "One release for Desktop and the terminal",
+    tags: ["Changed", "Fixed"],
+    changes: [
+      { tag: "Changed", text: "On Apple Silicon, the installer puts YCoding Desktop in ~/Applications and installs the terminal app and runtime from the same release. Use --cli-only to skip Desktop." },
+      { tag: "Changed", text: "In Desktop, choose Settings → Updates → Install update to update Desktop, the terminal app and the runtime together." },
+      { tag: "Fixed", text: "Desktop loads your login shell’s environment when starting a runtime, so local MCP servers can find tools you added to PATH in your shell profile." },
+    ],
+  },
+  {
     version: "0.1.1",
     date: "2026-12-12",
     title: "New chats open in Focus",

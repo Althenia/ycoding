@@ -4,7 +4,6 @@ on:
   push:
     tags:
       - v*
-      - desktop-v*
       - web-v*
   workflow_dispatch:
     inputs:
@@ -13,12 +12,11 @@ on:
         required: false
         default: ""
       target:
-        description: Release target. full checks the CLI, Desktop and Web; desktop checks Desktop only; web checks Web only. Manual runs never publish or deploy.
+        description: Release target. full checks the CLI, Desktop and Web; web checks Web only. Manual runs never publish or deploy.
         required: false
         type: choice
         options:
           - full
-          - desktop
           - web
         default: full
 
@@ -39,7 +37,7 @@ env:
 jobs:
   release-target:
     name: resolve release target
-    if: ${{ github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && !github.event.deleted && (startsWith(github.ref, 'refs/tags/v') || startsWith(github.ref, 'refs/tags/desktop-v') || startsWith(github.ref, 'refs/tags/web-v'))) }}
+    if: ${{ github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && !github.event.deleted && (startsWith(github.ref, 'refs/tags/v') || startsWith(github.ref, 'refs/tags/web-v'))) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     outputs:
@@ -82,11 +80,11 @@ jobs:
         run: bash script/release-version.sh
 
       - name: Install Bun
-        if: (matrix.suite != 'types' && matrix.suite != 'web') || needs.release-target.outputs.target == 'desktop'
+        if: matrix.suite != 'types' && matrix.suite != 'web'
         uses: ./.github/actions/install-bun
 
       - name: Setup Bun
-        if: matrix.suite == 'web' || (matrix.suite == 'types' && needs.release-target.outputs.target != 'desktop')
+        if: matrix.suite == 'web' || matrix.suite == 'types'
         uses: ./.github/actions/setup-bun
         with:
           install-flags: --frozen-lockfile
@@ -96,7 +94,7 @@ jobs:
         run: bun test --cwd script ./release.test.ts
 
       - name: Cache Turbo
-        if: matrix.suite == 'types' && needs.release-target.outputs.target != 'desktop'
+        if: matrix.suite == 'types'
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: node_modules/.cache/turbo
@@ -106,7 +104,7 @@ jobs:
             turbo-${{ runner.os }}-${{ runner.arch }}-
 
       - name: Check retained TypeScript consumers
-        if: matrix.suite == 'types' && needs.release-target.outputs.target != 'desktop'
+        if: matrix.suite == 'types'
         run: bun run typecheck
 
       - name: Verify web application and relay
@@ -245,7 +243,7 @@ jobs:
   build-desktop-runtime:
     name: build Apple Silicon release packages
     needs: release-target
-    if: ${{ needs.release-target.outputs.target == 'full' || needs.release-target.outputs.target == 'desktop' }}
+    if: ${{ needs.release-target.outputs.target == 'full' }}
     runs-on: macos-26
     timeout-minutes: 60
     env:
@@ -332,47 +330,28 @@ jobs:
         uses: ./.github/actions/sccache-stats
 
       - name: Compile native release launchers
-        env:
-          RELEASE_TARGET: ${{ needs.release-target.outputs.target }}
         run: |
           set -euo pipefail
           release=$(cargo metadata --locked --no-deps --format-version 1 --manifest-path Cargo.toml | jq -er .target_directory)/release
-          packages=()
-          if [[ "$RELEASE_TARGET" == desktop ]]; then
-            packages+=(-p ycoding-desktop --bin ycoding-desktop)
-          fi
-          if [[ "$RELEASE_TARGET" == full ]]; then
-            packages+=(-p ycoding-tui --bin ycoding-tui)
-          fi
-          cargo build --locked --release --manifest-path Cargo.toml "${packages[@]}"
+          cargo build --locked --release --manifest-path Cargo.toml -p ycoding-tui --bin ycoding-tui -p ycoding-desktop --bin ycoding-desktop
           mkdir -p "$RUNNER_TEMP/launchers"
-          if [[ "$RELEASE_TARGET" == desktop ]]; then
-            install -m 755 "$release/ycoding-desktop" "$RUNNER_TEMP/launchers/ycoding-desktop"
-          fi
-          if [[ "$RELEASE_TARGET" == full ]]; then
-            install -m 755 "$release/ycoding-tui" "$RUNNER_TEMP/launchers/ycoding-tui"
-          fi
+          install -m 755 "$release/ycoding-tui" "$RUNNER_TEMP/launchers/ycoding-tui"
+          install -m 755 "$release/ycoding-desktop" "$RUNNER_TEMP/launchers/ycoding-desktop"
 
       - name: Verify unsigned Apple Silicon executables
         id: launchers
-        env:
-          RELEASE_TARGET: ${{ needs.release-target.outputs.target }}
         run: |
           set -euo pipefail
           runtime="$RUNNER_TEMP/ycoding-runtime"
           test "$(lipo -archs "$runtime")" = arm64
           test "$(unset YCODING_VERSION; "$runtime" --version)" = "ycoding-runtime $RELEASE_VERSION"
-          if [[ "$RELEASE_TARGET" == desktop ]]; then
-            desktop="$RUNNER_TEMP/launchers/ycoding-desktop"
-            test "$(lipo -archs "$desktop")" = arm64
-            digest=$(shasum -a 256 < "$desktop" | cut -d' ' -f1)
-            printf 'desktop-sha256=%s\n' "$digest" >> "$GITHUB_OUTPUT"
-          fi
-          if [[ "$RELEASE_TARGET" == full ]]; then
-            tui="$RUNNER_TEMP/launchers/ycoding-tui"
-            test "$(lipo -archs "$tui")" = arm64
-            test "$("$tui" --version)" = "ycoding-tui $RELEASE_VERSION"
-          fi
+          desktop="$RUNNER_TEMP/launchers/ycoding-desktop"
+          test "$(lipo -archs "$desktop")" = arm64
+          digest=$(shasum -a 256 < "$desktop" | cut -d' ' -f1)
+          printf 'desktop-sha256=%s\n' "$digest" >> "$GITHUB_OUTPUT"
+          tui="$RUNNER_TEMP/launchers/ycoding-tui"
+          test "$(lipo -archs "$tui")" = arm64
+          test "$("$tui" --version)" = "ycoding-tui $RELEASE_VERSION"
 
       - name: Install Bun
         uses: ./.github/actions/install-bun
@@ -440,7 +419,6 @@ jobs:
           retention-days: 1
 
       - name: Stage native executables
-        if: needs.release-target.outputs.target == 'full'
         env:
           YCODING_MACOS_SIGNING_SHA1: 9dd524184b0db949ffac7f0ada0ae860ac7f5f85
           RECEIPT_SHA256: ${{ steps.runtime.outputs.receipt-sha256 }}
@@ -459,11 +437,9 @@ jobs:
           bun script/build-interaction-macos.ts "$GITHUB_WORKSPACE/$staging/YCoding Interaction.app"
 
       - name: Create and validate native archive
-        if: needs.release-target.outputs.target == 'full'
         run: bun script/release-archive.ts create darwin-arm64 "$RELEASE_VERSION" dist/release-bin/darwin-arm64 dist/release-archive/darwin-arm64
 
       - name: Verify packaged macOS signatures
-        if: needs.release-target.outputs.target == 'full'
         env:
           YCODING_MACOS_SIGNING_SHA1: 9dd524184b0db949ffac7f0ada0ae860ac7f5f85
         run: |
@@ -481,7 +457,6 @@ jobs:
           codesign --verify --deep --strict -R "=identifier \"app.ycoding.interaction\" and certificate leaf = H\"$YCODING_MACOS_SIGNING_SHA1\"" "$payload/YCoding Interaction.app"
 
       - name: Upload native archive
-        if: needs.release-target.outputs.target == 'full'
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: release-archive-darwin-arm64
@@ -491,7 +466,6 @@ jobs:
           retention-days: 7
 
       - name: Build desktop app
-        if: needs.release-target.outputs.target == 'desktop'
         env:
           YCODING_RELEASE_RUNTIME_DIR: ${{ runner.temp }}/release-runtime
           RECEIPT_SHA256: ${{ steps.runtime.outputs.receipt-sha256 }}
@@ -502,7 +476,6 @@ jobs:
             --sign-identity=9dd524184b0db949ffac7f0ada0ae860ac7f5f85
 
       - name: Verify desktop backend version
-        if: needs.release-target.outputs.target == 'desktop'
         env:
           RECEIPT_SHA256: ${{ steps.runtime.outputs.receipt-sha256 }}
           DESKTOP_LAUNCHER_SHA256: ${{ steps.launchers.outputs.desktop-sha256 }}
@@ -512,13 +485,11 @@ jobs:
             '.version == $version and .runtimeReceiptSha256 == $receipt and .executable.inputSha256 == $launcher' "$RUNNER_TEMP/desktop/build-receipt.json"
 
       - name: Verify desktop signature
-        if: needs.release-target.outputs.target == 'desktop'
         run: |
           set -euo pipefail
           codesign --verify --deep --strict -R '=identifier "app.ycoding.desktop" and certificate leaf = H"9dd524184b0db949ffac7f0ada0ae860ac7f5f85"' "$RUNNER_TEMP/desktop/YCoding Desktop.app"
 
       - name: Upload Desktop build receipt
-        if: needs.release-target.outputs.target == 'desktop'
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: desktop-build-receipt-darwin-arm64-${{ github.run_attempt }}
@@ -528,11 +499,9 @@ jobs:
           retention-days: 7
 
       - name: Create and validate desktop archive
-        if: needs.release-target.outputs.target == 'desktop'
         run: bun script/release-archive.ts create-desktop "$RELEASE_VERSION" "$RUNNER_TEMP/desktop/YCoding Desktop.app" dist/release-archive/desktop-darwin-arm64
 
       - name: Verify archived Desktop signatures
-        if: needs.release-target.outputs.target == 'desktop'
         run: |
           set -euo pipefail
           payload=$(mktemp -d "$RUNNER_TEMP/ycoding-desktop.XXXXXX")
@@ -551,7 +520,6 @@ jobs:
           done
 
       - name: Upload desktop archive
-        if: needs.release-target.outputs.target == 'desktop'
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: release-archive-desktop-darwin-arm64
@@ -586,7 +554,7 @@ jobs:
   finalize-release:
     name: finalize release archives and checksums
     needs: [release-target, verify-source, build-desktop-runtime]
-    if: ${{ needs.release-target.outputs.target == 'full' || needs.release-target.outputs.target == 'desktop' }}
+    if: ${{ needs.release-target.outputs.target == 'full' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
@@ -616,17 +584,10 @@ jobs:
 
       - name: Validate release archives and checksums
         id: finalize
-        env:
-          RELEASE_TARGET: ${{ needs.release-target.outputs.target }}
         run: |
           set -euo pipefail
-          if [[ "$RELEASE_TARGET" == desktop ]]; then
-            bun script/release-archive.ts finalize-desktop "$RELEASE_VERSION" downloaded release
-            checksums="release/ycoding-desktop-$RELEASE_VERSION-checksums.txt"
-          else
-            bun script/release-archive.ts finalize "$RELEASE_VERSION" downloaded release
-            checksums="release/ycoding-$RELEASE_VERSION-checksums.txt"
-          fi
+          bun script/release-archive.ts finalize "$RELEASE_VERSION" downloaded release
+          checksums="release/ycoding-$RELEASE_VERSION-checksums.txt"
           digest=$(sha256sum < "$checksums" | cut -d ' ' -f 1)
           printf 'checksums-sha256=%s\n' "$digest" >> "$GITHUB_OUTPUT"
 
@@ -639,7 +600,7 @@ jobs:
           retention-days: 7
 
   release-tui:
-    name: publish TUI release
+    name: publish YCoding release
     needs: [release-target, finalize-release]
     if: ${{ github.event_name == 'push' && !github.event.deleted && startsWith(github.ref, 'refs/tags/v') && needs.release-target.outputs.target == 'full' }}
     runs-on: ubuntu-24.04
@@ -751,77 +712,6 @@ jobs:
         run: |
           if [ "$WEB_DEPLOY" = true ]; then
             printf 'enabled=true\n' >> "$GITHUB_OUTPUT"
-          fi
-
-  release-desktop:
-    name: publish Desktop release
-    needs: [release-target, finalize-release]
-    if: ${{ github.event_name == 'push' && !github.event.deleted && startsWith(github.ref, 'refs/tags/desktop-v') && needs.release-target.outputs.target == 'desktop' }}
-    runs-on: ubuntu-24.04
-    timeout-minutes: 10
-    permissions:
-      contents: write
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
-        with:
-          ref: ${{ github.sha }}
-          fetch-depth: 1
-          persist-credentials: false
-
-      - name: Resolve release version
-        run: bash script/release-version.sh
-
-      - name: Download prepared Desktop archive
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
-        with:
-          name: release-archive-desktop-darwin-arm64
-          path: release
-          digest-mismatch: error
-
-      - name: Download validated checksums
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
-        with:
-          name: release-checksums-${{ env.RELEASE_VERSION }}
-          path: release
-          digest-mismatch: error
-
-      - name: Verify publication inputs
-        env:
-          EXPECTED_CHECKSUMS: ${{ needs.finalize-release.outputs.checksums-sha256 }}
-        run: |
-          set -euo pipefail
-          cp LICENSE NOTICE release/
-          printf '%s  %s\n' "$EXPECTED_CHECKSUMS" "release/ycoding-desktop-$RELEASE_VERSION-checksums.txt" | sha256sum --check --strict
-          (cd release && sha256sum --check --strict "ycoding-desktop-$RELEASE_VERSION-checksums.txt")
-
-      - name: Publish GitHub release
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-        run: |
-          set -euo pipefail
-          : "${GH_TOKEN:?Missing GitHub release token}"
-          version="$RELEASE_VERSION"
-          tag="desktop-v$version"
-          notes="docs/releases/desktop/v$version.md"
-          pages=$(gh api --paginate --slurp "repos/$GH_REPO/releases?per_page=100")
-          releases=$(jq -ce '
-            if type == "array" and length > 0 and all(.[]; type == "array") then add else error("Invalid release list") end
-            | if all(.[]; (.tag_name | type) == "string" and (.draft | type) == "boolean") then . else error("Invalid release records") end
-          ' <<< "$pages")
-          matches=$(jq --arg tag "$tag" '[.[] | select(.tag_name == $tag)] | length' <<< "$releases")
-          if (( matches > 0 )); then echo "A release for $tag already exists" >&2; exit 1; fi
-          previous_latest=$(gh api "repos/$GH_REPO/releases/latest" --jq '.tag_name | strings | select(length > 0)')
-          test -n "$previous_latest"
-          prerelease=()
-          if [[ "${version%%+*}" == *-* ]]; then prerelease+=(--prerelease); fi
-          bash script/release-version.sh --verify-tag
-          gh release create "$tag" release/* "$notes" --verify-tag --latest=false "${prerelease[@]}" --title "YCoding Desktop $version" --notes-file "$notes"
-          actual_latest=$(gh api "repos/$GH_REPO/releases/latest" --jq .tag_name)
-          if [[ "$actual_latest" != "$previous_latest" ]]; then
-            echo "GitHub Latest changed from $previous_latest to $actual_latest" >&2
-            exit 1
           fi
 
   deploy-web:

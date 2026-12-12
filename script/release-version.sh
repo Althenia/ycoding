@@ -8,7 +8,6 @@ pattern="^$number\.$number\.$number(-$prerelease(\.$prerelease)*)?(\+$build(\.$b
 
 if [[ ${GITHUB_EVENT_NAME:-} == push ]]; then
   case ${GITHUB_REF:-} in
-    refs/tags/desktop-v*) target=desktop ;;
     refs/tags/web-v*) target=web ;;
     refs/tags/v*) target=full ;;
     *) target=unknown ;;
@@ -19,7 +18,6 @@ else
 fi
 case $target in
   full) tag_prefix=v tag_notes=docs/releases suites='["types","web","cli","tui-project","tui-runtime"]' ;;
-  desktop) tag_prefix=desktop-v tag_notes=docs/releases/desktop suites='["types","cli","tui-project","tui-runtime"]' ;;
   web) tag_prefix=web-v tag_notes=docs/releases/web suites='["types","web"]' ;;
   *) echo 'Invalid release target' >&2; exit 1 ;;
 esac

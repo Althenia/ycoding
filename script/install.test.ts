@@ -20,6 +20,169 @@ afterEach(async () => {
   await Promise.all(temporary.splice(0).map((directory) => rm(directory, { recursive: true, force: true })))
 })
 
+describe("combined installer", () => {
+  test.each(["0.1.2", "0.1.10+build.3", "0.2.0", "0.16.0", "1.0.0"])("installs Desktop and CLI from the same v%s manifest", async (version) => {
+    const f = await desktopFixture(version)
+    const base = `https://github.com/Althenia/ycoding/releases/download/v${version}`
+    const result = await f.run()
+    expect(result.exitCode, result.stderr).toBe(0)
+    expect(await releaseRequests(f)).toEqual([`${base}/ycoding-${version}-checksums.txt`, `${base}/${f.asset}`, `${base}/${f.zip}`])
+    expect(await readFile(path.join(f.desktop, "Contents/Resources/backend/ycoding-runtime"), "utf8")).toBe(runtimeScript(version))
+    expect(await readFile(path.join(f.install, "ycoding-runtime"), "utf8")).toBe(runtimeScript(version))
+    expect(await readFile(path.join(f.fixture, "signatures"), "utf8")).toContain("app.ycoding.desktop\n")
+    expect(result.stdout).toContain(f.desktop)
+    expect(await readdir(path.dirname(f.desktop))).toEqual(["YCoding Desktop.app"])
+  })
+
+  test("--check selects a combined release without assets; --cli-only opts out; 0.1.1 needs no zip", async () => {
+    const f = await desktopFixture()
+    const check = await f.invoke(["--cli-only", "--check"], { YCODING_VERSION: "" })
+    expect(check.stdout).toBe("- 0.1.2\n")
+    expect(await releaseRequests(f)).toEqual([releaseListURL])
+    expect(await readdir(f.home)).toEqual([".zshrc"])
+    await rm(path.join(f.fixture, f.zip))
+    const result = await f.invoke(["--cli-only"])
+    expect(result.exitCode, result.stderr).toBe(0)
+    expect(await releaseRequests(f)).toHaveLength(3)
+    expect(await readdir(f.home)).not.toContain("Applications")
+    const prior = await splitInstallFixture("valid", "0.1.1")
+    expect((await prior.run()).exitCode).toBe(0)
+    expect(await releaseRequests(prior)).toHaveLength(2)
+  })
+
+  test.each(["missing checksum", "duplicate checksum", "bad checksum", "extra", "missing", "link", "bad mode", "wrong signature", "wrong version", "wrong manifest", "other runtime"])("refuses Desktop %s before installing either product", async (fault) => {
+    const f = await desktopFixture("0.1.2", fault)
+    const result = await f.run()
+    expect(result.exitCode, result.stderr).not.toBe(0)
+    expect(await readdir(f.home)).not.toContain(".ycoding")
+    expect(await readdir(path.dirname(f.desktop)).catch(() => [])).toEqual([])
+    expect(await readFile(path.join(f.home, ".zshrc"), "utf8")).toBe("# existing profile\n")
+  })
+
+  test.each(["symlink", "linked parent", "foreign app", "foreign host"])("leaves %s and the other installation untouched", async (fault) => {
+    const f = await desktopFixture()
+    const parent = path.dirname(f.desktop)
+    const target = path.join(f.home, "keep")
+    await mkdir(target)
+    await writeFile(path.join(target, "original"), "keep")
+    if (fault === "linked parent") await symlink(target, parent)
+    if (fault === "symlink") {
+      await mkdir(parent)
+      await symlink(target, f.desktop)
+    }
+    if (fault === "foreign app") await Bun.write(path.join(f.desktop, "Contents/_CodeSignature/CodeResources"), "foreign")
+    if (fault === "foreign host") await Bun.write(path.join(f.install, interactionChromeHostExecutable), "foreign")
+    const result = fault === "foreign host" ? await f.invoke(["--cli-only"], f.pins) : await f.run()
+    expect(result.exitCode, result.stderr).not.toBe(0)
+    expect(await readdir(target)).toEqual(["original"])
+    if (fault === "symlink") expect((await lstat(f.desktop)).isSymbolicLink()).toBe(true)
+    if (fault === "foreign app") expect(await readFile(path.join(f.desktop, "Contents/_CodeSignature/CodeResources"), "utf8")).toBe("foreign")
+    if (fault === "foreign host") expect(await readFile(path.join(f.install, interactionChromeHostExecutable), "utf8")).toBe("foreign")
+    expect(await Bun.file(path.join(f.install, "ycoding")).exists()).toBe(false)
+  })
+
+  test.each(["receipt", "desktop"])("restores both old releases after a failed %s swap", async (failed) => {
+    const f = await desktopFixture()
+    expect((await f.run()).exitCode).toBe(0)
+    const update = await desktopFixture("0.1.3")
+    await failFirstMove(update, failed === "receipt" ? ".ycoding-native-release" : "../../Applications/YCoding Desktop.app")
+    const result = await runInstaller({ ...update, home: f.home }, {}, [], path.join(update.fixture, "install.sh"))
+    expect(result.exitCode, result.stderr).not.toBe(0)
+    expect(await readFile(path.join(f.desktop, "Contents/Resources/backend/ycoding-runtime"), "utf8")).toBe(runtimeScript("0.1.2"))
+    expect(await readFile(path.join(f.install, "ycoding-runtime"), "utf8")).toBe(runtimeScript("0.1.2"))
+    expect(await readFile(path.join(f.install, ".ycoding-native-release"), "utf8")).toContain("0.1.2 ")
+    expect(await readdir(path.dirname(f.desktop))).toEqual(["YCoding Desktop.app"])
+    expect((await readdir(f.install)).filter((name) => name.startsWith("."))).toEqual([".ycoding-native-release"])
+  })
+
+  test("pinned embedded CLI rejects incorrect or malformed pins even when the checksum manifest is valid", async () => {
+    const f = await desktopFixture()
+    for (const key of Object.keys(f.pins)) {
+      for (const value of ["", "0".repeat(64), `${f.pins.YCODING_EXPECTED_CLI_SHA256}\nextra`]) {
+        const result = await f.invoke(["--cli-only"], { [key]: value })
+        expect(result.exitCode).not.toBe(0)
+        expect(result.stderr).toContain(key)
+        expect(await readdir(f.home)).toEqual([".zshrc"])
+      }
+    }
+  })
+
+  test("pinned CLI refuses newer verified receipts and cannot force an unverified replacement", async () => {
+    const f = await desktopFixture()
+    await mkdir(f.install, { recursive: true })
+    await writeExecutable(path.join(f.install, "ycoding"), nativeExecutable)
+    const rejected = await f.invoke(["--cli-only", "--replace-bun"], { ...f.pins, YCODING_REPLACE_BUN: "1" })
+    expect(rejected.exitCode).not.toBe(0)
+    const runtime = runtimeScript("0.1.10")
+    await writeExecutable(path.join(f.install, "ycoding-runtime"), runtime)
+    await writeFile(path.join(f.install, ".ycoding-native-release"), `0.1.10 ${digest(nativeExecutable)} ${digest(runtime)}\n`)
+    const result = await f.invoke(["--cli-only"], f.pins)
+    expect(result.exitCode).not.toBe(0)
+    expect(result.stderr).toContain("0.1.10")
+    expect(await readFile(path.join(f.install, "ycoding-runtime"), "utf8")).toBe(runtime)
+    expect(await releaseRequests(f)).toEqual([])
+  })
+
+  test("a pinned update never deletes unrelated extension files or a newer legacy CLI", async () => {
+    const f = await desktopFixture()
+    const first = await f.invoke(["--cli-only"], f.pins)
+    expect(first.exitCode, first.stderr).toBe(0)
+    const extra = path.join(f.install, "ycoding-chrome-extension/unrelated")
+    await writeFile(extra, "keep")
+    const rejected = await f.invoke(["--cli-only"], f.pins)
+    expect(rejected.exitCode).not.toBe(0)
+    expect(await readFile(extra, "utf8")).toBe("keep")
+    await rm(extra)
+    const legacy = path.join(f.home, ".local/bin")
+    const runtime = runtimeScript("0.1.3")
+    await mkdir(legacy, { recursive: true })
+    await writeExecutable(path.join(legacy, "ycoding"), nativeExecutable)
+    await writeExecutable(path.join(legacy, "ycoding-runtime"), runtime)
+    await writeFile(path.join(legacy, ".ycoding-native-release"), `0.1.3 ${digest(nativeExecutable)} ${digest(runtime)}\n`)
+    const result = await f.invoke(["--cli-only"], f.pins)
+    expect(result.exitCode).not.toBe(0)
+    expect(result.stderr).toContain("0.1.3")
+    expect(await readFile(path.join(legacy, "ycoding-runtime"), "utf8")).toBe(runtime)
+  })
+
+  test("pinned CLI commits despite browser registration failure and never edits the profile", async () => {
+    const f = await desktopFixture()
+    await Bun.write(path.join(f.home, "Library/Application Support/Google Chrome/NativeMessagingHosts"), "blocked")
+    const result = await f.invoke(["--cli-only"], f.pins)
+    expect(result.exitCode, result.stderr).toBe(0)
+    expect(result.stderr).toContain("Warning")
+    expect(await readFile(path.join(f.install, "ycoding-runtime"), "utf8")).toBe(runtimeScript(f.version))
+    expect(await readFile(path.join(f.home, ".zshrc"), "utf8")).toBe("# existing profile\n")
+    expect(await readdir(f.home)).not.toContain("Applications")
+    await failFirstMove(f, ".ycoding-native-release")
+    const retry = await f.invoke(["--cli-only"], f.pins)
+    expect(retry.exitCode).not.toBe(0)
+    expect(retry.stderr).toContain("Failed to install the native release receipt")
+    expect(await readFile(path.join(f.install, "ycoding-runtime"), "utf8")).toBe(runtimeScript(f.version))
+  })
+
+  test.each(["before", "after"])("pinned CLI handles TERM %s commit without misreporting the result", async (phase) => {
+    const f = await desktopFixture()
+    const first = await f.invoke(["--cli-only"], f.pins)
+    expect(first.exitCode, first.stderr).toBe(0)
+    const update = await desktopFixture("0.1.3")
+    await mkdir(path.join(f.home, "Library/Application Support/Google Chrome"), { recursive: true })
+    await writeExecutable(path.join(update.path.split(":")[0]!, "mv"), `#!/bin/sh
+set -eu
+/bin/mv "$@"
+case "$3" in
+  ${phase === "before" ? "*/.ycoding-runtime-backup.*" : "*/com.ycoding.extension.json"}) kill -TERM "$PPID" ;;
+esac
+`)
+    const result = await runInstaller({ ...update, home: f.home }, update.pins, ["--cli-only"], path.join(update.fixture, "install.sh"))
+    expect(result.exitCode, result.stderr).toBe(phase === "before" ? 1 : 0)
+    const version = phase === "before" ? f.version : update.version
+    expect(await readFile(path.join(f.install, "ycoding-runtime"), "utf8")).toBe(runtimeScript(version))
+    expect(await readFile(path.join(f.install, ".ycoding-native-release"), "utf8")).toContain(`${version} `)
+    expect((await readdir(f.install)).filter((name) => name.startsWith("."))).toEqual([".ycoding-native-release"])
+  })
+})
+
 describe("native release installer", () => {
   test("selects and verifies 0.1.0 as the first native release", async () => {
     const f = await splitInstallFixture("valid", "0.1.0")
@@ -1054,6 +1217,8 @@ case "$url" in
     cp "$FIXTURE/checksums" "$output" ;;
   https://github.com/Althenia/ycoding/releases/download/v${version}/${asset})
     cp "$FIXTURE/${asset}" "$output" ;;
+  https://github.com/Althenia/ycoding/releases/download/v${version}/YCoding-Desktop-v${version}-darwin-arm64.zip)
+    cp "$FIXTURE/YCoding-Desktop-v${version}-darwin-arm64.zip" "$output" ;;
   *)
     printf 'unexpected URL: %s\\n' "$url" >&2
     exit 42 ;;
@@ -1069,7 +1234,8 @@ async function runInstaller(
   args: string[] = [],
   script = installer,
 ) {
-  const child = Bun.spawn(["/bin/sh", script, ...args], {
+  const command = args.includes("--cli-only") ? ["/bin/sh", "-c", await readFile(script, "utf8"), "install.sh"] : ["/bin/sh", script]
+  const child = Bun.spawn([...command, ...args], {
     env: {
       HOME: fixture.home,
       SHELL: "/bin/zsh",
@@ -1137,16 +1303,70 @@ case "$1 $2" in '--verify --strict'|'--verify --deep') ;; *) exit 21 ;; esac
 if [ "$2" = --deep ]; then shift; fi
 [ "$2" = --strict ] && [ "$3" = -R ]
 case "\${5##*/}" in
-  ycoding-native) id=app.ycoding.cli ;;
+  ycoding-native|ycoding) id=app.ycoding.cli ;;
   ycoding-runtime) id=app.ycoding.runtime; [ "$(tail -n 1 "$5")" = '# synthetic runtime signature' ] ;;
-  ycoding-chrome-host) id=app.ycoding.chrome-host ;;
+  ycoding-chrome-host) id=app.ycoding.chrome-host; [ "$(cat "$5")" = "$(cat "$FIXTURE/ycoding-chrome-host")" ] ;;
   'YCoding Interaction.app') id=app.ycoding.interaction ;;
+  'YCoding Desktop.app') id=app.ycoding.desktop; [ "$(cat "$5/Contents/_CodeSignature/CodeResources")" = 'desktop seal' ] ;;
   *) exit 22 ;;
 esac
 [ "$4" = "=identifier \\\"$id\\\" and certificate leaf = H\\\"${pinnedSigner}\\\"" ]
 printf '%s\\n' "$id" >> "$FIXTURE/signatures"
 `)
   return { ...f, run: () => runInstaller(f, { YCODING_VERSION: version }, [], script) }
+}
+
+async function desktopFixture(version = "0.1.2", fault = "") {
+  const f = await splitInstallFixture("valid", version)
+  const script = path.join(f.fixture, "install.sh")
+  if (process.platform !== "darwin") {
+    await writeFile(script, (await readFile(script, "utf8")).replaceAll("/usr/bin/plutil", "fixture-plutil"))
+    await writeExecutable(path.join(f.path.split(":")[0]!, "fixture-plutil"), `#!/usr/bin/python3
+import json, plistlib, sys
+assert sys.argv[1] == '-extract' and sys.argv[3:6] == ['raw', '-o', '-'] and len(sys.argv) == 7
+with open(sys.argv[6], 'rb') as file:
+    value = plistlib.load(file) if file.name.endswith('.plist') else json.load(file)
+for key in sys.argv[2].split('.'):
+    value = value[key]
+print(value)
+`)
+  }
+  const name = "YCoding Desktop.app"
+  const contents = path.join(f.fixture, name, "Contents")
+  const core = version.split(/[+-]/)[0]!
+  const plist = `<plist version="1.0"><dict>
+<key>CFBundleIdentifier</key><string>app.ycoding.desktop</string>
+<key>CFBundleExecutable</key><string>ycoding-desktop</string>
+<key>CFBundleIconFile</key><string>AppIcon.icns</string>
+<key>CFBundleShortVersionString</key><string>${core}</string>
+<key>CFBundleVersion</key><string>${core}</string>
+<key>YCodingReleaseVersion</key><string>${fault === "wrong version" ? "0.1.1" : version}</string>
+</dict></plist>`
+  await Bun.write(path.join(contents, "Info.plist"), plist)
+  const launcher = path.join(contents, "MacOS/ycoding-desktop")
+  await Bun.write(launcher, "desktop launcher")
+  if (fault !== "bad mode") await chmod(launcher, 0o755)
+  const runtime = runtimeScript(version) + (fault === "other runtime" ? "# synthetic runtime signature\n" : "")
+  const backend = path.join(contents, "Resources/backend/ycoding-runtime")
+  await Bun.write(backend, runtime)
+  await chmod(backend, 0o755)
+  const hash = fault === "wrong manifest" ? "0".repeat(64) : digest(runtime)
+  await Bun.write(path.join(contents, "Resources/backend-manifest.json"), JSON.stringify({ version, files: { "backend/ycoding-runtime": hash } }))
+  const icon = path.join(contents, "Resources/AppIcon.icns")
+  if (fault === "link") await symlink("../Info.plist", icon)
+  if (fault !== "link" && fault !== "missing") await Bun.write(icon, "icon")
+  if (fault === "extra") await Bun.write(path.join(contents, "Resources/extra"), "unexpected")
+  await Bun.write(path.join(contents, "_CodeSignature/CodeResources"), fault === "wrong signature" ? "unsigned" : "desktop seal")
+  const zip = `YCoding-Desktop-v${version}-darwin-arm64.zip`
+  expect(Bun.spawnSync(["zip", "-qry", zip, name], { cwd: f.fixture }).exitCode).toBe(0)
+  const checksum = async (file: string) => new Bun.CryptoHasher("sha256").update(await Bun.file(path.join(f.fixture, file)).bytes()).digest("hex")
+  const cliDigest = await checksum(f.asset)
+  const zipDigest = await checksum(zip)
+  const line = `${fault === "bad checksum" ? "0".repeat(64) : zipDigest}  ${zip}\n`
+  await writeFile(path.join(f.fixture, "checksums"), `${cliDigest}  ${f.asset}\n${line.repeat(fault === "missing checksum" ? 0 : fault === "duplicate checksum" ? 2 : 1)}`)
+  const pins = { YCODING_EXPECTED_CLI_SHA256: cliDigest, YCODING_EXPECTED_RUNTIME_SHA256: digest(runtimeScript(version)) }
+  const invoke = (args: string[], env: Record<string, string> = {}) => runInstaller(f, env, args, script)
+  return { ...f, pins, invoke, zip, install: path.join(f.home, ".ycoding/bin"), desktop: path.join(f.home, "Applications", name) }
 }
 
 async function nativeInstallFixture(entries = ["ycoding-native"], version = "0.13.1") {
@@ -1174,7 +1394,7 @@ async function failFirstMove(fixture: Awaited<ReturnType<typeof setup>>, name: s
   await writeExecutable(path.join(fixture.path.split(":")[0]!, "mv"), `#!/bin/sh
 destination=
 for argument do destination=$argument; done
-if [ "$destination" = "$HOME/.ycoding/bin/${name}" ] && [ ! -e "$FIXTURE/mv-failed" ]; then
+if [ "$destination" = "$HOME/${path.normalize(`.ycoding/bin/${name}`)}" ] && [ ! -e "$FIXTURE/mv-failed" ]; then
   touch "$FIXTURE/mv-failed"; exit 70
 fi
 exec /bin/mv "$@"

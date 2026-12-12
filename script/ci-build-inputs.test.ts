@@ -106,7 +106,7 @@ test.each([
   ["a Protocol definition", "protocol/ycoding/v5/service.proto", all],
   ["a native client crate source", "apps/client/src/lib.rs", nativeClients],
   ["a native TUI source", "apps/tui/src/main.rs", nativeTui],
-  ["the installer compiled into the TUI", "script/install.sh", selection(true, true, true, false, true)],
+  ["the installer compiled into the TUI and Desktop", "script/install.sh", selection(true, true, true, true, true)],
   ["a native TUI regression fixture", "apps/tui/tests/fixtures/usage-overview-110x40.panel", nativeTui],
   ["the bundled model snapshot", "apps/runtime/assets/models-dev.snapshot.json", nativeOnly],
   ["the Rust setup action", ".github/actions/setup-rust/action.yml", nativeClients],
@@ -160,7 +160,7 @@ test("keeps branch pushes out of CI while retaining pull requests and manual run
     expect(events).toHaveProperty("workflow_dispatch")
   }
   expect(workflowEvents("release").push).toEqual({
-    tags: ["v*", "desktop-v*", "web-v*"],
+    tags: ["v*", "web-v*"],
   })
   expect(workflowEvents("release")).toHaveProperty("workflow_dispatch")
   const selector = workflowJobs("test")["build-inputs"]?.steps.find((step) => step.id === "select")
@@ -253,16 +253,16 @@ test("keeps the normal source and native checks successful on a skip and exposes
 test("standalone Web tags verify an artifact and only opted-in full releases can deploy", () => {
   const release = readFileSync(path.join(root, ".github/workflows/release.yml"), "utf8")
   const jobs = workflowJobs("release")
-  const releaseTag = "startsWith(github.ref, 'refs/tags/v') || startsWith(github.ref, 'refs/tags/desktop-v') || startsWith(github.ref, 'refs/tags/web-v')"
+  const releaseTag = "startsWith(github.ref, 'refs/tags/v') || startsWith(github.ref, 'refs/tags/web-v')"
   const target = (name: string) => `needs.release-target.outputs.target == '${name}'`
   const tagPush = "github.event_name == 'push' && !github.event.deleted"
   expect(jobs["release-target"]?.if).toBe(`\${{ github.event_name == 'workflow_dispatch' || (${tagPush} && (${releaseTag})) }}`)
-  const packaging = `${target("full")} || ${target("desktop")}`
+  const packaging = target("full")
   expect(jobs["verify-source"]?.if).toBeUndefined()
   expect(jobs["build-desktop-runtime"]?.if).toBe(`\${{ ${packaging} }}`)
   expect(jobs["finalize-release"]?.if).toBe(`\${{ ${packaging} }}`)
   expect(jobs["release-tui"]?.if).toBe(`\${{ ${tagPush} && startsWith(github.ref, 'refs/tags/v') && ${target("full")} }}`)
-  expect(jobs["release-desktop"]?.if).toBe(`\${{ ${tagPush} && startsWith(github.ref, 'refs/tags/desktop-v') && ${target("desktop")} }}`)
+  expect(jobs["release-desktop"]).toBeUndefined()
   expect(jobs["deploy-web"]?.if).toBe(`\${{ !cancelled() && ${tagPush} && needs.release-target.result == 'success' && needs.verify-source.result == 'success' && startsWith(github.ref, 'refs/tags/v') && ${target("full")} && needs.release-tui.result == 'success' && needs.release-tui.outputs.web-deploy == 'true' }}`)
   const publish = jobs["release-tui"]!
   expect(publish.outputs).toHaveProperty("web-deploy", "${{ steps.web-deploy.outputs.enabled }}")
@@ -275,7 +275,7 @@ test("standalone Web tags verify an artifact and only opted-in full releases can
   expect(publish.steps[optIn]?.if).toBeUndefined()
   for (const job of ["verify-source", "build-desktop-runtime"]) expect(jobs[job]?.needs).toBe("release-target")
   expect(jobs["finalize-release"]?.needs).toEqual(["release-target", "verify-source", "build-desktop-runtime"])
-  for (const job of ["release-tui", "release-desktop"]) expect(jobs[job]?.needs).toEqual(["release-target", "finalize-release"])
+  expect(jobs["release-tui"]?.needs).toEqual(["release-target", "finalize-release"])
   expect(jobs["deploy-web"]?.needs).toEqual(["release-target", "verify-source", "release-tui"])
   const verify = jobs["verify-source"]!.steps
   const provenance = verify.findIndex((step) => step.run === "bash script/release-version.sh --verify-tag")
@@ -287,13 +287,12 @@ test("standalone Web tags verify an artifact and only opted-in full releases can
   expect(verify[buildWeb]?.if).toBe("matrix.suite == 'web'")
   expect(verify[uploadWeb]).toMatchObject({ if: "matrix.suite == 'web'", with: { name: "verified-web" } })
   const desktop = jobs["build-desktop-runtime"]?.steps.find((step) => step.name === "Build desktop app")
-  expect(desktop?.if).toBe("needs.release-target.outputs.target == 'desktop'")
+  expect(desktop?.if).toBeUndefined()
   expect(desktop?.run).toContain("/bin/sh script/build-desktop-release.sh")
   const directory = mkdtempSync(path.join(tmpdir(), "ycoding-release-suites-"))
   try {
     for (const [prefix, name, suites] of [
       ["v", "full", ["types", "web", "cli", "tui-project", "tui-runtime"]],
-      ["desktop-v", "desktop", ["types", "cli", "tui-project", "tui-runtime"]],
       ["web-v", "web", ["types", "web"]],
     ] as const) {
       const output = path.join(directory, name)

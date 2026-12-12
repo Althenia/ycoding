@@ -66,38 +66,49 @@ test("0.1.0 packages the signed native layout without a separate Desktop archive
   }
 })
 
-test("0.14 archives preserve the standalone TUI and checksum only a matching native app and sidecar", async () => {
+async function prepareNativeCli(root: string, release: string) {
+  const source = await fixture(root, "darwin-arm64", version)
+  await Bun.write(path.join(source, "ycoding-runtime"), runtimeBytes)
+  await fs.chmod(path.join(source, "ycoding-runtime"), 0o755)
+  if (release !== splitVersion) {
+    await Bun.write(path.join(source, "ycoding-chrome-host"), "synthetic Chrome host\n")
+    await fs.chmod(path.join(source, "ycoding-chrome-host"), 0o755)
+  }
+  const cli = execute(root, ["create", "darwin-arm64", release, source, "prepared"])
+  expect(cli.exitCode, cli.stderr.toString()).toBe(0)
+}
+
+test.each([splitVersion, "0.1.2"])("v%s checksums both native archives only with identical runtime bytes", async (releaseVersion) => {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), "ycoding-split-archive-"))
   try {
-    const source = await fixture(root, "darwin-arm64", version)
-    await Bun.write(path.join(source, "ycoding-runtime"), runtimeBytes)
-    await fs.chmod(path.join(source, "ycoding-runtime"), 0o755)
-    const cli = execute(root, ["create", "darwin-arm64", splitVersion, source, "prepared"])
-    expect(cli.exitCode, cli.stderr.toString()).toBe(0)
+    await prepareNativeCli(root, releaseVersion)
+    const missing = execute(root, ["finalize", releaseVersion, "prepared", "release"])
+    expect(missing.exitCode).not.toBe(0)
+    expect(missing.stderr.toString()).toContain("Expected exactly 2 release archives")
     const dir = path.join(root, "prepared")
-    const cliArchive = path.join(dir, `ycoding-${splitVersion}-darwin-arm64.tar.gz`)
+    const cliArchive = path.join(dir, `ycoding-${releaseVersion}-darwin-arm64.tar.gz`)
     for (const [name, expected] of [["ycoding-native", "synthetic executable\n"], ["ycoding-runtime", runtimeBytes]] as const) {
       const entry = Bun.spawnSync(["tar", "-xOzf", cliArchive, name])
       expect(entry.exitCode).toBe(0)
       expect(entry.stdout.toString()).toBe(expected)
     }
-    const app = await nativeDesktopFixture(root, splitVersion, "a different signed runtime\n")
-    const zip = path.join(dir, `YCoding-Desktop-v${splitVersion}-darwin-arm64.zip`)
+    const app = await nativeDesktopFixture(root, releaseVersion, "a different signed runtime\n")
+    const zip = path.join(dir, `YCoding-Desktop-v${releaseVersion}-darwin-arm64.zip`)
     if (process.platform === "darwin") {
-      const archived = execute(root, ["create-desktop", splitVersion, app, dir])
+      const archived = execute(root, ["create-desktop", releaseVersion, app, dir])
       expect(archived.exitCode, archived.stderr.toString()).toBe(0)
     } else zipDesktop(app, zip)
-    const mismatching = execute(root, ["finalize", splitVersion, dir, "release"])
+    const mismatching = execute(root, ["finalize", releaseVersion, dir, "release"])
     expect(mismatching.exitCode).not.toBe(0)
     expect(mismatching.stderr.toString()).toContain("CLI and Desktop runtime digests do not match")
     expect(await fs.readdir(path.join(root, "release"))).toEqual([])
     await fs.unlink(zip)
-    await nativeDesktopFixture(root, splitVersion)
+    await nativeDesktopFixture(root, releaseVersion)
     zipDesktop(app, zip)
-    const final = execute(root, ["finalize", splitVersion, dir, "release"])
+    const final = execute(root, ["finalize", releaseVersion, dir, "release"])
     expect(final.exitCode, final.stderr.toString()).toBe(0)
     const release = path.join(root, "release")
-    const checksums = `ycoding-${splitVersion}-checksums.txt`
+    const checksums = `ycoding-${releaseVersion}-checksums.txt`
     const assets = ["LICENSE", "NOTICE", path.basename(zip), path.basename(cliArchive)]
     expect((await fs.readdir(release)).sort()).toEqual([...assets, checksums].sort())
     const records = (await Bun.file(path.join(release, checksums)).text()).trim().split("\n")
@@ -137,7 +148,7 @@ test.each([
   }
 })
 
-test.each(["valid", "wrong version", "wrong identifier", "wrong executable", "manifest digest", "manifest extra field", "manifest duplicate path", "manifest escape", "symlink runtime", "nonexecutable runtime", "missing seal", "extra asset"])("0.14 Desktop-only finalization validates %s app layout and metadata", async (kind) => {
+test.each(["valid", "wrong version", "wrong identifier", "wrong executable", "manifest digest", "manifest extra field", "manifest duplicate path", "manifest escape", "symlink runtime", "nonexecutable runtime", "missing seal", "extra asset"])("0.14 combined finalization validates %s app layout and metadata", async (kind) => {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), "ycoding-native-desktop-archive-"))
   try {
     const source = await nativeDesktopFixture(root, kind === "wrong version" ? "0.14.0" : splitVersion)
@@ -162,13 +173,13 @@ test.each(["valid", "wrong version", "wrong identifier", "wrong executable", "ma
     if (kind === "missing seal") await fs.unlink(path.join(source, "Contents/_CodeSignature/CodeResources"))
     if (kind === "extra asset") await Bun.write(path.join(resources, "legacy.js"), "unexpected\n")
     const dir = path.join(root, "prepared")
-    await fs.mkdir(dir)
+    await prepareNativeCli(root, splitVersion)
     zipDesktop(source, path.join(dir, `YCoding-Desktop-v${splitVersion}-darwin-arm64.zip`))
-    const final = execute(root, ["finalize-desktop", splitVersion, dir, "release"])
-    const manifestPath = path.join(root, "release", `ycoding-desktop-${splitVersion}-checksums.txt`)
+    const final = execute(root, ["finalize", splitVersion, dir, "release"])
+    const manifestPath = path.join(root, "release", `ycoding-${splitVersion}-checksums.txt`)
     if (kind === "valid") {
       expect(final.exitCode, final.stderr.toString()).toBe(0)
-      expect((await Bun.file(manifestPath).text()).trim().split("\n")).toHaveLength(3)
+      expect((await Bun.file(manifestPath).text()).trim().split("\n")).toHaveLength(4)
     } else {
       expect(final.exitCode).not.toBe(0)
       expect(final.stderr.toString()).toMatch(/Invalid desktop release (?:archive|payload)/)
@@ -636,64 +647,29 @@ for (const invalid of ["wrong version", "extra file", "corrupt archive", "nonexe
     }
   })
 
-async function desktopRelease(root: string, release = version) {
-  const input = path.join(root, "downloaded")
-  await fs.mkdir(input)
-  await desktopFixture(root)
-  expect(Bun.spawnSync(["zip", "-qr", path.join(input, `YCoding-Desktop-v${release}-darwin-arm64.zip`), desktop], { cwd: path.join(root, "desktop") }).exitCode).toBe(0)
-  return input
-}
-
-test("Desktop finalize checksums only the Desktop archive and the license texts", async () => {
+test("Desktop-only finalization is not a release mode", async () => {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), "ycoding-desktop-finalize-"))
   try {
-    const input = await desktopRelease(root)
-    const result = execute(root, ["finalize-desktop", version, input, "release"])
-    expect(result.exitCode, result.stderr.toString()).toBe(0)
-    expect(result.stdout.toString()).toBe("Validated the Desktop release archive and all 3 asset checksums\n")
-    expect((await fs.readdir(path.join(root, "release"))).sort()).toEqual(["LICENSE", "NOTICE", desktopArchive, `ycoding-desktop-${version}-checksums.txt`].sort())
-    const lines = (await Bun.file(path.join(root, "release", `ycoding-desktop-${version}-checksums.txt`)).text()).trim().split("\n")
-    expect(lines.map((line) => line.slice(66))).toEqual([desktopArchive, "LICENSE", "NOTICE"])
-    for (const line of lines) {
-      expect(line).toMatch(/^[a-f0-9]{64}  /)
-      expect(new Bun.CryptoHasher("sha256").update(await Bun.file(path.join(root, "release", line.slice(66))).arrayBuffer()).digest("hex")).toBe(line.slice(0, 64))
+    const source = await nativeDesktopFixture(root, "0.1.2")
+    await fs.mkdir(path.join(root, "prepared"))
+    zipDesktop(source, path.join(root, "prepared/YCoding-Desktop-v0.1.2-darwin-arm64.zip"))
+    for (const mode of ["finalize-desktop", "finalize"]) {
+      const result = execute(root, [mode, "0.1.2", "prepared", "release"])
+      expect(result.exitCode).not.toBe(0)
+      expect(result.stderr.toString()).toContain(mode === "finalize" ? "Expected exactly 2 release archives" : "Use executable")
     }
-    expect(await Bun.file(path.join(root, "release", "NOTICE")).text()).toBe(await Bun.file(path.join(import.meta.dir, "../NOTICE")).text())
+    expect(await fs.readdir(root)).not.toContain("release")
   } finally {
     await fs.rm(root, { recursive: true, force: true })
   }
 })
 
-for (const invalid of ["CLI archive present", "extra archive present", "missing Desktop archive", "wrong version", "extra desktop entry", "nonexecutable desktop launcher", "nonempty output"])
-  test(`Desktop finalize rejects ${invalid} without a checksum manifest`, async () => {
-    const root = await fs.mkdtemp(path.join(os.tmpdir(), "ycoding-desktop-finalize-invalid-"))
-    try {
-      const input = await desktopRelease(root)
-      const archive = path.join(input, desktopArchive)
-      if (invalid === "CLI archive present") await Bun.write(path.join(input, `ycoding-${version}-darwin-arm64.tar.gz`), "unexpected archive")
-      if (invalid === "extra archive present") await Bun.write(path.join(input, "unexpected.zip"), "unexpected archive")
-      if (invalid === "missing Desktop archive") await fs.unlink(archive)
-      if (invalid === "wrong version") await fs.rename(archive, path.join(input, "YCoding-Desktop-v9.9.8-darwin-arm64.zip"))
-      if (invalid === "extra desktop entry" || invalid === "nonexecutable desktop launcher") {
-        const source = path.join(root, "desktop", desktop)
-        if (invalid === "extra desktop entry") await Bun.write(path.join(source, "Contents/Resources/update.json"), "{}")
-        else await fs.chmod(path.join(source, "Contents/MacOS/launcher"), 0o644)
-        await fs.unlink(archive)
-        expect(Bun.spawnSync(["zip", "-qr", archive, desktop], { cwd: path.join(root, "desktop") }).exitCode).toBe(0)
-      }
-      if (invalid === "nonempty output") await Bun.write(path.join(root, "release/private.json"), "{}")
-      const result = execute(root, ["finalize-desktop", version, input, "release"])
-      expect(result.exitCode).not.toBe(0)
-      expect(result.stderr.toString()).toMatch(/Desktop release archive|desktop release archive|Release output/)
-      expect(await Bun.file(path.join(root, "release", `ycoding-desktop-${version}-checksums.txt`)).exists()).toBe(false)
-    } finally {
-      await fs.rm(root, { recursive: true, force: true })
-    }
-  })
-
-test("releases from 0.15.0 publish only the CLI archive while earlier releases keep the Desktop zip", async () => {
+test("release inventories distinguish combined builds from historical CLI-only releases", async () => {
   const { releaseArchives } = await import("./release-archive")
-  expect(releaseArchives("0.15.0")).toHaveLength(1)
-  expect(releaseArchives("0.15.0").some((name) => name.includes("Desktop"))).toBe(false)
-  expect(releaseArchives("0.14.1").filter((name) => name.includes("Desktop"))).toEqual(["YCoding-Desktop-v0.14.1-darwin-arm64.zip"])
+  for (const release of ["0.1.0", "0.1.1", "0.15.0", "0.15.1"]) expect(releaseArchives(release)).toEqual([
+    `ycoding-${release}-darwin-arm64.tar.gz`,
+  ])
+  for (const release of ["0.1.2-rc.1", "0.1.2", "0.1.10", "0.2.0", "0.14.1", "0.16.0", "1.0.0"]) expect(releaseArchives(release)).toEqual([
+    `ycoding-${release}-darwin-arm64.tar.gz`, `YCoding-Desktop-v${release}-darwin-arm64.zip`,
+  ])
 })

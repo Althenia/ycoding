@@ -488,6 +488,22 @@ function snapshot(server: ReturnType<typeof github>) {
 const oldRust = fullRelease("published", "0.13.0")
 const appleSilicon = fullRelease("candidate", "0.13.0", true)
 
+test("successive combined replacements retain both archives and swap the shared manifest last", async () => {
+  const version = "0.1.2"
+  const server = github({ tag: `v${version}`, assets: fullRelease("existing", version, true), latestTag: "v0.1.1" })
+  for (const runID of ["77-1", "78-1"]) {
+    const before = snapshot(server)
+    const successor = fullRelease(runID, version, true)
+    const { result, manifest } = await run(server, successor, runID)
+    expect(result.status, manifest.error).toBe("published")
+    expect(manifest.renames.at(-1)?.to).toBe(`ycoding-${version}-checksums.txt`)
+    expect(snapshot(server).slice(0, before.length)).toEqual(before.map((asset) =>
+      asset.name.startsWith("prior-") ? asset : { ...asset, name: `prior-${runID}-${asset.name}` }))
+    expect(snapshot(server).slice(before.length).map((asset) => asset.name)).toEqual(successor.map((asset) => asset.name))
+  }
+  expect(server.mutations().some((call) => call.method === "DELETE")).toBe(false)
+})
+
 test("draft lookup publishes a complete Apple Silicon release and preserves existing assets", async () => {
   const existing = fullRelease("existing", "0.14.0", true)
   const successor = fullRelease("new", "0.14.0", true)

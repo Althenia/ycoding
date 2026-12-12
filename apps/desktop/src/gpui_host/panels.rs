@@ -2783,7 +2783,7 @@ fn desktop_update_panel(
         );
     if let Some(release) = &updates.latest {
         let status = if release.available {
-            format!("Update available · v{}", release.version)
+            format!("Desktop, terminal and runtime · v{}", release.version)
         } else {
             format!(
                 "No newer Desktop release reported · v{} is latest",
@@ -2846,7 +2846,7 @@ fn desktop_update_panel(
                     .role(Role::Status)
                     .text_size(px(13.))
                     .text_color(rgb(palette.secondary_ink))
-                    .child("Validating and installing the signed update…"),
+                    .child("Verifying and installing Desktop, terminal and runtime…"),
             );
         } else if let Some(reason) = updates.install_blocker(phase) {
             panel = panel.child(hint(reason, palette));

@@ -38,7 +38,7 @@ The installer ships Apple Silicon builds. It needs `curl`, `tar`, and `shasum` o
 curl -fsSL https://ycoding.althenia.app/install.sh | sh
 ```
 
-It downloads a release, verifies its SHA-256 checksum, and installs `ycoding` and its sibling `ycoding-runtime` in `~/.ycoding/bin`. Follow the PATH instructions it prints, then open a new terminal in your project:
+The installer verifies both archives from one release. It puts `YCoding Desktop.app` in `~/Applications` and `ycoding` and `ycoding-runtime` in `~/.ycoding/bin`. To skip Desktop, use `curl -fsSL https://ycoding.althenia.app/install.sh | sh -s -- --cli-only`. Follow the PATH instructions it prints, then open a new terminal in your project:
 
 ```sh
 ycoding
@@ -56,7 +56,7 @@ Type `/connect` in the composer to add a provider profile, then describe your ta
 
 `ycoding --help` lists every option. See [installation](https://ycoding.althenia.app/docs/installation) for version selection and signature checks.
 
-On macOS you can also use the Desktop app from [GitHub Releases](https://github.com/Althenia/ycoding/releases). It starts its own private runtime or attaches to the shared one. To use a browser or phone, sign in to the [remote workspace](https://ycoding.althenia.app/remote/) and turn on **Remote connection** in the terminal's command palette on an enrolled machine.
+Desktop starts its own private runtime or attaches to the shared one. Use **Settings → Updates** in Desktop to update Desktop, the terminal and the runtime together. Both archives are also available from [GitHub Releases](https://github.com/Althenia/ycoding/releases). To use a browser or phone, sign in to the [remote workspace](https://ycoding.althenia.app/remote/) and turn on **Remote connection** in the terminal's command palette on an enrolled machine.
 
 > [!WARNING]
 > While a machine's remote connection is on, the signed-in owner can reach every existing and future Session on that machine. Connect only machines and accounts you trust.

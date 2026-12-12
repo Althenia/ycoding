@@ -131,7 +131,7 @@ export const gettingStartedPages: readonly DocPage[] = [
         blocks: [
           {
             kind: "paragraph",
-            text: "On a new installation, the installer selects the newest stable Rust release and stops if none is available. It verifies the archive checksum and installs `ycoding` in `~/.ycoding/bin`. The installer and `ycoding update` automatically migrate verified legacy `~/.local/bin` installations when no executable exists at the new location. It adds the new directory to a recognized shell profile only when needed; if your shell is not recognized, add it to PATH yourself.",
+            text: "On a new installation, the installer selects the newest stable Rust release and stops if none is available. It verifies both archives and installs `~/Applications/YCoding Desktop.app`, plus `ycoding` and `ycoding-runtime` in `~/.ycoding/bin`. For the terminal and runtime only, run the downloaded installer with `sh install.sh --cli-only`. The installer and `ycoding update` automatically migrate verified legacy `~/.local/bin` installations when no executable exists at the new location. The installer adds the new directory to a recognized shell profile only when needed; if your shell is not recognized, add it to PATH yourself.",
           },
           { kind: "code", language: "sh", label: "Apple Silicon", code: "curl -fsSL https://ycoding.althenia.app/install.sh | sh" },
           {
@@ -182,7 +182,11 @@ export const gettingStartedPages: readonly DocPage[] = [
           { kind: "code", language: "sh", label: "Replace Bun with a clean Rust install", code: "sh install.sh --replace-bun" },
           {
             kind: "paragraph",
-            text: "On Apple Silicon, use `ycoding update` to update an existing Rust installation. Without `--version` it does not install a release older than the one running. It verifies the archive checksum, contents, and signatures before replacement. If you are switching from a higher version number, download the current installer and run `YCODING_VERSION=0.1.0 sh install.sh` to select this release explicitly.",
+            text: "In Desktop, open **Settings → Updates** and choose **Check for updates**. Disconnect the backend when prompted, then choose **Install update** to install Desktop, the terminal app and the runtime together. Restart Desktop when the installation finishes. A running shared service keeps its current version until restarted.",
+          },
+          {
+            kind: "paragraph",
+            text: "Use `ycoding update` to update only the terminal installation and its runtime. Without `--version` it does not install a release older than the one running. It verifies the archive checksum, contents, and signatures before replacement.",
           },
           { kind: "code", language: "sh", label: "Install the newest release", code: "ycoding update" },
           {

@@ -27,8 +27,10 @@ pub struct Bundle {
 
 pub struct VerifiedRuntime {
     executable: PathBuf,
+    sha256: String,
     version: String,
     channel: String,
+    environment: BTreeMap<String, String>,
 }
 
 impl VerifiedRuntime {
@@ -41,13 +43,19 @@ impl VerifiedRuntime {
     pub(crate) fn fixture_at(executable: PathBuf, version: &str, channel: &str) -> Self {
         Self {
             executable,
+            sha256: String::new(),
             version: version.into(),
             channel: channel.into(),
+            environment: BTreeMap::new(),
         }
     }
 
     pub fn executable(&self) -> &Path {
         &self.executable
+    }
+
+    pub fn sha256(&self) -> &str {
+        &self.sha256
     }
 
     pub fn version(&self) -> &str {
@@ -58,9 +66,23 @@ impl VerifiedRuntime {
         &self.channel
     }
 
+    #[cfg(target_os = "macos")]
+    pub(crate) async fn with_login_environment(mut self) -> Self {
+        let Ok(shell) = crate::runtime::spawn_blocking(login_shell).await else {
+            return self;
+        };
+        let mut command = compio::process::Command::new(shell);
+        if let Some(home) = std::env::home_dir() {
+            command.current_dir(home);
+        }
+        self.environment = shell_environment(command).await;
+        self
+    }
+
     pub(crate) fn command(&self) -> compio::process::Command {
         let mut command = compio::process::Command::new(self.executable());
         command
+            .envs(&self.environment)
             .env("YCODING_CHANNEL", self.channel())
             .env_remove("YCODING_PASSWORD")
             .env_remove("YCODING_SERVER_PASSWORD")
@@ -75,6 +97,7 @@ impl VerifiedRuntime {
     pub(crate) fn std_command(&self) -> std::process::Command {
         let mut command = std::process::Command::new(self.executable());
         command
+            .envs(&self.environment)
             .env("YCODING_CHANNEL", self.channel())
             .env_remove("YCODING_PASSWORD")
             .env_remove("YCODING_SERVER_PASSWORD")
@@ -229,9 +252,12 @@ impl Bundle {
         {
             return Err(ResourceError::Inventory);
         }
-        if !manifest.files.0.contains_key(EXECUTABLE) {
-            return Err(ResourceError::Manifest);
-        }
+        let sha256 = manifest
+            .files
+            .0
+            .get(EXECUTABLE)
+            .ok_or(ResourceError::Manifest)?
+            .clone();
         let mut files = manifest.files.0;
         let mut directories = BTreeSet::new();
         for (name, digest) in &files {
@@ -307,22 +333,96 @@ impl Bundle {
         }
         Ok(VerifiedRuntime {
             executable: resources.join(EXECUTABLE),
+            sha256,
             version: manifest.version,
             channel: self.channel.clone(),
+            environment: BTreeMap::new(),
         })
     }
 }
 
 #[cfg(target_os = "macos")]
+fn login_shell() -> PathBuf {
+    use std::{ffi::CStr, os::unix::fs::PermissionsExt};
+
+    let executable = |path: &PathBuf| {
+        path.is_absolute()
+            && path
+                .metadata()
+                .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+    };
+    if let Some(shell) = std::env::var_os("SHELL")
+        .map(PathBuf::from)
+        .filter(executable)
+    {
+        return shell;
+    }
+    let mut record = std::mem::MaybeUninit::uninit();
+    let mut result = std::ptr::null_mut();
+    let mut buffer = [0; 16384];
+    unsafe {
+        if libc::getpwuid_r(
+            libc::getuid(),
+            record.as_mut_ptr(),
+            buffer.as_mut_ptr(),
+            buffer.len(),
+            &mut result,
+        ) == 0
+            && !result.is_null()
+            && !(*result).pw_shell.is_null()
+            && let Ok(shell) = CStr::from_ptr((*result).pw_shell).to_str()
+            && executable(&PathBuf::from(shell))
+        {
+            return shell.into();
+        }
+    }
+    "/bin/zsh".into()
+}
+
+#[cfg(target_os = "macos")]
+async fn shell_environment(mut command: compio::process::Command) -> BTreeMap<String, String> {
+    let shell = command.get_program().to_owned();
+    command
+        .env("SHELL", shell)
+        .env_remove("YCODING_PASSWORD")
+        .env_remove("YCODING_SERVER_PASSWORD")
+        .args(["-ilc", r"/usr/bin/printf '\0'; exec /usr/bin/env -0"]);
+    let Some(output) = bounded_output(command, 1024 * 1024).await else {
+        return BTreeMap::new();
+    };
+    output
+        .split(|&b| b == 0)
+        .skip(1)
+        .filter_map(|entry| {
+            let (key, value) = std::str::from_utf8(entry).ok()?.split_once('=')?;
+            (!matches!(
+                key,
+                "" | "_"
+                    | "SHLVL"
+                    | "PWD"
+                    | "OLDPWD"
+                    | "YCODING_PASSWORD"
+                    | "YCODING_SERVER_PASSWORD"
+            ))
+            .then(|| (key.to_owned(), value.to_owned()))
+        })
+        .collect()
+}
+
+#[cfg(target_os = "macos")]
 async fn output_matches(mut command: compio::process::Command, expected: &[u8]) -> bool {
+    command.env_clear();
+    bounded_output(command, expected.len()).await.as_deref() == Some(expected)
+}
+
+#[cfg(target_os = "macos")]
+async fn bounded_output(mut command: compio::process::Command, limit: usize) -> Option<Vec<u8>> {
     use compio::{buf::BufResult, io::AsyncReadExt as _};
 
-    let expected = expected.to_vec();
-    let result = crate::runtime::timeout(
+    crate::runtime::timeout(
         Duration::from_secs(5),
         compio::runtime::spawn(async move {
             let mut child = command
-                .env_clear()
                 .stdin(Stdio::null())
                 .unwrap()
                 .stdout(Stdio::piped())
@@ -335,21 +435,21 @@ async fn output_matches(mut command: compio::process::Command, expected: &[u8]) 
                 .stdout
                 .take()
                 .ok_or_else(|| std::io::Error::other("missing probe output"))?;
-            let BufResult(res, output) = stdout
-                .take(expected.len() as u64 + 1)
-                .read_to_end(Vec::with_capacity(expected.len() + 1))
-                .await;
+            let BufResult(res, output) =
+                stdout.take(limit as u64 + 1).read_to_end(Vec::new()).await;
             res?;
-            if output != expected {
-                return Ok::<_, std::io::Error>(false);
+            if output.len() > limit {
+                return Ok::<_, std::io::Error>(None);
             }
             let status = child.wait().await?;
             guard.disarm();
-            Ok(status.success())
+            Ok(status.success().then_some(output))
         }),
     )
-    .await;
-    matches!(result, Ok(Ok(Ok(true))))
+    .await
+    .ok()?
+    .ok()?
+    .ok()?
 }
 
 fn open_file(path: &Path) -> Result<File, ResourceError> {
@@ -523,6 +623,112 @@ mod tests {
         )
     }
 
+    #[cfg(target_os = "macos")]
+    #[compio::test]
+    async fn login_probe_uses_the_selected_shell_and_ignores_failed_startup() {
+        let fixture = Fixture::new();
+        let profile = fixture.0.join(".bash_profile");
+        let probe = || {
+            let mut command = compio::process::Command::new("/bin/bash");
+            command
+                .env_clear()
+                .env("HOME", &fixture.0)
+                .env("YCODING_PASSWORD", "synthetic")
+                .env("YCODING_SERVER_PASSWORD", "synthetic");
+            shell_environment(command)
+        };
+        fs::write(
+            &profile,
+            r#"[ -z "${YCODING_PASSWORD+x}${YCODING_SERVER_PASSWORD+x}" ] || exit 2
+export MCP_SHELL="$SHELL"
+"#,
+        )
+        .unwrap();
+        assert_eq!(probe().await["MCP_SHELL"], "/bin/bash");
+        fs::write(&profile, "echo ignored; exit 1").unwrap();
+        assert!(probe().await.is_empty());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[compio::test]
+    async fn desktop_shell_exports_reach_mcp_in_private_and_managed_launches() {
+        use crate::backend::{Backend, NativeBackend};
+        use crate::client::{Cancellation, ClientFactory, NativeClientFactory};
+
+        let fixture = Fixture::new();
+        let home = &fixture.0;
+        fs::write(home.join(".zprofile"), "export MCP_STATE=$HOME\n").unwrap();
+        fs::write(
+            home.join(".zshrc"),
+            r#"echo 'startup banner'
+export PATH="$HOME/tools bin:$PATH"
+export MCP_VALUE='first=line
+second'
+export YCODING_PASSWORD=ignored YCODING_SERVER_PASSWORD=ignored
+export YCODING_CHANNEL=ignored YCODING_VERSION=ignored
+"#,
+        )
+        .unwrap();
+        let bin = home.join("tools bin");
+        fs::create_dir(&bin).unwrap();
+        let mcp = bin.join("fixture-mcp-server");
+        fs::write(
+            &mcp,
+            "#!/bin/sh\n[ \"$MCP_VALUE\" = 'first=line\nsecond' ]\n",
+        )
+        .unwrap();
+        fs::set_permissions(&mcp, fs::Permissions::from_mode(0o700)).unwrap();
+        let executable = fixture.resources().join(EXECUTABLE);
+        fs::write(
+            &executable,
+            r#"#!/bin/sh
+set -eu
+[ "$SHELL" = /bin/zsh ]
+[ "$YCODING_CHANNEL" = synthetic ]
+[ -z "${YCODING_VERSION+x}${YCODING_SERVER_PASSWORD+x}" ]
+case "$*" in
+    --paths) printf '{"state":"%s","serviceFilename":"service.json"}' "$MCP_STATE" ;;
+    'serve --service')
+        [ -z "${YCODING_PASSWORD+x}" ]
+        fixture-mcp-server
+        printf '{}' > "$MCP_STATE/service.json" ;;
+    'serve --stdio --hostname 127.0.0.1 --port 0')
+        [ "${#YCODING_PASSWORD}" = 64 ]
+        fixture-mcp-server
+        printf '%s\n' '{"url":"http://127.0.0.1:43210"}'
+        /bin/cat >/dev/null ;;
+    *) exit 1 ;;
+esac
+"#,
+        )
+        .unwrap();
+        let mut shell = compio::process::Command::new("/bin/zsh");
+        shell
+            .env_clear()
+            .env("HOME", home)
+            .env("ZDOTDIR", home)
+            .env("PATH", "/bin:/usr/bin");
+        let mut runtime = VerifiedRuntime::fixture_at(executable, "1.0.0", "synthetic");
+        runtime.environment = shell_environment(shell).await;
+        let factory = NativeClientFactory::new();
+        let registration = factory
+            .discover_managed(&runtime, Cancellation::default())
+            .await
+            .expect("managed discovery must see login shell exports");
+        assert_eq!(registration.path, home.join("service.json"));
+        factory
+            .ensure_managed(&runtime, &registration.path, Cancellation::default())
+            .await
+            .expect("managed runtime must find the MCP server");
+        let backend = NativeBackend::new(Bundle::new(home, "1.0.0"));
+        let mut child = backend.spawn(&runtime).unwrap();
+        child
+            .readiness
+            .await
+            .expect("private runtime must find the MCP server");
+        child.process.retire().await.unwrap();
+    }
+
     #[compio::test]
     async fn bundled_runtime_stdio_readiness_and_eof_retirement() {
         use crate::backend::{Backend, NativeBackend, Spawned};
@@ -598,6 +804,7 @@ printf '%s\n' "$$" > "$0.eof"
         fixture.manifest(&manifest("0.14.0"));
         let valid = fixture.inventory().unwrap();
         assert_eq!(valid.executable(), fixture.resources().join(EXECUTABLE));
+        assert_eq!(valid.sha256(), RUNTIME_HASH);
         assert_eq!(valid.version(), "0.14.0");
         fixture.manifest(&manifest("0.14.1"));
         assert_eq!(fixture.inventory().err(), Some(ResourceError::Version));

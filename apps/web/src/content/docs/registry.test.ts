@@ -330,6 +330,9 @@ describe("page structure", () => {
       expect.objectContaining({ kind: "paragraph", text: expect.stringMatching(/core\.redb.*leaves Bun's SQLite database on disk.*does not import/) }),
     ]))
     expect(JSON.stringify(page?.sections)).toContain("YCoding Interaction.app")
+    expect(JSON.stringify(install?.blocks)).toContain("~/Applications/YCoding Desktop.app")
+    expect(JSON.stringify(install?.blocks)).toContain("--cli-only")
+    expect(JSON.stringify(update?.blocks)).toContain("Settings → Updates")
     expect(JSON.stringify(page?.sections)).not.toContain("YCoding Computer Use.app")
   })
 

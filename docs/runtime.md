@@ -171,6 +171,8 @@ Records carry top-level RSS fields and explicit unsupported heap, external-memor
 
 ## Configuration reloads
 
+The runtime takes its process environment at startup. Local MCP commands use that environment with the server’s configured overrides. A configuration reload does not rerun shell startup files. See [Desktop startup](./configuration.md#desktop-app) for how the app prepares the runtime environment.
+
 Configuration discovery does not treat the global `.ycoding` container as a project directory, and Location watchers skip directories containing runtime data. File changes coalesce into one pending reload signal. The watcher stops when its Location generation is replaced. A failed reload leaves the current generation serving and backs off before processing another change.
 
 Built-in agent, command, skill, reference, policy and provider configuration plugins subscribe to `config.updated` before events enter their queues. Provider configuration also subscribes to `integration.connection.updated`. Unrelated transcript events do not accumulate while a reload is blocked. Matching updates remain ordered and lossless; closing the plugin scope or failing its consumer releases queued events.

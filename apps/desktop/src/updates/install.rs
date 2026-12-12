@@ -2,6 +2,16 @@ use std::path::Path;
 
 use crate::ui::DesktopUpdate;
 
+#[cfg(any(
+    all(test, unix),
+    all(
+        target_os = "macos",
+        target_arch = "aarch64",
+        not(feature = "local-bundle")
+    )
+))]
+use super::staging::StagedArchive;
+
 pub(crate) const fn supported() -> bool {
     cfg!(all(
         target_os = "macos",
@@ -62,6 +72,28 @@ pub(crate) enum Error {
     ))]
     #[error("The application could not be exchanged. The installed copy is unchanged.")]
     Exchange,
+    #[cfg(any(
+        all(test, unix),
+        all(
+            target_os = "macos",
+            target_arch = "aarch64",
+            not(feature = "local-bundle")
+        )
+    ))]
+    #[error("The TUI and runtime update failed. The previous Desktop application was restored.")]
+    Cli,
+    #[cfg(any(
+        all(test, unix),
+        all(
+            target_os = "macos",
+            target_arch = "aarch64",
+            not(feature = "local-bundle")
+        )
+    ))]
+    #[error(
+        "The TUI and runtime update failed. Desktop could not be restored. The previous application is in the hidden .ycoding-desktop-update- folder beside Desktop."
+    )]
+    Rollback,
 }
 
 pub(crate) async fn install(
@@ -80,7 +112,7 @@ pub(crate) async fn install(
 
         let assets = selected_assets(current, release)?;
         Bundle::new(installed, current).verify().await?;
-        let receipt = super::staging::stage(installed, &assets).await?;
+        let mut receipt = super::staging::stage(installed, &assets).await?;
         let mut extract = compio::process::Command::new("/usr/bin/ditto");
         extract
             .args(["-x", "-k"])
@@ -108,13 +140,17 @@ pub(crate) async fn install(
         }
         apply_staged(
             installed,
-            receipt.directory(),
+            &mut receipt,
             &release.version,
             async |path, version| {
                 // Enforce the actual leaf requirement, signed release version and runtime integrity.
-                Bundle::new(path, version).verify().await.map(|_| ())
+                Bundle::new(path, version)
+                    .verify()
+                    .await
+                    .map(|runtime| runtime.sha256().to_owned())
             },
             atomic_exchange,
+            super::cli::install,
         )
         .await
     }
@@ -143,7 +179,7 @@ fn selected_assets(current: &str, release: &DesktopUpdate) -> Result<super::Rele
         .strip_prefix(super::RELEASE_PAGE)
         .and_then(|path| path.strip_prefix('/'))
         .ok_or(Error::ReleaseChanged)?;
-    let (version, combined) = super::eligible_tag(tag).ok_or(Error::ReleaseChanged)?;
+    let version = super::eligible_tag(tag).ok_or(Error::ReleaseChanged)?;
     if version != release.version
         || !release.available
         || !release.desktop_artifacts_listed
@@ -152,11 +188,11 @@ fn selected_assets(current: &str, release: &DesktopUpdate) -> Result<super::Rele
     {
         return Err(Error::ReleaseChanged);
     }
-    Ok(super::canonical_assets(tag, version, combined).0)
+    Ok(super::canonical_assets(version).0)
 }
 
 #[cfg(any(
-    test,
+    all(test, unix),
     all(
         target_os = "macos",
         target_arch = "aarch64",
@@ -165,14 +201,48 @@ fn selected_assets(current: &str, release: &DesktopUpdate) -> Result<super::Rele
 ))]
 async fn apply_staged(
     installed: &Path,
-    staging: &Path,
+    receipt: &mut StagedArchive,
     version: &str,
-    verify: impl AsyncFn(&Path, &str) -> Result<(), crate::resources::ResourceError>,
-    exchange: impl FnOnce(&Path, &Path) -> std::io::Result<()>,
+    verify: impl AsyncFn(&Path, &str) -> Result<String, crate::resources::ResourceError>,
+    exchange: impl Fn(&Path, &Path) -> std::io::Result<()>,
+    install_cli: impl AsyncFnOnce(&str, &str, &str) -> bool,
 ) -> Result<(), Error> {
-    let staged = extracted_app(staging).map_err(|_| Error::Archive)?;
-    verify(&staged, version).await?;
-    replace(installed, &staged, exchange)
+    struct Rollback<'a, F: FnOnce() -> std::io::Result<()>> {
+        receipt: &'a mut StagedArchive,
+        restore: Option<F>,
+    }
+
+    impl<F: FnOnce() -> std::io::Result<()>> Rollback<'_, F> {
+        fn rollback(&mut self) -> Result<(), Error> {
+            if let Some(restore) = self.restore.take()
+                && restore().is_err()
+            {
+                self.receipt.retain_backup();
+                return Err(Error::Rollback);
+            }
+            Ok(())
+        }
+    }
+
+    impl<F: FnOnce() -> std::io::Result<()>> Drop for Rollback<'_, F> {
+        fn drop(&mut self) {
+            let _ = self.rollback();
+        }
+    }
+
+    let staged = extracted_app(receipt.directory()).map_err(|_| Error::Archive)?;
+    let runtime_sha256 = verify(&staged, version).await?;
+    replace(installed, &staged, &exchange)?;
+    let mut guard = Rollback {
+        receipt,
+        restore: Some(|| exchange(installed, &staged)),
+    };
+    if !install_cli(version, &guard.receipt.cli_sha256, &runtime_sha256).await {
+        guard.rollback()?;
+        return Err(Error::Cli);
+    }
+    guard.restore = None;
+    Ok(())
 }
 
 #[cfg(any(
@@ -230,8 +300,7 @@ fn replace(
 
 #[cfg(all(
     target_os = "macos",
-    target_arch = "aarch64",
-    not(feature = "local-bundle")
+    any(test, all(target_arch = "aarch64", not(feature = "local-bundle")))
 ))]
 fn atomic_exchange(installed: &Path, staged: &Path) -> std::io::Result<()> {
     use std::{ffi::CString, os::unix::ffi::OsStrExt};
@@ -262,7 +331,7 @@ mod tests {
         DesktopUpdate {
             version: "1.2.3".into(),
             available: true,
-            release_url: "https://github.com/Althenia/ycoding/releases/tag/desktop-v1.2.3".into(),
+            release_url: "https://github.com/Althenia/ycoding/releases/tag/v1.2.3".into(),
             notes: String::new(),
             desktop_artifacts_listed: true,
         }
@@ -275,20 +344,23 @@ mod tests {
         assert!(
             assets
                 .checksums_url
-                .ends_with("/desktop-v1.2.3/ycoding-desktop-1.2.3-checksums.txt")
-        );
-        assert!(selected_assets("1.2.3", &release).is_err());
-        release.release_url = release.release_url.replace("desktop-v", "v");
-        assert!(
-            selected_assets("1.2.3-rc.1", &release)
-                .unwrap()
-                .checksums_url
                 .ends_with("/v1.2.3/ycoding-1.2.3-checksums.txt")
         );
+        assert!(selected_assets("1.2.3", &release).is_err());
+        assert!(selected_assets("1.2.3-rc.1", &release).is_ok());
+        release.desktop_artifacts_listed = false;
+        assert!(selected_assets("1.2.2", &release).is_err());
+        release.desktop_artifacts_listed = true;
+        release.release_url = release.release_url.replace("/v1.2.3", "/desktop-v1.2.3");
+        assert!(selected_assets("1.2.2", &release).is_err());
+        release.release_url = format!("{}/v1.2.4", super::super::RELEASE_PAGE);
+        assert!(selected_assets("1.2.2", &release).is_err());
+        release.release_url = format!("{}/v1.2.3", super::super::RELEASE_PAGE);
         release.release_url = release.release_url.replace("github.com", "example.invalid");
         assert!(selected_assets("1.2.2", &release).is_err());
     }
 
+    #[cfg(unix)]
     #[compio::test]
     async fn synthetic_validation_and_exchange_failure_preserve_the_original() {
         use crate::resources::ResourceError;
@@ -307,18 +379,18 @@ mod tests {
         }
         let _cleanup = Cleanup(root.clone());
         let installed = root.join("installed.app");
-        let stage = root.join("stage");
-        let staged = stage.join("staged.app");
         fs::create_dir(&installed).unwrap();
-        fs::create_dir(&stage).unwrap();
+        let mut receipt = StagedArchive::fixture(&installed);
+        let staged = receipt.directory().join("staged.app");
         fs::write(installed.join("fixture"), b"original").unwrap();
         assert!(matches!(
             apply_staged(
                 &installed,
-                &stage,
+                &mut receipt,
                 "1.2.3",
                 async |_, _| panic!(),
-                |_, _| panic!()
+                |_, _| panic!(),
+                async |_, _, _| panic!()
             )
             .await,
             Err(Error::Archive)
@@ -327,10 +399,11 @@ mod tests {
         assert!(matches!(
             apply_staged(
                 &installed,
-                &stage,
+                &mut receipt,
                 "1.2.3",
                 async |_, _| Err(ResourceError::Signature),
-                |_, _| panic!()
+                |_, _| panic!(),
+                async |_, _, _| panic!()
             )
             .await,
             Err(Error::Verification(ResourceError::Signature))
@@ -338,23 +411,107 @@ mod tests {
         assert!(matches!(
             apply_staged(
                 &installed,
-                &stage,
+                &mut receipt,
                 "1.2.3",
                 async |path, version| {
                     assert_eq!(path, staged);
                     assert_eq!(version, "1.2.3");
-                    Ok(())
+                    Ok("cd".repeat(32))
                 },
                 |left, right| {
                     assert_eq!(left, installed);
                     assert_eq!(right, staged);
                     Err(std::io::Error::other("synthetic exchange failure"))
-                }
+                },
+                async |_, _, _| panic!()
             )
             .await,
             Err(Error::Exchange)
         ));
         assert_eq!(fs::read(installed.join("fixture")).unwrap(), b"original");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[compio::test]
+    async fn signed_swap_commits_only_with_cli_or_restores_or_retains_the_backup() {
+        use std::{cell::Cell, fs, future::pending};
+        for (success, cancel, fail_restore) in [
+            (true, false, false),
+            (false, false, false),
+            (false, false, true),
+            (false, true, false),
+            (false, true, true),
+        ] {
+            let root = std::env::temp_dir().join(format!(
+                "ycoding-swap-test-{}-{:?}",
+                std::process::id(),
+                std::thread::current().id()
+            ));
+            fs::create_dir(&root).unwrap();
+            let installed = root.join("installed.app");
+            fs::create_dir(&installed).unwrap();
+            fs::write(installed.join("fixture"), "original").unwrap();
+            let mut receipt = StagedArchive::fixture(&installed);
+            let staged = receipt.directory().join("next.app");
+            fs::create_dir(&staged).unwrap();
+            fs::write(staged.join("fixture"), "next").unwrap();
+            let called = Cell::new(false);
+            let content = |app: &Path| fs::read_to_string(app.join("fixture")).unwrap();
+            let update = apply_staged(
+                &installed,
+                &mut receipt,
+                "0.1.2",
+                async |path, version| {
+                    assert_eq!((path, version), (staged.as_path(), "0.1.2"));
+                    assert_eq!(content(&installed), "original");
+                    Ok("cd".repeat(32))
+                },
+                |left, right| {
+                    if called.get() && fail_restore {
+                        return Err(std::io::Error::other("restore failed"));
+                    }
+                    atomic_exchange(left, right)
+                },
+                async |version, cli_sha256, runtime_sha256| {
+                    assert!(!called.replace(true));
+                    assert_eq!(version, "0.1.2");
+                    assert_eq!(cli_sha256, "ab".repeat(32));
+                    assert_eq!(runtime_sha256, "cd".repeat(32));
+                    assert_eq!(content(&installed), "next");
+                    assert_eq!(content(&staged), "original");
+                    if cancel {
+                        pending::<()>().await;
+                    }
+                    success
+                },
+            );
+            if cancel {
+                assert!(futures_util::FutureExt::now_or_never(update).is_none());
+            } else {
+                match (success, fail_restore, update.await) {
+                    (true, false, Ok(()))
+                    | (false, false, Err(Error::Cli))
+                    | (false, true, Err(Error::Rollback)) => (),
+                    outcome => panic!("unexpected transaction outcome: {outcome:?}"),
+                }
+            }
+            drop(receipt);
+            assert!(called.get());
+            assert_eq!(
+                content(&installed),
+                if success || fail_restore {
+                    "next"
+                } else {
+                    "original"
+                }
+            );
+            if fail_restore {
+                assert_eq!(content(&staged), "original");
+            } else {
+                assert!(!staged.parent().unwrap().exists());
+            }
+            fs::remove_dir_all(root).unwrap();
+        }
     }
 
     #[cfg(not(all(

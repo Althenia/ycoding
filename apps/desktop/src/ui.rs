@@ -439,7 +439,9 @@ impl DesktopUpdates {
     pub(crate) fn install_blocker(&self, phase: &ConnectionPhase) -> Option<&'static str> {
         let release = self.latest.as_ref().filter(|release| release.available)?;
         if !release.desktop_artifacts_listed {
-            Some("This release does not list both the Desktop archive and its checksum manifest.")
+            Some(
+                "This release needs the Desktop and terminal archives and their checksum manifest.",
+            )
         } else if !crate::updates::supported() {
             Some("In-app updates require a signed Apple silicon Desktop installation.")
         } else if !matches!(phase, ConnectionPhase::Idle) {
@@ -557,12 +559,19 @@ mod desktop_update_tests {
         assert!(updates.error.is_none());
         let next = DesktopUpdate {
             version: "8.1.0".into(),
+            desktop_artifacts_listed: false,
             ..result
         };
         updates.finish(Ok(next.clone()));
         assert!(!updates.checking);
         assert!(updates.error.is_none());
         assert_eq!(updates.latest, Some(next));
+        assert_eq!(
+            updates.install_blocker(&ConnectionPhase::Idle),
+            Some(
+                "This release needs the Desktop and terminal archives and their checksum manifest."
+            )
+        );
     }
 
     #[test]

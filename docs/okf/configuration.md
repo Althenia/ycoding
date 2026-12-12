@@ -19,10 +19,9 @@ sources:
   resource: repo:///docs/ycoding-migration.md
 generated:
   by: agent:ycoding
-  at: '2026-12-12T03:24:34Z'
+  at: '2026-12-12T11:44:12Z'
 verified: []
 ---
-
 
 ## Configuration Surfaces
 
@@ -50,6 +49,9 @@ On installer-managed Apple silicon installations, `/update` checks or offers the
 `ycoding api <operation>` calls one named v5 operation on the selected runtime and prints its result as JSON.[^config-doc]
 A private runtime started with `--standalone` takes its configuration and store from environment variables such as `YCODING_CONFIG`, `YCODING_CONFIG_CONTENT`, the XDG directories and `YCODING_DB`, and `YCODING_DB=:memory:` gives a disposable store with no persisted Sessions.[^config-doc]
 The runtime keeps Sessions in one redb file in the data directory, named `core.redb` on the `latest` and `prod` channels, `ycoding.redb` on the beta channel and `ycoding-<channel>.redb` on other channels.[^config-doc]
+
+Desktop starts new local runtimes with interactive login shell exports so local MCP servers can resolve commands on the user’s PATH. A running shared service keeps its original environment.[^config-doc]
+The Apple Silicon installer installs Desktop and the terminal together unless given `--cli-only`. Desktop’s explicit update action installs both clients and their matching runtime; terminal updates leave Desktop alone.[^config-doc]
 
 At launch, Desktop can fall back once to managed discovery if a saved Shared HTTP loopback endpoint is unavailable, refuses the connection or rejects authentication and no environment password is set. This does not rewrite the saved address or change how manual connections work.[^config-doc]
 

@@ -25,10 +25,8 @@ const jobStep = (job: string, name: string) => {
 const fullSuites = ["types", "web", "cli", "tui-project", "tui-runtime"]
 const webOptIn = "needs.release-tui.outputs.web-deploy == 'true'"
 const targetIs = (target: string) => `needs.release-target.outputs.target == '${target}'`
-const buildsDesktop = `\${{ ${targetIs("full")} || ${targetIs("desktop")} }}`
-const buildsAppleRuntime = buildsDesktop
+const buildsAppleRuntime = `\${{ ${targetIs("full")} }}`
 const tuiPublication = `\${{ github.event_name == 'push' && !github.event.deleted && startsWith(github.ref, 'refs/tags/v') && ${targetIs("full")} }}`
-const desktopPublication = `\${{ github.event_name == 'push' && !github.event.deleted && startsWith(github.ref, 'refs/tags/desktop-v') && ${targetIs("desktop")} }}`
 const webDeployment = `\${{ !cancelled() && github.event_name == 'push' && !github.event.deleted && needs.release-target.result == 'success' && needs.verify-source.result == 'success' && startsWith(github.ref, 'refs/tags/v') && ${targetIs("full")} && needs.release-tui.result == 'success' && ${webOptIn} }}`
 
 function releaseTarget(input: Record<string, string>) {
@@ -163,7 +161,7 @@ test("release workflow ships no Godot desktop client", () => {
   expect(workflow).not.toMatch(/\boffice\b/i)
 })
 
-test("release workflow packages and checksums only the Apple Silicon CLI archive", () => {
+test("release workflow packages and checksums the Apple Silicon CLI and Desktop archives", () => {
   const build = darwinBuild
   expect(darwinStep("Verify native build host")).toContain('test "$(uname -s)-$(uname -m)" = Darwin-arm64')
   expect(build.indexOf("Compile native release launchers")).toBeLessThan(build.indexOf("Create and validate native archive"))
@@ -178,7 +176,9 @@ test("the Apple Silicon release compiles both native launchers from the checked-
   expect(compile).toContain('cargo build --locked --release --manifest-path Cargo.toml')
   expect(compile).toContain('-p ycoding-tui --bin ycoding-tui')
   expect(compile).toContain('-p ycoding-desktop --bin ycoding-desktop')
-  for (const step of [compile, verify]) expect(step).toContain('[[ "$RELEASE_TARGET" == full ]]')
+  for (const step of [compile, verify]) expect(step).not.toContain("RELEASE_TARGET")
+  for (const binary of ["ycoding-tui", "ycoding-desktop"])
+    expect(compile).toContain(`install -m 755 "$release/${binary}" "$RUNNER_TEMP/launchers/${binary}"`)
   expect(verify).toContain('test "$("$tui" --version)" = "ycoding-tui $RELEASE_VERSION"')
   expect(verify).toContain('test "$(lipo -archs "$tui")" = arm64')
   expect(verify).toContain('test "$(lipo -archs "$desktop")" = arm64')
@@ -290,11 +290,11 @@ test("release archives keep the layout installed updaters accept and ship the li
   expect(workflowJob(workflow, "release-tui")).toContain('gh release create "$tag" release/* "$notes"')
 })
 
-test("one v tag verifies a shared note and publishes only the TUI GitHub release", () => {
+test("one v tag verifies a shared note and publishes one combined GitHub release", () => {
   const verify = workflowJob(workflow, "verify-source")
   const tui = workflowJob(workflow, "release-tui")
   expect(workflow).toContain("      - v*")
-  expect(Bun.YAML.parse(workflow)).toHaveProperty("on.push.tags", ["v*", "desktop-v*", "web-v*"])
+  expect(Bun.YAML.parse(workflow)).toHaveProperty("on.push.tags", ["v*", "web-v*"])
   expect(workflow).not.toContain("      - tui-v*")
   expect(verify).toContain("run: bash script/release-version.sh")
   expect(verify).toContain("bun test --cwd apps/web ./src/content/changelog.test.ts")
@@ -307,9 +307,9 @@ test("one v tag verifies a shared note and publishes only the TUI GitHub release
   expect(tui).toContain('notes="docs/releases/$tag.md"')
   expect(tui).toContain('test("^v[0-9]")')
   expect(tui).toContain("contents: write")
-  expect((workflow.match(/gh release create /g) ?? []).length).toBe(2)
+  expect(workflow.match(/gh release create /g)).toHaveLength(1)
+  expect(workflow).not.toMatch(/desktop-v|release-desktop|finalize-desktop|ycoding-desktop-.*checksums/)
   expect(tui.match(/gh release create /g)).toHaveLength(1)
-  expect(workflowJob(workflow, "release-desktop").match(/gh release create /g)).toHaveLength(1)
 })
 
 test("the retained unified release has nonempty shared notes", async () => {
@@ -407,8 +407,7 @@ test("publish and deploy consume only digest-checked artifacts from the current 
   const finalizer = workflowJob(workflow, "finalize-release")
   const release = workflowJob(workflow, "release-tui")
   const deploy = workflowJob(workflow, "deploy-web")
-  const desktop = workflowJob(workflow, "release-desktop")
-  for (const [job, downloads] of [[finalizer, 1], [release, 2], [desktop, 2], [deploy, 1]] as const) {
+  for (const [job, downloads] of [[finalizer, 1], [release, 2], [deploy, 1]] as const) {
     expect(job).not.toMatch(/run-id:|github-token:|artifact-ids:/)
     expect(job.match(/digest-mismatch: error/g)).toHaveLength(downloads)
   }
@@ -707,7 +706,7 @@ test("release verification runs the Cloudflare typecheck through the required ty
   const source = workflowJob(workflow, "verify-source")
   const types = source.split("      - name: Check retained TypeScript consumers\n")[1]?.split("\n      - name: ")[0] ?? ""
   const pkg = JSON.parse(fs.readFileSync(path.join(import.meta.dir, "../package.json"), "utf8"))
-  expect(types).toContain("if: matrix.suite == 'types' && needs.release-target.outputs.target != 'desktop'")
+  expect(types).toContain("if: matrix.suite == 'types'")
   expect(types).toContain("bun run typecheck\n")
   expect(pkg.scripts.typecheck).toEndWith(" && bun run typecheck:cloudflare")
   expect(source).not.toContain("bun run typecheck:cloudflare")
@@ -789,20 +788,19 @@ test("one release run gates publication and deployment on its own verification a
   const parsed: unknown = Bun.YAML.parse(workflow)
   expect(parsed).toHaveProperty("on.workflow_dispatch.inputs", {
     version: { description: expect.any(String), required: false, default: "" },
-    target: { description: expect.any(String), required: false, type: "choice", options: ["full", "desktop", "web"], default: "full" },
+    target: { description: expect.any(String), required: false, type: "choice", options: ["full", "web"], default: "full" },
   })
-  expect(parsed).toHaveProperty("on.push", { tags: ["v*", "desktop-v*", "web-v*"] })
+  expect(parsed).toHaveProperty("on.push", { tags: ["v*", "web-v*"] })
   expect(parsed).toHaveProperty("concurrency", { group: "release", "cancel-in-progress": false })
   expect(parsed).toHaveProperty("permissions", { contents: "read" })
   const jobs = workflow.split("\njobs:\n")[1]!.split(/(?:^|\n)  ([\w-]+):\n/).slice(1)
-  const releaseTag = "startsWith(github.ref, 'refs/tags/v') || startsWith(github.ref, 'refs/tags/desktop-v') || startsWith(github.ref, 'refs/tags/web-v')"
+  const releaseTag = "startsWith(github.ref, 'refs/tags/v') || startsWith(github.ref, 'refs/tags/web-v')"
   const dependencies = [
     ["release-target", "resolve release target", undefined, `\${{ github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && !github.event.deleted && (${releaseTag})) }}`],
     ["verify-source", "verify release source (${{ matrix.suite }})", "release-target", undefined],
     [darwinJob, "build Apple Silicon release packages", "release-target", buildsAppleRuntime],
-    ["finalize-release", "finalize release archives and checksums", `[release-target, verify-source, ${darwinJob}]`, buildsDesktop],
-    ["release-tui", "publish TUI release", "[release-target, finalize-release]", tuiPublication],
-    ["release-desktop", "publish Desktop release", "[release-target, finalize-release]", desktopPublication],
+    ["finalize-release", "finalize release archives and checksums", `[release-target, verify-source, ${darwinJob}]`, buildsAppleRuntime],
+    ["release-tui", "publish YCoding release", "[release-target, finalize-release]", tuiPublication],
     ["deploy-web", "deploy web (cloudflare)", "[release-target, verify-source, release-tui]", webDeployment],
   ] as const
   expect(jobs.filter((_, index) => index % 2 === 0)).toEqual(dependencies.map(([name]) => name))
@@ -812,10 +810,9 @@ test("one release run gates publication and deployment on its own verification a
     expect(/^    needs: (.+)$/m.exec(job)?.[1]).toBe(needs)
     expect(/^    if: (.+)$/m.exec(job)?.[1]).toBe(condition)
     expect(job).not.toMatch(/^    environment:/m)
-    if (name !== "release-tui" && name !== "release-desktop") expect(job).not.toContain("contents: write")
+    if (name !== "release-tui") expect(job).not.toContain("contents: write")
   }
   expect(parsedWorkflow.jobs["release-tui"]!.permissions).toEqual({ contents: "write" })
-  expect(parsedWorkflow.jobs["release-desktop"]!.permissions).toEqual({ contents: "write" })
   expect(parsedWorkflow.jobs["deploy-web"]!.permissions).toEqual({ contents: "read" })
   expect(parsedWorkflow.jobs["finalize-release"]!.permissions).toEqual({ contents: "read" })
   expect(Object.entries(parsedWorkflow.jobs).flatMap(([job, definition]) => definition.steps
@@ -1043,7 +1040,7 @@ printf '%s\\n' VERIFIED
   ])
 })
 
-test.each(["lightweight", "annotated", "moved", "deleted", "off main", "wrong checkout"].flatMap((scenario) => ["v", "desktop-v", "web-v"].map((prefix) => [scenario, prefix])))("release provenance reads main and the exact incoming tag: %s (%s)", (scenario, prefix) => {
+test.each(["lightweight", "annotated", "moved", "deleted", "off main", "wrong checkout"].flatMap((scenario) => ["v", "web-v"].map((prefix) => [scenario, prefix])))("release provenance reads main and the exact incoming tag: %s (%s)", (scenario, prefix) => {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "ycoding-release-ancestry-"))
   try {
     const git = (cwd: string, args: string[], stdin = "") => {
@@ -1229,12 +1226,12 @@ test("release supplies Antigravity identity only to the runtime build", () => {
 
 test.each([
   ["a v tag push", { GITHUB_EVENT_NAME: "push", GITHUB_REF: "refs/tags/v0.13.2" }, "full", fullSuites],
-  ["a desktop-v tag push", { GITHUB_EVENT_NAME: "push", GITHUB_REF: "refs/tags/desktop-v0.14.0" }, "desktop", fullSuites.filter((suite) => suite !== "web")],
+  ["a desktop-v tag push", { GITHUB_EVENT_NAME: "push", GITHUB_REF: "refs/tags/desktop-v0.14.0" }, null, null],
   ["a web-v tag push", { GITHUB_EVENT_NAME: "push", GITHUB_REF: "refs/tags/web-v0.2.0" }, "web", ["types", "web"]],
   ["a tag push that ignores a stray target input", { GITHUB_EVENT_NAME: "push", GITHUB_REF: "refs/tags/web-v0.2.0", REQUESTED_RELEASE_TARGET: "desktop" }, "web", ["types", "web"]],
   ["a manual run without a target", { GITHUB_EVENT_NAME: "workflow_dispatch" }, "full", fullSuites],
   ["a manual full run", { GITHUB_EVENT_NAME: "workflow_dispatch", REQUESTED_RELEASE_TARGET: "full" }, "full", fullSuites],
-  ["a manual Desktop run", { GITHUB_EVENT_NAME: "workflow_dispatch", REQUESTED_RELEASE_TARGET: "desktop" }, "desktop", fullSuites.filter((suite) => suite !== "web")],
+  ["a manual Desktop run", { GITHUB_EVENT_NAME: "workflow_dispatch", REQUESTED_RELEASE_TARGET: "desktop" }, null, null],
   ["a manual Web run", { GITHUB_EVENT_NAME: "workflow_dispatch", REQUESTED_RELEASE_TARGET: "web" }, "web", ["types", "web"]],
   ["a tui-v tag push", { GITHUB_EVENT_NAME: "push", GITHUB_REF: "refs/tags/tui-v0.2.0" }, null, null],
   ["a branch push", { GITHUB_EVENT_NAME: "push", GITHUB_REF: "refs/heads/main" }, null, null],
@@ -1249,21 +1246,18 @@ test.each([
 })
 
 test.each([
-  ["a Desktop tag push", { GITHUB_EVENT_NAME: "push", GITHUB_REF: "refs/tags/desktop-v0.14.0", RELEASE_REF_TYPE: "tag", RELEASE_REF_NAME: "desktop-v0.14.0" }, "0.14.0", ""],
+  ["a retired Desktop tag push", { GITHUB_EVENT_NAME: "push", GITHUB_REF: "refs/tags/desktop-v0.14.0", RELEASE_REF_TYPE: "tag", RELEASE_REF_NAME: "desktop-v0.14.0" }, null, "Invalid release version\n"],
   ["a Web tag push", { GITHUB_EVENT_NAME: "push", GITHUB_REF: "refs/tags/web-v0.2.0", RELEASE_REF_TYPE: "tag", RELEASE_REF_NAME: "web-v0.2.0" }, "0.2.0", ""],
   ["a full tag push with only Desktop notes", { GITHUB_EVENT_NAME: "push", GITHUB_REF: "refs/tags/v0.14.0", RELEASE_REF_TYPE: "tag", RELEASE_REF_NAME: "v0.14.0" }, null, "Missing or empty release notes: docs/releases/v0.14.0.md\n"],
-  ["a Desktop tag push with only shared notes", { GITHUB_EVENT_NAME: "push", GITHUB_REF: "refs/tags/desktop-v0.13.2", RELEASE_REF_TYPE: "tag", RELEASE_REF_NAME: "desktop-v0.13.2" }, null, "Missing or empty release notes: docs/releases/desktop/v0.13.2.md\n"],
-  ["a Desktop tag push with an unprefixed ref name", { GITHUB_EVENT_NAME: "push", GITHUB_REF: "refs/tags/desktop-v0.14.0", RELEASE_REF_TYPE: "tag", RELEASE_REF_NAME: "v0.14.0" }, null, "Invalid release version\n"],
   ["a Web tag push with another requested version", { GITHUB_EVENT_NAME: "push", GITHUB_REF: "refs/tags/web-v0.2.0", REQUESTED_RELEASE_VERSION: "0.1.1" }, null, "Release version does not match the pushed tag\n"],
   ["a manual full run", { GITHUB_EVENT_NAME: "workflow_dispatch", REQUESTED_RELEASE_TARGET: "full" }, "0.13.2", ""],
-  ["a manual Desktop run", { GITHUB_EVENT_NAME: "workflow_dispatch", REQUESTED_RELEASE_TARGET: "desktop" }, "0.13.2", ""],
+  ["a manual Desktop run", { GITHUB_EVENT_NAME: "workflow_dispatch", REQUESTED_RELEASE_TARGET: "desktop" }, null, "Invalid release target\n"],
   ["a manual Web run", { GITHUB_EVENT_NAME: "workflow_dispatch", REQUESTED_RELEASE_TARGET: "web" }, "0.13.2", ""],
-  ["a manual Desktop run for an older shared note", { GITHUB_EVENT_NAME: "workflow_dispatch", REQUESTED_RELEASE_TARGET: "desktop", REQUESTED_RELEASE_VERSION: "0.13.1" }, "0.13.1", ""],
+  ["a manual full run for an older shared note", { GITHUB_EVENT_NAME: "workflow_dispatch", REQUESTED_RELEASE_TARGET: "full", REQUESTED_RELEASE_VERSION: "0.13.1" }, "0.13.1", ""],
   ["a manual Web run for an older shared note", { GITHUB_EVENT_NAME: "workflow_dispatch", REQUESTED_RELEASE_TARGET: "web", REQUESTED_RELEASE_VERSION: "0.13.1" }, "0.13.1", ""],
-  ["a manual Desktop run for a Desktop-only note", { GITHUB_EVENT_NAME: "workflow_dispatch", REQUESTED_RELEASE_TARGET: "desktop", REQUESTED_RELEASE_VERSION: "0.14.1" }, null, "Missing or empty release notes: docs/releases/v0.14.1.md\n"],
+  ["a manual full run for a Desktop-only note", { GITHUB_EVENT_NAME: "workflow_dispatch", REQUESTED_RELEASE_TARGET: "full", REQUESTED_RELEASE_VERSION: "0.14.1" }, null, "Missing or empty release notes: docs/releases/v0.14.1.md\n"],
   ["a manual Web run for a Web-only note", { GITHUB_EVENT_NAME: "workflow_dispatch", REQUESTED_RELEASE_TARGET: "web", REQUESTED_RELEASE_VERSION: "0.2.0" }, null, "Missing or empty release notes: docs/releases/v0.2.0.md\n"],
-  ["a manual Desktop run from a v tag", { GITHUB_EVENT_NAME: "workflow_dispatch", REQUESTED_RELEASE_TARGET: "desktop", RELEASE_REF_TYPE: "tag", RELEASE_REF_NAME: "v0.13.1" }, "0.13.1", ""],
-  ["a manual Desktop run from a Desktop tag", { GITHUB_EVENT_NAME: "workflow_dispatch", REQUESTED_RELEASE_TARGET: "desktop", RELEASE_REF_TYPE: "tag", RELEASE_REF_NAME: "desktop-v0.14.0" }, null, "Invalid release version\n"],
+  ["a manual full run from a v tag", { GITHUB_EVENT_NAME: "workflow_dispatch", REQUESTED_RELEASE_TARGET: "full", RELEASE_REF_TYPE: "tag", RELEASE_REF_NAME: "v0.13.1" }, "0.13.1", ""],
   ["a manual run with an unknown target", { GITHUB_EVENT_NAME: "workflow_dispatch", REQUESTED_RELEASE_TARGET: "tui" }, null, "Invalid release target\n"],
 ] as const)("release version for %s requires the appropriate nonempty notes", (_, input, expected, diagnostic) => {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "ycoding-release-target-version-"))
@@ -1290,7 +1284,7 @@ test.each([
   ["push", "refs/tags/desktop-0.13.2", "Expected a version tag push with a commit SHA\n"],
   ["push", "refs/heads/main", "Expected a version tag push with a commit SHA\n"],
   ["push", "refs/tags/web-v0.13", "Expected a version tag push with a commit SHA\n"],
-  ["push", "refs/tags/desktop-v0.13.2/x", "Expected a version tag push with a commit SHA\n"],
+  ["push", "refs/tags/desktop-v0.13.2", "Expected a version tag push with a commit SHA\n"],
   ["workflow_dispatch", "refs/tags/desktop-v0.13.2", "Expected a version tag push with a commit SHA\n"],
 ])("tag provenance for a %s of %s fails before reading Git", (event, ref, diagnostic) => {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "ycoding-release-prefix-"))
@@ -1322,8 +1316,8 @@ test("one release target job resolves the target before every other job", () => 
   expect(verify.strategy).toEqual({ "fail-fast": false, matrix: { suite: "${{ fromJSON(needs.release-target.outputs.suites) }}" } })
 })
 
-test("a Desktop-only release runs no Web build, upload or deployment", () => {
-  expect(targetSuites("desktop")).toEqual(fullSuites.filter((suite) => suite !== "web"))
+test("the full release verifies Web once and deploys only after combined publication", () => {
+  expect(targetSuites("full")).toEqual(fullSuites)
   const web = /build:web|build:cloudflare|verified-web|deploy:cloudflare/
   const steps = parsedWorkflow.jobs["verify-source"]!.steps.filter((step) => web.test(JSON.stringify(step)))
   expect(steps.map((step) => step.name)).toEqual(["Build web application", "Verify Cloudflare Worker", "Upload verified web build"])
@@ -1338,19 +1332,18 @@ test("a Desktop-only release runs no Web build, upload or deployment", () => {
 test("a Web-only release builds no Desktop runtime or archive and publishes no GitHub release", () => {
   expect(targetSuites("web")).toEqual(["types", "web"])
   expect(parsedWorkflow.jobs[darwinJob]!.if).toBe(buildsAppleRuntime)
-  expect(parsedWorkflow.jobs["finalize-release"]!.if).toBe(buildsDesktop)
+  expect(parsedWorkflow.jobs["finalize-release"]!.if).toBe(buildsAppleRuntime)
   expect(parsedWorkflow.jobs["finalize-release"]!.needs).toContain(darwinJob)
-  for (const name of ["release-tui", "release-desktop"]) expect(parsedWorkflow.jobs[name]!.needs).toContain("finalize-release")
+  expect(parsedWorkflow.jobs["release-tui"]!.needs).toContain("finalize-release")
   expect(parsedWorkflow.jobs["release-tui"]!.if).toBe(tuiPublication)
-  expect(parsedWorkflow.jobs["release-desktop"]!.if).toBe(desktopPublication)
-  for (const condition of [buildsDesktop, tuiPublication, desktopPublication]) expect(condition).not.toContain("'web'")
+  for (const condition of [buildsAppleRuntime, tuiPublication]) expect(condition).not.toContain("'web'")
   const shared = parsedWorkflow.jobs["verify-source"]!.steps.filter((step) =>
     step.if === undefined || step.if === "github.event_name == 'push'" || step.if === "matrix.suite == 'types'" || step.if === "matrix.suite == 'web'")
   expect(shared.length).toBeGreaterThan(5)
   for (const step of shared) expect(JSON.stringify(step), step.name).not.toMatch(/release-runtime|packages\/desktop|release-archive\.ts|codesign|secrets\./)
 })
 
-test("Apple Silicon release build runs without prepare warmup caching and gates target-specific packagers", () => {
+test("Apple Silicon release build runs without prepare warmup caching and always runs both packagers", () => {
   expect(parsedWorkflow).not.toHaveProperty("env.RELEASE_DEFAULT_BRANCH")
   const steps = parsedWorkflow.jobs[darwinJob]!.steps
   expect(steps.filter((step) => step.if === undefined).map((step) => step.name)).toEqual([
@@ -1358,54 +1351,42 @@ test("Apple Silicon release build runs without prepare warmup caching and gates 
     "Compile Apple Silicon release runtime", "Compile native release launchers",
     "Verify unsigned Apple Silicon executables", "Install Bun", "Import macOS signing identity",
     "Sign and stage Apple Silicon release runtime", "Upload Apple Silicon release runtime",
+    "Stage native executables", "Create and validate native archive", "Verify packaged macOS signatures", "Upload native archive",
+    "Build desktop app", "Verify desktop backend version", "Verify desktop signature", "Upload Desktop build receipt",
+    "Create and validate desktop archive", "Verify archived Desktop signatures", "Upload desktop archive",
   ])
   const conditional = Object.fromEntries(steps.filter((step) => step.if !== undefined).map((step) => [step.name, step.if]))
   expect(conditional).toEqual({
     "Verify release tag provenance": "github.event_name == 'push'",
     "Upload release build timings": "steps.compile-runtime.outcome == 'success'",
     "Report sccache statistics": "${{ always() }}",
-    "Stage native executables": targetIs("full"),
-    "Create and validate native archive": targetIs("full"),
-    "Verify packaged macOS signatures": targetIs("full"),
-    "Upload native archive": targetIs("full"),
     "Remove macOS signing keychain": "always()",
     "Save release dependencies": "${{ !cancelled() && steps.rust.outcome == 'success' }}",
-    ...Object.fromEntries([
-      "Build desktop app", "Verify desktop backend version", "Verify desktop signature", "Upload Desktop build receipt", "Create and validate desktop archive",
-      "Verify archived Desktop signatures", "Upload desktop archive",
-    ].map((name) => [name, targetIs("desktop")])),
   })
   expect(jobStep(darwinJob, "Compile Apple Silicon release runtime").run).toContain('cargo build --timings --locked --manifest-path Cargo.toml --release -p ycoding-runtime --bin ycoding-runtime')
 })
 
-test.each([
-  ["full", "finalize", "ycoding-0.14.0-checksums.txt"],
-  ["desktop", "finalize-desktop", "ycoding-desktop-0.14.0-checksums.txt"],
-])("finalization for the %s target validates its archive set and exposes its own checksum digest", (target, mode, manifest) => {
+test("full finalization exposes one digest for the combined manifest", () => {
   const step = jobStep("finalize-release", "Validate release archives and checksums")
   expect(step.id).toBe("finalize")
-  expect(step.env).toEqual({ RELEASE_TARGET: "${{ needs.release-target.outputs.target }}" })
+  expect(step.env).toBeUndefined()
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "ycoding-release-finalize-step-"))
   try {
     fs.writeFileSync(path.join(directory, "bun"), [
       "#!/bin/sh",
       'printf "%s\\n" "$*" >> calls',
-      'case "$2" in',
-      '  finalize) name="ycoding-$3-checksums.txt" ;;',
-      '  finalize-desktop) name="ycoding-desktop-$3-checksums.txt" ;;',
-      "  *) exit 2 ;;",
-      "esac",
-      'mkdir -p "$5" && printf "checksums for %s\\n" "$2" > "$5/$name"',
+      '[ "$*" = "script/release-archive.ts finalize 0.1.2 downloaded release" ] || exit 2',
+      'mkdir -p release && printf "combined checksums\\n" > release/ycoding-0.1.2-checksums.txt',
     ].join("\n"), { mode: 0o755 })
     fs.writeFileSync(path.join(directory, "github-output"), "")
     const result = Bun.spawnSync(["bash", "-e", "-c", step.run!], {
       cwd: directory, stdout: "pipe", stderr: "pipe",
-      env: { ...process.env, PATH: `${directory}:${process.env.PATH}`, RELEASE_TARGET: target, RELEASE_VERSION: "0.14.0", GITHUB_OUTPUT: path.join(directory, "github-output") },
+      env: { ...process.env, PATH: `${directory}:${process.env.PATH}`, RELEASE_VERSION: "0.1.2", GITHUB_OUTPUT: path.join(directory, "github-output") },
     })
     expect(result.exitCode, result.stderr.toString()).toBe(0)
-    expect(fs.readFileSync(path.join(directory, "calls"), "utf8")).toBe(`script/release-archive.ts ${mode} 0.14.0 downloaded release\n`)
-    expect(fs.readdirSync(path.join(directory, "release"))).toEqual([manifest])
-    const digest = new Bun.CryptoHasher("sha256").update(`checksums for ${mode}\n`).digest("hex")
+    expect(fs.readFileSync(path.join(directory, "calls"), "utf8")).toBe("script/release-archive.ts finalize 0.1.2 downloaded release\n")
+    expect(fs.readdirSync(path.join(directory, "release"))).toEqual(["ycoding-0.1.2-checksums.txt"])
+    const digest = new Bun.CryptoHasher("sha256").update("combined checksums\n").digest("hex")
     expect(fs.readFileSync(path.join(directory, "github-output"), "utf8")).toBe(`checksums-sha256=${digest}\n`)
   } finally {
     fs.rmSync(directory, { recursive: true, force: true })
@@ -1413,25 +1394,23 @@ test.each([
 })
 
 test("every published archive set is checksum-verified against the finalizer before publication", () => {
-  for (const [job, download, archives, checksums] of [
-    ["release-tui", "Download prepared target archives", { pattern: "release-archive-*", "merge-multiple": true }, "ycoding-$RELEASE_VERSION-checksums.txt"],
-    ["release-desktop", "Download prepared Desktop archive", { name: "release-archive-desktop-darwin-arm64" }, "ycoding-desktop-$RELEASE_VERSION-checksums.txt"],
-  ] as const) {
-    const names = parsedWorkflow.jobs[job]!.steps.map((step) => step.name)
-    expect(jobStep(job, download).with).toEqual({ path: "release", ...archives, "digest-mismatch": "error" })
-    expect(jobStep(job, "Download validated checksums").with).toEqual({ name: "release-checksums-${{ env.RELEASE_VERSION }}", path: "release", "digest-mismatch": "error" })
-    const verify = jobStep(job, "Verify publication inputs")
-    expect(verify.env).toEqual({ EXPECTED_CHECKSUMS: "${{ needs.finalize-release.outputs.checksums-sha256 }}" })
-    expect(verify.run).toBe([
-      "set -euo pipefail",
-      "cp LICENSE NOTICE release/",
-      `printf '%s  %s\\n' "$EXPECTED_CHECKSUMS" "release/${checksums}" | sha256sum --check --strict`,
-      `(cd release && sha256sum --check --strict "${checksums}")`,
-    ].join("\n") + "\n")
-    const order = [download, "Download validated checksums", "Verify publication inputs", "Publish GitHub release"].map((name) => names.indexOf(name))
-    expect(order.every((index) => index >= 0)).toBe(true)
-    expect(order).toEqual([...order].sort((a, b) => a - b))
-  }
+  const job = "release-tui"
+  const download = "Download prepared target archives"
+  const checksums = "ycoding-$RELEASE_VERSION-checksums.txt"
+  const names = parsedWorkflow.jobs[job]!.steps.map((step) => step.name)
+  expect(jobStep(job, download).with).toEqual({ path: "release", pattern: "release-archive-*", "merge-multiple": true, "digest-mismatch": "error" })
+  expect(jobStep(job, "Download validated checksums").with).toEqual({ name: "release-checksums-${{ env.RELEASE_VERSION }}", path: "release", "digest-mismatch": "error" })
+  const verify = jobStep(job, "Verify publication inputs")
+  expect(verify.env).toEqual({ EXPECTED_CHECKSUMS: "${{ needs.finalize-release.outputs.checksums-sha256 }}" })
+  expect(verify.run).toBe([
+    "set -euo pipefail",
+    "cp LICENSE NOTICE release/",
+    `printf '%s  %s\\n' "$EXPECTED_CHECKSUMS" "release/${checksums}" | sha256sum --check --strict`,
+    `(cd release && sha256sum --check --strict "${checksums}")`,
+  ].join("\n") + "\n")
+  const order = [download, "Download validated checksums", "Verify publication inputs", "Publish GitHub release"].map((name) => names.indexOf(name))
+  expect(order.every((index) => index >= 0)).toBe(true)
+  expect(order).toEqual([...order].sort((a, b) => a - b))
   expect(parsedWorkflow.jobs["finalize-release"]!.outputs).toEqual({ "checksums-sha256": "${{ steps.finalize.outputs.checksums-sha256 }}" })
   expect(jobStep("finalize-release", "Upload release checksums").with).toEqual({
     name: "release-checksums-${{ env.RELEASE_VERSION }}", path: "release/*-checksums.txt", "if-no-files-found": "error", "retention-days": 7,
@@ -1439,64 +1418,14 @@ test("every published archive set is checksum-verified against the finalizer bef
 })
 
 test("publication and deployment run only for their own tag push and never for a manual run", () => {
-  for (const [job, tag, target] of [["release-tui", "v", "full"], ["release-desktop", "desktop-v", "desktop"], ["deploy-web", "v", "full"]] as const) {
+  for (const job of ["release-tui", "deploy-web"]) {
     const condition = parsedWorkflow.jobs[job]!.if ?? ""
     expect(condition).toContain("github.event_name == 'push' && !github.event.deleted")
-    expect(condition).toContain(`startsWith(github.ref, 'refs/tags/${tag}') && ${targetIs(target)}`)
+    expect(condition).toContain(`startsWith(github.ref, 'refs/tags/v') && ${targetIs("full")}`)
     expect(condition).not.toContain("workflow_dispatch")
   }
-  const desktop = parsedWorkflow.jobs["release-desktop"]!
-  expect(desktop.permissions).toEqual({ contents: "write" })
-  expect(desktop.steps.map((step) => step.name)).toEqual([
-    "Checkout repository", "Resolve release version", "Download prepared Desktop archive", "Download validated checksums", "Verify publication inputs", "Publish GitHub release",
-  ])
-  expect(desktop.steps[0]!.with).toEqual({ ref: "${{ github.sha }}", "fetch-depth": 1, "persist-credentials": false })
-  expect(jobStep("release-desktop", "Publish GitHub release").env).toEqual({ GH_TOKEN: "${{ github.token }}", GH_REPO: "${{ github.repository }}" })
+  expect(jobStep("release-tui", "Checkout repository").with).toEqual({ ref: "${{ github.sha }}", "fetch-depth": 1, "persist-credentials": false })
+  expect(jobStep("release-tui", "Publish GitHub release").env).toEqual({ GH_TOKEN: "${{ github.token }}", GH_REPO: "${{ github.repository }}" })
   expect(jobStep("verify-source", "Verify release tag provenance").run).toBe("bash script/release-version.sh --verify-tag")
   expect(jobStep("release-tui", "Publish GitHub release").run).toContain("bash script/release-version.sh --verify-tag")
-})
-
-test.each([
-  ["new stable", "0.14.0", [[{ tag_name: "v0.13.2", draft: false }]], "v0.13.2", true],
-  ["new prerelease", "0.14.1-rc.1", [[{ tag_name: "v0.13.2", draft: false }]], "v0.13.2", true],
-  ["existing release", "0.14.0", [[{ tag_name: "v0.13.2", draft: false }], [{ tag_name: "desktop-v0.14.0", draft: true }]], "v0.13.2", false],
-  ["changed Latest", "0.14.0", [[{ tag_name: "v0.13.2", draft: false }]], "desktop-v0.14.0", false],
-  ["invalid API records", "0.14.0", [[{ message: "Bad credentials" }]], "v0.13.2", false],
-  ["failed API request", "0.14.0", null, "v0.13.2", false],
-] as const)("Desktop publication handles %s without replacing a release or moving Latest", (scenario, version, pages, latestAfter, success) => {
-  const command = jobStep("release-desktop", "Publish GitHub release").run
-  expect(command).toBeDefined()
-  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "ycoding-desktop-release-step-"))
-  try {
-    const notes = `docs/releases/desktop/v${version}.md`
-    fs.mkdirSync(path.join(directory, "docs/releases/desktop"), { recursive: true })
-    fs.mkdirSync(path.join(directory, "script"))
-    fs.mkdirSync(path.join(directory, "release"))
-    fs.writeFileSync(path.join(directory, "release/asset"), "archive")
-    fs.writeFileSync(path.join(directory, notes), "Desktop notes\n")
-    fs.writeFileSync(path.join(directory, "script/release-version.sh"), '[ "$1" = --verify-tag ] || exit 2\nprintf "checked tag\\n" >> calls\n')
-    fs.writeFileSync(path.join(directory, "calls"), "")
-    fs.writeFileSync(path.join(directory, "gh"), [
-      "#!/bin/sh",
-      'case "$1 $2" in',
-      '  "api --paginate") [ "$3" = --slurp ] && [ -n "$RELEASE_PAGES" ] || exit 1; printf "%s\\n" "$RELEASE_PAGES" ;;',
-      '  "api repos/example/ycoding/releases/latest") if [ -e created ]; then printf "%s\\n" "$LATEST_AFTER"; else echo v0.13.2; fi ;;',
-      '  "release create") printf "create %s\\n" "$*" >> calls; touch created ;;',
-      "  *) exit 2 ;;",
-      "esac",
-    ].join("\n"), { mode: 0o755 })
-    const result = Bun.spawnSync(["bash", "-c", command!], {
-      cwd: directory,
-      env: { ...process.env, PATH: `${directory}:${process.env.PATH}`, GH_TOKEN: "fixture", GH_REPO: "example/ycoding",
-        RELEASE_VERSION: version, LATEST_AFTER: latestAfter, RELEASE_PAGES: pages === null ? "" : JSON.stringify(pages) },
-    })
-    expect(result.success, result.stderr.toString()).toBe(success)
-    const calls = fs.readFileSync(path.join(directory, "calls"), "utf8")
-    const create = `checked tag\ncreate release create desktop-v${version} release/asset ${notes} --verify-tag --latest=false ${scenario === "new prerelease" ? "--prerelease " : ""}--title YCoding Desktop ${version} --notes-file ${notes}\n`
-    expect(calls).toBe(scenario.startsWith("new") || scenario === "changed Latest" ? create : "")
-    if (scenario === "changed Latest") expect(result.stderr.toString()).toContain("GitHub Latest changed")
-    if (scenario === "existing release") expect(result.stderr.toString()).toContain("A release for desktop-v0.14.0 already exists")
-  } finally {
-    fs.rmSync(directory, { recursive: true, force: true })
-  }
 })

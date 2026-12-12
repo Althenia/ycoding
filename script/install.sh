@@ -6,6 +6,12 @@ repository="Althenia/ycoding"
 install_dir="$HOME/.ycoding/bin"
 legacy_install_dir="$HOME/.local/bin"
 receipt="$install_dir/.ycoding-native-release"
+desktop_name='YCoding Desktop.app'
+applications="$HOME/Applications"
+desktop="$applications/$desktop_name"
+desktop_stage=
+desktop_swapping=false
+committed=false
 temporary=
 candidate=
 runtime_candidate=
@@ -54,10 +60,22 @@ app_installed=false
 
 cleanup() {
   status=$?
-  trap - 0 HUP INT TERM
+  trap - 0
+  trap '' HUP INT TERM
   set +e
+  if [ "$committed" = true ]; then status=0; fi
   if [ "$install_transaction" = true ]; then
     restore_status=0
+    if [ "$desktop_swapping" = true ]; then
+      if [ ! -d "$desktop_stage/$desktop_name" ]; then
+        mv -f "$desktop" "$desktop_stage/$desktop_name" || restore_status=1
+      fi
+      if [ -d "$desktop_stage/previous" ] && { [ -e "$desktop" ] || [ -L "$desktop" ] || ! mv -f "$desktop_stage/previous" "$desktop"; }; then
+        printf 'ycoding installer: Desktop backup retained at %s/previous\n' "$desktop_stage" >&2
+        desktop_stage=
+        restore_status=1
+      fi
+    fi
     if [ "$binary_installed" = true ] || [ "$binary_backed_up" = true ]; then
       rm -f "$install_dir/ycoding" || restore_status=1
     fi
@@ -194,6 +212,9 @@ cleanup() {
   if [ -n "$legacy_helper_backup" ] && [ "$legacy_helper_backed_up" = false ]; then rm -f "$legacy_helper_backup"; fi
   if [ -n "$extension_candidate" ]; then rm -rf "$extension_candidate"; fi
   if [ -n "$extension_backup" ] && [ "$extension_backed_up" = false ]; then rm -rf "$extension_backup"; fi
+  if [ -n "$chrome_host_candidate" ]; then rm -f "$chrome_host_candidate"; fi
+  if [ -n "$chrome_host_backup" ] && [ "$chrome_host_backed_up" = false ]; then rm -f "$chrome_host_backup"; fi
+  if [ -n "$desktop_stage" ]; then rm -rf "$desktop_stage"; fi
   if [ -n "$temporary" ]; then rm -rf "$temporary"; fi
   exit "$status"
 }
@@ -216,16 +237,27 @@ command -v tar >/dev/null 2>&1 || fail "tar is required"
 
 replace_bun=${YCODING_REPLACE_BUN:-}
 check=false
+cli_only=false
+pinned=false
 # An unknown argument fails rather than being ignored, because silently accepting
 # a misspelled flag would install less than the user asked for.
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --replace-bun) replace_bun=1 ;;
     --check) check=true ;;
+    --cli-only) cli_only=true ;;
     *) fail "Unknown argument: $1" ;;
   esac
   shift
 done
+
+validate_pin() {
+  [ "${#2}" -eq 64 ] || fail "Invalid $1"
+  case "$2" in *[!0123456789abcdef]*) fail "Invalid $1" ;; esac
+  pinned=true
+}
+if [ "${YCODING_EXPECTED_CLI_SHA256+x}" = x ]; then validate_pin YCODING_EXPECTED_CLI_SHA256 "$YCODING_EXPECTED_CLI_SHA256"; fi
+if [ "${YCODING_EXPECTED_RUNTIME_SHA256+x}" = x ]; then validate_pin YCODING_EXPECTED_RUNTIME_SHA256 "$YCODING_EXPECTED_RUNTIME_SHA256"; fi
 
 valid_version() {
   LC_ALL=C awk '
@@ -236,6 +268,26 @@ valid_version() {
 
 layout_at_least() {
   printf '%s\n' "${1%%[-+]*}" | LC_ALL=C awk -F . -v level="$2" '$1 > 0 || $2 < 7 || $2 >= level { found=1 } END { exit !found }'
+}
+
+reject_downgrade() {
+  LC_ALL=C awk -v installed="${1%%+*}" -v selected="${version%%+*}" '
+    function compare(a, b,   x, y) {
+      x = a ~ /^[0-9]+$/; y = b ~ /^[0-9]+$/
+      if (x != y) return x ? -1 : 1
+      if (x && length(a) != length(b)) return length(a) > length(b) ? 1 : -1
+      return "v" a == "v" b ? 0 : ("v" a > "v" b ? 1 : -1)
+    }
+    BEGIN {
+      sub(/-/, ".", installed); sub(/-/, ".", selected)
+      n = split(installed, a, /[.]/); m = split(selected, b, /[.]/)
+      for (i = 1; i <= n && i <= m; i++) {
+        order = compare(a[i], b[i])
+        if (order) exit (order > 0)
+      }
+      if (n != m) exit (n == 3 || (m != 3 && n > m))
+    }
+  ' || fail "Refusing to downgrade verified ycoding $1 to $version"
 }
 
 # Chrome reads a native messaging host only from a manifest it already knows about.
@@ -254,16 +306,24 @@ register_chrome_host() {
 register_chrome_host_profile() {
   [ -d "$1" ] || return 0
   directory="$1/NativeMessagingHosts"
-  mkdir -p "$directory" || fail "Failed to create $directory"
-  manifest=$(mktemp "$directory/.com.ycoding.extension.XXXXXX") || fail "Failed to prepare the Chrome host manifest"
-  printf '%s\n' "{
+  host_manifest="$directory/com.ycoding.extension.json"
+  if [ -L "$1" ] || [ -L "$directory" ] || [ -L "$host_manifest" ] ||
+    { [ -e "$host_manifest" ] && { [ ! -f "$host_manifest" ] || [ ! -O "$host_manifest" ]; }; } ||
+    { [ "$pinned" = true ] && [ -f "$host_manifest" ] && ! grep -Fq "\"path\": \"$2\"" "$host_manifest"; } ||
+    ! mkdir -p "$directory" || ! manifest=$(mktemp "$directory/.com.ycoding.extension.XXXXXX"); then
+    printf 'ycoding installer: Warning: failed to prepare %s\n' "$host_manifest" >&2
+    return 0
+  fi
+  if ! printf '%s\n' "{
   \"name\": \"com.ycoding.extension\",
   \"description\": \"Reports the local YCoding service address to the YCoding Interaction extension\",
   \"path\": \"$2\",
   \"type\": \"stdio\",
   \"allowed_origins\": [\"chrome-extension://gdhiogddidamidlaagllklagfnghpjmn/\"]
-}" >"$manifest" || fail "Failed to write the Chrome host manifest"
-  mv -f "$manifest" "$directory/com.ycoding.extension.json" || fail "Failed to register the Chrome host"
+}" >"$manifest" || ! mv -f "$manifest" "$host_manifest"; then
+    rm -f "$manifest"
+    printf 'ycoding installer: Warning: failed to register %s\n' "$host_manifest" >&2
+  fi
 }
 
 unregister_chrome_host() {
@@ -438,7 +498,10 @@ if installed_native_in "$install_dir"; then
   recognized_native=true
   if layout_at_least "$installed_version" 14; then managed_runtime=true; fi
   current_version=$installed_version
-  if ! same_directory "$legacy_install_dir" "$install_dir" && installed_native_in "$legacy_install_dir"; then cleaning_legacy_install=true; fi
+  if ! same_directory "$legacy_install_dir" "$install_dir" && installed_native_in "$legacy_install_dir"; then
+    if [ "$pinned" = true ] && [ "$check" = false ]; then reject_downgrade "$installed_version"; fi
+    cleaning_legacy_install=true
+  fi
   installed_version=$current_version
 elif [ ! -e "$install_dir/ycoding" ] && [ ! -L "$install_dir/ycoding" ] && installed_native_in "$legacy_install_dir"; then
   recognized_native=true
@@ -454,6 +517,11 @@ if [ "$check" = true ]; then
     printf '%s %s\n' - "$version"
   fi
   exit 0
+fi
+if [ "$pinned" = true ]; then
+  [ "$runtime_required" = true ] || fail "Pinned installation requires a signed runtime"
+  replace_bun=
+  if [ "$recognized_native" = true ]; then reject_downgrade "$installed_version"; fi
 fi
 if [ "$runtime_required" = true ] && [ "$managed_runtime" = false ] &&
   { [ -e "$install_dir/ycoding-runtime" ] || [ -L "$install_dir/ycoding-runtime" ]; }; then
@@ -497,6 +565,13 @@ if [ "$target" != darwin-arm64 ] && printf '%s\n' "${version%%[-+]*}" | LC_ALL=C
 fi
 
 asset="ycoding-$version-$target.tar.gz"
+desktop_asset=
+if [ "$cli_only" = false ] && [ "$target" = darwin-arm64 ] && printf '%s\n' "${version%%[-+]*}" | LC_ALL=C awk -F . '
+  $1 > 0 || ($2 == 1 && $3 >= 2) || ($2 > 1 && $2 < 7) || $2 > 15 { combined = 1 }
+  END { exit !combined }
+'; then
+  desktop_asset="YCoding-Desktop-v$version-$target.zip"
+fi
 checksums="ycoding-$version-checksums.txt"
 release_url="https://github.com/$repository/releases/download/v$version"
 if [ -z "$temporary" ]; then
@@ -512,7 +587,7 @@ fetch_verified() {
   [ "$(wc -c < "$temporary/$file")" -le 536870912 ] || fail "Download is too large: $file"
   expected=$(awk -v wanted="$file" '
     ($2 == wanted || $2 == "*" wanted) {
-      if (found) exit 2
+      if (found || NF != 2) exit 2
       print $1
       found = 1
     }
@@ -522,6 +597,9 @@ fetch_verified() {
 
   actual=$(sha256 "$temporary/$file") || fail "Failed to compute the SHA256 value; sha256sum or shasum is required"
   [ "$actual" = "$expected" ] || fail "Checksum verification failed for $file"
+  if [ "$file" = "$asset" ] && [ -n "${YCODING_EXPECTED_CLI_SHA256:-}" ] && [ "$actual" != "$YCODING_EXPECTED_CLI_SHA256" ]; then
+    fail "CLI archive does not match YCODING_EXPECTED_CLI_SHA256"
+  fi
 }
 
 report_progress 20 checksums
@@ -529,6 +607,7 @@ curl --proto '=https' --proto-redir '=https' --max-filesize 1048576 -fsSL -o "$t
 [ "$(wc -c < "$temporary/$checksums")" -le 1048576 ] || fail "Checksum file is too large"
 report_progress 30 download
 fetch_verified "$asset"
+if [ -n "$desktop_asset" ]; then fetch_verified "$desktop_asset"; fi
 
 app_required=false
 version_core=${version%%+*}
@@ -639,6 +718,9 @@ if [ "$runtime_required" = true ]; then
   runtime_file="$temporary/extract/ycoding-runtime"
   [ -f "$runtime_file" ] && [ ! -L "$runtime_file" ] && [ -s "$runtime_file" ] && [ -x "$runtime_file" ] ||
     fail "Release archive did not contain a regular ycoding-runtime executable"
+  if [ -n "${YCODING_EXPECTED_RUNTIME_SHA256:-}" ] && [ "$(sha256 "$runtime_file")" != "$YCODING_EXPECTED_RUNTIME_SHA256" ]; then
+    fail "Runtime does not match YCODING_EXPECTED_RUNTIME_SHA256"
+  fi
 fi
 if [ "$chrome_host_required" = true ]; then
   chrome_host_file="$temporary/extract/ycoding-chrome-host"
@@ -695,14 +777,106 @@ if [ "$extension_required" = true ]; then
   done
 fi
 
+verify_desktop() {
+  [ -d "$1" ] && [ ! -L "$1" ] && [ -O "$1" ] &&
+    links=$(find "$1" -type l -print) && [ -z "$links" ] &&
+    /usr/bin/codesign --verify --deep --strict -R "=identifier \"app.ycoding.desktop\" and certificate leaf = H\"$signer\"" "$1" ||
+    fail "Desktop signature verification failed for $1"
+}
+
+if [ -n "$desktop_asset" ]; then
+  unset UNZIP UNZIPOPT ZIPINFO ZIPINFOOPT
+  archive="$temporary/$desktop_asset"
+  /usr/bin/unzip -Z1 "$archive" > "$temporary/zip-names" &&
+    /usr/bin/unzip -Z -l "$archive" > "$temporary/zip-details" || fail "Failed to inspect $desktop_asset"
+  cat > "$temporary/zip-required" <<EOF
+$desktop_name/
+$desktop_name/Contents/
+$desktop_name/Contents/Info.plist
+$desktop_name/Contents/MacOS/
+$desktop_name/Contents/MacOS/ycoding-desktop
+$desktop_name/Contents/Resources/
+$desktop_name/Contents/Resources/AppIcon.icns
+$desktop_name/Contents/Resources/backend/
+$desktop_name/Contents/Resources/backend/ycoding-runtime
+$desktop_name/Contents/Resources/backend-manifest.json
+$desktop_name/Contents/_CodeSignature/
+$desktop_name/Contents/_CodeSignature/CodeResources
+EOF
+  LC_ALL=C awk '
+    FILENAME == ARGV[1] { required[$0] = 1; count++; next }
+    FILENAME == ARGV[2] {
+      if (!required[$0] || seen[$0]++) exit 1
+      names[++n] = $0; next
+    }
+    /^[bcdhlps-][rwx-]/ {
+      name = names[++i]
+      if ($4 !~ /^[0-9]+$/ || (total += $4) > 536870912) exit 1
+      if (name ~ /\/$/) { if ($1 !~ /^d/ || $4 != 0) exit 1; next }
+      if ($1 !~ /^-/ || $4 == 0) exit 1
+      if (name ~ /\/ycoding-(desktop|runtime)$/ && $1 !~ /^-[r-][w-]x[r-]-[x-][r-]-[x-]([+@.]?)$/) exit 1
+    }
+    END { if (n != count || i != count) exit 1 }
+  ' "$temporary/zip-required" "$temporary/zip-names" "$temporary/zip-details" || fail "Invalid Desktop archive inventory, file types or sizes"
+  if [ ! -e "$applications" ]; then mkdir "$applications" || fail "Failed to create $applications"; fi
+  [ -d "$applications" ] && [ ! -L "$applications" ] && [ -O "$applications" ] || fail "Applications must be an owned directory"
+  desktop_stage=$(mktemp -d "$applications/.ycoding-desktop.XXXXXX") || fail "Failed to stage Desktop"
+  while IFS= read -r entry; do
+    case "$entry" in
+      */) mkdir "$desktop_stage/$entry" || fail "Failed to prepare Desktop directory" ;;
+      *) /usr/bin/unzip -p "$archive" "$entry" </dev/null > "$desktop_stage/$entry" || fail "Failed to extract $entry" ;;
+    esac
+  done < "$temporary/zip-required"
+  contents="$desktop_stage/$desktop_name/Contents"
+  desktop_runtime="$contents/Resources/backend/ycoding-runtime"
+  chmod 755 "$contents/MacOS/ycoding-desktop" "$desktop_runtime" || fail "Failed to prepare Desktop executables"
+  verify_desktop "$desktop_stage/$desktop_name"
+  plist="$contents/Info.plist"
+  backend_manifest="$contents/Resources/backend-manifest.json"
+  [ "$(/usr/bin/plutil -extract CFBundleIdentifier raw -o - "$plist")" = app.ycoding.desktop ] &&
+    [ "$(/usr/bin/plutil -extract CFBundleExecutable raw -o - "$plist")" = ycoding-desktop ] &&
+    [ "$(/usr/bin/plutil -extract YCodingReleaseVersion raw -o - "$plist")" = "$version" ] &&
+    [ "$(/usr/bin/plutil -extract CFBundleVersion raw -o - "$plist")" = "${version%%[-+]*}" ] &&
+    [ "$(/usr/bin/plutil -extract CFBundleShortVersionString raw -o - "$plist")" = "${version%%[-+]*}" ] &&
+    [ "$(/usr/bin/plutil -extract version raw -o - "$backend_manifest")" = "$version" ] || fail "Desktop does not match release $version"
+  runtime_hash=$(sha256 "$runtime_file") || fail "Failed to hash signed runtime"
+  cmp -s "$desktop_runtime" "$runtime_file" &&
+    [ "$(/usr/bin/plutil -extract files.backend/ycoding-runtime raw -o - "$backend_manifest")" = "$runtime_hash" ] ||
+    fail "Desktop backend does not match the signed ycoding-runtime"
+  if [ -e "$desktop" ] || [ -L "$desktop" ]; then verify_desktop "$desktop"; fi
+fi
+
 report_progress 90 install
+[ ! -L "$HOME/.ycoding" ] || fail "Install parent cannot be a symlink"
 mkdir -p "$install_dir"
 [ -d "$install_dir" ] && [ ! -L "$install_dir" ] && [ -O "$install_dir" ] || fail "Install directory must be an owned directory"
-for existing_file in "$install_dir/ycoding" "$install_dir/$legacy_helper" "$receipt"; do
+for existing_file in "$install_dir/ycoding" "$install_dir/$legacy_helper" "$receipt" "$install_dir/ycoding-chrome-host"; do
   if [ -e "$existing_file" ] || [ -L "$existing_file" ]; then
     [ -f "$existing_file" ] && [ ! -L "$existing_file" ] && [ -O "$existing_file" ] || fail "Installed executable must be an owned regular file: $existing_file"
   fi
 done
+if [ "$pinned" = true ]; then
+  if [ -f "$install_dir/ycoding" ] || [ -f "$receipt" ] || [ -e "$install_dir/ycoding-runtime" ] || [ -L "$install_dir/ycoding-runtime" ]; then
+    installed_native_in "$install_dir" || fail "Cannot replace an unverified CLI installation"
+    reject_downgrade "$installed_version"
+    if layout_at_least "$installed_version" 14; then
+      [ "$managed_runtime" = true ] || fail "Cannot replace a changed runtime installation"
+    fi
+  fi
+fi
+if [ "$pinned" = true ] || [ -n "$desktop_asset" ]; then
+  if [ -f "$install_dir/ycoding-chrome-host" ]; then
+    /usr/bin/codesign --verify --strict -R "=identifier \"app.ycoding.chrome-host\" and certificate leaf = H\"$signer\"" "$install_dir/ycoding-chrome-host" ||
+      fail "Cannot replace an unverified Chrome host"
+  fi
+  if [ -e "$install_dir/$app_name" ]; then
+    /usr/bin/codesign --verify --deep --strict -R "=identifier \"$bundle_id\" and certificate leaf = H\"$signer\"" "$install_dir/$app_name" ||
+      fail "Cannot replace an unverified Interaction app"
+  fi
+  for obsolete in "$legacy_helper" "$legacy_app" "$computer_use_app"; do
+    if [ -e "$install_dir/$obsolete" ] || [ -L "$install_dir/$obsolete" ]; then fail "Cannot remove unverified $obsolete"; fi
+  done
+fi
 candidate=$(mktemp "$install_dir/.ycoding.XXXXXX") || fail "Failed to create an install candidate"
 cp "$binary_file" "$candidate" || fail "Failed to prepare the ycoding executable"
 chmod 755 "$candidate" || fail "Failed to make the ycoding executable runnable"
@@ -721,6 +895,10 @@ if [ "$binary" = ycoding-native ]; then
   receipt_candidate=$(mktemp "$install_dir/.ycoding-native-receipt.XXXXXX") || fail "Failed to create a native release receipt candidate"
   if [ -n "$runtime_candidate" ]; then
     runtime_digest=$(sha256 "$runtime_candidate") || fail "Failed to compute the runtime digest"
+    if [ -n "${YCODING_EXPECTED_RUNTIME_SHA256:-}" ] && [ "$runtime_digest" != "$YCODING_EXPECTED_RUNTIME_SHA256" ]; then
+      fail "Staged runtime does not match YCODING_EXPECTED_RUNTIME_SHA256"
+    fi
+    if [ -n "$desktop_stage" ] && [ "$runtime_digest" != "$runtime_hash" ]; then fail "Staged runtimes do not match"; fi
     printf '%s %s %s\n' "$version" "$binary_digest" "$runtime_digest" > "$receipt_candidate" || fail "Failed to write the native release receipt candidate"
   else
     printf '%s %s\n' "$version" "$binary_digest" > "$receipt_candidate" || fail "Failed to write the native release receipt candidate"
@@ -731,10 +909,26 @@ if [ "$extension_required" = true ]; then
   cp -R "$extension/." "$extension_candidate/" || fail "Failed to prepare the Chrome extension"
   if [ -e "$install_dir/$extension_name" ] || [ -L "$install_dir/$extension_name" ]; then
     [ -d "$install_dir/$extension_name" ] && [ ! -L "$install_dir/$extension_name" ] && [ -O "$install_dir/$extension_name" ] || fail "Installed Chrome extension must be an owned directory"
+    if [ "$pinned" = true ]; then
+      installed_extension="$install_dir/$extension_name"
+      [ "$recognized_native" = true ] && [ -d "$installed_extension/icons" ] && [ ! -L "$installed_extension/icons" ] || fail "Cannot replace an unverified extension"
+      entries=2
+      for file in $extension_files; do
+        [ -f "$installed_extension/$file" ] && [ ! -L "$installed_extension/$file" ] && [ -O "$installed_extension/$file" ] || fail "Cannot replace an unverified extension file"
+        entries=$((entries + 1))
+      done
+      find "$installed_extension" -print > "$temporary/extension-entries" && [ "$(wc -l < "$temporary/extension-entries")" -eq "$entries" ] || fail "Unexpected installed extension files"
+    fi
     extension_backup=$(mktemp -d "$install_dir/.ycoding-chrome-extension-backup.XXXXXX") || fail "Failed to reserve the Chrome extension rollback path"
     rmdir "$extension_backup" || fail "Failed to prepare the Chrome extension rollback path"
   fi
 fi
+interrupted=false
+transaction_move() {
+  [ "$interrupted" = false ] || exit 1
+  (trap '' HUP INT TERM; exec mv -f "$1" "$2")
+}
+trap 'interrupted=true' HUP INT TERM
 if [ "$operating_system" = "darwin" ]; then
   if [ "$helper_required" = true ]; then
     helper_candidate=$(mktemp "$install_dir/.ycoding-computer-helper.XXXXXX") || fail "Failed to create a computer helper install candidate"
@@ -769,31 +963,31 @@ if [ "$operating_system" = "darwin" ]; then
   if [ "$interaction_layout" = true ] && { [ -e "$install_dir/$computer_use_app" ] || [ -L "$install_dir/$computer_use_app" ]; }; then
     [ -d "$install_dir/$computer_use_app" ] && [ ! -L "$install_dir/$computer_use_app" ] && [ -O "$install_dir/$computer_use_app" ] || fail "Installed Computer Use app must be an owned directory"
     computer_use_backup=$(mktemp -d "$install_dir/.ycoding-computer-use-backup.XXXXXX") || fail "Failed to reserve the Computer Use app rollback path"
-    mv -f "$install_dir/$computer_use_app" "$computer_use_backup/$computer_use_app" || fail "Failed to preserve the superseded Computer Use app"
+    transaction_move "$install_dir/$computer_use_app" "$computer_use_backup/$computer_use_app" || fail "Failed to preserve the superseded Computer Use app"
   fi
   if [ -n "$helper_backup" ]; then
-    mv -f "$install_dir/$legacy_helper" "$helper_backup" || fail "Failed to preserve the installed computer helper"
+    transaction_move "$install_dir/$legacy_helper" "$helper_backup" || fail "Failed to preserve the installed computer helper"
     helper_backed_up=true
   fi
   if [ -n "$app_backup" ]; then
-    mv -f "$install_dir/$app_name" "$app_backup" || fail "Failed to preserve the installed computer helper app"
+    transaction_move "$install_dir/$app_name" "$app_backup" || fail "Failed to preserve the installed computer helper app"
     app_backed_up=true
   fi
   if [ -n "$legacy_app_backup" ]; then
-    mv -f "$install_dir/$legacy_app" "$legacy_app_backup" || fail "Failed to preserve the superseded computer helper app"
+    transaction_move "$install_dir/$legacy_app" "$legacy_app_backup" || fail "Failed to preserve the superseded computer helper app"
     legacy_app_backed_up=true
   fi
   if [ -n "$legacy_helper_backup" ]; then
-    mv -f "$install_dir/$legacy_helper" "$legacy_helper_backup" || fail "Failed to preserve the superseded computer helper"
+    transaction_move "$install_dir/$legacy_helper" "$legacy_helper_backup" || fail "Failed to preserve the superseded computer helper"
     legacy_helper_backed_up=true
   fi
   if [ "$helper_required" = true ]; then
-    mv -f "$helper_candidate" "$install_dir/$legacy_helper" || fail "Failed to install the computer helper"
+    transaction_move "$helper_candidate" "$install_dir/$legacy_helper" || fail "Failed to install the computer helper"
     helper_installed=true
     helper_candidate=
   fi
   if [ "$app_required" = true ]; then
-    mv -f "$app_candidate" "$install_dir/$app_name" || fail "Failed to install the computer helper app"
+    transaction_move "$app_candidate" "$install_dir/$app_name" || fail "Failed to install the computer helper app"
     app_installed=true
     app_candidate=
   fi
@@ -801,53 +995,65 @@ fi
 if [ "$extension_required" = true ]; then
   install_transaction=true
   if [ -n "$extension_backup" ]; then
-    mv -f "$install_dir/$extension_name" "$extension_backup" || fail "Failed to preserve the installed Chrome extension"
+    transaction_move "$install_dir/$extension_name" "$extension_backup" || fail "Failed to preserve the installed Chrome extension"
     extension_backed_up=true
   fi
-  mv -f "$extension_candidate" "$install_dir/$extension_name" || fail "Failed to install the Chrome extension"
+  transaction_move "$extension_candidate" "$install_dir/$extension_name" || fail "Failed to install the Chrome extension"
   extension_installed=true
   extension_candidate=
 fi
 install_transaction=true
 if [ -f "$install_dir/ycoding" ]; then
   binary_backup=$(mktemp "$install_dir/.ycoding-backup.XXXXXX") || fail "Failed to reserve the ycoding rollback path"
-  mv -f "$install_dir/ycoding" "$binary_backup" || fail "Failed to preserve the installed ycoding executable"
+  transaction_move "$install_dir/ycoding" "$binary_backup" || fail "Failed to preserve the installed ycoding executable"
   binary_backed_up=true
 fi
 if [ -f "$receipt" ]; then
   receipt_backup=$(mktemp "$install_dir/.ycoding-native-receipt-backup.XXXXXX") || fail "Failed to reserve the native release receipt rollback path"
-  mv -f "$receipt" "$receipt_backup" || fail "Failed to preserve the native release receipt"
+  transaction_move "$receipt" "$receipt_backup" || fail "Failed to preserve the native release receipt"
   receipt_backed_up=true
 fi
 if [ "$managed_runtime" = true ]; then
   runtime_backup=$(mktemp "$install_dir/.ycoding-runtime-backup.XXXXXX") || fail "Failed to reserve the runtime rollback path"
-  mv -f "$install_dir/ycoding-runtime" "$runtime_backup" || fail "Failed to preserve the installed runtime"
+  transaction_move "$install_dir/ycoding-runtime" "$runtime_backup" || fail "Failed to preserve the installed runtime"
   runtime_backed_up=true
 fi
 if [ -f "$install_dir/ycoding-chrome-host" ]; then
   chrome_host_backup=$(mktemp "$install_dir/.ycoding-chrome-host-backup.XXXXXX") || fail "Failed to reserve the Chrome host rollback path"
-  mv -f "$install_dir/ycoding-chrome-host" "$chrome_host_backup" || fail "Failed to preserve the installed Chrome host"
+  transaction_move "$install_dir/ycoding-chrome-host" "$chrome_host_backup" || fail "Failed to preserve the installed Chrome host"
   chrome_host_backed_up=true
 fi
 if [ -n "$runtime_candidate" ]; then
-  mv -f "$runtime_candidate" "$install_dir/ycoding-runtime" || fail "Failed to install ycoding-runtime"
+  transaction_move "$runtime_candidate" "$install_dir/ycoding-runtime" || fail "Failed to install ycoding-runtime"
   runtime_installed=true
   runtime_candidate=
 fi
 if [ -n "$chrome_host_candidate" ]; then
-  mv -f "$chrome_host_candidate" "$install_dir/ycoding-chrome-host" || fail "Failed to install ycoding-chrome-host"
+  transaction_move "$chrome_host_candidate" "$install_dir/ycoding-chrome-host" || fail "Failed to install ycoding-chrome-host"
   chrome_host_installed=true
   chrome_host_candidate=
 fi
-mv -f "$candidate" "$install_dir/ycoding" || fail "Failed to install ycoding"
+transaction_move "$candidate" "$install_dir/ycoding" || fail "Failed to install ycoding"
 binary_installed=true
 candidate=
+if [ -n "$desktop_stage" ]; then
+  desktop_swapping=true
+  if [ -e "$desktop" ] || [ -L "$desktop" ]; then
+    verify_desktop "$desktop"
+    transaction_move "$desktop" "$desktop_stage/previous" || fail "Failed to preserve the installed Desktop app"
+  fi
+  transaction_move "$desktop_stage/$desktop_name" "$desktop" || fail "Failed to install Desktop"
+fi
 if [ -n "$receipt_candidate" ]; then
-  mv -f "$receipt_candidate" "$receipt" || fail "Failed to install the native release receipt"
+  transaction_move "$receipt_candidate" "$receipt" || fail "Failed to install the native release receipt"
   receipt_installed=true
   receipt_candidate=
 fi
-install_transaction=false
+trap 'exit 1' HUP INT TERM
+[ "$interrupted" = false ] || exit 1
+install_transaction=false committed=true
+trap '' PIPE
+set +e
 if [ -n "$chrome_host_backup" ]; then rm -f "$chrome_host_backup"; fi
 if [ -n "$binary_backup" ]; then rm -f "$binary_backup"; fi
 if [ -n "$runtime_backup" ]; then rm -f "$runtime_backup"; fi
@@ -863,7 +1069,7 @@ if [ "$chrome_host_required" = true ]; then
 else
   unregister_chrome_host
 fi
-if [ "$cleaning_legacy_install" = true ]; then
+if [ "$cleaning_legacy_install" = true ] && [ "$pinned" = false ]; then
   if installed_native_in "$legacy_install_dir"; then
     for artifact in ycoding-computer-helper.app 'YCoding Computer Use.app' 'YCoding Interaction.app' ycoding-chrome-extension; do
       legacy_artifact="$legacy_install_dir/$artifact"
@@ -893,6 +1099,8 @@ legacy_helper_backup=
 extension_backup=
 
 printf 'Installed ycoding %s to %s/ycoding\n' "$version" "$install_dir"
+if [ -n "$desktop_stage" ]; then printf 'Installed YCoding Desktop %s to %s\n' "$version" "$desktop"; fi
+if [ "$pinned" = true ]; then exit 0; fi
 
 legacy_remains=false
 if ! same_directory "$legacy_install_dir" "$install_dir" && { [ -e "$legacy_install_dir/ycoding" ] || [ -L "$legacy_install_dir/ycoding" ]; }; then
@@ -952,12 +1160,19 @@ profile_has_install_dir() {
   ' "$profile"
 }
 
+if [ -L "$profile" ] || { [ -e "$profile" ] && { [ ! -f "$profile" ] || [ ! -O "$profile" ]; }; }; then
+  printf 'ycoding installer: Warning: cannot edit %s; add $HOME/.ycoding/bin to PATH manually.\n' "$profile" >&2
+  exit 0
+fi
 if ! profile_has_install_dir; then
   if [ -s "$profile" ]; then
     last_character=$(tail -c 1 "$profile" 2>/dev/null || true)
     if [ -n "$last_character" ]; then printf '\n' >>"$profile"; fi
   fi
-  printf '%s\n' "$path_line" >>"$profile"
+  if ! printf '%s\n' "$path_line" >>"$profile"; then
+    printf 'ycoding installer: Warning: add $HOME/.ycoding/bin to PATH manually.\n' >&2
+    exit 0
+  fi
   printf 'Added $HOME/.ycoding/bin to PATH in %s. Restart your shell to use ycoding.\n' "$profile"
   exit 0
 fi
