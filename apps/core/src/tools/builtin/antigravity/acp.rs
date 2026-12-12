@@ -4,7 +4,7 @@ use crate::{
     tools::context::{Context, policy::LeafPolicy},
 };
 use agent_client_protocol::v1::schema::{
-    InitializeResponse, NewSessionRequest, NewSessionResponse,
+    InitializeResponse, NewSessionRequest, NewSessionResponse, PromptCapabilities,
 };
 use std::{
     path::{Path, PathBuf},
@@ -81,7 +81,7 @@ impl Host {
         link: &Arc<()>,
         context: &Context,
         run: &mut Run,
-    ) -> Result<(llm::Model, i64, bool), Error> {
+    ) -> Result<(llm::Model, i64, PromptCapabilities), Error> {
         let options = selected_options(selection, slug)?;
         if !run.0.as_ref().is_some_and(|bound| {
             bound.executable == self.executable

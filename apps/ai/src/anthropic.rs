@@ -14,6 +14,49 @@ use ycoding_schema::{JsonValue, LosslessString, llm::ToolContent, parse_json};
 
 pub use crate::tool_schema::anthropic as tool_input_schema;
 
+pub const MAX_WAIT_SECONDS: u64 = 600;
+
+pub fn async_shell(request: &Request) -> bool {
+    let route = &request.model.route;
+    request.caller.is_some()
+        && route.id == "anthropic-messages"
+        && route.provider.0.as_str() == Some("anthropic")
+        && request.model.provider == route.provider
+        && matches!(route.transport, crate::route::Transport::Http(_))
+        && route.endpoint.base_url.trim_end_matches('/') == "https://api.anthropic.com/v1"
+        && route.endpoint.path == "/messages"
+        && route.endpoint.dynamic_path.is_none()
+        && matches!(&route.auth, crate::auth::Auth::Header { name, bearer: false, .. } if name == "x-api-key")
+        && matches!(
+            request.model.id.as_str(),
+            Some(
+                "claude-opus-4-8"
+                    | "claude-opus-5"
+                    | "claude-opus-5-5"
+                    | "claude-haiku-5-5"
+                    | "claude-sonnet-5"
+                    | "claude-sonnet-5-5"
+                    | "claude-fable-5"
+                    | "claude-fable-5-1"
+                    | "claude-fable-5-2"
+                    | "claude-mythos-5"
+                    | "claude-mythos-5-1"
+                    | "claude-mythos-5-2"
+            )
+        )
+        && !request
+            .tools
+            .iter()
+            .any(|tool| tool.name.as_str() == Some("wait"))
+        && request.tools.iter().any(|tool| {
+            tool.name.as_str() == Some("shell")
+                && tool.native.is_none()
+                && get(&tool.input_schema, "properties")
+                    .and_then(|properties| get(properties, "background"))
+                    .is_some()
+        })
+}
+
 pub struct AnthropicMessages;
 impl AnthropicMessages {
     pub fn parser(request: &Request) -> Parser {
@@ -402,6 +445,7 @@ fn thinking(request: &Request, capabilities: &Capabilities) -> Result<Option<Jso
 }
 pub fn lower(request: &Request) -> Result<JsonValue, Error> {
     let capabilities = anthropic_capabilities(&request.model.id);
+    let async_shell = async_shell(request);
     let mut breakpoints = Breakpoints {
         remaining: 4,
         dropped: 0,
@@ -410,29 +454,38 @@ pub fn lower(request: &Request) -> Result<JsonValue, Error> {
     let tools = if request.tools.is_empty() {
         None
     } else {
-        Some(JsonValue::Array(
-            request
-                .tools
-                .iter()
-                .map(|tool| {
-                    if !matches!(&tool.input_schema, JsonValue::Object(_)) {
-                        return Err(Error::invalid("Tool inputSchema must be a JSON object"));
-                    }
-                    let schema = tool_input_schema(&crate::tool_schema::model_compatibility(
-                        &tool.input_schema,
-                        request.model.tool_schema,
-                    ));
-                    Ok(breakpoints.attach(
-                        json::object([
-                            ("name", s(tool.name.clone())),
-                            ("description", s(tool.description.clone())),
-                            ("input_schema", schema),
-                        ]),
-                        tool.cache.as_ref(),
-                    ))
-                })
-                .collect::<Result<Vec<_>, Error>>()?,
-        ))
+        let mut definitions = request
+            .tools
+            .iter()
+            .map(|tool| {
+                if !matches!(&tool.input_schema, JsonValue::Object(_)) {
+                    return Err(Error::invalid("Tool inputSchema must be a JSON object"));
+                }
+                let schema = tool_input_schema(&crate::tool_schema::model_compatibility(
+                    &tool.input_schema,
+                    request.model.tool_schema,
+                ));
+                Ok(breakpoints.attach(
+                    json::object([
+                        ("name", s(tool.name.clone())),
+                        ("description", s(tool.description.clone())),
+                        ("input_schema", schema),
+                    ]),
+                    tool.cache.as_ref(),
+                ))
+            })
+            .collect::<Result<Vec<_>, Error>>()?;
+        if async_shell {
+            definitions.push(json::object([
+                ("type", s("wait_20261101")),
+                ("name", s("wait")),
+                (
+                    "max_wait_seconds",
+                    JsonValue::Number(MAX_WAIT_SECONDS as f64),
+                ),
+            ]));
+        }
+        Some(JsonValue::Array(definitions))
     };
     let system = if request.system.is_empty() {
         None
@@ -655,7 +708,18 @@ pub fn lower(request: &Request) -> Result<JsonValue, Error> {
                         ("tool_use_id", s(result.id.clone())),
                         ("content", value),
                     ]);
-                    if matches!(result.result, ToolResultValue::Error(_)) {
+                    if async_shell
+                        && result.name.as_str() == Some("shell")
+                        && result.provider_executed != Some(true)
+                        && let Some(status @ ("running" | "completed" | "failed")) = result
+                            .provider_metadata
+                            .as_ref()
+                            .and_then(|value| get(value, "anthropic"))
+                            .and_then(|state| get(state, "asyncShellStatus"))
+                            .and_then(json::text)
+                    {
+                        json::set(&mut block, "status", s(status));
+                    } else if matches!(result.result, ToolResultValue::Error(_)) {
                         json::set(&mut block, "is_error", JsonValue::Bool(true));
                     }
                     breakpoints.attach(block, result.cache.as_ref())

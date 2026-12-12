@@ -185,6 +185,27 @@ impl Stream {
                 if frame["subtype"] != "success" || frame["is_error"] != false {
                     return Err(provider_error(frame));
                 }
+                if let Some(message) = &mut self.message
+                    && !message.streamed
+                    && !self.earlier_output_unreported
+                    && !self.output_unreported
+                    && let Some(output) = frame["usage"]["output_tokens"]
+                        .as_u64()
+                        .filter(|total| *total <= MAX_TOKEN_COUNT)
+                        .and_then(|total| total.checked_sub(self.earlier_output))
+                        .and_then(|remaining| {
+                            remaining.checked_sub(
+                                self.usage.get("output_tokens").copied().unwrap_or_default(),
+                            )
+                        })
+                {
+                    message.usage.insert("output_tokens".into(), json!(output));
+                    message.thinking_tokens = message
+                        .usage
+                        .get("output_tokens_details")
+                        .and_then(|details| details["thinking_tokens"].as_u64())
+                        .filter(|thinking| *thinking <= output);
+                }
                 self.settle(tools, &mut output)?;
                 if self.completed.is_empty() {
                     return Err(invalid());
@@ -857,17 +878,8 @@ impl Message {
         if self.stop.is_none() {
             self.stop = receipt["stop_reason"].as_str().map(str::to_owned);
         }
-        let non_streamed_final = !self.streamed && self.stop.is_some();
         if let Some(usage) = receipt["usage"].as_object() {
-            self.merge_usage(usage, non_streamed_final, false);
-        }
-        if non_streamed_final && self.thinking_tokens.is_none() {
-            let usage = &receipt["usage"];
-            self.thinking_tokens = usage["output_tokens_details"]["thinking_tokens"]
-                .as_u64()
-                .zip(usage["output_tokens"].as_u64())
-                .filter(|(thinking, output)| thinking <= output)
-                .map(|(thinking, _)| thinking);
+            self.merge_usage(usage, false, false);
         }
         let content = receipt["content"].as_array().ok_or_else(invalid)?;
         for (index, part) in content.iter().enumerate() {

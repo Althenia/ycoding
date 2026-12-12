@@ -694,6 +694,22 @@ fn exchange_hash(parts: &[&str]) -> ExchangeKey {
         .expect("SHA-256 digest length")
 }
 
+fn account_exchange_key(
+    info: &Info,
+    endpoint: &str,
+    authorization: &str,
+    body: &str,
+) -> ExchangeKey {
+    exchange_hash(&[
+        endpoint,
+        authorization,
+        body,
+        info.integration_id().as_str().unwrap_or_default(),
+        &ycoding_schema::stringify_json(&ycoding_schema::JsonValue::String(info.id().clone())),
+        &info.account_generation().to_string(),
+    ])
+}
+
 struct ExchangeGuard {
     key: ExchangeKey,
     cell: Exchange,
@@ -955,6 +971,25 @@ pub fn stored(service: &Service, name: &str, config: &RemoteConfig) -> Result<Op
         .filter(|info| matches!(info.secret().domain(), Ok(credential::Value::OAuth(_)))))
 }
 
+pub(super) async fn current_account(
+    service: &Service,
+    expected: &Info,
+) -> Result<Option<Info>, Error> {
+    let service = service.clone();
+    let id = expected.id().clone();
+    let current = crate::exec::spawn_read_blocking(move || service.get(&id))
+        .await
+        .map_err(|_| Error::Storage)?
+        .map_err(|_| Error::Storage)?;
+    if current.as_ref().is_some_and(|info| {
+        info.integration_id() != expected.integration_id()
+            || info.account_generation() != expected.account_generation()
+    }) {
+        return Err(Error::NeedsAuth);
+    }
+    Ok(current)
+}
+
 pub async fn refresh(service: &Service, info: &Info, config: &RemoteConfig) -> Result<Info, Error> {
     renew(service, info, config, None).await
 }
@@ -967,6 +1002,14 @@ pub(crate) async fn renew(
     config: &RemoteConfig,
     challenge: Option<&str>,
 ) -> Result<Info, Error> {
+    if !info
+        .integration_id()
+        .as_str()
+        .is_some_and(|id| id.starts_with("mcp_"))
+        || current_account(service, info).await?.is_none()
+    {
+        return Err(Error::NeedsAuth);
+    }
     let mut current = info.clone();
     let mut replaced = false;
     loop {
@@ -976,26 +1019,18 @@ pub(crate) async fn renew(
         match Box::pin(exchange_refresh(service, &current, config, challenge)).await {
             Err(Error::IssuerMismatch) => return Err(Error::NeedsAuth),
             Err(Error::NeedsAuth) => {
-                let Some(latest) = service.get(current.id()).map_err(|_| Error::Storage)? else {
+                let Some(latest) = current_account(service, &current).await? else {
                     return Err(Error::NeedsAuth);
                 };
-                if latest.generation() == current.generation()
-                    && latest.account_generation() == current.account_generation()
-                {
+                if latest.generation() == current.generation() {
                     if service
-                        .remove_if_matching(
-                            current.id().clone(),
-                            current.generation(),
-                            current.account_generation(),
-                            now(),
-                        )
+                        .remove_mcp_if_matching(&current, now())
                         .await
                         .map_err(|_| Error::Storage)?
                     {
                         return Err(Error::NeedsAuth);
                     }
-                    let Some(latest) = service.get(current.id()).map_err(|_| Error::Storage)?
-                    else {
+                    let Some(latest) = current_account(service, &current).await? else {
                         return Err(Error::NeedsAuth);
                     };
                     if replaced || refresh_token(&latest)? == refresh_token(&current)? {
@@ -1090,11 +1125,12 @@ async fn exchange_refresh(
             ("refresh_token".into(), current_refresh.clone()),
         ],
     )?;
-    let key = exchange_hash(&[
+    let key = account_exchange_key(
+        info,
         endpoint.as_str(),
         authorization.as_deref().unwrap_or(""),
         &body,
-    ]);
+    );
     let mut leader_info = None;
     let (tokens, is_leader) = shared_exchange(endpoint.as_str(), key, &current_refresh, async {
         let mut tokens = Box::pin(send_token_request(
@@ -1115,13 +1151,7 @@ async fn exchange_refresh(
             now(),
         )?;
         leader_info = service
-            .update_if_matching(
-                info.id().clone(),
-                info.generation(),
-                info.account_generation(),
-                value,
-                now(),
-            )
+            .rotate_mcp_if_matching(info, value, now())
             .await
             .map_err(|_| Error::Storage)?;
         Ok(tokens)
@@ -1130,19 +1160,15 @@ async fn exchange_refresh(
     if is_leader {
         return match leader_info {
             Some(updated) => Ok(updated),
-            None => service
-                .get(info.id())
-                .map_err(|_| Error::Storage)?
+            None => current_account(service, info)
+                .await?
                 .ok_or(Error::NeedsAuth),
         };
     }
-    let latest = service
-        .get(info.id())
-        .map_err(|_| Error::Storage)?
+    let latest = current_account(service, info)
+        .await?
         .ok_or(Error::NeedsAuth)?;
-    if latest.generation() != info.generation()
-        || latest.account_generation() != info.account_generation()
-    {
+    if latest.generation() != info.generation() {
         return Ok(latest);
     }
     if matches!(
@@ -1161,20 +1187,13 @@ async fn exchange_refresh(
         now(),
     )?;
     match service
-        .update_if_matching(
-            info.id().clone(),
-            info.generation(),
-            info.account_generation(),
-            value,
-            now(),
-        )
+        .rotate_mcp_if_matching(info, value, now())
         .await
         .map_err(|_| Error::Storage)?
     {
         Some(updated) => Ok(updated),
-        None => service
-            .get(info.id())
-            .map_err(|_| Error::Storage)?
+        None => current_account(service, info)
+            .await?
             .ok_or(Error::NeedsAuth),
     }
 }
@@ -1359,7 +1378,7 @@ mod tests {
     }
 
     #[compio::test]
-    async fn concurrent_renew_bumps_account_generation_once_and_clears_exchanges() {
+    async fn concurrent_renew_bumps_only_token_generation_once_and_clears_exchanges() {
         let (gate, trigger_rx, done_tx) = TokenGate::pair();
         let server =
             MockOAuthServer::spawn(false, false, Some(gate), Some(Arc::new(Barrier::new(2)))).await;
@@ -1390,7 +1409,7 @@ mod tests {
                 ("client_secret", "csec"),
             ])
             .finish();
-        let key = exchange_hash(&[&token_endpoint, "", &body]);
+        let key = account_exchange_key(&info, &token_endpoint, "", &body);
 
         let release_task = spawn(async move {
             trigger_rx.await.unwrap();
@@ -1417,16 +1436,10 @@ mod tests {
         let first = first.unwrap();
         let second = second.unwrap();
         assert_eq!(server.token_hits.load(Ordering::SeqCst), 1);
-        assert_eq!(first.account_generation(), 1);
-        assert_eq!(second.account_generation(), 1);
-        assert_eq!(
-            credentials
-                .get(info.id())
-                .unwrap()
-                .unwrap()
-                .account_generation(),
-            1
-        );
+        assert_eq!(first.generation(), 1);
+        assert_eq!(first.account_generation(), info.account_generation());
+        assert_eq!(first, second);
+        assert_eq!(credentials.get(info.id()).unwrap().unwrap(), first);
 
         assert!(
             !EXCHANGES
@@ -1529,13 +1542,9 @@ mod tests {
                 .unwrap();
             let _ = done_tx.send(());
         });
-        let returned = renew(&credentials, &info, &config, None).await.unwrap();
+        let returned = renew(&credentials, &info, &config, None).await;
         reauth_task.await.unwrap();
-
-        let credential::Value::OAuth(oauth) = returned.secret().domain().unwrap() else {
-            panic!("expected oauth credential");
-        };
-        assert_eq!(oauth.access.as_str(), Some("interactive-winner"));
+        assert_eq!(returned, Err(Error::NeedsAuth));
         let stored = credentials.get(info.id()).unwrap().unwrap();
         let credential::Value::OAuth(stored_oauth) = stored.secret().domain().unwrap() else {
             panic!("expected oauth credential");

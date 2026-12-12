@@ -346,7 +346,15 @@ fn bundled_catalog_keeps_every_provider_and_its_source_pricing() {
         for (model, original) in record.models.iter().zip(&original.models) {
             assert_eq!(model.id, original.id);
             assert_eq!(model.cost, original.cost);
-            assert_eq!(model.limit, original.limit);
+            let mut expected = original.limit.clone();
+            let cap = config::DEFAULT_MODEL_CONTEXT_WINDOW_TOKENS;
+            expected.context =
+                ycoding_schema::schema::Int::new(expected.context.get().min(cap)).unwrap();
+            if let Some(input) = &mut expected.input {
+                *input = ycoding_schema::schema::Int::new(input.get().min(expected.context.get()))
+                    .unwrap();
+            }
+            assert_eq!(model.limit, expected);
         }
     }
     for (id, item) in providers.iter() {

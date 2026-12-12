@@ -271,7 +271,7 @@ impl Protocol for AcpProtocol {
 #[cfg(unix)]
 struct Live {
     provider: Prepared,
-    bridge: Bridge,
+    bridge: Option<Bridge>,
     name_map: downstream::NameMap,
     /// The outstanding `session/prompt`, or `None` while the session is parked between turns.
     prompt: Option<Prompt>,
@@ -294,15 +294,6 @@ struct Prepared {
     capacity: i64,
 }
 
-impl Prepared {
-    fn accepts_images(&self) -> bool {
-        self.initialized
-            .agent_capabilities
-            .prompt_capabilities
-            .image
-    }
-}
-
 #[cfg(unix)]
 #[allow(clippy::large_enum_variant)]
 enum SessionSlot {
@@ -312,12 +303,15 @@ enum SessionSlot {
 
 #[cfg(unix)]
 impl SessionSlot {
-    fn negotiated(&self) -> (i64, bool) {
+    fn negotiated(&self) -> (i64, schema::PromptCapabilities) {
         let provider = match self {
             Self::Live(live) => &live.provider,
             Self::Idle(provider) => provider,
         };
-        (provider.capacity, provider.accepts_images())
+        (
+            provider.capacity,
+            provider.connection.client.prompt_capabilities(),
+        )
     }
 
     async fn cancel(self) {
@@ -398,7 +392,7 @@ impl Host {
         selection: Selection,
         context: &crate::tools::context::Context,
         conversation: &Conversation,
-    ) -> Result<(llm::Model, i64, bool), Error> {
+    ) -> Result<(llm::Model, i64, schema::PromptCapabilities), Error> {
         let id = selection
             .options
             .iter()
@@ -413,9 +407,9 @@ impl Host {
             .as_ref()
             .map(SessionSlot::negotiated);
         #[cfg(not(unix))]
-        let existing: Option<(i64, bool)> = None;
-        let (capacity, images, prepared) = match existing {
-            Some((capacity, images)) => (capacity, images, None),
+        let existing: Option<(i64, schema::PromptCapabilities)> = None;
+        let (capacity, capabilities, prepared) = match existing {
+            Some((capacity, capabilities)) => (capacity, capabilities, None),
             None => {
                 let (connection, capacity, initialized) =
                     self.prepare(selection.clone(), context).await?;
@@ -424,7 +418,11 @@ impl Host {
                     initialized,
                     capacity,
                 };
-                (capacity, prepared.accepts_images(), Some(prepared))
+                (
+                    capacity,
+                    prepared.connection.client.prompt_capabilities(),
+                    Some(prepared),
+                )
             }
         };
         let mut route = Route::openai_chat();
@@ -442,7 +440,7 @@ impl Host {
         let mut model = route.model(id);
         model.defaults.context_limit = Some(capacity as f64);
         model.supports_temperature = false;
-        Ok((model, capacity, images))
+        Ok((model, capacity, capabilities))
     }
 }
 
@@ -626,30 +624,17 @@ async fn run(
                     }
                 }
             }
-            Ok(Resume::Turn { text, images }) => {
+            Ok(Resume::Turn { text, media }) => {
                 if host.ensure_not_denied(&context).is_err() {
                     previous.cancel().await;
                     return Err(ycoding_ai::Error::output(Error::Permission.to_string()));
                 }
-                if !images.is_empty() && !previous.provider.connection.client.accepts_images() {
-                    if let Some(rejection) =
-                        prompt_rejection(&history, &input.current_user_inputs, false)
-                    {
-                        tracing::warn!(%rejection, "ACP prompt rejected locally");
-                    } else {
-                        tracing::warn!(
-                            method = "session/prompt",
-                            protocol = "v1",
-                            branch = PromptRejectionBranch::ImagesNotNegotiated.as_str(),
-                            images_negotiated = false,
-                            "ACP prompt rejected locally"
-                        );
-                    }
-                    *slot = Some(SessionSlot::Live(previous));
-                    return Err(PromptRejectionBranch::ImagesNotNegotiated.error());
-                }
-                let text = match within_prompt_limit(text) {
-                    Ok(text) => text,
+                let blocks = match prompt_content_blocks(
+                    &previous.provider.connection.client,
+                    text,
+                    media,
+                ) {
+                    Ok(blocks) => blocks,
                     Err(error) => {
                         *slot = Some(SessionSlot::Live(previous));
                         return Err(error);
@@ -659,7 +644,7 @@ async fn run(
                 previous.prompt = Some(prompt_blocks(
                     &previous.provider.connection.client,
                     &previous.session,
-                    prompt_content_blocks(text, images),
+                    blocks,
                 ));
                 Some(previous)
             }
@@ -768,11 +753,6 @@ async fn run(
                 ))
             })
             .collect::<Result<Vec<_>, ycoding_ai::Error>>()?;
-        let bridge = Bridge::open_with_names(&definitions, &host.runtime, false)
-            .await
-            .map_err(|_| failed("could not start the MCP relay"))?;
-        let relay = bridge.relay();
-        let mcp: schema::McpServer = serde_json::from_value(json!({"name":downstream::YCODING_MCP_SERVER_NAME,"command":relay.command,"args":relay.args,"env":relay.env.iter().map(|(name,value)| json!({"name":name,"value":value})).collect::<Vec<_>>()})).map_err(|_| failed("invalid MCP relay configuration"))?;
         let prepared_connection = match recycled {
             Some(connection) => Some(connection),
             None => match prepared.lock().await.take() {
@@ -829,13 +809,34 @@ async fn run(
         if let Some(rejection) = prompt_rejection(
             &history,
             &input.current_user_inputs,
-            provider.connection.client.accepts_images(),
+            provider.connection.client.prompt_capabilities().image,
         ) {
             *slot = Some(SessionSlot::Idle(provider));
             tracing::warn!(%rejection, "ACP prompt rejected locally");
             return Err(rejection.branch.error());
         }
-        let request = build_session_request(&host.spawn.cwd, mcp, &system, &system_updates)?;
+        let bridge = if text_only {
+            None
+        } else {
+            Some(
+                Bridge::open_with_names(&definitions, &host.runtime, false)
+                    .await
+                    .map_err(|_| failed("could not start the MCP relay"))?,
+            )
+        };
+        let request = match build_session_request(
+            &host.spawn.cwd,
+            &provider.initialized,
+            bridge.as_ref().map(Bridge::relay),
+            &system,
+            &system_updates,
+        ) {
+            Ok(request) => request,
+            Err(error) => {
+                let _ = provider.connection.shutdown().await;
+                return Err(error);
+            }
+        };
         let session = async {
             let opened = provider
                 .connection
@@ -926,7 +927,7 @@ async fn run(
                 .ok_or_else(|| failed("no prompt is outstanding"))?;
             Box::pin(pump(
                 &mut live.provider.connection.client,
-                &mut live.bridge,
+                live.bridge.as_mut(),
                 prompt,
                 &live.session,
                 &tools,
@@ -1063,8 +1064,11 @@ fn send_prompt(
     history: &[Value],
     current_user_inputs: &[usize],
 ) -> Result<Prompt, ycoding_ai::Error> {
-    if let Some(rejection) = prompt_rejection(history, current_user_inputs, client.accepts_images())
-    {
+    if let Some(rejection) = prompt_rejection(
+        history,
+        current_user_inputs,
+        client.prompt_capabilities().image,
+    ) {
         tracing::warn!(%rejection, "ACP prompt rejected locally");
         return Err(rejection.branch.error());
     }
@@ -1077,12 +1081,11 @@ fn send_prompt(
     .ok_or_else(|| {
         ycoding_ai::Error::output("ACP provider session failed: invalid user message format")
     })?;
-    let text = within_prompt_limit(text)?;
-    let images = current_user_images(history, current_user_inputs);
+    let media = current_user_media(history, current_user_inputs);
     Ok(prompt_blocks(
         client,
         session,
-        prompt_content_blocks(text, images),
+        prompt_content_blocks(client, text, media)?,
     ))
 }
 
@@ -1145,8 +1148,8 @@ impl PromptRejectionBranch {
 fn part_order_code(part: &Value) -> char {
     if part["type"] == "text" && part["text"].is_string() {
         't'
-    } else if image_part(part).is_some() {
-        'i'
+    } else if let Some((mime, _)) = media_part(part) {
+        if mime.starts_with("image/") { 'i' } else { 'm' }
     } else {
         'o'
     }
@@ -1251,14 +1254,59 @@ impl std::fmt::Display for PromptRejection {
 }
 
 #[cfg(unix)]
-fn prompt_content_blocks(text: String, images: Vec<(String, String)>) -> Vec<schema::ContentBlock> {
-    let mut blocks = vec![schema::ContentBlock::from(text)];
-    blocks.extend(
-        images
-            .into_iter()
-            .map(|(mime, data)| schema::ContentBlock::Image(schema::ImageContent::new(data, mime))),
-    );
-    blocks
+fn prompt_content_blocks(
+    client: &Client,
+    text: String,
+    media: Vec<(String, String)>,
+) -> Result<Vec<schema::ContentBlock>, ycoding_ai::Error> {
+    use crate::resources::attachment_store::MAX_BYTES;
+    use openssl::base64::{decode_block, encode_block};
+    let caps = client.prompt_capabilities();
+    let mut blocks = vec![schema::ContentBlock::from(within_prompt_limit(text)?)];
+    let mut remaining = MAX_BYTES;
+    for (mime, data) in media {
+        if mime.starts_with("image/") {
+            if !caps.image {
+                return Err(PromptRejectionBranch::ImagesNotNegotiated.error());
+            }
+            blocks.push(schema::ContentBlock::Image(schema::ImageContent::new(
+                data, mime,
+            )));
+            continue;
+        }
+        let audio = mime.starts_with("audio/");
+        if (audio && !caps.audio) || (!audio && !caps.embedded_context) {
+            return Err(PromptRejectionBranch::UnreadablePart.error());
+        }
+        let invalid = || {
+            ycoding_ai::Error::invalid(
+                "ACP prompt media is malformed or exceeds the attachment budget",
+            )
+        };
+        if data.len() > remaining.div_ceil(3) * 4 || !data.len().is_multiple_of(4) {
+            return Err(invalid());
+        }
+        let bytes = decode_block(&data).map_err(|_| invalid())?;
+        if bytes.is_empty() || bytes.len() > remaining || encode_block(&bytes) != data {
+            return Err(invalid());
+        }
+        remaining -= bytes.len();
+        if audio {
+            blocks.push(schema::ContentBlock::Audio(schema::AudioContent::new(
+                data, mime,
+            )));
+        } else {
+            let hash = crate::cca::encoding::sha256_hex(&bytes);
+            let contents = schema::BlobResourceContents::new(data, format!("urn:sha256:{hash}"))
+                .mime_type(mime);
+            blocks.push(schema::ContentBlock::Resource(
+                schema::EmbeddedResource::new(
+                    schema::EmbeddedResourceResource::BlobResourceContents(contents),
+                ),
+            ));
+        }
+    }
+    Ok(blocks)
 }
 
 #[cfg(unix)]
@@ -1279,27 +1327,33 @@ fn prompt_blocks(
 #[cfg(unix)]
 fn build_session_request(
     cwd: &std::path::Path,
-    mcp: schema::McpServer,
+    initialized: &schema::InitializeResponse,
+    relay: Option<&crate::resources::provider_mcp::Relay>,
     system: &str,
     system_updates: &[String],
 ) -> Result<schema::NewSessionRequest, ycoding_ai::Error> {
-    let mut request = schema::NewSessionRequest::new(cwd).mcp_servers(vec![mcp]);
+    let mut request = schema::NewSessionRequest::new(cwd);
     let system_prompt = std::iter::once(system)
         .chain(system_updates.iter().map(String::as_str))
         .filter(|text| !text.is_empty())
         .collect::<Vec<_>>()
         .join("\n\n");
-    request.meta = Some(
-        json!({"antigravity":{
-            "eagerMcpServers": [downstream::YCODING_MCP_SERVER_NAME],
-            "systemPrompt": {"append": system_prompt}
-        }})
-        .as_object()
-        .ok_or_else(|| {
-            ycoding_ai::Error::output("ACP provider session failed: invalid session metadata")
-        })?
-        .clone(),
-    );
+    let mut meta = json!({"antigravity":{"systemPrompt":{"append":system_prompt}}});
+    if let Some(relay) = relay {
+        if super::client::antigravity_1_5_patch(initialized).is_some_and(|patch| patch < 26) {
+            return Err(ycoding_ai::Error::invalid(
+                "Update Antigravity CLI to 1.5.26 or later before using MCP tools; earlier releases can save private server credentials.",
+            ));
+        }
+        request.mcp_servers.push(serde_json::from_value(json!({
+            "name":downstream::YCODING_MCP_SERVER_NAME,
+            "command":relay.command,
+            "args":relay.args,
+            "env":relay.env.iter().map(|(name,value)| json!({"name":name,"value":value})).collect::<Vec<_>>()
+        })).map_err(|_| ycoding_ai::Error::output("ACP provider session failed: invalid MCP relay configuration"))?);
+        meta["antigravity"]["eagerMcpServers"] = json!([downstream::YCODING_MCP_SERVER_NAME]);
+    }
+    request.meta = meta.as_object().cloned();
     Ok(request)
 }
 
@@ -1314,7 +1368,7 @@ enum Resume {
     /// Start the next prompt on the same session with only the new user prompt content.
     Turn {
         text: String,
-        images: Vec<(String, String)>,
+        media: Vec<(String, String)>,
     },
     /// The conversation diverged from the session (edit, revert, compaction, changed
     /// instructions or tools) or the agent exited: open a new session with history.
@@ -1437,7 +1491,6 @@ fn resume_state(
     }
     let mut index = before;
     let mut current = Vec::new();
-    let mut images = Vec::new();
     let mut matched_inputs = 0;
     for message in tail {
         match message["role"].as_str() {
@@ -1446,14 +1499,6 @@ fn resume_state(
                 let Some(text) = user_prompt_text(message) else {
                     return Ok(Resume::Fresh("the conversation changed"));
                 };
-                if let Some(parts) = message["content"].as_array() {
-                    images.extend(
-                        parts
-                            .iter()
-                            .filter_map(image_part)
-                            .map(|(mime, data)| (mime.to_owned(), data.to_owned())),
-                    );
-                }
                 if current_user_inputs.contains(&index) {
                     matched_inputs += 1;
                 }
@@ -1473,14 +1518,22 @@ fn resume_state(
     if text.len() > PROMPT_TEXT_BYTES {
         return Ok(Resume::Fresh("the new prompt needs its own history budget"));
     }
-    Ok(Resume::Turn { text, images })
+    let media = current_user_media(history, current_user_inputs);
+    Ok(Resume::Turn { text, media })
 }
 
 #[cfg(unix)]
-fn image_part(part: &Value) -> Option<(&str, &str)> {
-    let mime = part["mediaType"]
-        .as_str()
-        .filter(|mime| mime.starts_with("image/"))?;
+fn media_part(part: &Value) -> Option<(&str, &str)> {
+    let mime = part["mediaType"].as_str().filter(|mime| {
+        *mime == "application/pdf"
+            || mime.split_once('/').is_some_and(|(kind, subtype)| {
+                matches!(kind, "image" | "audio" | "video")
+                    && !subtype.is_empty()
+                    && subtype
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b".+-_".contains(&b))
+            })
+    })?;
     (part["type"] == "file").then_some(())?;
     let data = part["data"].as_str().filter(|data| !data.is_empty())?;
     Some((mime, data))
@@ -1491,8 +1544,9 @@ fn user_prompt_text(message: &Value) -> Option<String> {
     let parts = message["content"]
         .as_array()?
         .iter()
-        .map(|part| match image_part(part) {
-            Some((mime, _)) => Some(format!("[image: {mime}]")),
+        .map(|part| match media_part(part) {
+            Some((mime, _)) if mime.starts_with("image/") => Some(format!("[image: {mime}]")),
+            Some((mime, _)) => Some(format!("[attachment: {mime}]")),
             None => (part["type"] == "text")
                 .then(|| part["text"].as_str().map(str::to_owned))
                 .flatten(),
@@ -1502,14 +1556,14 @@ fn user_prompt_text(message: &Value) -> Option<String> {
 }
 
 #[cfg(unix)]
-fn current_user_images(history: &[Value], current_user_inputs: &[usize]) -> Vec<(String, String)> {
+fn current_user_media(history: &[Value], current_user_inputs: &[usize]) -> Vec<(String, String)> {
     history
         .iter()
         .filter(|message| message["role"] == "user")
         .enumerate()
         .filter(|(index, _)| current_user_inputs.contains(index))
         .flat_map(|(_, message)| message["content"].as_array().into_iter().flatten())
-        .filter_map(image_part)
+        .filter_map(media_part)
         .map(|(mime, data)| (mime.to_owned(), data.to_owned()))
         .collect()
 }
@@ -1619,6 +1673,37 @@ fn answered(assistant: &Value) -> bool {
     }
 }
 
+fn history_json(message: &Value) -> Option<String> {
+    let attachment = |part: &Value| {
+        part["type"] == "file"
+            && part["mediaType"].as_str().is_some_and(|mime| {
+                mime == "application/pdf"
+                    || mime.starts_with("audio/")
+                    || mime.starts_with("video/")
+            })
+    };
+    let media = message["role"] == "user"
+        && message["content"]
+            .as_array()
+            .is_some_and(|parts| parts.iter().any(attachment));
+    if !media && !message[PROMPT_CONTEXT].is_boolean() && message[REPLAY_ANCHOR] != true {
+        return serde_json::to_string(message).ok();
+    }
+    let mut entry = message.as_object()?.clone();
+    entry.remove(REPLAY_ANCHOR);
+    entry.remove(PROMPT_CONTEXT);
+    if media && let Some(parts) = entry.get_mut("content").and_then(Value::as_array_mut) {
+        for part in parts {
+            if attachment(part)
+                && let Some(file) = part.as_object_mut()
+            {
+                file.remove("data");
+            }
+        }
+    }
+    serde_json::to_string(&entry).ok()
+}
+
 pub(crate) fn current_user_prompt(
     history: &[Value],
     current_user_inputs: &[usize],
@@ -1642,10 +1727,7 @@ pub(crate) fn current_user_prompt(
                 continue;
             }
             if message[REPLAY_ANCHOR] == true {
-                let mut entry = message.as_object()?.clone();
-                entry.remove(REPLAY_ANCHOR);
-                entry.remove(PROMPT_CONTEXT);
-                anchor = Some((previous.len(), serde_json::to_string(&entry).ok()?));
+                anchor = Some((previous.len(), history_json(message)?));
                 continue;
             }
         }
@@ -1668,13 +1750,7 @@ pub(crate) fn current_user_prompt(
     }
     let mut retained = Vec::new();
     for message in previous.iter().rev() {
-        let encoded = if message[PROMPT_CONTEXT].is_boolean() {
-            let mut entry = message.as_object()?.clone();
-            entry.remove(PROMPT_CONTEXT);
-            serde_json::to_string(&entry).ok()?
-        } else {
-            serde_json::to_string(message).ok()?
-        };
+        let encoded = history_json(message)?;
         let size = encoded.len() + usize::from(anchor.is_some() || !retained.is_empty());
         if size > available {
             break;
@@ -2734,6 +2810,13 @@ fn classify_prompt_error(error: agent_client_protocol::Error) -> ycoding_ai::Err
     if error.code == agent_client_protocol::ErrorCode::REQUEST_CANCELLED {
         return ycoding_ai::Error::interrupted();
     }
+    if error.code == agent_client_protocol::ErrorCode::INVALID_PARAMS {
+        let mut invalid = ycoding_ai::Error::invalid(
+            "ACP provider rejected the prompt parameters; check attachment format and size",
+        );
+        invalid.should_retry = Some(false);
+        return invalid;
+    }
     let data_message = error.data.as_ref().and_then(|data| {
         data.as_str()
             .or_else(|| data.get("message").and_then(Value::as_str))
@@ -2819,10 +2902,18 @@ fn classify_prompt_error(error: agent_client_protocol::Error) -> ycoding_ai::Err
 }
 
 #[cfg(unix)]
+async fn next_proposal(bridge: Option<&mut Bridge>) -> Option<Proposal> {
+    match bridge {
+        Some(bridge) => bridge.next().await,
+        None => std::future::pending().await,
+    }
+}
+
+#[cfg(unix)]
 #[allow(clippy::too_many_arguments)]
 async fn pump(
     client: &mut Client,
-    bridge: &mut Bridge,
+    mut bridge: Option<&mut Bridge>,
     prompt: &mut Prompt,
     session: &schema::SessionId,
     tools: &[Value],
@@ -2854,7 +2945,7 @@ async fn pump(
             }
             let event = futures_util::select_biased! {
                 event = client.incoming.recv().fuse() => FirstEvent::Incoming(event),
-                proposal = bridge.next().fuse() => FirstEvent::Proposal(proposal),
+                proposal = next_proposal(bridge.as_deref_mut()).fuse() => FirstEvent::Proposal(proposal),
                 response = (&mut *prompt).fuse() => FirstEvent::Response(response),
             };
             match event {
@@ -2944,7 +3035,7 @@ async fn pump(
         }
         let event = futures_util::select_biased! {
             event = client.incoming.recv().fuse() => BatchEvent::Incoming(event),
-            proposal = bridge.next().fuse() => BatchEvent::Proposal(proposal),
+            proposal = next_proposal(bridge.as_deref_mut()).fuse() => BatchEvent::Proposal(proposal),
             response = (&mut *prompt).fuse() => BatchEvent::Response(response),
             _ = crate::exec::sleep_until(deadline).fuse() => BatchEvent::Timeout,
         };

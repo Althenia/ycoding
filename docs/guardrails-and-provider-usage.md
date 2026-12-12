@@ -255,7 +255,7 @@ Provider results are cached by provider and credential identity. Credentials, ac
 
 ### Codex app-server configuration
 
-The optional local Codex app-server snapshot is separate from stored ChatGPT OAuth profiles. It never substitutes for a named profile's quota.
+The optional local Codex app-server runs only when configured globally at startup. Its snapshot is separate from stored ChatGPT OAuth profiles. It never substitutes for a named profile's quota.
 
 ```jsonc
 {
@@ -272,7 +272,7 @@ The optional local Codex app-server snapshot is separate from stored ChatGPT OAu
 
 YCoding executes the command directly with the configured argument array; it does not invoke a shell. Request timeouts are bounded between 100 milliseconds and 30 seconds, response buffering is capped at 1 MiB, and the child process is terminated after the snapshot attempt.
 
-The client performs the app-server sequence `initialize`, `initialized`, then `account/rateLimits/read` (with `excludeResetCreditDetails: true`). Additional returned limit IDs are preserved. Spark and future named lanes render separately instead of being collapsed into the general Codex row. Stored ChatGPT OAuth usage inquiries send `OAI-Product-Sku: CODEX` and `originator` (defaulting to `Codex Desktop` unless `CODEX_INTERNAL_ORIGINATOR_OVERRIDE` is set).
+The client performs the app-server sequence `initialize`, `initialized`, then `account/rateLimits/read` (with `excludeResetCreditDetails: true`). When the default and by-ID views report the same window, the client shows one window. Durations come from the report. Additional returned limit IDs are preserved. Spark and future named lanes render separately instead of being collapsed into the general Codex row. Stored ChatGPT OAuth usage inquiries send `OAI-Product-Sku: CODEX` and `originator` (defaulting to `Codex Desktop` unless `CODEX_INTERNAL_ORIGINATOR_OVERRIDE` is set).
 
 ## Public API
 

@@ -35,6 +35,10 @@ pub fn convert(
                                 None => content.push(llm::Part::Media(llm::Media { mime: file.mime.clone(), data: llm::MediaData::Bytes(bytes), filename: file.name.clone() })),
                             }
                         },
+                        Ok(bytes) if replay.model.provider_id.0.as_str() == Some("antigravity") && replay.metadata_key == "antigravity"
+                            && file.mime.as_str().is_some_and(|mime| mime == "application/pdf" || mime.starts_with("audio/") || mime.starts_with("video/")) => {
+                            content.push(llm::Part::Media(llm::Media { mime: file.mime.clone(), data: llm::MediaData::Bytes(bytes), filename: file.name.clone() }));
+                        },
                         Ok(_) => {
                             let path = attachments.absolute_path(&file.content).expect("verified attachment has a valid managed path");
                             content.push(llm::Part::Text(join(&["\n\nAttached managed file: ".into(), name.clone(), "\nMIME: ".into(), file.mime.clone(), "\nPath: ".into(), path.display().to_string().into(), "\nThe path is a read-only snapshot of the attachment; apply requested changes to the original file instead.\nSHA-256: ".into(), file.content.digest.0.clone(), "\nBytes: ".into(), file.content.bytes.get().to_string().into()], "").into()));
@@ -240,6 +244,59 @@ pub fn meaningful(text: &LosslessString) -> bool {
 mod tests {
     use super::{Replay, convert};
     use ycoding_schema::{DomainDecode, parse_json, session_message};
+
+    #[test]
+    fn antigravity_media_managed_files_are_native_only_for_the_acp_route() {
+        let workspace =
+            crate::resources::downstream::IsolatedWorkspace::new("ycoding-media-").unwrap();
+        let storage =
+            crate::resources::attachment_store::Store::new(workspace.path().to_owned()).unwrap();
+        let mut user = session_message::Info::decode(
+            &parse_json(
+                r#"{"type":"user","id":"msg_media","text":"Compare","time":{"created":3}}"#,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let session_message::Info::User(input) = &mut user else {
+            unreachable!()
+        };
+        let pdf = b"%PDF-1.7";
+        input.files = Some(vec![ycoding_schema::prompt::FileAttachment {
+            content: storage.import(pdf).unwrap(),
+            mime: "application/pdf".into(),
+            name: Some("example.pdf".into()),
+            description: None,
+            mention: None,
+        }]);
+        for (provider, key, native) in [
+            ("antigravity", "antigravity", true),
+            ("antigravity", "google", false),
+            ("other", "antigravity", false),
+        ] {
+            let replay = Replay {
+                model: ycoding_schema::model::Ref::decode(
+                    &parse_json(&format!(r#"{{"providerID":"{provider}","id":"test"}}"#)).unwrap(),
+                )
+                .unwrap(),
+                metadata_key: key.into(),
+                accounts: Default::default(),
+                states: Default::default(),
+                cache_shared_context: false,
+            };
+            let messages = convert(std::slice::from_ref(&user), &storage, &replay, None);
+            let file = &messages[0].content[1];
+            if native {
+                assert!(
+                    matches!(file, ycoding_ai::llm::Part::Media(media) if media.mime.as_str()==Some("application/pdf") && matches!(&media.data,ycoding_ai::llm::MediaData::Bytes(bytes) if bytes == pdf))
+                );
+            } else {
+                assert!(
+                    matches!(file, ycoding_ai::llm::Part::Text(text) if text.text.as_str().unwrap().contains("Attached managed file"))
+                );
+            }
+        }
+    }
 
     fn replayed(content: &str, message: &str) -> String {
         let assistant = session_message::Info::decode(

@@ -738,6 +738,14 @@ impl Service {
             let mut page = UsageStagePage::default();
             let mut totals = BTreeMap::<Vec<u8>, analytics::UsageCorrection>::new();
             for (row, reference) in rows {
+                if reference.provider.as_str() == Some("google")
+                    && reference.model.as_str().is_some_and(|model| {
+                        crate::session::usage::gemini_write_schedule(model, row.cell.bucket)
+                    })
+                    && row.tokens[0] > Decimal::default()
+                {
+                    continue;
+                }
                 let key = row.cell.key();
                 if !prices.contains_key(&reference) {
                     let cached = self

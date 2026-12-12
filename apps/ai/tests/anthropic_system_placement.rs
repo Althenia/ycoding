@@ -12,6 +12,75 @@ use ycoding_schema::{parse_json, stringify_json};
 
 const MODEL: &str = "claude-opus-5-5";
 
+#[test]
+fn async_shell_wait_is_exclusive_to_direct_supported_key_requests() {
+    use ycoding_ai::{
+        auth::{Auth, Credential, ProviderAuth},
+        llm::{Caller, ToolDefinition},
+    };
+    let mut req = request(vec![Message::user("Run tests")]);
+    req.caller = Some(Caller {
+        session_id: "ses_one".into(),
+        agent: "build".into(),
+        message_id: "msg_one".into(),
+    });
+    req.tools.push(ToolDefinition {
+        name: "shell".into(),
+        description: "Run a command".into(),
+        input_schema: parse_json(
+            r#"{"type":"object","properties":{"background":{"type":"boolean"}}}"#,
+        )
+        .unwrap(),
+        output_schema: None,
+        cache: None,
+        native: None,
+        metadata: None,
+    });
+    let direct = Route::anthropic_provider(ProviderAuth::ApiKey(Credential::value("fixture")));
+    let wire = |request: &Request| -> Value {
+        let prepared = request.model.route.prepare(request).unwrap();
+        serde_json::from_str(&prepared.encoded_body).unwrap()
+    };
+    for id in [
+        "claude-opus-4-8",
+        "claude-opus-5-5",
+        "claude-fable-5-2",
+        "claude-sonnet-5",
+        "claude-haiku-5-5",
+        "claude-mythos-5-1",
+    ] {
+        req.model = direct.model(id);
+        assert_eq!(
+            wire(&req)["tools"][1],
+            serde_json::json!({"name":"wait", "type":"wait_20261101", "max_wait_seconds":600}),
+            "{id}"
+        );
+    }
+    for id in [
+        "claude-opus-4-7",
+        "claude-haiku-5",
+        "claude-opus-5-6",
+        "anthropic/claude-opus-5-5",
+    ] {
+        req.model = direct.model(id);
+        assert_eq!(wire(&req)["tools"].as_array().unwrap().len(), 1);
+    }
+    let mut proxy = direct.clone();
+    proxy.endpoint.base_url = "https://example.invalid/v1".into();
+    let mut bearer = direct.clone();
+    bearer.auth = Auth::bearer(Credential::value("fixture"));
+    for route in [proxy, bearer, Route::anthropic()] {
+        req.model = route.model(MODEL);
+        assert_eq!(wire(&req)["tools"].as_array().unwrap().len(), 1);
+    }
+    req.model = direct.model(MODEL);
+    let mut custom = req.tools[0].clone();
+    custom.name = "wait".into();
+    req.tools.push(custom);
+    assert!(wire(&req)["tools"][1].get("input_schema").is_some());
+    assert_eq!(wire(&req)["tools"].as_array().unwrap().len(), 2);
+}
+
 fn request(messages: Vec<Message>) -> Request {
     let route = Route::anthropic();
     let mut request = Request::new(route.model(MODEL));

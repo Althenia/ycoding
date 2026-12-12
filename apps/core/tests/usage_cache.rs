@@ -254,7 +254,7 @@ fn summary_reuses_results_until_its_rows_or_prices_change() {
     assert_eq!(fixture.revision(), revision);
     assert_eq!(fixture.calls.load(Ordering::SeqCst), calls);
     project(&fixture.store, Some("renamed"));
-    assert!(fixture.service.usage_all().is_err());
+    assert_eq!(text(&fixture.service.usage_all().unwrap()), text(&first));
     fixture.publish();
     assert_ne!(fixture.revision(), revision);
     assert_eq!(
@@ -291,7 +291,7 @@ fn summary_reuses_results_until_its_rows_or_prices_change() {
         text(&first)
     );
     insert(&fixture.store, [60]);
-    assert!(fixture.service.usage_all().is_err());
+    assert_eq!(text(&fixture.service.usage_all().unwrap()), text(&first));
     fixture.publish();
     let inserted = {
         demand_support::prepare(&fixture.store.client(), None, &[]).unwrap();
@@ -300,7 +300,7 @@ fn summary_reuses_results_until_its_rows_or_prices_change() {
     .unwrap();
     assert_eq!(inserted.logical.get(), first.logical.get() + 1);
     delete(&fixture.store, 1);
-    assert!(fixture.service.usage_all().is_err());
+    assert_eq!(text(&fixture.service.usage_all().unwrap()), text(&inserted));
     fixture.publish();
     let deleted = {
         demand_support::prepare(&fixture.store.client(), None, &[]).unwrap();
@@ -406,6 +406,7 @@ fn reports_reuse_results_per_input_until_a_read_table_or_price_changes() {
     }
     assert_eq!(fixture.revision(), revision);
     assert_eq!(fixture.calls.load(Ordering::SeqCst), calls);
+    let mut previous = first;
     for change in 0..5 {
         match change {
             0 => project(&fixture.store, Some("renamed")),
@@ -420,11 +421,16 @@ fn reports_reuse_results_per_input_until_a_read_table_or_price_changes() {
                 fixture.views.invalidate();
             }
         }
-        for input in &inputs {
-            assert!(fixture.service.usage_report_all(input).is_err());
+        for (input, last_good) in inputs.iter().zip(&previous) {
+            let read = fixture.service.usage_report_all(input);
+            if change >= 3 {
+                assert!(read.is_err());
+            } else {
+                assert_eq!(&text(&read.unwrap()), last_good);
+            }
         }
         fixture.publish();
-        for input in &inputs {
+        for (input, last_good) in inputs.iter().zip(&mut previous) {
             assert_eq!(
                 text(
                     &{
@@ -451,6 +457,7 @@ fn reports_reuse_results_per_input_until_a_read_table_or_price_changes() {
                     .unwrap()
                 )
             );
+            *last_good = text(&fixture.service.usage_report_all(input).unwrap());
         }
     }
     fixture
@@ -527,4 +534,27 @@ fn repeated_bounded_queries_do_not_reprice_or_replace_the_stage() {
     );
     assert_eq!(fixture.revision(), revision);
     assert_eq!(fixture.calls.load(Ordering::SeqCst), calls);
+}
+
+#[test]
+fn catalog_cannot_reconstruct_missing_gemini_cache_charges() {
+    let _analytics = ANALYTICS.lock().unwrap_or_else(|error| error.into_inner());
+    let fixture = Fixture::new("gemini-cache");
+    let mut request = row(61);
+    request.time_created = 1_799_712_000_001;
+    request.model =
+        Document::new(parse_json(r#"{"providerID":"google","id":"gemini-4-neon"}"#).unwrap())
+            .unwrap();
+    fixture
+        .store
+        .submit(move |tx| UsageAnalyticsRequestTable::insert(tx, &request))
+        .unwrap()
+        .wait()
+        .unwrap();
+    fixture.publish();
+    let query = input(r#"{"group":"model","providerID":"google"}"#);
+    demand_support::prepare(&fixture.store.client(), None, std::slice::from_ref(&query)).unwrap();
+    let total = fixture.service.usage_report_all(&query).unwrap().total;
+    assert_eq!(total.logical.get(), 1);
+    assert_eq!(total.cost_coverage.unwrap().unpriced_requests.get(), 1);
 }

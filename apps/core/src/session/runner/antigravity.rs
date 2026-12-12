@@ -188,7 +188,7 @@ impl Local {
             run.cancel().await;
             return Err(Unresolved::other(host_error(error)));
         }
-        let (mut model, reported_context_window, images) = match route {
+        let (mut model, reported_context_window, capabilities) = match route {
             antigravity::Route::Acp => {
                 let acp_run = run.acp().await;
                 match host
@@ -224,8 +224,15 @@ impl Local {
             .ok_or_else(|| resolve_error(antigravity::Error::InvalidResponse))?;
         info.capabilities.tools = true;
         info.capabilities.input.push("text".into());
-        if images {
+        if capabilities.image {
             info.capabilities.input.push("image".into());
+        }
+        if capabilities.audio {
+            info.capabilities.input.push("audio".into());
+        }
+        if capabilities.embedded_context {
+            info.capabilities.input.push("video".into());
+            info.capabilities.input.push("pdf".into());
         }
         info.capabilities.output.push("text".into());
         Ok(Resolution {

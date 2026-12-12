@@ -179,6 +179,9 @@ impl Protocol for Codex {
         request: &Request,
         mut headers: HeaderMap,
     ) -> Result<HeaderMap, Error> {
+        for (_, header) in crate::openai_options::SCOPE_HEADERS {
+            headers.remove(header);
+        }
         if let Some(cache) = cache_key(request) {
             let cache = HeaderValue::from_str(cache)
                 .map_err(|_| Error::invalid("Invalid Codex affinity header"))?;

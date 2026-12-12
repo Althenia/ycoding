@@ -759,7 +759,7 @@ fn x_ratelimit_reset_retry_after_ms(
 ) -> Option<f64> {
     let mut exhausted_best: Option<f64> = None;
     let mut any_best: Option<f64> = None;
-    for scope in ["requests", "tokens"] {
+    for scope in ["requests", "tokens", "project-tokens"] {
         let reset_key = format!("x-ratelimit-reset-{scope}");
         let Some(value) = header_get(headers, &reset_key) else {
             continue;

@@ -408,6 +408,50 @@ impl Service {
         value: Secret,
         now: i64,
     ) -> Result<Option<Info>, Error> {
+        self.update_matching(
+            id,
+            expected_generation,
+            expected_account_generation,
+            None,
+            value,
+            now,
+        )
+        .await
+    }
+    pub(crate) async fn rotate_mcp_if_matching(
+        &self,
+        expected: &Info,
+        value: Secret,
+        now: i64,
+    ) -> Result<Option<Info>, Error> {
+        if !expected
+            .integration_id()
+            .as_str()
+            .is_some_and(|id| id.starts_with("mcp_"))
+            || !matches!((expected.secret().domain(), value.domain()),
+                (Ok(credential::Value::OAuth(old)), Ok(credential::Value::OAuth(new))) if old.method_id == new.method_id)
+        {
+            return Err(Error::InvalidCredential);
+        }
+        self.update_matching(
+            expected.id().clone(),
+            expected.generation(),
+            expected.account_generation(),
+            Some(expected.integration_id().clone()),
+            value,
+            now,
+        )
+        .await
+    }
+    async fn update_matching(
+        &self,
+        id: LosslessString,
+        expected_generation: i64,
+        expected_account_generation: i64,
+        rotating_integration: Option<LosslessString>,
+        value: Secret,
+        now: i64,
+    ) -> Result<Option<Info>, Error> {
         let replaced = id.clone();
         let updated = self
             .0
@@ -418,12 +462,17 @@ impl Service {
                 };
                 if row.generation != expected_generation
                     || row.account_generation != expected_account_generation
+                    || rotating_integration
+                        .as_ref()
+                        .is_some_and(|integration| row.integration_id.as_ref() != Some(integration))
                 {
                     return Ok(None);
                 }
                 if row.value != value {
                     row.generation = increment(tx, row.generation)?;
-                    row.account_generation = increment(tx, row.account_generation)?;
+                    if rotating_integration.is_none() {
+                        row.account_generation = increment(tx, row.account_generation)?;
+                    }
                 }
                 row.value = value;
                 row.time_updated = now;
@@ -497,6 +546,44 @@ impl Service {
         expected_account_generation: i64,
         now: i64,
     ) -> Result<bool, Error> {
+        self.remove_matching(
+            id,
+            expected_generation,
+            expected_account_generation,
+            None,
+            now,
+        )
+        .await
+    }
+    pub(crate) async fn remove_mcp_if_matching(
+        &self,
+        expected: &Info,
+        now: i64,
+    ) -> Result<bool, Error> {
+        if !expected
+            .integration_id()
+            .as_str()
+            .is_some_and(|id| id.starts_with("mcp_"))
+        {
+            return Err(Error::InvalidCredential);
+        }
+        self.remove_matching(
+            expected.id().clone(),
+            expected.generation(),
+            expected.account_generation(),
+            Some(expected.integration_id().clone()),
+            now,
+        )
+        .await
+    }
+    async fn remove_matching(
+        &self,
+        id: LosslessString,
+        expected_generation: i64,
+        expected_account_generation: i64,
+        expected_integration: Option<LosslessString>,
+        now: i64,
+    ) -> Result<bool, Error> {
         let removed = id.clone();
         let deleted = self
             .0
@@ -507,6 +594,9 @@ impl Service {
                 };
                 if selected.generation != expected_generation
                     || selected.account_generation != expected_account_generation
+                    || expected_integration.as_ref().is_some_and(|integration| {
+                        selected.integration_id.as_ref() != Some(integration)
+                    })
                 {
                     return Ok(false);
                 }

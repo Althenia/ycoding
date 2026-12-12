@@ -2040,3 +2040,29 @@ async fn should_retry_false_header_stops_retry_immediately_and_preserves_diagnos
     );
     finish(fixture).await;
 }
+
+#[compio::test]
+async fn hard_spend_limit_never_retries_another_model_on_the_same_profile() {
+    for body in [
+        r#"{"error":{"message":"Limit reached","code":"organization_spend_limit_exceeded"}}"#,
+        r#"{"error":{"message":"Limit reached","code":"project_spend_limit_exceeded"}}"#,
+        r#"{"error":{"message":"Limit reached","code":"api_key_spend_limit_exceeded"}}"#,
+        r#"{"error":{"message":"Limit reached","code":"organization_usage_limit_exceeded"}}"#,
+    ] {
+        let fixture = fixture(Setup {
+            fallbacks: r#"{"fake/fake-model":["fake/backup"]}"#,
+            replies: vec![Reply::Status(429, "", body), Reply::Stream(TEXT)],
+            ..Setup::default()
+        })
+        .await;
+        admit(&fixture.service, "input", "Respect spending limit").await;
+        assert!(
+            matches!(fixture.coordinator.run(&id()).await, Err(Error::Runner(error)) if error.r#type.as_str() == Some("provider.quota")),
+            "{body}"
+        );
+        assert_eq!(requested(&fixture.requests), ["fake-model"]);
+        assert!(fixture.slept.lock().unwrap().is_empty());
+        assert_eq!(terminals(&events(&fixture.store)), ["session.step.failed"]);
+        finish(fixture).await;
+    }
+}

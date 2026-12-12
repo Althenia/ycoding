@@ -110,6 +110,7 @@ pub struct Services {
 
 struct Work {
     attribution: Attribution,
+    async_shells: Option<react::AsyncShells>,
     assistant: session_message::Id,
     tasks: maitake_sync::Mutex<crate::exec::JoinSet<Outcome>>,
     cancellation: code_mode::Cancellation,
@@ -130,6 +131,7 @@ struct Work {
     model_fallback: Mutex<Option<(Metric, bool)>>,
     overflow: std::sync::atomic::AtomicBool,
     reroutable: std::sync::atomic::AtomicBool,
+    spend_limited: std::sync::atomic::AtomicBool,
     auth_rejected: std::sync::atomic::AtomicBool,
     text_only: bool,
     start_snapshot: Option<ycoding_schema::snapshot::Id>,
@@ -146,6 +148,7 @@ impl Work {
     ) -> Self {
         Self {
             attribution,
+            async_shells: None,
             assistant,
             tasks: maitake_sync::Mutex::new(crate::exec::JoinSet::new()),
             cancellation: code_mode::Cancellation::default(),
@@ -171,6 +174,7 @@ impl Work {
             model_fallback: Mutex::new(None),
             overflow: std::sync::atomic::AtomicBool::new(false),
             reroutable: std::sync::atomic::AtomicBool::new(false),
+            spend_limited: std::sync::atomic::AtomicBool::new(false),
             auth_rejected: std::sync::atomic::AtomicBool::new(false),
             text_only,
             start_snapshot,
@@ -2965,10 +2969,12 @@ impl Local {
                 }
                 prepared.tool_choice = Some(llm::ToolChoice::None);
             }
+            let system_parts = prepared.system.len();
             if let Some(run) = harness.as_ref() {
                 prepared.system =
                     harness_hooks::apply(&prepared.system, &run.version, &run.lessons);
             }
+            let guided = prepared.system.len() > system_parts;
             prepared.generation.max_tokens = prepared
                 .generation
                 .max_tokens
@@ -3588,6 +3594,23 @@ impl Local {
                 agent: agent.id.clone(),
                 message_id: assistant.as_lossless().clone(),
             });
+            let async_shells = if ycoding_ai::anthropic::async_shell(&prepared) {
+                let shells = match &local.0.shell_jobs {
+                    Some(jobs) => react::AsyncShells::restore(
+                        &mut prepared.messages,
+                        &loaded,
+                        jobs,
+                        &session.id,
+                    ),
+                    None => react::AsyncShells::default(),
+                };
+                shells
+                    .record_lost(&services.store, &session.id, services.clock.now())
+                    .await?;
+                Some(shells)
+            } else {
+                None
+            };
             if !promoted_input_ids.is_empty() {
                 current_input_ids = std::mem::take(&mut promoted_input_ids);
             }
@@ -3647,6 +3670,7 @@ impl Local {
                         .and_then(|snapshots| snapshots.capture())
                 },
             );
+            work.async_shells = async_shells;
             work.prior_route_usage = prior_route_usage;
             work.model_fallback = Mutex::new(route.fallback_metric.map(|metric| (metric, false)));
             work.abandoned_usage = Mutex::new(
@@ -3748,12 +3772,47 @@ impl Local {
             let flushed = publisher.flush(services.clock.now()).await;
             let settled = publisher.settle().await;
             let result = result.and_then(|end| flushed.and(settled).map(|()| end));
+            let result = match (&work.async_shells, result) {
+                (Some(shells), Ok(AttemptEnd::Finished)) if !publisher.waits.is_empty() => {
+                    publisher
+                        .answer_waits(shells, services.clock.as_ref())
+                        .await
+                        .map(|()| AttemptEnd::Finished)
+                }
+                (_, result) => result,
+            };
+            let served = usage::served_costs(
+                &resolved.info.cost,
+                &prepared,
+                publisher.settlement.as_ref(),
+                services.clock.now(),
+            );
             if let Some(settlement) = publisher.settlement.as_ref() {
+                let context = diagnostics::context(&prepared, settlement)
+                    .0
+                    .map(|value| value.get() as f64);
+                let cost = settlement.usage.as_ref().and_then(|report| {
+                    usage::estimated_cost_from_llm(
+                        &served,
+                        report,
+                        &usage::tokens(Some(report)),
+                        &prepared.model.route.id,
+                        context,
+                    )
+                });
+                diagnostics::record_provider_context(
+                    &prepared,
+                    settlement,
+                    local.is_subscription_selection(&selection, &saved),
+                    recalled,
+                    guided,
+                    cost,
+                );
                 *work.usage.lock().unwrap_or_else(|error| error.into_inner()) = Some(
                     with_usage(
                         ObjectEncoder::new(),
                         settlement,
-                        &resolved.info.cost,
+                        &served,
                         &prepared,
                         selection.provider_id.0.as_str().unwrap_or_default(),
                         &work,
@@ -3788,7 +3847,7 @@ impl Local {
                                     pending: Some(tracked.pending.clone()),
                                     usage: work.request_usage(
                                         None,
-                                        &resolved.info.cost,
+                                        &served,
                                         &prepared.model.route.id,
                                         None,
                                     ),
@@ -3814,7 +3873,7 @@ impl Local {
                             pending: Some(tracked.pending.clone()),
                             usage: work.request_usage(
                                 None,
-                                &resolved.info.cost,
+                                &served,
                                 &prepared.model.route.id,
                                 None,
                             ),
@@ -3822,12 +3881,32 @@ impl Local {
                         force = true;
                         continue;
                     }
+                    let mut next = next;
+                    if work
+                        .spend_limited
+                        .load(std::sync::atomic::Ordering::Relaxed)
+                    {
+                        while let Some(candidate) = next.as_ref().filter(|candidate| {
+                            candidate.provider_id == selection.provider_id
+                                && (candidate.profile.is_none()
+                                    || candidate.profile == selection.profile
+                                    || connection.as_ref().is_some_and(|selected| {
+                                        candidate
+                                            .profile
+                                            .as_ref()
+                                            .is_some_and(|profile| &profile.0 == selected.label())
+                                    }))
+                        }) {
+                            route.tried.push(candidate.clone());
+                            next = local.next_fallback(&primary, &selection, &route.tried, &saved);
+                        }
+                    }
                     if work.reroutable.load(std::sync::atomic::Ordering::Relaxed)
                         && let Some(next) = &next
                     {
                         prior_route_usage = prior_route_usage.add(work.request_usage(
                             None,
-                            &resolved.info.cost,
+                            &served,
                             &prepared.model.route.id,
                             None,
                         ));
@@ -3881,7 +3960,7 @@ impl Local {
                                 publisher.settlement.as_ref(),
                                 super::generation_meter::Outcome::Failed,
                             ),
-                            &resolved.info.cost,
+                            &served,
                             &prepared.model.route.id,
                             prepared.model.id.as_str().unwrap_or_default(),
                             publisher.settlement.as_ref().and_then(|settlement| {
@@ -3931,7 +4010,7 @@ impl Local {
                                 &agent.id,
                                 &work,
                                 (settlement, super::generation_meter::Outcome::Failed),
-                                &resolved.info.cost,
+                                &served,
                                 &prepared.model.route.id,
                                 prepared.model.id.as_str().unwrap_or_default(),
                                 settlement.and_then(|settlement| {
@@ -3966,7 +4045,7 @@ impl Local {
                                     ObjectEncoder::new().field("finish", finish(settlement.reason)),
                                 ),
                                 settlement,
-                                &resolved.info.cost,
+                                &served,
                                 &prepared,
                                 selection.provider_id.0.as_str().unwrap_or_default(),
                                 &work,
@@ -4018,7 +4097,7 @@ impl Local {
                                     Some(settlement),
                                     super::generation_meter::Outcome::Completed,
                                 ),
-                                &resolved.info.cost,
+                                &served,
                                 &prepared.model.route.id,
                                 prepared.model.id.as_str().unwrap_or_default(),
                                 diagnostics::context(&prepared, settlement)
@@ -4049,7 +4128,12 @@ impl Local {
                     continuation: publisher.continuation,
                     recovering: recovery,
                 },
-                recovery_used,
+                recovery_used
+                    || (observed_finish == Some(llm::FinishReason::Stop)
+                        && work
+                            .async_shells
+                            .as_ref()
+                            .is_some_and(|shells| !shells.running.is_empty())),
             );
             let decision = verdict.decision;
             if let Some(run) = harness.as_mut() {
@@ -4206,6 +4290,18 @@ impl Local {
                     {
                         work.overflow.store(
                             failure.context_overflow && !observed_output,
+                            std::sync::atomic::Ordering::Relaxed,
+                        );
+                        work.spend_limited.store(
+                            matches!(
+                                failure.code.as_deref(),
+                                Some(
+                                    "organization_spend_limit_exceeded"
+                                        | "project_spend_limit_exceeded"
+                                        | "api_key_spend_limit_exceeded"
+                                        | "organization_usage_limit_exceeded"
+                                )
+                            ),
                             std::sync::atomic::Ordering::Relaxed,
                         );
                         work.reroutable.store(
@@ -4395,6 +4491,7 @@ impl Local {
                 *dispatched = true;
             }
             let opening = Box::pin(services.executor.stream(request));
+            let mut async_shells = work.async_shells.clone();
             let provider_stalled = async || {
                 let stall = stall.as_ref().expect("goal stall enabled");
                 stall.record("provider.stalled", &model_unit).await?;
@@ -4506,6 +4603,22 @@ impl Local {
                 let settled = matches!(event, llm::Event::StepFinish { .. });
                 let output = Arc::get_mut(publisher).expect("publisher is exclusive between diagnostics");
                 let call = Box::pin(output.push(event, services.clock.now())).await?;
+                if let (Some(shells), Some(call)) = (&mut async_shells, &call) {
+                    if shells.duplicate(call) {
+                        output.enqueue("session.tool.failed", ObjectEncoder::new()
+                            .field("callID", &call.id)
+                            .field("executed", &false)
+                            .field("error", &ycoding_schema::session_error::Error {
+                                r#type: "tool.execution".into(),
+                                message: "Duplicate call or background command; the work was not started again.".into(),
+                            }).finish(), services.clock.now()).await?;
+                        continue;
+                    }
+                    if call.name.as_str() == Some("wait") {
+                        output.waits.push(call.clone());
+                        continue;
+                    }
+                }
                 if settled {
                     let (request, work, publisher) = (request.clone(), work.clone(), publisher.clone());
                     let local = self.clone();
@@ -4533,6 +4646,7 @@ impl Local {
                     let attribution = work.attribution.clone();
                     let progress_events = self.0.services.events.clone();
                     let progress_location = self.0.services.location.clone();
+                    let shell_jobs = self.0.shell_jobs.clone().filter(|_| async_shells.is_some() && react::background_shell(&call));
                     work.tasks.lock().await.spawn(async move {
                         let activity = stall::Activity::new(clock.clone());
                         let progress_activity = activity.clone();
@@ -4680,6 +4794,7 @@ impl Local {
                                     }
                                     None => structured,
                                 };
+                                let result_state = shell_jobs.as_ref().and_then(|jobs| react::shell_state(jobs, &session, &call.id, &structured));
                                 publish(
                                     &store,
                                     &session,
@@ -4691,6 +4806,7 @@ impl Local {
                                         .field("structured", &structured)
                                         .field("content", &output.content)
                                         .optional("result", &result)
+                                        .optional("resultState", &result_state)
                                         .finish(),
                                     clock.now(),
                                 )
@@ -5564,6 +5680,9 @@ impl Local {
         };
         for slot in evicted {
             slot.run.lock().await.cancel().await;
+        }
+        if let Some(host) = &self.0.services.claude {
+            host.accounts.prune_idle().await;
         }
     }
 

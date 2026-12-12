@@ -440,3 +440,19 @@ fn should_retry_header_and_reset_window_fallbacks() {
     body_delay.status = Some(429);
     assert_eq!(classify(body_delay).retry_after_ms, Some(1_500.0));
 }
+
+#[test]
+fn exhausted_project_tokens_contribute_to_reset_without_overriding_retry_after() {
+    let mut headers = BTreeMap::from([
+        ("x-ratelimit-remaining-project-tokens".into(), "0".into()),
+        ("x-ratelimit-reset-project-tokens".into(), "6m0s".into()),
+    ]);
+    assert_eq!(retry_after_ms(&headers, 0), Some(360_000.0));
+    headers.insert("x-ratelimit-remaining-tokens".into(), "0".into());
+    headers.insert("x-ratelimit-reset-tokens".into(), "3s".into());
+    assert_eq!(retry_after_ms(&headers, 0), Some(360_000.0));
+    headers.insert("x-ratelimit-remaining-project-tokens".into(), "100".into());
+    assert_eq!(retry_after_ms(&headers, 0), Some(3000.0));
+    headers.insert("retry-after".into(), "56".into());
+    assert_eq!(retry_after_ms(&headers, 0), Some(56_000.0));
+}

@@ -75,6 +75,15 @@ pub trait Jobs: Send + Sync {
     fn foreground(&self, job: &Job, background: Arc<WaitQueue>) -> Lease;
     fn background(&self, job: &Job) -> Lease;
     fn deliver(&self, notice: Notice) -> NoticeFuture;
+    fn deliver_with_outcome(
+        &self,
+        notice: Notice,
+        _exit: Option<Finite>,
+        _timeout: bool,
+        _memory_limit: bool,
+    ) -> NoticeFuture {
+        self.deliver(notice)
+    }
 }
 
 pub type Deliver = Arc<dyn Fn(SessionId, session_pending::Message) -> NoticeFuture + Send + Sync>;
@@ -174,6 +183,16 @@ impl Jobs for JobShells {
     }
 
     fn deliver(&self, notice: Notice) -> NoticeFuture {
+        self.deliver_with_outcome(notice, None, false, false)
+    }
+
+    fn deliver_with_outcome(
+        &self,
+        notice: Notice,
+        exit: Option<Finite>,
+        timeout: bool,
+        memory_limit: bool,
+    ) -> NoticeFuture {
         let (session_id, text, description, metadata, admitted, resume) = match notice {
             Notice::Steer { session_id, text } => (session_id, text, None, None, None, true),
             Notice::Completed {
@@ -195,6 +214,11 @@ impl Jobs for JobShells {
                         ObjectEncoder::new()
                             .field("source", "shell")
                             .field("state", state)
+                            .field("shellID", job.shell_id.as_str())
+                            .field("invocationID", job.call_id.as_str())
+                            .optional("exit", &exit)
+                            .optional("timeout", &timeout.then_some(true))
+                            .optional("memoryLimit", &memory_limit.then_some(true))
                             .finish(),
                     ),
                     Some(job.shell_id),
@@ -581,6 +605,10 @@ impl ShellTool {
         let jobs = self.jobs.clone();
         crate::exec::spawn(async move {
             let settled = settle_shell(&shell, &watch).await;
+            let outcome = settled.as_ref().ok().filter(|outcome| !outcome.killed);
+            let exit = outcome.and_then(|outcome| outcome.exit);
+            let timeout = outcome.is_some_and(|outcome| outcome.timeout);
+            let memory_limit = outcome.is_some_and(|outcome| outcome.memory_limit);
             let (state, text) = match settled {
                 Ok(outcome) if outcome.killed => ("cancelled", "Command cancelled".into()),
                 Ok(outcome) => ("completed", outcome.output),
@@ -590,12 +618,17 @@ impl ShellTool {
                 Err(error) => ("error", error.to_string()),
             };
             let delivered = jobs
-                .deliver(Notice::Completed {
-                    job,
-                    state,
-                    text,
-                    resume: true,
-                })
+                .deliver_with_outcome(
+                    Notice::Completed {
+                        job,
+                        state,
+                        text,
+                        resume: true,
+                    },
+                    exit,
+                    timeout,
+                    memory_limit,
+                )
                 .await;
             if delivered
                 .as_ref()

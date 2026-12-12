@@ -922,14 +922,20 @@ impl Store {
             subscription_type: current.subscription_type.clone(),
         }))
     }
-    pub async fn shutdown(&self) -> Result<(), Error> {
-        let sdk = self
-            .0
+    fn cached_sdk(&self) -> Option<sdk::Sdk> {
+        self.0
             .sdk
             .lock()
             .ok()
-            .and_then(|guard| guard.as_ref().ok().map(CachedSdk::get));
-        if let Some(sdk) = sdk {
+            .and_then(|guard| guard.as_ref().ok().map(CachedSdk::get))
+    }
+    pub(crate) async fn prune_idle(&self) {
+        if let Some(sdk) = self.cached_sdk() {
+            sdk.prune_idle().await;
+        }
+    }
+    pub async fn shutdown(&self) -> Result<(), Error> {
+        if let Some(sdk) = self.cached_sdk() {
             sdk.close().await;
         }
         let mut tasks = {

@@ -512,6 +512,7 @@ impl Connection {
                 let enabled = !matches!(config.oauth, Some(ycoding_schema::mcp::OAuth::Disabled));
                 let http = Renewal::new(
                     super::http::Http::new(server, config, handler.hooks.credentials.as_ref())
+                        .await
                         .map_err(|_| Error::Storage)?,
                     renewal.clone(),
                     app_session_expired.clone(),

@@ -38,6 +38,7 @@ struct State {
     refresh: BTreeSet<String>,
     refresh_requests: Vec<String>,
     unauthorized: usize,
+    tool_calls: usize,
     issued: usize,
     discovery: Option<Arc<Barrier>>,
     hook: Option<Hook>,
@@ -59,6 +60,7 @@ impl Server {
             refresh: refresh.iter().map(|value| (*value).to_owned()).collect(),
             refresh_requests: Vec::new(),
             unauthorized: 0,
+            tool_calls: 0,
             issued: 0,
             discovery: None,
             hook: None,
@@ -231,6 +233,7 @@ async fn serve(mut stream: TcpStream, state: Arc<Mutex<State>>, base: String) {
                 .to_owned();
             let authorized = {
                 let mut state = state.lock().unwrap();
+                state.tool_calls += usize::from(body["method"] == "tools/call");
                 let authorized = state.access.contains(&token);
                 state.unauthorized += usize::from(!authorized);
                 authorized
@@ -452,6 +455,88 @@ async fn each_rotated_refresh_token_is_persisted_and_refreshed_again_mid_session
 }
 
 #[compio::test]
+async fn open_connection_rejects_replacement_before_sending_tool_or_refresh() {
+    bounded(async {
+        let server = Server::new(
+            true,
+            &["original", "replacement"],
+            &["refresh-0", "refresh-new"],
+        )
+        .await;
+        let store = store();
+        let credentials = credential::Service::new(store.client());
+        let original = credential(
+            &credentials,
+            &server,
+            "credential",
+            "default",
+            "original",
+            "refresh-0",
+        )
+        .await;
+        let connection = connect(&server, &credentials).await.unwrap();
+        let replacement = credential(
+            &credentials,
+            &server,
+            "credential",
+            "default",
+            "replacement",
+            "refresh-new",
+        )
+        .await;
+        assert_eq!(original.id(), replacement.id());
+        assert_ne!(
+            original.account_generation(),
+            replacement.account_generation()
+        );
+        assert!(connection.call_tool("echo", json!({}), None).await.is_err());
+        assert_eq!(server.state.lock().unwrap().tool_calls, 0);
+        assert_eq!(
+            oauth::refresh(&credentials, &original, &server.remote()).await,
+            Err(oauth::Error::NeedsAuth)
+        );
+        assert!(server.refresh_requests().is_empty());
+        assert_eq!(
+            credentials.get(original.id()).unwrap().unwrap(),
+            replacement
+        );
+        connection.close().await.unwrap();
+        let fresh = connect(&server, &credentials).await.unwrap();
+        assert_eq!(echo(&fresh).await, ["served with replacement"]);
+        fresh.close().await.unwrap();
+        credentials.shutdown().await.unwrap();
+        server.close().await;
+    })
+    .await;
+}
+
+#[compio::test]
+async fn recycled_credential_id_cannot_move_an_open_connection_between_integrations() {
+    bounded(async {
+        let server = Server::new(true, &["original", "replacement"], &["refresh-0"]).await;
+        let store = store();
+        let credentials = credential::Service::new(store.client());
+        let original = credential(&credentials, &server, "credential", "default", "original", "refresh-0").await;
+        let connection = connect(&server, &credentials).await.unwrap();
+        credentials.remove(original.id().clone(), 2).await.unwrap();
+        let other = oauth::integration_id("other", &server.remote().url).unwrap();
+        let secret = oauth::to_credential(&other, &server.remote().url,
+            &json!({"access_token":"replacement", "refresh_token":"refresh-other", "token_type":"Bearer"}), Some(&client()), 3).unwrap();
+        let replacement = credentials.create(original.id().clone(), other, None, secret, 3).await.unwrap();
+        assert_eq!(original.account_generation(), replacement.account_generation());
+        assert_ne!(original.integration_id(), replacement.integration_id());
+        assert!(connection.call_tool("echo", json!({}), None).await.is_err());
+        assert_eq!(server.state.lock().unwrap().tool_calls, 0);
+        assert_eq!(oauth::refresh(&credentials, &original, &server.remote()).await, Err(oauth::Error::NeedsAuth));
+        assert!(server.refresh_requests().is_empty());
+        assert_eq!(credentials.get(original.id()).unwrap().unwrap(), replacement);
+        connection.close().await.unwrap();
+        credentials.shutdown().await.unwrap();
+        server.close().await;
+    }).await;
+}
+
+#[compio::test]
 async fn connection_holding_a_superseded_token_adopts_another_connections_rotation() {
     bounded(async {
         let server = Server::new(true, &["access-0"], &["refresh-0"]).await;
@@ -670,13 +755,13 @@ async fn refresh_rejected_because_another_process_rotated_first_retries_with_the
         let hook: Hook = {
             let state = server.state.clone();
             let credentials = credentials.clone();
-            let id = info.id().clone();
+            let pinned = info.clone();
             let integration = server.integration();
             let url = server.remote().url;
             Arc::new(move |presented| {
                 let state = state.clone();
                 let credentials = credentials.clone();
-                let id = id.clone();
+                let pinned = pinned.clone();
                 let integration = integration.clone();
                 let url = url.clone();
                 Box::pin(async move {
@@ -696,7 +781,9 @@ async fn refresh_rejected_because_another_process_rotated_first_retries_with_the
                         2,
                     )
                     .unwrap();
-                    credentials.update(id, None, Some(value), 2).await.unwrap();
+                    let rotated = credentials.refresh(pinned.clone(), 2, async move { Ok(value) }).await.unwrap().unwrap();
+                    assert_eq!(rotated.account_generation(), pinned.account_generation());
+                    assert!(rotated.generation() > pinned.generation());
                 })
             })
         };

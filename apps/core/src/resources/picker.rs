@@ -3,7 +3,10 @@ use ycoding_schema::{JsonValue, model};
 
 const OPENAI: &str = "openai";
 const SPECIALTY_FAMILIES: [&str; 4] = ["gpt-pro", "o-pro", "gpt-image", "text-embedding"];
-const HEALTHCARE: [&str; 4] = [
+const HEALTHCARE: [&str; 7] = [
+    "gpt-6-luna-healthcare",
+    "gpt-6.1-terra-healthcare",
+    "gpt-6.3-astra-healthcare",
     "gpt-6-astra-healthcare",
     "gpt-6.1-sol-healthcare",
     "gpt-6.2-astra-healthcare",
@@ -49,7 +52,7 @@ pub fn speed(model: &model::Info) -> Option<Speed> {
         body(model, "service_tier").and_then(string),
         body(model, "speed").and_then(string),
     ) {
-        (Some("priority"), _) | (None, Some("fast")) => Tier::Fast,
+        (Some("priority" | "fast"), _) | (None, Some("fast")) => Tier::Fast,
         (Some("ultrafast"), _) => Tier::Ultrafast,
         _ => return None,
     };
@@ -65,7 +68,11 @@ fn kind(model: &model::Info) -> Kind {
         body(model, "reasoning"),
         Some(JsonValue::Object(reasoning)) if reasoning.get(&"mode".into()).and_then(string) == Some("pro")
     );
-    if pro || tier == Some("flex") {
+    let unsupported_ultrafast = tier == Some("ultrafast")
+        && model.model_id.as_str().is_some_and(|id| {
+            ycoding_ai::effort::gpt6(id) && !ycoding_ai::effort::supports_ultrafast(id)
+        });
+    if pro || tier == Some("flex") || unsupported_ultrafast {
         return Kind::Excluded;
     }
     if speed(model).is_some() {

@@ -50,6 +50,30 @@ impl Protocol for OpenAIResponses {
     fn lower(&self, request: &Request) -> Result<JsonValue, Error> {
         lower(request)
     }
+    fn wire_body(&self, request: &Request, body: JsonValue) -> Result<JsonValue, Error> {
+        if openai_options::direct_api(request) {
+            let model = get(&body, "model").and_then(json::text).unwrap_or_default();
+            let tier = get(&body, "service_tier").and_then(json::text);
+            if (tier == Some("ultrafast")
+                && crate::effort::gpt6(model)
+                && !crate::effort::supports_ultrafast(model))
+                || (tier == Some("flex") && crate::effort::gpt62_or_63(model))
+            {
+                return Err(Error::invalid(
+                    "Unsupported service_tier for this OpenAI model",
+                ));
+            }
+            if crate::effort::astra63(model)
+                && get(&body, "reasoning")
+                    .and_then(|v| get(v, "mode"))
+                    .and_then(json::text)
+                    == Some("pro")
+            {
+                return Err(Error::invalid("GPT-6.3 Astra does not support Pro mode"));
+            }
+        }
+        Ok(body)
+    }
     fn parser(&self, request: &Request) -> Box<dyn StreamParser> {
         Box::new(Self::resolved_parser(request))
     }
@@ -767,19 +791,16 @@ pub fn lower(request: &Request) -> Result<JsonValue, Error> {
         .and_then(|reasoning| get(reasoning, "effort"))
         .and_then(json::text)
         .is_some_and(|effort| effort != "none");
-    let gpt62 = openai_options::gpt62(&request.model.id);
+    let fixed_sampling = openai_options::fixed_sampling(request);
     let strip_temperature = active_reasoning
-        || gpt62
+        || fixed_sampling
         || ["openai-codex-responses", "openai-codex-websocket-responses"]
             .contains(&request.model.route.id.as_str());
-    let strip_top_p = gpt62;
-    if (strip_temperature || strip_top_p)
-        && let JsonValue::Object(fields) = &mut body
-    {
+    if strip_temperature && let JsonValue::Object(fields) = &mut body {
         let mut filtered = ycoding_schema::JsonObject::new();
         for (key, value) in fields.iter().filter(|(key, _)| {
-            !(strip_temperature && key.as_str() == Some("temperature")
-                || strip_top_p && key.as_str() == Some("top_p"))
+            !(key.as_str() == Some("temperature")
+                || fixed_sampling && key.as_str() == Some("top_p"))
         }) {
             filtered.insert(key.clone(), value.clone());
         }

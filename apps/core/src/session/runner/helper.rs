@@ -209,7 +209,12 @@ impl Local {
             }
             if let Some(report) = reported
                 && let Some(priced) = usage::estimated_cost_from_llm(
-                    &helper.costs,
+                    &usage::served_costs(
+                        &helper.costs,
+                        &request,
+                        Some(finish),
+                        services.clock.now(),
+                    ),
                     report,
                     &tokens,
                     &request.model.route.id,

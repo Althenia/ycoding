@@ -884,7 +884,12 @@ async fn consume_inner<S: Events>(
                         );
                         if let Some(report) = reported
                             && let Some(priced) = usage::estimated_cost_from_llm(
-                                &input.resolved.info.cost,
+                                &usage::served_costs(
+                                    &input.resolved.info.cost,
+                                    &input.request,
+                                    Some(&finish),
+                                    chrono::Utc::now().timestamp_millis(),
+                                ),
                                 report,
                                 &normalized,
                                 &input.request.model.route.id,

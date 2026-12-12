@@ -1134,6 +1134,23 @@ async fn rejected_refresh_reauthorizes_and_different_scope_challenges_each_repla
             .count(),
         3
     );
+    for scopes in [["alpha", "beta", "alpha"], ["one", "two", "three"]] {
+        server.state.lock().unwrap().scope_challenges =
+            scopes.into_iter().map(String::from).collect();
+        assert!(connection.prompt("hello", json!({}), None).await.is_err());
+        assert!(server.state.lock().unwrap().scope_challenges.is_empty());
+    }
+    assert_eq!(
+        server
+            .state
+            .lock()
+            .unwrap()
+            .requests
+            .iter()
+            .filter(|(_, path, _, _)| path == "/token")
+            .count(),
+        7
+    );
     {
         let mut state = server.state.lock().unwrap();
         state.rejected_refresh = true;

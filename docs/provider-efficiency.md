@@ -230,6 +230,14 @@ The Session rail and subagent economics intentionally omit a prefix-stability la
 
 OpenAI ChatGPT/Codex and Anthropic Claude Code connections retain the selected model's catalog prices instead of replacing them with zero. Their Session cost is an API-equivalent list-price estimate for comparing model usage; it is not the subscription invoice or remaining plan allowance. Provider quota reporting remains a separate read-only surface. Codex cache usage parsing is field-based: `cached_tokens` and `cache_write_tokens` remain separate categories regardless of model-family detection. The committed models.dev snapshot supplies release-time OpenAI and Anthropic master data, runtime refreshes may update it, and explicit context tiers take precedence over the `context_over_200k` field so GPT-5.6 long-context pricing starts at its documented 272K boundary.
 
+### Direct API estimates and subscription usage
+
+For public OpenAI Responses on GPT-6.2 Astra, GPT-6.2 Sol and GPT-6.3 Astra, the returned service tier determines the [token rates](https://developers.openai.com/api/docs/pricing) when reported. The long-context band starts above 272,000 input tokens. Fast (`priority` or `fast`) doubles Standard rates. GPT-6.2 Ultrafast uses three times Standard until March 1, 2027, 00:00 Pacific, then six times Standard. These are token estimates, not invoices or permission to use a tier. Organization and project restrictions still apply. A rejected tier never requests a cheaper or more expensive tier automatically.
+
+The [Gemini API caching schedule](https://aistudio.google.com/docs/caching#gemini-4-caching-pricing-changes) applies to eligible online Gemini 4 requests, not Antigravity subscriptions or Gemini 3. Starting January 12, 2027, writes cost 1.25 times the applicable tier’s base input rate. The estimator compares calendar dates; Google does not specify an activation hour. Batch and earlier writes have no surcharge. [GenerateContent](https://aistudio.google.com/docs/caching?generate-content=true) accepts `cacheControl.mode` set to `OFF` to stop new writes for that request. Existing cached prefixes can still be read at 0.05 times the input rate. The default minimum five-minute eligibility window is not a measured hit. Without a reported write count, uncached input alone cannot establish the new charge. YCoding does not synthesize writes from misses. When the reported counts cannot establish the new charge, the request remains unpriced even after a catalog refresh.
+
+[Machine monitoring](../specs/operational-monitoring.md) separates route and context cohorts. Compare cache hits, requested retention, estimated token costs and reported quota pressure independently. A subscription token estimate does not represent API spending or a measured quota deduction.
+
 ### Invalidation labels
 
 | Value                    | Interpretation                                                                 |

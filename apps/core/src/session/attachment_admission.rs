@@ -350,6 +350,35 @@ pub fn detect(bytes: &[u8]) -> &'static str {
     if at(4, b"ftyp") && (at(8, b"avif") || at(8, b"avis")) {
         return "image/avif";
     }
+    if at(0, b"RIFF") && at(8, b"WAVE") {
+        return "audio/wav";
+    }
+    if at(0, b"fLaC") {
+        return "audio/flac";
+    }
+    if at(0, b"ID3") && bytes.len() >= 10 && matches!(bytes[3], 2..=4) {
+        return "audio/mpeg";
+    }
+    if at(0, b"OggS") && (at(28, b"OpusHead") || at(28, b"\x01vorbis")) {
+        return "audio/ogg";
+    }
+    if at(4, b"ftyp")
+        && let Some(brand) = bytes.get(8..12)
+    {
+        match brand {
+            b"M4A " | b"M4B " => return "audio/mp4",
+            b"qt  " => return "video/quicktime",
+            b"isom" | b"iso2" | b"mp41" | b"mp42" | b"avc1" | b"M4V " => return "video/mp4",
+            _ => {}
+        }
+    }
+    if at(0, &[0x1a, 0x45, 0xdf, 0xa3])
+        && bytes[..bytes.len().min(64)]
+            .windows(7)
+            .any(|tag| tag == b"\x42\x82\x84webm")
+    {
+        return "video/webm";
+    }
     if text(bytes) {
         "text/plain"
     } else {
@@ -562,4 +591,17 @@ fn field<'a>(value: &'a JsonValue, path: &[&str]) -> Option<&'a JsonValue> {
         JsonValue::Object(object) => object.get(&(*key).into()),
         _ => None,
     })
+}
+
+#[test]
+fn antigravity_media_detection_checks_container_signatures() {
+    assert_eq!(detect(b"RIFF\x24\0\0\0WAVEfmt "), "audio/wav");
+    assert_eq!(detect(b"\0\0\0\x10ftypisom\0\0\0\0"), "video/mp4");
+    assert_eq!(detect(b"\0\0\0\x10ftypM4A \0\0\0\0"), "audio/mp4");
+    assert_eq!(detect(b"\0\0\0\x10ftypavif\0\0\0\0"), "image/avif");
+    assert_eq!(
+        detect(b"\0\0\0\x10ftypjunk\0\0\0\0"),
+        "application/octet-stream"
+    );
+    assert_eq!(detect(b"%PDF-1.7"), "application/pdf");
 }

@@ -75,7 +75,7 @@ At `resetAt <= now`, an expired Claude response window is omitted before direct 
 
 ### Codex and Spark
 
-When configured and OpenAI is available in the Location, YCoding invokes a Codex app-server process directly with an argv array, performs the documented `initialize`, `initialized`, and `account/rateLimits/read` (with `excludeResetCreditDetails: true`) sequence, then terminates the process. Its snapshot is a separate **Codex app-server** source with unknown account attribution, not a stored credential profile's quota, even if a stored profile has the same display name.
+When configured at startup in the trusted global configuration and OpenAI is available in the Location, YCoding invokes a Codex app-server process directly with an argv array, performs the documented `initialize`, `initialized`, and `account/rateLimits/read` (with `excludeResetCreditDetails: true`) sequence, then terminates the process. Its snapshot is a separate **Codex app-server** source with unknown account attribution, not a stored credential profile's quota, even if a stored profile has the same display name.
 
 A stored ChatGPT OAuth credential uses the provider-owned backend usage endpoint independently for that profile (sending `OAI-Product-Sku: CODEX` and `originator`, defaulting to `Codex Desktop` unless `CODEX_INTERNAL_ORIGINATOR_OVERRIDE` overrides it). Account routing uses the credential's account ID when present. Profile quota caches distinguish credential identity, account generation, and token generation; provider-local organization hints and response observations cannot cross account identities. A response observation without account provenance remains unbound rather than being assigned to a named profile.
 
@@ -114,7 +114,7 @@ No cache key contains a credential secret.
 }
 ```
 
-The command is executed without a shell. Timeout configuration is bounded from 100 milliseconds through 30 seconds. Response buffering is capped at 1 MiB, and the process is closed after success or failure.
+Only trusted global configuration at runtime startup can supply this command. Project files cannot enable it or override its arguments. The quota worker executes the command without a shell; a prepared read never launches it. The command and its cache belong to the runtime, not to a stored OAuth profile. Timeout configuration is bounded from 100 milliseconds through 30 seconds. Response buffering is capped at 1 MiB, and the process is closed after success or failure.
 
 ## API
 

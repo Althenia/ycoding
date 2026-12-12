@@ -1327,6 +1327,7 @@ impl Service {
         }
         let mut snapshot_rows = Vec::new();
         let mut sample_rows = Vec::new();
+        let mut observations = Vec::new();
         let mut pending_keys = Vec::new();
         {
             let Ok(persisted) = self.persisted.lock() else {
@@ -1439,6 +1440,9 @@ impl Service {
                         label: window.label.clone(),
                     });
                 }
+                if let Some(observation) = subscription_usage(snapshot, account.is_some()) {
+                    observations.push(observation);
+                }
                 pending_keys.push((
                     key,
                     PersistedSnapshot {
@@ -1467,6 +1471,16 @@ impl Service {
             && future.await.is_ok()
             && let Ok(mut persisted) = self.persisted.lock()
         {
+            for (route, used) in observations {
+                use ycoding_store::analytics::operations::{Metric, Outcome, record_workload};
+                record_workload(
+                    Metric::ProviderQuotaUsedBps,
+                    used,
+                    Outcome::Ok,
+                    route as u16,
+                    0,
+                );
+            }
             for (key, next) in pending_keys {
                 persisted
                     .entry(key)
@@ -1503,7 +1517,7 @@ impl Service {
                         .collect::<Result<_, _>>()?,
                     _ => return Err(Error::InvalidResponse),
                 };
-                let timeout_ms = match field(value, "timeoutMs") {
+                let timeout_ms = match field(value, "timeout_ms") {
                     None => None,
                     Some(JsonValue::Number(value)) => Some(*value),
                     _ => return Err(Error::InvalidResponse),
@@ -2820,6 +2834,31 @@ fn merge_claude_observation(
     }
     (merged, observation.windows)
 }
+fn subscription_usage(
+    snapshot: &Snapshot,
+    bound: bool,
+) -> Option<(ycoding_store::analytics::operations::ProviderRoute, u64)> {
+    use ycoding_store::analytics::operations::ProviderRoute;
+    if snapshot.status.as_str() != Some("available") {
+        return None;
+    }
+    let route = match (snapshot.provider_id.0.as_str()?, snapshot.source.as_str()?) {
+        ("openai", "provider_internal_api") if bound => ProviderRoute::Codex,
+        ("anthropic", "provider_internal_api") if bound => ProviderRoute::ClaudeCode,
+        ("antigravity", "local_client_rpc") => ProviderRoute::Antigravity,
+        _ => return None,
+    };
+    let used = snapshot
+        .windows
+        .iter()
+        .filter(|w| w.unit.as_str() == Some("percent") && w.unlimited != Some(true))
+        .filter_map(|w| w.used)
+        .filter(|n| (0.0..=100.0).contains(n))
+        .map(|n| (n * 100.0).round() as u64)
+        .max()?;
+    Some((route, used))
+}
+
 fn cache_key(provider: &provider::Id, credential: &Info) -> String {
     format!(
         "{:?}:{:?}",
@@ -2921,6 +2960,33 @@ mod pure_read_tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use ycoding_schema::{DomainDecode, parse_json};
     use ycoding_store::{Metadata, Options, Store, native};
+
+    #[test]
+    fn quota_feedback_requires_subscription_source_and_real_percentages() {
+        use ycoding_store::analytics::operations::ProviderRoute;
+        let mut snapshot = normalize_codex(
+            provider::Id("openai".into()),
+            "Codex",
+            1,
+            &parse_json(r#"{"primary":{"usedPercent":0},"secondary":{"usedPercent":86.25}}"#)
+                .unwrap(),
+            "provider_internal_api",
+            "best_effort",
+        )
+        .unwrap();
+        assert_eq!(
+            subscription_usage(&snapshot, true),
+            Some((ProviderRoute::Codex, 8625))
+        );
+        assert_eq!(subscription_usage(&snapshot, false), None);
+        snapshot.windows.truncate(1);
+        assert_eq!(
+            subscription_usage(&snapshot, true),
+            Some((ProviderRoute::Codex, 0))
+        );
+        snapshot.source = "provider_api".into();
+        assert_eq!(subscription_usage(&snapshot, true), None);
+    }
 
     #[compio::test]
     async fn prepared_forecast_keeps_a_partial_rejection_scoped_to_its_account_and_source() {

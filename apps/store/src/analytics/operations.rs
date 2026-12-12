@@ -99,6 +99,14 @@ labels!(Metric {
     CompactionHelperPasses => "compaction_helper_passes",
     CompactionLocalFallback => "compaction_local_fallback",
     HarnessEvaluation => "harness_evaluation",
+    ProviderInputTokens => "provider_input_tokens",
+    ProviderOutputTokens => "provider_output_tokens",
+    ProviderCacheReadTokens => "provider_cache_read_tokens",
+    ProviderCacheWriteTokens => "provider_cache_write_tokens",
+    ProviderCacheHit => "provider_cache_hit",
+    ProviderRetentionSeconds => "provider_retention_seconds",
+    ProviderEstimatedMicrousd => "provider_estimated_microusd",
+    ProviderQuotaUsedBps => "provider_quota_used_bps",
     ProviderQuotaRefresh => "provider_quota_refresh",
     QuotaModelFallback => "quota_model_fallback",
     ModelFallback => "model_fallback",
@@ -129,6 +137,37 @@ labels!(Outcome {
     Busy => "busy",
     Timeout => "timeout",
 });
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u16)]
+pub enum ProviderRoute {
+    OpenaiApi = 1,
+    Codex = 5,
+    AnthropicApi = 9,
+    ClaudeCode = 13,
+    GeminiApi = 17,
+    Antigravity = 21,
+}
+impl ProviderRoute {
+    pub fn cohort(self, recall: bool, harness: bool) -> u16 {
+        self as u16 + u16::from(recall) + 2 * u16::from(harness)
+    }
+    fn label(workload: u16) -> Option<&'static str> {
+        macro_rules! cohorts {
+            ($($route:literal),+) => {[$($route, concat!($route,"_recall"), concat!($route,"_harness"), concat!($route,"_recall_harness")),+]};
+        }
+        cohorts!(
+            "openai_api",
+            "codex",
+            "anthropic_api",
+            "claude_code",
+            "gemini_api",
+            "antigravity"
+        )
+        .get(usize::from(workload.checked_sub(1)?))
+        .copied()
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u16)]
@@ -294,7 +333,15 @@ impl Metric {
             | Self::AnalyticsRebuild
             | Self::AnalyticsQueueLagMicros
             | Self::AnalyticsExecutionMicros => "microseconds",
-            Self::RecallContextTokens => "tokens",
+            Self::RecallContextTokens
+            | Self::ProviderInputTokens
+            | Self::ProviderOutputTokens
+            | Self::ProviderCacheReadTokens
+            | Self::ProviderCacheWriteTokens => "tokens",
+            Self::ProviderRetentionSeconds => "seconds",
+            Self::ProviderEstimatedMicrousd => "micro_usd",
+            Self::ProviderQuotaUsedBps => "basis_points",
+
             Self::RecallTopBm25Milliscore => "bm25_x1000",
             Self::RecallTopCosineMilliscore => "cosine_plus_one_x1000",
             Self::TranscriptRetiredRows
@@ -314,6 +361,7 @@ impl Metric {
             | Self::CompactionHelperPasses
             | Self::CompactionLocalFallback
             | Self::HarnessEvaluation
+            | Self::ProviderCacheHit
             | Self::ProviderQuotaRefresh
             | Self::QuotaModelFallback
             | Self::ModelFallback
@@ -337,9 +385,17 @@ impl Metric {
             Self::RuntimeStall
             | Self::CoreReactorHeartbeatAgeMicros
             | Self::ReadReactorHeartbeatAgeMicros => IncidentClass::Runtime,
-            Self::QuotaModelFallback | Self::ProviderQuotaRefresh | Self::ModelFallback => {
-                IncidentClass::Provider
-            }
+            Self::ProviderInputTokens
+            | Self::ProviderOutputTokens
+            | Self::ProviderCacheReadTokens
+            | Self::ProviderCacheWriteTokens
+            | Self::ProviderCacheHit
+            | Self::ProviderRetentionSeconds
+            | Self::ProviderEstimatedMicrousd
+            | Self::ProviderQuotaUsedBps
+            | Self::QuotaModelFallback
+            | Self::ProviderQuotaRefresh
+            | Self::ModelFallback => IncidentClass::Provider,
             Self::CoreQueueWaitMicros | Self::BlockingQueueWaitMicros => IncidentClass::Queue,
             Self::RpcReadMicros | Self::RpcWriteMicros => IncidentClass::Rpc,
             Self::MoqEventFragmented

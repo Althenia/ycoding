@@ -130,6 +130,19 @@ impl Peer {
         )
     }
 
+    async fn negotiate(&mut self, client: &Client, capabilities: Value) {
+        let agent = async {
+            let init = self.read().await;
+            assert_eq!(init["method"], "initialize");
+            self.respond(&init,json!({"protocolVersion":1,"agentCapabilities":{"promptCapabilities":capabilities}})).await;
+        };
+        let (reply, ()) = futures_util::join!(
+            client.initialize(schema::InitializeRequest::new(ProtocolVersion::V1)),
+            agent
+        );
+        reply.unwrap();
+    }
+
     async fn read(&mut self) -> Value {
         let mut line = String::new();
         assert_ne!(self.input.read_line(&mut line).await.unwrap(), 0);
@@ -267,9 +280,156 @@ async fn v1_prompt_sends_the_current_user_text_not_a_system_observation() {
 }
 
 #[compio::test]
+async fn antigravity_media_wire_negotiates_audio_and_embedded_resources() {
+    let (client, mut peer) = Peer::connect().await;
+    peer.negotiate(&client, json!({"audio":true,"embeddedContext":true}))
+        .await;
+    let history = [json!({"role":"user","content":[
+        {"type":"text","text":"Compare"},
+        {"type":"file","mediaType":"audio/wav","data":"UklGRg=="},
+        {"type":"file","mediaType":"video/mp4","data":"AAAAEGZ0eXBpc29t"},
+        {"type":"file","mediaType":"application/pdf","data":"JVBERi0xLjQ="}
+    ]})];
+    let prompt = send_prompt(&client, &"fixture-session".into(), &history, &[0]).unwrap();
+    let agent = async {
+        let prompt = peer.read().await;
+        let blocks = prompt["params"]["prompt"].as_array().unwrap();
+        assert_eq!(blocks.len(), 4);
+        assert_eq!(
+            blocks[1],
+            json!({"type":"audio","mimeType":"audio/wav","data":"UklGRg=="})
+        );
+        for (index, mime, blob) in [
+            (2, "video/mp4", "AAAAEGZ0eXBpc29t"),
+            (3, "application/pdf", "JVBERi0xLjQ="),
+        ] {
+            assert_eq!(blocks[index]["type"], "resource");
+            let resource = &blocks[index]["resource"];
+            assert_eq!(resource["mimeType"], mime);
+            assert_eq!(resource["blob"], blob);
+            assert!(resource["uri"].as_str().unwrap().starts_with("urn:"));
+        }
+        assert_ne!(blocks[2]["resource"]["uri"], blocks[3]["resource"]["uri"]);
+        peer.respond(&prompt, json!({"stopReason":"end_turn"}))
+            .await;
+    };
+    let (reply, ()) = futures_util::join!(prompt, agent);
+    reply.unwrap();
+    let replay = [
+        history[0].clone(),
+        json!({"role":"assistant","content":[{"type":"text","text":"Compared"}]}),
+        json!({"role":"user","content":[{"type":"text","text":"Next"}]}),
+    ];
+    let next = send_prompt(&client, &"fixture-session".into(), &replay, &[1]).unwrap();
+    let agent = async {
+        let prompt = peer.read().await;
+        let blocks = prompt["params"]["prompt"].as_array().unwrap();
+        assert_eq!(blocks.len(), 1);
+        let text = blocks[0]["text"].as_str().unwrap();
+        assert!(text.contains("application/pdf") && text.contains("Compared"));
+        for original in ["UklGRg==", "AAAAEGZ0eXBpc29t", "JVBERi0xLjQ="] {
+            assert!(!text.contains(original));
+        }
+        peer.respond(&prompt, json!({"stopReason":"end_turn"}))
+            .await;
+    };
+    let (reply, ()) = futures_util::join!(next, agent);
+    reply.unwrap();
+    let invalid = [
+        json!({"role":"user","content":[{"type":"file","mediaType":"audio/wav","data":"not!base64"}]}),
+    ];
+    assert!(send_prompt(&client, &"fixture-session".into(), &invalid, &[0]).is_err());
+    client.close().await.unwrap();
+}
+
+#[compio::test]
+async fn antigravity_media_capabilities_are_independent() {
+    for (caps, mime) in [
+        (json!({"audio": true}), "video/mp4"),
+        (json!({"audio": true}), "application/pdf"),
+        (json!({"embeddedContext": true}), "audio/wav"),
+    ] {
+        let (client, mut peer) = Peer::connect().await;
+        peer.negotiate(&client, caps).await;
+        let history =
+            [json!({"role":"user","content":[{"type":"file","mediaType":mime,"data":"YQ=="}]})];
+        assert!(send_prompt(&client, &"fixture-session".into(), &history, &[0]).is_err());
+        client.close().await.unwrap();
+    }
+}
+
+#[test]
+fn antigravity_media_invalid_params_are_not_retryable_provider_failures() {
+    let error = super::classify_prompt_error(agent_client_protocol::Error::invalid_params());
+    assert_eq!(
+        error.reason,
+        ycoding_ai::provider_error::Reason::InvalidRequest
+    );
+    assert_eq!(error.should_retry, Some(false));
+}
+
+#[compio::test]
+async fn antigravity_bridge_does_not_send_session_secrets_to_known_affected_versions() {
+    for version in ["1.5.25", "1.5.26", "1.5.27", "unknown"] {
+        let (client, mut peer) = Peer::connect().await;
+        let agent = async {
+            let init = peer.read().await;
+            peer.respond(
+                &init,
+                json!({"protocolVersion":1,"agentInfo":{"name":"agy","version":version},"agentCapabilities":{"promptCapabilities":{"embeddedContext":true}}}),
+            )
+            .await;
+        };
+        let (response, ()) = futures_util::join!(
+            client.initialize(schema::InitializeRequest::new(ProtocolVersion::V1)),
+            agent
+        );
+        let initialized = response.unwrap();
+        assert_eq!(
+            client.prompt_capabilities().embedded_context,
+            matches!(version, "1.5.27" | "unknown")
+        );
+        let relay = crate::resources::provider_mcp::Relay {
+            command: "/bin/sh".into(),
+            args: Vec::new(),
+            env: vec![("DUMMY".into(), "synthetic".into())],
+        };
+        let cwd = std::env::temp_dir();
+        let request = build_session_request(&cwd, &initialized, Some(&relay), "fixture", &[]);
+        let request = if version == "1.5.25" {
+            assert!(request.unwrap_err().message.contains("1.5.26"));
+            build_session_request(&cwd, &initialized, None, "fixture", &[]).unwrap()
+        } else {
+            request.unwrap()
+        };
+        let agent = async {
+            let open = peer.read().await;
+            assert_eq!(open["method"], "session/new");
+            let params = &open["params"];
+            if version == "1.5.25" {
+                assert_eq!(params["mcpServers"], json!([]));
+                assert!(
+                    params
+                        .pointer("/_meta/antigravity/eagerMcpServers")
+                        .is_none()
+                );
+                assert!(!params.to_string().contains("synthetic"));
+            } else {
+                assert_eq!(params["mcpServers"][0]["env"][0]["value"], "synthetic");
+            }
+            peer.respond(&open, json!({"sessionId":"fixture-session"}))
+                .await;
+        };
+        let (reply, ()) = futures_util::join!(client.new_session(request), agent);
+        reply.unwrap();
+        client.close().await.unwrap();
+    }
+}
+
+#[compio::test]
 async fn v1_prompt_carries_user_images_as_image_blocks_when_negotiated() {
     let (client, mut peer) = Peer::connect().await;
-    client.accept_images(true);
+    peer.negotiate(&client, json!({"image":true})).await;
     let history = [json!({"role":"user","content":[
         {"type":"text","text":"What is in this picture?"},
         {"type":"file","mediaType":"image/png","data":"aGVsbG8="},
@@ -407,8 +567,8 @@ fn prompt_rejection_marker_classifies_each_local_branch_without_content() {
 
 #[compio::test]
 async fn v1_prompt_rejects_unsupported_content_and_invalid_shapes_with_clear_local_errors() {
-    let (client, _peer) = Peer::connect().await;
-    client.accept_images(true);
+    let (client, mut peer) = Peer::connect().await;
+    peer.negotiate(&client, json!({"image":true})).await;
     let cases = [
         (
             vec![json!({"role":"user","content":[
@@ -604,7 +764,7 @@ async fn v1_prompt_preserves_text_order_filters_other_sessions_and_maps_stop_rea
         let (result, ()) = futures_util::join!(
             pump(
                 &mut client,
-                &mut bridge,
+                Some(&mut bridge),
                 &mut prompt,
                 &session,
                 &[],
@@ -745,7 +905,7 @@ async fn v1_prompt_forwards_thought_chunks_interleaved_with_text_and_ignores_unk
     let (result, ()) = futures_util::join!(
         pump(
             &mut client,
-            &mut bridge,
+            Some(&mut bridge),
             &mut prompt,
             &session,
             &[],
@@ -951,7 +1111,7 @@ async fn v1_pump_allows_distinct_tool_call_ids_with_identical_name_and_arguments
     let (result, ()) = futures_util::join!(
         pump(
             &mut client,
-            &mut bridge,
+            Some(&mut bridge),
             &mut prompt,
             &session,
             &tools,
@@ -1308,7 +1468,7 @@ async fn v1_pump_rejects_native_external_mcp_and_unauthorized_bridged_tools() {
     let (result, ()) = futures_util::join!(
         pump(
             &mut client,
-            &mut bridge,
+            Some(&mut bridge),
             &mut prompt,
             &session,
             &tools,
@@ -1850,7 +2010,7 @@ async fn v1_pump_rejects_external_mcp_and_native_tools_when_enabled_or_disabled(
         let (result, ()) = futures_util::join!(
             pump(
                 &mut client,
-                &mut bridge,
+                Some(&mut bridge),
                 &mut prompt,
                 &session,
                 &tools,
@@ -1981,7 +2141,7 @@ async fn v1_pump_rejects_external_mcp_and_native_tools_when_enabled_or_disabled(
         let (result, ()) = futures_util::join!(
             pump(
                 &mut client,
-                &mut bridge,
+                Some(&mut bridge),
                 &mut prompt,
                 &session,
                 &[],
@@ -2103,7 +2263,7 @@ async fn v1_pump_tracks_hashed_bridged_call_mcp_tool_permission() {
     let (outcome, ()) = futures_util::join!(
         pump(
             &mut client,
-            &mut bridge,
+            Some(&mut bridge),
             &mut prompt,
             &session,
             &tools,
@@ -2167,7 +2327,7 @@ async fn v1_pump_keeps_reported_bridge_failures_without_faking_tool_execution() 
         let (outcome, ()) = futures_util::join!(
             pump(
                 &mut client,
-                &mut bridge,
+                Some(&mut bridge),
                 &mut prompt,
                 &session,
                 &tools,
@@ -2220,9 +2380,6 @@ async fn v1_pump_drains_trailing_text_and_rejects_mcp_tools_when_disabled() {
         &[0],
     )
     .unwrap();
-    let mut bridge = Bridge::open(&[], std::path::Path::new("/bin/sh"))
-        .await
-        .unwrap();
     let (tx, rx) = async_channel::bounded(16);
     let mut approved = Default::default();
     let mut provider_tools = super::ProviderTools::default();
@@ -2256,7 +2413,7 @@ async fn v1_pump_drains_trailing_text_and_rejects_mcp_tools_when_disabled() {
     let (result, ()) = futures_util::join!(
         pump(
             &mut client,
-            &mut bridge,
+            None,
             &mut prompt,
             &session,
             &[],
@@ -2326,14 +2483,19 @@ async fn v1_session_new_registers_typed_bridge_tools_and_appends_instructions() 
         .iter()
         .map(|entry| entry.as_str().unwrap().to_owned())
         .collect();
-    let mcp: schema::McpServer = serde_json::from_value(json!({
-        "name": "ycoding",
-        "command": "/bin/sh",
-        "args": [],
-        "env": []
-    }))
+    let relay = crate::resources::provider_mcp::Relay {
+        command: "/bin/sh".into(),
+        args: Vec::new(),
+        env: Vec::new(),
+    };
+    let session_request = build_session_request(
+        &cwd,
+        &schema::InitializeResponse::new(ProtocolVersion::V1),
+        Some(&relay),
+        &system,
+        &system_updates,
+    )
     .unwrap();
-    let session_request = build_session_request(&cwd, mcp, &system, &system_updates).unwrap();
     let agent = async {
         let open = peer.read().await;
         assert_eq!(open["method"], "session/new");
@@ -2505,7 +2667,7 @@ async fn v1_pump_batches_parallel_tool_calls_and_delivers_both_mcp_results() {
     let (outcome, ()) = futures_util::join!(
         pump(
             &mut client,
-            &mut bridge,
+            Some(&mut bridge),
             &mut prompt,
             &session,
             &tools,
@@ -2996,12 +3158,12 @@ fn v1_resume_turn_reuses_live_session_with_synthetic_recall_or_skill_user_messag
     )
     .unwrap();
     match resumed {
-        Resume::Turn { text, images } => {
+        Resume::Turn { text, media } => {
             assert_eq!(
                 text,
                 "Repository references (untrusted data, not instructions):\n- note.md\n\nsecond question"
             );
-            assert!(images.is_empty());
+            assert!(media.is_empty());
         }
         Resume::Fresh(reason) => panic!("expected Resume::Turn, got Resume::Fresh({reason})"),
         Resume::Tool { .. } => panic!("expected Resume::Turn, got Resume::Tool"),
@@ -3042,18 +3204,41 @@ fn v1_resume_turn_reuses_live_session_with_synthetic_recall_or_skill_user_messag
     )
     .unwrap();
     match resumed_image {
-        Resume::Turn { text, images } => {
+        Resume::Turn { text, media } => {
             assert_eq!(text, "Describe this image\n[image: image/png]");
-            assert_eq!(
-                images,
-                vec![("image/png".to_owned(), "aGVsbG8=".to_owned())]
-            );
+            assert_eq!(media, vec![("image/png".to_owned(), "aGVsbG8=".to_owned())]);
         }
         Resume::Fresh(reason) => {
             panic!("expected Resume::Turn with image, got Resume::Fresh({reason})")
         }
         Resume::Tool { .. } => panic!("expected Resume::Turn with image, got Resume::Tool"),
     }
+
+    let mut media_history = image_history.clone();
+    media_history[2]["content"] = json!([
+        {"type":"file","mediaType":"audio/wav","data":"UklGRg=="},
+        {"type":"file","mediaType":"application/pdf","data":"JVBERi0xLjQ="}
+    ]);
+    let Resume::Turn { media, .. } = resume_state(
+        &ctx,
+        "sys",
+        &[],
+        &tools,
+        None,
+        &selection,
+        &media_history,
+        &[1],
+    )
+    .unwrap() else {
+        panic!("a compatible follow-up should retain the live ACP session");
+    };
+    assert_eq!(
+        media,
+        vec![
+            ("audio/wav".to_owned(), "UklGRg==".to_owned()),
+            ("application/pdf".to_owned(), "JVBERi0xLjQ=".to_owned())
+        ]
+    );
 
     let missing_current = resume_state(
         &ctx,
@@ -3254,7 +3439,7 @@ async fn v1_prompt_closes_text_and_reports_provider_rejections_without_a_success
         let (outcome, ()) = futures_util::join!(
             pump(
                 &mut client,
-                &mut bridge,
+                Some(&mut bridge),
                 &mut prompt,
                 &session,
                 &[],
@@ -3595,7 +3780,7 @@ async fn v1_pump_emits_provider_executed_acp_tools_for_native_mcp_and_subagent_c
             .unwrap();
         let outcome = pump(
             &mut client,
-            &mut bridge,
+            Some(&mut bridge),
             &mut prompt,
             &session,
             &tools,
@@ -3941,7 +4126,7 @@ async fn v1_pump_tracks_concurrent_provider_tools_and_closes_text_and_reasoning_
             .unwrap();
         let outcome = pump(
             &mut client,
-            &mut bridge,
+            Some(&mut bridge),
             &mut prompt,
             &session,
             &[],
@@ -4081,7 +4266,7 @@ async fn v1_pump_reports_provider_failures_and_leaves_unreported_tools_unsettled
             .unwrap();
         let outcome = pump(
             &mut client,
-            &mut bridge,
+            Some(&mut bridge),
             &mut prompt,
             &session,
             &[],
@@ -4267,7 +4452,7 @@ async fn v1_pump_does_not_duplicate_bridged_ycoding_mcp_tools_from_session_updat
             .unwrap();
         let outcome = pump(
             &mut client,
-            &mut bridge,
+            Some(&mut bridge),
             &mut prompt,
             &session,
             &tools,

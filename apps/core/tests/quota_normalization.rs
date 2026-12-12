@@ -413,3 +413,43 @@ fn claude_promotional_and_currency_plus_codex_reset_after_seconds_normalize() {
     .unwrap();
     assert_eq!(codex.windows[0].reset_at.unwrap().get(), 130_000);
 }
+
+#[test]
+fn codex_dual_view_merges_one_bucket_and_preserves_reported_durations() {
+    let response = parse_json(r#"{
+        "rateLimits":{"limitId":"codex","primary":{"usedPercent":25,"windowDurationMins":15,"resetsAt":1730947200},"credits":{"balance":3}},
+        "rateLimitsByLimitId":{
+            "codex":{"primary":{"usedPercent":25,"windowDurationMins":15},"secondary":{"usedPercent":5},"credits":{"balance":3}},
+            "codex_spark":{"primary":{"usedPercent":4,"windowDurationMins":10080}}
+        },
+        "additionalRateLimits":[{"limitId":"codex_spark","rateLimit":{"primary":{"usedPercent":4,"windowDurationMins":10080}}}]
+    }"#).unwrap();
+    let result = normalize_codex(
+        provider::Id("openai".into()),
+        "Codex",
+        100,
+        &response,
+        "local_client_rpc",
+        "client_contract",
+    )
+    .unwrap();
+    assert_eq!(result.windows.len(), 4);
+    let find = |id: &str| {
+        result
+            .windows
+            .iter()
+            .find(|w| w.id.as_str() == Some(id))
+            .unwrap()
+    };
+    let primary = find("codex-primary");
+    assert_eq!(primary.used, Some(25.0));
+    assert_eq!(primary.period_seconds.unwrap().get(), 900);
+    assert_eq!(primary.reset_at.unwrap().get(), 1730947200000);
+    assert_eq!(primary.label.as_str(), Some("15-minute"));
+    assert_eq!(find("codex-secondary").label.as_str(), Some("Secondary"));
+    assert_eq!(find("codex-credits").remaining, Some(3.0));
+    assert_eq!(
+        find("codex_spark-primary").label.as_str(),
+        Some("Spark weekly")
+    );
+}

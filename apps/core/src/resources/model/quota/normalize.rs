@@ -326,30 +326,22 @@ pub fn normalize_codex(
     {
         snapshot.label = format!("{label} {}", capitalize(plan)).into();
     }
-    codex_windows(
-        &mut snapshot.windows,
-        global,
-        first(global, &["limitId", "limit_id"])
-            .and_then(text)
-            .unwrap_or("codex"),
-        false,
-        now,
-        field(global, "credits")
-            .filter(|value| **value != JsonValue::Null)
-            .or_else(|| field(root, "credits")),
-    )?;
+    let primary_id = first(global, &["limitId", "limit_id"])
+        .and_then(text)
+        .unwrap_or("codex");
+    let mut buckets = vec![(primary_id.to_owned(), global.clone())];
+    let mut merge = |id: &str, limits: &JsonValue| {
+        if let Some((_, previous)) = buckets.iter_mut().find(|(key, _)| key == id) {
+            *previous = crate::resources::catalog::merge_json(previous, limits);
+        } else {
+            buckets.push((id.to_owned(), limits.clone()));
+        }
+    };
     if let Some(JsonValue::Object(by_id)) =
         first(root, &["rateLimitsByLimitId", "rate_limits_by_limit_id"])
     {
         for (id, value) in by_id.iter() {
-            codex_windows(
-                &mut snapshot.windows,
-                value,
-                id.as_str().ok_or(Error::InvalidResponse)?,
-                true,
-                now,
-                None,
-            )?;
+            merge(id.as_str().ok_or(Error::InvalidResponse)?, value);
         }
     }
     if let Some(JsonValue::Array(additional)) =
@@ -374,8 +366,15 @@ pub fn normalize_codex(
             .and_then(text)
             .map(str::to_owned)
             .unwrap_or_else(|| format!("additional-{}", index + 1));
-            codex_windows(&mut snapshot.windows, limits, &id, true, now, None)?;
+            merge(&id, limits);
         }
+    }
+    for (id, limits) in buckets {
+        let named = id != primary_id;
+        let credits = field(&limits, "credits")
+            .filter(|value| **value != JsonValue::Null)
+            .or_else(|| if named { None } else { field(root, "credits") });
+        codex_windows(&mut snapshot.windows, &limits, &id, named, now, credits)?;
     }
     if let Some(credits) = first(root, &["rateLimitResetCredits", "rate_limit_reset_credits"])
         && let Some(available) = numeric(
@@ -423,12 +422,12 @@ fn codex_windows(
         (
             ["primary", "primaryWindow", "primary_window"],
             "primary",
-            "5-hour",
+            "Primary",
         ),
         (
             ["secondary", "secondaryWindow", "secondary_window"],
             "secondary",
-            "Weekly",
+            "Secondary",
         ),
     ] {
         let Some(value) = first(value, &keys).filter(|v| **v != JsonValue::Null) else {
@@ -463,6 +462,8 @@ fn codex_windows(
             }
         } else if named {
             format!("{label} {kind}")
+        } else if let Some(minutes) = minutes.filter(|n| *n > 0.0) {
+            format!("{minutes}-minute")
         } else {
             fallback.into()
         };
@@ -487,7 +488,7 @@ fn codex_windows(
         w.period_seconds = minutes.map(|n| integer((n * 60.0).trunc())).transpose()?;
         windows.push(w);
     }
-    if let Some(credits @ JsonValue::Object(_)) = credits.or_else(|| field(value, "credits")) {
+    if let Some(credits @ JsonValue::Object(_)) = credits {
         let unlimited = field(credits, "unlimited") == Some(&JsonValue::Bool(true));
         let balance = money(field(credits, "balance"))?.or_else(|| {
             (first(credits, &["hasCredits", "has_credits"]) == Some(&JsonValue::Bool(false)))

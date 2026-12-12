@@ -57,14 +57,23 @@ pub fn gpt6(id: &str) -> bool {
     }) {
         return false;
     }
-    gpt62(id)
+    gpt62_or_63(id)
         || matches!(
             dated(id),
             "gpt-6-luna" | "gpt-6-sol" | "gpt-6-astra" | "gpt-6.1-sol" | "gpt-6.1-terra"
         )
 }
-fn gpt62(id: &str) -> bool {
-    matches!(dated(id), "gpt-6.2-sol" | "gpt-6.2-astra")
+pub(crate) fn gpt62_or_63(id: &str) -> bool {
+    matches!(dated(id), "gpt-6.2-sol" | "gpt-6.2-astra") || astra63(id)
+}
+pub(crate) fn astra63(id: &str) -> bool {
+    dated(id) == "gpt-6.3-astra"
+}
+pub fn supports_ultrafast(id: &str) -> bool {
+    matches!(
+        dated(id),
+        "gpt-6-astra" | "gpt-6.1-sol" | "gpt-6.2-sol" | "gpt-6.2-astra"
+    )
 }
 pub fn anthropic_model(id: &str) -> bool {
     let id = id
@@ -169,7 +178,7 @@ pub fn mechanism(request: &Request) -> Option<Provider> {
     let id = request.model.id.as_str().unwrap_or_default();
     let router_model = id
         .strip_prefix("openai/")
-        .is_some_and(|id| gpt6(id) && !gpt62(id))
+        .is_some_and(|id| gpt6(id) && !gpt62_or_63(id))
         || matches!(
             id,
             "anthropic/claude-fable-5.1" | "anthropic/claude-fable-5-1" | "anthropic/claude-opus-5"
@@ -244,7 +253,7 @@ pub fn selected(request: &Request, provider: Provider) -> Option<String> {
 }
 pub fn default_effort(id: &str) -> Option<&'static str> {
     let id = id.rsplit('/').next().unwrap_or(id);
-    if dated(id) == "gpt-6-astra" || gpt62(id.strip_suffix("-fast").unwrap_or(id)) {
+    if dated(id) == "gpt-6-astra" || gpt62_or_63(id.strip_suffix("-fast").unwrap_or(id)) {
         return None;
     }
     if gpt6(id) {

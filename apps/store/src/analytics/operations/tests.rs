@@ -759,3 +759,31 @@ fn controlled_cost_growth_accuracy() {
         row.p95.unwrap()
     );
 }
+
+#[test]
+fn provider_context_cohorts_separate_auth_and_guidance_without_account_labels() {
+    let metric = Metric::parse("provider_input_tokens").unwrap();
+    assert_eq!(metric.unit(), "tokens");
+    let root = Root::new();
+    let mut db = root.open("1.0", "", DAY_MS);
+    append(
+        &mut db,
+        [(1, 12), (2, 28), (4, 100), (5, 44), (1, 14)]
+            .map(|(cohort, value)| sample(metric, DAY_MS + 1, value, Outcome::Ok, cohort)),
+    );
+    let report = db.report(DAY_MS + 2, 0).unwrap();
+    let groups: Vec<_> = report
+        .rows
+        .iter()
+        .map(|row| (row.cohort, row.samples, row.mean))
+        .collect();
+    assert_eq!(
+        groups,
+        [
+            (Some("openai_api"), 2, 13.0),
+            (Some("openai_api_recall"), 1, 28.0),
+            (Some("openai_api_recall_harness"), 1, 100.0),
+            (Some("codex"), 1, 44.0),
+        ]
+    );
+}

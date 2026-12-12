@@ -49,7 +49,12 @@ impl Local {
                 .as_ref()
                 .and_then(|report| {
                     usage::estimated_cost_from_llm(
-                        &recording.costs,
+                        &usage::served_costs(
+                            &recording.costs,
+                            request,
+                            Some(settlement),
+                            services.clock.now(),
+                        ),
                         report,
                         &tokens,
                         &request.model.route.id,
@@ -167,4 +172,72 @@ fn context_breakdown(request: &llm::Request) -> Result<ContextBreakdown, ycoding
         tool_calls: count(breakdown.tool_calls)?,
         other: count(breakdown.other)?,
     })
+}
+
+pub(super) fn record_provider_context(
+    request: &llm::Request,
+    finish: &llm::Finish,
+    subscription: bool,
+    recalled: bool,
+    guidance: bool,
+    cost: Option<f64>,
+) {
+    use ycoding_store::analytics::operations::{Metric, Outcome, ProviderRoute, record_workload};
+    let Some(report) = finish.usage.as_ref() else {
+        return;
+    };
+    let route = match (
+        request.model.provider.0.as_str(),
+        request.model.route.id.as_str(),
+        subscription,
+    ) {
+        (
+            Some("openai"),
+            "openai-responses" | "openai-responses-websocket" | "openai-chat",
+            false,
+        ) => ProviderRoute::OpenaiApi,
+        (Some("openai"), "openai-codex-responses" | "openai-codex-websocket-responses", _) => {
+            ProviderRoute::Codex
+        }
+        (Some("anthropic"), "anthropic-messages", false) => ProviderRoute::AnthropicApi,
+        (Some("anthropic"), "claude-agent" | "anthropic-messages", true) => {
+            ProviderRoute::ClaudeCode
+        }
+        (Some("google"), "gemini", false) => ProviderRoute::GeminiApi,
+        (Some("antigravity"), "antigravity-acp" | "antigravity-interactions", _) => {
+            ProviderRoute::Antigravity
+        }
+        _ => return,
+    };
+    let cohort = route.cohort(recalled, guidance);
+    let observe = |metric, value: Option<f64>| {
+        if let Some(value) = value.filter(|n| n.is_finite() && *n >= 0.0) {
+            record_workload(metric, value.round() as u64, Outcome::Ok, cohort, 0);
+        }
+    };
+    observe(Metric::ProviderInputTokens, report.non_cached_input_tokens);
+    observe(Metric::ProviderOutputTokens, report.output_tokens);
+    observe(
+        Metric::ProviderCacheReadTokens,
+        report.cache_read_input_tokens,
+    );
+    observe(
+        Metric::ProviderCacheWriteTokens,
+        report.cache_write_input_tokens,
+    );
+    observe(
+        Metric::ProviderCacheHit,
+        report
+            .cache_read_input_tokens
+            .filter(|n| n.is_finite() && *n >= 0.0)
+            .map(|n| f64::from(n > 0.0)),
+    );
+    observe(
+        Metric::ProviderEstimatedMicrousd,
+        cost.map(|usd| usd * 1_000_000.0),
+    );
+    observe(
+        Metric::ProviderRetentionSeconds,
+        usage::requested_retention(request),
+    );
 }

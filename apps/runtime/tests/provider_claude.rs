@@ -48,9 +48,49 @@ async fn claude_acp_recovers_an_empty_response_on_a_fresh_provider_session() {
     let [original, recovery] = prompts.as_slice() else {
         panic!("expected one original prompt and one recovery")
     };
-    assert_eq!(prompt(original), "Answer this request");
+    assert_eq!(current_request(prompt(original)), "Answer this request");
     assert_eq!(prompt(recovery), prompt(original));
     assert_ne!(connection(original), connection(recovery));
+    fixture.finish().await;
+}
+
+#[compio::test]
+async fn claude_acp_output_limit_recovers_once_without_repeating_tools() {
+    let mut fixture = Fixture::start().await;
+    fixture.enroll(PROFILE, "fixture-primary").await;
+    let session = fixture.create().await;
+    fixture.select_initial(&session).await;
+    fixture.scenario("output_limit");
+    let mut events = fixture.events(&session).await;
+    fixture
+        .prompt(&session, "msg_limit", "Finish this request")
+        .await;
+    let outcome = collect(&mut events, "session.execution.succeeded").await;
+    let steps = outcome
+        .iter()
+        .filter(|event| {
+            matches!(
+                event_type(event),
+                "session.step.failed" | "session.step.ended"
+            )
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(steps.len(), 2);
+    assert_eq!(event_type(steps[0]), "session.step.failed");
+    assert!(stringify_json(data(steps[0])).contains("output limit"));
+    assert_eq!(text(field(data(steps[1]), "finish")), "stop");
+    assert!(
+        !outcome
+            .iter()
+            .any(|event| event_type(event) == "session.tool.input.started")
+    );
+    let trace = fixture.trace();
+    let prompts = trace
+        .iter()
+        .filter(|row| method(row) == Some("session/prompt"))
+        .collect::<Vec<_>>();
+    assert_eq!(prompts.len(), 2);
+    assert_ne!(connection(prompts[0]), connection(prompts[1]));
     fixture.finish().await;
 }
 
@@ -73,10 +113,7 @@ async fn claude_acp_keeps_adapter_slash_commands_in_model_text() {
     let [submitted] = submitted.as_slice() else {
         panic!("expected one model prompt")
     };
-    assert_eq!(
-        prompt(submitted),
-        format!("Current user request:\n{literal}")
-    );
+    assert!(prompt(submitted).ends_with(&format!("Current user request:\n{literal}")));
     fixture.finish().await;
 }
 
@@ -136,7 +173,7 @@ async fn claude_acp_preserves_current_text_through_followups_and_reopen() {
     let resumed = "  second request\nline Ω  ";
     fixture.prompt(&session, "msg_claude_second", resumed).await;
     let second = collect(&mut events, "session.execution.succeeded").await;
-    assert_answer(&second, "follow-up answer", "length", false);
+    assert_answer(&second, "follow-up answer", "stop", false);
 
     fixture
         .prompt(&session, "msg_claude_cancel", "cancel this turn")
@@ -176,9 +213,9 @@ async fn claude_acp_preserves_current_text_through_followups_and_reopen() {
         .filter(|row| method(row) == Some("session/prompt"))
         .collect();
     assert_eq!(prompts.len(), 4);
-    assert_eq!(prompt(prompts[0]), ".");
-    assert_eq!(prompt(prompts[1]), resumed);
-    assert_eq!(prompt(prompts[2]), "cancel this turn");
+    assert_eq!(current_request(prompt(prompts[0])), ".");
+    assert_eq!(current_request(prompt(prompts[1])), resumed);
+    assert_eq!(current_request(prompt(prompts[2])), "cancel this turn");
     assert_eq!(connection(prompts[0]), connection(prompts[1]));
     assert_eq!(connection(prompts[1]), connection(prompts[2]));
     assert_ne!(connection(prompts[2]), connection(prompts[3]));
@@ -404,7 +441,10 @@ async fn claude_acp_failed_turns_do_not_replay_or_publish_success() {
         ),
         ("lost_subscription", "subscription"),
         ("rpc_failure", "did not settle the submitted prompt"),
-        ("rpc_auth_required", "Provider authentication failed"),
+        (
+            "rpc_auth_required",
+            "The selected Claude Code profile is not signed in",
+        ),
         (
             "missing_raw_result",
             "did not return a consistent response stream",
@@ -468,7 +508,7 @@ async fn claude_acp_failed_turns_do_not_replay_or_publish_success() {
             })
             .collect::<Vec<_>>();
         assert_eq!(prompts.len(), 1, "{scenario}");
-        assert_eq!(prompt(prompts[0]), ".");
+        assert_eq!(current_request(prompt(prompts[0])), ".");
         assert!(
             trace.iter().any(|row| method(row) == Some("session/close")
                 && connection(row) == connection(prompts[0])),
@@ -481,6 +521,7 @@ async fn claude_acp_failed_turns_do_not_replay_or_publish_success() {
 
 struct Fixture {
     runtime: launcher::Runtime,
+    drain: Option<std::thread::JoinHandle<std::io::Result<u64>>>,
     directory: launcher::Directory,
     client: Client,
     location: Location,
@@ -539,7 +580,9 @@ exec '{}' --ignored --exact peer::cli_peer --nocapture 3>&1 >/dev/null
             .env("YCODING_MODELS_PATH", &catalog)
             .env("YCODING_PASSWORD", PASSWORD)
             .env("YCODING_CONFIG_CONTENT", r#"{"providers":{"anthropic":{"route":"acp"}},"capabilities":{"tools":{"enabled":false},"mcp":{"enabled":false},"plugins":{"enabled":false},"skills":{"enabled":false},"builtin_instructions":{"enabled":false},"home_roots":false},"efficiency":{"title":"off","goal_synthesis":"local"},"agents":{"god":{"request":{"body":{"max_tokens":1234}}}},"permissions":[{"action":"shell","resource":"*","effect":"allow"}]}"#);
-        let runtime = launcher::Runtime::spawn(command, &["serve", "--stdio", "--port", "0"]);
+        let mut runtime = launcher::Runtime::spawn(command, &["serve", "--stdio", "--port", "0"]);
+        let mut stderr = runtime.child.stderr.take().unwrap();
+        let drain = std::thread::spawn(move || std::io::copy(&mut stderr, &mut std::io::sink()));
         let url = launcher::string(&json(&runtime.ready()), "url");
         let client = Client::connect(Endpoint::explicit(&url, Some(PASSWORD.into())).unwrap())
             .await
@@ -550,6 +593,7 @@ exec '{}' --ignored --exact peer::cli_peer --nocapture 3>&1 >/dev/null
         };
         Self {
             runtime,
+            drain: Some(drain),
             directory,
             client,
             location,
@@ -686,6 +730,7 @@ exec '{}' --ignored --exact peer::cli_peer --nocapture 3>&1 >/dev/null
         self.client.shutdown().await.unwrap();
         drop(self.runtime.child.stdin.take());
         assert!(self.runtime.wait().success());
+        self.drain.take().unwrap().join().unwrap().unwrap();
         if let Ok(error) = fs::read_to_string(self.directory.0.join("tmp/claude-fixture-failure")) {
             panic!("synthetic ACP peer: {error}");
         }
@@ -842,6 +887,11 @@ fn data(value: &JsonValue) -> &JsonValue {
 }
 fn event_type(event: &JsonValue) -> &str {
     text(field(event, "type"))
+}
+
+fn current_request(wire: &str) -> &str {
+    wire.rsplit_once("\n\nCurrent user request:\n")
+        .map_or(wire, |(_, current)| current)
 }
 
 fn prompt(row: &JsonValue) -> &str {

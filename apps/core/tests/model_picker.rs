@@ -239,3 +239,27 @@ fn speed_is_typed_from_the_derived_entry_body_and_never_from_the_id() {
     assert!(speed("gpt-6.2-sol-flex").is_none());
     assert!(speed("gpt-7-pro-flex-healthcare-preview").is_none());
 }
+
+#[test]
+fn astra_63_picker_exposes_only_standard_and_fast() {
+    let fast = json!({"service_tier":"fast"});
+    let source = json!({"openai":{"id":"openai","name":"OpenAI","env":[],"npm":"@ai-sdk/openai","models":{
+        "astra": entry("gpt-6.3-astra", "gpt-astra", &[("fast", fast.clone()), ("ultrafast", json!({"service_tier":"ultrafast"})), ("pro", json!({"reasoning":{"mode":"pro"}}))]),
+        "astra-healthcare": entry("gpt-6.3-astra-healthcare", "gpt-astra", &[("fast",fast)]),
+        "terra-healthcare": entry("gpt-6.1-terra-healthcare", "gpt-terra", &[]),
+        "luna-healthcare": entry("gpt-6-luna-healthcare", "gpt-luna", &[])
+    }}});
+    let catalog =
+        Catalog::new(models_dev::normalize(&parse_json(&source.to_string()).unwrap()).unwrap());
+    let picked = picker::standard(catalog.all(&[]));
+    assert_eq!(
+        ids(&picked, "openai"),
+        ["gpt-6.3-astra", "gpt-6.3-astra-fast"]
+    );
+    let fast = picked
+        .iter()
+        .find(|m| m.id.as_str() == Some("gpt-6.3-astra-fast"))
+        .unwrap();
+    assert_eq!(picker::speed(fast).unwrap().tier, picker::Tier::Fast);
+    assert!(!picker::implicit_default(fast));
+}

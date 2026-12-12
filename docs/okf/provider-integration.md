@@ -31,9 +31,10 @@ sources:
   resource: repo:///specs/operational-monitoring.md
 generated:
   by: agent:ycoding
-  at: '2026-12-11T07:40:16Z'
+  at: '2026-12-12T05:20:46Z'
 verified: []
 ---
+
 
 ## Provider Request Lowering
 
@@ -127,6 +128,14 @@ Operational `model_fallback` counts a committed reroute incident, not a skipped 
 - [Session Guardrails](./session-guardrails.md)
 - [Configuration Surfaces](./configuration.md)
 - [Provider Usage Snapshots](./provider-usage.md)
+
+Direct OpenAI Responses support GPT-6.3 Astra fixed effort and Fast, not Ultrafast. Effective project and organization scope separates continuation state; API scope is not a Codex OAuth setting. Explicit hard spend ceilings exclude same-profile fallback.[^config-doc][^fallback-doc]
+
+Direct API estimates use the reported OpenAI tier and the effective Gemini 4 cache-write schedule, not subscription charges. Bounded machine cohorts separate API and subscription routes and indicate Recall and Harness² context without identifiers.[^efficiency-doc][^monitoring-spec]
+
+A supported direct Anthropic Messages API-key request can continue while a background shell runs. A late result uses the same tool-use ID; a missing job is not restarted. MCP connections reject replacement accounts, unlike token rotation on the original account.[^runtime-doc]
+
+Antigravity ACP gates audio and embedded video or PDF on negotiation and CLI compatibility. Text-only sessions omit private relay registration and eager metadata. Known affected CLI versions cannot receive the relay credential.[^acp-contract][^acp-lang]
 
 [^arch-doc]: repo:///docs/architecture.md
 [^runtime-doc]: repo:///docs/runtime.md

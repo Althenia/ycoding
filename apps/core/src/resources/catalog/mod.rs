@@ -748,7 +748,9 @@ impl Catalog {
     }
     pub fn default_selection(&self, saved: &[credential::Info]) -> Option<model::Ref> {
         if let Some(selection) = &self.default {
-            return Some(selection.clone());
+            return self
+                .provider_policy_allows(&selection.provider_id)
+                .then(|| selection.clone());
         }
         let model = self.default_model(saved)?;
         Some(model::Ref {

@@ -327,6 +327,22 @@ pub fn options_digest(request: &ycoding_ai::llm::Request) -> String {
         );
     }
     let query = JsonValue::Object(query);
+    let mut scope = ycoding_schema::JsonObject::new();
+    if is_responses_route(&request.model.route.id) {
+        for (setting, header) in ycoding_ai::openai_options::SCOPE_HEADERS {
+            if let Some((_, value)) = request
+                .model
+                .route
+                .headers
+                .iter()
+                .chain(http.headers.iter())
+                .rev()
+                .find(|(key, _)| key.eq_ignore_ascii_case(header))
+            {
+                scope.insert(setting.into(), JsonValue::String(value.as_str().into()));
+            }
+        }
+    }
     sha256(&canonical_json(
         &ObjectEncoder::new()
             .field(
@@ -363,6 +379,7 @@ pub fn options_digest(request: &ycoding_ai::llm::Request) -> String {
                 &ObjectEncoder::new()
                     .optional("body", &http.body)
                     .field("query", &query)
+                    .optional("openaiScope", &(!scope.is_empty()).then_some(scope))
                     .finish(),
             )
             .finish(),

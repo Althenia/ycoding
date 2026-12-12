@@ -672,7 +672,7 @@ The field reference below expands the overview. `unset` means the field is optio
 
 ### Provider-usage reporting
 
-`provider_usage` configures only the optional Codex app-server fields above. Its output appears separately as **Codex app-server** with unknown account attribution; it does not replace or inherit a stored profile's quota. Provider usage refreshes use credentials already stored for the matching YCoding integration; they do not discover credentials from another application's files, keychain, or browser cookies.
+`provider_usage` configures only the optional Codex app-server fields above. Set the command in trusted global configuration before startup, not in a project. Prefer an absolute executable path. `timeout_ms` applies per RPC (100–30,000 ms, default 3,000 ms). Its output appears separately as **Codex app-server** with unknown account attribution; it does not replace or inherit a stored profile's quota. Provider usage refreshes use credentials already stored for the matching YCoding integration; they do not discover credentials from another application's files, keychain, or browser cookies.
 
 Antigravity quota needs no configuration. On the `acp` route (`providers.antigravity.route`), the refresh worker runs the same `agy` executable as the ACP route as `agy usage --json` and reports the CLI's signed-in account as one **Antigravity** snapshot; YCoding never reads the CLI's credentials itself. See [provider usage](../specs/provider-usage.md#antigravity-cli).
 
@@ -731,6 +731,7 @@ Catalog reasoning variants reach the provider request in each provider's own for
 - The key covers every variant and profile of that model. The model ID may contain `/`; `#` is not allowed in a key.
 - Entries use the model selector forms above. An entry may name the same model with another variant or profile, but not the bare key itself; entries must be distinct.
 - An entry runs on the profile it names, or on the provider default when it names none.
+- On an explicit OpenAI organization, project or API-key spending ceiling, the runner skips other models on the exhausted profile. It does not search for an account outside the configured list.
 - Only the list of the Session's selected model is used; the lists of fallback models are ignored, so chains do not continue or cycle.
 - The nearest configuration document that sets `model_fallbacks` supplies the whole map.
 - Entries are resolved when used. An entry whose model, variant, or provider package is unavailable counts as a failed candidate, and the next entry is tried. An entry whose profile is missing or unavailable fails the Step without trying further entries.
@@ -1263,6 +1264,8 @@ credentials, and not redirect; config-key and header-based catalog discovery kee
 behavior. The dialog highlights the selected catalog source and API type with a filled background.
 
 ### Provider profiles
+
+For the OpenAI API, organization and project settings also scope model discovery and Responses continuation identity. They do not select a Codex OAuth account. Direct public Responses requests for [GPT-6.3 Astra](https://developers.openai.com/api/docs/models/gpt-6.3-astra) support fixed efforts `low`, `medium`, `high`, `xhigh` and `max` and [Fast](https://developers.openai.com/api/docs/guides/fast-mode) (`fast` or `priority`), not Ultrafast. Catalog visibility is not proof of entitlement. A project can disallow a tier even if the model is accessible. See [direct API estimates](./provider-efficiency.md#direct-api-estimates-and-subscription-usage).
 
 `providers.antigravity.route` selects how the `antigravity` provider runs in `ycoding.json` or `ycoding.jsonc`:
 

@@ -92,6 +92,23 @@ struct Turn {
     awaiting: PendingBatch,
 }
 
+async fn close_idle(slot: SessionSlot) {
+    if let Some(session) = slot.state.lock().await.take() {
+        session.native.close(false).await;
+    }
+}
+
+async fn current_account(
+    service: &credential::Service,
+    selected: &credential::Info,
+) -> Result<credential::Info, credential::Error> {
+    let service = service.clone();
+    let selected = selected.clone();
+    crate::exec::spawn_read_blocking(move || service.current_account(&selected))
+        .await
+        .map_err(|_| credential::Error::Storage)?
+}
+
 impl Sdk {
     pub(super) fn locate(env: &BTreeMap<String, String>) -> Result<Self, &'static str> {
         Ok(Self {
@@ -100,66 +117,59 @@ impl Sdk {
         })
     }
 
-    async fn session(&self, key: &ycoding_schema::LosslessString) -> Result<SessionSlot, AiError> {
-        let mut evicted = Vec::new();
-        let slot = {
+    pub(super) async fn prune_idle(&self) {
+        let expired = {
             let mut sessions = self.sessions.lock().await;
-            let expired_keys: Vec<_> = sessions
+            sessions
+                .extract_if(.., |_, slot| {
+                    if Arc::strong_count(slot) != 1 {
+                        return false;
+                    }
+                    slot.state.try_lock().is_some_and(|state| {
+                        state.as_ref().is_none_or(|session| {
+                            session.native.turn.is_none()
+                                && session.last_used.elapsed() >= Duration::from_secs(1800)
+                        })
+                    })
+                })
+                .map(|(_, slot)| slot)
+                .collect::<Vec<_>>()
+        };
+        futures_util::future::join_all(expired.into_iter().map(close_idle)).await;
+    }
+
+    async fn session(&self, key: &ycoding_schema::LosslessString) -> Result<SessionSlot, AiError> {
+        self.prune_idle().await;
+        let mut sessions = self.sessions.lock().await;
+        if let Some(slot) = sessions.get(key) {
+            return Ok(slot.clone());
+        }
+        let evicted = if sessions.len() >= 32 {
+            let oldest = sessions
                 .iter()
+                .filter(|(_, slot)| Arc::strong_count(slot) == 1)
                 .filter_map(|(id, slot)| {
-                    if Arc::strong_count(slot) > 1 {
+                    let state = slot.state.try_lock()?;
+                    if state
+                        .as_ref()
+                        .is_some_and(|session| session.native.turn.is_some())
+                    {
                         return None;
                     }
-                    let keep = slot.state.try_lock().is_some_and(|session| {
-                        session.as_ref().is_some_and(|session| {
-                            session.last_used.elapsed() < Duration::from_secs(1800)
-                        })
-                    });
-                    (!keep).then(|| id.clone())
+                    Some((id.clone(), state.as_ref().map(|session| session.last_used)))
                 })
-                .collect();
-            for id in expired_keys {
-                if let Some(slot) = sessions.remove(&id) {
-                    evicted.push(slot);
-                }
-            }
-            if let Some(slot) = sessions.get(key) {
-                Ok(slot.clone())
-            } else {
-                while sessions.len() >= 32 {
-                    let oldest_idle = sessions
-                        .iter()
-                        .filter(|(_, slot)| Arc::strong_count(slot) == 1)
-                        .filter_map(|(id, slot)| {
-                            let guard = slot.state.try_lock()?;
-                            let timestamp = guard.as_ref().map(|session| session.last_used);
-                            Some((id.clone(), timestamp))
-                        })
-                        .min_by_key(|(_, timestamp)| *timestamp)
-                        .map(|(id, _)| id);
-                    let Some(victim_key) = oldest_idle else {
-                        break;
-                    };
-                    if let Some(victim) = sessions.remove(&victim_key) {
-                        evicted.push(victim);
-                    }
-                }
-                if sessions.len() >= 32 {
-                    Err(AiError::invalid("Claude Code session capacity reached"))
-                } else {
-                    Ok(sessions.entry(key.clone()).or_default().clone())
-                }
-            }
+                .min_by_key(|(_, timestamp)| *timestamp)
+                .ok_or_else(|| AiError::invalid("Claude Code session capacity reached"))?;
+            sessions.remove(&oldest.0)
+        } else {
+            None
         };
-        for slot in evicted {
-            crate::exec::spawn(async move {
-                if let Some(session) = slot.state.lock().await.take() {
-                    session.native.close(false).await;
-                }
-            })
-            .detach();
+        let slot = sessions.entry(key.clone()).or_default().clone();
+        drop(sessions);
+        if let Some(evicted) = evicted {
+            close_idle(evicted).await;
         }
-        slot
+        Ok(slot)
     }
 
     pub(crate) async fn cancel(&self, id: &ycoding_schema::LosslessString) {
@@ -233,8 +243,8 @@ impl Sdk {
             .await?
             .close(false)
             .await?;
-        host.credentials
-            .current_account(selected)
+        current_account(&host.credentials, selected)
+            .await
             .map_err(|_| Error::Rejected)?;
         Ok(())
     }
@@ -556,9 +566,8 @@ impl AgentAttempt {
         };
         let context = self.context.as_ref().ok_or_else(invalid)?;
         let policy = self.policy.as_ref().ok_or_else(invalid)?;
-        let selected = self
-            .credentials
-            .current_account(&self.selected)
+        let selected = current_account(&self.credentials, &self.selected)
+            .await
             .map_err(|_| credential_error())?;
         let mut envelope: Value =
             serde_json::from_str(&ycoding_schema::stringify_json(&input.body))
@@ -629,7 +638,7 @@ impl AgentAttempt {
                     };
                     if previous.fingerprint == fingerprint {
                         let mut native = previous.native;
-                        if self.credentials.current_account(&selected).is_err() {
+                        if current_account(&self.credentials, &selected).await.is_err() {
                             native.close(true).await;
                             return Err(credential_error());
                         }
@@ -696,7 +705,7 @@ impl AgentAttempt {
                             && !definitions.is_empty()
                             && native.bridge.is_some()
                         {
-                            if self.credentials.current_account(&selected).is_err() {
+                            if current_account(&self.credentials, &selected).await.is_err() {
                                 native.close(true).await;
                                 return Err(credential_error());
                             }
@@ -761,23 +770,24 @@ impl AgentAttempt {
                     result = opening => result?,
                 }
             };
-            self.credentials
-                .current_account(&selected)
-                .map_err(|_| credential_error())?;
+            if current_account(&self.credentials, &selected).await.is_err() {
+                native.close(true).await;
+                return Err(credential_error());
+            }
             native.begin(prompt).await?;
             native
         };
         let operation = async {
             loop {
-                self.credentials
-                    .current_account(&selected)
+                current_account(&self.credentials, &selected)
+                    .await
                     .map_err(|_| credential_error())?;
                 let frames =
                     crate::exec::timeout(Duration::from_secs(180), native.advance(&self.resolved))
                         .await
                         .map_err(|_| AiError::output("Claude Code turn timed out"))??;
-                self.credentials
-                    .current_account(&selected)
+                current_account(&self.credentials, &selected)
+                    .await
                     .map_err(|_| credential_error())?;
                 for frame in frames {
                     if let Some(stop) = frame["stop"].as_str() {

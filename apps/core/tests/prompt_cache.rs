@@ -496,3 +496,35 @@ fn public_openai_responses_endpoint_lifts_the_message_tail_bound_only_for_openai
         Some(50)
     );
 }
+
+#[test]
+fn openai_continuation_digest_uses_effective_scope_headers_only() {
+    use ycoding_core::session::continuation::options_digest;
+    let mut route = ycoding_ai::route::Route::openai_responses();
+    route
+        .headers
+        .insert("OpenAI-Project".into(), "project-a".into());
+    let mut request = ycoding_ai::llm::Request::new(route.model("gpt-6.3-astra"));
+    let baseline = options_digest(&request);
+    request
+        .http
+        .headers
+        .insert("openai-project".into(), "project-b".into());
+    assert_ne!(baseline, options_digest(&request));
+    request
+        .http
+        .headers
+        .insert("openai-project".into(), "project-a".into());
+    request
+        .http
+        .headers
+        .insert("x-unrelated".into(), "changed".into());
+    assert_eq!(baseline, options_digest(&request));
+    request
+        .model
+        .defaults
+        .http
+        .headers
+        .insert("OPENAI-ORGANIZATION".into(), "org-a".into());
+    assert_ne!(baseline, options_digest(&request));
+}

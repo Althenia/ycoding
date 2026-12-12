@@ -61,7 +61,7 @@ const SUMMARIES: &str = "
            CASE WHEN count(*) >= 5 THEN quantile_cont(value::DOUBLE, 0.5) END,
            CASE WHEN count(*) >= 20 THEN quantile_cont(value::DOUBLE, 0.95) END,
            CASE WHEN count(*) >= 100 THEN quantile_cont(value::DOUBLE, 0.99) END,
-           max(at_ms), CASE WHEN metric = 'transcript_cold_window' AND workload IN (1, 2, 3) THEN workload WHEN metric IN ('transcript_snapshot_read_micros', 'transcript_snapshot_serialize_micros', 'transcript_snapshot_bytes') AND workload IN (1, 2, 3, 4) THEN workload WHEN metric IN ('transcript_export_work_micros', 'transcript_export_serialize_micros', 'transcript_export_bytes') AND workload IN (1, 2) THEN workload WHEN (starts_with(metric, 'recall_') AND metric != 'recall_micros') OR metric = 'harness_evaluation' THEN workload ELSE 0 END AS cohort,
+           max(at_ms), CASE WHEN metric = 'transcript_cold_window' AND workload IN (1, 2, 3) THEN workload WHEN metric IN ('transcript_snapshot_read_micros', 'transcript_snapshot_serialize_micros', 'transcript_snapshot_bytes') AND workload IN (1, 2, 3, 4) THEN workload WHEN metric IN ('transcript_export_work_micros', 'transcript_export_serialize_micros', 'transcript_export_bytes') AND workload IN (1, 2) THEN workload WHEN (starts_with(metric, 'recall_') AND metric != 'recall_micros') OR metric = 'harness_evaluation' OR (starts_with(metric, 'provider_') AND metric != 'provider_quota_refresh') THEN workload ELSE 0 END AS cohort,
            CASE WHEN metric IN ('provider_quota_refresh','model_fallback','quota_model_fallback') THEN outcome END AS settlement
       FROM operations_raw WHERE generation = $1 AND at_ms BETWEEN $2 AND $3
       GROUP BY metric, cohort, settlement ORDER BY metric, cohort, settlement
@@ -270,6 +270,9 @@ impl History {
                             workload,
                             _,
                         ) => super::TranscriptExportCohort::label(workload),
+                        (metric, workload, None) if metric.as_str().starts_with("provider_") => {
+                            super::ProviderRoute::label(workload)
+                        }
                         (Metric::HarnessEvaluation, 1, _) => Some("native_dry_run"),
                         (Metric::HarnessEvaluation, 2, _) => Some("fixture"),
                         (Metric::ModelFallback | Metric::QuotaModelFallback, _, Some("ok")) => {

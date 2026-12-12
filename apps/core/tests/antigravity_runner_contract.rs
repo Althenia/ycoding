@@ -394,7 +394,13 @@ mod runner {
     *'You are a downstream inference provider operating within YCoding.'*'Normal runner fixture instruction'*) printf '%s\n' assembled >> "$marker_dir/instructions" ;;
     esac
     case "$line" in
-    *'Tools are disabled for this response'*) printf '%s\n' recovery >> "$marker_dir/recovery-session" ;;
+    *'Tools are disabled for this response'*)
+      case "$line" in
+      *'eagerMcpServers'*|*'YCODING_PROVIDER_MCP_'*) printf '%s\n' exposed >> "$marker_dir/recovery-bridge" ;;
+      *'"mcpServers":[]'*) ;;
+      *) printf '%s\n' invalid >> "$marker_dir/recovery-bridge" ;;
+      esac
+      printf '%s\n' recovery >> "$marker_dir/recovery-session" ;;
     esac
     count=0
     if [ -f "$marker_dir/sessions" ]; then count=$(wc -l < "$marker_dir/sessions" | tr -d ' '); fi
@@ -569,6 +575,10 @@ mod runner {
         assert!(
             fixture.0.join("recovery-session").exists(),
             "recovery session must include the text-only system directive"
+        );
+        assert!(
+            !fixture.0.join("recovery-bridge").exists(),
+            "text-only recovery must not register or disclose a bridge"
         );
         let events = service.log(&id, None, 100).unwrap().events;
         assert!(

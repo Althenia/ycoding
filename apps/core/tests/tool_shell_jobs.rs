@@ -238,7 +238,12 @@ async fn a_background_shell_stays_outstanding_until_its_completion_notice_is_adm
         )
     );
     assert_eq!(description.as_deref(), Some(command.as_str()));
-    assert_eq!(metadata, r#"{"source":"shell","state":"completed"}"#);
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&metadata).unwrap(),
+        serde_json::json!({
+            "source":"shell", "state":"completed", "shellID": info.id, "invocationID":"call_tool", "exit":0
+        })
+    );
     assert_eq!(delivery, Delivery::Steer);
     harness.finish().await;
 }
@@ -317,7 +322,12 @@ async fn removing_a_background_shell_delivers_one_cancelled_notice() {
             shell_id_text.as_str().unwrap()
         )
     );
-    assert_eq!(metadata, r#"{"source":"shell","state":"cancelled"}"#);
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&metadata).unwrap(),
+        serde_json::json!({
+            "source":"shell", "state":"cancelled", "shellID":shell_id_text.as_str().unwrap(), "invocationID":"call_tool"
+        })
+    );
     assert_eq!(delivery, Delivery::Steer);
     until(|| (shell_rows(&harness.store) == 0).then_some(())).await;
     harness.finish().await;

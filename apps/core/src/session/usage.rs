@@ -363,3 +363,267 @@ mod tests {
         );
     }
 }
+
+pub(super) fn requested_retention(request: &llm::Request) -> Option<f64> {
+    match request.model.route.id.as_str() {
+        "openai-responses" | "openai-responses-websocket" | "openai-chat" => {
+            let JsonValue::Object(options) = ycoding_ai::openai_options::cache_options(request)?
+            else {
+                return None;
+            };
+            match options.get(&"ttl".into())? {
+                JsonValue::String(ttl) if ttl.as_str() == Some("12h") => Some(43_200.0),
+                JsonValue::String(ttl) if ttl.as_str() == Some("30m") => Some(1_800.0),
+                _ => None,
+            }
+        }
+        "anthropic-messages" => match request.cache {
+            ycoding_ai::cache::Policy::Explicit { ttl_seconds, .. } => ttl_seconds,
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+pub(crate) fn gemini_write_schedule(model: &str, at: i64) -> bool {
+    model.starts_with("gemini-4-")
+        && chrono::DateTime::from_timestamp_millis(at).is_some_and(|time| {
+            time.date_naive()
+                >= chrono::NaiveDate::from_ymd_opt(2027, 1, 12).expect("valid calendar date")
+        })
+}
+
+pub(crate) fn served_costs<'a>(
+    catalog: &'a [model::Cost],
+    request: &llm::Request,
+    finish: Option<&llm::Finish>,
+    at: i64,
+) -> std::borrow::Cow<'a, [model::Cost]> {
+    use std::borrow::Cow;
+    use ycoding_schema::{money::UsdPerMillionTokens, schema::Int};
+    let route = &request.model.route;
+    let model = request.model.id.as_str().unwrap_or_default();
+    let Some(finish) = finish else {
+        return Cow::Borrowed(catalog);
+    };
+    if route.id == "gemini"
+        && request.model.provider.0.as_str() == Some("google")
+        && route.endpoint.base_url.trim_end_matches('/') == ycoding_ai::gemini::DEFAULT_BASE_URL
+        && model.starts_with("gemini-4-")
+    {
+        let http = route
+            .defaults
+            .http
+            .overlay(&request.model.defaults.http)
+            .overlay(&request.http);
+        let excluded = match &http.body {
+            Some(JsonValue::Object(body)) => {
+                let batch = matches!(body.get(&"serviceTier".into()), Some(JsonValue::String(tier)) if tier.as_str().is_some_and(|s| s.eq_ignore_ascii_case("batch")));
+                let disabled = matches!(body.get(&"cacheControl".into()), Some(JsonValue::Object(control)) if control.get(&"mode".into()) == Some(&JsonValue::String("OFF".into())));
+                batch || disabled
+            }
+            _ => false,
+        };
+        let paid = gemini_write_schedule(model, at) && !excluded;
+        if paid
+            && finish.usage.as_ref().is_some_and(|u| {
+                u.cache_write_input_tokens.is_none()
+                    && u.non_cached_input_tokens.is_some_and(|n| n > 0.0)
+            })
+        {
+            return Cow::Borrowed(&[]);
+        }
+        let mut rates = catalog.to_vec();
+        for rate in &mut rates {
+            let Ok(write) =
+                UsdPerMillionTokens::new(rate.input.get() * if paid { 1.25 } else { 1.0 })
+            else {
+                return Cow::Borrowed(&[]);
+            };
+            rate.cache.read =
+                UsdPerMillionTokens::new(rate.input.get() * 0.05).expect("discounted input price");
+            rate.cache.write = write;
+        }
+        return Cow::Owned(rates);
+    }
+    if !matches!(
+        route.id.as_str(),
+        "openai-responses" | "openai-responses-websocket"
+    ) || request.model.provider.0.as_str() != Some("openai")
+        || !ycoding_ai::cache::is_public_openai_responses_endpoint(&route.endpoint.base_url)
+    {
+        return Cow::Borrowed(catalog);
+    }
+    let base = model.strip_suffix("-fast").unwrap_or(model);
+    let standard = match base {
+        "gpt-6.2-sol" => 2.0,
+        "gpt-6.2-astra" | "gpt-6.3-astra" => 8.0,
+        _ => return Cow::Borrowed(catalog),
+    };
+    let Some(JsonValue::Object(meta)) = &finish.provider_metadata else {
+        return Cow::Borrowed(catalog);
+    };
+    let Some(JsonValue::Object(openai)) = meta.get(&"openai".into()) else {
+        return Cow::Borrowed(catalog);
+    };
+    let Some(JsonValue::String(tier)) = openai.get(&"serviceTier".into()) else {
+        return Cow::Borrowed(catalog);
+    };
+    let multiplier = match tier.as_str() {
+        Some("default" | "standard") => 1.0,
+        Some("priority" | "fast") => 2.0,
+        Some("ultrafast") if base != "gpt-6.3-astra" => {
+            if at < 1_803_888_000_000 {
+                3.0
+            } else {
+                6.0
+            }
+        }
+        _ => return Cow::Borrowed(&[]),
+    };
+    let write = if requested_retention(request) == Some(43_200.0) {
+        2.5
+    } else {
+        1.25
+    };
+    let price = |n| UsdPerMillionTokens::new(n).expect("fixed token price");
+    let input = standard * multiplier;
+    Cow::Owned(
+        [false, true]
+            .map(|long| {
+                let rate = if long { input * 2.0 } else { input };
+                model::Cost {
+                    tier: long.then(|| model::Tier {
+                        size: Int::new(272_000).expect("context threshold"),
+                    }),
+                    input: price(rate),
+                    output: price(input * if long { 7.5 } else { 5.0 }),
+                    cache: model::CacheCost {
+                        read: price(rate * 0.05),
+                        write: price(rate * write),
+                    },
+                }
+            })
+            .to_vec(),
+    )
+}
+
+#[cfg(test)]
+mod served_prices {
+    use super::*;
+    use ycoding_ai::route::Route;
+    use ycoding_schema::parse_json;
+
+    fn estimate(
+        request: llm::Request,
+        tier: &str,
+        at: i64,
+        input: f64,
+        write: Option<f64>,
+    ) -> Option<f64> {
+        let finish = llm::Finish {
+            reason: llm::FinishReason::Stop,
+            usage: Some(llm::Usage {
+                non_cached_input_tokens: Some(input),
+                output_tokens: Some(0.0),
+                cache_write_input_tokens: write,
+                ..Default::default()
+            }),
+            provider_metadata: Some(
+                parse_json(&format!(r#"{{"openai":{{"serviceTier":"{tier}"}}}}"#)).unwrap(),
+            ),
+        };
+        let catalog = [model::Cost::decode(
+            &parse_json(r#"{"input":8,"output":40,"cache":{"read":0.4,"write":0}}"#).unwrap(),
+        )
+        .unwrap()];
+        let report = finish.usage.as_ref().unwrap();
+        let costs = served_costs(&catalog, &request, Some(&finish), at);
+        estimated_cost_from_llm(
+            &costs,
+            report,
+            &tokens(Some(report)),
+            &request.model.route.id,
+            None,
+        )
+    }
+
+    #[test]
+    fn direct_openai_cost_uses_served_tier_and_context_band() {
+        let request = llm::Request::new(Route::openai_responses().model("gpt-6.2-astra"));
+        for (tier, at, input, expected) in [
+            ("default", 0, 272000.0, 2.176),
+            ("priority", 0, 272000.0, 4.352),
+            ("fast", 0, 300000.0, 9.6),
+            ("ultrafast", 1803887999999, 100000.0, 2.4),
+            ("ultrafast", 1803888000000, 100000.0, 4.8),
+        ] {
+            assert_eq!(
+                estimate(request.clone(), tier, at, input, None),
+                Some(expected)
+            );
+        }
+        assert_eq!(estimate(request, "unknown", 0, 100.0, None), None);
+    }
+
+    #[test]
+    fn gemini_four_prices_only_reported_cache_writes_from_the_effective_date() {
+        let route = ycoding_ai::google::route(Default::default());
+        let request = llm::Request::new(route.model("gemini-4-neon"));
+        assert_eq!(
+            estimate(request.clone(), "", 1_799_668_800_000, 0.0, Some(100000.0)),
+            Some(0.8)
+        );
+        assert_eq!(
+            estimate(request.clone(), "", 1_799_755_200_000, 0.0, Some(100000.0)),
+            Some(1.0)
+        );
+        assert_eq!(estimate(request, "", 1_799_755_200_000, 100.0, None), None);
+        assert_eq!(
+            estimate(
+                llm::Request::new(route.model("gemini-3.8-flash")),
+                "",
+                1_799_755_200_000,
+                100000.0,
+                None
+            ),
+            Some(0.8)
+        );
+    }
+    #[test]
+    fn gemini_opt_out_keeps_reads_and_batch_and_subscriptions_do_not_pay_online_writes() {
+        let route = ycoding_ai::google::route(Default::default());
+        let mut request = llm::Request::new(route.model("gemini-4-neon"));
+        let at = 1_799_755_200_000;
+        request.http.body = Some(parse_json(r#"{"cacheControl":{"mode":"OFF"}}"#).unwrap());
+        let finish = llm::Finish {
+            reason: llm::FinishReason::Stop,
+            provider_metadata: None,
+            usage: Some(llm::Usage {
+                non_cached_input_tokens: Some(100000.0),
+                cache_read_input_tokens: Some(100000.0),
+                output_tokens: Some(0.0),
+                ..Default::default()
+            }),
+        };
+        let catalog = [model::Cost::decode(
+            &parse_json(r#"{"input":4,"output":20,"cache":{"read":0,"write":0}}"#).unwrap(),
+        )
+        .unwrap()];
+        let prices = served_costs(&catalog, &request, Some(&finish), at);
+        assert_eq!(
+            estimated_cost(&prices, &tokens(finish.usage.as_ref()), None),
+            Some(0.42)
+        );
+        request.http.body = Some(parse_json(r#"{"serviceTier":"batch"}"#).unwrap());
+        assert_eq!(
+            estimate(request.clone(), "", at, 0.0, Some(100000.0)),
+            Some(0.8)
+        );
+        request.http.body = None;
+        request.model.provider.0 = "antigravity".into();
+        assert!(
+            matches!(served_costs(&catalog, &request, Some(&finish), at), std::borrow::Cow::Borrowed(rates) if rates == catalog)
+        );
+    }
+}

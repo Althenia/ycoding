@@ -1820,6 +1820,94 @@ fn assert_anthropic_prefix(first: &serde_json::Value, next: &serde_json::Value) 
     }
 }
 
+#[test]
+fn anthropic_async_shell_keeps_running_prefix_and_appends_the_late_result() {
+    use ycoding_ai::{
+        auth::{Credential, ProviderAuth},
+        llm::{Caller, Message, Part, Request, Role, ToolCall, ToolResult, ToolResultValue},
+        route::Route,
+    };
+    use ycoding_core::tools::builtin::shell::ShellTool;
+    let route = Route::anthropic_provider(ProviderAuth::ApiKey(Credential::value("fixture")));
+    let mut request = Request::new(route.model("claude-opus-4-8"));
+    request.caller = Some(Caller {
+        session_id: "ses_one".into(),
+        agent: "build".into(),
+        message_id: "msg_one".into(),
+    });
+    request.tools = vec![ShellTool::tool_definition("shell")];
+    request.system.push("Use the workspace".into());
+    request.messages.push(Message::user("Run the checks"));
+    let wire = |request: &Request| -> serde_json::Value {
+        let prepared = route.prepare(request).unwrap();
+        assert!(!prepared.headers.contains_key("anthropic-beta"));
+        serde_json::from_str(&prepared.encoded_body).unwrap()
+    };
+    let call = |id: &str, name: &str, input: &str| {
+        Message::assistant(vec![Part::ToolCall(ToolCall {
+            id: id.into(),
+            name: name.into(),
+            input: parse_json(input).unwrap(),
+            provider_executed: Some(false),
+            provider_metadata: None,
+        })])
+    };
+    let result = |id: &str, name: &str, text: &str, status: Option<&str>| {
+        Message::new(
+            Role::Tool,
+            vec![Part::ToolResult(ToolResult {
+                id: id.into(),
+                name: name.into(),
+                result: ToolResultValue::Text(ycoding_schema::JsonValue::String(text.into())),
+                cache: None,
+                output: None,
+                provider_executed: Some(false),
+                provider_metadata: status.map(|status| {
+                    parse_json(&format!(
+                        r#"{{"anthropic":{{"asyncShellStatus":"{status}"}}}}"#
+                    ))
+                    .unwrap()
+                }),
+            })],
+        )
+    };
+    let first = wire(&request);
+    request.messages.push(call(
+        "toolu_job",
+        "shell",
+        r#"{"command":"make test","background":true}"#,
+    ));
+    request.messages.push(result(
+        "toolu_job",
+        "shell",
+        "Job shl_1 is running.",
+        Some("running"),
+    ));
+    let running = wire(&request);
+    assert_eq!(running["messages"][2]["content"][0]["status"], "running");
+    assert_anthropic_prefix(&first, &running);
+    request.messages.push(call("toolu_wait", "wait", "{}"));
+    request
+        .messages
+        .push(result("toolu_wait", "wait", "A result arrived.", None));
+    request.messages.push(result(
+        "toolu_job",
+        "shell",
+        "Job shl_1: all passed",
+        Some("completed"),
+    ));
+    request.messages.push(Message::user("Summarize"));
+    let done = wire(&request);
+    assert_anthropic_prefix(&running, &done);
+    let content = &done["messages"][4]["content"];
+    assert_eq!(content[0]["tool_use_id"], "toolu_wait");
+    assert!(content[0].get("status").is_none());
+    assert_eq!(content[1]["tool_use_id"], "toolu_job");
+    assert_eq!(content[1]["status"], "completed");
+    assert!(content[1].get("is_error").is_none());
+    assert_eq!(content[2]["text"], "Summarize");
+}
+
 #[compio::test]
 async fn anthropic_tool_round_and_empty_recovery_preserve_prefix() {
     let store = support::store();

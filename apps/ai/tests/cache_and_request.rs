@@ -1276,3 +1276,88 @@ fn anthropic_breakpoints_downgrade_1h_after_5m_and_sonnet_5_5_disabled_thinking(
         "{body}"
     );
 }
+
+#[test]
+fn astra_63_fast_preserves_wire_prefix_and_effort_changes() {
+    for route in [
+        Route::openai_responses(),
+        Route::openai_responses_websocket(),
+    ] {
+        let mut request = Request::new(route.model("gpt-6.3-astra"));
+        request.provider_options = Some(parse_json(r#"{"openai":{"serviceTier":"fast","instructions":"Be precise","promptCacheKey":"stable","reasoningEffort":"low","include":["reasoning.encrypted_content","message.output_text.logprobs"]}}"#).unwrap());
+        request.generation.temperature = Some(0.2);
+        request.generation.top_p = Some(0.92);
+        request.tools.push(tool("lookup"));
+        request.messages.push(Message::user("First"));
+        let wire = |request: &Request| -> serde_json::Value {
+            serde_json::from_str(&route.prepare(request).unwrap().encoded_body).unwrap()
+        };
+        let first = wire(&request);
+        assert_eq!(first["service_tier"], "fast");
+        assert_eq!(first["instructions"], "Be precise");
+        assert_eq!(first["prompt_cache_key"], "stable");
+        assert_eq!(
+            first["include"],
+            serde_json::json!(["reasoning.encrypted_content"])
+        );
+        for key in ["temperature", "top_p", "context_management"] {
+            assert!(first.get(key).is_none(), "{key}");
+        }
+        let mut update = Message::new(Role::System, vec![]);
+        update.native = Some(parse_json(r#"{"openai":{"reasoningEffort":"max"}}"#).unwrap());
+        request.messages.extend([
+            Message::assistant(vec![Part::Text("Answer".into())]),
+            update,
+            Message::user("Next"),
+        ]);
+        let second = wire(&request);
+        let prior = first["input"].as_array().unwrap();
+        assert!(!prior.is_empty());
+        let next = second["input"].as_array().unwrap();
+        assert_eq!(&next[..prior.len()], prior);
+        assert_eq!(
+            next[next.len() - 2],
+            serde_json::json!({"type":"configuration_update","reasoning":{"effort":"max"}})
+        );
+        for key in [
+            "instructions",
+            "tools",
+            "prompt_cache_key",
+            "reasoning",
+            "service_tier",
+        ] {
+            assert_eq!(first[key], second[key]);
+        }
+    }
+}
+
+#[test]
+fn astra_63_rejects_unsupported_direct_modes_after_overlays() {
+    let route = Route::openai_responses();
+    let alias = Request::new(route.model("gpt-6.3-astra-fast"));
+    let wire = route.prepare(&alias).unwrap();
+    assert!(wire.encoded_body.contains(r#""model":"gpt-6.3-astra""#));
+    assert!(wire.encoded_body.contains(r#""service_tier":"priority""#));
+    assert_eq!(ycoding_ai::effort::default_effort("gpt-6.3-astra"), None);
+    for body in [
+        r#"{"service_tier":"ultrafast"}"#,
+        r#"{"service_tier":"flex"}"#,
+        r#"{"reasoning":{"mode":"pro"}}"#,
+    ] {
+        let mut request = Request::new(route.model("gpt-6.3-astra"));
+        request.http.body = Some(parse_json(body).unwrap());
+        assert_eq!(
+            route.prepare(&request).unwrap_err().reason,
+            ycoding_ai::provider_error::Reason::InvalidRequest
+        );
+    }
+    let mut request = Request::new(route.model("gpt-6.3-astra"));
+    request.provider_options =
+        Some(parse_json(r#"{"openai":{"serviceTier":"ultrafast"}}"#).unwrap());
+    assert!(route.prepare(&request).is_err());
+    let mut custom = route.clone();
+    custom.endpoint.base_url = "https://example.invalid/v1".into();
+    request = Request::new(custom.model("gpt-6.3-astra"));
+    request.http.body = Some(parse_json(r#"{"service_tier":"ultrafast"}"#).unwrap());
+    assert!(custom.prepare(&request).is_ok());
+}

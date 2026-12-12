@@ -276,17 +276,18 @@ fn acp_peer() {
                     );
                     continue;
                 }
-                let empty = scenario == "empty_response"
+                let first = matches!(scenario.as_str(), "empty_response" | "output_limit")
                     && match File::options()
                         .write(true)
                         .create_new(true)
-                        .open(temp.join("claude-empty-response"))
+                        .open(temp.join(&scenario))
                     {
                         Ok(_) => true,
                         Err(error) if error.kind() == io::ErrorKind::AlreadyExists => false,
                         Err(error) => panic!("could not record the fixture response: {error}"),
                     };
-                if empty {
+                let truncated = first && scenario == "output_limit";
+                if first && scenario == "empty_response" {
                     sdk(
                         &mut out,
                         &id,
@@ -305,7 +306,7 @@ fn acp_peer() {
                         &mut out,
                         r#"{"jsonrpc":"2.0","method":"auth/status_update","params":{"state":"unauthenticated","accounts":[]}}"#,
                     );
-                } else if prompt == "cancel this turn" {
+                } else if super::current_request(prompt) == "cancel this turn" {
                     event(
                         &mut out,
                         &id,
@@ -328,7 +329,7 @@ fn acp_peer() {
                 } else if matches!(
                     scenario.as_str(),
                     "normal" | "thinking_usage" | "zero_thinking_usage"
-                ) && prompt == "."
+                ) && super::current_request(prompt) == "."
                     && turns == 1
                 {
                     stream_first(&mut out, &id, &message, &scenario);
@@ -338,16 +339,19 @@ fn acp_peer() {
                     } else {
                         &model
                     };
-                    let (answer, stop) = if prompt.starts_with("Previous YCoding conversation,") {
+                    let (answer, stop) = if prompt.starts_with("Previous YCoding conversation,")
+                        && prompt.contains(r#""role":"assistant""#)
+                    {
                         ("reopened answer", "end_turn")
                     } else if turns == 2 {
-                        ("follow-up answer", "max_tokens")
+                        ("follow-up answer", "end_turn")
                     } else {
                         (
                             "fixture answer",
                             match scenario.as_str() {
                                 "inconsistent_stops" => "tool_use",
                                 "cancelled_after_max_tokens" => "max_tokens",
+                                _ if truncated => "max_tokens",
                                 _ => "end_turn",
                             },
                         )
@@ -379,7 +383,7 @@ fn acp_peer() {
                 }
                 let reason = if scenario == "cancelled_after_max_tokens" {
                     "cancelled"
-                } else if turns == 2 {
+                } else if truncated {
                     "max_tokens"
                 } else {
                     "end_turn"

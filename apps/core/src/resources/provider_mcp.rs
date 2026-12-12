@@ -25,7 +25,7 @@ use futures_util::FutureExt;
 use see::sync as watch;
 #[cfg(unix)]
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
     os::unix::fs::DirBuilderExt,
     sync::{Arc, Mutex, RwLock},
     time::Duration,
@@ -256,7 +256,7 @@ struct Handler {
     peers: Arc<Mutex<BTreeMap<u64, ServerPeer>>>,
     proposals: async_channel::Sender<Proposal>,
     active: Arc<Mutex<HashSet<String>>>,
-    native: Arc<Mutex<BTreeMap<String, NativeCall>>>,
+    native: Arc<Mutex<NativeCalls>>,
 }
 
 #[cfg(unix)]
@@ -266,6 +266,66 @@ impl Handler {
             .read()
             .unwrap_or_else(|error| error.into_inner())
             .clone()
+    }
+}
+
+#[cfg(unix)]
+#[derive(Default)]
+struct NativeCalls {
+    entries: BTreeMap<String, Option<NativeCall>>,
+    completed: VecDeque<(String, usize)>,
+    bytes: usize,
+}
+
+#[cfg(unix)]
+impl NativeCalls {
+    fn settle(&mut self, id: String, bytes: Option<usize>) {
+        const MAX_BYTES: usize = 8 * 1024 * 1024;
+        let Some(bytes) = bytes.filter(|size| *size <= MAX_BYTES) else {
+            self.entries.insert(id, None);
+            return;
+        };
+        self.completed.push_back((id, bytes));
+        self.bytes += bytes;
+        while self.bytes > MAX_BYTES {
+            let (oldest, size) = self.completed.pop_front().expect("retained native reply");
+            self.bytes -= size;
+            self.entries.insert(oldest, None);
+        }
+    }
+}
+
+#[cfg(unix)]
+fn value_bytes(value: &serde_json::Value) -> usize {
+    use serde_json::Value;
+    size_of::<Value>()
+        + match value {
+            Value::String(text) => text.capacity(),
+            Value::Array(items) => items.iter().map(value_bytes).sum(),
+            Value::Object(fields) => fields
+                .iter()
+                .map(|(key, value)| size_of::<String>() + key.capacity() + value_bytes(value))
+                .sum(),
+            _ => 0,
+        }
+}
+
+#[cfg(unix)]
+fn reply_bytes(payload: &ToolResultPayload) -> usize {
+    match payload {
+        ToolResultPayload::Success {
+            value,
+            structured,
+            media,
+        } => {
+            value_bytes(value)
+                + structured.as_ref().map_or(0, value_bytes)
+                + media
+                    .iter()
+                    .map(|block| block.data.capacity() + block.mime_type.capacity())
+                    .sum::<usize>()
+        }
+        ToolResultPayload::Error(message) => message.capacity(),
     }
 }
 
@@ -794,8 +854,16 @@ impl Handler {
                 .native
                 .lock()
                 .unwrap_or_else(|error| error.into_inner());
-            let existing = native_tool_use_id.as_ref().and_then(|id| native.get(id));
+            let existing = native_tool_use_id
+                .as_ref()
+                .and_then(|id| native.entries.get(id));
             if let Some(existing) = existing {
+                let Some(existing) = existing else {
+                    return Err(ErrorData::internal_error(
+                        "Native tool reply no longer retained; call was not repeated",
+                        None,
+                    ));
+                };
                 if existing.name != name || existing.arguments != arguments {
                     return Err(ErrorData::invalid_params(
                         "Conflicting native tool use ID",
@@ -804,7 +872,7 @@ impl Handler {
                 }
                 existing.result.clone()
             } else {
-                if native_tool_use_id.is_some() && native.len() >= 4096 {
+                if native_tool_use_id.is_some() && native.entries.len() >= 4096 {
                     return Err(ErrorData::internal_error(
                         "Native tool use ID limit reached",
                         None,
@@ -824,25 +892,40 @@ impl Handler {
                     .map_err(|_| ErrorData::internal_error("Tool dispatcher unavailable", None))?;
                 let (outgoing, result) = watch::channel(None);
                 let dispatcher = self.proposals.clone();
-                spawn(async move {
-                    let mut incoming_fut = std::pin::pin!(incoming.fuse());
-                    let mut closed_fut = std::pin::pin!(dispatcher.closed().fuse());
-                    futures_util::select_biased! {
-                        value = incoming_fut => if let Ok(value) = value { let _ = outgoing.send_replace(Some(value)); },
-                        _ = closed_fut => cancellation.cancel(),
-                    }
-                })
-                .detach();
-                if let Some(native_id) = native_tool_use_id {
-                    native.insert(
-                        native_id,
-                        NativeCall {
+                let replay = native_tool_use_id.map(|native_id| {
+                    let size = name.capacity() + value_bytes(&arguments);
+                    native.entries.insert(
+                        native_id.clone(),
+                        Some(NativeCall {
                             name: name.clone(),
                             arguments,
                             result: result.clone(),
-                        },
+                        }),
                     );
-                }
+                    (self.native.clone(), native_id, size)
+                });
+                spawn(async move {
+                    let mut incoming_fut = std::pin::pin!(incoming.fuse());
+                    let mut closed_fut = std::pin::pin!(dispatcher.closed().fuse());
+                    let reply = futures_util::select_biased! {
+                        value = incoming_fut => value.ok(),
+                        _ = closed_fut => {
+                            cancellation.cancel();
+                            None
+                        },
+                    };
+                    if let Some((native, id, size)) = replay {
+                        let bytes = reply.as_ref().map(|payload| size + reply_bytes(payload));
+                        native
+                            .lock()
+                            .unwrap_or_else(|error| error.into_inner())
+                            .settle(id, bytes);
+                    }
+                    if let Some(value) = reply {
+                        let _ = outgoing.send_replace(Some(value));
+                    }
+                })
+                .detach();
                 result
             }
         };
@@ -1387,7 +1470,7 @@ impl Bridge {
             peers: peers.clone(),
             proposals: sender,
             active: Arc::new(Mutex::new(HashSet::new())),
-            native: Arc::new(Mutex::new(BTreeMap::new())),
+            native: Default::default(),
         };
         let secret = capability.clone();
         let task = spawn(async move {
@@ -1657,6 +1740,55 @@ mod tests {
             );
             open.push((read, write));
         }
+    }
+
+    #[compio::test]
+    async fn bridge_evicted_result_never_redispatches() {
+        let mut bridge = Bridge::open(&[tool("read")], Path::new("/synthetic/runtime"))
+            .await
+            .unwrap();
+        let mut stream = UnixStream::connect(&bridge.relay.env[0].1).await.unwrap();
+        stream
+            .write_all(bridge.relay.env[1].1.as_bytes().to_vec())
+            .await
+            .0
+            .unwrap();
+        let (read, mut write) = stream.into_split();
+        let mut read = LineReader::new(read);
+        let request = |id: usize, call: &str| {
+            let mut meta = modern_meta();
+            meta["claudecode/toolUseId"] = serde_json::json!(call);
+            serde_json::json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"name":"read","arguments":{"value":"test"},"_meta":meta}})
+        };
+        for (id, call) in ["first", "second"].into_iter().enumerate() {
+            let run = async {
+                let proposal = bridge.next().await.unwrap();
+                proposal
+                    .reply
+                    .send(ToolResultPayload::Success {
+                        value: serde_json::json!({"data":"x".repeat(5 * 1024 * 1024)}),
+                        structured: Some(serde_json::json!({"ok":true})),
+                        media: vec![],
+                    })
+                    .unwrap();
+            };
+            let (response, ()) =
+                futures_util::join!(rpc(&mut read, &mut write, request(id, call)), run);
+            assert_eq!(response["result"]["structuredContent"]["ok"], true);
+        }
+        let recent = rpc(&mut read, &mut write, request(3, "second")).await;
+        assert_eq!(recent["result"]["structuredContent"]["ok"], true);
+        let old = timeout(
+            Duration::from_secs(2),
+            rpc(&mut read, &mut write, request(4, "first")),
+        )
+        .await
+        .unwrap();
+        assert!(
+            old.get("error").is_some(),
+            "evicted reply must be unavailable"
+        );
+        assert!(bridge.proposals.try_recv().is_err());
     }
 
     #[compio::test]

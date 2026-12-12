@@ -39,7 +39,7 @@ async fn configured_openai_model_discovery_inherits_catalog_capabilities_and_kee
     )
     .unwrap();
     let credentials = ycoding_core::resources::credential::Service::new(store.client());
-    let documents = vec![parse_json(&r#"{"providers":{"local":{"catalog":{"source":"openai-models"},"settings":{"baseURL":"ENDPOINT","apiKey":"fixture-key"},"models":{"gpt-reasoning":{"limit":{"output":10000}}}}}}"#.replace("ENDPOINT",&endpoint)).unwrap()];
+    let documents = vec![parse_json(&r#"{"providers":{"local":{"package":"@ycoding-ai/ai/providers/openai-compatible","catalog":{"source":"openai-models"},"settings":{"baseURL":"ENDPOINT","apiKey":"fixture-key"},"models":{"gpt-reasoning":{"limit":{"output":10000}}}}}}"#.replace("ENDPOINT",&endpoint)).unwrap()];
     let snapshots = models_dev::normalize(
         &parse_json(include_str!(
             "fixtures/model-catalog/models-dev-reasoning.json"
@@ -77,5 +77,52 @@ async fn configured_openai_model_discovery_inherits_catalog_capabilities_and_kee
     assert_eq!(local.capabilities.input, vec!["text".into()]);
     assert!(!local.capabilities.tools);
     worker.await.unwrap();
+    credentials.shutdown().await.unwrap();
+}
+
+#[compio::test]
+async fn openai_discovery_sends_effective_api_scope() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}/v1", listener.local_addr().unwrap());
+    let worker = ycoding_core::exec::spawn_local(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let BufResult(res, bytes) = socket.read(Vec::with_capacity(4096)).await;
+        let request = String::from_utf8(bytes[..res.unwrap()].to_vec())
+            .unwrap()
+            .to_ascii_lowercase();
+        assert!(request.starts_with("get /v1/models http/1.1"));
+        assert!(request.contains("authorization: bearer fixture-key"));
+        assert!(request.contains("openai-organization: org-fixture"));
+        assert!(request.contains("openai-project: project-b"));
+        assert_eq!(request.matches("openai-project:").count(), 1);
+        socket
+            .write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Length: 27\r\nConnection: close\r\n\r\n{\"object\":\"list\",\"data\":[]}"
+                    .to_vec(),
+            )
+            .await
+            .0
+            .unwrap();
+    });
+    let store = Store::disposable(
+        Options::core(),
+        ycoding_store::Catalog::new(1, resources::TABLES),
+        Metadata::new([19; 16], 1),
+    )
+    .unwrap();
+    let credentials = ycoding_core::resources::credential::Service::new(store.client());
+    let document = parse_json(&r#"{"providers":{"openai":{"catalog":{"source":"openai-models"},"settings":{"baseURL":"ENDPOINT","apiKey":"fixture-key","organization":"org-fixture","project":"project-a"},"headers":{"openai-PROJECT":"project-b"}}}}"#.replace("ENDPOINT",&endpoint)).unwrap();
+    let snapshots = models_dev::normalize(
+        &parse_json(include_str!(
+            "fixtures/model-catalog/models-dev-reasoning.json"
+        ))
+        .unwrap(),
+    )
+    .unwrap();
+    let result = Catalog::compose(snapshots, &[document], &credentials)
+        .await
+        .unwrap();
+    worker.await.unwrap();
+    assert!(result.degraded.is_empty());
     credentials.shutdown().await.unwrap();
 }

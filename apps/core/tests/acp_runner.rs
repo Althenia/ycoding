@@ -591,7 +591,7 @@ fn acp_wire_agent() {
             Some("session/new") => {
                 mcp = params["mcpServers"].as_array().unwrap().first().cloned();
                 system = params["_meta"]["antigravity"]["systemPrompt"]["append"].clone();
-                json!({"sessionId":if mcp.is_some() {"active"} else {"capacity"},"_meta":{"antigravity":{"tier":{"id":"g1-pro-tier","name":"Google AI Pro"}}}})
+                json!({"sessionId":if system.is_string() {"active"} else {"capacity"},"_meta":{"antigravity":{"tier":{"id":"g1-pro-tier","name":"Google AI Pro"}}}})
             }
             Some("session/set_config_option") => {
                 let session = &params["sessionId"];

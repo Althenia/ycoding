@@ -83,3 +83,39 @@ fn configured_default_and_disabled_provider_do_not_execute() {
         model::Ref::decode(&parse_json(r#"{"providerID":1,"id":"invalid"}"#).unwrap()).is_err()
     );
 }
+
+#[test]
+fn openai_scope_overrides_are_api_only() {
+    use ycoding_ai::llm::Request;
+    use ycoding_core::resources::model::from_catalog_model;
+    let source = catalog(
+        r#"{"providers":{"openai":{"settings":{"organization":"org-fixture","project":"default-fixture"},"headers":{"openai-PROJECT":"override-fixture","x-test":"retained"}}}}"#,
+    );
+    let info = source
+        .get(
+            &provider::Id("openai".into()),
+            &"gpt-reasoning".into(),
+            None,
+            &[],
+        )
+        .unwrap();
+    let oauth = ycoding_schema::credential::Value::decode(&parse_json(r#"{"type":"oauth","methodID":"chatgpt-browser","access":"fixture-access","refresh":"fixture-refresh","expires":9007199254740000,"metadata":{"accountID":"fixture-account"}}"#).unwrap()).unwrap();
+    let key = ycoding_schema::credential::Value::decode(
+        &parse_json(r#"{"type":"key","key":"fixture-key"}"#).unwrap(),
+    )
+    .unwrap();
+    for credential in [&key, &oauth] {
+        let model = from_catalog_model(&info, Some(credential)).unwrap();
+        let wire = model.route.prepare(&Request::new(model.clone())).unwrap();
+        assert_eq!(wire.headers["x-test"], "retained");
+        if model.route.id == "openai-responses" {
+            assert_eq!(wire.headers["openai-organization"], "org-fixture");
+            assert_eq!(wire.headers["openai-project"], "override-fixture");
+        } else {
+            assert_eq!(model.route.id, "openai-codex-responses");
+            assert!(!wire.headers.contains_key("openai-organization"));
+            assert!(!wire.headers.contains_key("openai-project"));
+            assert_eq!(wire.headers["chatgpt-account-id"], "fixture-account");
+        }
+    }
+}

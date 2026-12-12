@@ -174,6 +174,10 @@ impl Catalog {
             if !catalog.provider_runnable(&provider_id) {
                 continue;
             }
+            let direct_openai = catalog.provider(&provider_id).is_some_and(|provider| {
+                super::routing::family(&provider.package)
+                    == Ok(super::routing::ProviderFamily::OpenAI)
+            });
             let integration = catalog
                 .provider(&provider_id)
                 .and_then(|p| p.integration_id.as_ref())
@@ -185,11 +189,11 @@ impl Catalog {
             let selections = if saved.is_empty() {
                 vec![None]
             } else {
-                let compatible = catalog.compatible_endpoints.contains(&provider_id);
+                let key_only = direct_openai || catalog.compatible_endpoints.contains(&provider_id);
                 saved
                     .iter()
                     .filter(|info| {
-                        !compatible
+                        !key_only
                             || matches!(
                                 info.secret().domain(),
                                 Ok(ycoding_schema::credential::Value::Key(_))
@@ -232,6 +236,7 @@ impl Catalog {
                                 &unmanaged
                             },
                             &configuration,
+                            direct_openai,
                             input.as_ref(),
                         )
                         .await
@@ -318,6 +323,7 @@ impl Catalog {
 async fn discover(
     client: &cyper::Client,
     configuration: &JsonValue,
+    direct_openai: bool,
     credential: Option<&ycoding_schema::credential::Value>,
 ) -> Result<Vec<JsonValue>, models_dev::Error> {
     let settings = field(configuration, "settings").ok_or(models_dev::Error::InvalidSource)?;
@@ -341,6 +347,18 @@ async fn discover(
         .get(endpoint)
         .map_err(|_| models_dev::Error::Request)?;
     let mut headers = http::HeaderMap::new();
+    if direct_openai {
+        for (setting, header) in ycoding_ai::openai_options::SCOPE_HEADERS {
+            if let Some(value) = field(settings, setting).and_then(models_dev::text) {
+                headers.insert(
+                    http::header::HeaderName::from_bytes(header.as_bytes())
+                        .map_err(|_| models_dev::Error::InvalidSource)?,
+                    http::header::HeaderValue::from_str(value)
+                        .map_err(|_| models_dev::Error::InvalidSource)?,
+                );
+            }
+        }
+    }
     if let Some(JsonValue::Object(input)) = field(configuration, "headers") {
         for (name, value) in input.iter() {
             headers.insert(

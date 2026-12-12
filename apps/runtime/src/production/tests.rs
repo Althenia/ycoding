@@ -4146,3 +4146,30 @@ async fn repro_location_compose_with_removed_guardrail_and_provider_keys() {
         "removed builtin_role agent file must not leak into active agents"
     );
 }
+
+#[cfg(unix)]
+#[compio::test]
+async fn codex_quota_command_comes_only_from_global_config() {
+    let command =
+        r#"{"provider_usage":{"codex_app_server":{"command":"/usr/bin/false","timeout_ms":200}}}"#;
+    for (global, project, expected) in [("{}", command, false), (command, "{}", true)] {
+        let f = fixture(global, project);
+        let quota = &f.factory.globals.claude.quota;
+        assert!(quota.auxiliary_errors().unwrap().is_empty());
+        quota
+            .list(
+                &[ycoding_core::ycoding_schema::provider::Id("openai".into())],
+                true,
+                100,
+            )
+            .await;
+        assert_eq!(
+            quota
+                .auxiliary_errors()
+                .unwrap()
+                .contains_key("codex-app-server"),
+            expected
+        );
+        quota.shutdown().await.unwrap();
+    }
+}

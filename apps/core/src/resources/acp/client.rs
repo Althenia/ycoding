@@ -7,8 +7,8 @@ use std::{
     io,
     pin::Pin,
     sync::{
-        Arc,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        Arc, OnceLock,
+        atomic::{AtomicUsize, Ordering},
     },
     task::{Context, Poll},
 };
@@ -334,7 +334,7 @@ pub(crate) struct Client {
     pub incoming: Inbox,
     stop: Option<oneshot::Sender<()>>,
     task: Option<TaskHandle<agent_client_protocol::Result<()>>>,
-    images: AtomicBool,
+    prompt: OnceLock<v1::schema::PromptCapabilities>,
 }
 
 #[cfg(unix)]
@@ -344,6 +344,18 @@ pub(super) struct PromptResponse {
     pub stop_reason: v1::schema::StopReason,
     #[serde(default)]
     pub usage: serde_json::Value,
+}
+
+pub(super) fn antigravity_1_5_patch(initialized: &v1::schema::InitializeResponse) -> Option<u32> {
+    let version = &initialized.agent_info.as_ref()?.version;
+    version
+        .strip_prefix('v')
+        .unwrap_or(version)
+        .strip_prefix("1.5.")?
+        .split(['-', '+'])
+        .next()?
+        .parse()
+        .ok()
 }
 
 impl Client {
@@ -413,7 +425,7 @@ impl Client {
             incoming,
             stop: Some(stop),
             task: Some(task),
-            images: AtomicBool::new(false),
+            prompt: OnceLock::new(),
         })
     }
 
@@ -439,17 +451,19 @@ impl Client {
         if response.protocol_version != agent_client_protocol::schema::ProtocolVersion::V1 {
             return Err(agent_client_protocol::Error::invalid_params());
         }
-        self.accept_images(response.agent_capabilities.prompt_capabilities.image);
+        let mut caps = response.agent_capabilities.prompt_capabilities.clone();
+        if antigravity_1_5_patch(&response).is_some_and(|patch| patch < 27) {
+            caps.embedded_context = false;
+            caps.audio = false;
+        }
+        self.prompt
+            .set(caps)
+            .map_err(|_| agent_client_protocol::Error::invalid_params())?;
         Ok(response)
     }
 
-    pub fn accept_images(&self, accepted: bool) {
-        self.images.store(accepted, Ordering::Relaxed);
-    }
-
-    #[cfg(unix)]
-    pub fn accepts_images(&self) -> bool {
-        self.images.load(Ordering::Relaxed)
+    pub(super) fn prompt_capabilities(&self) -> v1::schema::PromptCapabilities {
+        self.prompt.get().cloned().unwrap_or_default()
     }
 
     pub async fn new_session(

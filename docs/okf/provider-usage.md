@@ -22,9 +22,10 @@ sources:
   resource: repo:///specs/operational-monitoring.md
 generated:
   by: agent:ycoding
-  at: '2026-12-11T07:40:16Z'
+  at: '2026-12-12T05:14:15Z'
 verified: []
 ---
+
 
 ## Operations
 
@@ -105,6 +106,10 @@ Usage reads never register, queue, or refresh a prepared presentation: the publi
 - [Provider Integration and Cache](./provider-integration.md)
 - [Session Execution and Autonomy](./session.md)
 - [Component Architecture and Ownership](./architecture.md)
+
+The optional Codex app-server command comes only from trusted global startup configuration. Its quota is not a stored account balance. Repeated by-ID and default windows are merged, and a reported duration takes precedence over a presumed quota period.[^spec-v2][^guardrail-ops]
+
+Machine monitoring reports observed subscription pressure independently of per-request token estimates, without profile or account labels.[^monitoring-spec]
 
 [^spec-v2]: repo:///specs/provider-usage.md
 [^guardrail-ops]: repo:///docs/guardrails-and-provider-usage.md

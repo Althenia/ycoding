@@ -110,6 +110,7 @@ pub struct Publisher {
     reasoning_ordinal: usize,
     next_content: usize,
     tools: BTreeMap<LosslessString, Tool>,
+    pub(super) waits: Vec<llm::ToolCall>,
     pub captures: Vec<Capture>,
     pub settlement: Option<llm::Finish>,
     pub evidence: bool,
@@ -143,6 +144,7 @@ impl Publisher {
             reasoning_ordinal: 0,
             next_content: 0,
             tools: BTreeMap::new(),
+            waits: Vec::new(),
             captures: Vec::new(),
             settlement: None,
             evidence: false,
@@ -154,6 +156,40 @@ impl Publisher {
     }
     pub fn provider_tool(&self, id: &LosslessString) -> bool {
         self.tools.get(id).is_some_and(|tool| tool.provider)
+    }
+    pub(super) async fn answer_waits(
+        &self,
+        shells: &super::react::AsyncShells,
+        clock: &dyn super::Clock,
+    ) -> Outcome {
+        for call in &self.waits {
+            let text = shells
+                .wait_answer(
+                    &self.store,
+                    &self.events,
+                    &self.session,
+                    &call.input,
+                    self.tools.len() == 1,
+                )
+                .await?;
+            self.event(
+                "session.tool.success",
+                ObjectEncoder::new()
+                    .field("callID", &call.id)
+                    .field("executed", &false)
+                    .field("structured", &JsonObject::new())
+                    .field(
+                        "content",
+                        &vec![ycoding_schema::llm::ToolContent::Text(
+                            ycoding_schema::llm::ToolTextContent { text: text.into() },
+                        )],
+                    )
+                    .finish(),
+                clock.now(),
+            )
+            .await?;
+        }
+        Ok(())
     }
     pub(super) fn has_unsettled_provider_tool(&self) -> bool {
         self.tools

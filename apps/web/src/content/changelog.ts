@@ -22,6 +22,21 @@ export type ReleaseEntry = {
 
 export const RELEASES: readonly ReleaseEntry[] = [
   {
+    version: "0.17.4",
+    date: "2026-12-12",
+    title: "Background tools, media inputs and clearer usage estimates",
+    tags: ["Added", "Changed", "Fixed"],
+    changes: [
+      { tag: "Added", text: "On eligible direct Anthropic API keys, Claude can keep working while an approved background shell command runs and wait for its result when needed. Native asynchronous tools are not enabled for subscriptions because entitlement is unverified." },
+      { tag: "Added", text: "Antigravity ACP accepts audio, video and PDF attachments when the connected agent supports them. Headless status alone cannot verify account identity, and a usage percentage does not establish exact remaining quota." },
+      { tag: "Changed", text: "OpenAI API estimates use the reported processing tier on supported models. Ordinary credentials cannot retrieve administrator spending limits or entitlement information." },
+      { tag: "Changed", text: "Starting January 12, 2027, eligible online Gemini 4 API cache writes cost 1.25× the applicable tier’s base input rate. Batch and earlier writes have no new surcharge. Opting out of writes still allows existing cache reads. Google has not specified an activation hour. This pricing does not apply to Antigravity subscriptions." },
+      { tag: "Fixed", text: "A spending limit on an OpenAI profile prevents another attempt on that profile through a model fallback. API project and organization settings stay separate from Codex subscription requests." },
+      { tag: "Fixed", text: "MCP connections accept refreshed credentials for the same account but reject a replacement account. Repeated tool calls cannot restart the same tracked background command." },
+      { tag: "Fixed", text: "Claude usage estimates use final token counts instead of provisional output counts. Gemini requests with unknown write charges stay marked as incompletely priced after a catalog refresh." },
+    ],
+  },
+  {
     version: "0.17.3",
     date: "2026-12-12",
     title: "Faster Session loading and smoother view changes",

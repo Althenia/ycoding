@@ -5,6 +5,11 @@ use crate::{
 };
 use ycoding_schema::{JsonValue, LosslessString};
 
+pub const SCOPE_HEADERS: [(&str, &str); 2] = [
+    ("organization", "OpenAI-Organization"),
+    ("project", "OpenAI-Project"),
+];
+
 pub fn value<'a>(request: &'a Request, key: &str) -> Option<&'a JsonValue> {
     request
         .provider_options
@@ -25,6 +30,17 @@ pub fn gpt62(model: &LosslessString) -> bool {
     let id = model.as_str().unwrap_or("").to_lowercase();
     let id = id.rsplit('/').next().unwrap_or("");
     id == "gpt-6.2" || id.starts_with("gpt-6.2-")
+}
+pub(crate) fn direct_api(request: &Request) -> bool {
+    matches!(
+        request.model.route.id.as_str(),
+        "openai-responses" | "openai-responses-websocket"
+    ) && cache::is_public_openai_responses_endpoint(&request.model.route.endpoint.base_url)
+}
+pub(crate) fn fixed_sampling(request: &Request) -> bool {
+    let id = request.model.id.as_str().unwrap_or_default();
+    gpt62(&request.model.id)
+        || (direct_api(request) && crate::effort::astra63(id.strip_suffix("-fast").unwrap_or(id)))
 }
 pub fn breakpoints(request: &Request) -> bool {
     cache::supports_prompt_cache_breakpoints(
@@ -81,7 +97,7 @@ pub fn include(request: &Request) -> Option<JsonValue> {
         "reasoning.encrypted_content",
         "message.output_text.logprobs",
     ];
-    let strip_logprobs = gpt62(&request.model.id);
+    let strip_logprobs = fixed_sampling(request);
     let items = value(request, "include")
         .and_then(json::array)?
         .iter()
@@ -184,7 +200,9 @@ pub fn lower(request: &Request, responses: bool) -> JsonValue {
             .id
             .as_str()
             .and_then(|id| id.strip_suffix("-fast"))
-            .filter(|id| crate::effort::gpt6(id))
+            .filter(|id| {
+                crate::effort::gpt6(id) && (!crate::effort::astra63(id) || direct_api(request))
+            })
     {
         json::set(&mut result, "model", s(base));
         json::set(&mut result, "service_tier", s("priority"));
@@ -197,6 +215,7 @@ pub fn lower(request: &Request, responses: bool) -> JsonValue {
             .filter(|value| !value.is_empty())
             .filter(|value| {
                 key != "serviceTier"
+                    || (value.as_str() == Some("fast") && direct_api(request))
                     || matches!(
                         value.as_str(),
                         Some("auto" | "default" | "flex" | "priority" | "ultrafast")

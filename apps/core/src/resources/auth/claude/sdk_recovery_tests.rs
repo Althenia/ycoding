@@ -1223,6 +1223,28 @@ fn claude_stream_maps_provider_errors_to_typed_reasons_with_status_and_code() {
 }
 
 #[test]
+fn claude_result_replaces_non_streamed_output_placeholder() {
+    for total in [Some(11), None] {
+        let mut stream = Stream::new(true);
+        for frame in [
+            json!({"type":"assistant","message":{"id":"msg","model":"test","stop_reason":"end_turn","content":[{"type":"text","text":"answer"}],"usage":{"input_tokens":7,"output_tokens":1}}}),
+            json!({"type":"result","subtype":"success","is_error":false,"usage":{"output_tokens":total}}),
+        ] {
+            stream
+                .raw(&frame, "test", "2.1.334", &BTreeMap::new())
+                .unwrap();
+        }
+        let finished = stream.finish("end_turn").unwrap();
+        assert_eq!(finished["usage"]["input_tokens"], 7);
+        assert_eq!(finished["usage"]["output_tokens"], json!(total));
+        assert_eq!(
+            finished["contextUsed"],
+            json!(total.map(|output| output + 7))
+        );
+    }
+}
+
+#[test]
 fn non_streamed_assistant_frame_preserves_output_and_bounded_thinking_tokens() {
     let mut stream = Stream::new(true);
     let tools = BTreeMap::new();
@@ -1238,7 +1260,7 @@ fn non_streamed_assistant_frame_preserves_output_and_bounded_thinking_tokens() {
                     "usage": {
                         "input_tokens": 120,
                         "cache_read_input_tokens": 30,
-                        "output_tokens": 55,
+                        "output_tokens": 1,
                         "output_tokens_details": {"thinking_tokens": 20}
                     }
                 }
@@ -1250,7 +1272,7 @@ fn non_streamed_assistant_frame_preserves_output_and_bounded_thinking_tokens() {
         .unwrap();
     stream
         .raw(
-            &json!({"type": "result", "subtype": "success", "is_error": false}),
+            &json!({"type": "result", "subtype": "success", "is_error": false, "usage":{"output_tokens":55}}),
             "claude-test",
             "2.1.334",
             &tools,
@@ -1379,4 +1401,41 @@ async fn claude_warm_reuse_recheck_blocks_shell_deny() {
         )
         .is_err()
     );
+}
+
+#[cfg(unix)]
+#[compio::test]
+async fn claude_idle_sweep_removes_unowned_slots_without_new_acquisition() {
+    let sdk = sdk();
+    let active = sdk.session(&"active".into()).await.unwrap();
+    drop(sdk.session(&"idle".into()).await.unwrap());
+    sdk.prune_idle().await;
+    let slots = sdk.sessions.lock().await;
+    assert_eq!(slots.len(), 1);
+    assert!(Arc::ptr_eq(slots.values().next().unwrap(), &active));
+}
+
+#[compio::test]
+async fn claude_account_read_rejects_replaced_generation() {
+    let store = crate::test_support::store();
+    let credentials = credential::Service::new(store.client());
+    let secret = super::super::managed_secret("synthetic").unwrap();
+    let selected = credentials
+        .create("test".into(), "anthropic".into(), None, secret, 1)
+        .await
+        .unwrap();
+    assert_eq!(
+        current_account(&credentials, &selected).await.unwrap(),
+        selected
+    );
+    credentials
+        .update(
+            selected.id().clone(),
+            None,
+            Some(super::super::managed_secret("replacement").unwrap()),
+            2,
+        )
+        .await
+        .unwrap();
+    assert!(current_account(&credentials, &selected).await.is_err());
 }

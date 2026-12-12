@@ -79,6 +79,7 @@ impl Globals {
             composition,
             accounts,
             None,
+            super::load_global_configuration(&production.configuration)?.as_ref(),
         )
     }
 
@@ -92,6 +93,7 @@ impl Globals {
         composition: Composition,
         accounts: auth::claude::Store,
         bundled_models_raw: Option<&'static str>,
+        global: &ycoding_core::resources::config::Configuration,
     ) -> Result<Arc<Self>, Failure> {
         let mut catalog = catalog::models_dev::Service::new(production.catalog.clone())
             .map_err(|_| unavailable("model catalog"))?;
@@ -126,6 +128,8 @@ impl Globals {
         let quota =
             model::quota::Service::new(credentials.clone(), model::quota::Endpoints::provider())
                 .map_err(|_| unavailable("provider usage"))?
+                .with_configuration(global)
+                .map_err(|_| unavailable("provider usage configuration"))?
                 .with_version(env!("CARGO_PKG_VERSION"))
                 .with_auth(preparation.clone(), Some(accounts.clone()))
                 .with_events(events.clone())

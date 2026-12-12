@@ -349,11 +349,9 @@ pub fn from_catalog_model(
         }
     };
     let mut generated = JsonObject::new();
-    if family == ProviderFamily::OpenAI {
-        for (setting, header) in [
-            ("organization", "OpenAI-Organization"),
-            ("project", "OpenAI-Project"),
-        ] {
+    if family == ProviderFamily::OpenAI && !matches!(credential, Some(credential::Value::OAuth(_)))
+    {
+        for (setting, header) in ycoding_ai::openai_options::SCOPE_HEADERS {
             if let Some(value @ JsonValue::String(_)) = field(&settings, setting) {
                 generated.insert(header.into(), value.clone());
             }

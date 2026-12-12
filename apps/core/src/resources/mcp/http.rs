@@ -16,12 +16,12 @@ use http::{
 use maitake_sync::Mutex;
 use std::{
     borrow::Cow,
-    collections::{HashMap, VecDeque},
+    collections::{BTreeSet, HashMap, VecDeque},
     fmt,
     future::Future,
     sync::Arc,
 };
-use ycoding_schema::{LosslessString, credential, mcp::RemoteConfig};
+use ycoding_schema::{credential, mcp::RemoteConfig};
 
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum StreamableHttpError {
@@ -492,19 +492,32 @@ async fn raw_delete_session(
 struct Authentication {
     service: Service,
     config: RemoteConfig,
-    credential: Option<LosslessString>,
     current: Option<Info>,
-    last_scope_header: Option<String>,
 }
 
 impl Authentication {
-    fn reload(&mut self) -> Result<(), StreamableHttpError> {
-        let Some(id) = &self.credential else {
-            return Ok(());
+    async fn lookup(&self) -> Result<Option<Info>, StreamableHttpError> {
+        let Some(expected) = &self.current else {
+            return Ok(None);
         };
-        self.current = self.service.get(id).map_err(|_| {
-            StreamableHttpError::CredentialStore("MCP credential storage failed".into())
-        })?;
+        oauth::current_account(&self.service, expected)
+            .await
+            .map_err(|error| match error {
+                oauth::Error::NeedsAuth => Self::account_changed(),
+                _ => StreamableHttpError::CredentialStore("MCP credential storage failed".into()),
+            })
+    }
+
+    fn account_changed() -> StreamableHttpError {
+        StreamableHttpError::AuthRequired {
+            www_authenticate_header: String::new(),
+        }
+    }
+
+    async fn reload(&mut self) -> Result<(), StreamableHttpError> {
+        if self.current.is_some() {
+            self.current = Some(self.lookup().await?.ok_or_else(Self::account_changed)?);
+        }
         Ok(())
     }
 }
@@ -598,28 +611,35 @@ impl Http {
         ))
     }
 
-    pub(crate) fn new(
+    pub(crate) async fn new(
         name: &str,
         config: &RemoteConfig,
         service: Option<&Service>,
     ) -> Result<Self, oauth::Error> {
         let service =
             service.filter(|_| !matches!(config.oauth, Some(ycoding_schema::mcp::OAuth::Disabled)));
-        let client = crate::exec::HttpClient::default_client();
-        Ok(Self {
-            client,
-            authentication: service
-                .map(|service| {
-                    let current = oauth::stored(service, name, config)?;
+        let authentication = if let Some(service) = service {
+            let service = service.clone();
+            let name = name.to_owned();
+            let config = config.clone();
+            Some(
+                crate::exec::spawn_read_blocking(move || {
+                    let current = oauth::stored(&service, &name, &config)?;
                     Ok::<_, oauth::Error>(Arc::new(Mutex::new(Authentication {
-                        service: service.clone(),
-                        config: config.clone(),
-                        credential: current.as_ref().map(|info| info.id().clone()),
+                        service,
+                        config,
                         current,
-                        last_scope_header: None,
                     })))
                 })
-                .transpose()?,
+                .await
+                .map_err(|_| oauth::Error::Storage)??,
+            )
+        } else {
+            None
+        };
+        Ok(Self {
+            client: crate::exec::HttpClient::default_client(),
+            authentication,
         })
     }
 
@@ -638,15 +658,15 @@ impl Http {
         };
         let mut expected = {
             let mut authentication = authentication.lock().await;
-            authentication.reload()?;
+            authentication.reload().await?;
             authentication.current.clone()
         };
         let mut token = access(expected.as_ref())?.or(auth);
         let mut completed_auth = false;
+        let mut attempted_scopes = BTreeSet::new();
         loop {
             let result = invoke(token).await;
             if result.is_ok() {
-                authentication.lock().await.last_scope_header = None;
                 return result;
             }
             let upscoping = matches!(&result, Err(StreamableHttpError::InsufficientScope { .. }));
@@ -666,21 +686,24 @@ impl Http {
             let Some(challenge) = challenge else {
                 return result;
             };
-            let mut authentication = authentication.lock().await;
             if upscoping {
-                if authentication.last_scope_header.as_ref() == Some(&challenge) {
+                let scopes = oauth::header_field(&challenge, "scope")
+                    .unwrap_or_default()
+                    .split_ascii_whitespace()
+                    .map(str::to_owned)
+                    .collect::<BTreeSet<_>>();
+                if attempted_scopes.len() >= 2 || !attempted_scopes.insert(scopes) {
                     return result;
                 }
-                authentication.last_scope_header = Some(challenge.clone());
             } else if completed_auth {
                 return result;
             }
-            authentication.reload()?;
+            let mut authentication = authentication.lock().await;
+            authentication.reload().await?;
             let mut prepared = false;
             let renewed = match (&authentication.current, &expected) {
                 (Some(current), Some(expected))
-                    if current.generation() != expected.generation()
-                        || current.account_generation() != expected.account_generation() =>
+                    if current.generation() != expected.generation() =>
                 {
                     Ok(current.clone())
                 }
@@ -712,19 +735,12 @@ impl Http {
             match renewed {
                 Ok(info) => authentication.current = Some(info),
                 Err(oauth::Error::NeedsAuth) => {
-                    authentication.current = match &authentication.current {
-                        Some(info) => authentication.service.get(info.id()).map_err(|_| {
-                            StreamableHttpError::CredentialStore(
-                                "MCP credential storage failed".into(),
-                            )
-                        })?,
-                        None => None,
-                    };
                     if !prepared {
+                        let current = authentication.lookup().await?;
                         Box::pin(oauth::prepare_authorization(
                             &authentication.config,
                             &challenge,
-                            authentication.current.as_ref(),
+                            current.as_ref(),
                         ))
                         .await
                         .map_err(|_| {

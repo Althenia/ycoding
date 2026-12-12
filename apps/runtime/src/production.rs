@@ -141,6 +141,7 @@ pub(crate) struct Factory {
 }
 
 struct Bootstrap {
+    global: Arc<config::Configuration>,
     client: Client,
     production: Production,
     credentials: credential::Service,
@@ -330,7 +331,13 @@ impl Core {
         let events = Feed::attach(&client);
         let git = Arc::new(git::Service::new(16 * 1024 * 1024));
         let globals_started = Instant::now();
-        let globals = match async {
+        let (globals, global) = match async {
+            let options_for_config = production.configuration.clone();
+            let global = ycoding_core::exec::spawn_blocking(move || {
+                load_global_configuration(&options_for_config)
+            })
+            .await
+            .map_err(|_| unavailable("global configuration"))??;
             let accounts = globals::Globals::claude_accounts(&production.configuration.roots.data)?
                 .with_cli_environment(&production.configuration.env)
                 .await;
@@ -349,7 +356,9 @@ impl Core {
                 composition,
                 accounts,
                 options.bundled_models_raw,
+                &global,
             )
+            .map(|globals| (globals, global))
         }
         .await
         {
@@ -378,6 +387,7 @@ impl Core {
         };
         match Core::bootstrap(
             Bootstrap {
+                global,
                 client,
                 production,
                 credentials: credentials.clone(),
@@ -420,6 +430,7 @@ impl Core {
         context: &owner::Context,
     ) -> Result<Self, Failure> {
         let Bootstrap {
+            global,
             client,
             production,
             credentials,
@@ -449,7 +460,6 @@ impl Core {
         };
         let config_fut = async move {
             ycoding_core::exec::spawn_blocking(move || {
-                let global = load_global_configuration(&config_options)?;
                 let settings = retention_settings_with_initial(&config_options, &global);
                 Ok::<_, Failure>((global, settings))
             })
