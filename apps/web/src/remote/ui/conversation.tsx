@@ -1,10 +1,12 @@
 import { For, Show, createEffect, createMemo, createSignal, onCleanup, type JSX } from "solid-js"
 import { Icon } from "../../ui/icon"
+import { remoteDotsPeerLabel } from "@ycoding-ai/remote"
 import { catalogKey, modelDisplayLabel } from "../catalog"
 import { useRemote } from "../context"
 import {
   formatPartDuration,
   guardrailContextAvailable,
+  permissionDisplay,
   classifySyntheticNotice,
   noticeSummary,
   previewText,
@@ -23,9 +25,11 @@ import {
 } from "../projection"
 import { capturedChangesVisible, latestPromptProcessing, promptReceipt, shellOutputPaging } from "../view-model"
 import { parentAnswer, questionAnswerState, questionHistory } from "../question-history"
+import { FormAssessment } from "./form-request"
 import { FormRequest } from "./form-request"
 import { humanReviewText, readGradedAnswers } from "../decision-grades"
 import { DecisionGrades, DecisionProvenance } from "./decision-grades"
+import { ProjectEscalationNote } from "./project-escalation"
 import { guardrailHeading } from "./guardrail-label"
 import { Markdown } from "./markdown"
 import { DotTrail } from "./dot-trail"
@@ -38,7 +42,13 @@ type ToolPartView = Extract<AssistantPart, { kind: "tool" }>
 type AssistantMessageView = Extract<RemoteMessageView, { kind: "assistant" }>
 
 function SyntheticNotice(props: { readonly notice: NonNullable<ReturnType<typeof classifySyntheticNotice>> }): JSX.Element {
+  const remote = useRemote()
   const notice = props.notice
+  if (notice.kind === "member") return <div class="project-event" data-event={notice.event} role="group" aria-label={`Member update: ${notice.label}`}><span class="project-event__glyph" aria-hidden="true">{notice.event === "failed" ? "×" : notice.event === "completed" ? "✓" : "△"}</span><div class="project-event__heading"><strong>{notice.label}</strong><span class="project-event__status">{notice.event}<Show when={notice.escalatedBy}> by {notice.escalatedBy}</Show></span></div><Show when={notice.excerpt}>{(excerpt) => <p class="project-event__excerpt">{excerpt()}</p>}</Show><a class="button button--ghost button--small" href={`/remote/session?session_id=${encodeURIComponent(notice.memberSessionID)}${remote.state().activeDeviceID ? `&device_id=${encodeURIComponent(remote.state().activeDeviceID!)}` : ""}`} aria-label={`Open session ${notice.label}`} onClick={(event) => {
+    if (event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return
+    event.preventDefault()
+    window.dispatchEvent(new CustomEvent("ycoding:open-session", { detail: { sessionID: notice.memberSessionID, deviceID: remote.state().activeDeviceID } }))
+  }}>Open<Icon name="chevron-right" size={16} /></a></div>
   if (notice.kind === "goal") return <div class="transcript-notice transcript-notice--goal"><strong>Goal · steer</strong><p>{notice.text}</p></div>
   if (notice.kind === "completion") return <p class={`transcript-notice transcript-notice--${notice.status}`}><strong>{notice.label} {notice.status}</strong><Show when={notice.description}> · {notice.description}</Show></p>
   const heading = <><span class="transcript-notice__mark" aria-hidden="true">◦</span><strong>Subagent · {notice.label}</strong><span class="transcript-notice__status">{notice.status}</span></>
@@ -302,11 +312,21 @@ function PartView(props: { readonly parts: () => readonly AssistantPart[] }): JS
       <Show when={kind() === "tool"}>
         <For each={questions().map((_, index) => index)}>{(index) => {
           const question = () => questions()[index]!
+          const multiple = () => {
+            const input = toolOf(part())?.input?.questions
+            const item: unknown = Array.isArray(input) ? input[index] : undefined
+            return typeof item === "object" && item !== null && "multiple" in item && item.multiple === true
+          }
+          const answered = () => {
+            const answers = toolOf(part())?.structured?.answers
+            return question().answer !== undefined && Array.isArray(answers) && Array.isArray(answers[index]) && answers[index].length > 0
+          }
           return <section class="request request--form" aria-label="Recorded question">
             <header class="request__header"><Icon name="chat" size={16} /><span>{question().title}</span></header>
             <div class="request__body"><Markdown text={question().text} /></div>
             <p class="request__body"><strong>{question().answer === undefined ? questionAnswerState(toolOf(part())!) : "Answer"}</strong></p>
             <Show when={question().answer}>{(answer) => <div class="request__body"><Markdown text={answer()} /></div>}</Show>
+            <FormAssessment value={toolOf(part())?.structured?.assessment} source={toolOf(part())?.structured?.source} fieldKey={`q${index}`} grades multiple={multiple()} settled={answered() ? toolOf(part())?.structured?.automatic === true ? "automatic" : "client" : undefined} />
           </section>
         }}</For>
         <ToolPart part={() => toolOf(part())!} />
@@ -360,7 +380,14 @@ function ReasoningPart(props: { readonly text: () => string; readonly parts: () 
   )
 }
 
-export function MessageRow(props: { readonly message: () => RemoteMessageView; readonly continued?: boolean }): JSX.Element {
+function TurnHead(props: { readonly children: JSX.Element }): JSX.Element {
+  return <header class="transcript-message__head">
+    <img class="transcript-message__mark" src="/brand/ycoding-mark.svg" alt="" width={16} height={16} />
+    {props.children}
+  </header>
+}
+
+export function MessageRow(props: { readonly message: () => RemoteMessageView; readonly continued?: boolean; readonly head?: boolean }): JSX.Element {
   const kind = () => props.message().kind
   const remote = useRemote()
   const selectedView = () => remote.state().view
@@ -379,6 +406,7 @@ export function MessageRow(props: { readonly message: () => RemoteMessageView; r
     return message.kind === "synthetic" || message.kind === "system" ? noticeSummary(message.source, message.text) : undefined
   }
   const syntheticNotice = () => classifySyntheticNotice(props.message())
+  const peer = () => { const message = props.message(); return message.kind === "synthetic" ? remoteDotsPeerLabel(message.metadata) : undefined }
   const guardrail = () => { const message = props.message(); return message.kind === "system" ? message.guardrail : undefined }
   const attachments = () => { const message = props.message(); return message.kind === "user" ? message.attachments ?? [] : [] }
   const sendMutation = () => remote.state().mutations.find((mutation) => (mutation.kind === "prompt" || mutation.kind === "command") && mutation.id === props.message().id && mutation.sessionID === remote.state().activeSessionID)
@@ -416,15 +444,18 @@ export function MessageRow(props: { readonly message: () => RemoteMessageView; r
         </Show>
 
         <Show when={kind() === "assistant"}>
+          <Show when={props.head !== false}>
+            <TurnHead><span class="transcript-message__footer">{agent()}<Show when={assistantOf(props.message())?.model}>{(model) => <> · {modelDisplayLabel(model(), models())}<Show when={model().variant}> · {model().variant}</Show></>}</Show><Show when={assistantOf(props.message())?.completed}>{(end) => <> · {formatPartDuration(end() - (assistantOf(props.message())?.created ?? end()))}</>}</Show></span></TurnHead>
+          </Show>
           <Show when={assistantOf(props.message())?.parts.some((part) => part.kind === "text" && part.text.trim() !== "")}><h3 class="transcript-message__agent">{agent()}</h3></Show>
           <AssistantParts parts={() => assistantOf(props.message())?.parts ?? []} />
           <Show when={!props.continued}>
             <Show when={assistantOf(props.message())?.error}><p class="transcript-message__error" role="status">{assistantOf(props.message())?.error}</p></Show>
-            <footer class="transcript-message__footer">{agent()}<Show when={assistantOf(props.message())?.model}>{(model) => <> · {modelDisplayLabel(model(), models())}<Show when={model().variant}> · {model().variant}</Show></>}</Show><Show when={assistantOf(props.message())?.completed}>{(end) => <> · {formatPartDuration(end() - (assistantOf(props.message())?.created ?? end()))}</>}</Show></footer>
           </Show>
         </Show>
 
-        <Show when={kind() === "system" || kind() === "synthetic"}>
+        <Show when={peer()}>{(label) => <section aria-label={label()}><h3 class="transcript-message__agent">{label()}</h3><p class="transcript-message__system">{systemText(props.message())}</p></section>}</Show>
+        <Show when={(kind() === "system" || kind() === "synthetic") && !peer()}>
           <Show when={guardrail()} fallback={
           <Show when={parentAnswer(props.message())} fallback={<Show when={syntheticNotice()} fallback={<Show when={observation()} fallback={<p class="transcript-message__system">{fallbackText()}</p>}>{(summary) => <details class="transcript-message__observation"><summary>{summary()}</summary><pre tabindex="0">{systemText(props.message())}</pre></details>}</Show>}>
             {(notice) => <SyntheticNotice notice={notice()} />}
@@ -474,6 +505,7 @@ export function RequestCard(props: { readonly request: () => PendingRequestView;
   const disabled = () => !canReply() || reply()?.state === "sending"
   const review = () => { const request = props.request(); return request.kind === "guardrail" ? request : undefined }
   const permission = () => { const request = props.request(); return request.kind === "permission" ? request : undefined }
+  const permissionView = () => { const request = permission(); return request ? permissionDisplay(request) : undefined }
 
   return (
     <article class={`request request--${props.request().kind}${isHardReview(props.request()) ? " request--hard" : ""}`} aria-live="polite">
@@ -483,12 +515,14 @@ export function RequestCard(props: { readonly request: () => PendingRequestView;
           <span>Permission request</span>
         </header>
         <p class="request__body">
-          <strong>{permissionAction(props.request())}</strong>
-          <Show when={resourceList(props.request()).length > 0}>
-            <span> on {resourceList(props.request()).join(", ")}</span>
+          <strong>{permissionView()?.action}</strong>
+          <Show when={permissionView()?.resources.length}>
+            <span> on {permissionView()?.resources.join(", ")}</span>
           </Show>
         </p>
+        <Show when={permissionView()?.always}>{(scope) => <p class="request__note">{scope()}</p>}</Show>
         <Show when={permission()?.escalation}>{(escalation) => <><p class="request__note" role="status">{humanReviewText(escalation())}</p><Show when={escalation().grades?.length}><DecisionGrades grades={escalation().grades ?? []} selected={escalation().choice} /></Show></>}</Show>
+        <Show when={permission()?.projectEscalation}>{(escalation) => <ProjectEscalationNote escalation={escalation()} />}</Show>
         <div class="request__actions">
           <button
             type="button"
@@ -497,13 +531,13 @@ export function RequestCard(props: { readonly request: () => PendingRequestView;
           >
             Approve once
           </button>
-          <button
+          <Show when={permissionView()?.always}><button
             type="button"
             class="button button--secondary button--small"
             onClick={() => void remote.store.replyPermission(props.request().id, "always")}
           >
             Always this session
-          </button>
+          </button></Show>
           <button
             type="button"
             class="button button--danger button--small"
@@ -527,6 +561,7 @@ export function RequestCard(props: { readonly request: () => PendingRequestView;
           <span> — {guardrailReason(props.request())}</span>
         </p>
         <Show when={review()?.escalation}>{(escalation) => <><p class="request__note" role="status">{humanReviewText(escalation())}</p><Show when={escalation().grades?.length}><DecisionGrades grades={escalation().grades ?? []} selected={escalation().choice} /></Show></>}</Show>
+        <Show when={review()?.projectEscalation}>{(escalation) => <ProjectEscalationNote escalation={escalation()} />}</Show>
         <p class="request__note">Owning Session: <code>{review()?.sessionID}</code></p>
         <Show when={review()?.resources.length}><p class="request__body">Targets / command: <For each={review()?.resources}>{(resource) => <code>{resource}</code>}</For></p></Show>
         <Show when={review()?.metadata}><details class="request__body"><summary>Review details</summary><pre class="output">{JSON.stringify(review()?.metadata, null, 2)}</pre></details></Show>
@@ -566,7 +601,7 @@ export function RequestCard(props: { readonly request: () => PendingRequestView;
       </Show>
 
       <Show when={formOf(props.request())}>
-        {form => <FormRequest form={form} activeSessionID={props.activeSessionID} />}
+        {form => <><Show when={props.request().projectEscalation}>{(escalation) => <ProjectEscalationNote escalation={escalation()} />}</Show><FormRequest form={form} activeSessionID={props.activeSessionID} /></>}
       </Show>
     </article>
   )
@@ -634,11 +669,9 @@ function CompactionDivider(props: { readonly message: () => RemoteMessageView })
     </div>
   </div>
 }
-const permissionAction = (request: PendingRequestView) => (request.kind === "permission" ? request.action : "")
 const guardrailAction = (request: PendingRequestView) => (request.kind === "guardrail" ? request.action : "")
 const guardrailReason = (request: PendingRequestView) => (request.kind === "guardrail" ? request.reason : "")
 const isHardReview = (request: PendingRequestView) => request.kind === "guardrail" && request.hardReview
-const resourceList = (request: PendingRequestView) => (request.kind === "permission" ? request.resources : [])
 const formOf = (request: PendingRequestView) => (request.kind === "form" ? request.form : undefined)
 const partText = (part: AssistantPart) => (part.kind === "text" || part.kind === "reasoning" ? part.text : "")
 const toolOf = (part: AssistantPart): ToolPartView | undefined => (part.kind === "tool" ? part : undefined)

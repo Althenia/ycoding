@@ -28,7 +28,7 @@ export const incidentTotal = (row: Pick<IncidentRow, "fallbacks" | "escalated" |
 export const incidentModelLabel = (row: Pick<IncidentRow, "providerID" | "modelID">) => `${row.providerID}/${row.modelID}`
 export const incidentRowKey = (row: Pick<IncidentRow, "providerID" | "modelID" | "agent">) => JSON.stringify([row.providerID, row.modelID, row.agent ?? null])
 
-export const incidentTime = (time: number) => time > 0 ? new Date(time).toISOString().replace("T", " ").replace(/\.\d{3}Z$/, " UTC") : "unreported"
+export const incidentTime = (time: number) => time > 0 ? new Date(time).toISOString().replace("T", " ").replace(/\.\d{3}Z$/, " UTC") : ""
 
 export function incidentPageSummary(offset: number, shown: number, groups: number) {
   if (shown === 0) return undefined
@@ -46,9 +46,9 @@ export function guidanceIndicator(guidance: IncidentGuidance) {
     label: guidance.enabled ? "Guidance enabled" : "Guidance disabled",
     enabled: guidance.enabled,
     ...(guidance.text === undefined ? {} : { preview: guidance.text }),
-    ...(guidance.clearedAt === undefined ? {} : { cleared: `Cleared ${incidentTime(guidance.clearedAt)}` }),
+    ...(guidance.clearedAt === undefined || incidentTime(guidance.clearedAt) === "" ? {} : { cleared: `Cleared ${incidentTime(guidance.clearedAt)}` }),
   }
 }
 
 export const incidentKindLabel = { fallback: "Fallback", "guardrail-escalated": "Guardrail escalated", "guardrail-rejected": "Guardrail rejected" } as const
-export const decidedByLabel = { "decision-model": "Decision model", human: "Human" } as const
+export const decidedByLabel = { "decision-model": "Decision model", client: "Client" } as const satisfies Record<NonNullable<IncidentItem["decidedBy"]>, string>

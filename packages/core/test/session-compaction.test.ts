@@ -51,11 +51,12 @@ import { Skill } from "@ycoding-ai/core/skill"
 import { Token } from "@ycoding-ai/core/util/token"
 import { ID } from "@ycoding-ai/schema/session-compaction"
 import { Money } from "@ycoding-ai/schema/money"
-import { DateTime, Effect, Fiber, Layer, LayerMap, Schema, Stream } from "effect"
+import { DateTime, Effect, Fiber, Layer, Schema, Stream } from "effect"
 import { TestClock } from "effect/testing"
 import { and, asc, eq, inArray } from "drizzle-orm"
 import { testEffect } from "./lib/effect"
 import { tmpdir } from "./fixture/tmpdir"
+import { fixedLocations } from "./fixture/location-map"
 
 const temporary = await tmpdir("ycoding-session-compaction-")
 afterAll(() => temporary[Symbol.asyncDispose]())
@@ -149,7 +150,7 @@ const guardrails = Layer.mock(SessionGuardrail.Service, {
 })
 const contextLocations = Layer.effect(
   LocationServiceMap.Service,
-  LayerMap.make(
+  fixedLocations(
     () =>
       // oxlint-disable-next-line typescript-eslint/no-unsafe-type-assertion
       guardrails as unknown as Layer.Layer<LocationServices>,
@@ -1242,6 +1243,54 @@ it.effect("stops later helper batches and falls back to a local canonical checkp
   }),
 )
 
+const helperOutcomes = (name: string, run: (job: SessionCompactionJob.Job) => Effect.Effect<unknown, unknown, SessionCompaction.Service>) =>
+  Effect.gen(function* () {
+    const events = yield* EventRuntime.Service
+    const outcomes: Array<string | undefined> = []
+    const stop = yield* events.listen((event) => Effect.sync(() => {
+      if (event.type === SessionEvent.ProviderRequestRecorded.type)
+        outcomes.push((event as EventRuntime.Payload<typeof SessionEvent.ProviderRequestRecorded>).data.outcome)
+    }))
+    const sessionID = SessionSchema.ID.make(`ses_manifest_outcome_${name}`)
+    const messageIDs = Array.from({ length: 6 }, (_, index) => SessionMessage.ID.make(`msg_manifest_outcome_${name}_${index}`))
+    yield* seedSession(sessionID, messageIDs.length)
+    yield* Effect.forEach(
+      messageIDs,
+      (id, index) => insertAssistant(sessionID, id, index + 1, `outcome source ${index} `.repeat(120)),
+      { discard: true },
+    )
+    yield* run(manifestJob(sessionID, { messageID: messageIDs.at(-1)!, seq: messageIDs.length }, 4_096))
+    yield* stop
+    return outcomes
+  })
+
+it.effect("records completed and failed helper request outcomes", () =>
+  Effect.gen(function* () {
+    reset()
+    responseForRequest = (request) => checkpoint(Number(promptText(request).match(/up to and including (\d+)/)?.[1]))
+    const completed = yield* helperOutcomes("completed", generateManifest)
+    expect(completed.length).toBeGreaterThan(0)
+    expect(completed.every((outcome) => outcome === "completed")).toBe(true)
+    reset()
+    expect(yield* helperOutcomes("failed", generateManifest)).toEqual(["failed"])
+  }),
+)
+
+it.effect("records a cancelled helper request outcome when compaction is interrupted", () =>
+  Effect.gen(function* () {
+    reset()
+    responseForRequest = () => checkpoint(1)
+    beforeResponse = Effect.never
+    const outcomes = yield* helperOutcomes("cancelled", (job) =>
+      Effect.gen(function* () {
+        const fiber = yield* generateManifest(job).pipe(Effect.forkChild({ startImmediately: true }))
+        while (requests.length < 1) yield* Effect.yieldNow
+        yield* Fiber.interrupt(fiber)
+      }))
+    expect(outcomes).toEqual(["cancelled"])
+  }),
+)
+
 itWithTotalTimeout.effect("bounds all helper batches with one timeout and completes from the local checkpoint", () =>
   Effect.gen(function* () {
     reset()
@@ -2023,7 +2072,7 @@ it.effect("refreshes protected state after generation without repeating the help
     responseForRequest = () => checkpoint(1)
     beforeResponse = db
       .update(SessionTable)
-      .set({ autonomy_revision: 1, autonomy: { mode: "normal", yolo: true }, orchestration_revision: 1 })
+      .set({ autonomy_revision: 1, autonomy: { mode: "normal", permissions: "yolo", guardrails: "yolo", answers: "yolo" }, orchestration_revision: 1 })
       .where(eq(SessionTable.id, sessionID))
       .run()
       .pipe(Effect.orDie, Effect.asVoid)
@@ -2039,8 +2088,8 @@ it.effect("refreshes protected state after generation without repeating the help
     })
     if ("_tag" in memory) throw memory
     const authority = memory.facts.find((fact) => fact.text.startsWith("Authoritative current Session state"))
-    expect(authority?.text).toContain('"yolo":true')
-    expect(authority?.text).not.toContain('"yolo":false')
+    expect(authority?.text).toContain('"answers":"yolo","guardrails":"yolo","mode":"normal","permissions":"yolo"')
+    expect(authority?.text).not.toContain('"answers":"manual","guardrails":"manual","mode":"normal","permissions":"manual"')
     retainManifestGuardrail(sessionID, manifest)
     const context = yield* SessionContextState.Service
     yield* context.activate({ sessionID, manifest })
@@ -2074,7 +2123,7 @@ itMandatory.effect("supersedes stale authority relocated into every scalar on a 
       fact.text.startsWith("Authoritative current Session state"),
     )
     expect(firstAuthority).toHaveLength(1)
-    expect(firstAuthority[0]!.text).toContain('"yolo":false')
+    expect(firstAuthority[0]!.text).toContain('"answers":"manual","guardrails":"manual","mode":"normal","permissions":"manual"')
     const staleAuthority = firstAuthority[0]!.text
     retainManifestGuardrail(sessionID, first)
     yield* context.activate({ sessionID, manifest: first })
@@ -2082,7 +2131,7 @@ itMandatory.effect("supersedes stale authority relocated into every scalar on a 
     // The Session's authoritative live state moves between compactions.
     yield* db
       .update(SessionTable)
-      .set({ autonomy_revision: 1, autonomy: { mode: "normal", yolo: true }, orchestration_revision: 1 })
+      .set({ autonomy_revision: 1, autonomy: { mode: "normal", permissions: "yolo", guardrails: "yolo", answers: "yolo" }, orchestration_revision: 1 })
       .where(eq(SessionTable.id, sessionID))
       .run()
       .pipe(Effect.orDie)
@@ -2117,8 +2166,8 @@ itMandatory.effect("supersedes stale authority relocated into every scalar on a 
     if ("_tag" in secondMemory) throw secondMemory
     const authority = authorityTexts(secondMemory)
     expect(authority).toHaveLength(1)
-    expect(authority[0]).toContain('"yolo":true')
-    expect(authority[0]).not.toContain('"yolo":false')
+    expect(authority[0]).toContain('"answers":"yolo","guardrails":"yolo","mode":"normal","permissions":"yolo"')
+    expect(authority[0]).not.toContain('"answers":"manual","guardrails":"manual","mode":"normal","permissions":"manual"')
     expect(secondMemory.objective).not.toBe(staleAuthority)
     expect(secondMemory.current_state).not.toBe(staleAuthority)
     expect(secondMemory.continuation).not.toBe(staleAuthority)
@@ -2167,7 +2216,7 @@ itMandatory.effect("supersedes an authoritative fact routed into a categorized f
       .pipe(Effect.orDie)
     yield* db
       .update(SessionTable)
-      .set({ autonomy_revision: 1, autonomy: { mode: "normal", yolo: true } })
+      .set({ autonomy_revision: 1, autonomy: { mode: "normal", permissions: "yolo", guardrails: "yolo", answers: "yolo" } })
       .where(eq(SessionTable.id, sessionID))
       .run()
       .pipe(Effect.orDie)
@@ -2192,7 +2241,7 @@ itMandatory.effect("supersedes an authoritative fact routed into a categorized f
     const authority = authorityTexts(secondMemory)
     expect(authority).toHaveLength(1)
     expect(authority[0]).toContain('"status":"completed"')
-    expect(authority[0]).toContain('"yolo":true')
+    expect(authority[0]).toContain('"answers":"yolo","guardrails":"yolo","mode":"normal","permissions":"yolo"')
     expect(authority[0]).not.toContain('"status":"pending"')
   }),
 )

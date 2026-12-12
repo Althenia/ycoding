@@ -126,7 +126,7 @@ test("pairs a private Chrome extension for owned and automatically listed existi
     if (!(readable instanceof Readable) || !(writable instanceof Writable))
       throw new Error("Private Chrome did not expose its control pipe")
     cdp = connect(readable, writable)
-    const version = record(await cdp.send("Browser.getVersion"))
+    const version = record(await cdp.send("Browser.getVersion", {}, undefined, undefined, 15_000))
     expect(Number(/^Chrome\/(\d+)\./.exec(String(version.product))?.[1])).toBeGreaterThanOrEqual(152)
     await cdp.send("Target.setDiscoverTargets", { discover: true })
     const worker = await eventually(async () => {
@@ -907,8 +907,662 @@ test("recovers a stopped Chrome worker without reopening its popup or repeating 
   }
 }, 180_000)
 
+test("observes and acts inside a cross-origin out-of-process iframe and captures only without password fields", async () => {
+  if (!chrome) throw new Error("Set YCODING_TEST_ISOLATED_BROWSER_CHROME to an installed Chrome for Testing executable")
+  if (!(await Bun.file(chrome).exists())) throw new Error("Chrome for Testing executable is unavailable")
+  const directory = await mkdtemp(join(tmpdir(), "ycoding-oopif-chrome-"))
+  const scope = await Effect.runPromise(Scope.make())
+  const childClicks: string[] = []
+  const uploads: string[] = []
+  const child = Bun.serve({
+    port: 0,
+    fetch(request) {
+      const url = new URL(request.url)
+      if (url.pathname === "/clicked") {
+        childClicks.push(url.searchParams.get("value") ?? "")
+        return new Response("recorded")
+      }
+      if (url.pathname === "/password")
+        return new Response("<!doctype html><title>Child login</title><input type='password' aria-label='Secret'>", {
+          headers: { "content-type": "text/html" },
+        })
+      return new Response(
+        "<!doctype html><title>Child frame</title><p>Tempo rows</p><input aria-label='Child input'><button aria-label='Child button' onclick=\"fetch('/clicked?value='+encodeURIComponent(document.querySelector('input').value))\">Log</button>",
+        { headers: { "content-type": "text/html" } },
+      )
+    },
+  })
+  const shell = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    fetch(request) {
+      const url = new URL(request.url)
+      if (url.pathname === "/uploaded") {
+        uploads.push(`${url.searchParams.get("name")}:${url.searchParams.get("size")}`)
+        return new Response("recorded")
+      }
+      if (url.pathname === "/peripheral")
+        return new Response(
+          "<!doctype html><title>Peripheral fixture</title><script>console.log('peripheral-log-marker')</script><input type='file' aria-label='Upload' onchange=\"fetch('/uploaded?name='+encodeURIComponent(this.files[0].name)+'&size='+this.files[0].size)\">",
+          { headers: { "content-type": "text/html" } },
+        )
+      const frame = url.pathname === "/password" ? `http://localhost:${child.port}/password` : `http://localhost:${child.port}/child`
+      return new Response(
+        `<!doctype html><title>Shell page</title><h1>Shell heading</h1><iframe src="${frame}" width="480" height="320"></iframe>`,
+        { headers: { "content-type": "text/html" } },
+      )
+    },
+  })
+  const shellOrigin = `http://127.0.0.1:${shell.port}`
+  const childOrigin = `http://localhost:${child.port}`
+  const port = await availablePort()
+  const base = `http://127.0.0.1:${port}`
+  const sessionID = "ses_browser_oopif_live"
+  const request = (path: string, options: RequestInit = {}) => {
+    const headers = new Headers(options.headers)
+    headers.set("authorization", auth)
+    return fetch(`${base}${path}`, { ...options, headers })
+  }
+  const observe = async (tabID: string, generation: number, callID: string) => {
+    const response = await request(`/api/session/${sessionID}/browser/observe`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ tabID, generation, callID }),
+    })
+    expect(response.status, await response.clone().text()).toBe(200)
+    return Schema.decodeUnknownSync(Schema.Struct({ data: Browser.Observation }))(await response.json()).data
+  }
+  const act = async (observation: Browser.Observation, callID: string, action: Browser.Schema.Action) =>
+    request(`/api/session/${sessionID}/browser/action`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        tabID: observation.tabID,
+        generation: observation.generation,
+        documentGeneration: observation.documentGeneration,
+        observationRevision: observation.revision,
+        callID,
+        action,
+      }),
+    })
+  let process: ReturnType<typeof spawn> | undefined
+  let cdp: Client | undefined
+  try {
+    const startingRaw = ServerProcess.start<never, never>({
+      hostname: "127.0.0.1",
+      port,
+      password: "test-password",
+      database: { path: ":memory:" },
+      config: { directory, project: false, content: "{}" },
+      fs: { filewatcher: false, fff: false },
+    }).pipe(Effect.provideService(Scope.Scope, scope))
+    // oxlint-disable-next-line typescript-eslint/no-unsafe-type-assertion
+    const starting = startingRaw as Effect.Effect<Effect.Success<typeof startingRaw>, Effect.Error<typeof startingRaw>>
+    await Effect.runPromise(starting)
+    const created = await request("/api/session", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ id: sessionID, location: { directory } }),
+    })
+    expect(created.status, await created.text()).toBe(200)
+    const pairingHTTP = await request(`/api/session/${sessionID}/browser/start`, { method: "POST" })
+    expect(pairingHTTP.status).toBe(200)
+    const pairing = Schema.decodeUnknownSync(Schema.Struct({ data: Browser.Pairing }))(await pairingHTTP.json()).data
+    process = spawn(
+      chrome,
+      [
+        "--headless=new",
+        `--user-data-dir=${join(directory, "profile")}`,
+        "--remote-debugging-pipe",
+        "--use-mock-keychain",
+        "--no-first-run",
+        "--no-default-browser-check",
+        "--disable-background-networking",
+        "--disable-component-update",
+        "--disable-sync",
+        "--disable-breakpad",
+        "--site-per-process",
+        `--disable-extensions-except=${extension}`,
+        `--load-extension=${extension}`,
+        "about:blank",
+      ],
+      { detached: true, stdio: ["ignore", "ignore", "ignore", "pipe", "pipe"] },
+    )
+    const readable = process.stdio[4]
+    const writable = process.stdio[3]
+    if (!(readable instanceof Readable) || !(writable instanceof Writable))
+      throw new Error("Private Chrome did not expose its control pipe")
+    cdp = connect(readable, writable)
+    await cdp.send("Target.setDiscoverTargets", { discover: true })
+    const worker = await eventually(async () => {
+      const infos = record(await cdp!.send("Target.getTargets")).targetInfos
+      return Array.isArray(infos)
+        ? infos
+            .map(record)
+            .find(
+              (info) =>
+                info.type === "service_worker" &&
+                /^chrome-extension:\/\//.test(String(info.url)) &&
+                /service-worker\.js$/.test(String(info.url)),
+            )
+        : undefined
+    }, "private extension service worker")
+    const extensionID = /^chrome-extension:\/\/([a-p]{32})\//.exec(string(worker.url))?.[1]
+    if (!extensionID) throw new Error("Private extension identity unavailable")
+    const popup = record(await cdp.send("Target.createTarget", { url: `chrome-extension://${extensionID}/popup.html` }))
+    const popupSession = string(
+      record(await cdp.send("Target.attachToTarget", { targetId: string(popup.targetId), flatten: true })).sessionId,
+    )
+    await cdp.send("Runtime.enable", {}, popupSession)
+    await eventually(
+      async () =>
+        (await evaluate(cdp!, popupSession, "typeof chrome === 'object' && !!chrome.runtime?.sendMessage")) === true
+          ? true
+          : undefined,
+      "private extension popup",
+    )
+    const paired = record(
+      await evaluate(
+        cdp,
+        popupSession,
+        `chrome.runtime.sendMessage({type:'pair',serverURL:${JSON.stringify(base)},secret:${JSON.stringify(pairing.secret)}})`,
+      ),
+    )
+    expect(paired).toMatchObject({ paired: true, connected: true, profileGranted: true })
+    const status = Schema.decodeUnknownSync(Schema.Struct({ data: Browser.Status }))(
+      await (await request(`/api/session/${sessionID}/browser`)).json(),
+    ).data
+    if (!status.generation) throw new Error("Private Chrome bridge had no generation")
+    const openedHTTP = await request(`/api/session/${sessionID}/browser/open`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ generation: status.generation, url: `${shellOrigin}/`, callID: "oopif-open" }),
+    })
+    expect(openedHTTP.status, await openedHTTP.clone().text()).toBe(200)
+    const tab = Schema.decodeUnknownSync(Schema.Struct({ data: Browser.Tab }))(await openedHTTP.json()).data
+
+    const first = await observe(tab.id, tab.generation, "oopif-observe-1")
+    expect(first.frames).toContainEqual(
+      expect.objectContaining({ page: expect.objectContaining({ origin: childOrigin }), observed: false }),
+    )
+    const merged = await eventually(async () => {
+      const observation = await observe(tab.id, tab.generation, `oopif-observe-${Math.random()}`)
+      return observation.elements.some((element) => element.name === "Child button") ? observation : undefined
+    }, "merged cross-origin frame observation")
+    expect(merged.elements).toContainEqual(
+      expect.objectContaining({
+        role: "button",
+        name: "Child button",
+        frame: expect.objectContaining({ origin: childOrigin }),
+      }),
+    )
+    expect(merged.texts).toContainEqual(expect.objectContaining({ name: "Tempo rows" }))
+    expect(merged.texts).toContainEqual(expect.objectContaining({ name: "Shell heading" }))
+    const childInput = merged.elements.find((element) => element.name === "Child input")
+    if (!childInput) throw new Error("Child frame input was not observed")
+    const typed = await act(merged, "oopif-type", { type: "type", ref: childInput.ref, text: "2h" })
+    expect(typed.status, await typed.clone().text()).toBe(200)
+
+    const beforeClick = await observe(tab.id, tab.generation, "oopif-observe-click")
+    const childButton = beforeClick.elements.find((element) => element.name === "Child button")
+    if (!childButton) throw new Error("Child frame button was not observed")
+    const clicked = await act(beforeClick, "oopif-click", { type: "click", ref: childButton.ref })
+    expect(clicked.status, await clicked.clone().text()).toBe(200)
+    await eventually(async () => (childClicks.length > 0 ? true : undefined), "child frame click fetch")
+    expect(childClicks).toEqual(["2h"])
+
+    const beforeCapture = await observe(tab.id, tab.generation, "oopif-observe-capture")
+    const captured = await act(beforeCapture, "oopif-capture", { type: "capture" })
+    expect(captured.status, await captured.clone().text()).toBe(200)
+    const captureResult = Schema.decodeUnknownSync(Schema.Struct({ data: Browser.ActionResult }))(
+      await captured.json(),
+    ).data
+    expect(captureResult.status).toBe("completed")
+    expect(captureResult.capture?.mediaType).toBe("image/png")
+
+    const beforePeripheral = await observe(tab.id, tab.generation, "oopif-observe-peripheral-nav")
+    const peripheralNav = await act(beforePeripheral, "oopif-navigate-peripheral", {
+      type: "navigate",
+      url: `${shellOrigin}/peripheral`,
+    })
+    expect(peripheralNav.status, await peripheralNav.clone().text()).toBe(200)
+    expect(await peripheralNav.clone().text()).toContain('"status":"completed"')
+    const peripheralObservation = await observe(tab.id, tab.generation, "oopif-observe-peripheral")
+    const uploadInput = peripheralObservation.elements.find((element) => element.name.includes("Upload"))
+    if (!uploadInput) throw new Error("File input was not observed")
+    const uploadPath = join(directory, "fixture-upload.txt")
+    await Bun.write(uploadPath, "synthetic upload")
+    const uploaded = await act(peripheralObservation, "oopif-upload", { type: "upload", ref: uploadInput.ref, paths: [uploadPath] })
+    expect(uploaded.status, await uploaded.clone().text()).toBe(200)
+    expect(await uploaded.clone().text()).toContain('"status":"completed"')
+    await eventually(async () => (uploads.length > 0 ? true : undefined), "file input change fetch")
+    expect(uploads).toEqual(["fixture-upload.txt:16"])
+    const logResult = await eventually(async () => {
+      const observation = await observe(tab.id, tab.generation, `oopif-observe-logs-${Math.random()}`)
+      const response = await act(observation, `oopif-logs-${Math.random()}`, { type: "logs" })
+      if (response.status !== 200) return undefined
+      const result = Schema.decodeUnknownSync(Schema.Struct({ data: Browser.ActionResult }))(await response.json()).data
+      return result.logs?.some((entry) => entry.text.includes("peripheral-log-marker")) ? result : undefined
+    }, "peripheral console log")
+    expect(logResult.status).toBe("completed")
+    const beforeExport = await observe(tab.id, tab.generation, "oopif-observe-export")
+    const exported = await act(beforeExport, "oopif-export", { type: "export" })
+    expect(exported.status, await exported.clone().text()).toBe(200)
+    const exportResult = Schema.decodeUnknownSync(Schema.Struct({ data: Browser.ActionResult }))(await exported.json()).data
+    expect(exportResult.status).toBe("completed")
+    if (!exportResult.savedFile) throw new Error("Export did not return a saved file")
+    expect(exportResult.savedFile.bytes).toBeGreaterThan(0)
+    const mhtml = await Bun.file(exportResult.savedFile.path).text()
+    expect(mhtml).toContain("MIME-Version: 1.0")
+    expect(mhtml).toContain("Peripheral fixture")
+    await rm(exportResult.savedFile.path, { force: true })
+
+    const beforeNavigate = await observe(tab.id, tab.generation, "oopif-observe-nav")
+    const navigated = await act(beforeNavigate, "oopif-navigate-password", {
+      type: "navigate",
+      url: `${shellOrigin}/password`,
+    })
+    expect(navigated.status, await navigated.clone().text()).toBe(200)
+    expect(await navigated.clone().text()).toContain('"status":"completed"')
+    const passwordObservation = await observe(tab.id, tab.generation, "oopif-observe-password")
+    const blocked = await act(passwordObservation, "oopif-capture-password", { type: "capture" })
+    if (blocked.status === 200) {
+      const blockedResult = Schema.decodeUnknownSync(Schema.Struct({ data: Browser.ActionResult }))(
+        await blocked.json(),
+      ).data
+      expect(blockedResult.status).not.toBe("completed")
+      expect(blockedResult.capture).toBeUndefined()
+    } else {
+      expect(blocked.status).toBeGreaterThanOrEqual(400)
+    }
+  } finally {
+    try {
+      if (cdp) {
+        await cdp.send("Browser.close").catch(() => {})
+        cdp.close()
+      }
+      if (process) await terminate(process)
+    } finally {
+      try {
+        await Effect.runPromise(Scope.close(scope, Exit.void))
+      } finally {
+        await shell.stop(true)
+        await child.stop(true)
+        await rm(directory, { recursive: true, force: true })
+      }
+    }
+  }
+}, 120_000)
+
+async function startFormBridge(prefix: string, fixtureFetch: (request: Request) => Response | Promise<Response>) {
+  if (!chrome) throw new Error("Set YCODING_TEST_ISOLATED_BROWSER_CHROME to an installed Chrome for Testing executable")
+  if (!(await Bun.file(chrome).exists())) throw new Error("Chrome for Testing executable is unavailable")
+  const directory = await mkdtemp(join(tmpdir(), `ycoding-${prefix}-chrome-`))
+  const scope = await Effect.runPromise(Scope.make())
+  const fixture = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: fixtureFetch })
+  const origin = `http://127.0.0.1:${fixture.port}`
+  const port = await availablePort()
+  const base = `http://127.0.0.1:${port}`
+  const sessionID = `ses_browser_${prefix}_live`
+  const request = (path: string, options: RequestInit = {}) => {
+    const headers = new Headers(options.headers)
+    headers.set("authorization", auth)
+    return fetch(`${base}${path}`, { ...options, headers })
+  }
+  const observe = async (tab: Browser.Tab, callID: string) => {
+    const response = await request(`/api/session/${sessionID}/browser/observe`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ tabID: tab.id, generation: tab.generation, callID }),
+    })
+    expect(response.status, await response.clone().text()).toBe(200)
+    return Schema.decodeUnknownSync(Schema.Struct({ data: Browser.Observation }))(await response.json()).data
+  }
+  const act = (observation: Browser.Observation, callID: string, action: Browser.Schema.Action) =>
+    request(`/api/session/${sessionID}/browser/action`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        tabID: observation.tabID,
+        generation: observation.generation,
+        documentGeneration: observation.documentGeneration,
+        observationRevision: observation.revision,
+        callID,
+        action,
+      }),
+    })
+  const completed = async (response: Response) => {
+    expect(response.status, await response.clone().text()).toBe(200)
+    const result = Schema.decodeUnknownSync(Schema.Struct({ data: Browser.ActionResult }))(await response.json()).data
+    expect(result.status).toBe("completed")
+    return result
+  }
+  const refused = async (response: Response) => {
+    const text = await response.clone().text()
+    if (response.status !== 200) {
+      expect(response.status, text).toBeGreaterThanOrEqual(400)
+      return text
+    }
+    const result = Schema.decodeUnknownSync(Schema.Struct({ data: Browser.ActionResult }))(await response.json()).data
+    expect(result.status).not.toBe("completed")
+    return text
+  }
+  let process: ReturnType<typeof spawn> | undefined
+  let cdp: Client | undefined
+  const close = async () => {
+    try {
+      if (cdp) {
+        await cdp.send("Browser.close").catch(() => {})
+        cdp.close()
+      }
+      if (process) await terminate(process)
+    } finally {
+      try {
+        await Effect.runPromise(Scope.close(scope, Exit.void))
+      } finally {
+        await fixture.stop(true)
+        await rm(directory, { recursive: true, force: true })
+      }
+    }
+  }
+  try {
+    const startingRaw = ServerProcess.start<never, never>({
+      hostname: "127.0.0.1",
+      port,
+      password: "test-password",
+      database: { path: ":memory:" },
+      config: { directory, project: false, content: "{}" },
+      fs: { filewatcher: false, fff: false },
+    }).pipe(Effect.provideService(Scope.Scope, scope))
+    // oxlint-disable-next-line typescript-eslint/no-unsafe-type-assertion
+    const starting = startingRaw as Effect.Effect<Effect.Success<typeof startingRaw>, Effect.Error<typeof startingRaw>>
+    await Effect.runPromise(starting)
+    const created = await request("/api/session", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ id: sessionID, location: { directory } }),
+    })
+    expect(created.status, await created.text()).toBe(200)
+    const pairingHTTP = await request(`/api/session/${sessionID}/browser/start`, { method: "POST" })
+    expect(pairingHTTP.status).toBe(200)
+    const pairing = Schema.decodeUnknownSync(Schema.Struct({ data: Browser.Pairing }))(await pairingHTTP.json()).data
+    process = spawn(
+      chrome,
+      [
+        "--headless=new",
+        `--user-data-dir=${join(directory, "profile")}`,
+        "--remote-debugging-pipe",
+        "--use-mock-keychain",
+        "--no-first-run",
+        "--no-default-browser-check",
+        "--disable-background-networking",
+        "--disable-component-update",
+        "--disable-sync",
+        "--disable-breakpad",
+        `--disable-extensions-except=${extension}`,
+        `--load-extension=${extension}`,
+        "about:blank",
+      ],
+      { detached: true, stdio: ["ignore", "ignore", "ignore", "pipe", "pipe"] },
+    )
+    const readable = process.stdio[4]
+    const writable = process.stdio[3]
+    if (!(readable instanceof Readable) || !(writable instanceof Writable))
+      throw new Error("Private Chrome did not expose its control pipe")
+    const client = connect(readable, writable)
+    cdp = client
+    await client.send("Target.setDiscoverTargets", { discover: true })
+    const worker = await eventually(async () => {
+      const infos = record(await client.send("Target.getTargets")).targetInfos
+      return Array.isArray(infos)
+        ? infos
+            .map(record)
+            .find(
+              (info) =>
+                info.type === "service_worker" &&
+                String(info.url).startsWith("chrome-extension://") &&
+                String(info.url).endsWith("service-worker.js"),
+            )
+        : undefined
+    }, "private extension service worker")
+    const extensionID = /^chrome-extension:\/\/([a-p]{32})\//.exec(string(worker.url))?.[1]
+    if (!extensionID) throw new Error("Private extension identity unavailable")
+    const popup = record(await client.send("Target.createTarget", { url: `chrome-extension://${extensionID}/popup.html` }))
+    const popupSession = string(
+      record(await client.send("Target.attachToTarget", { targetId: string(popup.targetId), flatten: true })).sessionId,
+    )
+    await client.send("Runtime.enable", {}, popupSession)
+    await eventually(
+      async () =>
+        (await evaluate(client, popupSession, "typeof chrome === 'object' && !!chrome.runtime?.sendMessage")) === true
+          ? true
+          : undefined,
+      "private extension popup",
+    )
+    const paired = record(
+      await evaluate(
+        client,
+        popupSession,
+        `chrome.runtime.sendMessage({type:'pair',serverURL:${JSON.stringify(base)},secret:${JSON.stringify(pairing.secret)}})`,
+      ),
+    )
+    expect(paired).toMatchObject({ paired: true, connected: true, profileGranted: true })
+    const status = Schema.decodeUnknownSync(Schema.Struct({ data: Browser.Status }))(
+      await (await request(`/api/session/${sessionID}/browser`)).json(),
+    ).data
+    if (!status.generation) throw new Error("Private Chrome bridge had no generation")
+    const bridgeGeneration = status.generation
+    const openOwned = async (path: string, callID: string) => {
+      const opened = await request(`/api/session/${sessionID}/browser/open`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ generation: bridgeGeneration, url: `${origin}${path}`, callID }),
+      })
+      expect(opened.status, await opened.clone().text()).toBe(200)
+      return Schema.decodeUnknownSync(Schema.Struct({ data: Browser.Tab }))(await opened.json()).data
+    }
+    const openProfile = async (path: string) => {
+      const created = record(
+        await evaluate(client, popupSession, `chrome.tabs.create({url:${JSON.stringify(`${origin}${path}`)},active:false})`),
+      )
+      const chromeTabID = number(created.id)
+      await eventually(async () => {
+        const native = record(await evaluate(client, popupSession, `chrome.tabs.get(${chromeTabID})`))
+        return native.url === `${origin}${path}` && native.status === "complete" ? true : undefined
+      }, `loaded profile tab ${path}`)
+      return eventually(async () => {
+        const listed = Schema.decodeUnknownSync(Schema.Struct({ data: Schema.Array(Browser.Tab) }))(
+          await (await request(`/api/session/${sessionID}/browser/tabs`)).json(),
+        ).data
+        return listed.find((item) => item.mode === "profile" && item.page.path === path)
+      }, `listed profile tab ${path}`)
+    }
+    return { origin, observe, act, completed, refused, openOwned, openProfile, close }
+  } catch (error) {
+    await close()
+    throw error
+  }
+}
+
+test("fills, selects, checks, hovers, and waits in a background owned tab under focus emulation", async () => {
+  const hovers: string[] = []
+  let releaseSlow: (() => void) | undefined
+  const slow = new Promise<void>((resolve) => (releaseSlow = resolve))
+  const bridge = await startFormBridge("forms", async (request) => {
+    const url = new URL(request.url)
+    if (url.pathname === "/hovered") {
+      hovers.push(url.searchParams.get("visibility") ?? "")
+      return new Response("recorded")
+    }
+    if (url.pathname === "/slow") {
+      await slow
+      return new Response("done")
+    }
+    return new Response(
+      "<!doctype html><title>Form fixture</title>" +
+        "<label>Title <input id='title' value='old title'></label>" +
+        "<label>Notes <textarea id='notes'>old notes</textarea></label>" +
+        "<label>Country <select id='country'><option value='th'>Thailand</option><option value='jp'>Japan</option></select></label>" +
+        "<label><input type='checkbox' id='agree'> Agree</label>" +
+        "<label>Password <input type='text' id='secret' value='synthetic-owned-secret'></label>" +
+        "<button aria-label='Menu' onmouseover=\"document.getElementById('item').hidden=false;fetch('/hovered?visibility='+document.visibilityState)\">Menu</button>" +
+        "<button id='item' aria-label='Revealed item' hidden>Item</button>" +
+        "<button aria-label='Later' onclick=\"fetch('/slow').then(()=>document.body.insertAdjacentHTML('beforeend','<p>Saved later</p>'))\">Later</button>",
+      { headers: { "content-type": "text/html" } },
+    )
+  })
+  try {
+    const tab = await bridge.openOwned("/form", "forms-open")
+    const first = await bridge.observe(tab, "forms-observe-1")
+    const ref = (observation: Browser.Observation, name: string) => {
+      const element = observation.elements.find((item) => item.name === name)
+      if (!element) throw new Error(`Element ${name} was not observed`)
+      return element.ref
+    }
+    expect(first.elements.find((item) => item.name === "Title")).toMatchObject({ value: "old title" })
+    expect(first.elements.find((item) => item.name === "Agree")).toMatchObject({ checked: false })
+    const secret = first.elements.find((item) => item.name === "Password")
+    expect(secret).toMatchObject({ sensitive: true })
+    expect(secret?.value).toBeUndefined()
+
+    const filled = await bridge.completed(await bridge.act(first, "forms-fill", { type: "fill", ref: ref(first, "Title"), text: "New title" }))
+    expect(filled.control).toEqual({ value: "New title" })
+    const beforeClear = await bridge.observe(tab, "forms-observe-clear")
+    const cleared = await bridge.completed(await bridge.act(beforeClear, "forms-clear", { type: "fill", ref: ref(beforeClear, "Notes"), text: "" }))
+    expect(cleared.control).toEqual({ value: "" })
+    const beforeSelect = await bridge.observe(tab, "forms-observe-select")
+    const selected = await bridge.completed(
+      await bridge.act(beforeSelect, "forms-select", { type: "select", ref: ref(beforeSelect, "Country"), labels: ["Japan"] }),
+    )
+    expect(selected.control?.selected).toEqual([{ value: "jp", label: "Japan", index: 1 }])
+    const beforeCheck = await bridge.observe(tab, "forms-observe-check")
+    const checkedResult = await bridge.completed(
+      await bridge.act(beforeCheck, "forms-check", { type: "check", ref: ref(beforeCheck, "Agree"), checked: true }),
+    )
+    expect(checkedResult.control).toEqual({ checked: true })
+    expect(checkedResult.message).toBeUndefined()
+    const beforeSecret = await bridge.observe(tab, "forms-observe-secret")
+    const refusedText = await bridge.refused(
+      await bridge.act(beforeSecret, "forms-fill-secret", { type: "fill", ref: ref(beforeSecret, "Password"), text: "synthetic-typed-secret" }),
+    )
+    expect(refusedText).not.toContain("synthetic-owned-secret")
+    expect(refusedText).not.toContain("synthetic-typed-secret")
+
+    const beforeHover = await bridge.observe(tab, "forms-observe-hover")
+    await bridge.completed(await bridge.act(beforeHover, "forms-hover", { type: "hover", ref: ref(beforeHover, "Menu") }))
+    await eventually(async () => (hovers.length > 0 ? true : undefined), "hover handler fetch")
+    expect(hovers).toEqual(["visible"])
+    const afterHover = await bridge.observe(tab, "forms-observe-revealed")
+    await bridge.completed(
+      await bridge.act(afterHover, "forms-wait-locator", {
+        type: "wait",
+        locator: 'role=button[name="Revealed item"]',
+        timeoutMs: 5000,
+      }),
+    )
+    await bridge.completed(await bridge.act(afterHover, "forms-wait-url", { type: "wait", url: `${bridge.origin}/fo*`, timeoutMs: 1000 }))
+    await bridge.completed(await bridge.act(afterHover, "forms-wait-load", { type: "wait", load: "load", timeoutMs: 5000 }))
+    const final = await bridge.observe(tab, "forms-observe-final")
+    expect(final.elements.find((item) => item.name === "Title")).toMatchObject({ value: "New title" })
+    expect(final.elements.find((item) => item.name === "Agree")).toMatchObject({ checked: true })
+
+    await bridge.completed(await bridge.act(final, "forms-later", { type: "click", ref: ref(final, "Later") }))
+    const afterLater = await bridge.observe(tab, "forms-observe-later")
+    await bridge.refused(await bridge.act(afterLater, "forms-idle-pending", { type: "wait", load: "networkidle", timeoutMs: 1500 }))
+    releaseSlow?.()
+    await bridge.completed(await bridge.act(afterLater, "forms-idle", { type: "wait", load: "networkidle", timeoutMs: 10000 }))
+    const saved = await bridge.completed(
+      await bridge.act(afterLater, "forms-wait-text", { type: "wait", text: "Saved later", timeoutMs: 5000 }),
+    )
+    expect(saved.frame).toBeUndefined()
+  } finally {
+    releaseSlow?.()
+    await bridge.close()
+  }
+}, 120_000)
+
+test("waits for networkidle on a profile tab attached after load using requests started after attach", async () => {
+  let releaseBefore: (() => void) | undefined
+  let releaseAfter: (() => void) | undefined
+  const before = new Promise<void>((resolve) => (releaseBefore = resolve))
+  const after = new Promise<void>((resolve) => (releaseAfter = resolve))
+  const bridge = await startFormBridge("idle", async (request) => {
+    const url = new URL(request.url)
+    if (url.pathname === "/held-before") {
+      await before
+      return new Response("before")
+    }
+    if (url.pathname === "/held-after") {
+      await after
+      return new Response("after")
+    }
+    return new Response(
+      "<!doctype html><title>Idle fixture</title><script>addEventListener('load',()=>setTimeout(()=>fetch('/held-before'),0))</script>" +
+        "<button aria-label='Fetch' onclick=\"fetch('/held-after')\">Fetch</button>",
+      { headers: { "content-type": "text/html" } },
+    )
+  })
+  try {
+    const tab = await bridge.openProfile("/profile-idle")
+    const attached = await bridge.observe(tab, "idle-observe-attach")
+    await bridge.completed(await bridge.act(attached, "idle-before-attach", { type: "wait", load: "networkidle", timeoutMs: 5000 }))
+    const beforeClick = await bridge.observe(tab, "idle-observe-before-click")
+    const button = beforeClick.elements.find((item) => item.name === "Fetch")
+    if (!button) throw new Error("Fetch button was not observed")
+    await bridge.completed(await bridge.act(beforeClick, "idle-click", { type: "click", ref: button.ref }))
+    const clicked = await bridge.observe(tab, "idle-observe-clicked")
+    await bridge.refused(await bridge.act(clicked, "idle-pending", { type: "wait", load: "networkidle", timeoutMs: 1500 }))
+    releaseAfter?.()
+    await bridge.completed(await bridge.act(clicked, "idle-settled", { type: "wait", load: "networkidle", timeoutMs: 10000 }))
+  } finally {
+    releaseBefore?.()
+    releaseAfter?.()
+    await bridge.close()
+  }
+}, 120_000)
+
 const markerOwner = "ses_marker_live_owner"
 const markerOther = "ses_marker_live_other"
+
+const PageIconState = Schema.Struct({
+  title: Schema.String,
+  icons: Schema.Array(
+    Schema.Struct({
+      rel: Schema.NullOr(Schema.String),
+      href: Schema.NullOr(Schema.String),
+      type: Schema.NullOr(Schema.String),
+      sizes: Schema.NullOr(Schema.String),
+      media: Schema.NullOr(Schema.String),
+      color: Schema.NullOr(Schema.String),
+      own: Schema.Boolean,
+    }),
+  ),
+})
+type PageIconState = typeof PageIconState.Type
+
+const ownIcons = (state: PageIconState) => state.icons.filter((icon) => icon.own)
+const pageAuthoredIcons = (state: PageIconState) =>
+  state.icons.filter((icon) => !icon.own).map(({ own: _own, ...icon }) => icon)
+const marked = (state: PageIconState) => ownIcons(state).length === 1 && state.icons.length === 1
+const unmarked = (state: PageIconState) => ownIcons(state).length === 0
+
+async function expectMarkerGeometry(href: string | null) {
+  const dataPrefix = "data:image/svg+xml,"
+  expect(href?.startsWith(dataPrefix)).toBe(true)
+  const svg = decodeURIComponent((href ?? "").slice(dataPrefix.length))
+  const canonical = await Bun.file(resolve(import.meta.dir, "../../../assets/brand/ycoding-mark.svg")).text()
+  const canonicalPath = /<path d="([^"]+)" fill="([^"]+)"/.exec(canonical)
+  const markerPath = /<path d="([^"]+)" fill="([^"]+)"\/>/.exec(svg)
+  expect(canonicalPath).not.toBeNull()
+  expect(markerPath?.[1]).toBe(canonicalPath?.[1])
+  expect(markerPath?.[2]).toBe(canonicalPath?.[2])
+  expect(svg).toContain('viewBox="0 0 256 256"')
+  expect(svg).toContain('<rect width="256" height="256" rx="48" fill="#24282F"/>')
+}
+
+const plainPageIcon = { rel: "icon", href: "/plain-icon.png", type: "image/png", sizes: "32x32", media: null, color: null }
+const secondPageIcon = { rel: "icon", href: "/second-icon.png", type: "image/png", sizes: "32x32", media: null, color: null }
+const frozenPageIcon = { rel: "icon", href: "/frozen-icon.png", type: "image/png", sizes: "32x32", media: null, color: null }
 
 async function startMarkerBridge(extensionDirectory: string) {
   if (!chrome) throw new Error("Set YCODING_TEST_ISOLATED_BROWSER_CHROME to an installed Chrome for Testing executable")
@@ -923,8 +1577,20 @@ async function startMarkerBridge(extensionDirectory: string) {
     port: 0,
     fetch(request) {
       const path = new URL(request.url).pathname
-      if (path === "/second") return html(`<!doctype html><title>Second fixture</title>${button}`)
+      if (path === "/second")
+        return html(
+          `<!doctype html><title>Second fixture</title><link rel='icon' href='/second-icon.png' type='image/png' sizes='32x32'>${button}`,
+        )
       if (path === "/pinned") return html(`<!doctype html><title>Pinned fixture</title>${button}`)
+      if (path === "/frozen")
+        return html(
+          `<!doctype html><title>Frozen fixture</title><link rel='icon' href='/frozen-icon.png' type='image/png' sizes='32x32'>${button}`,
+        )
+      if (path === "/csp-img")
+        return html(`<!doctype html><title>CSP image fixture</title>${button}`, {
+          "content-security-policy":
+            "default-src 'none'; style-src 'none'; img-src data:; require-trusted-types-for 'script'; trusted-types 'none'",
+        })
       if (path === "/csp")
         return html(`<!doctype html><title>CSP fixture</title>${button}`, {
           "content-security-policy":
@@ -937,7 +1603,9 @@ async function startMarkerBridge(extensionDirectory: string) {
       if (path === "/notitle") return html(`<!doctype html>${button}`)
       if (path === "/password")
         return html("<!doctype html><title>Password fixture</title><input type='password' aria-label='Secret'>")
-      return html(`<!doctype html><title>Plain fixture</title>${button}<a href='/second' aria-label='Next'>Next</a>`)
+      return html(
+        `<!doctype html><title>Plain fixture</title><link rel='icon' href='/plain-icon.png' type='image/png' sizes='32x32'>${button}<a href='/second' aria-label='Next'>Next</a>`,
+      )
     },
   })
   const port = await availablePort()
@@ -1153,6 +1821,20 @@ async function startMarkerBridge(extensionDirectory: string) {
           .sessionId,
       )
     }
+    const pageIconsAt = async (path: string): Promise<PageIconState> => {
+      const session = await pageSessionAt(path)
+      try {
+        return Schema.decodeUnknownSync(PageIconState)(
+          await evaluate(
+            client,
+            session,
+            `({ title: document.title, icons: [...document.querySelectorAll("link[rel~=icon]")].map((link) => ({ rel: link.getAttribute("rel"), href: link.getAttribute("href"), type: link.getAttribute("type"), sizes: link.getAttribute("sizes"), media: link.getAttribute("media"), color: link.getAttribute("color"), own: link.hasAttribute("data-ycoding-agent-icon") })) })`,
+          ),
+        )
+      } finally {
+        await client.send("Target.detachFromTarget", { sessionId: session }).catch(() => {})
+      }
+    }
     return {
       base,
       origin,
@@ -1171,6 +1853,21 @@ async function startMarkerBridge(extensionDirectory: string) {
       dispose,
       popupFonts,
       workerVersion: () => workerVersion,
+      pageIconsAt,
+      awaitIcons: (
+        path: string,
+        expected: (state: PageIconState) => boolean,
+        label: string,
+        timeoutMs = 10_000,
+      ) =>
+        eventuallyFor(
+          async () => {
+            const state = await pageIconsAt(path).catch(() => undefined)
+            return state && expected(state) ? state : undefined
+          },
+          label,
+          timeoutMs,
+        ),
       awaitTitle: (path: string, expected: (title: string) => boolean, label: string, timeoutMs = 10_000) =>
         eventuallyFor(
           async () => {
@@ -1199,7 +1896,7 @@ async function withExtension(variant: "source" | "packaged", use: (directory: st
 }
 
 test.each(["source", "packaged"] as const)(
-  "%s extension marks controlled tabs in the tab title, holds an exclusive lease, and cleans up on release, stop, and navigation",
+  "%s extension marks controlled tabs with the logo favicon, holds an exclusive lease, and cleans up on release, stop, and navigation",
   (variant) => withExtension(variant, markerLifecycle),
   150_000,
 )
@@ -1214,9 +1911,9 @@ async function markerLifecycle(extensionDirectory: string) {
   const live = await startMarkerBridge(extensionDirectory)
   try {
     const { client, popupSession, workerSession } = live
-    const prefix = "Ⓨ "
     const plainID = await live.open("/plain")
     const cspID = await live.open("/csp")
+    const cspImgID = await live.open("/csp-img")
     const dynamicID = await live.open("/dynamic")
     const noTitleID = await live.open("/notitle")
     const pinnedID = await live.open("/pinned", { pinned: true })
@@ -1224,7 +1921,10 @@ async function markerLifecycle(extensionDirectory: string) {
 
     const observed = await live.observe(markerOwner, plain, "marker-plain")
     expect(observed.status, await observed.clone().text()).toBe(200)
-    await live.awaitTitle("/plain", (title) => title === `${prefix}Plain fixture`, "marked native tab title")
+    const markedPlain = await live.awaitIcons("/plain", marked, "marked plain favicon")
+    expect(markedPlain.title).toBe("Plain fixture")
+    await expectMarkerGeometry(ownIcons(markedPlain)[0]?.href ?? null)
+    expect(await live.targetTitle("/plain")).toBe("Plain fixture")
     const plainPage = await live.pageSessionAt("/plain")
     expect(await evaluate(client, plainPage, "document.querySelectorAll('[data-ycoding-agent-marker]').length")).toBe(1)
     expect((await live.listTabs(markerOwner)).find((tab) => tab.id === plain.id)?.lease).toBe("self")
@@ -1271,7 +1971,31 @@ async function markerLifecycle(extensionDirectory: string) {
       cspPage,
       "window.__violations=[];document.addEventListener('securitypolicyviolation',e=>window.__violations.push(e.violatedDirective))",
     )
-    const cspObserved = await live.observe(markerOther, csp, "marker-csp")
+    const cspRefused = await live.observe(markerOther, csp, "marker-csp-refused")
+    expect(cspRefused.ok).toBe(false)
+    expect(await cspRefused.text()).toContain("could not show its control marker")
+    const refusedIcons = await live.pageIconsAt("/csp")
+    expect(ownIcons(refusedIcons)).toEqual([])
+    expect(refusedIcons.title).toBe("CSP fixture")
+    expect(await evaluate(client, cspPage, "document.querySelectorAll('[data-ycoding-agent-marker]').length")).toBe(0)
+    const violations = (await evaluate(client, cspPage, "window.__violations")) as string[]
+    expect(violations.length).toBeGreaterThan(0)
+    expect(violations.every((directive) => directive === "img-src")).toBe(true)
+    expect((await live.listTabs(markerOwner)).find((tab) => tab.id === csp.id)?.lease).toBeUndefined()
+    await client.send("Target.detachFromTarget", { sessionId: cspPage })
+    await eventually(
+      async () => ((await debuggerAttached(client, workerSession, cspID)) ? undefined : true),
+      "refused CSP tab detached",
+    )
+
+    const cspImg = await live.profileAt(markerOther, "/csp-img")
+    const cspImgPage = await live.pageSessionAt("/csp-img")
+    await evaluate(
+      client,
+      cspImgPage,
+      "window.__violations=[];document.addEventListener('securitypolicyviolation',e=>window.__violations.push(e.violatedDirective))",
+    )
+    const cspObserved = await live.observe(markerOther, cspImg, "marker-csp")
     expect(cspObserved.status, await cspObserved.clone().text()).toBe(200)
     const cspObservation = Schema.decodeUnknownSync(Schema.Struct({ data: Browser.Observation }))(
       await cspObserved.json(),
@@ -1279,37 +2003,45 @@ async function markerLifecycle(extensionDirectory: string) {
     const cspGo = cspObservation.elements.find((element) => element.name === "Go")
     if (!cspGo) throw new Error("CSP Go button was not observed")
     const cspClick = await live.post(markerOther, "action", {
-      tabID: csp.id,
-      generation: csp.generation,
+      tabID: cspImg.id,
+      generation: cspImg.generation,
       documentGeneration: cspObservation.documentGeneration,
       observationRevision: cspObservation.revision,
       callID: "marker-csp-click",
       action: { type: "click", ref: cspGo.ref },
     })
     expect(cspClick.status, await cspClick.clone().text()).toBe(200)
-    await live.awaitTitle(
-      "/csp",
-      (title) => title === `${prefix}CSP fixture`,
-      "marked title under strict CSP and Trusted Types",
-    )
-    expect(await evaluate(client, cspPage, "window.__violations")).toEqual([])
-    expect(await evaluate(client, cspPage, "document.querySelectorAll('[data-ycoding-agent-cursor]').length")).toBe(1)
-    expect(await loadedFaces(client, cspPage, "YCodingGeist")).toEqual(["loaded"])
-    expect(await platformFonts(client, cspPage, textOf("YCoding · Click"))).toEqual([{ family: "Geist", custom: true }])
-    await client.send("Target.detachFromTarget", { sessionId: cspPage })
+    const markedCsp = await live.awaitIcons("/csp-img", marked, "marked favicon under strict CSP and Trusted Types")
+    expect(markedCsp.title).toBe("CSP image fixture")
+    await expectMarkerGeometry(ownIcons(markedCsp)[0]?.href ?? null)
+    expect(await live.targetTitle("/csp-img")).toBe("CSP image fixture")
+    expect(await evaluate(client, cspImgPage, "window.__violations")).toEqual([])
+    expect(await evaluate(client, cspImgPage, "document.querySelectorAll('[data-ycoding-agent-cursor]').length")).toBe(1)
+    expect(await loadedFaces(client, cspImgPage, "YCodingGeist")).toEqual(["loaded"])
+    expect(await platformFonts(client, cspImgPage, textOf("YCoding · Click"))).toEqual([{ family: "Geist", custom: true }])
+    await client.send("Target.detachFromTarget", { sessionId: cspImgPage })
 
     const dynamic = await live.profileAt(markerOwner, "/dynamic")
     expect((await live.observe(markerOwner, dynamic, "marker-dynamic")).status).toBe(200)
-    const tick = (title: string) => Number(/^Ⓨ tick (\d+)$/.exec(title)?.[1] ?? Number.NaN)
-    const first = tick(await live.awaitTitle("/dynamic", (title) => tick(title) >= 0, "marked dynamic title"))
-    await live.awaitTitle("/dynamic", (title) => tick(title) > first, "dynamic title keeps changing under the marker")
+    const tick = (title: string) => Number(/^tick (\d+)$/.exec(title)?.[1] ?? Number.NaN)
+    const markedDynamic = await live.awaitIcons("/dynamic", marked, "marked dynamic favicon")
+    const first = tick(markedDynamic.title)
+    expect(first).toBeGreaterThanOrEqual(0)
+    const stillTicking = await live.awaitIcons(
+      "/dynamic",
+      (state) => marked(state) && tick(state.title) > first,
+      "dynamic title keeps changing under the marker favicon",
+    )
+    expect(tick(stillTicking.title)).toBeGreaterThan(first)
     const released = await live.post(markerOwner, "release", {
       tabID: dynamic.id,
       generation: dynamic.generation,
       callID: "release-dynamic",
     })
     expect(released.status, await released.clone().text()).toBe(204)
-    await live.awaitTitle("/dynamic", (title) => /^tick \d+$/.test(title), "restored dynamic page title")
+    const restoredDynamic = await live.awaitIcons("/dynamic", unmarked, "dynamic marker favicon removed on release")
+    expect(pageAuthoredIcons(restoredDynamic)).toEqual([])
+    expect(/^tick \d+$/.test(restoredDynamic.title)).toBe(true)
     expect(await debuggerAttached(client, workerSession, dynamicID)).toBe(false)
     expect(await evaluate(client, popupSession, `chrome.action.getBadgeText({tabId:${dynamicID}})`)).toBe("")
     expect((await live.listTabs(markerOther)).find((tab) => tab.id === dynamic.id)?.lease).toBeUndefined()
@@ -1333,11 +2065,18 @@ async function markerLifecycle(extensionDirectory: string) {
       "first failed capture detached",
     )
     expect(await live.targetTitle("/password")).toBe("Password fixture")
+    const passwordIcons = await live.awaitIcons("/password", unmarked, "password marker favicon removed after failed capture")
+    expect(passwordIcons.title).toBe("Password fixture")
     expect((await live.listTabs(markerOwner)).find((tab) => tab.id === password.id)?.lease).toBeUndefined()
 
     const noTitle = await live.profileAt(markerOther, "/notitle")
+    const noTitleBefore = await live.pageIconsAt("/notitle")
+    expect(noTitleBefore.title).toBe("")
+    const noTitleTargetBefore = await live.targetTitle("/notitle")
     expect((await live.observe(markerOther, noTitle, "marker-notitle")).status).toBe(200)
-    await live.awaitTitle("/notitle", (title) => title === "Ⓨ", "marked page without a title")
+    const markedNoTitle = await live.awaitIcons("/notitle", marked, "marked favicon on a page without a title")
+    expect(markedNoTitle.title).toBe("")
+    expect(await live.targetTitle("/notitle")).toBe(noTitleTargetBefore)
     const noTitlePage = await live.pageSessionAt("/notitle")
     expect(
       (
@@ -1348,11 +2087,10 @@ async function markerLifecycle(extensionDirectory: string) {
         })
       ).status,
     ).toBe(204)
-    await eventually(
-      async () =>
-        (await evaluate(client, noTitlePage, "document.querySelector('title')")) === null ? true : undefined,
-      "created title element removed",
-    )
+    const restoredNoTitle = await live.awaitIcons("/notitle", unmarked, "notitle marker favicon removed on release")
+    expect(restoredNoTitle.title).toBe("")
+    expect(pageAuthoredIcons(restoredNoTitle)).toEqual(pageAuthoredIcons(noTitleBefore))
+    expect(await evaluate(client, noTitlePage, "document.title")).toBe("")
     await client.send("Target.detachFromTarget", { sessionId: noTitlePage })
 
     const pinned = await live.profileAt(markerOwner, "/pinned")
@@ -1362,6 +2100,7 @@ async function markerLifecycle(extensionDirectory: string) {
     expect(await pinnedRead.text()).toContain("Pinned")
     expect(await debuggerAttached(client, workerSession, pinnedID)).toBe(false)
     expect(await live.targetTitle("/pinned")).toBe(pinnedTitle)
+    expect(ownIcons(await live.pageIconsAt("/pinned"))).toEqual([])
     expect((await live.listTabs(markerOther)).find((tab) => tab.id === pinned.id)?.lease).toBeUndefined()
 
     expect(
@@ -1373,13 +2112,18 @@ async function markerLifecycle(extensionDirectory: string) {
         })
       ).status,
     ).toBe(204)
-    await live.awaitTitle("/plain", (title) => title === "Plain fixture", "restored plain title")
+    const restoredPlain = await live.awaitIcons("/plain", unmarked, "plain marker favicon removed on release")
+    expect(restoredPlain.title).toBe("Plain fixture")
+    expect(pageAuthoredIcons(restoredPlain)).toEqual([plainPageIcon])
+    expect(await live.targetTitle("/plain")).toBe("Plain fixture")
     const releasedPage = await live.pageSessionAt("/plain")
     expect(await loadedFaces(client, releasedPage, "YCodingGeist")).toEqual([])
     await client.send("Target.detachFromTarget", { sessionId: releasedPage })
     const transferred = await live.observe(markerOther, plain, "marker-transfer")
     expect(transferred.status, await transferred.clone().text()).toBe(200)
-    await live.awaitTitle("/plain", (title) => title === `${prefix}Plain fixture`, "marked title after transfer")
+    const transferredIcons = await live.awaitIcons("/plain", marked, "marked favicon after transfer")
+    expect(transferredIcons.title).toBe("Plain fixture")
+    await expectMarkerGeometry(ownIcons(transferredIcons)[0]?.href ?? null)
     const transferObservation = Schema.decodeUnknownSync(Schema.Struct({ data: Browser.Observation }))(
       await transferred.json(),
     ).data
@@ -1394,11 +2138,10 @@ async function markerLifecycle(extensionDirectory: string) {
       action: { type: "click", ref: next.ref },
     })
     expect(navigated.status, await navigated.clone().text()).toBe(200)
-    await live.awaitTitle(
-      "/second",
-      (title) => title === `${prefix}Second fixture`,
-      "marker re-applied after navigation",
-    )
+    const navigatedIcons = await live.awaitIcons("/second", marked, "marker favicon re-applied after navigation")
+    expect(navigatedIcons.title).toBe("Second fixture")
+    await expectMarkerGeometry(ownIcons(navigatedIcons)[0]?.href ?? null)
+    expect(await live.targetTitle("/second")).toBe("Second fixture")
     expect(await debuggerAttached(client, workerSession, plainID)).toBe(true)
 
     const contexts = new Set<number>()
@@ -1426,13 +2169,13 @@ async function markerLifecycle(extensionDirectory: string) {
     expect(noTitleID).toBeGreaterThan(0)
     const stopped = await live.request(`/api/session/${markerOwner}/browser`, { method: "DELETE" })
     expect(stopped.status, await stopped.clone().text()).toBe(204)
-    await live.awaitTitle(
-      "/second",
-      (title) => title === "Second fixture",
-      "marker cleared before stop detached the tab",
-    )
-    await live.awaitTitle("/csp", (title) => title === "CSP fixture", "csp marker cleared on stop")
-    for (const id of [plainID, cspID])
+    const stoppedSecond = await live.awaitIcons("/second", unmarked, "marker favicon cleared before stop detached the tab")
+    expect(stoppedSecond.title).toBe("Second fixture")
+    expect(pageAuthoredIcons(stoppedSecond)).toEqual([secondPageIcon])
+    const stoppedCsp = await live.awaitIcons("/csp-img", unmarked, "csp marker favicon cleared on stop")
+    expect(stoppedCsp.title).toBe("CSP image fixture")
+    expect(pageAuthoredIcons(stoppedCsp)).toEqual([])
+    for (const id of [plainID, cspImgID])
       await eventually(
         async () => ((await debuggerAttached(client, workerSession, id)) ? undefined : true),
         `tab ${id} detached after stop`,
@@ -1448,11 +2191,11 @@ async function markerExpiry(extensionDirectory: string) {
     const { client } = live
     const visible = await live.open("/plain", { active: true })
     const hidden = await live.open("/second")
-    const frozen = await live.open("/csp")
+    const frozen = await live.open("/frozen")
     expect([visible, hidden, frozen].every((id) => id > 0)).toBe(true)
     const visibleTab = await live.profileAt(markerOwner, "/plain")
     const hiddenTab = await live.profileAt(markerOwner, "/second")
-    const frozenTab = await live.profileAt(markerOwner, "/csp")
+    const frozenTab = await live.profileAt(markerOwner, "/frozen")
     for (const tab of [hiddenTab, frozenTab])
       expect((await live.observe(markerOwner, tab, `expire-${tab.id}`)).status).toBe(200)
     const visibleObserved = await live.observe(markerOwner, visibleTab, "expire-visible")
@@ -1471,11 +2214,15 @@ async function markerExpiry(extensionDirectory: string) {
     expect(scrolled.status, await scrolled.clone().text()).toBe(200)
     const visiblePage = await live.pageSessionAt("/plain")
     expect(await loadedFaces(client, visiblePage, "YCodingGeist")).toEqual(["loaded"])
-    await live.awaitTitle("/plain", (title) => title.startsWith("Ⓨ "), "visible marker")
-    await live.awaitTitle("/second", (title) => title.startsWith("Ⓨ "), "hidden marker")
-    await live.awaitTitle("/csp", (title) => title.startsWith("Ⓨ "), "frozen marker")
+    const visibleMarked = await live.awaitIcons("/plain", marked, "visible marker favicon")
+    expect(visibleMarked.title).toBe("Plain fixture")
+    await expectMarkerGeometry(ownIcons(visibleMarked)[0]?.href ?? null)
+    const hiddenMarked = await live.awaitIcons("/second", marked, "hidden marker favicon")
+    expect(hiddenMarked.title).toBe("Second fixture")
+    const frozenMarked = await live.awaitIcons("/frozen", marked, "frozen marker favicon")
+    expect(frozenMarked.title).toBe("Frozen fixture")
 
-    const frozenPage = await live.pageSessionAt("/csp")
+    const frozenPage = await live.pageSessionAt("/frozen")
     await client.send("Page.enable", {}, frozenPage)
     await evaluate(
       client,
@@ -1500,34 +2247,43 @@ async function markerExpiry(extensionDirectory: string) {
     expect(await evaluate(client, frozenPage, "window.__ycodingFreezeTicks")).toBe(frozenTicks)
 
     const bound = timing.expiry + timing.check + 10_000
-    await live.awaitTitle(
+    const visibleExpired = await live.awaitIcons(
       "/plain",
-      (title) => title === "Plain fixture",
-      "visible marker expiry after worker loss",
+      unmarked,
+      "visible marker favicon expiry after worker loss",
       bound,
     )
+    expect(visibleExpired.title).toBe("Plain fixture")
+    expect(pageAuthoredIcons(visibleExpired)).toEqual([plainPageIcon])
     expect(await loadedFaces(client, visiblePage, "YCodingGeist")).toEqual([])
     expect(await evaluate(client, visiblePage, "document.querySelectorAll('[data-ycoding-agent-cursor]').length")).toBe(
       0,
     )
-    await live.awaitTitle(
+    const hiddenExpired = await live.awaitIcons(
       "/second",
-      (title) => title === "Second fixture",
-      "hidden marker expiry after worker loss",
+      unmarked,
+      "hidden marker favicon expiry after worker loss",
       bound,
     )
+    expect(hiddenExpired.title).toBe("Second fixture")
+    expect(pageAuthoredIcons(hiddenExpired)).toEqual([secondPageIcon])
     expect(Date.now() - lostAt).toBeLessThan(bound)
 
     const frozenUntil = lostAt + timing.expiry + 3_000
     await Bun.sleep(Math.max(0, frozenUntil - Date.now()))
-    expect(await live.targetTitle("/csp")).toMatch(/^Ⓨ /)
+    const stillFrozen = await live.pageIconsAt("/frozen")
+    expect(ownIcons(stillFrozen)).toHaveLength(1)
+    expect(stillFrozen.title).toBe("Frozen fixture")
+    expect(await live.targetTitle("/frozen")).toBe("Frozen fixture")
     await client.send("Page.setWebLifecycleState", { state: "active" }, frozenPage)
-    await live.awaitTitle(
-      "/csp",
-      (title) => title === "CSP fixture",
-      "frozen marker removed after the page is thawed",
+    const thawed = await live.awaitIcons(
+      "/frozen",
+      unmarked,
+      "frozen marker favicon removed after the page is thawed",
       bound,
     )
+    expect(thawed.title).toBe("Frozen fixture")
+    expect(pageAuthoredIcons(thawed)).toEqual([frozenPageIcon])
   } finally {
     await live.dispose()
   }

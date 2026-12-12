@@ -17,6 +17,12 @@ import path from "node:path"
 import { EOL, tmpdir } from "node:os"
 import { mkdir, writeFile } from "node:fs/promises"
 import { useRoute, useRouteData } from "../../context/route"
+import { useCoordinationOptional } from "../../context/coordination"
+import { useProjectClock } from "./project-members"
+import { escapeTerminalText } from "../../util/terminal-text"
+import { dotsPeerAttribution } from "@ycoding-ai/client/dots-peer"
+import { Dots } from "@ycoding-ai/schema/dots"
+import { projectNoticeLabel, projectNotification } from "../../util/coordination"
 import { createStore } from "solid-js/store"
 import {
   sessionMemoryLines,
@@ -99,7 +105,7 @@ import { useEpilogue } from "../../context/epilogue"
 import { normalizePath } from "../../util/path"
 import { PermissionPrompt } from "./permission"
 import { GuardrailPrompt, activeGuardrail } from "./guardrail"
-import { FormPrompt } from "./form"
+import { FormAssessment, FormPrompt } from "./form"
 import { ReviewBox, ReviewItemEditor } from "./review-box"
 import { DialogExportOptions } from "../../ui/dialog-export-options"
 import { DialogExportResult } from "../../ui/dialog-export-result"
@@ -122,21 +128,21 @@ import {
   resolveMessageJump,
   resolvePart,
   sessionRowMessageID,
+  textSlice,
   type PartRef,
   type SessionRow,
 } from "./rows"
 import { switchLabel } from "../../util/model"
 import { findMessageBoundary, messageNavigationSlack } from "./message-navigation"
 import { noticeSummary } from "./notice-summary"
+import { dotsNoticeSummary } from "./dots-notice"
 import { stringWidth } from "../../util/string-width"
 import {
+  autonomyAutomated,
   autonomyModeLabel,
-  autonomyToggleLabel,
-  autonomyToggleOn,
   createSessionAutonomyRefreshGuard,
   currentSessionAutonomy,
   goalToggleAction,
-  type AutonomyToggle,
   type SessionAutonomyResponse,
 } from "../../util/session-autonomy"
 import { useKeepAwake } from "../../keep-awake"
@@ -207,6 +213,29 @@ export function Session(props: { viewports?: SessionViewportStore } = {}) {
   const config = configState.data
   const { theme } = useTheme()
   const promptRef = usePromptRef()
+  const coordination = useCoordinationOptional()
+  const projectOwner = createMemo(() => coordination?.contextOf(route.sessionID))
+  const projectNow = useProjectClock()
+  const openProjectSession = (sessionID: string) => navigate({ type: "session", sessionID })
+  const openProjectSettings = () => {
+    const owner = projectOwner()
+    if (owner) navigate({ type: "projects", sessionID: route.sessionID, projectID: owner.project.id })
+  }
+  const openProjectIdentity = () => {
+    const owner = projectOwner()
+    if (!owner) return
+    if (owner.role !== "master") return openProjectSession(owner.project.master.sessionID)
+    navigate({ type: "projects", sessionID: route.sessionID })
+  }
+  const navigateProjectMember = (direction: "up" | "left" | "right") => {
+    const owner = projectOwner()
+    if (!owner) return
+    if (direction === "up") return openProjectSession(owner.project.master.sessionID)
+    const members = owner.project.members
+    const position = members.findIndex((member) => member.sessionID === route.sessionID)
+    const member = members[(position + (direction === "left" ? -1 : 1) + members.length) % members.length]
+    if (member) openProjectSession(member.sessionID)
+  }
   const session = createMemo(() => data.session.get(route.sessionID))
   const messages = () => data.session.message.list(route.sessionID)
   const [currentSkillIDs, setCurrentSkillIDs] = createSignal<ReadonlySet<string>>()
@@ -300,7 +329,17 @@ export function Session(props: { viewports?: SessionViewportStore } = {}) {
   const [composer, setComposer] = createStore({
     open: false,
     tab: undefined as string | undefined,
+    request: 0,
   })
+  const [composerTab, setComposerTab] = createSignal("")
+  const projectsTabActive = () => composer.open && composerTab() === "projects"
+  const openProjectsTab = () => {
+    if (!disabled()) setComposer({ open: true, tab: "projects", request: composer.request + 1 })
+  }
+  createEffect(on(projectsTabActive, (active, previous) => {
+    if (active) promptRef.current?.blur()
+    else if (previous) promptRef.current?.focus()
+  }, { defer: true }))
   const disabled = createMemo(() => permissions().length > 0 || forms().length > 0 || guardrails().length > 0)
 
   createEffect(() => {
@@ -463,46 +502,15 @@ export function Session(props: { viewports?: SessionViewportStore } = {}) {
     setAutonomyResponse({ sessionID, state })
     return true
   }
-  const updateAutonomy = (input: {
-    yolo?: boolean
-    goal?: string | null
-    maxNoProgress?: number
-    autoPermission?: boolean
-    autoGuardrail?: boolean
-    autoAnswer?: boolean
-  }) => {
+  const updateAutonomy = (input: { goal: string | null; maxNoProgress?: number }) => {
     const sessionID = route.sessionID
     autonomyRefresh.invalidate()
-    const toggled: AutonomyToggle | undefined =
-      input.autoAnswer !== undefined
-        ? "autoAnswer"
-        : input.autoPermission !== undefined
-          ? "autoPermission"
-          : input.autoGuardrail !== undefined
-            ? "autoGuardrail"
-            : input.yolo !== undefined && input.goal === undefined
-              ? "yolo"
-              : undefined
-    const payload = (() => {
-      if (input.autoAnswer !== undefined) return { autoAnswer: input.autoAnswer } as const
-      if (input.autoPermission !== undefined) return { autoPermission: input.autoPermission } as const
-      if (input.autoGuardrail !== undefined) return { autoGuardrail: input.autoGuardrail } as const
-      if (input.yolo !== undefined && input.goal !== undefined)
-        return { yolo: input.yolo, goal: input.goal, ...(input.maxNoProgress !== undefined ? { maxNoProgress: input.maxNoProgress } : {}) } as const
-      if (input.yolo !== undefined) return { yolo: input.yolo } as const
-      if (input.goal !== undefined) return { goal: input.goal, ...(input.maxNoProgress !== undefined ? { maxNoProgress: input.maxNoProgress } : {}) } as const
-      return undefined
-    })()
-    if (!payload) return
     void client.api.session.autonomy
-      .set({ sessionID, payload } as never)
+      .set({ sessionID, payload: input })
       .then((state) => {
         if (!acceptAutonomy(sessionID, state)) return
         toast.show({
-          message:
-            toggled !== undefined
-              ? `${autonomyToggleLabel(toggled)} ${autonomyToggleOn(state, toggled) ? "on" : "off"} for this Session`
-              : `${autonomyModeLabel(state)} mode activated`,
+          message: `${autonomyModeLabel(state)} mode activated`,
           variant: "success",
           duration: 3000,
         })
@@ -524,7 +532,10 @@ export function Session(props: { viewports?: SessionViewportStore } = {}) {
         if (!autonomyRefresh.accepts(request)) return
         acceptAutonomy(sessionID, state)
       })
-      .catch(() => undefined)
+      .catch(() => {
+        if (!autonomyRefresh.accepts(request) || route.sessionID !== sessionID || client.connection.status() !== "connected") return
+        setAutonomyResponse(undefined)
+      })
   }
   createEffect(
     on([() => route.sessionID, () => client.connection.status()], ([sessionID, status]) => {
@@ -554,9 +565,9 @@ export function Session(props: { viewports?: SessionViewportStore } = {}) {
   onCleanup(() => autonomySubscriptions.forEach((unsubscribe) => unsubscribe()))
   createEffect(
     on(
-      () => autonomy()?.effective?.asleep ?? false,
+      () => autonomy()?.effective?.asleep,
       (asleep, previous) => {
-        if (previous !== true || asleep || reviewItems().length === 0) return
+        if (previous !== true || asleep !== false || reviewItems().length === 0) return
         const count = reviewItems().length
         toast.show({
           message: `${count} item${count === 1 ? "" : "s"} waiting for your review`,
@@ -580,6 +591,8 @@ export function Session(props: { viewports?: SessionViewportStore } = {}) {
         count: 1,
         startedAt: child.question.time,
       } as const
+    const activity = data.session.activity(route.sessionID)
+    if (activity === "waiting") return { type: "awaiting-input", count: data.session.subagent.summary(route.sessionID)?.waiting || 1 } as const
     // Durable execution status is the only truth about a running Session. Deriving readiness from
     // messages alone reported "ready" while a drain worked between steps, with no open assistant
     // message, so the header invited a prompt the Session could not take yet.
@@ -598,10 +611,14 @@ export function Session(props: { viewports?: SessionViewportStore } = {}) {
       return { type: "working", startedAt: message.time.created } as const
     }
     if (running) return { type: "working" } as const
+    if (activity === "running") return { type: "family-running" } as const
+    if (activity === "supervising" || child?.state === "supervising") return { type: "supervising" } as const
+    if (parentID && session()?.agent === "btw" && queuedPending().length > 0)
+      return { type: "pending" } as const
     const latest = messages().findLast((item) => item.type === "assistant")
     if (latest?.type === "assistant" && latest.error?.type.startsWith("provider."))
       return { type: "provider-error", message: safeProviderErrorMessage(latest.error) } as const
-    const waiting = data.session.subagent.summary(route.sessionID)?.active ?? 0
+    const waiting = data.session.subagent.summary(route.sessionID)?.waiting ?? 0
     if (waiting) return { type: "waiting", count: waiting } as const
     return { type: "ready" } as const
   })
@@ -611,10 +628,7 @@ export function Session(props: { viewports?: SessionViewportStore } = {}) {
     const current = autonomy()
     return {
       type: "autonomy",
-      elevated:
-        current?.effective?.yolo === true ||
-        current?.effective?.permissionsAuto === true ||
-        current?.effective?.ordinaryReviewsAuto === true,
+      elevated: autonomyAutomated(current) === true,
       asleep: current?.effective?.asleep ?? false,
       machineAwake: keepAwake.status() === undefined ? undefined : keepAwake.status()?.state === "on",
       review: reviewItems().length,
@@ -624,6 +638,12 @@ export function Session(props: { viewports?: SessionViewportStore } = {}) {
   const headerMessage = createMemo(() => {
     const message = messages().findLast((item) => item.type === "assistant")
     return message?.type === "assistant" ? message : undefined
+  })
+  const liveTail = createMemo(() => {
+    if (data.session.status(route.sessionID) !== "running" || disabled()) return
+    const assistant = headerMessage()
+    const part = assistant?.content.findLast((item) => item.type === "text")
+    return assistant?.time.completed === undefined && part?.type === "text" && part.time?.completed === undefined ? "Typing" : undefined
   })
   const currentHeaderModel = createMemo(() => headerModelRef(session()?.model, headerMessage()?.model))
   const headerModel = createMemo(() => {
@@ -837,6 +857,8 @@ export function Session(props: { viewports?: SessionViewportStore } = {}) {
   createEffect(() => {
     if (client.connection.status() !== "connected") return
     const sessionID = route.sessionID
+    void data.session.todo.sync(sessionID).catch(() => undefined)
+    void data.session.usage.sync(sessionID).catch(() => undefined)
     void (async () => {
       await Promise.all([
         data.session.message.sync(sessionID),
@@ -1257,6 +1279,36 @@ export function Session(props: { viewports?: SessionViewportStore } = {}) {
   ]
 
   const baseCommands = createMemo(() => [
+    {
+      id: "project.notification.open",
+      title: "Open notifying Project member",
+      group: "Projects",
+      bind: "o",
+      enabled: !projectsTabActive() && !!navigationMessage() && !!projectNotification(data.session.message.get(route.sessionID, navigationMessage()!)?.metadata),
+      run: () => {
+        const notification = projectNotification(data.session.message.get(route.sessionID, navigationMessage() ?? "")?.metadata)
+        if (notification) openProjectSession(notification.sessionID)
+      },
+    },
+    {
+      id: "project.members",
+      title: "Project members",
+      group: "Projects",
+      enabled: !!projectOwner() && !btw(),
+      run: () => {
+        if (projectsTabActive()) setComposer("open", false)
+        else openProjectsTab()
+        dialog.clear()
+      },
+    },
+    {
+      id: "project.settings",
+      title: "Project settings",
+      group: "Projects",
+      enabled: !!projectOwner(),
+      slash: { name: "project-settings" },
+      run: openProjectSettings,
+    },
     {
       title: "Find in loaded history",
       id: "session.find",
@@ -1701,11 +1753,12 @@ export function Session(props: { viewports?: SessionViewportStore } = {}) {
       },
     },
     {
-      title: "Go to parent session",
+      title: projectOwner()?.role === "member" ? "Go to Project Master" : "Go to parent session",
       id: "session.parent",
       group: "Session",
-      enabled: !!session()?.parentID,
+      enabled: !!session()?.parentID || projectOwner()?.role === "member",
       run: () => {
+        if (projectOwner()?.role === "member") return navigateProjectMember("up")
         const parentID = session()?.parentID
         if (parentID) {
           navigate({
@@ -1717,21 +1770,23 @@ export function Session(props: { viewports?: SessionViewportStore } = {}) {
       },
     },
     {
-      title: "Next subagent",
+      title: projectOwner()?.role === "member" ? "Next Project member" : "Next subagent",
       id: "session.child.next",
       group: "Session",
-      enabled: subagent(),
+      enabled: subagent() || projectOwner()?.role === "member",
       run: () => {
-        navigateSibling(1)
+        if (projectOwner()?.role === "member") navigateProjectMember("right")
+        else navigateSibling(1)
       },
     },
     {
-      title: "Previous subagent",
+      title: projectOwner()?.role === "member" ? "Previous Project member" : "Previous subagent",
       id: "session.child.previous",
       group: "Session",
-      enabled: subagent(),
+      enabled: subagent() || projectOwner()?.role === "member",
       run: () => {
-        navigateSibling(-1)
+        if (projectOwner()?.role === "member") navigateProjectMember("left")
+        else navigateSibling(-1)
       },
     },
   ])
@@ -1781,7 +1836,7 @@ export function Session(props: { viewports?: SessionViewportStore } = {}) {
         <Show when={contextReady() && location()}>
           {(ownerLocation) => <SessionIsolatedBrowserCommand sessionID={route.sessionID} location={ownerLocation()} />}
         </Show>
-        <Header
+      <Header
         path={location()?.directory}
         branch={branch()}
         agent={headerAgent()}
@@ -1921,6 +1976,13 @@ export function Session(props: { viewports?: SessionViewportStore } = {}) {
                     </>
                   )}
                 </For>
+                <Show when={!blockedQuestion() && liveTail()}>
+                  {(label) => (
+                    <box id="session-live-tail" paddingLeft={1} marginTop={1} flexShrink={0}>
+                      <Spinner color={theme.text.subdued} frames={DOT_TRAIL_FRAMES} interval={160}>{label()}</Spinner>
+                    </box>
+                  )}
+                </Show>
                 <BackgroundToolHint messages={messages()} />
                 <Show when={mountedEnd() < rows.length}>
                   <text fg={theme.text.subdued} onMouseUp={() => void pageHistory("newer")}>Newer loaded history available</text>
@@ -1945,8 +2007,10 @@ export function Session(props: { viewports?: SessionViewportStore } = {}) {
             </box>
             <box
               flexShrink={0}
+              maxHeight={activeGuardrailRequest() || permissions().length > 0 ? "100%" : undefined}
+              minHeight={0}
               paddingBottom={
-                forms().length > 0 || permissions().length > 0 || guardrails().length > 0
+                disabled() || (projectsTabActive() && dimensions().height <= 24)
                   ? 0
                   : Math.max(1, Math.min(4, Math.floor(dimensions().height / 16)))
               }
@@ -2011,6 +2075,18 @@ export function Session(props: { viewports?: SessionViewportStore } = {}) {
                 sessionID={route.sessionID}
                 open={composer.open}
                 defaultTab={composer.tab}
+                tabRequest={composer.request}
+                onActiveTab={setComposerTab}
+                projects={projectOwner() && coordination ? {
+                  project: projectOwner()!.project,
+                  currentSessionID: route.sessionID,
+                  sessions: coordination.sessions,
+                  service: coordination.service,
+                  now: projectNow,
+                  loadedAt: coordination.loadedAt,
+                  onOpen: openProjectSession,
+                  onSettings: openProjectSettings,
+                } : undefined}
                 onClose={() => setComposer("open", false)}
                 onSubagentAnswer={!subagent() ? answerChild : undefined}
                 prompt={composer.open && !disabled() && !answeringChild() ? <SessionPrompt /> : undefined}
@@ -2028,7 +2104,7 @@ export function Session(props: { viewports?: SessionViewportStore } = {}) {
                 onFocusChange={setReviewFocused}
               />
               <Switch>
-                <Match when={activeGuardrailRequest()}>{(request) => <GuardrailPrompt request={request()} />}</Match>
+                <Match when={activeGuardrailRequest()}>{(request) => <GuardrailPrompt request={request()} guardrailsMode={autonomy()?.effective?.guardrails} />}</Match>
                 <Match when={permissions().length > 0}>
                   <Show when={permissions()[0]?.id} keyed>
                     {(_) => {
@@ -2083,7 +2159,7 @@ export function Session(props: { viewports?: SessionViewportStore } = {}) {
                   />
                 }}
               </Show>
-              <Show when={subagent() && !blockedQuestion()}>
+              <Show when={subagent() && !blockedQuestion() && !disabled() && !reviewActive() && !answeringChild()}>
                 <SubagentEconomicsSurface economics={economics()} />
               </Show>
             </box>
@@ -2112,10 +2188,21 @@ export function Session(props: { viewports?: SessionViewportStore } = {}) {
       </box>
       <Switch>
         <Match when={btw() && parentID()}>
-          {(id) => <BtwFooter sessionID={route.sessionID} parentID={id()} />}
+          {(id) => <BtwFooter sessionID={route.sessionID} parentID={id()} autonomy={autonomy()} />}
         </Match>
-        <Match when={subagent()}><SubagentFooter reviewing={disabled()} /></Match>
-        <Match when={true}><Footer branch={branch()} sessionID={route.sessionID} /></Match>
+        <Match when={subagent()}>
+          <SubagentFooter reviewing={disabled()} autonomy={autonomy()} project={projectOwner()} onProjectIdentity={openProjectIdentity} onProjectTab={openProjectsTab} />
+        </Match>
+        <Match when={true}>
+          <Footer
+            branch={branch()}
+            sessionID={route.sessionID}
+            autonomy={autonomy()}
+            project={projectOwner()}
+            onProjectIdentity={openProjectIdentity}
+            onProjectTab={openProjectsTab}
+          />
+        </Match>
       </Switch>
     </context.Provider>
   )
@@ -2133,7 +2220,8 @@ export function Session(props: { viewports?: SessionViewportStore } = {}) {
       >
         <Prompt
           visible={props.visible !== false}
-          focusBlocked={reviewFocused()}
+          focusBlocked={reviewFocused() || projectsTabActive()}
+          projectMember={projectOwner()?.role === "member"}
           ref={bind}
           disabled={props.visible === false}
           submitDisabled={!sessionReady()}
@@ -2247,6 +2335,7 @@ export function SessionRowView(props: {
       const message = props.message(row.ref.messageID)
       if (message?.type !== "assistant") return false
       const content = resolvePart(message, row.ref.partID)
+      if (content?.type === "text" && content.breaks?.length) return textSlice(content, row.ref.start).text.trim() !== ""
       return (
         content !== undefined &&
         (content.type !== "tool" || transcriptToolPartVisible(content, props.activeSkills?.(), props.hideSubagentTools))
@@ -2414,9 +2503,13 @@ function SessionPartView(props: {
     if (item?.type !== "assistant") return
     return resolvePart(item, props.partRef.partID)
   })
+  const slice = createMemo(() => {
+    const item = part()
+    return item?.type === "text" ? textSlice(item, props.partRef.start) : undefined
+  })
   const streaming = createMemo(() => {
     const item = message()
-    return item?.type === "assistant" && item.time.completed === undefined
+    return item?.type === "assistant" && item.time.completed === undefined && slice()?.tail !== false
   })
   return (
     <Show when={part()}>
@@ -2424,11 +2517,11 @@ function SessionPartView(props: {
         <Switch>
           <Match when={item().type === "text"}>
             <TextPart
-              part={item() as SessionMessageAssistantText}
+              part={{ ...(item() as SessionMessageAssistantText), text: slice()?.text ?? "" }}
               last={false}
               streaming={streaming()}
               findActive={props.findActive}
-              identity={props.partRef.partID === "text:0" ? props.assistantIdentity : undefined}
+              identity={props.partRef.partID === "text:0" && !props.partRef.start ? props.assistantIdentity : undefined}
               subagent={props.assistantIdentity?.subagent}
               index={Number(props.partRef.partID.split(":")[1])}
             />
@@ -2740,7 +2833,10 @@ function SessionSwitchMessage(props: { message: SessionMessageInfo }) {
 function SessionNoticeMessage(props: { message: SessionMessageInfo }) {
   const ctx = use()
   const { theme } = useTheme()
+  const route = useRoute()
+  const projectNotice = () => projectNotification(props.message.metadata)
   const metadata = () => (props.message.type === "synthetic" ? props.message.metadata : undefined)
+  const peer = () => dotsPeerAttribution(metadata())
   const source = () => stringValue(metadata()?.source)
   const contextSource = () => stringValue(props.message.metadata?.contextSource)
   const goalSteer = () => props.message.type === "synthetic" && recordValue(metadata()?.autonomy)?.goal === true
@@ -2754,7 +2850,8 @@ function SessionNoticeMessage(props: { message: SessionMessageInfo }) {
       return props.message.metadata?.contextSource === "team-view" ? props.message.text : props.message.description ?? ""
     return ""
   }
-  const notice = createMemo(() => noticeSummary(contextSource(), text()))
+  const dotsNotice = createMemo(() => dotsNoticeSummary(props.message))
+  const notice = createMemo(() => dotsNotice() ?? noticeSummary(contextSource(), text()))
   const advisory = () => props.message.type === "synthetic" && metadata()?.decisionInputID !== undefined
   const description = () => (source() === "shell" ? text().replace(/\s+/g, " ").trim() : text())
   const status = () => {
@@ -2776,6 +2873,16 @@ function SessionNoticeMessage(props: { message: SessionMessageInfo }) {
   }
   return (
     <Switch>
+      <Match when={peer()}>{(sender) => <box border={["top"]} borderColor={theme.border.default} paddingLeft={1} paddingRight={1} marginTop={1}>
+        <Show when={Dots.peer(metadata()) || sender().details}>
+          <text fg={theme.text.feedback.info.default} wrapMode="word">{escapeTerminalText(sender().label)}</text>
+        </Show>
+        <text fg={theme.text.default} wrapMode="word">{props.message.type === "synthetic" ? escapeTerminalText(props.message.text) : ""}</text>
+      </box>}</Match>
+      <Match when={projectNotice()}>{(notice) => <box border={["top"]} borderColor={theme.border.default} paddingLeft={1} paddingRight={1} marginTop={1}>
+        <box flexDirection="row"><text fg={notice().event === "failed" ? theme.text.feedback.error.default : notice().event === "escalated" ? theme.text.feedback.warning.default : theme.text.subdued} wrapMode="none" truncate flexGrow={1}>{escapeTerminalText(notice().title)} {projectNoticeLabel(notice())}</text><text fg={theme.text.feedback.info.default} onMouseUp={() => route.navigate({ type: "session", sessionID: notice().sessionID })}>[o] Open</text></box>
+        <Show when={notice().excerpt}><text fg={theme.text.subdued} wrapMode="word">{escapeTerminalText(notice().excerpt)}</text></Show>
+      </box>}</Match>
       <Match when={goalSteer()}>
         <box paddingLeft={1} paddingRight={1} paddingBottom={1} border={["top"]} borderColor={theme.border.default}>
           <text fg={theme.text.feedback.info.default}><b>Goal · steer</b></text>
@@ -2806,7 +2913,7 @@ function SessionNoticeMessage(props: { message: SessionMessageInfo }) {
         {/* Session-state and TeamView notices stay in the message store but never render. */}
         <Show when={contextSource() !== "session-state" && contextSource() !== "team-view"}>
           <Show when={notice()} fallback={<RawNoticeMarkdown content={text()} />}>
-            {(summary) => <SummaryNoticeMessage summary={summary()} />}
+            {(summary) => <SummaryNoticeMessage summary={summary()} wrap={dotsNotice() !== undefined} />}
           </Show>
         </Show>
       </Match>
@@ -2814,7 +2921,7 @@ function SessionNoticeMessage(props: { message: SessionMessageInfo }) {
   )
 }
 
-function SummaryNoticeMessage(props: { summary: string }) {
+function SummaryNoticeMessage(props: { summary: string; wrap?: boolean }) {
   const ctx = use()
   const { theme } = useTheme()
   return (
@@ -2823,7 +2930,7 @@ function SummaryNoticeMessage(props: { summary: string }) {
         Notice
       </InlineToolRow>
       <box paddingLeft={3} paddingTop={1}>
-        <text fg={theme.text.subdued}>{Locale.truncateWidth(props.summary, Math.max(0, ctx.width - 5))}</text>
+        <text fg={theme.text.subdued} wrapMode="word">{props.wrap ? props.summary : Locale.truncateWidth(props.summary, Math.max(0, ctx.width - 5))}</text>
       </box>
     </box>
   )
@@ -3175,6 +3282,11 @@ function UserMessage(props: { message: SessionMessageUser; findActive?: boolean 
   const renderer = useRenderer()
   const promptRef = usePromptRef()
   const skills = createMemo(() => promptSkillsFromMetadata(props.message.metadata))
+  const peer = createMemo(() => {
+    const sender = dotsPeerAttribution(props.message.metadata)
+    return Dots.peer(props.message.metadata) || sender?.details ? sender : undefined
+  })
+  const peerWidth = () => Math.max(20, Math.floor(ctx.width * 0.515) - 4)
   // The bubble caps at 51.5% of the transcript width. Yoga clamps a `maxWidth` bubble's height to
   // the container instead of growing with its wrapped content, which silently dropped the
   // remainder of a long prompt. Capping the text's own width keeps the pill silhouette at every
@@ -3193,11 +3305,19 @@ function UserMessage(props: { message: SessionMessageUser; findActive?: boolean 
     const current = send()
     const pending = data.session.pending.list(ctx.sessionID).find((item) => item.id === props.message.id)
     const pendingUser = pending?.type === "user" ? pending : undefined
-    if (current?.state === "attention") return { glyph: current.phase, read: false, retry: true, sending: false, label: undefined }
-    if (current && !current.admitted && !current.consumed) return { glyph: "", read: false, retry: false, sending: true, label: undefined }
-    if (current?.consumed || props.message.time.consumed !== undefined) return { glyph: "✓✓", read: true, retry: false, sending: false, label: undefined }
-    if (pendingUser?.delivery === "queue") return { glyph: "✓", read: false, retry: false, sending: false, label: "Queued" }
-    return { glyph: "✓", read: false, retry: false, sending: false, label: undefined }
+    if (current?.state === "attention")
+      return {
+        glyph: current.phase,
+        read: false,
+        retry: true,
+        sending: false,
+        label: undefined,
+        reason: current.phase.startsWith("Attachment rejected") ? current.error : undefined,
+      }
+    if (current && !current.admitted && !current.consumed) return { glyph: "", read: false, retry: false, sending: true, label: undefined, reason: undefined }
+    if (current?.consumed || props.message.time.consumed !== undefined) return { glyph: "✓✓", read: true, retry: false, sending: false, label: undefined, reason: undefined }
+    if (pendingUser?.delivery === "queue") return { glyph: "✓", read: false, retry: false, sending: false, label: "Queued", reason: undefined }
+    return { glyph: "✓", read: false, retry: false, sending: false, label: undefined, reason: undefined }
   })
 
   return (
@@ -3236,6 +3356,10 @@ function UserMessage(props: { message: SessionMessageUser; findActive?: boolean 
           flexDirection="column"
           flexShrink={0}
         >
+          <Show when={peer()}>{(sender) => <>
+            <text fg={theme.text.feedback.info.default} wrapMode="word" width={peerWidth()}>{escapeTerminalText(sender().label)}</text>
+            <Show when={sender().details}>{(details) => <text fg={theme.text.subdued} wrapMode="word" width={peerWidth()}>{escapeTerminalText(details())}</text>}</Show>
+          </>}</Show>
           <text wrapMode="word" fg={props.findActive ? theme.text.action.primary.focused : theme.text.default} bg={props.findActive ? theme.background.action.primary.focused : undefined} width={intrinsicWidth()}>
             <For each={content()}>
               {(part) => (
@@ -3294,6 +3418,18 @@ function UserMessage(props: { message: SessionMessageUser; findActive?: boolean 
           }
         >
           <Spinner color={theme.text.subdued} frames={DOT_TRAIL_FRAMES} interval={160} />
+        </Show>
+        <Show when={receipt().reason}>
+          {(reason) => (
+            <text
+              id={`session.user-message.receipt-reason.${props.message.id}`}
+              wrapMode="word"
+              width={Math.max(20, ctx.width - 4)}
+              fg={theme.text.feedback.error.default}
+            >
+              {escapeTerminalText(reason())}
+            </text>
+          )}
         </Show>
       </box>
     </Show>
@@ -3514,6 +3650,7 @@ function TextPart(props: {
 function ToolPart(props: { part: SessionMessageAssistantTool; nested?: boolean; findActive?: boolean }) {
   const ctx = use()
   const data = useData()
+  const coordination = useCoordinationOptional()
   const display = createMemo(() => toolDisplay(props.part.name))
 
   const toolprops = {
@@ -3591,7 +3728,9 @@ function ToolPart(props: { part: SessionMessageAssistantTool; nested?: boolean; 
           ? "subagent"
           : props.part.name
     const detail =
-      display() === "shell"
+      props.part.name === "project"
+        ? [stringValue(input.action), stringValue(input.sessionID) ? `→ ${coordination?.projects()?.flatMap((project) => project.members).find((member) => member.sessionID === input.sessionID)?.title ?? stringValue(input.sessionID)}` : undefined, stringValue(input.delivery)].filter(Boolean).join(" · ")
+        : display() === "shell"
         ? ""
         : display() === "subagent"
           ? [stringValue(input.agent) ?? stringValue(input.subagent_type), stringValue(input.description)]
@@ -3610,7 +3749,7 @@ function ToolPart(props: { part: SessionMessageAssistantTool; nested?: boolean; 
             ...(state.status === "error" ? { error: state.error.message } : {}),
           }
     return {
-      tool,
+      tool: props.part.name === "project" ? "Project" : tool,
       detail,
       variant:
         display() === "subagent" && !background && !running && state.status !== "error"
@@ -5008,6 +5147,8 @@ function Question(props: ToolProps) {
 
   function format(answer?: ReadonlyArray<string>) {
     if (timedOut()) return "(timed out)"
+    if (props.metadata.deferredItemID !== undefined) return "(awaiting review)"
+    if (props.metadata.reviewFull === true) return "(review box full)"
     if (!answer?.length) return "(no answer)"
     return answer.join(", ")
   }
@@ -5024,6 +5165,7 @@ function Question(props: ToolProps) {
                   <text fg={timedOut() ? theme.text.feedback.warning.default : theme.text.default}>
                     {format(answers()?.[i()])}
                   </text>
+                  <FormAssessment value={props.metadata.assessment} source={props.metadata.source} fieldKey={`q${i()}`} grades multiple={q.multiple === true} settled={answers()?.[i()]?.length ? props.metadata.automatic === true ? "automatic" : "client" : undefined} />
                 </box>
               )}
             </For>
@@ -5124,7 +5266,7 @@ function recordValue(value: unknown): Record<string, unknown> | undefined {
 
 function transcriptToolPartVisible(part: SessionMessageAssistantTool, activeSkills?: ReadonlySet<string>, hideSubagentTools = false) {
   if (hideSubagentTools && toolDisplay(part.name) === "subagent") return false
-  if (part.name === "goal" || capturedPartPatches(part).length > 0) return false
+  if (part.name === "goal" || part.name !== "execute" && capturedPartPatches(part).length > 0) return false
   if (part.name !== "skill") return true
   if (part.state.status === "completed") return recordValue(recordValue(part.state)?.structured)?.alreadyActive !== true
   const id = recordValue(recordValue(part.state)?.input)?.id
@@ -5192,8 +5334,11 @@ export function parseApplyPatchFiles(value: unknown) {
 export function parseQuestions(value: unknown) {
   if (!Array.isArray(value)) return []
   return value.flatMap((item) => {
-    const question = stringValue(recordValue(item)?.question)
-    return question ? [{ question }] : []
+    const entry = recordValue(item)
+    const question = stringValue(entry?.question)
+    return question
+      ? [{ question, ...(typeof entry?.multiple === "boolean" ? { multiple: entry.multiple } : {}) }]
+      : []
   })
 }
 

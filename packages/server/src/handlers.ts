@@ -27,7 +27,6 @@ import { ReferenceHandler } from "./handlers/reference"
 import { LocationHandler } from "./handlers/location"
 import { IntegrationHandler } from "./handlers/integration"
 import { McpHandler } from "./handlers/mcp"
-import { McpEventsHandler } from "./handlers/mcp-events"
 import { ConfigHandler } from "./handlers/config"
 import { CredentialHandler } from "./handlers/credential"
 import { ProjectHandler } from "./handlers/project"
@@ -39,9 +38,13 @@ import { BrowserHandler } from "./handlers/browser"
 import { IsolatedBrowserHandler } from "./handlers/isolated-browser"
 import { KeepAwakeHandler } from "./handlers/keep-awake"
 import { RemoteHandler } from "./handlers/remote"
+import { CoordinationHandler } from "./handlers/coordination"
+import { DotsHandler } from "./handlers/dots"
 
 export const handlers = Layer.mergeAll(
+  DotsHandler,
   HealthHandler,
+  CoordinationHandler,
   ServerHandler,
   DebugHandler,
   LocationHandler,
@@ -57,7 +60,6 @@ export const handlers = Layer.mergeAll(
   IncidentHandler,
   IntegrationHandler,
   McpHandler,
-  McpEventsHandler,
   ConfigHandler,
   CredentialHandler,
   ProjectHandler,

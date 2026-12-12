@@ -10,6 +10,7 @@ import type { Job } from "../job"
 import { Hash } from "../util/hash"
 import { SessionEvent } from "./event"
 import { SessionReviewFold } from "./review-fold"
+import { ToolInvocation } from "@ycoding-ai/schema/tool-invocation"
 import { SessionSchema } from "./schema"
 import { SessionPendingTable, SessionTable, SessionTaskNotificationTable, SessionTaskTable } from "./sql"
 
@@ -25,6 +26,7 @@ const historyDefinitions = [
   SessionEvent.Text.Ended,
   SessionEvent.Tool.Input.Started,
   SessionEvent.Tool.Called,
+  SessionEvent.Tool.InvocationSettled,
   SessionEvent.Tool.Success,
   SessionEvent.Tool.Failed,
 ] as const
@@ -161,18 +163,29 @@ const completionCandidate = Effect.fnUntraced(function* (db: DatabaseService, se
     return undefined
   const declaration = history
     .filter((event) => event.type === SessionEvent.Tool.Success.type)
-    .findLast(
-      (event) =>
+    .findLast((event) => {
+      let structured = event.data.structured
+      for (const leaf of history) {
+        if (leaf.type === SessionEvent.Tool.InvocationSettled.type &&
+          leaf.data.assistantMessageID === event.data.assistantMessageID && leaf.data.callID === event.data.callID &&
+          leaf.durable.seq < event.durable.seq) structured = ToolInvocation.settle(structured, leaf.data.invocation)
+      }
+      return (
         !event.data.executed &&
-        event.data.structured.recorded === true &&
         history.some(
           (input) =>
             input.type === SessionEvent.Tool.Input.Started.type &&
-            input.data.name === "task_complete" &&
             input.data.assistantMessageID === event.data.assistantMessageID &&
-            input.data.callID === event.data.callID,
-        ),
-    )
+            input.data.callID === event.data.callID &&
+            event.data.structured.error !== true &&
+            ToolInvocation.list({ type: "tool", id: event.data.callID, name: input.data.name,
+              state: { status: "completed", structured } }).some((call) =>
+                call.name === "task_complete" && call.status === "completed" &&
+                typeof call.structured === "object" && call.structured !== null &&
+                "recorded" in call.structured && call.structured.recorded === true),
+        )
+      )
+    })
   if (
     !declaration ||
     declaration.data.assistantMessageID === ended.data.assistantMessageID ||
@@ -249,57 +262,32 @@ const completionCandidate = Effect.fnUntraced(function* (db: DatabaseService, se
   }
 })
 
-const unfinished = Effect.fnUntraced(function* (
-  db: DatabaseService,
-  jobs: Pick<Job.Interface, "list" | "outstandingSessions">,
-  sessionID: SessionSchema.ID,
-  active: Effect.Effect<ReadonlySet<SessionSchema.ID>>,
-) {
-  const family = yield* db
+const family = (db: DatabaseService, sessionID: SessionSchema.ID) =>
+  db
     .all<{ id: SessionSchema.ID }>(
       sql`WITH RECURSIVE family(id) AS (
     SELECT ${SessionTable.id} FROM ${SessionTable} WHERE ${SessionTable.id} = ${sessionID}
     UNION SELECT child.id FROM session child JOIN family ON child.parent_id = family.id
   ) SELECT id FROM family`,
     )
-    .pipe(Effect.orDie)
-  const ids = family.map((row) => row.id)
-  const running = yield* active
-  if (
-    ids.length === 0 ||
-    !running.has(sessionID) ||
-    Array.from(running).some((id) => id !== sessionID && ids.includes(id))
-  )
-    return true
-  const pending = yield* db
-    .select({ id: SessionPendingTable.id })
-    .from(SessionPendingTable)
-    .where(inArray(SessionPendingTable.session_id, ids))
-    .limit(1)
-    .get()
-    .pipe(Effect.orDie)
-  if (pending) return true
-  if ((yield* SessionReviewFold.openCount(db, sessionID)) > 0) return true
-  const state = yield* db
-    .select({ id: SessionTable.id })
-    .from(SessionTable)
-    .where(
-      and(
-        inArray(SessionTable.id, ids),
-        sql`(${SessionTable.revert} IS NOT NULL OR json_extract(${SessionTable.autonomy}, '$.goal.status') = 'active')`,
-      ),
-    )
-    .limit(1)
-    .get()
-    .pipe(Effect.orDie)
-  if (state) return true
+    .pipe(Effect.orDie, Effect.map((rows) => rows.map((row) => row.id)))
+
+export const backgroundWork = Effect.fnUntraced(function* (
+  db: DatabaseService,
+  jobs: Pick<Job.Interface, "list" | "outstandingSessions">,
+  sessionID: SessionSchema.ID,
+  active: ReadonlySet<SessionSchema.ID>,
+  known?: ReadonlyArray<SessionSchema.ID>,
+) {
+  const ids = known ?? (yield* family(db, sessionID))
+  if (Array.from(active).some((id) => id !== sessionID && ids.includes(id))) return true
   const task = yield* db
     .select({ id: SessionTaskTable.session_id })
     .from(SessionTaskTable)
     .where(
       and(
         inArray(SessionTaskTable.parent_id, ids),
-        inArray(SessionTaskTable.state, ["starting", "running", "waiting", "cancelling"]),
+        inArray(SessionTaskTable.state, ["starting", "running", "waiting", "supervising", "cancelling"]),
       ),
     )
     .limit(1)
@@ -318,4 +306,28 @@ const unfinished = Effect.fnUntraced(function* (
   return (yield* jobs.list()).some(
     (job) => job.status === "running" && ids.some((id) => id === job.metadata?.sessionID),
   )
+})
+
+export const hasPending = Effect.fnUntraced(function* (db: DatabaseService, sessionIDs: ReadonlyArray<SessionSchema.ID>) {
+  const pending = yield* db.select({ id: SessionPendingTable.id }).from(SessionPendingTable)
+    .where(inArray(SessionPendingTable.session_id, [...sessionIDs])).limit(1).get().pipe(Effect.orDie)
+  return pending !== undefined
+})
+
+const unfinished = Effect.fnUntraced(function* (
+  db: DatabaseService,
+  jobs: Pick<Job.Interface, "list" | "outstandingSessions">,
+  sessionID: SessionSchema.ID,
+  active: Effect.Effect<ReadonlySet<SessionSchema.ID>>,
+) {
+  const ids = yield* family(db, sessionID)
+  const running = yield* active
+  if (ids.length === 0 || !running.has(sessionID)) return true
+  if (yield* backgroundWork(db, jobs, sessionID, running, ids)) return true
+  if (yield* hasPending(db, ids)) return true
+  if ((yield* SessionReviewFold.openCount(db, sessionID)) > 0) return true
+  const state = yield* db.select({ id: SessionTable.id }).from(SessionTable)
+    .where(and(inArray(SessionTable.id, ids), sql`(${SessionTable.revert} IS NOT NULL OR json_extract(${SessionTable.autonomy}, '$.goal.status') = 'active')`))
+    .limit(1).get().pipe(Effect.orDie)
+  return state !== undefined
 })

@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test"
-import { compactUsageTotal, reportNeedsNewerConnector, unsupportedReportMessage, dailySpend, donutGeometry, matchingQuotaForecast, modelIdentity, money, providerDistribution, providerHeading, quotaWindow, relativeFreshness, reportKey, reportCostText, reportIdentity, reportLabel, spendCostText, spendMetrics, tooltipPosition, usageBounds, usageReportInputs, visibleProviders, type UsageProvider } from "./usage-model"
+import { compactUsageTotal, reportNeedsNewerConnector, unsupportedReportMessage, dailySpend, donutGeometry, matchingQuotaForecast, modelIdentity, money, providerDistribution, providerHeading, quotaGroupHeading, quotaWindow, relativeFreshness, reportKey, reportCostText, reportIdentity, reportLabel, spendCostText, spendMetrics, tooltipPosition, usageBounds, usageDashboardView, usageQuotaView, usageReportInputs, visibleProviders, type UsageDashboardReady, type UsageProvider } from "./usage-model"
 
 const tokens = { input: 900, output: 100, reasoning: 20, cache: { read: 300, write: 40 } }
 const row = (label: string, cost?: number, costProvenance?: "recorded" | "current_catalog") => ({
@@ -56,10 +56,10 @@ test("provider token distributions preserve free, unpriced, partial and unpaged 
   const report = { group: "model" as const, rows, total, rowCount: 3 }
   const labels = new Map(providerDistribution(report, [], "tokens").segments.map((segment) => [segment.providerID, segment.costLabel]))
   expect(labels.get("free")).toBe("$0.00")
-  expect(labels.get("unknown")).toBe("unreported")
-  expect(labels.get("partial")).toBe("Known $1.00 + unreported")
+  expect(labels.get("unknown")).toBe("")
+  expect(labels.get("partial")).toBe("$1.00")
   const paged = providerDistribution({ ...report, rows: [rows[0], rows[2]], nextOffset: 2 }, [], "tokens")
-  expect(paged.segments.find((segment) => segment.providerID === "other")?.costLabel).toBe("unreported")
+  expect(paged.segments.find((segment) => segment.providerID === "other")?.costLabel).toBe("")
   expect(paged.total).toBe(4080)
 })
 
@@ -123,7 +123,7 @@ test("monthly model report groups encoded provider keys and puts only the unpage
 })
 
 test("donut geometry allocates one nonoverlapping circumference in report order", () => {
-  const geometry = donutGeometry([{ providerID: "a", label: "A", value: 2, share: 0.25 }, { providerID: "b", label: "B", value: 6, share: 0.75 }], 60)
+  const geometry = donutGeometry([{ providerID: "a", label: "A", value: 2, share: 0.25, costLabel: "" }, { providerID: "b", label: "B", value: 6, share: 0.75, costLabel: "$1.00" }], 60)
   expect(geometry).toHaveLength(2)
   expect(geometry[0]?.length).toBeCloseTo(30 * Math.PI)
   expect(geometry[0]?.offset).toBeCloseTo(0)
@@ -156,7 +156,6 @@ test("pace pills warn only when a window is consumed faster than its period elap
 
 test("usage surface uses rounded tokens and disables entrance motion when reduced motion is preferred", async () => {
   const css = await Bun.file(new URL("./usage.css", import.meta.url)).text()
-  expect(css).toContain("border-radius: calc(var(--yc-radius-xl) - var(--yc-space-1))")
   expect(css).toContain("border-radius: calc(var(--yc-radius-xl) - var(--yc-space-2))")
   expect(css).toContain("border-radius: var(--yc-radius-pill)")
   expect(css).toContain("@media (prefers-reduced-motion: reduce)")
@@ -189,8 +188,8 @@ test("frozen report dimensions and filters preserve provider/profile identity an
   const base = row("mixed", 0)
   expect(reportIdentity({ ...base, dimensions: { group: "provider-profile-model", providerID: "openai", modelID: "shared", profileState: "provider-default" } }, [])).toMatchObject({ providerID: "openai", model: "shared · provider default at request time" })
   expect(reportIdentity({ ...base, dimensions: { group: "profile", providerID: "other", profile: "Work", profileState: "recorded" } }, [])).toMatchObject({ providerID: "other", model: "profile Work" })
-  expect(reportLabel({ key: "ses_deleted", label: "" }, "session")).toBe("Session ses_deleted · title unreported")
-  expect(reportLabel({ key: "ses_deleted", label: "ses_deleted" }, "session")).toBe("Session ses_deleted · title unreported")
+  expect(reportLabel({ key: "ses_deleted", label: "" }, "session")).toBe("Session ses_deleted")
+  expect(reportLabel({ key: "ses_deleted", label: "ses_deleted" }, "session")).toBe("Session ses_deleted")
   expect(reportLabel({ key: "ses_live", label: "Named session" }, "session")).toBe("Named session")
   const now = Date.UTC(2026, 9, 15)
   expect(usageReportInputs(now, undefined, { group: "prompt", range: "all", selectedEffort: "high", providerID: "openai", profile: "Work", modelID: "shared" }).breakdown).toEqual({ group: "prompt", selectedEffort: "high", providerID: "openai", profile: "Work", modelID: "shared", limit: 25, offset: undefined, sort: undefined, order: undefined })
@@ -198,13 +197,17 @@ test("frozen report dimensions and filters preserve provider/profile identity an
   expect(reportKey({ group: "model", selectedEffort: "high" })).not.toBe(reportKey({ group: "model", selectedEffort: "low" }))
 })
 
-test("report, daily and summary costs keep unknown prices qualified instead of showing complete zero", () => {
+test("report, daily and summary costs show the known amount, keep an explicit zero, and are empty when nothing is priced", () => {
   expect(reportCostText({ cost: 0, costCoverage: { pricedRequests: 1, unpricedRequests: 0 } })).toBe("$0.00")
-  expect(reportCostText({ cost: 0, costCoverage: { pricedRequests: 1, unpricedRequests: 1 } })).toBe("Known $0.00 + unreported")
-  expect(reportCostText({ costCoverage: { pricedRequests: 0, unpricedRequests: 1 } })).toBe("unreported")
+  expect(reportCostText({ cost: 0, costCoverage: { pricedRequests: 1, unpricedRequests: 1 } })).toBe("$0.00")
+  expect(reportCostText({ cost: 2.5, costCoverage: { pricedRequests: 1, unpricedRequests: 1 } })).toBe("$2.50")
+  expect(reportCostText({ cost: 2.5 })).toBe("$2.50")
+  expect(reportCostText({ costCoverage: { pricedRequests: 0, unpricedRequests: 1 } })).toBe("")
+  expect(reportCostText({})).toBe("")
   const days = dailySpend({ group: "day", rows: [{ ...row("2026-10-15"), costCoverage: { pricedRequests: 0, unpricedRequests: 3 } }], rowCount: 1, total: row("total") }, Date.UTC(2026, 9, 15))
-  expect(spendCostText(days.at(-1)!)).toBe("unreported")
-  expect(spendCostText(spendMetrics(days))).toBe("unreported")
+  expect(spendCostText(days.at(-1)!)).toBe("")
+  expect(spendCostText(spendMetrics(days))).toBe("")
+  expect(spendCostText(days.at(-2)!)).toBe("No retained requests")
 })
 
 test("chart detail stays beside its anchor but inside both card and viewport", () => {
@@ -255,4 +258,89 @@ test("older connectors reject new report groups and filters, which the page answ
   expect(unsupportedReportMessage({ group: "model", providerID: "openai", timeZone: "UTC" })).toBe("Update YCoding on this machine to use this grouping or filter.")
   expect(unsupportedReportMessage({ group: "day", timeZone: "UTC" })).toBe("Update YCoding on this machine to see Local usage. Switch to UTC to continue.")
   expect(unsupportedReportMessage({ group: "day" })).toBe("Update YCoding on this machine to see usage.")
+})
+
+test("a quota group heading appears once before its consecutive pivoted windows", () => {
+  const windows = [
+    { id: "overall", label: "Overall limit", unit: "percent" as const, used: 10 },
+    { id: "Gemini Models/weekly", label: "Weekly limit", group: "Gemini Models", unit: "percent" as const, used: 25 },
+    { id: "Gemini Models/five-hour", label: "Five hour limit", group: "Gemini Models", unit: "percent" as const, used: 100 },
+    { id: "Claude and GPT models/weekly", label: "Weekly limit", group: "Claude and GPT models", unit: "percent" as const, used: 60 },
+    { id: "Gemini 4 Argon/weekly", label: "Weekly limit", group: "Gemini 4 Argon", unit: "percent" as const, used: 0 },
+  ]
+  expect(windows.map((_, index) => quotaGroupHeading(windows, index))).toEqual([undefined, "Gemini Models", undefined, "Claude and GPT models", "Gemini 4 Argon"])
+  expect(quotaGroupHeading([], 0)).toBeUndefined()
+})
+
+const ready = (asOf: number) =>
+  ({ status: "ready", asOf, revision: `r${asOf}`, summary: {}, quota: { status: "ready", providers: [], forecast: { asOf, localScope: "backend" } } }) as unknown as UsageDashboardReady
+
+test("a dashboard view separates preparing, error, unsupported, loading, and ready", () => {
+  const current = ready(2)
+  expect(usageDashboardView({ status: "idle" })).toEqual({ kind: "idle" })
+  expect(usageDashboardView({ status: "loading" })).toEqual({ kind: "loading" })
+  expect(usageDashboardView({ status: "unsupported" })).toEqual({ kind: "unsupported" })
+  expect(usageDashboardView({ status: "ready", data: current })).toEqual({ kind: "ready", info: current, refreshing: false, stale: false })
+  expect(usageDashboardView({ status: "loading", data: current })).toEqual({ kind: "ready", info: current, refreshing: true, stale: false })
+  expect(usageDashboardView({ status: "ready", data: { status: "preparing" } })).toEqual({ kind: "preparing" })
+  expect(usageDashboardView({ status: "ready", data: { status: "error", message: "Prepared read failed" } })).toEqual({ kind: "error", message: "Prepared read failed" })
+})
+
+test("a ready dashboard that goes Preparing or fails exposes no data from the invalidated envelope", () => {
+  const cached = ready(1)
+  const preparing = usageDashboardView({ status: "ready", data: { status: "preparing" } })
+  expect("info" in preparing).toBe(false)
+  const failed = usageDashboardView({ status: "error", data: cached, message: "Transport failed" })
+  expect(failed).toEqual({ kind: "error", message: "Transport failed" })
+  expect("info" in failed).toBe(false)
+  const unsupported = usageDashboardView({ status: "unsupported", data: cached })
+  expect("info" in unsupported).toBe(false)
+  const switched = usageDashboardView({ status: "loading" })
+  expect(switched).toEqual({ kind: "loading" })
+})
+
+test("a pending or failed different recipe keeps the last displayed accounting under its old identity, never the quota envelope after a failure", () => {
+  const envelope = ready(1)
+  const accounting = { daily: envelope.daily, monthly: envelope.monthly, breakdown: envelope.breakdown }
+  expect(usageDashboardView({ status: "loading" }, { sameRecipe: false, accounting, envelope })).toEqual({ kind: "ready", info: envelope, refreshing: true, stale: true })
+  expect(usageDashboardView({ status: "loading" }, { sameRecipe: false, accounting })).toEqual({ kind: "loading", retained: accounting })
+  expect(usageDashboardView({ status: "error", message: "Page failed" }, { sameRecipe: false, accounting, envelope })).toEqual({ kind: "error", message: "Page failed", retained: accounting })
+  expect(usageDashboardView({ status: "error", message: "Refresh failed" }, { sameRecipe: true, accounting, envelope })).toEqual({ kind: "error", message: "Refresh failed" })
+  expect(usageDashboardView({ status: "ready", data: { status: "preparing" } }, { sameRecipe: false, accounting, envelope })).toEqual({ kind: "preparing" })
+  expect(usageDashboardView({ status: "ready", data: { status: "error", message: "Envelope failed" } }, { sameRecipe: false, accounting, envelope })).toEqual({ kind: "error", message: "Envelope failed" })
+  expect(usageDashboardView({ status: "unsupported" }, { sameRecipe: false, accounting, envelope })).toEqual({ kind: "unsupported" })
+  expect(usageDashboardView({ status: "idle" }, { sameRecipe: false, accounting, envelope })).toEqual({ kind: "idle" })
+})
+
+test("accounting stays readable while quota is preparing, and quota arrival adds providers and forecast without changing the accounting sections", () => {
+  const accounting = { daily: { group: "day", rows: [], total: {}, rowCount: 0 }, monthly: { group: "model", rows: [], total: {}, rowCount: 0 }, breakdown: { group: "model", rows: [], total: {}, rowCount: 0 } }
+  const pending = { ...ready(1), ...accounting, quota: { status: "preparing" } } as unknown as UsageDashboardReady
+  const arrived = { ...pending, quota: { status: "ready", providers: [], forecast: { asOf: 2, localScope: "backend" } } } as unknown as UsageDashboardReady
+  const first = usageDashboardView({ status: "ready", data: pending })
+  const second = usageDashboardView({ status: "ready", data: arrived })
+  expect(first).toMatchObject({ kind: "ready", refreshing: false, stale: false })
+  expect(usageQuotaView(pending)).toEqual({ kind: "preparing" })
+  expect(usageQuotaView(arrived)).toEqual({ kind: "ready", providers: [], forecast: { asOf: 2, localScope: "backend" } })
+  expect(usageQuotaView(undefined)).toEqual({ kind: "none" })
+  if (first.kind !== "ready" || second.kind !== "ready") throw new Error("expected ready views")
+  expect(second.info.daily).toBe(first.info.daily)
+  expect(second.info.monthly).toBe(first.info.monthly)
+  expect(second.info.breakdown).toBe(first.info.breakdown)
+})
+
+test("a quota error is its own quota state with the server message while accounting stays readable", () => {
+  const failed = { ...ready(1), quota: { status: "error", message: "Provider quotas are unavailable right now." } } as unknown as UsageDashboardReady
+  expect(usageQuotaView(failed)).toEqual({ kind: "error", message: "Provider quotas are unavailable right now." })
+  expect(usageDashboardView({ status: "ready", data: failed })).toEqual({ kind: "ready", info: failed, refreshing: false, stale: false })
+})
+
+test("the daily report follows the provider and model selection and no other breakdown filter", () => {
+  const now = Date.UTC(2026, 9, 28, 12)
+  expect(usageReportInputs(now, undefined).daily).not.toHaveProperty("providerID")
+  const filtered = usageReportInputs(now, undefined, { group: "model", offset: 0, sort: "cost", order: "desc", providerID: "openai", modelID: "gpt-6-sol", profile: "Work", selectedEffort: "high" })
+  expect(filtered.daily).toMatchObject({ group: "day", providerID: "openai", modelID: "gpt-6-sol", limit: 30 })
+  expect(filtered.daily).not.toHaveProperty("profile")
+  expect(filtered.daily).not.toHaveProperty("selectedEffort")
+  expect(reportKey(filtered.daily)).not.toBe(reportKey(usageReportInputs(now, undefined).daily))
+  expect(filtered.monthly).not.toHaveProperty("providerID")
 })

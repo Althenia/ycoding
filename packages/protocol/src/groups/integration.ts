@@ -1,11 +1,36 @@
+import { Agent } from "@ycoding-ai/schema/agent"
+import { Credential } from "@ycoding-ai/schema/credential"
 import { Integration } from "@ycoding-ai/schema/integration"
 import { Location } from "@ycoding-ai/schema/location"
+import { Session } from "@ycoding-ai/schema/session"
 import { Schema } from "effect"
 import { HttpApiEndpoint, HttpApiGroup, HttpApiSchema, OpenApi } from "effect/unstable/httpapi"
 import { InvalidRequestError } from "../errors.js"
 import { LocationQuery, locationQueryOpenApi } from "./location.js"
 
 const Inputs = Schema.Record(Schema.String, Schema.String)
+
+export const AccountSkillsProof = Schema.Struct({
+  status: Schema.Int,
+  keys: Schema.Array(Schema.String),
+  count: Schema.optional(Schema.Int),
+  hasNext: Schema.optional(Schema.Boolean),
+  paginationKeys: Schema.optional(Schema.Array(Schema.String)),
+  detail: Schema.optional(
+    Schema.Struct({
+      status: Schema.Int,
+      keys: Schema.Array(Schema.String),
+    }),
+  ),
+}).annotate({ identifier: "Integration.AccountSkillsProof" })
+
+export const AccountSkillsQuery = Schema.Struct({
+  ...LocationQuery.fields,
+  sessionID: Schema.optional(Session.ID),
+  agent: Schema.optional(Agent.ID),
+  profile: Schema.optional(Schema.String),
+  id: Schema.optional(Schema.String),
+}).annotate({ identifier: "Integration.AccountSkillsQuery" })
 
 export const IntegrationGroup = HttpApiGroup.make("server.integration")
   .add(
@@ -60,6 +85,7 @@ export const IntegrationGroup = HttpApiGroup.make("server.integration")
       payload: Schema.Struct({
         key: Schema.String,
         label: Schema.optional(Schema.String),
+        credentialID: Schema.optional(Credential.ID),
       }),
       success: HttpApiSchema.NoContent,
       error: InvalidRequestError,
@@ -69,7 +95,8 @@ export const IntegrationGroup = HttpApiGroup.make("server.integration")
         OpenApi.annotations({
           identifier: "integration.connect.key",
           summary: "Connect with key",
-          description: "Run a key authentication method and store the resulting credential.",
+          description:
+            "Run a key authentication method and store the resulting credential, replacing the key of `credentialID` in place when given.",
         }),
       ),
   )
@@ -81,6 +108,7 @@ export const IntegrationGroup = HttpApiGroup.make("server.integration")
         methodID: Integration.MethodID,
         inputs: Inputs,
         label: Schema.optional(Schema.String),
+        credentialID: Schema.optional(Credential.ID),
       }),
       success: Location.response(Integration.Attempt),
       error: InvalidRequestError,
@@ -90,7 +118,8 @@ export const IntegrationGroup = HttpApiGroup.make("server.integration")
         OpenApi.annotations({
           identifier: "integration.oauth.connect",
           summary: "Begin OAuth connection",
-          description: "Start an OAuth attempt and return the authorization details.",
+          description:
+            "Start an OAuth attempt and return the authorization details. With `credentialID`, a successful attempt replaces that profile in place.",
         }),
       ),
   )
@@ -192,6 +221,22 @@ export const IntegrationGroup = HttpApiGroup.make("server.integration")
           identifier: "integration.command.cancel",
           summary: "Cancel command connection",
           description: "Cancel a command authentication attempt and terminate its process.",
+        }),
+      ),
+  )
+  .add(
+    HttpApiEndpoint.get("integration.accountSkills.read", "/api/integration/:integrationID/account-skills", {
+      params: { integrationID: Integration.ID },
+      query: AccountSkillsQuery,
+      success: Location.response(AccountSkillsProof),
+      error: InvalidRequestError,
+    })
+      .annotateMerge(locationQueryOpenApi)
+      .annotateMerge(
+        OpenApi.annotations({
+          identifier: "integration.accountSkills.read",
+          summary: "Read account skills proof",
+          description: "Read account skills list and optional detail proof for an authenticated integration.",
         }),
       ),
   )

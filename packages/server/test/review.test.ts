@@ -25,6 +25,7 @@ const item: ReviewItem = {
     action: "edit",
     resources: ["outside.txt"],
     fingerprint: SessionReview.fingerprint({ action: "edit", resources: ["outside.txt"], workdir: "/project" }),
+    fingerprintVersion: 2,
     requestID: Permission.ID.make("per_review_test"),
   },
 }
@@ -34,6 +35,8 @@ test("review HTTP routes list family items and map decide outcomes to typed fail
   const locations: string[] = []
   const service = SessionReview.Service.of({
     open: () => Effect.die("unused"),
+    decideDelegated: () => Effect.die("unused"),
+    pendingSnapshots: () => Effect.die("unused"),
     withdraw: () => Effect.die("unused"),
     withdrawAfter: () => Effect.die("unused"),
     consume: () => Effect.die("unused"),
@@ -106,8 +109,13 @@ test("review HTTP routes list family items and map decide outcomes to typed fail
 test("a deferred Session shell reports the review item without an unhandled HTTP failure", async () => {
   const error = new SessionGuardrail.DeferredError({
     requestID: SessionGuardrail.RequestID.make("grq_shell_review"),
+    sessionID: rootID,
     itemID,
+    state: "open",
+    action: "shell",
+    resources: ["git reset --hard"],
     ruleIDs: ["standard.review.git-destructive"],
+    hardReview: false,
   })
   await using http = sessionHttp({ shell: () => Effect.fail(error) })
   const response = await http.json(`/api/session/${rootID}/shell`, "POST", { command: "git reset --hard" })

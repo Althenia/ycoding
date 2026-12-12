@@ -1,7 +1,9 @@
 export * as SessionGuardrail from "./guardrail"
 
 import path from "path"
+import { Coordination } from "@ycoding-ai/schema/coordination"
 import { Guardrail } from "@ycoding-ai/schema/guardrail"
+import { Form } from "@ycoding-ai/schema/form"
 import { Session } from "@ycoding-ai/schema/session"
 import { and, asc, desc, eq, sql } from "drizzle-orm"
 import { Clock, Context, Deferred, Duration, Effect, Layer, Option, Schema } from "effect"
@@ -30,6 +32,7 @@ import { SessionGuardrailMatch } from "./guardrail-match"
 import { SessionGuardrailStandard } from "./guardrail-standard"
 import { SessionReviewFold } from "./review-fold"
 import { SessionAssessment } from "./assessment"
+import { CoordinationEscalation } from "./coordination-escalation"
 import { SessionDecisionContext } from "./decision-context"
 import { ModelIncident } from "../model-incident/index"
 
@@ -44,6 +47,7 @@ export interface EvaluateInput {
   /** Admit ordinary and hard review decisions without a request; deny decisions still block. */
   readonly skipReview?: boolean
   readonly holder?: string
+  readonly defer?: true
 }
 
 export interface Evaluation {
@@ -71,6 +75,37 @@ export interface Snapshot {
   readonly digest: string
 }
 
+export interface RequestSnapshot {
+  readonly request: Guardrail.Request
+  readonly fingerprint: string
+}
+
+export interface ReconsiderInput {
+  readonly sessionID: Session.ID
+  readonly requestID: Guardrail.RequestID
+  readonly fingerprint: string
+  readonly actor: "coordinator"
+  readonly source: { readonly coordinatorSessionID: Session.ID; readonly groupID?: string; readonly rationale: string }
+  readonly decision?: "approve" | "decline"
+  readonly validate: (snapshot: Guardrail.Request) => Effect.Effect<boolean>
+}
+
+export interface EscalateInput extends CoordinationEscalation.Input {
+  readonly sessionID: Session.ID
+  readonly requestID: Guardrail.RequestID
+}
+
+export type EscalateResult = CoordinationEscalation.Result<Guardrail.RequestID>
+
+export interface ReconsiderResult {
+  readonly outcome: "allowed" | "denied" | "escalated" | "stale"
+  readonly requestID: Guardrail.RequestID
+  readonly fingerprint: string
+  readonly settled: boolean
+  readonly via?: "auto-guardrail" | "baseline" | "yolo" | "guardrail-rules" | "coordination"
+  readonly reason?: string
+}
+
 export class BlockedError extends Schema.TaggedErrorClass<BlockedError>()("Guardrail.BlockedError", {
   rootSessionID: Session.ID,
   sessionID: Session.ID,
@@ -86,10 +121,19 @@ export class DeclinedError extends Schema.TaggedErrorClass<DeclinedError>()("Gua
 
 export class DeferredError extends Schema.TaggedErrorClass<DeferredError>()("Guardrail.DeferredError", {
   requestID: Guardrail.RequestID,
-  itemID: SessionReviewFold.ID,
+  sessionID: Session.ID,
+  itemID: SessionReviewFold.ID.pipe(optional),
+  state: Schema.Literals(["open", "rejected", "full"]),
+  action: Schema.String,
+  resources: Schema.Array(Schema.String),
   ruleIDs: Schema.Array(Schema.String),
+  hardReview: Schema.Boolean,
 }) {
   override get message() {
+    if (this.state === "rejected")
+      return `This action did not run. Guardrail rule(s) ${this.ruleIDs.join(", ")} were rejected in review item ${this.itemID}; an identical request stays refused.`
+    if (this.state === "full")
+      return `This action did not run. Guardrail rule(s) ${this.ruleIDs.join(", ")} need the user's decision, but the review box is full, so no review item was recorded.`
     return `This action did not run. Guardrail rule(s) ${this.ruleIDs.join(", ")} need the user's decision and were added to the review box as item ${this.itemID} while the user is asleep. Do not retry it or work around it. If the user approves, you will be told to re-issue exactly this action. Continue with independent work.`
   }
 }
@@ -97,6 +141,7 @@ export class DeferredError extends Schema.TaggedErrorClass<DeferredError>()("Gua
 export function reviewMessage(error: unknown): string | undefined {
   if (error instanceof DeferredError || error instanceof DeclinedError) return error.message || undefined
   if (error instanceof Permission.CorrectedError) return error.feedback
+  return undefined
 }
 
 export class RequestNotFoundError extends Schema.TaggedErrorClass<RequestNotFoundError>()(
@@ -117,15 +162,35 @@ export interface ReviewPolicy {
   readonly decideHardReviews: boolean
 }
 
+export interface DelegatedReplyInput {
+  readonly explicitDecision?: true
+  readonly sessionID: Session.ID
+  readonly requestID: Guardrail.RequestID
+  readonly reply: "once" | "reject"
+  readonly fingerprint: string
+  readonly source: Form.ExternalReplySource
+  readonly validate: (request: Guardrail.Request) => Effect.Effect<boolean>
+}
+
 export interface Interface {
+  readonly replyDelegated: (input: DelegatedReplyInput) => Effect.Effect<void, RequestNotFoundError | SessionErrors.NotFoundError>
+  readonly delegatedEligible: (input: { readonly sessionID: Session.ID; readonly requestID: Guardrail.RequestID; readonly fingerprint: string; readonly reply: "once" | "reject" }) => Effect.Effect<boolean, SessionErrors.NotFoundError>
   readonly reviewPolicy: ReviewPolicy
   readonly evaluate: (input: EvaluateInput) => Effect.Effect<Evaluation, SessionErrors.NotFoundError>
   readonly assert: (input: EvaluateInput) => Effect.Effect<Reservation, AssertError>
   readonly reply: (input: ReplyInput) => Effect.Effect<void, RequestNotFoundError | SessionErrors.NotFoundError>
+  readonly requestSnapshot: (
+    sessionID: Session.ID,
+    requestID: Guardrail.RequestID,
+  ) => Effect.Effect<RequestSnapshot | undefined, SessionErrors.NotFoundError>
+  readonly reconsider: (input: ReconsiderInput) => Effect.Effect<ReconsiderResult, SessionErrors.NotFoundError>
+  readonly escalate: (input: EscalateInput) => Effect.Effect<EscalateResult, SessionErrors.NotFoundError>
+  readonly requestSnapshots: (sessionID: Session.ID) => Effect.Effect<ReadonlyArray<RequestSnapshot>, SessionErrors.NotFoundError>
   readonly deferPending: (sessionID: Session.ID) => Effect.Effect<void, SessionErrors.NotFoundError>
   readonly forSession: (
     sessionID: Session.ID,
   ) => Effect.Effect<ReadonlyArray<Guardrail.Request>, SessionErrors.NotFoundError>
+  readonly list: () => Effect.Effect<ReadonlyArray<Guardrail.Request>>
   readonly status: (sessionID: Session.ID) => Effect.Effect<Guardrail.Status, SessionErrors.NotFoundError>
   readonly snapshot: (sessionID: Session.ID) => Effect.Effect<Snapshot, SessionErrors.NotFoundError>
   readonly withSnapshot: <A, E, R>(
@@ -137,7 +202,7 @@ export interface Interface {
 export class Service extends Context.Service<Service, Interface>()("@ycoding/SessionGuardrail") {}
 
 interface Pending {
-  readonly request: Guardrail.Request
+  request: Guardrail.Request
   readonly deferred: Deferred.Deferred<void, DeclinedError | DeferredError>
   readonly review: ManagedReservation
   readonly directories: ReadonlyArray<string>
@@ -234,6 +299,7 @@ export const layer = Layer.effect(
     })
     const shellWait = Duration.seconds(settings?.shell_wait_seconds ?? 60)
     const pending = new Map<Guardrail.RequestID, Pending>()
+    const reconsidering = new Set<Guardrail.RequestID>()
     const approvals = new Map<Session.ID, number>()
     const blocked = new Map<Session.ID, number>()
     const sequences = new Map<Session.ID, number>()
@@ -252,15 +318,21 @@ export const layer = Layer.effect(
       advanceUnlocked(item.request.rootSessionID)
     }
 
+    const cancelPendingUnlocked = Effect.fnUntraced(function* (requestID: Guardrail.RequestID) {
+      const item = pending.get(requestID)
+      if (!item) return
+      removePendingUnlocked(requestID)
+      yield* events.publish(Guardrail.Event.Cancelled, { rootSessionID: item.request.rootSessionID, sessionID: item.request.sessionID, requestID })
+    })
+
     yield* Effect.addFinalizer(() =>
       Effect.forEach(
         Array.from(pending.values()),
         (item) =>
-          withRootLock(
-            item.request.rootSessionID,
+          locks.withLock(item.request.rootSessionID)(
             Deferred.fail(item.deferred, new DeclinedError({ requestID: item.request.id })).pipe(
               Effect.ensuring(
-                Effect.sync(() => removePendingUnlocked(item.request.id)).pipe(
+                cancelPendingUnlocked(item.request.id).pipe(
                   Effect.andThen(item.review.releaseUnlocked),
                 ),
               ),
@@ -270,7 +342,7 @@ export const layer = Layer.effect(
       ),
     )
 
-    const humanApprovals = new Map<string, ReadonlyArray<{
+    const explicitApprovals = new Map<string, ReadonlyArray<{
       readonly action: string
       readonly resources: ReadonlyArray<string>
       readonly reply: "once" | "always"
@@ -286,14 +358,14 @@ export const layer = Layer.effect(
         Effect.map((request) => {
           if (!request?.source || request.sessionID !== replied.value.sessionID) return
           const key = callKey(request.sessionID, request.source)
-          const recorded = humanApprovals.get(key) ?? []
-          humanApprovals.delete(key)
-          humanApprovals.set(key, [
+          const recorded = explicitApprovals.get(key) ?? []
+          explicitApprovals.delete(key)
+          explicitApprovals.set(key, [
             ...recorded.slice(-7),
             { action: request.action, resources: request.resources.slice(0, 20).map((resource) => resource.slice(0, 1000)), reply },
           ])
-          const oldest = humanApprovals.keys().next()
-          if (humanApprovals.size > 256 && !oldest.done) humanApprovals.delete(oldest.value)
+          const oldest = explicitApprovals.keys().next()
+          if (explicitApprovals.size > 256 && !oldest.done) explicitApprovals.delete(oldest.value)
         }),
       )
     })
@@ -405,6 +477,7 @@ export const layer = Layer.effect(
       }
       if (!result.standard || result.ruleIDs[0] !== "standard.review.outside-repo" || input.skipReview === true)
         return classified(result)
+      if (result.evidence?.uncertainFilesystem) return classified(result)
       const directories = input.resources.flatMap((resource) =>
         SessionGuardrailStandard.outsideTargets(input.action, resource, paths)).reduce((result, target) => {
         result.set(target.path, result.get(target.path) === true || target.directory)
@@ -471,7 +544,7 @@ export const layer = Layer.effect(
       )
 
     const reviewFingerprint = (input: EvaluateInput, result: Evaluation) =>
-      SessionReviewFold.fingerprint({
+      (input.defer ? SessionReviewFold.deferredFingerprint : SessionReviewFold.fingerprint)({
         action: input.action,
         resources: input.resources,
         workdir: typeof input.metadata?.workdir === "string" ? input.metadata.workdir : location.directory,
@@ -493,7 +566,7 @@ export const layer = Layer.effect(
       )
 
     const rejections = new Set<string>()
-    const recordHumanReply = (request: Guardrail.Request, reply: Guardrail.Reply) => {
+    const recordExplicitReply = (request: Guardrail.Request, reply: Guardrail.Reply) => {
       const key = `${request.sessionID}\0${requestFingerprint(request)}`
       rejections.delete(key)
       if (reply !== "reject") return
@@ -527,7 +600,7 @@ export const layer = Layer.effect(
         .toSorted((left, right) => left.created - right.created)
         .slice(-5)
       const prior: Permission.Prior[] = [
-        ...(rejections.has(`${input.sessionID}\0${fingerprint}`) ? [{ source: "human" as const, status: "rejected" as const }] : []),
+        ...(rejections.has(`${input.sessionID}\0${fingerprint}`) ? [{ source: "explicit" as const, status: "rejected" as const }] : []),
         ...reviews.map((item) => ({ source: "review" as const, status: Permission.reviewStatus(item) })),
       ]
       return {
@@ -546,9 +619,9 @@ export const layer = Layer.effect(
               }],
             }),
           ),
-          ...(source === undefined ? [] : humanApprovals.get(callKey(input.sessionID, source)) ?? []).map((approval) => ({
+          ...(source === undefined ? [] : explicitApprovals.get(callKey(input.sessionID, source)) ?? []).map((approval) => ({
             gate: "permission" as const,
-            source: "human" as const,
+            source: "explicit" as const,
             outcome: "allow" as const,
             reply: approval.reply,
             action: approval.action,
@@ -559,12 +632,25 @@ export const layer = Layer.effect(
       }
     })
 
-    const openReview = Effect.fnUntraced(function* (
-      item: Pending,
-      outcome: Omit<Guardrail.Escalation, "reason"> & { readonly reason: "disabled" | "escalated" | "sleep_entry" | "conflicting_grades" | DecisionChoice.UnsettledReason },
-      conversion = false,
-    ) {
-      return yield* SessionReviewFold.open(database.db, events, {
+    type ReviewOutcome = Omit<Guardrail.Escalation, "reason"> & { readonly reason: "disabled" | "escalated" | "sleep_entry" | "conflicting_grades" | DecisionChoice.UnsettledReason }
+
+    const openReview = (item: Pending, outcome: ReviewOutcome, conversion = false) =>
+      SessionReviewFold.open(database.db, events, reviewInput(item, outcome, conversion))
+
+    const deferredError = (request: Guardrail.Request, state: DeferredError["state"], itemID?: SessionReviewFold.ID) =>
+      new DeferredError({
+        requestID: request.id,
+        sessionID: request.sessionID,
+        ...(itemID === undefined ? {} : { itemID }),
+        state,
+        action: request.action,
+        resources: request.resources.map((resource) => DecisionChoice.redactText(resource)),
+        ruleIDs: [...request.ruleIDs],
+        hardReview: request.hardReview ?? false,
+      })
+
+    const reviewInput = (item: Pending, outcome: ReviewOutcome, conversion = false) =>
+      ({
         sessionID: item.request.sessionID,
         rootID: item.request.rootSessionID,
         kind: "guardrail",
@@ -583,11 +669,11 @@ export const layer = Layer.effect(
           directories: [...item.directories],
           fingerprint: requestFingerprint(item.request),
           requestID: item.request.id,
+          ...CoordinationEscalation.redacted(item.request.coordinationEscalation),
         },
         limit: settings?.max_pending_reviews ?? 16,
         conversion,
-      })
-    })
+      }) satisfies SessionReviewFold.OpenInput
 
     const assert = Effect.fn("SessionGuardrail.assert")((input: EvaluateInput) =>
       Effect.gen(function* () {
@@ -600,16 +686,17 @@ export const layer = Layer.effect(
             if (matched.decision !== "ask" || !matched.standard || !ruleID?.startsWith("standard.review.") || input.skipReview) return current
             if (!current.evidence) return current
             if (!reviewPolicy.decideReviews) return current
-            if (matched.hardReview && (!reviewPolicy.decideHardReviews || current.evidence.confirmed)) return current
-            if (!matched.hardReview) {
-              const auto = yield* autonomy.canAutoGuardrail(matched.rootSessionID).pipe(Effect.catchTag("SessionAutonomy.NotFound", () => Effect.succeed(false)))
-              const asleep = yield* autonomy.isAsleep(matched.rootSessionID).pipe(Effect.catchTag("SessionAutonomy.NotFound", () => Effect.succeed(false)))
-              if (auto && !asleep) return current
-            }
+            if (current.evidence.uncertainFilesystem) return current
+            if (matched.hardReview && (!reviewPolicy.decideHardReviews || current.evidence.confirmed || current.evidence.uncertainExecution)) return current
+            const authorization = yield* autonomy
+              .snapshot(matched.rootSessionID, { inherited: true })
+              .pipe(Effect.catchTag("SessionAutonomy.NotFound", () => Effect.succeed(undefined)))
+            if (authorization === undefined) return current
+            if ((yield* DecisionChoice.decisionMode(autonomy, matched.rootSessionID, "guardrails")) !== "yolo") return current
             const judgment = yield* DecisionChoice.verifyMatch(decision, {
               sessionID: input.sessionID,
               purpose: "guardrail",
-              authority: "baseline",
+              authority: "yolo",
               invocationKey: `guardrail-match:${Hash.sha256([ruleID, reviewFingerprint(input, matched), input.source?.messageID ?? "", input.source?.callID ?? ""].join("\0"))}`,
               state: {
                 matchedRule: { id: ruleID, reason: matched.reason ?? "Standard guardrail review" },
@@ -622,6 +709,14 @@ export const layer = Layer.effect(
               },
             })
             if (!judgment || judgment.answer) return current
+            if (!(yield* DecisionChoice.autonomyUnchanged(autonomy, matched.rootSessionID, authorization))) return current
+            const fresh = yield* classify(input, dismissedStandardRules)
+            if (
+              fresh.evaluation.decision !== matched.decision ||
+              fresh.evaluation.hardReview !== matched.hardReview ||
+              fresh.evaluation.ruleIDs.join("\0") !== matched.ruleIDs.join("\0")
+            )
+              return fresh
             yield* events.publish(SessionEvent.GuardrailDismissed, { sessionID: matched.rootSessionID, reviewSessionID: input.sessionID, ruleID, confidence: judgment.confidence, ...(input.source ? { source: input.source } : {}) })
             dismissedStandardRules.add(ruleID)
           }
@@ -652,22 +747,19 @@ export const layer = Layer.effect(
         }
         const reservation = yield* Effect.acquireUseRelease(locks.withLock(result.rootSessionID)(
           Effect.gen(function* () {
-            const autoGuardrail = yield* autonomy
-              .canAutoGuardrail(result.rootSessionID)
-              .pipe(Effect.catchTag("SessionAutonomy.NotFound", () => Effect.succeed(false)))
-            const asleep = yield* autonomy
-              .isAsleep(result.rootSessionID)
-              .pipe(Effect.catchTag("SessionAutonomy.NotFound", () => Effect.succeed(false)))
             const authorization = yield* autonomy
               .snapshot(result.rootSessionID, { inherited: true })
               .pipe(Effect.catchTag("SessionAutonomy.NotFound", () => Effect.succeed(undefined)))
-            const yolo = (!result.hardReview || reviewPolicy.decideHardReviews) && (yield* DecisionChoice.yoloEnabled(autonomy, result.rootSessionID))
-            const baseline = reviewPolicy.decideReviews && (!result.hardReview || reviewPolicy.decideHardReviews)
-            const decisionEnabled = baseline || yolo
+            const mode = yield* DecisionChoice.decisionMode(autonomy, result.rootSessionID, "guardrails")
+            const asleep = yield* autonomy
+              .isAsleep(result.rootSessionID)
+              .pipe(Effect.catchTag("SessionAutonomy.NotFound", () => Effect.succeed(false)))
+            const decisionEnabled = mode === "yolo" && (!result.hardReview || reviewPolicy.decideHardReviews)
             if (
               result.decision === "allow" ||
               input.skipReview ||
-              (result.decision === "ask" && result.standard && !result.hardReview && autoGuardrail && !asleep)
+              (result.decision === "ask" && result.standard && !result.hardReview && mode === "auto" && !asleep &&
+                !Permission.explicitRejected((yield* applicabilityOf(input, result)).prior))
             ) {
               const reservation = yield* reserveActionUnlocked(result.rootSessionID, input.action)
               yield* events.publish(Guardrail.Event.Decided, {
@@ -708,6 +800,7 @@ export const layer = Layer.effect(
               ...(result.hardReview ? { hardReview: true } : {}),
               ...(result.risk ? { risk: result.risk } : {}),
               ...(input.metadata === undefined ? {} : { metadata: structuredClone(input.metadata) }),
+              ...(input.source === undefined ? {} : { source: input.source }),
             })
             const deferred = yield* Deferred.make<void, DeclinedError | DeferredError>()
             pending.set(request.id, {
@@ -715,11 +808,11 @@ export const layer = Layer.effect(
               deferred,
               review,
               directories: classification.directories,
-              decisionModel: decisionEnabled,
+              decisionModel: decisionEnabled || input.defer === true,
               ...(input.source ? { source: input.source } : {}),
             })
             advanceUnlocked(result.rootSessionID)
-            if (!decisionEnabled && !asleep)
+            if (!decisionEnabled && !asleep && !input.defer)
               yield* events
                 .publish(Guardrail.Event.Asked, request)
                 .pipe(
@@ -727,18 +820,15 @@ export const layer = Layer.effect(
                     Effect.sync(() => removePendingUnlocked(request.id)).pipe(Effect.andThen(review.releaseUnlocked)),
                   ),
                 )
-            return decisionEnabled || asleep
-              ? { type: "decision-review" as const, request, deferred, review, baseline, yolo, authorization }
+            return decisionEnabled || asleep || input.defer
+              ? { type: "decision-review" as const, request, deferred, review, yolo: decisionEnabled, authorization }
               : { type: "review" as const, request, deferred, review }
           }),
         ), (admission) => Effect.gen(function* () {
           if (admission.type === "allowed") return admission.reservation
           if (admission.type === "decision-review") {
-            const approvable = !result.hardReview && !result.ruleIDs.includes("configuration.invalid")
-            const stages = [
-              ...(admission.baseline ? [SessionAssessment.policy("baseline", approvable)] : []),
-              ...(admission.yolo ? [SessionAssessment.policy("yolo", approvable)] : []),
-            ]
+            const approvable = result.standard && !result.hardReview && !result.ruleIDs.includes("configuration.invalid")
+            const stages = admission.yolo ? [SessionAssessment.policy("yolo", approvable)] : []
             const applicability = stages.length === 0 ? undefined : yield* applicabilityOf(input, result)
             const authority = stages.length === 0
               ? undefined
@@ -829,7 +919,7 @@ export const layer = Layer.effect(
                   current.ruleIDs.join("\0") !== result.ruleIDs.join("\0") ||
                   Hash.json(yield* applicabilityOf(input, result)) !== Hash.json(applicability) ||
                   SessionDecisionContext.authorityDigest(yield* SessionDecisionContext.read(database.db, input.sessionID)) !== authority)
-              const held = !stale && assessed?.type === "approve" && applicability !== undefined && Permission.humanRejected(applicability.prior)
+              const held = !stale && assessed?.type === "approve" && applicability !== undefined && Permission.explicitRejected(applicability.prior)
               const settled = stale || held ? undefined : assessed
               const provenance: Guardrail.Escalation =
                 assessed !== undefined && (stale || held)
@@ -848,6 +938,24 @@ export const layer = Layer.effect(
                 return { type: "applied" as const }
               }
               const reason = assessed === undefined ? ("disabled" as const) : provenance.reason ?? ("escalated" as const)
+              if (input.defer) {
+                const review = reviewInput(item, { ...provenance, reason })
+                const deferred = yield* SessionReviewFold.deferOpen(database.db, events, {
+                  ...review,
+                  origin: { requestID: item.request.id, executor: true },
+                  payload: { ...review.payload, fingerprint: reviewFingerprint(input, result) },
+                })
+                removePendingUnlocked(item.request.id)
+                if (deferred.state === "open" && deferred.opened)
+                  yield* events.publish(Guardrail.Event.Deferred, {
+                    rootSessionID: result.rootSessionID,
+                    sessionID: input.sessionID,
+                    requestID: item.request.id,
+                    itemID: deferred.itemID,
+                  })
+                yield* Deferred.fail(item.deferred, deferredError(item.request, deferred.state, deferred.state === "full" ? undefined : deferred.itemID))
+                return { type: "handed-off" as const }
+              }
               const asleep = yield* autonomy.isAsleep(result.rootSessionID).pipe(Effect.catchTag("SessionAutonomy.NotFound", () => Effect.succeed(true)))
               if (asleep) {
                 const opened = yield* openReview(item, {
@@ -870,7 +978,7 @@ export const layer = Layer.effect(
                   requestID: item.request.id,
                   itemID: opened.itemID,
                 })
-                yield* Deferred.fail(item.deferred, new DeferredError({ requestID: item.request.id, itemID: opened.itemID, ruleIDs: [...result.ruleIDs] }))
+                yield* Deferred.fail(item.deferred, deferredError(item.request, "open", opened.itemID))
                 return { type: "handed-off" as const }
               }
               if (assessed === undefined) {
@@ -909,7 +1017,7 @@ export const layer = Layer.effect(
           }
           yield* Deferred.await(admission.deferred)
         }), (admission) => admission.type === "allowed" ? Effect.void : locks.withLock(result.rootSessionID)(
-          Effect.sync(() => removePendingUnlocked(admission.request.id)).pipe(Effect.andThen(admission.review.releaseUnlocked)),
+          cancelPendingUnlocked(admission.request.id).pipe(Effect.ensuring(admission.review.releaseUnlocked)),
         ))
         if (reservation && input.action !== "shell") return reservation
         if (input.action !== "shell")
@@ -924,7 +1032,12 @@ export const layer = Layer.effect(
       return yield* withRootLock(rootSessionID, replyUnlocked(rootSessionID, input))
     })
 
-    const replyUnlocked = (rootSessionID: Session.ID, input: ReplyInput, provenance?: Guardrail.Escalation) =>
+    const replyUnlocked = (
+      rootSessionID: Session.ID,
+      input: ReplyInput,
+      provenance?: Guardrail.Escalation,
+      coordination?: { readonly coordinatorSessionID: Session.ID; readonly groupID?: string; readonly rationale: string },
+    ) =>
       Effect.gen(function* () {
         const item = pending.get(input.requestID)
         if (!item) return yield* new RequestNotFoundError({ requestID: input.requestID })
@@ -932,8 +1045,11 @@ export const layer = Layer.effect(
           return yield* new RequestNotFoundError({ requestID: input.requestID })
         if (rootSessionID !== item.request.rootSessionID)
           return yield* new RequestNotFoundError({ requestID: input.requestID })
+        if (input.reply !== "reject" && (yield* evaluate({ sessionID: item.request.sessionID,
+          action: item.request.action, resources: item.request.resources, metadata: item.request.metadata })).decision === "deny")
+          return yield* new RequestNotFoundError({ requestID: input.requestID })
         removePendingUnlocked(input.requestID)
-        if (!provenance) recordHumanReply(item.request, input.reply)
+        if (!provenance) recordExplicitReply(item.request, input.reply)
         const reply = item.request.hardReview && input.reply === "always" ? "reject" : input.reply
         yield* events
           .publish(Guardrail.Event.Replied, {
@@ -967,6 +1083,9 @@ export const layer = Layer.effect(
               grades: provenance.grades,
               ruleIDs: [...item.request.ruleIDs],
               ...(item.source ? { source: item.source } : {}),
+              ...(coordination === undefined
+                ? {}
+                : { actor: "coordinator" as const, coordinatorSessionID: coordination.coordinatorSessionID, ...(coordination.groupID === undefined ? {} : { groupID: coordination.groupID }), rationale: coordination.rationale }),
             }, {
               commit: () => reply === "reject"
                 ? ModelIncident.recordRejection(database.db, { ...rejection, decidedBy: "decision-model", time })
@@ -978,12 +1097,12 @@ export const layer = Layer.effect(
         }
         if (reply === "reject") {
           if (!provenance)
-            yield* ModelIncident.recordRejection(database.db, { ...rejection, decidedBy: "human", time }).pipe(
+            yield* ModelIncident.recordRejection(database.db, { ...rejection, decidedBy: "client", time }).pipe(
               Effect.onError(() => Deferred.fail(item.deferred, new DeclinedError({ requestID: item.request.id }))),
             )
           yield* Deferred.fail(item.deferred, new DeclinedError({
             requestID: item.request.id,
-            ...(provenance ? { message: Permission.deniedFeedback("guardrail", provenance) } : {}),
+            message: provenance ? Permission.deniedFeedback("guardrail", provenance) : "Guardrail request was rejected. This action did not run.",
           }))
           return yield* Effect.void
         }
@@ -1002,6 +1121,454 @@ export const layer = Layer.effect(
         return yield* Effect.void
       })
 
+    const delegatedGate = (item: Pending, reply: "once" | "reject") =>
+      !item.decisionModel && item.request.standard && item.request.hardReview !== true && item.request.ruleIDs.every((rule) => rule.startsWith("standard.")) &&
+      (reply === "reject" || !rejections.has(`${item.request.sessionID}\0${requestFingerprint(item.request)}`))
+    const delegatedEligible = Effect.fn("SessionGuardrail.delegatedEligible")(function* (input: { readonly sessionID: Session.ID; readonly requestID: Guardrail.RequestID; readonly fingerprint: string; readonly reply: "once" | "reject" }) {
+      const rootSessionID = yield* root(input.sessionID)
+      return yield* withRootLock(rootSessionID, Effect.sync(() => {
+        const item = pending.get(input.requestID)
+        return item !== undefined && item.request.rootSessionID === rootSessionID && item.request.sessionID === input.sessionID &&
+          requestFingerprint(item.request) === input.fingerprint && delegatedGate(item, input.reply)
+      }))
+    })
+    const replyDelegated = Effect.fn("SessionGuardrail.replyDelegated")(function* (input: DelegatedReplyInput) {
+      if (!pending.has(input.requestID)) return yield* new RequestNotFoundError({ requestID: input.requestID })
+      const rootSessionID = yield* root(input.sessionID)
+      return yield* withRootLock(rootSessionID, Effect.gen(function* () {
+        const item = pending.get(input.requestID)
+        const eligible = Effect.gen(function* () {
+          if (!item || pending.get(input.requestID) !== item || requestFingerprint(item.request) !== input.fingerprint) return false
+          if (!input.explicitDecision && !delegatedGate(item, input.reply)) return false
+          if (item.decisionModel) return false
+          if (input.reply === "reject") return true
+          const current = yield* evaluate({ sessionID: item.request.sessionID, action: item.request.action, resources: item.request.resources, metadata: item.request.metadata })
+          if (current.decision === "deny") return false
+          if (!input.explicitDecision && (current.hardReview || (current.decision !== "allow" && !current.standard))) return false
+          return current.decision === "allow" || current.ruleIDs.toSorted().join("\0") === item.request.ruleIDs.toSorted().join("\0")
+        })
+        if (!item || rootSessionID !== item.request.rootSessionID || item.request.sessionID !== input.sessionID ||
+          !(yield* eligible) || !(yield* input.validate(item.request)))
+          return yield* new RequestNotFoundError({ requestID: input.requestID })
+        const time = yield* Clock.currentTimeMillis
+        const committed = yield* events.publishBatch([{ definition: SessionEvent.DotsDecisionSettled, data: {
+          sessionID: item.request.sessionID,
+          source: input.source,
+          target: { kind: "guardrail", requestID: item.request.id, fingerprint: input.fingerprint },
+          reply: input.reply,
+        }, options: input.explicitDecision && input.reply === "reject" ? { commit: () => ModelIncident.recordRejection(database.db, {
+          sessionID: item.request.sessionID, requestID: item.request.id, ruleIDs: [...item.request.ruleIDs],
+          ...(item.source ? { messageID: item.source.messageID } : {}), hardReview: item.request.hardReview ?? false, decidedBy: "client", time,
+        }) } : undefined }], { when: Effect.gen(function* () { return (yield* eligible) && (yield* input.validate(item.request)) }).pipe(Effect.catchTag("Session.NotFoundError", () => Effect.succeed(false))) })
+        if (committed.length === 0) return yield* new RequestNotFoundError({ requestID: input.requestID })
+        if (input.explicitDecision) recordExplicitReply(item.request, input.reply)
+        removePendingUnlocked(input.requestID)
+        yield* events.publish(Guardrail.Event.Replied, { rootSessionID: item.request.rootSessionID, sessionID: item.request.sessionID, requestID: item.request.id, reply: input.reply }).pipe(Effect.ensuring(Effect.gen(function* () {
+          if (input.reply === "reject") {
+            yield* Deferred.fail(item.deferred, new DeclinedError({ requestID: item.request.id, message: "Guardrail request was rejected. This action did not run." }))
+            return
+          }
+          approvals.set(item.request.rootSessionID, (approvals.get(item.request.rootSessionID) ?? 0) + 1)
+          advanceUnlocked(item.request.rootSessionID)
+          yield* Deferred.succeed(item.deferred, undefined)
+        })))
+        return yield* Effect.void
+      }))
+    })
+
+    const requestSnapshot = Effect.fn("SessionGuardrail.requestSnapshot")(function* (
+      sessionID: Session.ID,
+      requestID: Guardrail.RequestID,
+    ) {
+      const rootSessionID = yield* root(sessionID)
+      return yield* withRootLock(
+        rootSessionID,
+        Effect.sync(() => {
+          const item = pending.get(requestID)
+          return item === undefined || item.request.rootSessionID !== rootSessionID || item.request.sessionID !== sessionID
+            ? undefined
+            : { request: item.request, fingerprint: requestFingerprint(item.request) }
+        }),
+      )
+    })
+
+    const requestSnapshots = Effect.fn("SessionGuardrail.requestSnapshots")(function* (sessionID: Session.ID) {
+      const rootSessionID = yield* root(sessionID)
+      return yield* withRootLock(
+        rootSessionID,
+        Effect.sync(() =>
+          Array.from(pending.values())
+            .filter(
+              (item) =>
+                item.request.rootSessionID === rootSessionID && item.request.sessionID === sessionID && !item.decisionModel,
+            )
+            .slice(0, 50)
+            .map((item) => ({ request: item.request, fingerprint: requestFingerprint(item.request) })),
+        ),
+      )
+    })
+
+    const reconsider = Effect.fn("SessionGuardrail.reconsider")((input: ReconsiderInput) =>
+      Effect.gen(function* () {
+        const rootSessionID = yield* root(input.sessionID)
+        return yield* Effect.acquireUseRelease(
+          withRootLock(
+            rootSessionID,
+            Effect.sync((): { readonly item?: Pending; readonly result?: ReconsiderResult } => {
+              const item = pending.get(input.requestID)
+              if (
+                item === undefined ||
+                item.request.rootSessionID !== rootSessionID ||
+                item.request.sessionID !== input.sessionID ||
+                requestFingerprint(item.request) !== input.fingerprint
+              )
+                return { result: { outcome: "stale", requestID: input.requestID, fingerprint: input.fingerprint, settled: false } }
+              if (item.decisionModel || reconsidering.has(input.requestID))
+                return {
+                  result: {
+                    outcome: "escalated",
+                    requestID: input.requestID,
+                    fingerprint: input.fingerprint,
+                    settled: false,
+                    reason: "native-assessment-in-progress",
+                  },
+                }
+              reconsidering.add(input.requestID)
+              return { item }
+            }),
+          ),
+          (acquired) =>
+            acquired.item === undefined
+              ? Effect.succeed(acquired.result!)
+              : Effect.uninterruptibleMask((restore) =>
+                  Effect.gen(function* () {
+                    const item = acquired.item!
+                    const base = { requestID: input.requestID, fingerprint: input.fingerprint }
+                    if (input.decision === undefined && (item.request.hardReview === true || item.request.ruleIDs.includes("configuration.invalid")))
+                      return { ...base, outcome: "escalated" as const, settled: false, reason: "explicit-decision:hard-review" }
+                    if (input.decision === "approve" && item.request.ruleIDs.includes("configuration.invalid"))
+                      return { ...base, outcome: "escalated" as const, settled: false, reason: "configuration-invalid" }
+                    if (!(yield* input.validate(item.request)))
+                      return { ...base, outcome: "escalated" as const, settled: false, reason: "delegation-invalid" }
+                    const evaluateInput: EvaluateInput = {
+                      sessionID: item.request.sessionID,
+                      action: item.request.action,
+                      resources: item.request.resources,
+                      metadata: item.request.metadata,
+                      ...(item.source ? { source: item.source } : {}),
+                    }
+                    if (input.decision === "decline")
+                      return yield* withRootLock(
+                        rootSessionID,
+                        Effect.gen(function* () {
+                          if (pending.get(input.requestID) !== item) return { ...base, outcome: "stale" as const, settled: false }
+                          if (!(yield* input.validate(item.request)))
+                            return { ...base, outcome: "escalated" as const, settled: false, reason: "delegation-invalid" }
+                          removePendingUnlocked(input.requestID)
+                          yield* events.publish(Guardrail.Event.Replied, {
+                            rootSessionID,
+                            sessionID: item.request.sessionID,
+                            requestID: item.request.id,
+                            reply: "reject",
+                          })
+                          yield* events.publish(SessionEvent.GuardrailDecided, {
+                            sessionID: rootSessionID,
+                            reviewSessionID: item.request.sessionID,
+                            requestID: item.request.id,
+                            reply: "reject",
+                            ruleIDs: [...item.request.ruleIDs],
+                            ...(item.source ? { source: item.source } : {}),
+                            actor: "coordinator",
+                            coordinatorSessionID: input.source.coordinatorSessionID,
+                            ...(input.source.groupID === undefined ? {} : { groupID: input.source.groupID }),
+                            rationale: input.source.rationale,
+                          })
+                          yield* Deferred.fail(item.deferred, new DeclinedError({
+                            requestID: item.request.id,
+                            message: Permission.coordinationDeclineFeedback("guardrail", input.source.rationale),
+                          }))
+                          return { ...base, outcome: "denied" as const, settled: true, via: "coordination" as const }
+                        }),
+                      )
+                    const settleRulesUnlocked = (decision: "allow" | "deny", ruleIDs: ReadonlyArray<string>) =>
+                      Effect.gen(function* () {
+                        removePendingUnlocked(input.requestID)
+                        if (decision === "deny") {
+                          blocked.set(rootSessionID, (blocked.get(rootSessionID) ?? 0) + 1)
+                          advanceUnlocked(rootSessionID)
+                        }
+                        yield* events.publish(Guardrail.Event.Decided, {
+                          rootSessionID,
+                          sessionID: item.request.sessionID,
+                          action: item.request.action,
+                          ruleIDs: [...ruleIDs],
+                          decision,
+                        })
+                        if (decision === "allow") yield* Deferred.succeed(item.deferred, undefined)
+                        else yield* Deferred.fail(item.deferred, new DeclinedError({ requestID: item.request.id }))
+                        return {
+                          ...base,
+                          outcome: decision === "allow" ? ("allowed" as const) : ("denied" as const),
+                          settled: true,
+                          via: "guardrail-rules" as const,
+                        }
+                      })
+                    const settleRules = () =>
+                      withRootLock(
+                        rootSessionID,
+                        Effect.gen(function* () {
+                          if (pending.get(input.requestID) !== item) return { ...base, outcome: "stale" as const, settled: false }
+                          if (!(yield* input.validate(item.request)))
+                            return { ...base, outcome: "escalated" as const, settled: false, reason: "delegation-invalid" }
+                          const current = (yield* classify(evaluateInput)).evaluation
+                          if (current.decision === "ask" || current.decision === "hard_review")
+                            return { ...base, outcome: "escalated" as const, settled: false, reason: "guardrail-ask" }
+                          return yield* settleRulesUnlocked(current.decision, current.ruleIDs)
+                        }),
+                      )
+                    const unchanged = (current: Evaluation) =>
+                      current.hardReview === (item.request.hardReview ?? false) &&
+                      current.standard === item.request.standard &&
+                      current.ruleIDs.join("\0") === item.request.ruleIDs.join("\0")
+                    const classification = yield* classify(evaluateInput)
+                    const result = classification.evaluation
+                    if (result.decision !== "ask") return yield* settleRules()
+                    if (!unchanged(result)) return { ...base, outcome: "stale" as const, settled: false }
+                    if (input.decision === "approve")
+                      return yield* withRootLock(
+                        rootSessionID,
+                        Effect.gen(function* () {
+                          if (pending.get(input.requestID) !== item) return { ...base, outcome: "stale" as const, settled: false }
+                          if (!(yield* input.validate(item.request)))
+                            return { ...base, outcome: "escalated" as const, settled: false, reason: "delegation-invalid" }
+                          const current = (yield* classify(evaluateInput)).evaluation
+                          if (current.decision !== "ask" && current.decision !== "hard_review") return yield* settleRulesUnlocked(current.decision, current.ruleIDs)
+                          if (!unchanged(current)) return { ...base, outcome: "stale" as const, settled: false }
+                          removePendingUnlocked(input.requestID)
+                          yield* events.publish(Guardrail.Event.Decided, {
+                            rootSessionID,
+                            sessionID: item.request.sessionID,
+                            action: item.request.action,
+                            ruleIDs: [...current.ruleIDs],
+                            decision: "allow",
+                          })
+                          yield* events.publish(SessionEvent.GuardrailDecided, {
+                            sessionID: rootSessionID,
+                            reviewSessionID: item.request.sessionID,
+                            requestID: item.request.id,
+                            reply: "once",
+                            ruleIDs: [...item.request.ruleIDs],
+                            ...(item.source ? { source: item.source } : {}),
+                            actor: "coordinator",
+                            coordinatorSessionID: input.source.coordinatorSessionID,
+                            ...(input.source.groupID === undefined ? {} : { groupID: input.source.groupID }),
+                            rationale: input.source.rationale,
+                          })
+                          yield* Deferred.succeed(item.deferred, undefined)
+                          return { ...base, outcome: "allowed" as const, settled: true, via: "coordination" as const }
+                        }),
+                      )
+                    if (result.hardReview) return { ...base, outcome: "escalated" as const, settled: false, reason: "explicit-decision:hard-review" }
+                    if (!result.standard) return { ...base, outcome: "escalated" as const, settled: false, reason: "explicit-decision:custom-review" }
+
+                    const authorization = yield* autonomy
+                      .snapshot(rootSessionID, { inherited: true })
+                      .pipe(Effect.catchTag("SessionAutonomy.NotFound", () => Effect.succeed(undefined)))
+                    const mode = yield* DecisionChoice.decisionMode(autonomy, rootSessionID, "guardrails")
+                    const asleep = yield* autonomy
+                      .isAsleep(rootSessionID)
+                      .pipe(Effect.catchTag("SessionAutonomy.NotFound", () => Effect.succeed(false)))
+                    if (mode === "auto" && !asleep) {
+                      return yield* withRootLock(
+                        rootSessionID,
+                        Effect.gen(function* () {
+                          if (pending.get(input.requestID) !== item) return { ...base, outcome: "stale" as const, settled: false }
+                          if (!(yield* input.validate(item.request)))
+                            return { ...base, outcome: "escalated" as const, settled: false, reason: "delegation-invalid" }
+                          const current = yield* evaluate(evaluateInput)
+                          if (current.decision !== "ask" || current.hardReview || !current.standard ||
+                            current.ruleIDs.toSorted().join("\0") !== item.request.ruleIDs.toSorted().join("\0"))
+                            return { ...base, outcome: "stale" as const, settled: false }
+                          if (Permission.explicitRejected((yield* applicabilityOf(evaluateInput, current)).prior))
+                            return { ...base, outcome: "escalated" as const, settled: false, reason: "explicit-rejected" }
+                          removePendingUnlocked(input.requestID)
+                          yield* events.publish(Guardrail.Event.Decided, {
+                            rootSessionID,
+                            sessionID: item.request.sessionID,
+                            action: item.request.action,
+                            ruleIDs: [...result.ruleIDs],
+                            decision: "allow",
+                          })
+                          yield* events.publish(SessionEvent.GuardrailDecided, {
+                            sessionID: rootSessionID,
+                            reviewSessionID: item.request.sessionID,
+                            requestID: item.request.id,
+                            reply: "once",
+                            ruleIDs: [...item.request.ruleIDs],
+                            ...(item.source ? { source: item.source } : {}),
+                            actor: "coordinator",
+                            coordinatorSessionID: input.source.coordinatorSessionID,
+                            ...(input.source.groupID === undefined ? {} : { groupID: input.source.groupID }),
+                            rationale: input.source.rationale,
+                          })
+                          yield* Deferred.succeed(item.deferred, undefined)
+                          return { ...base, outcome: "allowed" as const, settled: true, via: "auto-guardrail" as const }
+                        }),
+                      )
+                    }
+
+                    const approvable = !result.ruleIDs.includes("configuration.invalid")
+                    const stages = mode === "yolo" ? [SessionAssessment.policy("yolo", approvable)] : []
+                    if (stages.length === 0)
+                      return { ...base, outcome: "escalated" as const, settled: false, reason: "native-assessment-unavailable" }
+                    const applicability = yield* applicabilityOf(evaluateInput, result)
+                    const authority = SessionDecisionContext.authorityDigest(
+                      yield* SessionDecisionContext.read(database.db, item.request.sessionID),
+                    )
+                    const evidence = {
+                      action: item.request.action,
+                      resources: [...item.request.resources],
+                      reason: result.reason ?? item.request.reason,
+                      ruleIDs: [...result.ruleIDs],
+                      hardReview: result.hardReview,
+                      standard: result.standard,
+                      risk: result.risk
+                        ? { level: result.risk.level, label: result.risk.label, score: result.risk.score, metric: result.risk.metric }
+                        : null,
+                      sessionID: item.request.sessionID,
+                      rootSessionID,
+                      workdir: typeof item.request.metadata?.workdir === "string" ? item.request.metadata.workdir : location.directory,
+                      operation: typeof item.request.metadata?.operation === "string" ? item.request.metadata.operation : null,
+                      classifier: classification.evidence
+                        ? {
+                            matchedSegment: classification.evidence.matchedSegment,
+                            resolvedTargets: [...classification.evidence.resolvedTargets],
+                          }
+                        : null,
+                      directories: [...classification.directories],
+                      applicability,
+                    }
+                    const assessed = yield* restore(
+                      Effect.gen(function* () {
+                        let last: SessionAssessment.Result | undefined
+                        for (const policy of stages) {
+                          const graded = yield* DecisionChoice.grade(decision, {
+                            sessionID: item.request.sessionID,
+                            name: "guardrail",
+                            instructions: assessmentInstructions,
+                            state: evidence,
+                            choices: SessionAssessment.choices(policy).map((value) => ({
+                              value,
+                              ...(choiceDescriptions[value] === undefined ? {} : { description: choiceDescriptions[value] }),
+                            })),
+                            purpose: "guardrail",
+                            authority: policy.authority,
+                            invocationKey: `guardrail-reconsider:${Hash.sha256([policy.authority, item.request.id, input.fingerprint, item.source?.messageID ?? "", item.source?.callID ?? ""].join("\0"))}`,
+                          })
+                          last = SessionAssessment.interpret(graded, policy)
+                          if (last.type !== "escalate") break
+                        }
+                        return last
+                      }),
+                    )
+                    if (assessed === undefined)
+                      return { ...base, outcome: "escalated" as const, settled: false, reason: "native-assessment-unavailable" }
+                    const current = (yield* classify(evaluateInput)).evaluation
+                    if (current.decision !== "ask") return yield* settleRules()
+                    const stale =
+                      assessed.type !== "escalate" &&
+                      ((assessed.provenance.authority === "yolo" &&
+                        !(authorization !== undefined &&
+                          (yield* DecisionChoice.autonomyUnchanged(autonomy, rootSessionID, authorization)))) ||
+                        current.hardReview !== result.hardReview ||
+                        current.ruleIDs.join("\0") !== result.ruleIDs.join("\0") ||
+                        Hash.json(yield* applicabilityOf(evaluateInput, result)) !== Hash.json(applicability) ||
+                        SessionDecisionContext.authorityDigest(
+                          yield* SessionDecisionContext.read(database.db, item.request.sessionID),
+                        ) !== authority)
+                    const held = !stale && assessed.type === "approve" && Permission.explicitRejected(applicability.prior)
+                    const settled = stale || held ? undefined : assessed
+                    if (settled !== undefined && settled.type !== "escalate") {
+                      return yield* withRootLock(
+                        rootSessionID,
+                        Effect.gen(function* () {
+                          if (pending.get(input.requestID) !== item) return { ...base, outcome: "stale" as const, settled: false }
+                          if (!(yield* input.validate(item.request)))
+                            return { ...base, outcome: "escalated" as const, settled: false, reason: "delegation-invalid" }
+                          yield* replyUnlocked(
+                            rootSessionID,
+                            {
+                              sessionID: rootSessionID,
+                              requestID: input.requestID,
+                              reply: settled.type === "approve" ? settled.reply : "reject",
+                            },
+                            settled.provenance,
+                            input.source,
+                          )
+                          return {
+                            ...base,
+                            outcome: settled.type === "approve" ? ("allowed" as const) : ("denied" as const),
+                            settled: true,
+                            via: settled.provenance.authority!,
+                          }
+                        }),
+                      ).pipe(
+                        Effect.catchTag("Guardrail.RequestNotFoundError", () =>
+                          Effect.succeed({ ...base, outcome: "stale" as const, settled: false }),
+                        ),
+                      )
+                    }
+                    return {
+                      ...base,
+                      outcome: "escalated" as const,
+                      settled: false,
+                      via: assessed.provenance.authority,
+                      reason: stale ? "stale-assessment" : held ? "explicit-rejected" : (assessed.provenance.reason ?? "escalated"),
+                    }
+                  }),
+                ),
+          (acquired) =>
+            Effect.sync(() => {
+              if (acquired.item !== undefined) reconsidering.delete(input.requestID)
+            }),
+        )
+      }),
+    )
+
+    const escalate = Effect.fn("SessionGuardrail.escalate")(function* (input: EscalateInput) {
+      const rootSessionID = yield* root(input.sessionID)
+      return yield* withRootLock(
+        rootSessionID,
+        Effect.uninterruptible(
+          Effect.gen(function* () {
+            const item = pending.get(input.requestID)
+            if (item === undefined) {
+              const review = yield* CoordinationEscalation.deferredItem(database.db, { ...input, type: "guardrail" })
+              if (review === undefined || review.payload.type !== "guardrail") return CoordinationEscalation.result(input.requestID, input)
+              return CoordinationEscalation.deferred(input.requestID, input, { itemID: review.itemID, coordinationEscalation: review.payload.coordinationEscalation })
+            }
+            if (
+              item.request.rootSessionID !== rootSessionID ||
+              item.request.sessionID !== input.sessionID ||
+              requestFingerprint(item.request) !== input.fingerprint
+            )
+              return CoordinationEscalation.result(input.requestID, input)
+            const appended = CoordinationEscalation.append(item.request.coordinationEscalation, input.source)
+            if (appended.type !== "appended") return CoordinationEscalation.result(input.requestID, input, appended)
+            item.request = new Guardrail.Request({ ...item.request, coordinationEscalation: appended.value })
+            yield* events.publish(Coordination.Event.RequestEscalated, {
+              sessionID: item.request.sessionID,
+              rootSessionID,
+              kind: "review",
+              requestID: item.request.id,
+              coordinationEscalation: appended.value,
+            })
+            return CoordinationEscalation.result(input.requestID, input, appended)
+          }),
+        ),
+      )
+    })
+
     const forSession = Effect.fn("SessionGuardrail.forSession")(function* (sessionID: Session.ID) {
       const rootSessionID = yield* root(sessionID)
       return yield* withRootLock(
@@ -1012,6 +1579,10 @@ export const layer = Layer.effect(
           ),
         ),
       )
+    })
+
+    const list = Effect.fn("SessionGuardrail.list")(function* () {
+      return Array.from(pending.values()).filter((item) => !item.decisionModel).map((item) => item.request)
     })
 
     const deferPending = Effect.fn("SessionGuardrail.deferPending")(function* (sessionID: Session.ID) {
@@ -1034,7 +1605,7 @@ export const layer = Layer.effect(
             requestID: request.id,
             itemID: opened.itemID,
           })
-          yield* Deferred.fail(item.deferred, new DeferredError({ requestID: request.id, itemID: opened.itemID, ruleIDs: [...request.ruleIDs] }))
+          yield* Deferred.fail(item.deferred, deferredError(request, "open", opened.itemID))
           yield* item.review.releaseUnlocked
         }), { discard: true }))
     })
@@ -1152,7 +1723,7 @@ export const layer = Layer.effect(
       withSnapshot(sessionID, Effect.succeed),
     )
 
-    return Service.of({ reviewPolicy, evaluate, assert, reply: (input) => reply(input), deferPending, forSession, status, snapshot, withSnapshot })
+    return Service.of({ reviewPolicy, evaluate, assert, reply: (input) => reply(input), replyDelegated, delegatedEligible, requestSnapshot, reconsider, escalate, requestSnapshots, deferPending, forSession, list, status, snapshot, withSnapshot })
   }),
 )
 

@@ -51,8 +51,8 @@ const route: FetchHandler = (url) => {
   if (/^\/api\/session\/[^/]+\/(permission|form)$/.test(url.pathname)) return json({ data: [] })
   if (url.pathname === `/api/session/${sessionID}/autonomy`)
     return json({
-      data: { mode: "normal", yolo: false, goal: { text: "Fix provider cache accounting", status: "active", iteration: 3, noProgress: 3, maxNoProgress: 5 },
-        effective: { yolo: false, permissionsAuto: false, permissionModelReviews: false, asleep: false, ordinaryReviewsAuto: false, guardrailsEnabled: true, modelReviews: false, hardModelReviews: false },
+      data: { mode: "normal", permissions: "manual", guardrails: "manual", answers: "manual", goal: { text: "Fix provider cache accounting", status: "active", iteration: 3, noProgress: 3, maxNoProgress: 5 },
+        effective: { permissions: "manual", guardrails: "manual", answers: "manual", inherited: {}, asleep: false, guardrailsEnabled: true },
       },
     })
   if (url.pathname === `/api/session/${sessionID}/todo`)
@@ -187,12 +187,9 @@ test("captures the expanded goal session with populated rail fixtures", async ()
           break
         await Bun.sleep(20)
       }
-      // Default expansion is SESSION, CONTEXT, TODO only: active goal does not auto-expand GOAL or
-      // AUTONOMY. Expand the panels this capture is about through their real headers, so the
-      // captured expanded state is produced by the shipped interaction rather than assumed.
       if (viewport.width !== NARROW_VIEWPORT.width) {
         const railStart = viewport.width - railWidth(viewport.width)
-        for (const title of ["GOAL", "AUTONOMY", "SUBAGENTS"]) {
+        for (const title of ["GOAL", "SUBAGENTS"]) {
           const collapsed = screen
             .lines()
             .findIndex((line) => line.slice(railStart).includes(`+  ${title}`))
@@ -221,16 +218,16 @@ test("captures the expanded goal session with populated rail fixtures", async ()
         // The session composer renders no hint row by explicit user instruction.
         expect(lines.some((line) => line.includes("Enter send"))).toBe(false)
         expect(screen.colorOf("─")).toEqual([103, 215, 164, 255])
-        // Verify rail section order: SESSION, GOAL, AUTONOMY, CONTEXT, SUBAGENTS
         const rail = lines.join("\n")
-        const sectionHeaders = ["SESSION", "GOAL", "AUTONOMY", "CONTEXT", "SUBAGENTS"]
+        const sectionHeaders = ["SESSION", "GOAL", "CONTEXT", "SUBAGENTS"]
         const indexes = sectionHeaders.map((header) => rail.indexOf(header))
         expect(indexes.every((index) => index >= 0)).toBe(true)
         expect(indexes).toEqual([...indexes].toSorted((left, right) => left - right))
         expect(rail).not.toContain("3 / 5")
         // Explicitly expanded sections retain their active-state summaries.
         expect(rail).toMatch(/−\s+GOAL\s+active/)
-        expect(rail).toMatch(/−\s+AUTONOMY[ \t]*(\n|$)/)
+        expect(rail).not.toContain("AUTONOMY")
+        for (const label of ["Permissions Manual", "Guardrails Manual", "Answers Manual"]) expect(rail).toContain(label)
       }
       if (viewport.width === DESIGN_VIEWPORT.width) {
         expect(lines.join("\n")).toContain("YCODING")

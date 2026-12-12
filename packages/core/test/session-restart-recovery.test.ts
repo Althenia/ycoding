@@ -74,6 +74,7 @@ const graph = (database?: ReturnType<typeof Database.layer>) =>
             wake: (sessionID) => Effect.sync(() => void woken.push(sessionID)),
             interrupt: () => Effect.void,
             awaitIdle: () => Effect.void,
+            shutdown: Effect.void,
             withTransition: (_sessionID, effect) => effect,
           }),
         ),
@@ -125,7 +126,7 @@ const addChild = (rootID: Session.ID, state: "starting" | "running" | "waiting" 
   Effect.gen(function* () {
     const session = yield* Session.Service
     const db = (yield* Database.Service).db
-    const child = yield* session.create({ parentID: rootID })
+    const child = yield* session.create({ parentID: rootID, model })
     yield* db
       .insert(SessionTaskTable)
       .values({
@@ -362,7 +363,7 @@ it.effect("every executed tool left unsettled, including reads and provider tool
     expect(woken).toContain(ids.root.id)
 
     const session = yield* Session.Service
-    yield* session.autonomy.set({ sessionID: ids.root.id, yolo: true })
+    yield* session.autonomy.set({ sessionID: ids.root.id, permissions: "yolo", guardrails: "yolo", answers: "yolo" })
     yield* session.autonomy.set({ sessionID: ids.root.id, sleep: true })
     const answer = yield* orchestration
       .answer({ parentID: ids.root.id, childID: ids.child.id, questionID: QuestionID.make(waiting!.question_id!), text: "Continue" })
@@ -374,7 +375,7 @@ it.effect("every executed tool left unsettled, including reads and provider tool
         childID: ids.child.id,
         questionID: QuestionID.make(waiting!.question_id!),
         text: "Continue",
-        origin: "human-review",
+        origin: "review",
         reviewDecision: { itemID: ids.item.itemID, decision: { kind: "recovery", choice: "continue" } },
       })
       .pipe(Effect.flip)

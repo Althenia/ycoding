@@ -26,19 +26,9 @@
 
 /** Envelope revision. Bump only with a coordinated relay/agent/client release. */
 import { parseProviderAuthInput, providerAuthOperations } from "./provider-auth.ts"
-export { remoteMcpOperations, mcpScope, mcpHeaderNames, mcpResource, parseMcpRequest, parseMcpState, parseMcpStateAck, type McpHeaders, type McpPrincipal, type McpRequest, type McpState, type McpStateAck, type McpResponse } from "./mcp.ts"
-export { parseProviderAuthInput, providerAuthOperations, isProviderAuthorizationURL, type ProviderAuthOperation, type ProviderAuthInput, type ProviderAuthTarget, type ProviderAuthInfo, type ProviderAuthAttempt, type ProviderAuthStatus, type ProviderAuthPrompt } from "./provider-auth.ts"
+export { parseProviderAuthInput, providerAuthOperations, isProviderAuthorizationURL, type ProviderAuthOperation, type ProviderAuthInput, type ProviderAuthTarget, type ProviderAuthInfo, type ProviderAuthAttempt, type ProviderAuthStatus, type ProviderAuthRefresh, type ProviderAuthPrompt } from "./provider-auth.ts"
 
 export const RemoteProtocolVersion = 4
-
-export const localAppOperations = [
-  "local.app.register",
-  "local.app.list",
-  "local.app.revoke",
-  "local.app.open",
-  "local.app.status",
-  "local.app.http",
-] as const
 
 /** Versioned WebSocket routes derived from the envelope revision. */
 export const RemoteWebSocketPath = {
@@ -48,14 +38,12 @@ export const RemoteWebSocketPath = {
 
 /** Operations the relay proxies. Every other operation is rejected. */
 export const remoteOperations = [
-  ...localAppOperations,
-  "artifact.demo.preview",
-  "artifact.demo.export",
   ...providerAuthOperations,
   "workspace.list",
   "session.list",
   "session.active",
   "session.get",
+  "session.delete",
   "session.messages",
   "session.capturedChanges.list",
   "session.compaction.list",
@@ -108,6 +96,11 @@ export const remoteOperations = [
   "session.switchModel",
   "session.switchAgent",
   "session.command",
+  "dots.get",
+  "dots.set",
+  "dots.attach",
+  "dots.detach",
+  "dots.remove",
   "session.skill",
   "usage.providers",
   "usage.summary",
@@ -116,10 +109,17 @@ export const remoteOperations = [
   "session.promptCosts",
   "session.taskCosts",
   "usage.forecast",
+  "usage.dashboard",
   "incident.report",
   "incident.recent",
   "incident.guidance",
   "incident.guidance.clear",
+  "coordination.settings",
+  "coordination.list",
+  "coordination.create",
+  "coordination.get",
+  "coordination.update",
+  "coordination.delete",
   "machine.keepAwake.get",
   "machine.keepAwake.set",
   "machine.telemetry.consent.get",
@@ -130,8 +130,8 @@ export const remoteOperations = [
 
 /** Operations that address one session and therefore require `sessionID`. */
 export const remoteSessionOperations = [
-  ...localAppOperations,
   "session.get",
+  "session.delete",
   "session.messages",
   "session.capturedChanges.list",
   "session.compaction.list",
@@ -188,30 +188,123 @@ export const remoteSessionOperations = [
 
 export type RemoteOperation = (typeof remoteOperations)[number]
 
+export type RemoteDotsComputerTarget = { readonly dotID: string; readonly threadID: string; readonly environmentID: string; readonly revision: string }
+
+export type RemoteDotsStatus = {
+  readonly access: { readonly enabled: boolean; readonly revision: number }
+  readonly configuration: { readonly ready: boolean; readonly profile?: string; readonly message?: string }
+  readonly connection: { readonly state: "unavailable" | "off" | "connecting" | "connected" | "error"; readonly hostname?: string; readonly name?: string; readonly message?: string }
+  readonly computer?: {
+    readonly state: "attached" | "detached" | "unavailable" | "removed"
+    readonly message?: string
+    readonly name?: string
+    readonly target?: RemoteDotsComputerTarget
+    readonly readiness?: "connected" | "offline" | "unknown"
+    readonly usableForTasks?: boolean
+    readonly dotEnvironment?: RemoteDotsEnvironment
+  }
+}
+
+export type RemoteDotsEnvironment = { readonly status: string; readonly capabilities: readonly { readonly type: string; readonly status: string }[] }
+
+export function readDotsStatus(value: unknown): RemoteDotsStatus | undefined {
+  if (!isRecord(value) || !isRecord(value.access) || !isRecord(value.configuration) || !isRecord(value.connection)) return undefined
+  const access = value.access
+  const configuration = value.configuration
+  const connection = value.connection
+  if (typeof access.enabled !== "boolean" || typeof access.revision !== "number" || !Number.isSafeInteger(access.revision) || access.revision < 0 ||
+    typeof configuration.ready !== "boolean" || !dotsDisplayValue(configuration.profile, 256) || !dotsDisplayValue(configuration.message, 500) ||
+    !dotsDisplayValue(connection.hostname, 256) || !dotsDisplayValue(connection.name, 256) || !dotsDisplayValue(connection.message, 500)) return undefined
+  const state = connection.state
+  if (state !== "unavailable" && state !== "off" && state !== "connecting" && state !== "connected" && state !== "error") return undefined
+  const computer = readDotsComputer(value.computer)
+  if (computer === null) return undefined
+  return {
+    access: { enabled: access.enabled, revision: access.revision },
+    configuration: { ready: configuration.ready, ...(configuration.profile === undefined ? {} : { profile: configuration.profile }), ...(configuration.message === undefined ? {} : { message: configuration.message }) },
+    connection: { state, ...(connection.hostname === undefined ? {} : { hostname: connection.hostname }), ...(connection.name === undefined ? {} : { name: connection.name }), ...(connection.message === undefined ? {} : { message: connection.message }) },
+    ...(computer === undefined ? {} : { computer }),
+  }
+}
+
+function readDotsComputer(value: unknown): RemoteDotsStatus["computer"] | null {
+  if (value === undefined) return undefined
+  if (!isRecord(value) || !dotsDisplayValue(value.message, 500) || !dotsDisplayValue(value.name, 256)) return null
+  const target = value.target === undefined ? undefined : readDotsComputerTarget(value.target)
+  if (target === null) return null
+  const state = value.state
+  if (state !== "attached" && state !== "detached" && state !== "unavailable" && state !== "removed") return null
+  const readiness = value.readiness
+  if (readiness !== undefined && readiness !== "connected" && readiness !== "offline" && readiness !== "unknown") return null
+  if (value.usableForTasks !== undefined && typeof value.usableForTasks !== "boolean") return null
+  const dotEnvironment = value.dotEnvironment === undefined ? undefined : readDotsEnvironment(value.dotEnvironment)
+  if (dotEnvironment === null) return null
+  return {
+    state,
+    ...(value.message === undefined ? {} : { message: value.message }),
+    ...(value.name === undefined ? {} : { name: value.name }),
+    ...(target === undefined ? {} : { target }),
+    ...(readiness === undefined ? {} : { readiness }),
+    ...(value.usableForTasks === undefined ? {} : { usableForTasks: value.usableForTasks }),
+    ...(dotEnvironment === undefined ? {} : { dotEnvironment }),
+  }
+}
+
+function readDotsEnvironment(value: unknown): RemoteDotsEnvironment | null {
+  if (!isRecord(value) || !dotsStatusIdentifier(value.status) || !Array.isArray(value.capabilities) || value.capabilities.length > 16) return null
+  const capabilities: { type: string; status: string }[] = []
+  for (const item of value.capabilities) {
+    if (!isRecord(item) || !dotsStatusIdentifier(item.type) || !dotsStatusIdentifier(item.status)) return null
+    capabilities.push({ type: item.type, status: item.status })
+  }
+  return { status: value.status, capabilities }
+}
+
+function dotsStatusIdentifier(value: unknown): value is string {
+  return typeof value === "string" && /^[a-z][a-z0-9_-]{0,63}$/.test(value)
+}
+
+export function readDotsComputerTarget(value: unknown): RemoteDotsComputerTarget | null {
+  if (!isRecord(value) || Object.keys(value).some((key) => !["dotID", "threadID", "environmentID", "revision"].includes(key)) ||
+    !dotsTargetID(value.dotID) || !dotsTargetID(value.threadID) || !dotsTargetID(value.environmentID) ||
+    typeof value.revision !== "string" || !/^[a-f0-9]{64}$/.test(value.revision)) return null
+  return { dotID: value.dotID, threadID: value.threadID, environmentID: value.environmentID, revision: value.revision }
+}
+
+function dotsTargetID(value: unknown): value is string {
+  return typeof value === "string" && value.length > 0 && value.length <= 256
+}
+
+function dotsDisplayValue(value: unknown, limit: number): value is string | undefined {
+  return value === undefined || typeof value === "string" && value.length > 0 && value.length <= limit && !/[\u0000-\u001f\u007f-\u009f]/.test(value)
+}
+
+export function remoteDotsPeerLabel(metadata: unknown): string | undefined {
+  if (!isRecord(metadata) || !isRecord(metadata.dots)) return
+  const peer = metadata.dots
+  if (peer.origin !== "dots-peer" || ![peer.profile, peer.dotID, peer.threadID, peer.itemID].every((value) => typeof value === "string" && value.length > 0)) return
+  if (peer.turnID !== undefined && (typeof peer.turnID !== "string" || peer.turnID.length === 0)) return
+  return `Dot ${peer.dotID} · external peer · ${peer.threadID}`.replace(/[\u0000-\u001f\u007f]/g, "�")
+}
+
 /**
  * Ordering class of every relay-proxied operation. Reads never wait for another request's
  * admission. Mutations keep arrival order per Session, or per connection when sessionless.
  * Typed against RemoteOperation so a new operation fails typecheck until it is classified.
  */
 export const remoteOperationAccess: Record<RemoteOperation, "read" | "mutation"> = {
-  "local.app.register": "mutation",
-  "local.app.list": "read",
-  "local.app.revoke": "mutation",
-  "local.app.open": "mutation",
-  "local.app.status": "read",
-  "local.app.http": "mutation",
-  "artifact.demo.preview": "read",
-  "artifact.demo.export": "read",
   "provider.auth.list": "read",
   "provider.auth.key": "mutation",
   "provider.auth.begin": "mutation",
   "provider.auth.status": "mutation",
   "provider.auth.complete": "mutation",
   "provider.auth.cancel": "mutation",
+  "provider.auth.refresh": "mutation",
   "workspace.list": "read",
   "session.list": "read",
   "session.active": "read",
   "session.get": "read",
+  "session.delete": "mutation",
   "session.messages": "read",
   "session.capturedChanges.list": "read",
   "session.compaction.list": "read",
@@ -264,6 +357,11 @@ export const remoteOperationAccess: Record<RemoteOperation, "read" | "mutation">
   "session.switchModel": "mutation",
   "session.switchAgent": "mutation",
   "session.command": "mutation",
+  "dots.get": "read",
+  "dots.set": "mutation",
+  "dots.attach": "mutation",
+  "dots.detach": "mutation",
+  "dots.remove": "mutation",
   "session.skill": "mutation",
   "usage.providers": "read",
   "usage.summary": "read",
@@ -272,10 +370,17 @@ export const remoteOperationAccess: Record<RemoteOperation, "read" | "mutation">
   "session.promptCosts": "read",
   "session.taskCosts": "read",
   "usage.forecast": "read",
+  "usage.dashboard": "read",
   "incident.report": "read",
   "incident.recent": "read",
   "incident.guidance": "read",
   "incident.guidance.clear": "mutation",
+  "coordination.settings": "read",
+  "coordination.list": "read",
+  "coordination.create": "mutation",
+  "coordination.get": "read",
+  "coordination.update": "mutation",
+  "coordination.delete": "mutation",
   "machine.keepAwake.get": "read",
   "machine.keepAwake.set": "mutation",
   "machine.telemetry.consent.get": "read",
@@ -342,6 +447,18 @@ export type RemoteWorkspaceInfo = {
 export const RemoteLimits = {
   goalSetTimeoutMs: 5 * 60_000,
   compactionTimeoutMs: 5 * 60_000,
+  /**
+   * Browser outcome budget for one `dots.get` or `dots.set`. The native status read it
+   * covers finishes inside `dotsComputerObserveMs`, leaving the remainder of this budget for
+   * local configuration, credential and enrollment reads plus relay and serialization time.
+   */
+  dotsStatusMs: 30_000,
+  /** Overall deadline for one native Dot-computer observation, including every upstream request in it. */
+  dotsComputerObserveMs: 20_000,
+  /** Deadline for one upstream Dot attachment request. */
+  dotsConnectMs: 15_000,
+  /** Browser outcome budget for `dots.attach`, `dots.detach` and `dots.remove`, which observe, send one request and observe again. */
+  dotsAttachMs: 90_000,
   maxClientMessageChars: 32_768,
   maxAttachmentChunkChars: 28_000,
   maxAttachmentChunks: 1_024,
@@ -356,6 +473,7 @@ export const RemoteLimits = {
   maxCompletionBatch: 200,
   maxStatusSessions: 500,
   maxAlertTitleChars: 120,
+  maxSessionTitleChars: 120,
   maxFamilyMembers: 16,
   maxCompactionHistory: 100,
   maxSubscriptionsPerClient: 64,
@@ -488,12 +606,12 @@ export type RemoteStoppedRecovery = { readonly itemID: string }
 export function isRemoteReviewItemID(value: unknown): value is string {
   return typeof value === "string" && value.length <= 128 && /^rvw_[A-Za-z0-9_-]+$/.test(value)
 }
-export type RemoteAttentionDetail = { readonly sessionID: string; readonly title?: string; readonly need?: RemoteAttentionNeed }
+export type RemoteAttentionDetail = { readonly sessionID: string; readonly title?: string; readonly need?: RemoteAttentionNeed; readonly coordinatorSessionIDs?: readonly string[] }
 export type RemoteStatus = { readonly type: "status"; readonly running: readonly string[]; readonly attention: readonly string[]; readonly outstanding?: readonly string[]; readonly failed?: readonly string[]; readonly lost?: readonly string[];
   readonly details?: readonly RemoteAttentionDetail[] }
-export type RemoteWorkCompletion = { readonly id: string; readonly seq: number; readonly created: number; readonly sessionID: string; readonly title?: string }
-export type RemoteAlertDetail = { readonly title?: string; readonly need?: RemoteAttentionNeed | "failed" | "blocked" | "lost"; readonly repeat?: true }
-export type RemoteBlocked = { readonly type: "blocked"; readonly sessionID: string; readonly title?: string }
+export type RemoteWorkCompletion = { readonly id: string; readonly seq: number; readonly created: number; readonly sessionID: string; readonly title?: string; readonly coordinatorSessionIDs?: readonly string[] }
+export type RemoteAlertDetail = { readonly title?: string; readonly need?: RemoteAttentionNeed | "failed" | "blocked" | "lost"; readonly repeat?: true; readonly coordinatorSessionIDs?: readonly string[] }
+export type RemoteBlocked = { readonly type: "blocked"; readonly sessionID: string; readonly title?: string; readonly coordinatorSessionIDs?: readonly string[] }
 export type RemoteCompletions = { readonly type: "completions"; readonly data: readonly RemoteWorkCompletion[]; readonly more: boolean }
 export type RemoteSubscriptions = {
   readonly type: "subscriptions"
@@ -606,13 +724,15 @@ export function serializeStatus(status: RemoteStatus): string {
 }
 
 export function serializeBlocked(frame: RemoteBlocked): string {
-  return JSON.stringify({ type: frame.type, sessionID: frame.sessionID, ...(frame.title === undefined ? {} : { title: frame.title }) })
+  return JSON.stringify({ type: frame.type, sessionID: frame.sessionID, ...(frame.title === undefined ? {} : { title: frame.title }),
+    ...(frame.coordinatorSessionIDs === undefined ? {} : { coordinatorSessionIDs: [...frame.coordinatorSessionIDs] }) })
 }
 
 export function serializeCompletions(frame: RemoteCompletions): string {
   return JSON.stringify({
     type: frame.type,
-    data: frame.data.map((item) => ({ id: item.id, seq: item.seq, created: item.created, sessionID: item.sessionID, ...(item.title === undefined ? {} : { title: item.title }) })),
+    data: frame.data.map((item) => ({ id: item.id, seq: item.seq, created: item.created, sessionID: item.sessionID, ...(item.title === undefined ? {} : { title: item.title }),
+      ...(item.coordinatorSessionIDs === undefined ? {} : { coordinatorSessionIDs: [...item.coordinatorSessionIDs] }) })),
     more: frame.more,
   })
 }
@@ -760,30 +880,41 @@ function parseAgentFrame(frame: unknown): ParseResult<RemoteAgentMessage> {
   return invalid()
 }
 
+function parseCoordinatorSessionIDs(value: unknown): readonly string[] | undefined | null {
+  if (value === undefined) return undefined
+  if (!Array.isArray(value) || value.length > 64 || !value.every(isSessionID) || new Set(value).size !== value.length) return null
+  return value
+}
+
 function parseCompletions(frame: Record<string, unknown>): ParseResult<RemoteCompletions> {
   const keys = withOnlyKeys(frame, ["type", "data", "more"], frame.type)
   if (!keys.ok) return keys
   if (!Array.isArray(frame.data) || frame.data.length > RemoteLimits.maxCompletionBatch || typeof frame.more !== "boolean") return invalid()
   const data: RemoteWorkCompletion[] = []
   for (const item of frame.data) {
-    if (!isRecord(item) || Object.keys(item).some((key) => !["id", "seq", "created", "sessionID", "title"].includes(key)) ||
+    if (!isRecord(item) || Object.keys(item).some((key) => !["id", "seq", "created", "sessionID", "title", "coordinatorSessionIDs"].includes(key)) ||
       typeof item.id !== "string" || !/^evt_[A-Za-z0-9_-]+$/.test(item.id) || item.id.length > 128 ||
       typeof item.seq !== "number" || !Number.isSafeInteger(item.seq) || item.seq < 1 ||
       typeof item.created !== "number" || !Number.isSafeInteger(item.created) || item.created < 0 ||
       !isSessionID(item.sessionID) || item.sessionID.length > RemoteLimits.maxSessionIDChars ||
       (item.title !== undefined && !isAlertTitle(item.title))) return invalid()
-    data.push({ id: item.id, seq: item.seq, created: item.created, sessionID: item.sessionID, ...(isAlertTitle(item.title) ? { title: item.title } : {}) })
+    const coordinatorSessionIDs = parseCoordinatorSessionIDs(item.coordinatorSessionIDs)
+    if (coordinatorSessionIDs === null) return invalid()
+    data.push({ id: item.id, seq: item.seq, created: item.created, sessionID: item.sessionID, ...(isAlertTitle(item.title) ? { title: item.title } : {}),
+      ...(coordinatorSessionIDs === undefined ? {} : { coordinatorSessionIDs }) })
   }
   if (new Set(data.map((item) => item.sessionID)).size !== data.length) return invalid()
   return { ok: true, value: { type: "completions", data, more: frame.more } }
 }
 
 function parseBlocked(frame: Record<string, unknown>): ParseResult<RemoteBlocked> {
-  const keys = withOnlyKeys(frame, ["type", "sessionID", "title"], frame.type)
+  const keys = withOnlyKeys(frame, ["type", "sessionID", "title", "coordinatorSessionIDs"], frame.type)
   if (!keys.ok) return keys
   const sessionID = frame.sessionID
-  if (!isSessionID(sessionID) || sessionID.length > RemoteLimits.maxSessionIDChars || (frame.title !== undefined && !isAlertTitle(frame.title))) return invalid()
-  return { ok: true, value: { type: "blocked", sessionID, ...(isAlertTitle(frame.title) ? { title: frame.title } : {}) } }
+  const coordinatorSessionIDs = parseCoordinatorSessionIDs(frame.coordinatorSessionIDs)
+  if (!isSessionID(sessionID) || sessionID.length > RemoteLimits.maxSessionIDChars || (frame.title !== undefined && !isAlertTitle(frame.title)) || coordinatorSessionIDs === null) return invalid()
+  return { ok: true, value: { type: "blocked", sessionID, ...(isAlertTitle(frame.title) ? { title: frame.title } : {}),
+    ...(coordinatorSessionIDs === undefined ? {} : { coordinatorSessionIDs }) } }
 }
 
 function parseRequest(frame: Record<string, unknown>): ParseResult<RemoteRequest> {
@@ -802,8 +933,8 @@ function parseRequest(frame: Record<string, unknown>): ParseResult<RemoteRequest
   if (operation === "usage.forecast" && (!isRecord(frame.input) ||
     (frame.input.localScope === "location") !== (frame.sessionID !== undefined)))
     return failRequest("invalid_message", "Forecast scope requires a backend-resolved Session Location or an unscoped backend")
-  if ((operation === "artifact.demo.preview" || operation === "artifact.demo.export" || operation.startsWith("provider.auth.") || operation === "session.status" || operation === "workspace.catalog" || operation === "workspace.file.find" ||
-    operation === "usage.providers" || operation === "usage.summary" || operation === "usage.report" ||
+  if ((operation.startsWith("provider.auth.") || operation.startsWith("coordination.") || operation === "dots.get" || operation === "dots.set" || operation === "dots.attach" || operation === "dots.detach" || operation === "dots.remove" || operation === "session.status" || operation === "workspace.catalog" || operation === "workspace.file.find" ||
+    operation === "usage.providers" || operation === "usage.summary" || operation === "usage.report" || operation === "usage.dashboard" ||
     operation === "incident.report" || operation === "incident.recent" ||
     operation === "machine.keepAwake.get" || operation === "machine.keepAwake.set" ||
     operation === "machine.telemetry.consent.get" || operation === "machine.telemetry.consent.set" ||
@@ -828,8 +959,31 @@ function parseRequest(frame: Record<string, unknown>): ParseResult<RemoteRequest
   }
 }
 
+function validUsageReportInput(input: unknown): boolean {
+  if (!isRecord(input) || typeof input.group !== "string" || !["model", "hour", "day", "month", "session", "project", "agent", "provider", "provider-profile-model", "provider-model", "model-id", "profile", "prompt", "task"].includes(input.group) ||
+    Object.keys(input).some((key) => !["group", "timeZone", "from", "to", "offset", "limit", "sort", "order", "providerID", "profile", "modelID", "selectedEffort"].includes(key))) return false
+  const integer = (value: unknown, minimum: number, maximum: number) => value === undefined ||
+    (typeof value === "number" && Number.isSafeInteger(value) && value >= minimum && value <= maximum)
+  return integer(input.from, 0, Number.MAX_SAFE_INTEGER) && integer(input.to, 0, Number.MAX_SAFE_INTEGER) &&
+    [input.providerID, input.profile, input.modelID, input.selectedEffort].every((value) => value === undefined || validName(value)) &&
+    (input.timeZone === undefined || typeof input.timeZone === "string" && input.timeZone.length > 0 && input.timeZone.length <= 128) &&
+    integer(input.offset, 0, Number.MAX_SAFE_INTEGER) && integer(input.limit, 1, 200) &&
+    (input.from === undefined || input.to === undefined || (typeof input.from === "number" && typeof input.to === "number" && input.from < input.to)) &&
+    (input.sort === undefined || (typeof input.sort === "string" && ["key", "tokens", "cost", "steps", "input", "output", "reasoning", "cacheRead", "cacheWrite"].includes(input.sort))) &&
+    (input.order === undefined || input.order === "asc" || input.order === "desc")
+}
+
 function validOperationInput(operation: RemoteOperation, input: unknown): boolean {
-  if (operation === "artifact.demo.preview" || operation === "artifact.demo.export") return input === undefined
+  if (operation === "dots.get") return input === undefined
+  if (operation === "dots.set") return isRecord(input) && Object.keys(input).length === 2 &&
+    typeof input.enabled === "boolean" && typeof input.expectedRevision === "number" &&
+    Number.isSafeInteger(input.expectedRevision) && input.expectedRevision >= 0
+  if (operation === "dots.attach") return isRecord(input) && Object.keys(input).every((key) => key === "replaceOthers" || key === "expectedTarget") && typeof input.replaceOthers === "boolean" &&
+    (input.expectedTarget === undefined || readDotsComputerTarget(input.expectedTarget) !== null)
+  if (operation === "dots.detach" || operation === "dots.remove") return input === undefined || isRecord(input) && Object.keys(input).every((key) => key === "expectedTarget") &&
+    (input.expectedTarget === undefined || readDotsComputerTarget(input.expectedTarget) !== null)
+  if (operation === "session.delete") return input === undefined || isRecord(input) && Object.keys(input).length === 0
+  if (operation.startsWith("coordination.")) return validCoordinationInput(operation, input)
   if (operation === "session.list") return input === undefined || isRecord(input) &&
     (input.status === undefined || input.status === "waiting" || input.status === "running" || input.status === "idle") &&
     (input.around === undefined && input.before === undefined || isSessionID(input.around) && input.order === "active" && input.cursor === undefined &&
@@ -894,19 +1048,11 @@ function validOperationInput(operation: RemoteOperation, input: unknown): boolea
       ids.every((id) => typeof id === "string" && id.length <= 128 &&
         (operation === "session.promptCosts" ? /^msg_[A-Za-z0-9_-]+$/.test(id) : isSessionID(id)))
   }
-  if (operation === "usage.report" || operation === "session.usageReport") {
-    if (!isRecord(input) || typeof input.group !== "string" || !["model", "hour", "day", "month", "session", "project", "agent", "provider", "provider-profile-model", "provider-model", "model-id", "profile", "prompt", "task"].includes(input.group) ||
-      Object.keys(input).some((key) => !["group", "timeZone", "from", "to", "offset", "limit", "sort", "order", "providerID", "profile", "modelID", "selectedEffort"].includes(key))) return false
-    const integer = (value: unknown, minimum: number, maximum: number) => value === undefined ||
-      (typeof value === "number" && Number.isSafeInteger(value) && value >= minimum && value <= maximum)
-    return integer(input.from, 0, Number.MAX_SAFE_INTEGER) && integer(input.to, 0, Number.MAX_SAFE_INTEGER) &&
-      [input.providerID, input.profile, input.modelID, input.selectedEffort].every((value) => value === undefined || validName(value)) &&
-      (input.timeZone === undefined || typeof input.timeZone === "string" && input.timeZone.length > 0 && input.timeZone.length <= 128) &&
-      integer(input.offset, 0, Number.MAX_SAFE_INTEGER) && integer(input.limit, 1, 200) &&
-      (input.from === undefined || input.to === undefined || (typeof input.from === "number" && typeof input.to === "number" && input.from < input.to)) &&
-      (input.sort === undefined || (typeof input.sort === "string" && ["key", "tokens", "cost", "steps", "input", "output", "reasoning", "cacheRead", "cacheWrite"].includes(input.sort))) &&
-      (input.order === undefined || input.order === "asc" || input.order === "desc")
-  }
+  if (operation === "usage.dashboard") return isRecord(input) &&
+    Object.keys(input).every((key) => key === "daily" || key === "monthly" || key === "breakdown" || key === "refresh") &&
+    (input.refresh === undefined || typeof input.refresh === "boolean") &&
+    [input.daily, input.monthly, input.breakdown].every((report) => report === undefined || validUsageReportInput(report))
+  if (operation === "usage.report" || operation === "session.usageReport") return validUsageReportInput(input)
   if (operation === "workspace.list") return input === undefined || (isRecord(input) && input.sessionsOnly === true && Object.keys(input).length === 1)
   if (operation === "session.subagent.list") return input === undefined || (isRecord(input) && typeof input.cursor === "string" && input.cursor.length > 0 && input.cursor.length <= 1_024 && Object.keys(input).length === 1)
   if (operation === "session.pin" || operation === "session.unpin") return input === undefined
@@ -953,11 +1099,79 @@ function validOperationInput(operation: RemoteOperation, input: unknown): boolea
     !isSessionID(input.id) ||
     !validWorkspace(input.workspace) ||
     (input.agent !== undefined && !validName(input.agent)) ||
-    (input.model !== undefined && !validModel(input.model))
+    (input.model !== undefined && !validModel(input.model)) ||
+    (input.title !== undefined && !isSessionTitle(input.title))
   )
     return false
-  return Object.keys(input).every((key) => key === "id" || key === "workspace" || key === "agent" || key === "model")
+  return Object.keys(input).every((key) => key === "id" || key === "workspace" || key === "agent" || key === "model" || key === "title")
 }
+
+function coordinationKeys(value: Record<string, unknown>, keys: readonly string[]): boolean {
+  return Object.keys(value).every((key) => keys.includes(key))
+}
+
+function coordinationInt(value: unknown, minimum: number, maximum: number): boolean {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= minimum && value <= maximum
+}
+
+function coordinationText(value: unknown, maximum: number): boolean {
+  return typeof value === "string" && value.length >= 1 && value.length <= maximum
+}
+
+function coordinationID(value: unknown, prefix: string): boolean {
+  return typeof value === "string" && value.length > prefix.length && value.length <= 96 && value.startsWith(prefix) && /^[A-Za-z0-9_-]+$/.test(value.slice(prefix.length))
+}
+
+function coordinationTexts(value: unknown, maxItems: number, maxChars: number): boolean {
+  return Array.isArray(value) && value.length <= maxItems && value.every((item) => coordinationText(item, maxChars))
+}
+
+function validCoordinationDelegated(value: unknown): boolean {
+  if (!isRecord(value) || !coordinationKeys(value, ["categories", "actions", "resources", "expiresAt"])) return false
+  return Array.isArray(value.categories) && value.categories.length <= 3 &&
+    value.categories.every((category) => category === "question" || category === "permission" || category === "review") &&
+    (value.actions === undefined || coordinationTexts(value.actions, 32, 512)) &&
+    (value.resources === undefined || coordinationTexts(value.resources, 32, 512)) &&
+    (value.expiresAt === undefined || coordinationInt(value.expiresAt, 0, Number.MAX_SAFE_INTEGER))
+}
+
+function validCoordinationSettings(value: unknown): boolean {
+  if (!isRecord(value) || !coordinationKeys(value, ["concurrency", "delegatedDecisions"])) return false
+  return (value.concurrency === null || coordinationInt(value.concurrency, 1, Number.MAX_SAFE_INTEGER)) &&
+    (value.delegatedDecisions === undefined || validCoordinationDelegated(value.delegatedDecisions))
+}
+
+function validMemberSessionIDs(value: unknown): boolean {
+  return Array.isArray(value) && value.length <= 64 && value.every(isSessionID)
+}
+
+function validCoordinationInput(operation: RemoteOperation, input: unknown): boolean {
+  if (operation === "coordination.settings" || operation === "coordination.list") return input === undefined
+  if (!isRecord(input)) return false
+  if (operation === "coordination.create")
+    return coordinationKeys(input, ["name", "masterSessionID", "memberSessionIDs"]) && coordinationText(input.name, 120) &&
+      isSessionID(input.masterSessionID) && validMemberSessionIDs(input.memberSessionIDs)
+  if (!coordinationID(input.groupID, "cgrp_")) return false
+  if (operation === "coordination.get" || operation === "coordination.delete")
+    return coordinationKeys(input, ["groupID"])
+  if (operation === "coordination.update")
+    return coordinationKeys(input, ["groupID", "revision", "name", "masterSessionID", "memberSessionIDs", "settings"]) &&
+      coordinationInt(input.revision, 0, Number.MAX_SAFE_INTEGER) &&
+      (input.name === undefined || coordinationText(input.name, 120)) &&
+      (input.masterSessionID === undefined || isSessionID(input.masterSessionID)) &&
+      (input.memberSessionIDs === undefined || validMemberSessionIDs(input.memberSessionIDs)) &&
+      (input.settings === undefined || validCoordinationSettings(input.settings))
+  return false
+}
+
+export type RemoteCoordinationDelegatedDecisions = { readonly categories: readonly ("question" | "permission" | "review")[]; readonly actions?: readonly string[]; readonly resources?: readonly string[]; readonly expiresAt?: number }
+export type RemoteCoordinationSettings = { readonly enabled: boolean; readonly categories: readonly ("question" | "permission" | "review")[]; readonly actions?: readonly string[]; readonly resources?: readonly string[]; readonly expiresAt?: number }
+export type RemoteCoordinationGroupSettings = { readonly concurrency: number | null; readonly delegatedDecisions?: RemoteCoordinationDelegatedDecisions }
+export type RemoteCoordinationMemberState = "idle" | "running" | "waiting" | "failed"
+export type RemoteCoordinationPendingRequest = { readonly kind: "question" | "permission" | "review"; readonly requestID: string; readonly fingerprint: string; readonly summary: string }
+export type RemoteCoordinationParticipant = { readonly sessionID: string; readonly title: string; readonly location: { readonly directory: string; readonly workspaceID?: string }; readonly state: RemoteCoordinationMemberState; readonly lastActivity: number; readonly pending: readonly RemoteCoordinationPendingRequest[]; readonly drivenBy?: { readonly sessionID: string; readonly title: string } }
+export type RemoteCoordinationGroupSummary = { readonly id: string; readonly name: string; readonly revision: number; readonly active: boolean; readonly pausedReason?: "interrupted" | "restart"; readonly masterSessionID: string; readonly memberCount: number; readonly settings: RemoteCoordinationGroupSettings; readonly time: { readonly created: number; readonly updated: number } }
+export type RemoteCoordinationGroup = Omit<RemoteCoordinationGroupSummary, "masterSessionID" | "memberCount"> & { readonly master: RemoteCoordinationParticipant; readonly members: readonly RemoteCoordinationParticipant[] }
 
 export function isRemoteLatencySample(value: unknown): value is RemoteLatencySample {
   if (!isRecord(value) || typeof value.at !== "string" || value.at.length !== 24 ||
@@ -1098,28 +1312,32 @@ function parseAttentionDetails(value: unknown, attention: readonly string[]): re
   if (!Array.isArray(value) || value.length > attention.length) return null
   const details: RemoteAttentionDetail[] = []
   for (const item of value) {
-    if (!isRecord(item) || !withOnlyKeys(item, ["sessionID", "title", "need"], item).ok) return null
+    if (!isRecord(item) || !withOnlyKeys(item, ["sessionID", "title", "need", "coordinatorSessionIDs"], item).ok) return null
     const sessionID = item.sessionID
     const title = isAlertTitle(item.title) ? item.title : undefined
     const need = isAttentionNeed(item.need) ? item.need : undefined
+    const coordinatorSessionIDs = parseCoordinatorSessionIDs(item.coordinatorSessionIDs)
     if (!isSessionID(sessionID) || !attention.includes(sessionID) || details.some((detail) => detail.sessionID === sessionID) ||
-      (item.title !== undefined && title === undefined) || (item.need !== undefined && need === undefined)) return null
-    details.push({ sessionID, ...(title === undefined ? {} : { title }), ...(need === undefined ? {} : { need }) })
+      (item.title !== undefined && title === undefined) || (item.need !== undefined && need === undefined) || coordinatorSessionIDs === null) return null
+    details.push({ sessionID, ...(title === undefined ? {} : { title }), ...(need === undefined ? {} : { need }),
+      ...(coordinatorSessionIDs === undefined ? {} : { coordinatorSessionIDs }) })
   }
   return details
 }
 
 function parseAlertDetail(value: unknown): RemoteAlertDetail | undefined {
-  if (!isRecord(value) || !withOnlyKeys(value, ["title", "need", "repeat"], value).ok) return undefined
+  if (!isRecord(value) || !withOnlyKeys(value, ["title", "need", "repeat", "coordinatorSessionIDs"], value).ok) return undefined
   const title = isAlertTitle(value.title) ? value.title : undefined
   const need = value.need === "failed" || value.need === "blocked" || value.need === "lost" || isAttentionNeed(value.need) ? value.need : undefined
-  if ((value.title !== undefined && title === undefined) || (value.need !== undefined && need === undefined) || (value.repeat !== undefined && value.repeat !== true)) return undefined
-  return alertDetailWire({ title, need, ...(value.repeat === true ? { repeat: true } : {}) })
+  const coordinatorSessionIDs = parseCoordinatorSessionIDs(value.coordinatorSessionIDs)
+  if ((value.title !== undefined && title === undefined) || (value.need !== undefined && need === undefined) || (value.repeat !== undefined && value.repeat !== true) || coordinatorSessionIDs === null) return undefined
+  return alertDetailWire({ title, need, ...(value.repeat === true ? { repeat: true } : {}), ...(coordinatorSessionIDs === undefined ? {} : { coordinatorSessionIDs }) })
 }
 
 function alertDetailWire(detail: RemoteAlertDetail): RemoteAlertDetail {
   return { ...(detail.title === undefined ? {} : { title: detail.title }), ...(detail.need === undefined ? {} : { need: detail.need }),
-    ...(detail.repeat === true ? { repeat: true } : {}) }
+    ...(detail.repeat === true ? { repeat: true } : {}),
+    ...(detail.coordinatorSessionIDs === undefined ? {} : { coordinatorSessionIDs: [...detail.coordinatorSessionIDs] }) }
 }
 
 function isAttentionNeed(value: unknown): value is RemoteAttentionNeed {
@@ -1127,8 +1345,16 @@ function isAttentionNeed(value: unknown): value is RemoteAttentionNeed {
 }
 
 export function isAlertTitle(value: unknown): value is string {
+  return boundedTitle(value, RemoteLimits.maxAlertTitleChars)
+}
+
+export function isSessionTitle(value: unknown): value is string {
+  return boundedTitle(value, RemoteLimits.maxSessionTitleChars)
+}
+
+function boundedTitle(value: unknown, maxChars: number): value is string {
   return typeof value === "string" && value.trim() === value && value.length > 0 &&
-    Array.from(value).length <= RemoteLimits.maxAlertTitleChars && !/[\u0000-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/.test(value)
+    Array.from(value).length <= maxChars && !/[\u0000-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/.test(value)
 }
 
 export function alertTitle(value: string): string | undefined {
@@ -1375,6 +1601,7 @@ export type RemotePublicKey = {
 export type RemoteDeviceInfo = {
   readonly id: string
   readonly name: string
+  readonly alias?: string | null
   readonly createdAt: number
   readonly lastSeenAt?: number
   readonly revokedAt?: number
@@ -1391,6 +1618,18 @@ export type MeResponse = {
 
 /** `GET /api/devices` body. */
 export type DevicesResponse = { readonly devices: readonly RemoteDeviceInfo[] }
+
+export const deviceAliasLimit = 48
+export type DeviceAliasRequest = { readonly alias: string | null }
+export type DeviceAliasResponse = { readonly deviceID: string; readonly alias: string | null }
+
+export function parseDeviceAliasRequest(value: unknown): ParseResult<DeviceAliasRequest> {
+  if (!isRecord(value) || !withOnlyKeys(value, ["alias"], value).ok) return invalidBody()
+  if (value.alias === null) return { ok: true, value: { alias: null } }
+  if (typeof value.alias !== "string" || /[\x00-\x1f\x7f\u0085\u2028\u2029]/.test(value.alias)) return invalidBody()
+  const alias = value.alias.trim()
+  return alias.length > 0 && alias.length <= deviceAliasLimit ? { ok: true, value: { alias } } : invalidBody()
+}
 
 export type CreateEnrollmentResponse = {
   readonly enrollmentID: string
@@ -1436,7 +1675,10 @@ export const pushCategories = ["agent-completed", "approval-requested", "machine
 export type PushCategory = (typeof pushCategories)[number]
 export type PushCategories = { readonly [Category in PushCategory]: boolean }
 export type PushKeys = { readonly p256dh: string; readonly auth: string }
-export type PushRegistration = { readonly endpoint: string; readonly keys: PushKeys; readonly categories: PushCategories }
+export const coordinationPushCategories = ["question", "permission", "review", "failure", "completion"] as const
+export type CoordinationPushCategory = (typeof coordinationPushCategories)[number]
+export type CoordinationPushFilter = { readonly scope: "all" | "coordinators" | "selected"; readonly sessionIDs?: readonly string[]; readonly categories?: readonly CoordinationPushCategory[] }
+export type PushRegistration = { readonly endpoint: string; readonly keys: PushKeys; readonly categories: PushCategories; readonly coordinationFilter?: CoordinationPushFilter }
 export type PushRenewal = { readonly endpoint: string; readonly keys: PushKeys; readonly replaces: string }
 export type PushSubscriptionInput = PushRegistration | PushRenewal
 
@@ -1453,14 +1695,15 @@ export type RemoteUsageProvider = { readonly providerID: string; readonly label:
   readonly status: "available" | "stale" | "unsupported" | "unauthorized" | "error";
   readonly source: "provider_api" | "local_client_rpc" | "response_headers" | "response_stream" | "provider_internal_api" | "local_session";
   readonly stability: "stable" | "client_contract" | "observed" | "best_effort"; readonly updatedAt: number;
-  readonly windows: readonly { readonly id: string; readonly label: string; readonly unit: "percent" | "usd" | "requests" | "tokens" | "count";
+  readonly windows: readonly { readonly id: string; readonly label: string; readonly group?: string; readonly unit: "percent" | "usd" | "requests" | "tokens" | "count";
     readonly used?: number; readonly limit?: number; readonly remaining?: number; readonly unlimited?: boolean;
     readonly resetAt?: number; readonly periodSeconds?: number }[]; readonly message?: string }
 export type RemoteUsageProvidersValue = { readonly data: readonly RemoteUsageProvider[] }
 export type RemoteUsageMetrics = { readonly logical: number; readonly physical: number; readonly helpers: number;
   readonly continued: number; readonly fallback: number; readonly tokens: RemoteUsageTokens;
   readonly cost?: number; readonly costProvenance?: "recorded" | "current_catalog"; readonly cacheReadReported?: boolean;
-  readonly costCoverage?: RemoteUsageCostCoverage }
+  readonly costCoverage?: RemoteUsageCostCoverage;
+  readonly outcomes?: { readonly completed: number; readonly failed: number; readonly cancelled: number } }
 export type RemoteUsageCostCoverage = { readonly pricedRequests: number; readonly unpricedRequests: number }
 export type RemoteUsageSummaryValue = { readonly data: RemoteUsageMetrics & {
   readonly models?: readonly { readonly model: { readonly providerID: string; readonly id: string; readonly variant?: string };
@@ -1484,15 +1727,18 @@ export type RemoteUsageDimensions =
   | { readonly group: "profile"; readonly providerID: string; readonly profile?: string; readonly profileState: "recorded" | "provider-default" }
   | { readonly group: "prompt"; readonly anchor?: RemoteUsageAnchor; readonly attribution: "complete" | "partial" | "unattributed" }
   | { readonly group: "task"; readonly sessionID?: string; readonly attribution: "complete" | "partial" | "unattributed" }
+export type RemoteUsageSpeed = { readonly firstOutputP50Ms?: number; readonly firstOutputP95Ms?: number; readonly firstOutputP99Ms?: number;
+      readonly totalP50Ms?: number; readonly totalP95Ms?: number; readonly totalP99Ms?: number; readonly outputTokensPerSecond?: number; readonly samples: number;
+      readonly generationSamples: number; readonly generationP50TokensPerSecond?: number; readonly generationP90TokensPerSecond?: number;
+      readonly generationP95TokensPerSecond?: number; readonly meanTokensPerSecond?: number;
+      readonly providerTimedSamples: number; readonly observedSamples: number }
 export type RemoteUsageReportValue = { readonly data: { readonly group: RemoteUsageGroup;
   readonly rows: readonly (RemoteUsageMetrics & { readonly key: string; readonly label: string;
     readonly model?: { readonly providerID: string; readonly id: string; readonly variant?: string; readonly profile?: string };
     readonly dimensions?: RemoteUsageDimensions;
-    readonly speed?: { readonly firstOutputP50Ms?: number; readonly firstOutputP95Ms?: number;
-      readonly totalP50Ms?: number; readonly totalP95Ms?: number; readonly outputTokensPerSecond?: number; readonly samples: number;
-      readonly generationSamples: number; readonly generationP50TokensPerSecond?: number; readonly generationP90TokensPerSecond?: number;
-      readonly providerTimedSamples: number; readonly observedSamples: number } })[];
-  readonly total: RemoteUsageMetrics; readonly rowCount: number; readonly nextOffset?: number } }
+    readonly concurrency?: number;
+    readonly speed?: RemoteUsageSpeed })[];
+  readonly total: RemoteUsageMetrics; readonly rowCount: number; readonly nextOffset?: number; readonly speed?: RemoteUsageSpeed } }
 
 export type RemoteUsageCost = RemoteUsageCostCoverage & { readonly total?: number; readonly known?: number; readonly provenance?: "recorded" | "current_catalog" }
 export type RemoteUsageBreakdown = { readonly requests: number; readonly tokens: RemoteUsageTokens; readonly cost: RemoteUsageCost }
@@ -1520,6 +1766,21 @@ export type RemoteUsageForecast = { readonly asOf: number; readonly localScope: 
     readonly reason?: string; readonly observedFrom?: number; readonly observedTo?: number; readonly ratePerHour?: number;
     readonly exhaustionAt?: number; readonly projectedUsedAtReset?: number; readonly pace?: RemoteQuotaPace }[] }
 export type RemoteUsageForecastValue = { readonly data: RemoteUsageForecast }
+export type RemoteUsageDashboardInput = { readonly daily?: RemoteUsageReportInput; readonly monthly?: RemoteUsageReportInput; readonly breakdown?: RemoteUsageReportInput; readonly refresh?: boolean }
+export type RemoteUsageLiveModel = { readonly model: { readonly providerID: string; readonly id: string; readonly variant?: string; readonly profile?: string };
+  readonly active: number; readonly streaming: number; readonly outputTokensPerSecond?: number }
+export type RemoteUsageLive = { readonly asOf: number; readonly active: number; readonly streaming: number; readonly outputTokensPerSecond?: number;
+  readonly models: readonly RemoteUsageLiveModel[]; readonly history: readonly { readonly at: number; readonly active: number; readonly outputTokensPerSecond?: number }[] }
+export type RemoteUsageDashboardQuota =
+  | { readonly status: "preparing" }
+  | { readonly status: "ready"; readonly providers: readonly RemoteUsageProvider[]; readonly forecast: RemoteUsageForecast }
+  | { readonly status: "error"; readonly message: string }
+export type RemoteUsageDashboard =
+  | { readonly status: "preparing" }
+  | { readonly status: "error"; readonly message: string }
+  | { readonly status: "ready"; readonly asOf: number; readonly revision: string; readonly summary: RemoteUsageSummaryValue["data"]; readonly quota: RemoteUsageDashboardQuota; readonly live: RemoteUsageLive;
+    readonly daily?: RemoteUsageReportValue["data"]; readonly monthly?: RemoteUsageReportValue["data"]; readonly breakdown?: RemoteUsageReportValue["data"] }
+export type RemoteUsageDashboardValue = { readonly data: RemoteUsageDashboard }
 
 export type RemoteIncidentKind = "fallback" | "guardrail-escalated" | "guardrail-rejected"
 export type RemoteIncidentModelRef = { readonly id: string; readonly providerID: string; readonly variant?: string; readonly profile?: string }
@@ -1530,15 +1791,54 @@ export type RemoteIncidentReport = { readonly data: { readonly rows: readonly Re
 export type RemoteIncidentRecentInput = { readonly provider: string; readonly model: string; readonly agent?: string; readonly limit?: number }
 export type RemoteIncidentItem = { readonly id: string; readonly time: number; readonly kind: RemoteIncidentKind; readonly category: string;
   readonly ruleIDs: readonly string[]; readonly agent: string; readonly variant?: string; readonly profile?: string;
-  readonly target?: RemoteIncidentModelRef; readonly decidedBy?: "decision-model" | "human" }
+  readonly target?: RemoteIncidentModelRef; readonly decidedBy?: "decision-model" | "client" }
 export type RemoteIncidentRecent = { readonly data: { readonly items: readonly RemoteIncidentItem[] } }
 export type RemoteIncidentGuidanceInput = { readonly provider: string; readonly model: string }
 export type RemoteIncidentGuidance = { readonly data: { readonly text?: string; readonly clearedAt?: number; readonly enabled: boolean } }
 
+export function parseCoordinationPushFilter(value: unknown): CoordinationPushFilter | undefined {
+  if (!isRecord(value) || !withOnlyKeys(value, ["scope", "sessionIDs", "categories"], value).ok) return undefined
+  if (value.scope !== "all" && value.scope !== "coordinators" && value.scope !== "selected") return undefined
+  if (value.sessionIDs !== undefined && (!Array.isArray(value.sessionIDs) || value.sessionIDs.length > 128 ||
+    !value.sessionIDs.every(isSessionID) || new Set(value.sessionIDs).size !== value.sessionIDs.length)) return undefined
+  if (value.categories !== undefined && (!Array.isArray(value.categories) || value.categories.length > coordinationPushCategories.length ||
+    !value.categories.every((category) => (coordinationPushCategories as readonly string[]).includes(category as string)) ||
+    new Set(value.categories).size !== value.categories.length)) return undefined
+  return { scope: value.scope,
+    ...(value.sessionIDs === undefined ? {} : { sessionIDs: [...value.sessionIDs] as string[] }),
+    ...(value.categories === undefined ? {} : { categories: [...value.categories] as CoordinationPushCategory[] }) }
+}
+
+export type CoordinationPushEvent = { readonly category: string; readonly need?: string; readonly sessionID?: string; readonly coordinatorSessionIDs?: readonly string[] }
+
+export function coordinationPushCategory(event: CoordinationPushEvent): CoordinationPushCategory | undefined {
+  if (event.category === "agent-completed") return "completion"
+  if (event.category !== "approval-requested") return undefined
+  if (event.need === "question") return "question"
+  if (event.need === "permission") return "permission"
+  if (event.need === "review") return "review"
+  if (event.need === "blocked") return "review"
+  if (event.need === "failed" || event.need === "lost") return "failure"
+  return undefined
+}
+
+export function coordinationPushAllows(filter: CoordinationPushFilter | undefined, event: CoordinationPushEvent): boolean {
+  if (filter === undefined) return true
+  if (event.sessionID === undefined) return true
+  if (filter.categories !== undefined) {
+    const category = coordinationPushCategory(event)
+    if (category === undefined || !filter.categories.includes(category)) return false
+  }
+  if (filter.scope === "all") return true
+  if (event.coordinatorSessionIDs?.includes(event.sessionID) !== true) return false
+  if (filter.scope === "coordinators") return true
+  return (filter.sessionIDs ?? []).includes(event.sessionID)
+}
+
 export function parsePushSubscription(value: unknown): ParseResult<PushSubscriptionInput> {
   if (!isRecord(value) || !isRecord(value.keys)) return invalidBody()
   const renewal = "replaces" in value
-  if (!withOnlyKeys(value, ["endpoint", "keys", renewal ? "replaces" : "categories"], value).ok ||
+  if (!withOnlyKeys(value, renewal ? ["endpoint", "keys", "replaces"] : ["endpoint", "keys", "categories", "coordinationFilter"], value).ok ||
     !withOnlyKeys(value.keys, ["p256dh", "auth"], value.keys).ok) return invalidBody()
   if (!isPushEndpoint(value.endpoint) || !isPushKey(value.keys.p256dh, 65, 87, 4) || !isPushKey(value.keys.auth, 16, 22)) return invalidBody()
   const keys = { p256dh: value.keys.p256dh, auth: value.keys.auth }
@@ -1546,12 +1846,14 @@ export function parsePushSubscription(value: unknown): ParseResult<PushSubscript
   const categories = value.categories
   if (!isRecord(categories) || Object.keys(categories).length !== pushCategories.length ||
     !pushCategories.every((category) => typeof categories[category] === "boolean")) return invalidBody()
+  const coordinationFilter = value.coordinationFilter === undefined ? undefined : parseCoordinationPushFilter(value.coordinationFilter)
+  if (value.coordinationFilter !== undefined && coordinationFilter === undefined) return invalidBody()
   return { ok: true, value: { endpoint: value.endpoint, keys, categories: {
     "agent-completed": categories["agent-completed"] === true,
     "approval-requested": categories["approval-requested"] === true,
     "machine-offline": categories["machine-offline"] === true,
     "quota-pace": categories["quota-pace"] === true,
-  } } }
+  }, ...(coordinationFilter === undefined ? {} : { coordinationFilter }) } }
 }
 
 export function parsePushEndpoint(value: unknown): ParseResult<PushEndpointInput> {
@@ -1673,6 +1975,5 @@ export function parseBearerToken(value: string | null): string | undefined {
   const match = /^Bearer ([A-Za-z0-9_-]{16,256})$/.exec(value)
   return match?.[1]
 }
-export { RemoteMcpEvents } from "./mcp-events.ts"
 export { RemoteAppPreview } from "./app-preview.ts"
 export { previewOperation, previewRequestHeaders, maxPreviewLeases, maxPreviewOrigins, maxPreviewHeaderChars, maxRegistrationMs, leaseTagPattern, parsePreviewState, parsePreviewStateAck, parsePreviewAllocate, parsePreviewAllocateAck, parsePreviewLease, parsePreviewLeaseAck, parsePreviewRevoke, parsePreviewRequest, parsePreviewInput, parsePreviewResult, parsePreviewOrigins, sameOrigins, previewCookie, isPreviewOrigin, sha256Hex, type PreviewMethod, type PreviewState, type PreviewStateAck, type PreviewAllocate, type PreviewAllocateAck, type PreviewLease, type PreviewLeaseAck, type PreviewRevoke, type PreviewInput, type PreviewRequest, type PreviewResult } from "./preview.ts"

@@ -1,11 +1,12 @@
 import type { RemoteDeviceInfo } from "@ycoding-ai/remote"
 
-type RemoteScenarioName = "conversation-workspace" | "conversation-landing" | "session-list" | "session-list-waiting" | "conversation-tool-terminal-output" | "permission-guardrail-hard-review-form-requests" | "empty-backend" | "selected-machine-offline" | "signed-out" | "devices-enrollment" | "autonomy-goal-notification-settings" | "usage-quotas"
+type RemoteScenarioName = "conversation-workspace" | "conversation-landing" | "session-list" | "session-list-waiting" | "conversation-tool-terminal-output" | "permission-guardrail-hard-review-form-requests" | "empty-backend" | "selected-machine-offline" | "signed-out" | "devices-enrollment" | "autonomy-goal-notification-settings" | "usage-quotas" | "coordination-projects"
 type RemoteScenarioViewport = 1440 | 768 | 390
-type RemoteScenarioView = "chat" | "sessions" | "usage" | "settings"
+type RemoteScenarioView = "chat" | "sessions" | "projects" | "usage" | "settings"
 
-type WireSession = {
+export type WireSession = {
   readonly id: string
+  readonly parentID?: string
   readonly title: string
   readonly projectID?: string
   readonly location?: { readonly directory: string }
@@ -290,7 +291,7 @@ function scenario(name: RemoteScenarioName, viewport: RemoteScenarioViewport): R
     permissions: [] as readonly WirePermission[],
     guardrails: [] as readonly WireGuardrail[],
     forms: [] as readonly WireForm[],
-    autonomy: { mode: "normal", yolo: false },
+    autonomy: { mode: "normal", permissions: "manual", guardrails: "manual", answers: "manual" },
     expectedText: [] as readonly string[],
   }
 
@@ -393,14 +394,28 @@ function scenario(name: RemoteScenarioName, viewport: RemoteScenarioViewport): R
     openControl: "enrollment",
     expectedText: ["Account", "Studio Mac", "Workstation-Box", "Legacy-MacBook", "Enrollment ID", "Enrollment code (shown once)"],
   }
+  if (name === "coordination-projects") return {
+    ...common,
+    view: "projects",
+    sessions: [
+      baseSession({ id: "ses_lead", title: "Release lead", time: time(5) }),
+      baseSession({ id: "ses_docs", title: "Docs worker", time: time(8) }),
+      baseSession({ id: "ses_tests", title: "Test runner", time: time(12) }),
+      baseSession({ id: "ses_spare", title: "Spare research session", time: time(30) }),
+      baseSession({ id: "ses_api", title: "Update checkout API", time: time(1) }),
+      baseSession({ id: "ses_audit", title: "Audit dashboards", time: time(26) }),
+      baseSession({ id: "ses_available", title: "Triage flaky tests", time: time(35) }),
+    ],
+    expectedText: ["Projects", "Release train", "Docs sweep", "Open project"],
+  }
   return {
     ...common,
     view: "settings",
     autonomy: {
       mode: "normal",
-      yolo: false,
-      autoPermission: true,
-      ...(viewport === 768 ? {} : { autoGuardrail: true }),
+      permissions: "auto",
+      guardrails: viewport === 768 ? "manual" : "auto",
+      answers: "manual",
       goal: {
         text: viewport === 1440 ? "Refactor remote settings pane for responsive review board" : viewport === 768 ? "Refactor telemetry UI" : "Mobile refactor",
         status: "active",
@@ -419,7 +434,7 @@ function scenario(name: RemoteScenarioName, viewport: RemoteScenarioViewport): R
   }
 }
 
-const scenarioNames: readonly RemoteScenarioName[] = ["conversation-workspace", "session-list", "conversation-tool-terminal-output", "permission-guardrail-hard-review-form-requests", "devices-enrollment", "autonomy-goal-notification-settings", "usage-quotas"]
+const scenarioNames: readonly RemoteScenarioName[] = ["conversation-workspace", "session-list", "conversation-tool-terminal-output", "permission-guardrail-hard-review-form-requests", "devices-enrollment", "autonomy-goal-notification-settings", "usage-quotas", "coordination-projects"]
 const viewports: readonly RemoteScenarioViewport[] = [1440, 768, 390]
 
 export const REMOTE_SCENARIOS = [

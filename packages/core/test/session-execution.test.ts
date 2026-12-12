@@ -39,15 +39,66 @@ import { ToolOutputStore } from "@ycoding-ai/core/tool-output-store"
 import { SessionOrchestration } from "@ycoding-ai/schema/session-orchestration"
 import { Shell } from "@ycoding-ai/core/shell"
 import { ID, Info } from "@ycoding-ai/schema/shell"
-import { Context, DateTime, Deferred, Effect, Exit, Fiber, Layer, LayerMap, Logger, Schema, Scope } from "effect"
+import { Context, DateTime, Deferred, Effect, Exit, Fiber, Layer, Logger, Schema, Scope } from "effect"
 import { eq } from "drizzle-orm"
 import { TestClock } from "effect/testing"
 import { testEffect } from "./lib/effect"
+import { fixedLocations } from "./fixture/location-map"
 
 const it = testEffect(AppNodeBuilder.build(LayerNode.group([AppProcess.node, Database.node, EventRuntime.node, SessionStore.node, Job.node])))
 const completionIt = testEffect(AppNodeBuilder.build(LayerNode.group([
   AppProcess.node, Database.node, EventRuntime.node, SessionStore.node, SessionProjector.node, Job.node,
 ])))
+
+for (const ending of ["succeeded", "failed", "interrupted"] as const) {
+  it.effect(`execution status invalidation follows ${ending} cleanup`, () => Effect.gen(function* () {
+    const database = yield* Database.Service
+    const sessionID = Session.ID.make(`ses_status_${ending}`)
+    yield* seedSessions(database, [sessionID])
+    const idle = yield* Deferred.make<void>()
+    const seen: Array<{ type: string; data: unknown; active: boolean }> = []
+    let active: SessionExecution.Interface["active"] = Effect.succeed(new Set())
+    const scope = yield* Scope.make()
+    const context = yield* buildExecution(scope,
+      () => ending === "succeeded" ? Effect.void : ending === "interrupted" ? Effect.fail(new UserInterruptedError()) : Effect.die("synthetic failure"),
+      (type, data) => Effect.gen(function* () {
+        if (type !== "session.status" && !type.startsWith("session.execution.")) return
+        const running = (yield* active).has(sessionID)
+        seen.push({ type, data, active: running })
+        if (type === "session.status" && !running) yield* Deferred.succeed(idle, undefined)
+      }),
+    )
+    const execution = Context.get(context, SessionExecution.Service)
+    active = execution.active
+    yield* execution.resume(sessionID).pipe(Effect.exit)
+    yield* Deferred.await(idle)
+    expect(seen).toEqual([
+      { type: "session.execution.started", data: { sessionID }, active: true },
+      { type: "session.status", data: { sessionID, status: { type: "busy" } }, active: true },
+      expect.objectContaining({ type: `session.execution.${ending}`, active: true }),
+      { type: "session.status", data: { sessionID, status: { type: "idle" } }, active: false },
+    ])
+    const history = yield* database.db.select().from(EventTable).all().pipe(Effect.orDie)
+    expect(history.some((event) => event.type.startsWith("session.status"))).toBe(false)
+    yield* Scope.close(scope, Exit.void)
+  }), 2_000)
+}
+
+it.effect("execution status publication failure cannot alter settlement or cleanup", () => Effect.gen(function* () {
+  const database = yield* Database.Service
+  const sessionID = Session.ID.make("ses_status_failure")
+  yield* seedSessions(database, [sessionID])
+  const scope = yield* Scope.make()
+  const context = yield* buildExecution(scope, () => Effect.void,
+    (type) => type === "session.status" ? Effect.die("status publication failed") : Effect.void)
+  const execution = Context.get(context, SessionExecution.Service)
+  yield* execution.resume(sessionID)
+  yield* execution.awaitIdle(sessionID)
+  expect(yield* execution.active).toEqual(new Set())
+  const history = yield* database.db.select().from(EventTable).all().pipe(Effect.orDie)
+  expect(history.some((event) => event.type === "session.execution.succeeded.1")).toBe(true)
+  yield* Scope.close(scope, Exit.void)
+}))
 
 function configuredGoals(continuation: SessionGoal.Interface["continuation"]) {
   return Effect.succeed(SessionGoal.Service.of({
@@ -289,12 +340,87 @@ completionIt.effect("keeps recorded work and its completion read after the settl
   }),
 )
 
+for (const item of [
+  { name: "a clean latest message", incomplete: false, excerpt: "Child result" },
+  { name: "an incomplete latest message with partial text", incomplete: true, excerpt: "Provider did not settle the step" },
+] as const)
+  completionIt.effect(`a succeeded managed child drain reports its result excerpt from ${item.name}`, () =>
+    Effect.gen(function* () {
+      const database = yield* Database.Service
+      const events = yield* EventRuntime.Service
+      const parentID = Session.ID.make("ses_excerpt_parent")
+      const childID = Session.ID.make("ses_excerpt_child")
+      yield* seedSessions(database, [parentID, childID])
+      yield* database.db
+        .insert(SessionTaskTable)
+        .values({
+          session_id: childID,
+          parent_id: parentID,
+          parent_assistant_message_id: SessionMessage.ID.make("msg_parent"),
+          tool_call_id: "call_excerpt_child",
+          input_id: SessionMessage.ID.make("msg_child_input"),
+          description: "excerpt child",
+          agent: Agent.ID.make("reviewer"),
+          model: CatalogModel.Ref.make({ providerID: Provider.ID.make("test"), id: CatalogModel.ID.make("model") }),
+          prompt_digest: "digest",
+          background: false,
+          delivery: "steer",
+          state: "running",
+        })
+        .run()
+      yield* admitCompletionInput(database, events, childID, "msg_child_pending")
+      const model = { id: CatalogModel.ID.make("model"), providerID: Provider.ID.make("provider") }
+      const assistantMessageID = SessionMessage.ID.make("msg_excerpt_assistant")
+      const scope = yield* Scope.make()
+      const context = yield* buildExecution(scope, ({ sessionID }) =>
+        Effect.gen(function* () {
+          yield* events.publish(SessionEvent.Step.Started, { sessionID, assistantMessageID, agent: Agent.defaultID, model })
+          yield* events.publish(SessionEvent.Text.Started, { sessionID, assistantMessageID, ordinal: 0 })
+          yield* events.publish(SessionEvent.Text.Ended, {
+            sessionID,
+            assistantMessageID,
+            ordinal: 0,
+            text: item.incomplete ? "Partial child text" : "Child result",
+          })
+          if (item.incomplete)
+            yield* events.publish(SessionEvent.Step.Failed, {
+              sessionID,
+              assistantMessageID,
+              error: { type: "provider.invalid-output", message: "Provider did not settle the step" },
+            })
+          else
+            yield* events.publish(SessionEvent.Step.Ended, {
+              sessionID,
+              assistantMessageID,
+              finish: "stop",
+              cost: Money.USD.zero,
+              tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
+            })
+        }),
+      )
+      const execution = Context.get(context, SessionExecution.Service)
+
+      yield* execution.wake(childID)
+      yield* execution.awaitIdle(childID)
+
+      const history = yield* database.db.select().from(EventTable).all().pipe(Effect.orDie)
+      expect(history.some((row) => row.type === "session.execution.failed.1")).toBe(false)
+      const updates = history
+        .filter((row) => row.type === "session.task.updated.1")
+        .map((row) => Schema.decodeUnknownSync(SessionEvent.Task.Updated.data)(row.data).change)
+      expect(updates.filter((change) => change.type === "completed")).toEqual([
+        { type: "completed", excerpt: item.excerpt },
+      ])
+      yield* Scope.close(scope, Exit.void)
+    }),
+  )
+
 function completionExchange(
   database: Database.Service["Service"], events: EventRuntime.Interface, sessionID: Session.ID,
   options: {
-    declaration?: boolean; text?: string; finish?: "stop" | "length"; phase?: "commentary";
+    declaration?: boolean; text?: string; finish?: "stop" | "length" | "unknown"; phase?: "commentary";
     providerExecuted?: boolean; beforeDeclaration?: Effect.Effect<void>; afterDeclaration?: Effect.Effect<void>; failedStep?: boolean;
-    suffix?: string;
+    suffix?: string; nested?: boolean; nestedError?: boolean; nestedDurable?: boolean; nestedFailed?: boolean;
   } = {},
 ) {
   return Effect.gen(function* () {
@@ -305,9 +431,12 @@ function completionExchange(
       const assistantMessageID = SessionMessage.ID.make(`msg_work_declaration${options.suffix ?? ""}`)
       yield* events.publish(SessionEvent.Step.Started, { sessionID, assistantMessageID, agent: Agent.defaultID, model })
       yield* options.beforeDeclaration ?? Effect.void
-      yield* events.publish(SessionEvent.Tool.Input.Started, { sessionID, assistantMessageID, callID: "complete", name: "task_complete" })
+      yield* events.publish(SessionEvent.Tool.Input.Started, { sessionID, assistantMessageID, callID: "complete", name: options.nested ? "execute" : "task_complete" })
       yield* events.publish(SessionEvent.Tool.Called, { sessionID, assistantMessageID, callID: "complete", input: {}, executed: options.providerExecuted ?? false })
-      yield* events.publish(SessionEvent.Tool.Success, { sessionID, assistantMessageID, callID: "complete", structured: { recorded: true }, content: [], executed: options.providerExecuted ?? false })
+      if (options.nestedDurable) yield* events.publish(SessionEvent.Tool.InvocationSettled, { sessionID, assistantMessageID, callID: "complete", invocation: {
+        id: "inner", index: 0, name: "task_complete", tool: "tools.task_complete", status: options.nestedFailed ? "error" : "completed", structured: { recorded: true },
+      } })
+      yield* events.publish(SessionEvent.Tool.Success, { sessionID, assistantMessageID, callID: "complete", structured: options.nested ? { ...(options.nestedError ? { error: true } : {}), toolCalls: options.nestedDurable ? [] : [{ id: "inner", name: "task_complete", tool: "tools.task_complete", status: "completed", structured: { recorded: true } }] } : { recorded: true }, content: [], executed: options.providerExecuted ?? false })
       yield* options.afterDeclaration ?? Effect.void
       yield* events.publish(SessionEvent.Step.Ended, { sessionID, assistantMessageID, finish: "tool-calls", cost: Money.USD.zero, tokens })
     }
@@ -324,11 +453,27 @@ function completionExchange(
   })
 }
 
+for (const nestedError of [false, true]) {
+  completionIt.effect(`nested completion ${nestedError ? "rejects program errors" : "certifies a settled reply"}`, () => Effect.gen(function* () {
+    const database = yield* Database.Service
+    const events = yield* EventRuntime.Service
+    const sessionID = Session.ID.make("ses_nested_completion")
+    yield* seedSessions(database, [sessionID])
+    yield* admitCompletionInput(database, events, sessionID)
+    const scope = yield* Scope.make()
+    const context = yield* buildExecution(scope, () => completionExchange(database, events, sessionID, { nested: true, nestedError }))
+    yield* Context.get(context, SessionExecution.Service).resume(sessionID)
+    expect(yield* completionReceipts(database, sessionID)).toHaveLength(nestedError ? 0 : 1)
+    yield* Scope.close(scope, Exit.void)
+  }))
+}
+
 for (const scenario of [
   { name: "ordinary reply", options: { declaration: false } },
   { name: "blank final reply", options: { text: " \n\t" } },
   { name: "commentary without final reply", options: { phase: "commentary" as const } },
   { name: "truncated final reply", options: { finish: "length" as const } },
+  { name: "unknown-finish final reply", options: { finish: "unknown" as const } },
   { name: "failed final step", options: { failedStep: true } },
   { name: "provider-executed declaration", options: { providerExecuted: true } },
 ]) {
@@ -346,6 +491,32 @@ for (const scenario of [
       yield* Scope.close(scope, Exit.void)
     }),
   )
+}
+
+for (const scenario of [
+  { name: "settled declaration", options: {}, expected: 1 },
+  { name: "program error", options: { nestedError: true }, expected: 0 },
+  { name: "failed declaration", options: { nestedFailed: true }, expected: 0 },
+  { name: "unfinished final reply", options: { finish: "length" as const }, expected: 0 },
+  { name: "unknown-finish final reply", options: { finish: "unknown" as const }, expected: 0 },
+  { name: "failed final reply", options: { failedStep: true }, expected: 0 },
+]) {
+  completionIt.effect(`durable nested completion respects ${scenario.name}`, () => Effect.gen(function* () {
+    const database = yield* Database.Service
+    const events = yield* EventRuntime.Service
+    const sessionID = Session.ID.make("ses_durable_nested_completion")
+    yield* seedSessions(database, [sessionID])
+    yield* admitCompletionInput(database, events, sessionID)
+    const scope = yield* Scope.make()
+    const context = yield* buildExecution(scope, () => completionExchange(database, events, sessionID, { nested: true, nestedDurable: true, ...scenario.options }))
+    const execution = Context.get(context, SessionExecution.Service)
+    yield* execution.resume(sessionID)
+    yield* execution.awaitIdle(sessionID)
+    const jobs = yield* Job.Service
+    yield* SessionCompletion.make({ db: database.db, events, jobs }).complete(sessionID, Effect.succeed(new Set([sessionID])))
+    expect(yield* completionReceipts(database, sessionID)).toHaveLength(scenario.expected)
+    yield* Scope.close(scope, Exit.void)
+  }))
 }
 
 for (const outcome of ["failed", "interrupted"] as const) {
@@ -738,6 +909,305 @@ describe("SessionExecution lifecycle", () => {
     }),
   )
 
+  it.effect("a drain that fails before promotion schedules a successor that promotes the pending input once", () =>
+    Effect.gen(function* () {
+      const database = yield* Database.Service
+      const events = yield* EventRuntime.Service
+      const sessionID = Session.ID.make("ses_failed_promotion_successor")
+      yield* seedSessions(database, [sessionID])
+      yield* admitCompletionInput(database, events, sessionID, "msg_failed_promotion")
+
+      let drains = 0
+      let promoted = 0
+      const scope = yield* Scope.make()
+      const context = yield* buildExecution(scope, ({ sessionID: id }) =>
+        Effect.gen(function* () {
+          drains += 1
+          if (drains === 1)
+            return yield* Effect.fail(
+              new LLMError({
+                module: "test",
+                method: "stream",
+                reason: new TransportReason({ message: "Disconnected" }),
+              }),
+            )
+          promoted += yield* SessionPending.promoteSteers(database.db, events, id)
+        }),
+      )
+      const execution = Context.get(context, SessionExecution.Service)
+
+      yield* execution.wake(sessionID)
+      yield* execution.awaitIdle(sessionID)
+
+      expect(drains).toBe(2)
+      expect(promoted).toBe(1)
+      const pending = yield* database.db
+        .select()
+        .from(SessionPendingTable)
+        .where(eq(SessionPendingTable.session_id, sessionID))
+        .all()
+        .pipe(Effect.orDie)
+      expect(pending).toHaveLength(0)
+      const history = yield* database.db.select().from(EventTable).all().pipe(Effect.orDie)
+      expect(history.filter((row) => row.type === "session.execution.failed.1")).toHaveLength(1)
+      expect(history.filter((row) => row.type === "session.input.promoted.1")).toHaveLength(1)
+      yield* Scope.close(scope, Exit.void)
+    }),
+  )
+
+  it.effect("persistent pre-promotion drain failure is bounded and leaves the input pending", () =>
+    Effect.gen(function* () {
+      const database = yield* Database.Service
+      const events = yield* EventRuntime.Service
+      const sessionID = Session.ID.make("ses_failed_promotion_bounded")
+      yield* seedSessions(database, [sessionID])
+      yield* admitCompletionInput(database, events, sessionID, "msg_always_failing")
+
+      let drains = 0
+      const scope = yield* Scope.make()
+      const context = yield* buildExecution(scope, () =>
+        Effect.sync(() => {
+          drains += 1
+        }).pipe(
+          Effect.andThen(
+            Effect.fail(
+              new LLMError({
+                module: "test",
+                method: "stream",
+                reason: new TransportReason({ message: "Disconnected" }),
+              }),
+            ),
+          ),
+        ),
+      )
+      const execution = Context.get(context, SessionExecution.Service)
+
+      yield* execution.wake(sessionID)
+      yield* execution.awaitIdle(sessionID)
+
+      expect(drains).toBe(4)
+      const history = yield* database.db.select().from(EventTable).all().pipe(Effect.orDie)
+      expect(history.filter((row) => row.type === "session.execution.failed.1")).toHaveLength(4)
+      const pending = yield* database.db
+        .select()
+        .from(SessionPendingTable)
+        .where(eq(SessionPendingTable.session_id, sessionID))
+        .all()
+        .pipe(Effect.orDie)
+      expect(pending).toHaveLength(1)
+      yield* Scope.close(scope, Exit.void)
+    }),
+  )
+
+  it.effect("drain start and failed-settle retry reads tolerate a malformed pending row", () =>
+    Effect.gen(function* () {
+      const database = yield* Database.Service
+      const events = yield* EventRuntime.Service
+      const sessionID = Session.ID.make("ses_malformed_pending_row")
+      yield* seedSessions(database, [sessionID])
+      yield* admitCompletionInput(database, events, sessionID, "msg_valid_input")
+      yield* database.db
+        .insert(SessionPendingTable)
+        .values({
+          id: SessionMessage.ID.make("msg_malformed_row"),
+          session_id: sessionID,
+          type: "user",
+          data: {},
+          admitted_seq: 999_999,
+        })
+        .run()
+        .pipe(Effect.orDie)
+
+      let drains = 0
+      const scope = yield* Scope.make()
+      const context = yield* buildExecution(scope, () =>
+        Effect.sync(() => {
+          drains += 1
+        }).pipe(
+          Effect.andThen(
+            Effect.fail(
+              new LLMError({
+                module: "test",
+                method: "stream",
+                reason: new TransportReason({ message: "Disconnected" }),
+              }),
+            ),
+          ),
+        ),
+      )
+      const execution = Context.get(context, SessionExecution.Service)
+
+      yield* execution.wake(sessionID)
+      yield* execution.awaitIdle(sessionID)
+
+      expect(drains).toBe(4)
+      const history = yield* database.db.select().from(EventTable).all().pipe(Effect.orDie)
+      expect(history.filter((row) => row.type === "session.execution.failed.1")).toHaveLength(4)
+      const pending = yield* database.db
+        .select({ id: SessionPendingTable.id })
+        .from(SessionPendingTable)
+        .where(eq(SessionPendingTable.session_id, sessionID))
+        .all()
+        .pipe(Effect.orDie)
+      expect(pending).toHaveLength(2)
+      yield* Scope.close(scope, Exit.void)
+    }),
+  )
+
+  it.effect("an interrupt landing during a failed settle suppresses the successor drain", () =>
+    Effect.gen(function* () {
+      const database = yield* Database.Service
+      const events = yield* EventRuntime.Service
+      const sessionID = Session.ID.make("ses_failed_settle_interrupt")
+      yield* seedSessions(database, [sessionID])
+      yield* admitCompletionInput(database, events, sessionID, "msg_settle_interrupt")
+
+      let drains = 0
+      let stop: SessionExecution.Interface["interrupt"] = () => Effect.void
+      const scope = yield* Scope.make()
+      const context = yield* buildExecution(
+        scope,
+        () =>
+          Effect.sync(() => {
+            drains += 1
+          }).pipe(
+            Effect.andThen(
+              Effect.fail(
+                new LLMError({
+                  module: "test",
+                  method: "stream",
+                  reason: new TransportReason({ message: "Disconnected" }),
+                }),
+              ),
+            ),
+          ),
+        (type) => (type === "session.execution.failed" ? stop(sessionID) : Effect.void),
+      )
+      const execution = Context.get(context, SessionExecution.Service)
+      stop = execution.interrupt
+
+      yield* execution.wake(sessionID)
+      yield* execution.awaitIdle(sessionID)
+
+      expect(drains).toBe(1)
+      const pending = yield* database.db
+        .select()
+        .from(SessionPendingTable)
+        .where(eq(SessionPendingTable.session_id, sessionID))
+        .all()
+        .pipe(Effect.orDie)
+      expect(pending).toHaveLength(1)
+      yield* Scope.close(scope, Exit.void)
+    }),
+  )
+
+  it.effect("a failed managed child drain schedules no successor and publishes no later success", () =>
+    Effect.gen(function* () {
+      const database = yield* Database.Service
+      const events = yield* EventRuntime.Service
+      const parentID = Session.ID.make("ses_failed_child_parent")
+      const childID = Session.ID.make("ses_failed_child")
+      yield* seedSessions(database, [parentID, childID])
+      yield* database.db
+        .insert(SessionTaskTable)
+        .values({
+          session_id: childID,
+          parent_id: parentID,
+          parent_assistant_message_id: SessionMessage.ID.make("msg_parent"),
+          tool_call_id: "call_failed_child",
+          input_id: SessionMessage.ID.make("msg_child_input"),
+          description: "failing child",
+          agent: Agent.ID.make("reviewer"),
+          model: CatalogModel.Ref.make({ providerID: Provider.ID.make("test"), id: CatalogModel.ID.make("model") }),
+          prompt_digest: "digest",
+          background: false,
+          delivery: "steer",
+          state: "running",
+        })
+        .run()
+      yield* admitCompletionInput(database, events, childID, "msg_child_pending")
+
+      let drains = 0
+      const scope = yield* Scope.make()
+      const context = yield* buildExecution(scope, () =>
+        Effect.sync(() => {
+          drains += 1
+        }).pipe(
+          Effect.andThen(
+            Effect.fail(
+              new LLMError({
+                module: "test",
+                method: "stream",
+                reason: new TransportReason({ message: "Disconnected" }),
+              }),
+            ),
+          ),
+        ),
+      )
+      const execution = Context.get(context, SessionExecution.Service)
+
+      yield* execution.wake(childID)
+      yield* execution.awaitIdle(childID)
+
+      expect(drains).toBe(1)
+      const history = yield* database.db.select().from(EventTable).all().pipe(Effect.orDie)
+      expect(history.filter((row) => row.type === "session.execution.succeeded.1")).toHaveLength(0)
+      const task = yield* database.db
+        .select({ state: SessionTaskTable.state })
+        .from(SessionTaskTable)
+        .where(eq(SessionTaskTable.session_id, childID))
+        .get()
+        .pipe(Effect.orDie)
+      expect(task?.state).toBe("failed")
+      const pending = yield* database.db
+        .select()
+        .from(SessionPendingTable)
+        .where(eq(SessionPendingTable.session_id, childID))
+        .all()
+        .pipe(Effect.orDie)
+      expect(pending).toHaveLength(1)
+      yield* Scope.close(scope, Exit.void)
+    }),
+  )
+
+  it.effect("a drain that promotes then fails schedules no successor for a queued input", () =>
+    Effect.gen(function* () {
+      const database = yield* Database.Service
+      const events = yield* EventRuntime.Service
+      const sessionID = Session.ID.make("ses_promote_then_fail")
+      yield* seedSessions(database, [sessionID])
+      yield* admitCompletionInput(database, events, sessionID, "msg_promoted_steer")
+      yield* admitCompletionInput(database, events, sessionID, "msg_queued_input", "queue")
+
+      let drains = 0
+      const scope = yield* Scope.make()
+      const context = yield* buildExecution(scope, ({ sessionID: id }) =>
+        Effect.gen(function* () {
+          drains += 1
+          yield* SessionPending.promoteSteers(database.db, events, id)
+          return yield* Effect.fail(
+            new LLMError({
+              module: "test",
+              method: "stream",
+              reason: new TransportReason({ message: "Disconnected" }),
+            }),
+          )
+        }),
+      )
+      const execution = Context.get(context, SessionExecution.Service)
+
+      yield* execution.wake(sessionID)
+      yield* execution.awaitIdle(sessionID)
+
+      expect(drains).toBe(1)
+      const pending = yield* SessionPending.list(database.db, sessionID)
+      expect(pending.map((entry) => entry.id)).toEqual([SessionMessage.ID.make("msg_queued_input")])
+      const history = yield* database.db.select().from(EventTable).all().pipe(Effect.orDie)
+      expect(history.filter((row) => row.type === "session.input.promoted.1")).toHaveLength(1)
+      yield* Scope.close(scope, Exit.void)
+    }),
+  )
+
   it.effect("does not invoke the runner for a waiting managed child", () =>
     Effect.gen(function* () {
       const database = yield* Database.Service
@@ -961,6 +1431,48 @@ describe("SessionExecution lifecycle", () => {
     }),
   )
 
+  it.effect("does not continue a goal-managed Session after a drain whose latest message ended unsettled", () =>
+    Effect.gen(function* () {
+      const database = yield* Database.Service
+      const sessionID = Session.ID.make("ses_goal_incomplete")
+      yield* seedSessions(database, [sessionID])
+      const autonomy = SessionAutonomy.make({ db: database.db })
+      yield* autonomy.setGoal({ sessionID, text: "Ship the fix" })
+
+      let drains = 0
+      let steered = 0
+      const scope = yield* Scope.make()
+      const context = yield* buildExecution(
+        scope,
+        () =>
+          Effect.gen(function* () {
+            drains += 1
+            yield* recordAssistant(
+              database,
+              sessionID,
+              drains,
+              [{ type: "text", text: "Partial work" }],
+              { type: "provider.invalid-output", message: "Provider did not settle the step" },
+            )
+          }),
+        undefined,
+        undefined,
+        undefined,
+        () => Effect.sync(() => `steer ${++steered}`),
+      )
+      const execution = Context.get(context, SessionExecution.Service)
+
+      yield* execution.resume(sessionID)
+      yield* execution.awaitIdle(sessionID)
+
+      expect(drains).toBe(1)
+      expect(steered).toBe(0)
+      expect(yield* autonomy.get(sessionID)).toMatchObject({ goal: { status: "active", iteration: 0 } })
+      expect(yield* admittedInputs(database)).toEqual([])
+      yield* Scope.close(scope, Exit.void)
+    }),
+  )
+
   it.effect("uses only the newest assistant question for goal continuations", () =>
     Effect.gen(function* () {
       const database = yield* Database.Service
@@ -1156,7 +1668,7 @@ describe("SessionExecution lifecycle", () => {
           expect(drains).toBe(1)
           expect(yield* autonomy.get(parentID)).toMatchObject({
             mode: "normal",
-            yolo: false,
+            permissions: "manual", guardrails: "manual", answers: "manual",
             goal: { status: "active", iteration: 0 },
           })
           expect(yield* admittedInputs(database)).toEqual([])
@@ -1241,7 +1753,7 @@ describe("SessionExecution lifecycle", () => {
       yield* execution.resume(sessionID).pipe(Effect.exit)
       yield* execution.awaitIdle(sessionID)
 
-      expect(yield* autonomy.get(sessionID)).toMatchObject({ mode: "normal", yolo: false, goal: { status: "active", iteration: 0 } })
+      expect(yield* autonomy.get(sessionID)).toMatchObject({ mode: "normal", permissions: "manual", guardrails: "manual", answers: "manual", goal: { status: "active", iteration: 0 } })
       expect(yield* admittedInputs(database)).toEqual([])
       yield* Scope.close(scope, Exit.void)
     }),
@@ -1284,6 +1796,7 @@ function recordAssistant(
   sessionID: Session.ID,
   seq: number,
   content: ReadonlyArray<{ type: "text"; text: string }>,
+  error?: { type: string; message: string },
 ) {
   const created = DateTime.makeUnsafe(seq)
   const {
@@ -1297,6 +1810,7 @@ function recordAssistant(
       agent: Agent.defaultID,
       model: { id: CatalogModel.ID.make("model"), providerID: Provider.ID.make("provider") },
       content,
+      ...(error === undefined ? {} : { error, finish: "error" as const }),
       time: { created, completed: created },
     }),
   )
@@ -1415,7 +1929,7 @@ function admittedInputTexts(database: Database.Service["Service"]) {
 function buildExecution(
   scope: Scope.Closeable,
   drain: SessionRunner.Interface["drain"],
-  observePublish?: (type: string) => Effect.Effect<void>,
+  observePublish?: (type: string, data: unknown) => Effect.Effect<void>,
   compactionExecution = noopCompactionExecution(),
   shells: Shell.Interface["list"] = () => Effect.succeed([]),
   steer: (input: {
@@ -1435,7 +1949,7 @@ function buildExecution(
       ? EventRuntime.Service.of({
           ...published,
           publish: (definition, data, options) =>
-            observePublish(definition.type).pipe(Effect.andThen(published.publish(definition, data, options))),
+            observePublish(definition.type, data).pipe(Effect.andThen(published.publish(definition, data, options))),
         })
       : published
     const store = yield* SessionStore.Service
@@ -1453,7 +1967,7 @@ function buildExecution(
     )
     const locations = Layer.effect(
       LocationServiceMap.Service,
-      LayerMap.make(
+      fixedLocations(
         () =>
           // The local execution test only needs the Session runner from the Location graph.
           // oxlint-disable-next-line typescript-eslint/no-unsafe-type-assertion

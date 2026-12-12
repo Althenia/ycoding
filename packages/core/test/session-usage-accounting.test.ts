@@ -126,7 +126,7 @@ const begin = (sessionID: Session.ID, source: ProviderRequest.Source = "step", i
     })
   })
 const complete = (tracker: SessionProviderRequest.Tracker, cost: number) =>
-  tracker.complete({ cost: Money.USD.make(cost), tokens, continuation: "full" })
+  tracker.complete({ outcome: "completed", cost: Money.USD.make(cost), tokens, continuation: "full" })
 
 const user = (sessionID: Session.ID, text: string, delivery: "steer" | "queue" = "steer") =>
   Effect.gen(function* () {
@@ -149,7 +149,7 @@ const child = (parentID: Session.ID, anchor: UsageAnchor.Ref, name: string) =>
     const sessions = yield* Session.Service
     const events = yield* EventRuntime.Service
     const database = yield* Database.Service
-    const session = yield* sessions.create({ parentID })
+    const session = yield* sessions.create({ parentID, model })
     const inputID = SessionMessage.ID.make(`msg_child_${name}`)
     yield* events.publish(SessionEvent.Task.Updated, {
       sessionID: session.id,

@@ -2826,6 +2826,11 @@ test("adds, dismisses, and refreshes form requests", async () => {
     })
     await wait(() => data.session.form.list("ses_1")?.length === 1)
 
+    const assessment = { mode: "yolo" as const, sourceSessionID: "ses_1", fields: [{ key: "q0", status: "assessed" as const, reason: "Supported choice.", grades: [{ choice: "a", confidence: 0.9, evidence: "Fits the scope." }], recommendation: ["a"] }] }
+    emitEvent(events, { id: "evt_form_assessed", created: 1, type: "form.assessed", data: { id: "frm_1", sessionID: "ses_1", assessment } })
+    await wait(() => data.session.form.list("ses_1")?.[0]?.assessment !== undefined)
+    expect(data.session.form.list("ses_1")?.[0]?.assessment).toEqual(assessment)
+
     emitEvent(events, {
       id: "evt_form_replied_1",
       created: 2,
@@ -4031,6 +4036,9 @@ test("re-registering an existing session is idempotent", async () => {
 
 test("loads and refreshes normalized session diagnostics", async () => {
   const events = createEventStream()
+  const pending = Promise.withResolvers<void>()
+  const started = Promise.withResolvers<void>()
+  let hold = false
   let hitRatio = 0.5
   let diagnosticRequests = 0
   const calls = createFetch((url) => {
@@ -4054,7 +4062,7 @@ test("loads and refreshes normalized session diagnostics", async () => {
       })
     if (url.pathname === "/api/session/ses_test/diagnostics") {
       diagnosticRequests++
-      return json({
+      const response = json({
         data: {
           model: { id: "model", providerID: "openai" },
           context: { total: 1_030, limit: 2_000, remaining: 970, percent: 52 },
@@ -4075,6 +4083,11 @@ test("loads and refreshes normalized session diagnostics", async () => {
           estimatedCost: 0,
         },
       })
+      if (hold) {
+        started.resolve()
+        return pending.promise.then(() => response)
+      }
+      return response
     }
     return undefined
   }, events)
@@ -4102,6 +4115,11 @@ test("loads and refreshes normalized session diagnostics", async () => {
     await data.session.message.sync("ses_test")
     await data.session.diagnostics.sync("ses_test")
     expect(data.session.diagnostics.get("ses_test")?.cache.hitRatio).toBe(0.5)
+
+    data.session.diagnostics.invalidate("ses_test")
+    hold = true
+    const stale = data.session.diagnostics.sync("ses_test")
+    await started.promise
 
     emitEvent(events, {
       id: "evt_diagnostics_live",
@@ -4131,7 +4149,11 @@ test("loads and refreshes normalized session diagnostics", async () => {
       },
     })
     await wait(() => data.session.diagnostics.get("ses_test")?.cache.hitRatio === 0.9)
-    expect(diagnosticRequests).toBe(1)
+    pending.resolve()
+    await stale
+    expect(data.session.diagnostics.get("ses_test")?.cache.hitRatio).toBe(0.9)
+    expect(diagnosticRequests).toBe(2)
+    hold = false
 
     emitEvent(events, {
       id: "evt_diagnostics_started",
@@ -4171,7 +4193,7 @@ test("loads and refreshes normalized session diagnostics", async () => {
       diagnostics: { contextLimit: 2_000 },
     })
     await wait(() => data.session.diagnostics.get("ses_test")?.cache.hitRatio === 0.95)
-    expect(diagnosticRequests).toBe(2)
+    expect(diagnosticRequests).toBe(3)
   } finally {
     app.renderer.destroy()
   }
@@ -4948,6 +4970,123 @@ test("patches the durable Daybreak program onto stored Session info", async () =
     })
     await Bun.sleep(50)
     expect(data.session.get("ses_missing_daybreak")).toBeUndefined()
+  } finally {
+    app.renderer.destroy()
+  }
+})
+
+test("retains settled execute receipts in live session messages", async () => {
+  const events = createEventStream()
+  const calls = createFetch((url) => url.pathname === "/api/session/session-1/snapshot" ? sessionSnapshot("session-1", []) : undefined, events)
+  let sync!: ReturnType<typeof useData>
+  let ready!: () => void
+  const mounted = new Promise<void>((resolve) => { ready = resolve })
+  function Probe() { sync = useData(); onMount(ready); return <box /> }
+  const app = await testRender(() => <TestTuiContexts><ClientProvider api={createApi(calls.fetch)}><ProjectProvider><DataProvider><Probe /></DataProvider></ProjectProvider></ClientProvider></TestTuiContexts>)
+  const receipt = { index: 0, id: "leaf", name: "edit", tool: "tools.edit", status: "completed", structured: { files: [{ file: "src/a.ts", patch: "diff" }] } }
+  try {
+    await mounted
+    await sync.session.message.sync("session-1")
+    for (const [index, terminal] of ["session.tool.success", "session.tool.failed"].entries()) {
+      const ref = { sessionID: "session-1", assistantMessageID: `msg_${index}`, callID: `outer_${index}` }
+      emitEvent(events, { id: `step_${index}`, created: 1, type: "session.step.started", durable: durable("session-1", index * 5 + 1), data: { sessionID: "session-1", assistantMessageID: ref.assistantMessageID, agent: "build", model: { id: "model", providerID: "provider" } } })
+      emitEvent(events, { id: `start_${index}`, created: 2, type: "session.tool.input.started", durable: durable("session-1", index * 5 + 2), data: { ...ref, name: "execute" } })
+      emitEvent(events, { id: `called_${index}`, created: 3, type: "session.tool.called", durable: durable("session-1", index * 5 + 3), data: { ...ref, input: {}, executed: true } })
+      emitEvent(events, { id: `leaf_${index}`, created: 4, type: "session.tool.invocation-settled", durable: durable("session-1", index * 5 + 4), data: { ...ref, invocation: receipt } } as never)
+      await wait(() => {
+        const message = sync.session.message.get("session-1", ref.assistantMessageID)
+        return message?.type === "assistant" && message.content[0]?.type === "tool" && message.content[0].state.status === "running" && JSON.stringify(message.content[0].state.structured).includes('"leaf"')
+      })
+      emitEvent(events, { id: `progress_${index}`, created: 5, type: "session.tool.progress", data: { ...ref, structured: { toolCalls: [receipt] }, content: [] } })
+      emitEvent(events, { id: `end_${index}`, created: 6, type: terminal, durable: durable("session-1", index * 5 + 5), data: { ...ref, structured: { toolCalls: [] }, content: [], executed: true, error: { type: "unknown", message: "failed" } } } as never)
+      await wait(() => {
+        const message = sync.session.message.get("session-1", ref.assistantMessageID)
+        return message?.type === "assistant" && message.content[0]?.type === "tool" && ["completed", "error"].includes(message.content[0].state.status)
+      })
+      const message = sync.session.message.get("session-1", ref.assistantMessageID)
+      expect(JSON.parse(JSON.stringify(message))).toMatchObject({ content: [{ state: { structured: { toolCalls: [receipt] } } }] })
+    }
+  } finally { app.renderer.destroy() }
+})
+
+const otherDirectory = "/tmp/ycoding-other-location"
+
+test("ignores location resource events for locations without cached data", async () => {
+  const events = createEventStream()
+  const requests: string[] = []
+  const calls = createFetch((url) => {
+    if (url.pathname.startsWith("/api/") && url.searchParams.get("location[directory]") === otherDirectory) requests.push(url.pathname)
+    return undefined
+  }, events)
+
+  const app = await testRender(() => (
+    <TestTuiContexts>
+      <ClientProvider api={createApi(calls.fetch)}>
+        <ProjectProvider>
+          <DataProvider>
+            <box />
+          </DataProvider>
+        </ProjectProvider>
+      </ClientProvider>
+    </TestTuiContexts>
+  ))
+
+  try {
+    await Bun.sleep(100)
+    for (const type of ["catalog.updated", "agent.updated", "command.updated", "config.updated", "skill.updated"] as const)
+      events.emit({ id: `evt_${type}`, created: 0, type, data: {}, location: { directory: otherDirectory } } as YCodingEvent)
+    await Bun.sleep(200)
+    expect(requests).toEqual([])
+  } finally {
+    app.renderer.destroy()
+  }
+})
+
+test("reloads a cached location only after it is displayed again", async () => {
+  const events = createEventStream()
+  const counts: Record<string, number> = {}
+  const calls = createFetch((url) => {
+    if (url.pathname !== "/api/agent") return
+    const key = url.searchParams.get("location[directory]") ?? directory
+    counts[key] = (counts[key] ?? 0) + 1
+    return json({
+      location: { directory: key, project: { id: "proj_test", directory: key } },
+      data: [{ id: `agent-${counts[key]}`, request: { headers: {}, body: {} }, mode: "primary", hidden: false, permissions: [] }],
+    })
+  }, events)
+  let data!: ReturnType<typeof useData>
+
+  function Probe() {
+    data = useData()
+    return <box />
+  }
+
+  const app = await testRender(() => (
+    <TestTuiContexts>
+      <ClientProvider api={createApi(calls.fetch)}>
+        <ProjectProvider>
+          <DataProvider>
+            <Probe />
+          </DataProvider>
+        </ProjectProvider>
+      </ClientProvider>
+    </TestTuiContexts>
+  ))
+
+  try {
+    await wait(() => data.location.agent.list()?.[0]?.id === "agent-1")
+    await data.location.agent.sync({ directory: otherDirectory })
+    expect(counts[otherDirectory]).toBe(1)
+    events.emit({ id: "evt_other", created: 0, type: "agent.updated", data: {}, location: { directory: otherDirectory } } as YCodingEvent)
+    await Bun.sleep(200)
+    expect(counts[otherDirectory]).toBe(1)
+    emitEvent(events, { id: "evt_shown", created: 0, type: "agent.updated", data: {} })
+    await wait(() => data.location.agent.list()?.[0]?.id === "agent-2")
+    expect(counts[otherDirectory]).toBe(1)
+    await data.location.agent.sync({ directory: otherDirectory })
+    expect(counts[otherDirectory]).toBe(2)
+    await data.location.agent.sync({ directory: otherDirectory })
+    expect(counts[otherDirectory]).toBe(2)
   } finally {
     app.renderer.destroy()
   }

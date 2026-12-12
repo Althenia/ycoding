@@ -2,11 +2,13 @@ import { For, Show, createMemo, type JSX } from "solid-js"
 import { Icon } from "../../ui/icon"
 import { useRemote } from "../context"
 import type { FormAnswerView, ReviewItemView, ReviewReason } from "../projection"
+import { permissionDisplay } from "../projection"
 import type { ReviewDecision } from "../store"
 import { FormRequest } from "./form-request"
 import { TeamAnswerForm } from "./subagent-bar"
 import { DecisionProvenance } from "./decision-grades"
 import { escalationText } from "../decision-grades"
+import { ProjectEscalationNote } from "./project-escalation"
 
 export function ReviewBox(props: { readonly onOpenSession: (sessionID: string) => void }): JSX.Element {
   const remote = useRemote()
@@ -33,6 +35,7 @@ function ReviewItemCard(props: { readonly item: () => ReviewItemView; readonly o
   const hard = () => { const item = props.item(); return item.kind === "guardrail" && item.hardReview }
   const guardrail = () => { const item = props.item(); return item.kind === "guardrail" ? item : undefined }
   const permission = () => { const item = props.item(); return item.kind === "permission" ? item : undefined }
+  const permissionView = () => { const item = permission(); return item ? permissionDisplay(item) : undefined }
   const question = () => { const item = props.item(); return item.kind === "question" ? item : undefined }
   const subagent = () => { const item = props.item(); return item.kind === "subagent_question" ? item : undefined }
   const recovery = () => { const item = props.item(); return item.kind === "recovery" ? item : undefined }
@@ -44,6 +47,7 @@ function ReviewItemCard(props: { readonly item: () => ReviewItemView; readonly o
     </header>
     <p class="request__note">From <button type="button" class="button button--ghost button--small" onClick={() => props.onOpenSession(props.item().sessionID)}>{attribution(props.item())}</button></p>
     <p class="request__note">{reasonLabel[props.item().reason]}<Show when={props.item().kind !== "guardrail" && props.item().choice !== undefined}> · model choice {props.item().choice}</Show><Show when={props.item().kind !== "guardrail" && props.item().confidence !== undefined}> · confidence {String(props.item().confidence)}</Show></p>
+    <Show when={props.item().projectEscalation}>{(escalation) => <ProjectEscalationNote escalation={escalation()} />}</Show>
     <Show when={question()}>{(item) => <FormRequest form={() => item().form} review={{
       get busy() { return busy() },
       submit: (value) => decide({ kind: "question", answers: item().answers === "form" ? value : questionAnswers(item().form.fields.length, value) }),
@@ -66,14 +70,15 @@ function ReviewItemCard(props: { readonly item: () => ReviewItemView; readonly o
         <button type="button" class="button button--danger button--small" disabled={busy()} onClick={() => decide({ kind: "guardrail", reply: "reject" })}>Reject</button>
       </div>
     </>}</Show>
-    <Show when={permission()}>{(item) => <>
-      <p class="request__body"><strong>{item().action}</strong><Show when={item().resources.length}><span> on {item().resources.join(", ")}</span></Show></p>
+    <Show when={permission()}>
+      <p class="request__body"><strong>{permissionView()?.action}</strong><Show when={permissionView()?.resources.length}><span> on {permissionView()?.resources.join(", ")}</span></Show></p>
+      <Show when={permissionView()?.always}>{(scope) => <p class="request__note">{scope()}</p>}</Show>
       <div class="request__actions">
         <button type="button" class="button button--primary button--small" disabled={busy()} onClick={() => decide({ kind: "permission", reply: "once" })}>Approve once</button>
-        <button type="button" class="button button--secondary button--small" disabled={busy()} onClick={() => decide({ kind: "permission", reply: "always" })}>Always</button>
+        <Show when={permissionView()?.always}><button type="button" class="button button--secondary button--small" disabled={busy()} onClick={() => decide({ kind: "permission", reply: "always" })}>Always this session</button></Show>
         <button type="button" class="button button--danger button--small" disabled={busy()} onClick={() => decide({ kind: "permission", reply: "reject" })}>Reject</button>
       </div>
-    </>}</Show>
+    </Show>
     <Show when={recovery()}>{(item) => <>
       <p class="request__body">This subagent was working when the service restarted. These tool calls may or may not have finished, so their results are unknown:</p>
       <For each={item().tools}>{(tool) => <p class="request__body" data-recovery-tool><code>{tool.name}</code><span> · call </span><code>{tool.callID}</code><span> · message </span><code>{tool.messageID}</code></p>}</For>

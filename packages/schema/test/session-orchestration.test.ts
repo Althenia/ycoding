@@ -18,6 +18,7 @@ describe("SessionOrchestration", () => {
       "starting",
       "running",
       "waiting",
+      "supervising",
       "cancelling",
       "cancelled",
       "completed",
@@ -27,6 +28,7 @@ describe("SessionOrchestration", () => {
       expect(decode(state)).toBe(state)
     }
     expect(() => decode("queued")).toThrow()
+    expect(Schema.is(SessionOrchestration.TerminalState)("supervising")).toBe(false)
   })
 
   test("records a timed-out parent question by identity only", () => {
@@ -125,6 +127,8 @@ describe("SessionOrchestration", () => {
   test("records restart recovery as a resumed change and exposes a stopped recovery on the task", () => {
     expect(Schema.decodeUnknownSync(SessionOrchestration.Change)({ type: "resumed" })).toEqual({ type: "resumed" })
     expect(Schema.decodeUnknownSync(SessionOrchestration.NotificationType)("resumed")).toBe("resumed")
+    for (const type of ["progress", "handback"] as const)
+      expect(Schema.decodeUnknownSync(SessionOrchestration.NotificationType)(type)).toBe(type)
     const base = {
       sessionID,
       parentID,

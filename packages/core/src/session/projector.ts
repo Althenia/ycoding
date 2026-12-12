@@ -29,15 +29,36 @@ import {
   SessionTaskTable,
   SessionContextStateTable,
 } from "./sql"
+import { UsageStage } from "../usage-stage"
 import { EventTable } from "../event/sql"
 import { Money } from "@ycoding-ai/schema/money"
 import { SessionOrchestration } from "@ycoding-ai/schema/session-orchestration"
 import { SessionContextState } from "./context-state"
 import { HistoryPrunedError } from "./error"
 import { SessionHistory } from "./history"
+import { SessionTask } from "./task"
+import { toolFileChanges } from "./tool-file-changes"
 import { UsageAnalytics } from "../usage-analytics"
 
 type DatabaseService = Database.Interface["db"]
+
+const projectFileChange = (db: DatabaseService, sessionID: SessionSchema.ID, seq: number, change: SessionEvent.FileChange.Info) =>
+  db.insert(SessionFileChangeTable).values({
+    session_id: sessionID,
+    path: change.path,
+    patch: change.patch,
+    additions: change.additions,
+    deletions: change.deletions,
+    latest_seq: seq,
+  }).onConflictDoUpdate({
+    target: [SessionFileChangeTable.session_id, SessionFileChangeTable.path],
+    set: {
+      patch: change.patch,
+      additions: sql`${SessionFileChangeTable.additions} + ${change.additions}`,
+      deletions: sql`${SessionFileChangeTable.deletions} + ${change.deletions}`,
+      latest_seq: seq,
+    },
+  }).run().pipe(Effect.orDie)
 type CurrentDurableEvent = Extract<SessionEvent.Event, { readonly durable: object }>
 type LegacyCompactionEvent =
   | typeof SessionEvent.Compaction.AdmittedV1.Type
@@ -226,32 +247,47 @@ const projectFork = Effect.fn("SessionProjector.projectFork")(function* (
       .pipe(Effect.orDie)
   }
 
+  const idMap = new Map<string, SessionMessage.ID>()
+  const copiedRange = (after: number, through: number) => and(
+    eq(SessionMessageTable.session_id, event.data.parentID),
+    gt(SessionMessageTable.seq, after),
+    lt(SessionMessageTable.seq, through + 1),
+    sql`${SessionMessageTable.type} != 'compaction' or json_extract(${SessionMessageTable.data}, '$.status') != 'running'`,
+  )
+  let identityCursor = checkpoint?.coveredThrough.seq ?? -1
+  while (copiedSeq !== undefined) {
+    const identities = yield* db.select({ id: SessionMessageTable.id, seq: SessionMessageTable.seq })
+      .from(SessionMessageTable)
+      .where(copiedRange(identityCursor, copiedSeq))
+      .orderBy(asc(SessionMessageTable.seq))
+      .limit(ForkBatchSize)
+      .all()
+      .pipe(Effect.orDie)
+    if (identities.length === 0) break
+    identities.forEach((row) => idMap.set(row.id, SessionMessage.ID.create()))
+    identityCursor = identities.at(-1)!.seq
+  }
   let cursor = checkpoint?.coveredThrough.seq ?? -1
   while (copiedSeq !== undefined) {
     const rows = yield* db
       .select()
       .from(SessionMessageTable)
-      .where(
-        and(
-          eq(SessionMessageTable.session_id, event.data.parentID),
-          gt(SessionMessageTable.seq, cursor),
-          lt(SessionMessageTable.seq, copiedSeq + 1),
-          sql`${SessionMessageTable.type} != 'compaction' or json_extract(${SessionMessageTable.data}, '$.status') != 'running'`,
-        ),
-      )
+      .where(copiedRange(cursor, copiedSeq))
       .orderBy(asc(SessionMessageTable.seq))
       .limit(ForkBatchSize)
       .all()
       .pipe(Effect.orDie)
     if (rows.length === 0) break
 
-    const idMap = new Map(rows.map((row) => [row.id, SessionMessage.ID.create()]))
     yield* db
       .insert(SessionMessageTable)
       .values(
         rows.map((row) => {
           const id = idMap.get(row.id)
           if (!id) throw new Error(`Fork message ID mapping missing: ${row.id}`)
+          const content = row.type === "assistant"
+            ? (row.data as Omit<(typeof SessionMessage.Assistant)["Encoded"], "type" | "id">).content
+            : undefined
           return {
             id,
             session_id: event.data.sessionID,
@@ -259,7 +295,16 @@ const projectFork = Effect.fn("SessionProjector.projectFork")(function* (
             seq: row.seq,
             time_created: row.time_created,
             time_updated: row.time_updated,
-            data: row.data,
+            data: content ? {
+              ...row.data,
+              content: content.map((part) => part.type === "text" && part.breaks ? {
+                ...part,
+                breaks: part.breaks.flatMap((boundary) => {
+                  const after = idMap.get(boundary.after)
+                  return after === undefined ? [] : [{ ...boundary, after }]
+                }),
+              } : part),
+            } : row.data,
           }
         }),
       )
@@ -692,13 +737,25 @@ const projectTask = Effect.fn("SessionProjector.projectTask")(function* (
             Effect.map((row) => row !== undefined),
           )
   const conflict = () => Effect.die(new TaskProjectionConflict(`Invalid ${change.type} transition from ${task.state}`))
+  const handBack = (type: "progress" | "handback", excerpt: string | undefined) =>
+    Effect.gen(function* () {
+      if (!excerpt || !(yield* detached()) || !(yield* SessionTask.hasOwnedMembers(db, event.data.sessionID))) return
+      const previous = yield* db
+        .select({ excerpt: SessionTaskNotificationTable.excerpt })
+        .from(SessionTaskNotificationTable)
+        .where(and(eq(SessionTaskNotificationTable.task_session_id, event.data.sessionID), eq(SessionTaskNotificationTable.type, type)))
+        .orderBy(desc(SessionTaskNotificationTable.revision))
+        .get()
+        .pipe(Effect.orDie)
+      if (previous?.excerpt !== excerpt) yield* notify(type, excerpt)
+    })
 
   if (change.type === "started") {
     if (task.state === "starting") {
       yield* update({ state: "running", ...claim })
       return
     }
-    if (!["cancelled", "completed", "failed", "lost"].includes(task.state)) return yield* conflict()
+    if (!["supervising", "cancelled", "completed", "failed", "lost"].includes(task.state)) return yield* conflict()
     yield* update({
       state: "running",
       progress: null,
@@ -723,9 +780,15 @@ const projectTask = Effect.fn("SessionProjector.projectTask")(function* (
     yield* update({ background: true })
     return
   }
+  if (change.type === "supervising") {
+    if (task.state !== "completed" || !(yield* SessionTask.hasOwnedMembers(db, event.data.sessionID))) return yield* conflict()
+    yield* update({ state: "supervising", attempt_started: false })
+    return
+  }
   if (change.type === "progressed") {
     if (task.state !== "running") return yield* conflict()
     yield* update({ progress: change.progress.text, progress_time: change.progress.time })
+    yield* handBack("progress", change.progress.text)
     return
   }
   if (change.type === "question_asked") {
@@ -754,7 +817,7 @@ const projectTask = Effect.fn("SessionProjector.projectTask")(function* (
     return
   }
   if (change.type === "cancel_requested") {
-    if (task.state !== "starting" && task.state !== "running" && task.state !== "waiting") return yield* conflict()
+    if (task.state !== "starting" && task.state !== "running" && task.state !== "waiting" && task.state !== "supervising") return yield* conflict()
     yield* update({ state: "cancelling" })
     return
   }
@@ -765,19 +828,24 @@ const projectTask = Effect.fn("SessionProjector.projectTask")(function* (
     return
   }
   if (change.type === "completed") {
-    if (task.state !== "running") return yield* conflict()
+    if (task.state !== "running" && task.state !== "supervising") return yield* conflict()
+    if (yield* SessionTask.hasOwnedMembers(db, event.data.sessionID)) {
+      yield* update({ state: "supervising", attempt_started: false })
+      yield* handBack("handback", change.excerpt)
+      return
+    }
     yield* update({ state: "completed" })
     if (yield* detached()) yield* notify("completed", change.excerpt)
     return
   }
   if (change.type === "failed") {
-    if (task.state !== "running") return yield* conflict()
+    if (task.state !== "running" && task.state !== "supervising") return yield* conflict()
     yield* update({ state: "failed" })
     if (yield* detached())
       yield* notify("failed", change.excerpt ?? SessionOrchestration.truncateUtf8(change.error, 16 * 1024))
     return
   }
-  if (!["starting", "running", "waiting", "cancelling"].includes(task.state)) return yield* conflict()
+  if (!["starting", "running", "waiting", "supervising", "cancelling"].includes(task.state)) return yield* conflict()
   yield* update({ state: "lost" })
   yield* notify("lost", change.excerpt)
 })
@@ -819,6 +887,7 @@ const layer = Layer.effectDiscard(
             title: event.data.title,
             agent: event.data.agent,
             model: event.data.model,
+            origin: event.data.origin,
             permission:
               event.data.permissionCeiling && event.data.permissionCeiling.length > 0
                 ? SessionPermissionCeiling.denyOnly(event.data.permissionCeiling)
@@ -926,6 +995,11 @@ const layer = Layer.effectDiscard(
           .where(eq(SessionTable.id, event.data.sessionID))
           .run()
           .pipe(Effect.orDie)
+        const task = yield* db.update(SessionTaskTable)
+          .set({ revision: sql`${SessionTaskTable.revision} + 1` })
+          .where(eq(SessionTaskTable.session_id, event.data.sessionID))
+          .returning({ parentID: SessionTaskTable.parent_id }).get().pipe(Effect.orDie)
+        if (task) yield* incrementOrchestrationRevision(db, task.parentID)
       }),
     )
     yield* events.project(SessionEvent.ProfileBound, (event) =>
@@ -980,6 +1054,7 @@ const layer = Layer.effectDiscard(
             continuation: event.data.continuation,
             cache_read_reported: event.data.cacheReadReported,
             timing: event.data.timing,
+            outcome: event.data.outcome,
             cost: event.data.cost,
             tokens: event.data.tokens,
             time_created: DateTime.toEpochMillis(event.data.time),
@@ -989,6 +1064,7 @@ const layer = Layer.effectDiscard(
           .get()
           .pipe(Effect.orDie)
         if (!stored) return
+        yield* UsageStage.append(db, "session", stored.id)
         yield* db
           .insert(SessionUsageTable)
           .values({
@@ -1082,6 +1158,15 @@ const layer = Layer.effectDiscard(
       }),
     )
     yield* events.project(SessionEvent.InputConsumed, (event) => run(db, event))
+    yield* events.project(SessionEvent.DotsInstructionRejected, (event) =>
+      db.delete(SessionPendingTable).where(and(
+        eq(SessionPendingTable.id, event.data.inputID), eq(SessionPendingTable.session_id, event.data.sessionID),
+        eq(SessionPendingTable.type, "user"), sql`json_extract(${SessionPendingTable.data}, '$.metadata.inputOrigin') = 'plugin'`,
+        sql`json_extract(${SessionPendingTable.data}, '$.metadata.dotsExchange.exchangeID') = ${event.data.exchangeID}`,
+        sql`(json_extract(${SessionPendingTable.data}, '$.metadata.dotsExchange.routine.delegation.id') = ${event.data.delegationID} OR json_extract(${SessionPendingTable.data}, '$.metadata.dotsExchange.delegated.delegation.id') = ${event.data.delegationID})`,
+        sql`json_extract(${SessionPendingTable.data}, '$.metadata.dotsExchange.sessionID') = ${event.data.anchorSessionID}`,
+      )).run().pipe(Effect.orDie, Effect.asVoid),
+    )
     yield* events.project(SessionEvent.Compaction.AdmittedV1, (event) =>
       Effect.gen(function* () {
         if (event.durable === undefined)
@@ -1135,32 +1220,19 @@ const layer = Layer.effectDiscard(
     yield* events.project(SessionEvent.Tool.Input.Started, (event) => run(db, event))
     yield* events.project(SessionEvent.Tool.Input.Ended, (event) => run(db, event))
     yield* events.project(SessionEvent.Tool.Called, (event) => run(db, event))
+    yield* events.project(SessionEvent.Tool.InvocationSettled, (event) => Effect.gen(function* () {
+      yield* run(db, event)
+      if (event.data.invocation.status !== "completed") return
+      for (const change of toolFileChanges(event.data.invocation.name, event.data.invocation.structured)) {
+        yield* projectFileChange(db, event.data.sessionID, event.durable.seq, change)
+      }
+    }))
     yield* events.project(SessionEvent.Tool.Success, (event) => run(db, event))
     yield* events.project(SessionEvent.Tool.Failed, (event) => run(db, event))
     yield* events.project(SessionEvent.FileChange.Recorded, (event) => {
       if (event.durable === undefined)
         return Effect.die(new Error("Durable Session event is missing aggregate sequence"))
-      return db
-        .insert(SessionFileChangeTable)
-        .values({
-          session_id: event.data.sessionID,
-          path: event.data.change.path,
-          patch: event.data.change.patch,
-          additions: event.data.change.additions,
-          deletions: event.data.change.deletions,
-          latest_seq: event.durable.seq,
-        })
-        .onConflictDoUpdate({
-          target: [SessionFileChangeTable.session_id, SessionFileChangeTable.path],
-          set: {
-            patch: event.data.change.patch,
-            additions: sql`${SessionFileChangeTable.additions} + ${event.data.change.additions}`,
-            deletions: sql`${SessionFileChangeTable.deletions} + ${event.data.change.deletions}`,
-            latest_seq: event.durable.seq,
-          },
-        })
-        .run()
-        .pipe(Effect.orDie)
+      return projectFileChange(db, event.data.sessionID, event.durable.seq, event.data.change)
     })
     yield* events.project(SessionEvent.Reasoning.Started, (event) => run(db, event))
     yield* events.project(SessionEvent.Reasoning.Ended, (event) => run(db, event))

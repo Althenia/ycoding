@@ -7,6 +7,7 @@ import { Global } from "@ycoding-ai/core/global"
 import { ClipboardProvider, useClipboard, type ClipboardService } from "./context/clipboard"
 import type { Plugin } from "@ycoding-ai/plugin/tui"
 import { LogProvider, useLog, type LogSink } from "./context/log"
+import { logProcessWarnings } from "./util/process-warnings"
 import { ExitProvider, useExit } from "./context/exit"
 import { EpilogueProvider } from "./context/epilogue"
 import * as Selection from "./util/selection"
@@ -56,6 +57,7 @@ import { DialogModel } from "./component/dialog-model"
 import { useConnected } from "./component/use-connected"
 import { DialogMcp } from "./component/dialog-mcp"
 import { DialogStatus } from "./component/dialog-status"
+import { DotsConnectionCommand } from "./component/dialog-dots-connection"
 import { DialogConfig } from "./component/dialog-config"
 import { DialogDebug } from "./component/dialog-debug"
 import { DialogPair, type DialogPairCredentials } from "./component/dialog-pair"
@@ -64,11 +66,13 @@ import { DialogHelp } from "./ui/dialog-help"
 import open from "open"
 import { DialogAgent } from "./component/dialog-agent"
 import { DialogSessionList } from "./component/dialog-session-list"
+import { CoordinationProvider } from "./context/coordination"
 import { ThemeProvider, useTheme } from "./context/theme"
 import { Home } from "./routes/home"
 import { Session, type SessionViewportStore } from "./routes/session"
 import { ShellOutput } from "./routes/shell-output"
 import { SessionTerminalInspector } from "./routes/terminal-inspector"
+import { ProjectsScreen } from "./routes/session/projects"
 import { ProviderUsageScreen } from "./routes/session/provider-usage"
 import { SessionContextScreen } from "./routes/session/context-breakdown"
 import { WorkspacesScreen } from "./routes/workspaces"
@@ -205,6 +209,10 @@ export const run = Effect.fn("Tui.run")(function* (input: TuiInput) {
   const exit = { epilogue: undefined as string | undefined, reason: undefined as unknown }
   const result = yield* Effect.scoped(
     Effect.gen(function* () {
+      yield* Effect.acquireRelease(
+        Effect.sync(() => logProcessWarnings(log)),
+        (dispose) => Effect.sync(dispose),
+      )
       const options = {
         externalOutputMode: "passthrough",
         targetFps: 60,
@@ -345,10 +353,12 @@ export const run = Effect.fn("Tui.run")(function* (input: TuiInput) {
                                                 <LocationProvider>
                                                   <ThemeProvider mode={mode}>
                                                     <LocalProvider>
+                                                      <CoordinationProvider>
                                                       <RemoteProvider server={input.remote}>
                                                       <KeepAwakeProvider server={input.keepAwake}>
                                                       <PromptStashProvider>
                                                         <DialogProvider>
+                                                          <DotsConnectionCommand />
                                                           <FrecencyProvider>
                                                             <PromptHistoryProvider>
                                                               <PromptRefProvider>
@@ -375,6 +385,7 @@ export const run = Effect.fn("Tui.run")(function* (input: TuiInput) {
                                                       </PromptStashProvider>
                                                       </KeepAwakeProvider>
                                                       </RemoteProvider>
+                                                      </CoordinationProvider>
                                                     </LocalProvider>
                                                   </ThemeProvider>
                                                 </LocationProvider>
@@ -672,6 +683,13 @@ function App(props: { pair?: DialogPairCredentials; started: number; onData?: Tu
         run: () => {
           dialog.replace(() => <DialogSessionList />)
         },
+      },
+      {
+        name: "projects.open",
+        title: "Projects",
+        category: "Session",
+        slash: { name: "projects" },
+        run: () => route.navigate({ type: "projects", sessionID: route.data.type === "session" ? route.data.sessionID : undefined }),
       },
       {
         name: "session.new",
@@ -1302,6 +1320,9 @@ function App(props: { pair?: DialogPairCredentials; started: number; onData?: Tu
                 </Match>
                 <Match when={route.data.type === "provider-usage"}>
                   <ProviderUsageScreen />
+                </Match>
+                <Match when={route.data.type === "projects"}>
+                  <ProjectsScreen />
                 </Match>
                 <Match when={route.data.type === "session-context"}>
                   <SessionContextScreen />

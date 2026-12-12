@@ -9,6 +9,7 @@ import {
   type ProviderErrorEvent,
 } from "@ycoding-ai/ai"
 import { Money } from "@ycoding-ai/schema/money"
+import { ProviderRequest } from "@ycoding-ai/schema/provider-request"
 import { classifyProviderFailure } from "@ycoding-ai/ai/provider-error"
 import { SessionError } from "@ycoding-ai/schema/session-error"
 import { Cause, Clock, Effect, Exit, Fiber, FiberSet, Layer, Option, Schedule, Semaphore, Stream } from "effect"
@@ -22,7 +23,6 @@ import { FSUtil } from "../../fs-util"
 import { ProjectArtifactAccounting } from "../../project-artifact/accounting"
 import { ProjectArtifactSource } from "../../project-artifact/source"
 import { SessionSkill } from "../skill"
-import { QuestionTool } from "../../tool/question"
 import { ToolOutputStore } from "../../tool-output-store"
 import { InstructionState } from "../instruction-state"
 import { SessionCompaction } from "../compaction"
@@ -34,6 +34,7 @@ import { SessionEvent } from "../event"
 import { SessionPending } from "../pending"
 import { SessionProviderRequest } from "../provider-request"
 import { SessionUsageAttribution } from "../usage-attribution"
+import { SessionStepBoundary } from "../step-boundary"
 import { SessionModelRequest } from "../model-request"
 import { SessionMessage } from "../message"
 import { SessionSchema } from "../schema"
@@ -53,13 +54,19 @@ import { SessionContinuation } from "./continuation"
 import { SessionProviderState } from "../provider-state"
 import { SessionRunnerRetry } from "./retry"
 import { SessionModelFallback } from "./fallback"
+import { SessionRunnerModel } from "./model"
+import { Integration } from "../../integration"
 import type { Model } from "@ycoding-ai/schema/model"
 import { SessionUsage } from "../usage"
+import { GenerationActivity } from "../../generation-activity"
 import { SessionLiveState } from "../live-state"
 import { renderTeamObservation } from "../orchestration-view"
 import { SessionHistory } from "../history"
 import { ModelIncident } from "../../model-incident/index"
 import { MAX_STEPS_PROMPT, MAX_STEPS_RESET_PROMPT } from "./max-steps"
+import { ANSWERLESS_AFTER_RECOVERY_MESSAGE, UNSETTLED_STEP_MESSAGE } from "./unfinished-ending"
+import { DotsPeer } from "../../dots/peer"
+import { DotsContext } from "../../dots/context"
 import { and, eq, inArray, sql } from "drizzle-orm"
 
 type StepEnd = {
@@ -69,11 +76,12 @@ type StepEnd = {
 
 type AttemptState = {
   current?: SessionProviderRequest.Tracker
-  completeFallback?: () => Effect.Effect<void>
+  completeFallback?: (outcome: ProviderRequest.Outcome) => Effect.Effect<void>
   accountIdentityDigest?: string
   mixedAccountProvenance?: boolean
   contextBreakdown?: ReturnType<typeof SessionContextPressure.breakdown>
   attempts: number
+  authRefresh?: "used"
   continuationFallback?: boolean
   overflowRecovery?: "pending" | "used"
   skills?: ReadonlyArray<Skill.ID>
@@ -90,12 +98,35 @@ type Route = {
 
 type RecoveryMode = "normal" | "terminal-response" | "provider"
 const isContextSource = (value: unknown): value is SessionHistory.ObservationSource =>
-  value === "session-state" || value === "team-view" || value === "step-limit"
+  value === "session-state" || value === "team-view" || value === "step-limit" || value === "dots"
+
+const unfinishedAssistant = (message: SessionMessage.Info | undefined) =>
+  message?.type === "assistant" &&
+  !message.content.some((part) => part.type === "tool") &&
+  (message.error !== undefined ||
+    !message.content.some((part) => part.type === "text" && part.text.trim().length > 0))
+
+const withoutUnfinishedAssistantTail = <Prepared extends { readonly request: LLMRequest }>(
+  prepared: Prepared,
+  history: ReadonlyArray<SessionMessage.Info>,
+): Prepared => {
+  const messages = prepared.request.messages
+  const tail =
+    messages.findLastIndex(
+      (message) =>
+        message.role !== "system" &&
+        !(message.role === "assistant" && unfinishedAssistant(history.find((entry) => entry.id === message.id))),
+    ) + 1
+  const kept = [...messages.slice(0, tail), ...messages.slice(tail).filter((message) => message.role === "system")]
+  if (kept.length === messages.length) return prepared
+  return { ...prepared, request: LLMRequest.update(prepared.request, { messages: kept }) }
+}
 
 const layer = Layer.effect(
   Service,
   Effect.gen(function* () {
     const events = yield* EventRuntime.Service
+    const stepBoundary = yield* SessionStepBoundary.Service
     const llm = yield* LLMClient.Service
     const store = yield* SessionStore.Service
     const context = yield* SessionContext.Service
@@ -103,11 +134,13 @@ const layer = Layer.effect(
     const snapshots = yield* Snapshot.Service
     const database = yield* Database.Service
     const db = database.db
+    const dotsContext = DotsContext.make({ db, events })
     const compaction = yield* SessionCompaction.Service
     const compactionJobs = yield* SessionCompactionJob.Service
     const config = yield* Config.Service
     const title = yield* SessionTitle.Service
     const providerRequests = yield* SessionProviderRequest.Service
+    const activity = yield* GenerationActivity.Service
     const continuation = yield* SessionContinuation.Service
     const liveState = yield* SessionLiveState.Service
     const skills = yield* Skill.Service
@@ -115,6 +148,7 @@ const layer = Layer.effect(
     const permission = yield* Permission.Service
     const accounting = yield* ProjectArtifactAccounting.Service
     const artifactSource = yield* ProjectArtifactSource.Service
+    const integrations = yield* Integration.Service
     const resolveRequestedSkills = Effect.fn("SessionRunner.resolveRequestedSkills")(function* (
       selected: SessionContext.Selection,
       ids: ReadonlyArray<Skill.ID>,
@@ -194,14 +228,6 @@ const layer = Layer.effect(
         }
       }
     })
-    // Declining an interactive prompt halts the drain instead of becoming model-facing tool output.
-    const isUserDeclined = (cause: Cause.Cause<unknown>) =>
-      cause.reasons.some(
-        (reason) =>
-          Cause.isDieReason(reason) &&
-          (reason.defect instanceof Permission.DeclinedError || reason.defect instanceof QuestionTool.CancelledError),
-      )
-
     const appendContextObservations = Effect.fn("SessionRunner.appendContextObservations")(function* (
       selected: SessionContext.Selection,
       step: number,
@@ -263,6 +289,7 @@ const layer = Layer.effect(
           }),
         { discard: true },
       )
+      yield* dotsContext.observe(selected.session.id, { state: "disabled", reason: "tool_unavailable" })
     })
 
     const attemptStep = Effect.fn("SessionRunner.attemptStep")(function* (
@@ -275,27 +302,20 @@ const layer = Layer.effect(
       recoveryMode: RecoveryMode = "normal",
       onPromotion?: () => void,
     ) {
-      const selected = yield* context.select(sessionID)
-      requestTrackerState.agent = selected.agent.id
+      let selected = yield* context.select(sessionID)
       const route = requestTrackerState.route
-      const selectedModel = selected.session.model
-      if (
-        route.primary !== undefined &&
-        selectedModel !== undefined &&
-        (route.primary.providerID !== selectedModel.providerID || route.primary.id !== selectedModel.id)
-      ) {
-        route.primary = undefined
-        route.model = undefined
-        route.tried.length = 0
-      }
       // Establish what the model knows before admitting what the user said, so
       // a blocked first step leaves pending inputs untouched.
       yield* InstructionState.prepare(db, events, selected.instructions, selected.session.id)
       let currentStep = step
       let promoted = 0
+      let resetting = 0
       const inputSkills = new Map<string, ReadonlyArray<Skill.Info>>()
+      const dispatchInputs = new Set<SessionMessage.ID>()
       const prepareInput = Effect.fn("SessionRunner.prepareInput")(function* (entry: SessionPending.Info) {
+        if (DotsPeer.resetsStepAllowance(entry)) resetting++
         if (entry.type !== "user") return
+        if (entry.data.metadata?.inputOrigin === "coordination") dispatchInputs.add(entry.id)
         const requested = SessionSkill.selected(entry.data.metadata)
         if (!requested.length && !entry.data.text.includes("$")) return
         const catalog = yield* skills.list()
@@ -336,9 +356,27 @@ const layer = Layer.effect(
           )
         }
         if (promoted > 0) {
-          currentStep = 1
+          if (resetting > 0) currentStep = 1
+          if (selected.modelOverride !== undefined || dispatchInputs.size > 0) {
+            selected = yield* context.select(sessionID)
+            yield* InstructionState.prepare(db, events, selected.instructions, selected.session.id)
+          }
           onPromotion?.()
         }
+      }
+      requestTrackerState.agent = selected.agent.id
+      const selectedModel = selected.modelOverride ?? selected.session.model
+      if (
+        route.primary !== undefined &&
+        selectedModel !== undefined &&
+        (route.primary.providerID !== selectedModel.providerID ||
+          route.primary.id !== selectedModel.id ||
+          route.primary.profile !== selectedModel.profile ||
+          route.primary.variant !== selectedModel.variant)
+      ) {
+        route.primary = undefined
+        route.model = undefined
+        route.tried.length = 0
       }
       if (!promotion && requestTrackerState.skills?.length)
         yield* activateRequestedSkills(selected, requestTrackerState.skills, yield* skills.list())
@@ -348,7 +386,7 @@ const layer = Layer.effect(
         Effect.gen(function* () {
           const primary = route.primary ?? attempted
           const next =
-            recoveryMode === "terminal-response"
+            recoveryMode === "terminal-response" || selected.modelOverride !== undefined
               ? undefined
               : SessionModelFallback.next(configEntries, primary, [...route.tried, attempted])
           if (next === undefined) return undefined
@@ -392,24 +430,31 @@ const layer = Layer.effect(
       const attempting = initialContext.model.ref
       const primary = (route.primary ??= selectedModel ?? attempting)
       route.attempting = attempting
+      const fromProjectedHistory = promotion === undefined
       const prepare = (loaded: SessionContext.Loaded, fullRebase = false) =>
-        modelRequests.prepare({
-          context: loaded,
-          step: currentStep,
-          execution,
-          disableContinuation:
-            fullRebase ||
-            requestTrackerState.continuationFallback === true ||
-            recoveryMode !== "normal" ||
-            route.model !== undefined,
-          terminalResponseRecovery: recoveryMode === "terminal-response",
-        })
+        modelRequests
+          .prepare({
+            context: loaded,
+            step: currentStep,
+            execution,
+            disableContinuation:
+              fullRebase ||
+              requestTrackerState.continuationFallback === true ||
+              recoveryMode !== "normal" ||
+              route.model !== undefined,
+            terminalResponseRecovery: recoveryMode === "terminal-response",
+          })
+          .pipe(
+            Effect.map((prepared) =>
+              fromProjectedHistory ? withoutUnfinishedAssistantTail(prepared, loaded.messages) : prepared,
+            ),
+          )
       const initialPrepared = yield* prepare(initialContext)
       const limits = initialContext.model.model.route.defaults.limits
       const compactionPolicy = SessionContextPressure.policy(configEntries)
       const lastProviderInput = SessionCacheDiagnostics.latestAssistant(initialContext.messages)?.tokens
       const fallbackNext =
-        recoveryMode === "terminal-response"
+        recoveryMode === "terminal-response" || selected.modelOverride !== undefined
           ? undefined
           : SessionModelFallback.next(configEntries, primary, [...route.tried, attempting])
       if (
@@ -548,6 +593,7 @@ const layer = Layer.effect(
       const ownedToolFibers: Array<Fiber.Fiber<void, ToolOutputStore.Error>> = []
       const providerStateCaptures: SessionProviderState.CaptureInput[] = []
       let needsContinuation = false
+      let rejectedRecoveryTool = false
       const publisher = createLLMEventPublisher(events, {
         sessionID: session.id,
         agent: agent.id,
@@ -571,6 +617,7 @@ const layer = Layer.effect(
         },
       })
       const publication = Semaphore.makeUnsafe(1)
+      yield* Effect.acquireRelease(events.listen(publisher.observe), (unsubscribe) => unsubscribe)
       // Durable publishes are serialized so tool fibers and step settlement never interleave
       // mid-event.
       const serialized = <A, E, R>(effect: Effect.Effect<A, E, R>) => publication.withPermit(effect)
@@ -585,51 +632,43 @@ const layer = Layer.effect(
       })
       let overflowFailure: ProviderErrorEvent | undefined
       let continuationFailure: ProviderErrorEvent | undefined
-      let firstTextNs: bigint | undefined
-      let firstReasoningNs: bigint | undefined
-      let firstToolInputNs: bigint | undefined
-      let streamedOutput = ""
-      const streamedToolInputs = new Set<string>()
-      let generationTiming: ReturnType<typeof SessionUsage.generationTiming>
-      let generationUsage: Extract<LLMEvent, { type: "step-finish" }>["usage"]
-      let generationEndedNs: bigint | undefined
-      let generationDiagnosticsPublished = false
-      const publishGenerationDiagnostics = Effect.fnUntraced(function* () {
-        if (generationDiagnosticsPublished) return
-        generationTiming = SessionUsage.generationTiming(generationUsage, {
-          text: firstTextNs,
-          reasoning: firstReasoningNs,
-          toolInput: firstToolInputNs,
-          started: generationStartedNs,
-          ended: generationEndedNs ?? (yield* Clock.currentTimeNanos),
-          streamedOutput,
-        })
+      const recentGeneration = yield* providerRequests.recentSteps(session.id, effective.ref)
+      const previousDiagnostics = yield* store.diagnostics(session.id)
+      const previousSpeed = SessionCacheDiagnostics.generationSpeed(recentGeneration, { model: effective.ref })!
+      const previous = previousDiagnostics ?? SessionCacheDiagnostics.calculate({
+        model: effective.ref, tokens: SessionUsage.tokens(undefined), estimatedCost: Money.USD.zero,
+      })
+      const meter = yield* activity.start({
+        requestID: ProviderRequest.ID.make(requestTracker.requestID),
+        attempt: requestTrackerState.attempts + 1,
+        model: effective.ref,
+      })
+      yield* requestTracker.attachMeter(meter)
+      let lastPublishedNs: bigint | undefined
+      const publishLiveGeneration = Effect.fnUntraced(function* () {
+        lastPublishedNs = yield* Clock.currentTimeNanos
         const settlement = publisher.stepSettlement()
+        const base = settlement ? SessionCacheDiagnostics.calculate({
+          model: effective.ref,
+          tokens: settlement.tokens,
+          estimatedCost: stepUsage(settlement).cost,
+          contextLimit: effectiveModel.route.defaults.limits?.context,
+          contextBreakdown,
+          routeID: effectiveModel.route.id,
+          providerCache: providerCache(settlement),
+        }) : previous
         yield* serialized(events.publish(SessionEvent.DiagnosticsUpdated, {
           sessionID: session.id,
-          diagnostics: SessionCacheDiagnostics.calculate({
-            model: effective.ref,
-            tokens: settlement?.tokens ?? SessionUsage.tokens(undefined),
-            estimatedCost: settlement ? stepUsage(settlement).cost : Money.USD.zero,
-            contextLimit: effectiveModel.route.defaults.limits?.context,
-            contextBreakdown,
-            routeID: effectiveModel.route.id,
-            providerCache: settlement ? providerCache(settlement) : undefined,
-            generationSpeed: SessionCacheDiagnostics.generationSpeed(
-              yield* providerRequests.recentSteps(session.id, effective.ref),
-              { model: effective.ref, timing: { ...settlement?.timing, ...generationTiming } },
-            ),
-          }),
+          diagnostics: { ...base, generationSpeed: { ...previousSpeed, live: meter.live() } },
         }))
-        generationDiagnosticsPublished = true
       })
       const [consumedInputID, ...remainingConsumedInputIDs] = consumedInputIDs
       let inputConsumptionPending = consumedInputID !== undefined
       requestTrackerState.attempts += 1
-      const generationStartedNs = yield* Clock.currentTimeNanos
-      const providerStream = llm.stream(prepared.request).pipe(
-        Stream.runForEach((event) =>
+      const providerStream = publishLiveGeneration().pipe(
+        Effect.andThen(llm.stream(prepared.request).pipe(Stream.runForEach((event) =>
           Effect.gen(function* () {
+            const receivedNs = yield* Clock.currentTimeNanos
             if (inputConsumptionPending && consumedInputID) {
               inputConsumptionPending = false
               yield* serialized(
@@ -667,25 +706,11 @@ const layer = Layer.effect(
               )
                 yield* failure
             }
-            if (event.type === "text-delta" || event.type === "reasoning-delta" || event.type === "tool-input-delta")
-              streamedOutput += event.text
-            if (event.type === "tool-input-delta" && event.text.length > 0) streamedToolInputs.add(event.id)
-            if (event.type === "tool-call" && !streamedToolInputs.has(event.id))
-              streamedOutput += JSON.stringify(event.input) ?? ""
-            if (event.type === "text-delta" && event.text.length > 0 && firstTextNs === undefined)
-              firstTextNs = yield* Clock.currentTimeNanos
-            if (event.type === "reasoning-delta" && event.text.length > 0 && firstReasoningNs === undefined)
-              firstReasoningNs = yield* Clock.currentTimeNanos
-            if (event.type === "tool-input-delta" && event.text.length > 0 && firstToolInputNs === undefined)
-              firstToolInputNs = yield* Clock.currentTimeNanos
-            const receivedNs = yield* Clock.currentTimeNanos
-            if (LLMEvent.is.stepFinish(event)) {
-              generationUsage = event.usage
-              generationEndedNs = receivedNs
-            }
-            if (LLMEvent.is.providerError(event)) generationEndedNs ??= receivedNs
+            const change = meter.observe(event, receivedNs)
+            if (change === "phase" ||
+              (change === "output" && (lastPublishedNs === undefined || receivedNs - lastPublishedNs >= 250_000_000n)))
+              yield* publishLiveGeneration()
             yield* publish(event)
-            if (LLMEvent.is.stepFinish(event)) yield* publishGenerationDiagnostics()
             if (LLMEvent.is.toolInputError(event)) {
               if (prepared.resolveToolCall(event.name).type === "settle") needsContinuation = true
               return
@@ -694,7 +719,7 @@ const layer = Layer.effect(
             const tool = prepared.resolveToolCall(event.name)
             if (tool.type === "reject") {
               yield* serialized(publisher.failUnsettledTools(tool.error))
-              if (recoveryMode === "terminal-response") yield* serialized(publisher.failAssistant(tool.error))
+              if (recoveryMode === "terminal-response") rejectedRecoveryTool = true
               return
             }
             needsContinuation = true
@@ -709,8 +734,7 @@ const layer = Layer.effect(
                     call: event,
                     progress: (update) =>
                       serialized(
-                        events.publish(SessionEvent.Tool.Progress, {
-                          sessionID: session.id,
+                        publisher.progress({
                           assistantMessageID,
                           callID: event.id,
                           structured: { ...update.structured },
@@ -734,15 +758,14 @@ const layer = Layer.effect(
               ).pipe(FiberSet.run(toolFibers)),
             )
           }),
-        ),
-        Effect.onExit(() => Effect.gen(function* () {
-          generationEndedNs ??= yield* Clock.currentTimeNanos
-        })),
+        ))),
         Effect.ensuring(serialized(publisher.flush())),
         Effect.onExit(() => requestTracker.settle()),
       )
 
+      let requestCompleted = false
       const completeProviderRequest = (
+        outcome: ProviderRequest.Outcome,
         settlement?: NonNullable<ReturnType<typeof publisher.stepSettlement>>,
         override?: "provider-not-reported" | "retry-fallback",
       ) => {
@@ -770,7 +793,11 @@ const layer = Layer.effect(
                     ? "provider-not-reported"
                     : undefined)
         return Effect.gen(function* () {
-          yield* publishGenerationDiagnostics()
+          if (requestCompleted) return
+          requestCompleted = true
+          meter.settle(outcome, yield* Clock.currentTimeNanos)
+          const timing = meter.timing()
+          const received = timing?.receivedOutput
           yield* requestTracker.complete({
             assistantMessageID: publisher.currentMessageID(),
             connectionIdentityDigest: requestTrackerState.mixedAccountProvenance
@@ -786,13 +813,33 @@ const layer = Layer.effect(
                   : "full",
             ...(invalidation === undefined ? {} : { invalidation }),
             ...(cache === undefined ? {} : { cacheReadReported: cache.readReported }),
-            ...(settlement?.timing === undefined && generationTiming === undefined
+            ...(settlement?.timing === undefined && timing === undefined
               ? {}
-              : { timing: { ...settlement?.timing, ...generationTiming } }),
+              : { timing: { ...settlement?.timing, ...timing } }),
+            outcome,
           })
+          const generationSpeed = {
+            ...SessionCacheDiagnostics.generationSpeed(recentGeneration,
+              { model: effective.ref, timing: received ? { receivedOutput: received } : undefined })!,
+            live: meter.live(),
+          }
+          yield* serialized(events.publish(SessionEvent.DiagnosticsUpdated, {
+            sessionID: session.id,
+            diagnostics: settlement ? SessionCacheDiagnostics.calculate({
+              model: effective.ref,
+              tokens: settlement.tokens,
+              estimatedCost: stepUsage(settlement).cost,
+              contextLimit: effectiveModel.route.defaults.limits?.context,
+              contextBreakdown,
+              routeID: effectiveModel.route.id,
+              providerCache: providerCache(settlement),
+              generationSpeed,
+            }) : { ...previous, generationSpeed },
+          }))
         })
       }
-      requestTrackerState.completeFallback = () => completeProviderRequest(publisher.stepSettlement(), "retry-fallback")
+      requestTrackerState.completeFallback = (outcome) =>
+        completeProviderRequest(outcome, publisher.stepSettlement(), "retry-fallback")
 
       const captureStepEnd = Effect.fnUntraced(function* () {
         const snapshot = yield* snapshots.capture()
@@ -843,7 +890,7 @@ const layer = Layer.effect(
               },
             ),
           )
-          yield* completeProviderRequest(settlement)
+          yield* completeProviderRequest("completed", settlement)
         })
 
       return yield* Effect.uninterruptibleMask((restore) =>
@@ -856,6 +903,14 @@ const layer = Layer.effect(
           const streamInterrupted = stream._tag === "Failure" && Cause.hasInterrupts(stream.cause)
           const streamSettlementFailure =
             streamFailure ?? (stream._tag === "Failure" && !streamInterrupted ? Cause.squash(stream.cause) : undefined)
+          const streamOutcome = streamInterrupted
+            ? "cancelled"
+            : stream._tag === "Failure" || overflowFailure || continuationFailure || publisher.hasProviderError() ||
+                publisher.stepSettlement() === undefined
+              ? "failed"
+              : undefined
+          if (streamOutcome !== undefined) meter.settle(streamOutcome, yield* Clock.currentTimeNanos)
+          yield* publishLiveGeneration()
           const llmFailure = streamFailure instanceof LLMError ? streamFailure : undefined
           const contextOverflowFailure =
             overflowFailure !== undefined || (llmFailure !== undefined && isContextOverflowFailure(llmFailure))
@@ -916,8 +971,39 @@ const layer = Layer.effect(
           // thrown LLM failure records the assistant failure unless a provider error was
           // already recorded from the stream. Terminal publication waits for owned tools.
           if (overflowFailure && !overflowLimit) yield* publish(overflowFailure)
+          const rejectedOAuth =
+            llmFailure !== undefined &&
+            !streamInterrupted &&
+            !publisher.hasProviderError() &&
+            !publisher.hasRetryEvidence() &&
+            llmFailure.reason._tag === "Authentication" &&
+            llmFailure.reason.kind === "invalid"
+              ? resolved.oauth
+              : undefined
+          const refreshed =
+            rejectedOAuth === undefined
+              ? undefined
+              : requestTrackerState.authRefresh === undefined
+                ? yield* integrations.connection.refresh(rejectedOAuth.credentialID)
+                : { status: "failed" as const, message: "the provider rejected the refreshed sign-in" }
+          if (refreshed !== undefined) requestTrackerState.authRefresh = "used"
+          if (refreshed?.status === "refreshed")
+            return {
+              _tag: "RestartAfterRefresh",
+              step: currentStep,
+              promoted,
+              assistantMessageID: publisher.hasStepStarted() ? yield* publisher.startAssistant() : undefined,
+            } as const
+          const reconnect =
+            rejectedOAuth !== undefined && refreshed?.status === "failed"
+              ? new SessionRunnerModel.ReconnectRequiredError({
+                  providerID: resolved.ref.providerID,
+                  providerName: rejectedOAuth.providerName,
+                  detail: refreshed.message,
+                })
+              : undefined
           if (llmFailure && !streamInterrupted && !publisher.hasProviderError()) {
-            const error = toSessionError(llmFailure)
+            const error = toSessionError(reconnect ?? llmFailure)
             if (fallbackNext !== undefined && !publisher.hasRetryEvidence() && SessionModelFallback.immediate(llmFailure)) {
               yield* serialized(publisher.flush())
               return {
@@ -970,10 +1056,9 @@ const layer = Layer.effect(
               ? [settled.cause]
               : settled.value.flatMap((exit) => (exit._tag === "Failure" ? [exit.cause] : []))
           const toolsInterrupted = settledCauses.some(Cause.hasInterrupts)
-          const userDeclined = settledCauses.some(isUserDeclined)
 
           if (settled._tag === "Failure") yield* FiberSet.clear(toolFibers)
-          if (userDeclined || streamInterrupted || toolsInterrupted) {
+          if (streamInterrupted || toolsInterrupted) {
             yield* serialized(publisher.failUnsettledTools({ type: "aborted", message: "Tool execution interrupted" }))
             yield* serialized(publisher.failAssistant({ type: "aborted", message: "Step interrupted" }))
           }
@@ -981,7 +1066,7 @@ const layer = Layer.effect(
           // implementation becomes a failed tool call the model can read, and the step still
           // settles so the model may recover. A typed infrastructure failure (tool output
           // could not be persisted) also fails the assistant and then fails the drain.
-          const settledFailure = settledCauses.find((cause) => !Cause.hasInterrupts(cause) && !isUserDeclined(cause))
+          const settledFailure = settledCauses.find((cause) => !Cause.hasInterrupts(cause))
           const infraError =
             settledFailure === undefined ? undefined : Option.getOrUndefined(Cause.findErrorOption(settledFailure))
           if (settledFailure !== undefined) {
@@ -1028,8 +1113,10 @@ const layer = Layer.effect(
           const missingSettlement =
             stream._tag === "Success" && !providerFailed && publisher.stepSettlement() === undefined
           let carriedStepFailure: SessionError.Error | undefined
+          let unfinishedEnding = false
           if (missingSettlement && !publisher.stepFailure()) {
-            const error = { type: "provider.invalid-output", message: "Provider did not settle the step" } as const
+            unfinishedEnding = !(recoveryMode === "terminal-response" && needsContinuation)
+            const error = { type: "provider.invalid-output", message: UNSETTLED_STEP_MESSAGE } as const
             if (publisher.hasStepStarted()) yield* serialized(publisher.failAssistant(error))
             if (!publisher.hasStepStarted() && assistantMessageID !== undefined) {
               carriedStepFailure = error
@@ -1045,20 +1132,30 @@ const layer = Layer.effect(
             }
           }
           const existingStepFailure = publisher.stepFailure() ?? carriedStepFailure
+          const explicitSilentReply =
+            publisher.stepSettlement()?.finish === "stop" &&
+            !publisher.hasRetryEvidence() &&
+            !publisher.hasOutputContent() &&
+            !needsContinuation
           if (
             recoveryMode === "terminal-response" &&
             !existingStepFailure &&
-            (!publisher.stepSettlement() || !publisher.hasAssistantText() || needsContinuation)
-          )
+            !explicitSilentReply &&
+            (!publisher.stepSettlement() || !publisher.hasAssistantText() || needsContinuation || rejectedRecoveryTool)
+          ) {
+            unfinishedEnding = !needsContinuation && stream._tag === "Success"
             yield* serialized(
               publisher.failAssistant({
                 type: "provider.invalid-output",
-                message:
-                  "The provider returned no answer after text-only recovery. Retry the request or choose another model.",
+                message: ANSWERLESS_AFTER_RECOVERY_MESSAGE,
               }),
             )
+          }
           const stepFailure = publisher.stepFailure() ?? carriedStepFailure
           const stepSettlement = publisher.stepSettlement()
+          const failureOutcome = streamInterrupted || toolsInterrupted || stepFailure?.type === "aborted"
+            ? "cancelled"
+            : "failed"
           if (stepSettlement && !stepFailure) yield* publishStepEnd(stepSettlement, yield* captureStepEnd())
           if (stepFailure && carriedStepFailure === undefined) {
             const end = yield* captureStepEnd()
@@ -1071,50 +1168,41 @@ const layer = Layer.effect(
                 ...end,
               }),
             )
-            yield* completeProviderRequest(stepSettlement)
+            yield* completeProviderRequest(failureOutcome, stepSettlement)
           }
           if (!stepSettlement) {
-            yield* completeProviderRequest(undefined, "provider-not-reported")
+            yield* completeProviderRequest(failureOutcome, undefined, "provider-not-reported")
           }
 
           const recoverableTerminalSilence =
             recoveryMode !== "terminal-response" &&
             missingSettlement &&
-            !publisher.hasAssistantText() &&
             !needsContinuation &&
             (!publisher.hasStepStarted() || stepFailure?.type === "provider.invalid-output")
-          const promotePendingSteerAfterExhaustedRecovery =
-            recoveryMode === "terminal-response" &&
-            !publisher.hasAssistantText() &&
-            !needsContinuation &&
-            stepFailure?.type === "provider.invalid-output" &&
-            (yield* SessionPending.has(db, session.id, "steer"))
+          const settledIncomplete = unfinishedEnding && !recoverableTerminalSilence
           const promotePendingSteerAfterProviderRecovery =
             recoveryMode === "provider" &&
             postOutputProviderFailure &&
             (yield* SessionPending.has(db, session.id, "steer"))
           if (overflowLimit) return yield* new StepFailedError({ error: overflowLimit })
           if (streamInterrupted) return yield* Effect.interrupt
+          if (reconnect) return yield* reconnect
           if (stream._tag === "Failure" && !recoverableProviderFailure && !promotePendingSteerAfterProviderRecovery)
             return yield* Effect.failCause(stream.cause)
-          if (userDeclined) return yield* Effect.interrupt
           if ((toolsInterrupted || infraError !== undefined) && settledFailure)
             return yield* Effect.failCause(settledFailure)
           if (toolsInterrupted && settled._tag === "Failure") return yield* Effect.failCause(settled.cause)
           if (
             stepFailure &&
             !recoverableTerminalSilence &&
-            !promotePendingSteerAfterExhaustedRecovery &&
+            !settledIncomplete &&
             !promotePendingSteerAfterProviderRecovery &&
             !recoverableProviderFailure
           )
             return yield* new StepFailedError({ error: stepFailure })
           return {
             _tag: "Completed",
-            needsContinuation:
-              needsContinuation ||
-              promotePendingSteerAfterExhaustedRecovery ||
-              promotePendingSteerAfterProviderRecovery,
+            needsContinuation: needsContinuation || promotePendingSteerAfterProviderRecovery,
             step: currentStep,
             promoted,
             providerRecovery: recoverableProviderFailure
@@ -1133,7 +1221,7 @@ const layer = Layer.effect(
       )
     }, Effect.scoped)
 
-    const runStep = Effect.fnUntraced(function* (
+    const runStepUnlocked = Effect.fnUntraced(function* (
       sessionID: SessionSchema.ID,
       promotion: SessionPending.Delivery | undefined,
       step: number,
@@ -1164,8 +1252,8 @@ const layer = Layer.effect(
             error: failure.error,
           } as const
         })
-      const completeRetryFallback = () =>
-        requestTrackerState.completeFallback?.() ?? requestTrackerState.current?.complete({
+      const completeRetryFallback = (outcome: ProviderRequest.Outcome) =>
+        requestTrackerState.completeFallback?.(outcome) ?? requestTrackerState.current?.complete({
           assistantMessageID,
           connectionIdentityDigest: requestTrackerState.mixedAccountProvenance
             ? null
@@ -1174,6 +1262,7 @@ const layer = Layer.effect(
           continuation: "fallback",
           cost: Money.USD.zero,
           tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
+          outcome,
         }) ?? Effect.void
       const settleOpenStep = (cause: Cause.Cause<unknown>) =>
         Effect.gen(function* () {
@@ -1181,7 +1270,7 @@ const layer = Layer.effect(
           if (openAssistantID === undefined) return
           const found = yield* store.message(openAssistantID)
           if (found?.message.type !== "assistant" || found.message.time.completed !== undefined) return
-          yield* completeRetryFallback()
+          yield* completeRetryFallback(Cause.hasInterrupts(cause) ? "cancelled" : "failed")
           yield* events.publish(SessionEvent.Step.Failed, {
             sessionID,
             assistantMessageID: openAssistantID,
@@ -1237,7 +1326,7 @@ const layer = Layer.effect(
           requestTrackerState.continuationFallback = true
           assistantMessageID = attempt.assistantMessageID ?? assistantMessageID
         }
-        if (attempt._tag === "RestartAfterOverflow")
+        if (attempt._tag === "RestartAfterOverflow" || attempt._tag === "RestartAfterRefresh")
           assistantMessageID = attempt.assistantMessageID ?? assistantMessageID
         if (attempt._tag === "RestartWithFallback") {
           assistantMessageID = attempt.assistantMessageID
@@ -1250,6 +1339,7 @@ const layer = Layer.effect(
                 continuation: "fallback",
                 cost: Money.USD.zero,
                 tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
+                outcome: "failed",
               }) ?? Effect.void
               const agent = requestTrackerState.agent
               const time = yield* Clock.currentTimeMillis
@@ -1296,6 +1386,9 @@ const layer = Layer.effect(
         Effect.onError((cause) => settleOpenStep(cause)),
       )
     })
+
+    const runStep = (...args: Parameters<typeof runStepUnlocked>) =>
+      stepBoundary.withStep(args[0], runStepUnlocked(...args))
 
     // Execution lifecycle is published per busy period by SessionExecution, not per drain here.
     const drainExecution = Effect.fn("SessionRunner.drainExecution")(function* (
@@ -1388,7 +1481,9 @@ export const node = makeLocationNode({
   layer,
   deps: [
     EventRuntime.node,
+    SessionStepBoundary.node,
     llmClient,
+    GenerationActivity.node,
     SessionContext.node,
     SessionLiveState.node,
     SessionModelRequest.node,
@@ -1408,6 +1503,7 @@ export const node = makeLocationNode({
     Permission.node,
     ProjectArtifactAccounting.node,
     ProjectArtifactSource.node,
+    Integration.node,
   ],
 })
 

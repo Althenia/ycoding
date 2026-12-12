@@ -1,4 +1,4 @@
-import { Cause, DateTime, Effect, Layer, Option, Schema, Context, Stream, Scope } from "effect"
+import { DateTime, Effect, Layer, Option, Schema, Context, Stream, Scope } from "effect"
 import { ListAnchor } from "@ycoding-ai/schema/session"
 import { History } from "@ycoding-ai/schema/session-compaction"
 import { Event } from "@ycoding-ai/schema/event"
@@ -7,16 +7,28 @@ import { Money } from "@ycoding-ai/schema/money"
 import { ID, type Admission, type Result } from "@ycoding-ai/schema/session-compaction"
 import { and, asc, desc, eq, gt, gte, inArray, isNull, like, lt, or, sql, type SQL } from "drizzle-orm"
 import { Project } from "../project"
+import { CoordinationService } from "../coordination/index"
 import { Workspace } from "../workspace"
 import { CatalogModel } from "../model"
-import { Provider } from "../provider"
 import { Location } from "../location"
 import { SessionMessage } from "./message"
 import { InstructionState } from "./instruction-state"
 import { SessionPermissionCeiling } from "./permission-ceiling"
 import { SessionProviderRequest } from "./provider-request"
 import { SessionUsage } from "./usage"
-import { SessionUsageRead, type Aggregate, type PricingRef } from "./usage-read"
+import { SessionCacheDiagnostics } from "./cache-diagnostics"
+import { SessionUsageRead } from "./usage-read"
+import type { PricingRef } from "./usage-read"
+import {
+  combineUsage,
+  correctedUsage,
+  reportFormatter,
+  reportRow,
+  usageMetrics,
+  usageReportGroup,
+  usageSummary,
+} from "./usage-projection"
+import type { Cell as UsageCell, Unpriced as UsageUnpriced } from "./usage-read"
 import { SessionUsagePricing } from "./usage-pricing"
 import { ProviderRequest } from "@ycoding-ai/schema/provider-request"
 import type { UsageAccounting } from "@ycoding-ai/schema/usage-accounting"
@@ -25,6 +37,7 @@ import { SessionUsageAttribution } from "./usage-attribution"
 import { RetentionSettings } from "../retention-settings"
 import { SqlError } from "effect/unstable/sql/SqlError"
 import { SessionAutonomy } from "./autonomy"
+import type { DecisionMode } from "@ycoding-ai/schema/session-autonomy"
 import { SessionCompactionJob } from "./compaction-job"
 import { SessionCompactionExecution } from "./compaction-execution"
 import { SessionCompaction } from "./compaction"
@@ -136,6 +149,7 @@ const ListInputBase = {
   order: Schema.Literals(["asc", "desc"]).pipe(Schema.optional),
   parentID: Schema.NullOr(SessionSchema.ID).pipe(Schema.optional),
   anchor: ListAnchor.pipe(Schema.optional),
+  background: Schema.Literals(["include", "exclude"]).pipe(Schema.optional),
 }
 
 const ListDirectoryInput = Schema.Struct({
@@ -161,6 +175,8 @@ type CreateBaseInput = {
   model?: CatalogModel.Ref
   profileBinding?: SessionEvent.ProfileBinding
   permissionCeiling?: SessionSchema.Info["permissionCeiling"]
+  native?: { readonly validate: () => Effect.Effect<boolean> }
+  origin?: SessionSchema.Info["origin"]
 }
 type CreateInput = CreateBaseInput &
   ({ location: Location.Ref; parentID?: never } | { parentID: SessionSchema.ID; location?: never })
@@ -188,15 +204,13 @@ type ForkInput = {
 
 type AutonomyInput = {
   sessionID: SessionSchema.ID
-  yolo?: boolean
+  permissions?: DecisionMode
+  guardrails?: DecisionMode
+  answers?: DecisionMode
   /** A string calculates and replaces the objective; true resumes the retained one; null stops it. */
   goal?: string | null | true
   maxNoProgress?: number
-  mode?: "normal" | "yolo" | "goal"
   sleep?: boolean
-  autoAnswer?: boolean
-  autoPermission?: boolean
-  autoGuardrail?: boolean
 }
 
 export class OperationUnavailableError extends Schema.TaggedErrorClass<OperationUnavailableError>()(
@@ -378,6 +392,18 @@ export interface Interface {
     SessionModelSwitch.Outcome,
     NotFoundError | MessageDecodeError | SessionRunnerModel.Error | CompactionConflictError
   >
+  readonly selectModelAtBoundary: (input: {
+    sessionID: SessionSchema.ID
+    expectedModel: CatalogModel.Ref
+    model: CatalogModel.Ref
+    connectionIdentityDigest: string
+    targetBinding?: SessionEvent.ProfileBinding
+    expectedBinding?: SessionEvent.ProfileBinding | null
+    guard: Effect.Effect<boolean>
+  }) => Effect.Effect<
+    SessionModelSwitch.Outcome | { readonly status: "conflict" },
+    NotFoundError | MessageDecodeError | SessionRunnerModel.Error | CompactionConflictError
+  >
   readonly rename: (input: { sessionID: SessionSchema.ID; title: string }) => Effect.Effect<void, NotFoundError>
   readonly daybreak: {
     readonly set: (input: {
@@ -402,6 +428,7 @@ export interface Interface {
     delivery?: SessionPending.Delivery
     resume?: boolean
     causedBy?: UsageAnchor.Ref
+    native?: { readonly source: Form.NativeReplySource; readonly validate: () => Effect.Effect<boolean> }
   }) => Effect.Effect<SessionPending.User, NotFoundError | PromptConflictError | AttachmentError>
   /** Generates text from current Session context without admitting input or mutating history. */
   readonly generate: (input: {
@@ -509,215 +536,6 @@ export interface Interface {
 
 export class Service extends Context.Service<Service, Interface>()("@ycoding/Session") {}
 
-function usageReportGroup(
-  group: ProviderRequest.ReportGroup,
-  item: {
-    readonly record: Pick<SessionProviderRequest.CostedRecord, "model" | "agent" | "time" | "usageAnchor">
-    readonly session: Pick<SessionSchema.Info, "id" | "title" | "projectID">
-    readonly taskID?: SessionSchema.ID
-  },
-  projects: ReadonlyArray<Project.Info>,
-  formatter?: Intl.DateTimeFormat,
-) {
-  if (group === "provider")
-    return { key: JSON.stringify([group, item.record.model.providerID]), label: item.record.model.providerID }
-  if (group === "provider-profile-model")
-    return {
-      key: JSON.stringify([
-        group,
-        item.record.model.providerID,
-        item.record.model.profile ?? null,
-        item.record.model.id,
-      ]),
-      label: `${item.record.model.providerID}/${item.record.model.id} · ${item.record.model.profile ?? "Provider default"}`,
-    }
-  if (group === "provider-model")
-    return {
-      key: JSON.stringify([group, item.record.model.providerID, item.record.model.id]),
-      label: `${item.record.model.providerID}/${item.record.model.id}`,
-    }
-  if (group === "model-id") return { key: JSON.stringify([group, item.record.model.id]), label: item.record.model.id }
-  if (group === "profile")
-    return {
-      key: JSON.stringify([group, item.record.model.providerID, item.record.model.profile ?? null]),
-      label: `${item.record.model.providerID} · ${item.record.model.profile ?? "Provider default"}`,
-    }
-  if (group === "prompt")
-    return {
-      key: JSON.stringify([
-        group,
-        item.record.usageAnchor?.sessionID ?? null,
-        item.record.usageAnchor?.inputID ?? null,
-      ]),
-      label: item.record.usageAnchor?.inputID ?? "Unattributed",
-    }
-  if (group === "task")
-    return { key: JSON.stringify([group, item.taskID ?? null]), label: item.taskID ?? "Main Session / unattributed" }
-  if (group === "model") {
-    const variant = item.record.model.variant
-    return {
-      key: [item.record.model.providerID, item.record.model.id, variant, item.record.model.profile]
-        .flatMap((part) => (part === undefined ? [] : [part]))
-        .map((part) => encodeURIComponent(part))
-        .join("/"),
-      label: `${item.record.model.providerID}/${item.record.model.id}${variant ? ` (${variant})` : ""}${item.record.model.profile ? ` · ${item.record.model.profile}` : ""}`,
-    }
-  }
-  if (group === "session") return { key: item.session.id, label: item.session.title }
-  if (group === "project") {
-    if (item.session.projectID === Project.ID.global)
-      return { key: item.session.projectID, label: "Global (no project)" }
-    const project = projects.find((project) => project.id === item.session.projectID)
-    return {
-      key: item.session.projectID,
-      label: project
-        ? project.name
-          ? `${project.name} · ${project.worktree}`
-          : project.worktree
-        : item.session.projectID,
-    }
-  }
-  if (group === "agent") return { key: item.record.agent, label: item.record.agent }
-  const iso = new Date(DateTime.toEpochMillis(item.record.time)).toISOString()
-  if (formatter) {
-    const parts = formatter.formatToParts(DateTime.toEpochMillis(item.record.time))
-    const part = (type: Intl.DateTimeFormatPartTypes) => parts.find((entry) => entry.type === type)?.value ?? ""
-    const date = `${part("year")}-${part("month")}-${part("day")}`
-    if (group === "day") return { key: date, label: date }
-    if (group === "month") return { key: date.slice(0, 7), label: date.slice(0, 7) }
-    const offset = part("timeZoneName").replace("GMT", "") || "+00:00"
-    return { key: `${date}T${part("hour")}:00:00${offset}`, label: `${date}T${part("hour")}:00 ${offset}` }
-  }
-  if (group === "hour") return { key: `${iso.slice(0, 13)}:00:00.000Z`, label: `${iso.slice(0, 13)}:00 UTC` }
-  if (group === "day") return { key: iso.slice(0, 10), label: iso.slice(0, 10) }
-  return { key: iso.slice(0, 7), label: iso.slice(0, 7) }
-}
-
-function combineUsage(
-  left: ProviderRequest.ReportMetrics,
-  right: ProviderRequest.ReportMetrics,
-): ProviderRequest.ReportMetrics {
-  return {
-    logical: left.logical + right.logical,
-    physical: left.physical + right.physical,
-    helpers: left.helpers + right.helpers,
-    continued: left.continued + right.continued,
-    fallback: left.fallback + right.fallback,
-    tokens: {
-      input: left.tokens.input + right.tokens.input,
-      output: left.tokens.output + right.tokens.output,
-      reasoning: left.tokens.reasoning + right.tokens.reasoning,
-      cache: {
-        read: left.tokens.cache.read + right.tokens.cache.read,
-        write: left.tokens.cache.write + right.tokens.cache.write,
-      },
-    },
-    ...(left.cost === undefined && right.cost === undefined
-      ? {}
-      : {
-          cost: Money.USD.make((left.cost ?? 0) + (right.cost ?? 0)),
-          costProvenance:
-            left.costProvenance === "current_catalog" || right.costProvenance === "current_catalog"
-              ? "current_catalog"
-              : "recorded",
-        }),
-    ...(left.logical + right.logical === 0
-      ? {}
-      : {
-          cacheReadReported:
-            (left.logical === 0 || left.cacheReadReported === true) &&
-            (right.logical === 0 || right.cacheReadReported === true),
-        }),
-  }
-}
-
-function usageMetrics(item: Aggregate): ProviderRequest.ReportMetrics {
-  return {
-    costCoverage: { pricedRequests: item.priced, unpricedRequests: item.logical - item.priced },
-    logical: item.logical,
-    physical: item.physical,
-    helpers: item.helpers,
-    continued: item.continued,
-    fallback: item.fallback,
-    tokens: {
-      input: item.input,
-      output: item.output,
-      reasoning: item.reasoning,
-      cache: { read: item.cacheRead, write: item.cacheWrite },
-    },
-    ...(item.logical === 0 ? {} : { cacheReadReported: item.cacheReadReported === 1 }),
-    ...(item.priced === 0
-      ? {}
-      : { cost: Money.USD.make(item.cost), costProvenance: item.currentCatalog ? "current_catalog" : "recorded" }),
-  }
-}
-
-function correctedUsage(
-  metrics: ProviderRequest.ReportMetrics,
-  cost: number,
-  requests: number,
-): ProviderRequest.ReportMetrics {
-  if (requests === 0) return metrics
-  return {
-    ...metrics,
-    cost: Money.USD.make((metrics.cost ?? 0) + cost),
-    costProvenance: "current_catalog",
-    ...(metrics.costCoverage
-      ? {
-          costCoverage: {
-            pricedRequests: metrics.costCoverage.pricedRequests + requests,
-            unpricedRequests: metrics.costCoverage.unpricedRequests - requests,
-          },
-        }
-      : {}),
-  }
-}
-
-function reportDimensions(
-  group: ProviderRequest.ReportGroup,
-  key: string,
-): ProviderRequest.ReportDimensions | undefined {
-  if (
-    !["provider", "provider-profile-model", "provider-model", "model-id", "profile", "prompt", "task"].includes(group)
-  )
-    return undefined
-  const parts = Schema.decodeUnknownSync(Schema.fromJsonString(Schema.Array(Schema.NullOr(Schema.String))))(key)
-  const providerID = Provider.ID.make(parts[1] ?? "")
-  if (group === "provider") return { group, providerID }
-  if (group === "provider-model") return { group, providerID, modelID: CatalogModel.ID.make(parts[2]!) }
-  if (group === "model-id") return { group, modelID: CatalogModel.ID.make(parts[1]!) }
-  const profile = {
-    providerID,
-    ...(parts[2] === null
-      ? { profileState: "provider-default" as const }
-      : { profile: parts[2]!, profileState: "recorded" as const }),
-  }
-  if (group === "profile") return { group, ...profile }
-  if (group === "provider-profile-model") return { group, ...profile, modelID: CatalogModel.ID.make(parts[3]!) }
-  if (group === "prompt")
-    return parts[1] === null
-      ? { group, attribution: "unattributed" }
-      : {
-          group,
-          attribution: "complete",
-          anchor: { sessionID: SessionSchema.ID.make(parts[1]!), inputID: SessionMessage.ID.make(parts[2]!) },
-        }
-  return parts[1] === null
-    ? { group: "task", attribution: "unattributed" }
-    : { group: "task", attribution: "complete", sessionID: SessionSchema.ID.make(parts[1]!) }
-}
-
-function dimensionLabel(dimensions: ProviderRequest.ReportDimensions) {
-  if (dimensions.group === "provider") return dimensions.providerID
-  if (dimensions.group === "model-id") return dimensions.modelID
-  if (dimensions.group === "provider-model") return `${dimensions.providerID}/${dimensions.modelID}`
-  if (dimensions.group === "profile") return `${dimensions.providerID} · ${dimensions.profile ?? "Provider default"}`
-  if (dimensions.group === "provider-profile-model")
-    return `${dimensions.providerID}/${dimensions.modelID} · ${dimensions.profile ?? "Provider default"}`
-  if (dimensions.group === "prompt") return dimensions.anchor?.inputID ?? "Unattributed"
-  return dimensions.sessionID ?? "Main Session / unattributed"
-}
-
 function accountingBucket() {
   return {
     requests: 0,
@@ -729,25 +547,38 @@ function accountingBucket() {
   }
 }
 
-function addAccounting(
-  bucket: ReturnType<typeof accountingBucket>,
-  record: Parameters<typeof usagePrice>[1]["record"],
-  cost: number | undefined,
-  catalog: boolean,
-) {
-  bucket.requests += 1
-  bucket.tokens.input += record.tokens.input
-  bucket.tokens.output += record.tokens.output
-  bucket.tokens.reasoning += record.tokens.reasoning
-  bucket.tokens.cache.read += record.tokens.cache.read
-  bucket.tokens.cache.write += record.tokens.cache.write
-  if (cost === undefined) {
-    bucket.unpriced += 1
-    return
-  }
-  bucket.known += cost
-  bucket.priced += 1
-  bucket.catalog ||= catalog
+type CellAccounting = Effect.Success<ReturnType<typeof cellAccounting>>
+
+const cellAccounting = Effect.fnUntraced(function* (pricing: UsagePricing, row: UsageCell) {
+  let known = row.record.cost
+  let priced = row.record.priced
+  let catalog = false
+  yield* row.contexts((context) => {
+    const cost = usagePrice(
+      pricing,
+      { directory: row.directory, workspaceID: row.workspaceID, record: { model: row.record.model, tokens: context.tokens } },
+      context.context,
+    )
+    if (cost === undefined) return
+    known += cost
+    priced += context.requests
+    catalog = true
+  })
+  return { requests: row.record.logical, tokens: row.record.tokens, known, priced, catalog }
+})
+
+function addAccounting(bucket: ReturnType<typeof accountingBucket>, cell: CellAccounting) {
+  bucket.requests += cell.requests
+  bucket.tokens.input += cell.tokens.input
+  bucket.tokens.output += cell.tokens.output
+  bucket.tokens.reasoning += cell.tokens.reasoning
+  bucket.tokens.cache.read += cell.tokens.cache.read
+  bucket.tokens.cache.write += cell.tokens.cache.write
+  bucket.unpriced += cell.requests - cell.priced
+  if (cell.priced === 0) return
+  bucket.known += cell.known
+  bucket.priced += cell.priced
+  bucket.catalog ||= cell.catalog
 }
 
 function accountingBreakdown(
@@ -782,17 +613,16 @@ function accountingUnit() {
 
 function addUnit(
   unit: ReturnType<typeof accountingUnit>,
-  row: Parameters<typeof usagePrice>[1] & { readonly record: { readonly source: ProviderRequest.Source } },
+  source: ProviderRequest.Source,
   main: boolean,
-  cost: number | undefined,
+  cell: CellAccounting,
 ) {
-  const catalog = cost !== undefined && !("cost" in row.record && row.record.cost !== null)
-  addAccounting(unit.total, row.record, cost, catalog)
-  addAccounting(main ? unit.main : unit.children, row.record, cost, catalog)
-  if (row.record.source === "step") return
-  const helper = unit.helpers.get(row.record.source) ?? accountingBucket()
-  unit.helpers.set(row.record.source, helper)
-  addAccounting(helper, row.record, cost, catalog)
+  addAccounting(unit.total, cell)
+  addAccounting(main ? unit.main : unit.children, cell)
+  if (source === "step") return
+  const helper = unit.helpers.get(source) ?? accountingBucket()
+  unit.helpers.set(source, helper)
+  addAccounting(helper, cell)
 }
 
 function unitBreakdown(unit: ReturnType<typeof accountingUnit>, complete: boolean) {
@@ -810,15 +640,10 @@ type UsagePricing = SessionUsagePricing.Snapshot
 
 function usagePrice(
   pricing: UsagePricing,
-  item: Pick<
-    Effect.Success<ReturnType<typeof SessionUsageRead.unpriced>>["rows"][number],
-    "directory" | "workspaceID"
-  > & {
-    readonly record: Pick<
-      Effect.Success<ReturnType<typeof SessionUsageRead.unpriced>>["rows"][number]["record"],
-      "model" | "tokens"
-    >
+  item: Pick<UsageUnpriced, "directory" | "workspaceID"> & {
+    readonly record: Pick<UsageUnpriced["record"], "model" | "tokens">
   },
+  context: number,
 ) {
   const record = item.record
   const options = pricing.get(
@@ -830,7 +655,9 @@ function usagePrice(
       record.model.profile ?? null,
     ]),
   )
-  return options ? SessionUsage.estimatedCatalogCost(options.provider, options.router, record.tokens)?.cost : undefined
+  return options
+    ? SessionUsage.estimatedCatalogCost(options.provider, options.router, record.tokens, context)?.cost
+    : undefined
 }
 
 const layer = Layer.effect(
@@ -841,6 +668,7 @@ const layer = Layer.effect(
     const usageDb = database.reader ?? db
     const events = yield* EventRuntime.Service
     const projects = yield* Project.Service
+    const coordination = yield* CoordinationService.Service
     const global = yield* Global.Service
     const execution = yield* SessionExecution.Service
     const autonomy = yield* SessionAutonomy.Service
@@ -850,6 +678,24 @@ const layer = Layer.effect(
     const contextState = yield* SessionContextState.Service
     const store = yield* SessionStore.Service
     const providerRequests = yield* SessionProviderRequest.Service
+    const overlayGeneration = Effect.fnUntraced(function* (
+      sessionID: SessionSchema.ID,
+      diagnostics: Session.CacheDiagnostics | undefined,
+      historical: boolean,
+    ) {
+      if (historical) return diagnostics
+      const active = yield* providerRequests.generation(sessionID)
+      if (!active) return diagnostics
+      const history = diagnostics?.generationSpeed
+      const same = history?.model?.providerID === active.model.providerID && history.model.id === active.model.id
+      const generationSpeed = same && history
+        ? { ...history, model: active.model, live: active.live }
+        : { ...SessionCacheDiagnostics.generationSpeed(yield* providerRequests.recentSteps(sessionID, active.model), { model: active.model })!, live: active.live }
+      const base = diagnostics ?? SessionCacheDiagnostics.calculate({
+        model: active.model, tokens: SessionUsage.tokens(undefined), estimatedCost: Money.USD.zero,
+      })
+      return { ...base, generationSpeed }
+    })
     const retentionSettings = yield* RetentionSettings.Service
     const locations = yield* LocationServiceMap.Service
     const fs = yield* FSUtil.Service
@@ -877,7 +723,7 @@ const layer = Layer.effect(
     const projectArtifactSource = Effect.fnUntraced(function* (location: Location.Ref) {
       return yield* ProjectArtifactSource.Service.pipe(
         Effect.map((source): ProjectArtifactSource.Interface | undefined => source),
-        Effect.provide(locations.get(location)),
+        Effect.provide(locations.get(location, [LocationServiceMap.full])),
         Effect.catchCause(() => Effect.succeed(undefined)),
       )
     })
@@ -888,7 +734,7 @@ const layer = Layer.effect(
       current.profile === target.profile
     const compactionPolicy = Effect.fnUntraced(function* (session: SessionSchema.Info) {
       return yield* Config.Service.pipe(
-        Effect.provide(locations.get(session.location)),
+        Effect.provide(locations.get(session.location, [LocationServiceMap.full])),
         Effect.flatMap((config) => config.entries()),
         Effect.map((entries) =>
           ConfigCompaction.resolve(
@@ -903,9 +749,9 @@ const layer = Layer.effect(
     // Location-scoped registry. The transcript read below is durable database work.
     const checkModelSwitch = Effect.fnUntraced(function* (session: SessionSchema.Info, targetModel: CatalogModel.Ref) {
       const resolution = yield* Effect.gen(function* () {
-        const catalog = yield* Catalog.Service.pipe(Effect.provide(locations.get(session.location)))
+        const catalog = yield* Catalog.Service.pipe(Effect.provide(locations.get(session.location, [LocationServiceMap.full])))
         const compactions = (yield* Config.Service.pipe(
-          Effect.provide(locations.get(session.location)),
+          Effect.provide(locations.get(session.location, [LocationServiceMap.full])),
           Effect.flatMap((config) => config.entries()),
         ))
           .filter((entry): entry is Config.Document => entry.type === "document")
@@ -945,7 +791,7 @@ const layer = Layer.effect(
       targetModel: CatalogModel.Ref,
     ) {
       return yield* SessionRunnerModel.Service.pipe(
-        Effect.provide(locations.get(session.location)),
+        Effect.provide(locations.get(session.location, [LocationServiceMap.full])),
         Effect.flatMap((models) => models.resolve({ ...session, model: targetModel }, { rebind: true })),
       )
     })
@@ -956,7 +802,7 @@ const layer = Layer.effect(
       targetModel: CatalogModel.Ref,
     ) {
       const policy = yield* compactionPolicy(session)
-      const catalog = yield* Catalog.Service.pipe(Effect.provide(locations.get(session.location)))
+      const catalog = yield* Catalog.Service.pipe(Effect.provide(locations.get(session.location, [LocationServiceMap.full])))
       const target = SessionContextBudget.resolveCapabilities(
         yield* catalog.model.available(),
         targetModel.providerID,
@@ -969,7 +815,7 @@ const layer = Layer.effect(
       Effect.gen(function* () {
         const compaction = yield* SessionCompaction.Service
         return yield* compaction.manifest(job)
-      }).pipe(Effect.provide(locations.get(session.location)))
+      }).pipe(Effect.provide(locations.get(session.location, [LocationServiceMap.full])))
     // Compaction to fit a smaller switch target. It joins an already-admitted compaction, then
     // admits at most one `mandatory` job at the target safe budget. A mandatory job protects no
     // recent tail, so a first-time switch needs no prior summary. Compaction reduces the context;
@@ -1141,58 +987,32 @@ const layer = Layer.effect(
             )
             .pipe(Effect.catchIf((error): error is SqlError => error instanceof SqlError, Effect.die))
           if (settled.type === "complete") return settled.value
-          const byLocation = Map.groupBy(settled.refs.values(), (ref) => JSON.stringify([ref.directory, ref.workspaceID]))
-          yield* Effect.forEach(
-            byLocation,
-            ([identity, refs]) =>
+          yield* SessionUsagePricing.resolve({
+            catalog: (ref) =>
               Effect.gen(function* () {
-                if (!catalogs.has(identity)) {
-                  const context = yield* locations
-                    .contextEffect(
-                      Location.Ref.make({
-                        directory: AbsolutePath.make(refs[0].directory),
-                        workspaceID: refs[0].workspaceID ? Workspace.ID.make(refs[0].workspaceID) : undefined,
-                      }),
-                    )
-                    .pipe(
-                      Effect.catchCause((cause) =>
-                        isMissingLocation(Cause.squash(cause)) ? Effect.succeed(undefined) : Effect.failCause(cause),
-                      ),
-                    )
-                  catalogs.set(identity, context ? Context.get(context, Catalog.Service) : undefined)
-                }
-                const catalog = catalogs.get(identity)
-                if (!catalog) {
-                  refs.forEach((ref) => resolved.set(ref.key, undefined))
-                  return
-                }
-                const cache = pricingCache.location(identity, catalog)
-                for (const ref of refs) {
-                  const cached = cache.get(ref.key)
-                  if (cached) {
-                    resolved.set(ref.key, cached)
-                    continue
-                  }
-                  const provider = yield* catalog.model.get(
-                    Provider.ID.make(ref.provider),
-                    CatalogModel.ID.make(ref.model),
-                    ref.profile ?? undefined,
-                  )
-                  const router = yield* catalog.model.get(
-                    Provider.ID.openrouter,
-                    CatalogModel.ID.make(
-                      ref.provider === Provider.ID.openrouter ? ref.model : `${ref.provider}/${ref.model}`,
-                    ),
-                  )
-                  const entry = { provider: provider?.cost ?? [], router: router?.cost ?? [] }
-                  resolved.set(ref.key, entry)
-                  cache.store(ref.key, entry)
-                }
+                const { CatalogContributions } = yield* Effect.promise<typeof import("../plugin/catalog-contributions")>(
+                  () => import("../plugin/catalog-contributions"),
+                )
+                const context = yield* locations.contextEffect(ref, CatalogContributions.nodes)
+                return Context.get(context, Catalog.Service)
               }),
-            { concurrency: 4, discard: true },
-          )
+            cache: pricingCache,
+            catalogs,
+            resolved,
+            refs: settled.refs.values(),
+          })
         }
       }).pipe(Effect.scoped)
+    const usageAnchors = () => {
+      const resolved = new Map<string, UsageAnchor.Ref | undefined>()
+      return Effect.fnUntraced(function* (sessionID: SessionSchema.ID, inputID: SessionMessage.ID) {
+        const key = JSON.stringify([sessionID, inputID])
+        if (resolved.has(key)) return resolved.get(key)
+        const anchor = yield* SessionUsageAttribution.resolve(usageDb, { sessionID, inputID })
+        resolved.set(key, anchor)
+        return anchor
+      })
+    }
     const readUsageReport: (
       input: ProviderRequest.ReportInput,
       projectInfos: ReadonlyArray<Project.Info>,
@@ -1200,18 +1020,15 @@ const layer = Layer.effect(
       sessions?: ReadonlyArray<SessionSchema.ID>,
     ) => Effect.Effect<ProviderRequest.Report> = Effect.fnUntraced(function* (input, projectInfos, pricing, sessions) {
       const where = SessionUsageRead.usageWhere(input, sessions)
-      const formatter =
-        input.timeZone && ["hour", "day", "month"].includes(input.group)
-          ? new Intl.DateTimeFormat("en-US", {
-              timeZone: input.timeZone,
-              year: "numeric",
-              month: "2-digit",
-              day: "2-digit",
-              hour: "2-digit",
-              hourCycle: "h23",
-              timeZoneName: "longOffset",
-            })
-          : undefined
+      const formatter = reportFormatter(input)
+      const plan = yield* SessionUsageRead.plan(usageDb, {
+        group: input.group,
+        from: input.from,
+        to: input.to,
+        timeZone: input.timeZone,
+        sessions,
+      })
+      const anchors = usageAnchors()
       const corrections = new Map<string, { cost: number; requests: number }>()
       let correctedCost = 0
       let correctedRequests = 0
@@ -1223,21 +1040,19 @@ const layer = Layer.effect(
             where,
             after,
             sessionID,
-            { from: input.from, to: input.to },
+            plan.pieces,
           )
           for (const item of page.rows) {
             const anchor =
               item.record.usage_anchor ??
-              (sessions && item.inputID
-                ? yield* SessionUsageAttribution.resolve(usageDb, { sessionID: item.sessionID, inputID: item.inputID })
-                : undefined)
+              (sessions && item.inputID ? yield* anchors(item.sessionID, item.inputID) : undefined)
             const record = { ...item.record, usageAnchor: anchor, time: DateTime.makeUnsafe(item.record.time_created) }
             const session = {
               id: item.sessionID,
               title: item.title,
               projectID: Project.ID.make(item.projectID),
             }
-            const cost = usagePrice(pricing, item)
+            const cost = usagePrice(pricing, item, item.context)
             if (cost === undefined) continue
             const tasks =
               input.group === "task"
@@ -1246,10 +1061,13 @@ const layer = Layer.effect(
             for (const taskID of tasks.length === 0 ? [undefined] : tasks) {
               const group = usageReportGroup(input.group, { record, session, taskID }, projectInfos, formatter)
               const current = corrections.get(group.key)
-              corrections.set(group.key, { cost: (current?.cost ?? 0) + cost, requests: (current?.requests ?? 0) + 1 })
+              corrections.set(group.key, {
+                cost: (current?.cost ?? 0) + cost,
+                requests: (current?.requests ?? 0) + item.requests,
+              })
             }
             correctedCost += cost
-            correctedRequests += 1
+            correctedRequests += item.requests
           }
           if (page.after === undefined) break
           after = page.after
@@ -1281,9 +1099,7 @@ const layer = Layer.effect(
       const page = yield* SessionUsageRead.report(usageDb, {
         where,
         group: input.group,
-        ...(input.from === undefined ? {} : { from: input.from }),
-        ...(input.to === undefined ? {} : { to: input.to }),
-        ...(input.timeZone === undefined ? {} : { timeZone: input.timeZone }),
+        plan,
         order,
         offset,
         limit: input.limit ?? 100,
@@ -1292,41 +1108,14 @@ const layer = Layer.effect(
       })
       const totals = usageMetrics(page.total)
       const total = correctedUsage(totals, correctedCost, correctedRequests)
-      const rows = page.rows.map((item) => {
-        const model = Schema.decodeUnknownSync(Schema.fromJsonString(CatalogModel.Ref))(item.model)
-        const group = usageReportGroup(
-          input.group,
-          {
-            record: {
-              model,
-              agent: Agent.ID.make(item.agent),
-              time: DateTime.makeUnsafe(item.time),
-            },
-            session: {
-              id: SessionSchema.ID.make(item.sessionID),
-              title: item.title,
-              projectID: Project.ID.make(item.projectID),
-            },
-          },
-          projectInfos,
-          formatter,
-        )
-        const dimensions = reportDimensions(input.group, item.key)
-        return {
-          key: item.key,
-          label: dimensions ? dimensionLabel(dimensions) : group.label,
-          ...(input.group === "model" ? { model } : {}),
-          ...(dimensions ? { dimensions } : {}),
-          ...usageMetrics(item),
-          ...(item.speed === undefined ? {} : { speed: item.speed }),
-        }
-      })
+      const rows = page.rows.map((item) => reportRow(input.group, item, projectInfos, formatter))
       return {
         group: input.group,
         rows,
         total,
         rowCount: page.rowCount,
         ...(offset + rows.length < page.rowCount ? { nextOffset: offset + rows.length } : {}),
+        ...(page.speed === undefined ? {} : { speed: page.speed }),
       }
     })
     const readUsageSummary: (
@@ -1354,10 +1143,11 @@ const layer = Layer.effect(
             where,
             unpricedAfter,
             sessionID,
+            SessionUsageRead.pieces({}),
           )
           for (const item of page.rows) {
             const record = item.record
-            const cost = usagePrice(pricing, item)
+            const cost = usagePrice(pricing, item, item.context)
             if (cost === undefined) continue
             const identity = JSON.stringify([
               record.model.providerID,
@@ -1366,63 +1156,16 @@ const layer = Layer.effect(
               record.model.profile ?? null,
             ])
             const current = groups.get(identity)!
-            total = correctedUsage(total, cost, 1)
-            groups.set(identity, { ...current, metrics: correctedUsage(current.metrics, cost, 1) })
+            total = correctedUsage(total, cost, item.requests)
+            groups.set(identity, { ...current, metrics: correctedUsage(current.metrics, cost, item.requests) })
           }
           if (page.after === undefined) break
           unpricedAfter = page.after
           yield* Effect.yieldNow
         }
       }
-      const models = [...groups.values()]
-        .map((group) => ({
-          model: group.model,
-          requests: group.metrics.logical,
-          tokens: group.metrics.tokens,
-          cacheReadReported: group.metrics.cacheReadReported,
-          ...(group.metrics.cost === undefined
-            ? {}
-            : { cost: group.metrics.cost, costProvenance: group.metrics.costProvenance }),
-        }))
-        .sort(
-          (left, right) =>
-            (left.cost === undefined
-              ? right.cost === undefined
-                ? 0
-                : 1
-              : right.cost === undefined
-                ? -1
-                : right.cost - left.cost) ||
-            left.model.providerID.localeCompare(right.model.providerID) ||
-            left.model.id.localeCompare(right.model.id) ||
-            (left.model.variant ?? "").localeCompare(right.model.variant ?? "") ||
-            (left.model.profile ?? "").localeCompare(right.model.profile ?? ""),
-        )
       const latest = yield* SessionUsageRead.latest(usageDb, where, sessions)
-      return {
-        logical: total.logical,
-        physical: total.physical,
-        helpers: total.helpers,
-        continued: total.continued,
-        fallback: total.fallback,
-        tokens: total.tokens,
-        ...(total.cacheReadReported === undefined ? {} : { cacheReadReported: total.cacheReadReported }),
-        ...(total.cost === undefined ? {} : { cost: total.cost }),
-        ...(models.length === 0 ? {} : { models }),
-        ...(latest
-          ? {
-              latestInvalidation: latest.invalidation,
-              latestNamespace: latest.namespace,
-              ...(latest.timing === null
-                ? {}
-                : {
-                    latestTiming: Schema.decodeUnknownSync(Schema.fromJsonString(ProviderRequest.Timing))(
-                      latest.timing,
-                    ),
-                  }),
-            }
-          : {}),
-      }
+      return usageSummary(groups.values(), total, latest)
     })
     const accountingActivity = Effect.fnUntraced(function* (sessions: ReadonlyArray<SessionSchema.ID>) {
       const active = new Set(yield* execution.active)
@@ -1497,23 +1240,19 @@ const layer = Layer.effect(
         })
       }
       const unattributed = accountingBucket()
+      const anchors = usageAnchors()
       yield* SessionUsageRead.each(usageDb, sessions, (row) =>
         Effect.gen(function* () {
           const anchor =
             row.record.usage_anchor ??
-            (row.record.input_id
-              ? yield* SessionUsageAttribution.resolve(usageDb, {
-                  sessionID: row.sessionID,
-                  inputID: row.record.input_id,
-                })
-              : undefined)
-          const cost = row.record.cost ?? (row.record.source === "decision" ? undefined : usagePrice(pricing, row))
+            (row.record.input_id ? yield* anchors(row.sessionID, row.record.input_id) : undefined)
+          const cell = yield* cellAccounting(pricing, row)
           if (!anchor) {
-            addAccounting(unattributed, row.record, cost, row.record.cost === null && cost !== undefined)
+            addAccounting(unattributed, cell)
             return
           }
           const unit = units.get(JSON.stringify([anchor.sessionID, anchor.inputID]))
-          if (unit) addUnit(unit.value, row, row.sessionID === anchor.sessionID, cost)
+          if (unit) addUnit(unit.value, row.record.source, row.sessionID === anchor.sessionID, cell)
         }),
       )
       const history = yield* accountingHistory(sessions, days)
@@ -1578,11 +1317,11 @@ const layer = Layer.effect(
       const selected = [...new Set([...units.values()].flatMap((unit) => [...unit.sessions]))]
       const total = accountingBucket()
       yield* SessionUsageRead.each(usageDb, selected, (row) =>
-        Effect.sync(() => {
-          const cost = row.record.cost ?? (row.record.source === "decision" ? undefined : usagePrice(pricing, row))
-          addAccounting(total, row.record, cost, row.record.cost === null && cost !== undefined)
+        Effect.gen(function* () {
+          const cell = yield* cellAccounting(pricing, row)
+          addAccounting(total, cell)
           for (const [sessionID, unit] of units)
-            if (unit.sessions.has(row.sessionID)) addUnit(unit.value, row, row.sessionID === sessionID, cost)
+            if (unit.sessions.has(row.sessionID)) addUnit(unit.value, row.record.source, row.sessionID === sessionID, cell)
         }),
       )
       const activity = yield* accountingActivity(selected)
@@ -1626,7 +1365,7 @@ const layer = Layer.effect(
         data: {
           text,
           description: "Goal · steer",
-          metadata: { autonomy: { yolo: state.yolo, goal: true, iteration: goal.iteration } },
+          metadata: { autonomy: { goal: true, iteration: goal.iteration } },
         },
         delivery: "steer",
       })
@@ -1645,7 +1384,7 @@ const layer = Layer.effect(
     ): Effect.fn.Return<void> {
       if (asleep) yield* Effect.gen(function* () {
         const session = yield* result.get(sessionID)
-        const located = locations.get(session.location)
+        const located = locations.get(session.location, [LocationServiceMap.full])
         const convert = <E>(kind: string, effect: Effect.Effect<void, E>) => effect.pipe(
           Effect.catchCause(() => Effect.logWarning("Unable to defer pending requests for sleeping Session", { sessionID, kind })),
         )
@@ -1735,10 +1474,10 @@ const layer = Layer.effect(
     })
 
     const staleQuestionReviews = Effect.fnUntraced(function* (sessionID: SessionSchema.ID) {
-      const yolo = yield* autonomy
-        .canYolo(sessionID)
-        .pipe(Effect.catchTag("SessionAutonomy.NotFound", () => Effect.succeed(false)))
-      if (!yolo) return undefined
+      const answers = yield* autonomy
+        .decisionMode(sessionID, "answers")
+        .pipe(Effect.catchTag("SessionAutonomy.NotFound", () => Effect.succeed("manual" as const)))
+      if (answers !== "yolo") return undefined
       const folded = yield* SessionReviewFold.fold(db, [sessionID])
       return folded.filter((item) => SessionReviewFold.isOpen(item) && item.kind === "question").map((item) => item.itemID)
     })
@@ -1748,7 +1487,7 @@ const layer = Layer.effect(
       sessionID: SessionSchema.ID,
       stale: ReadonlyArray<SessionReviewFold.ID>,
     ): Effect.fn.Return<void> {
-      const located = locations.get(session.location)
+      const located = locations.get(session.location, [LocationServiceMap.full])
       const forms = yield* Form.Service.pipe(Effect.provide(located))
       yield* forms.cancelPending(sessionID)
       const questions = yield* Question.Service.pipe(Effect.provide(located))
@@ -1770,6 +1509,8 @@ const layer = Layer.effect(
     const result = Service.of({
       create: Effect.fn("Session.create")(function* (input) {
         const sessionID = input.id ?? SessionSchema.ID.create()
+        if (input.native && (input.parentID !== undefined || !(yield* input.native.validate())))
+          return yield* new NotFoundError({ sessionID })
         const recorded = yield* store.get(sessionID)
         if (recorded) return recorded
         if (input.agent && decisionAgents.has(input.agent)) return yield* new AgentNotSelectableError({ agent: input.agent })
@@ -1792,7 +1533,7 @@ const layer = Layer.effect(
         const selection =
           chosen ??
           (yield* Catalog.Service.pipe(
-            Effect.provide(locations.get(location)),
+            Effect.provide(locations.get(location, [LocationServiceMap.full])),
             Effect.flatMap((catalog) => catalog.model.defaultSelection()),
           ))
         const inheritedBinding =
@@ -1812,7 +1553,7 @@ const layer = Layer.effect(
           selection?.profile === undefined
             ? undefined
             : yield* SessionRunnerModel.Service.pipe(
-                Effect.provide(locations.get(location)),
+                Effect.provide(locations.get(location, [LocationServiceMap.full])),
                 Effect.flatMap((models) =>
                   models.resolve(
                     SessionSchema.Info.make({
@@ -1843,6 +1584,7 @@ const layer = Layer.effect(
                 permissionCeiling: permissionCeiling.length > 0 ? permissionCeiling : undefined,
                 title: input.title ?? `New session - ${new Date(now).toISOString()}`,
                 subpath: relative.length > 0 ? RelativePath.make(relative) : undefined,
+                origin: input.origin,
                 created: now,
               },
               options: { location },
@@ -1856,9 +1598,9 @@ const layer = Layer.effect(
                   },
                 ]
               : []),
-          ])
+          ], input.native ? { when: input.native.validate() } : undefined)
           .pipe(
-            Effect.as({ type: "created" } as const),
+            Effect.flatMap((committed) => committed.length > 0 ? Effect.succeed({ type: "created" } as const) : new NotFoundError({ sessionID })),
             Effect.catchDefect((defect) => {
               if (!(defect instanceof SessionProjector.SessionAlreadyProjected)) {
                 return Effect.die(defect)
@@ -1934,7 +1676,9 @@ const layer = Layer.effect(
                 aggregateID: sessionID,
                 ...(sequence < 0 ? {} : { seq: EventRuntime.Seq.make(sequence) }),
               }
-              const generationSpeed = (yield* store.diagnostics(sessionID, session.revert?.messageID))?.generationSpeed
+              const generationSpeed = (yield* overlayGeneration(sessionID,
+                yield* store.diagnostics(sessionID, session.revert?.messageID),
+                session.revert?.messageID !== undefined || before !== undefined))?.generationSpeed
               return {
                 session,
                 ...history,
@@ -2054,7 +1798,8 @@ const layer = Layer.effect(
       }),
       diagnostics: Effect.fn("Session.diagnostics")(function* (sessionID) {
         const session = yield* result.get(sessionID)
-        const diagnostics = yield* store.diagnostics(sessionID, session.revert?.messageID)
+        const diagnostics = yield* overlayGeneration(sessionID,
+          yield* store.diagnostics(sessionID, session.revert?.messageID), session.revert?.messageID !== undefined)
         if (!diagnostics) return diagnostics
         return {
           ...diagnostics,
@@ -2113,33 +1858,14 @@ const layer = Layer.effect(
                 Effect.fail(new NotFoundError({ sessionID: error.sessionID })),
               ),
             )
-          const yolo = yield* autonomy.canYolo(sessionID).pipe(notFound)
-          const permissionsAuto = yield* autonomy.canAutoPermission(sessionID).pipe(notFound)
+          const decisions = yield* autonomy.effectiveDecisions(sessionID).pipe(notFound)
           const asleep = yield* autonomy.isAsleep(sessionID).pipe(notFound)
-          const rootID = yield* rootSessionID(sessionID)
-          const rootYolo = rootID === sessionID ? yolo : yield* autonomy.canYolo(rootID).pipe(Effect.catchTag("SessionAutonomy.NotFound", () => Effect.succeed(false)))
-          const rootAutoGuardrail = yield* autonomy
-            .canAutoGuardrail(rootID)
-            .pipe(Effect.catchTag("SessionAutonomy.NotFound", () => Effect.succeed(false)))
-          const guardrail = yield* SessionGuardrail.Service.pipe(Effect.provide(locations.get(session.location)))
-          const policy = guardrail.reviewPolicy
-          return {
-            yolo,
-            permissionsAuto,
-            permissionModelReviews: policy.decideReviews,
-            asleep,
-            ordinaryReviewsAuto: rootAutoGuardrail && !asleep,
-            guardrailsEnabled: policy.enabled,
-            modelReviews: policy.enabled && policy.decideReviews,
-            hardModelReviews: (policy.decideReviews || rootYolo) && policy.decideHardReviews,
-          }
+          const guardrail = yield* SessionGuardrail.Service.pipe(Effect.provide(locations.get(session.location, [LocationServiceMap.full])))
+          return { ...decisions, asleep, guardrailsEnabled: guardrail.reviewPolicy.enabled }
         }),
         set: Effect.fn("Session.autonomy.set")(function* (input) {
           const session = yield* result.get(input.sessionID)
-          let yolo = input.yolo
           const goal = input.goal
-          if (input.mode === "yolo") yolo = yolo ?? true
-          if (input.mode === "normal") yolo = yolo ?? false
           const notFound = <A, R>(effect: Effect.Effect<A, SessionAutonomy.NotFoundError, R>) =>
             effect.pipe(
               Effect.catchTag("SessionAutonomy.NotFound", (error) =>
@@ -2151,7 +1877,7 @@ const layer = Layer.effect(
             // Capture the durable revision before the paid calculation. A concurrent user stop or
             // replacement must win over this late result instead of being overwritten by it.
             const snapshot = yield* autonomy.snapshot(input.sessionID).pipe(notFound)
-            const goals = yield* SessionGoal.Service.pipe(Effect.provide(locations.get(session.location)))
+            const goals = yield* SessionGoal.Service.pipe(Effect.provide(locations.get(session.location, [LocationServiceMap.full])))
             const synthesized = yield* goals.synthesize({ session, text: rawText })
             const candidate = SessionAutonomy.makeGoal({
               text: synthesized,
@@ -2163,7 +1889,6 @@ const layer = Layer.effect(
               .setGoalIfCurrent({
                 sessionID: input.sessionID,
                 expectedSequence: snapshot.sequence,
-                yolo,
                 text: synthesized,
                 rawText,
                 maxNoProgress: input.maxNoProgress,
@@ -2175,40 +1900,39 @@ const layer = Layer.effect(
           if (goal === true) {
             const snapshot = yield* autonomy.snapshot(input.sessionID).pipe(notFound)
             if (!snapshot.state.goal) return yield* new SessionGoal.Error({ code: "goal.no_retained_goal" })
-            const goals = yield* SessionGoal.Service.pipe(Effect.provide(locations.get(session.location)))
+            const goals = yield* SessionGoal.Service.pipe(Effect.provide(locations.get(session.location, [LocationServiceMap.full])))
             const steer = yield* goals.steer({
               session,
               goal: { ...snapshot.state.goal, status: "active" },
               phase: "start",
             })
             const resumed = yield* autonomy
-              .resumeGoalIfCurrent({ sessionID: input.sessionID, expectedSequence: snapshot.sequence, yolo })
+              .resumeGoalIfCurrent({ sessionID: input.sessionID, expectedSequence: snapshot.sequence })
               .pipe(notFound)
             if (!resumed.applied) return yield* new SessionGoal.Error({ code: "goal.stale_calculation" })
             return yield* admitGoalContinuation(input.sessionID, resumed.state, steer)
           }
-          const targetID =
-            input.sleep !== undefined
-              ? yield* rootSessionID(input.sessionID)
-              : input.sessionID
-          return yield* familyAutonomyLocks.withLock(targetID)(
-            Effect.gen(function* () {
-              const before = yield* autonomy.get(targetID).pipe(notFound)
-              const after = yield* autonomy
-                .set({
-                  sessionID: targetID,
-                  yolo,
-                  goal,
-                  maxNoProgress: input.maxNoProgress,
-                  sleep: input.sleep,
-                  autoAnswer: input.autoAnswer,
-                  autoPermission: input.autoPermission,
-                  autoGuardrail: input.autoGuardrail,
-                })
-                .pipe(notFound)
-              yield* applySleepTransition(targetID, before, after)
-              return targetID === input.sessionID ? after : yield* autonomy.get(input.sessionID).pipe(notFound)
-            }).pipe(Effect.uninterruptible),
+          if (input.sleep !== undefined) {
+            const rootID = yield* rootSessionID(input.sessionID)
+            yield* familyAutonomyLocks.withLock(rootID)(
+              Effect.gen(function* () {
+                const before = yield* autonomy.get(rootID).pipe(notFound)
+                const after = yield* autonomy.set({ sessionID: rootID, sleep: input.sleep }).pipe(notFound)
+                yield* applySleepTransition(rootID, before, after)
+              }).pipe(Effect.uninterruptible),
+            )
+          }
+          return yield* familyAutonomyLocks.withLock(input.sessionID)(
+            autonomy
+              .set({
+                sessionID: input.sessionID,
+                permissions: input.permissions,
+                guardrails: input.guardrails,
+                answers: input.answers,
+                goal,
+                maxNoProgress: input.maxNoProgress,
+              })
+              .pipe(Effect.andThen(autonomy.get(input.sessionID)), notFound, Effect.uninterruptible),
           )
         }),
       },
@@ -2287,8 +2011,25 @@ const layer = Layer.effect(
         const conditions: SQL[] = []
         if ("directory" in input) conditions.push(eq(SessionTable.directory, input.directory))
         if (input.workspaceID) conditions.push(eq(SessionTable.workspace_id, input.workspaceID))
+        if (input.background === "exclude") conditions.push(isNull(SessionTable.origin))
         if ("project" in input) conditions.push(eq(SessionTable.project_id, input.project))
-        if (input.search) conditions.push(like(SessionTable.title, `%${input.search}%`))
+        if (input.search) {
+          const punctuation = Object.entries({
+            "’": "'",
+            "‘": "'",
+            "‛": "'",
+            "′": "'",
+            "“": '"',
+            "”": '"',
+            "″": '"',
+            "–": "-",
+            "—": "-",
+          })
+          const title = punctuation.reduce((title, [from, to]) => sql`replace(${title}, ${from}, ${to})`, sql`${SessionTable.title}`)
+          const search = punctuation.reduce((search, [from, to]) => search.replaceAll(from, to), input.search)
+            .replace(/[\\%_]/g, "\\$&")
+          conditions.push(sql`${like(title, `%${search}%`)} escape '\\'`)
+        }
         if (input.parentID !== undefined)
           conditions.push(
             input.parentID === null ? isNull(SessionTable.parent_id) : eq(SessionTable.parent_id, input.parentID),
@@ -2401,7 +2142,7 @@ const layer = Layer.effect(
         const session = yield* result.get(sessionID)
         const contextModule = yield* Effect.promise<typeof import("./context")>(() => import("./" + "context"))
         const context = yield* contextModule.SessionContext.Service.pipe(
-          Effect.provide(locations.get(session.location)),
+          Effect.provide(locations.get(session.location, [LocationServiceMap.full])),
         )
         const selection = yield* context.select(sessionID)
         const keys = yield* InstructionState.activeKeys(db, selection.instructions, sessionID)
@@ -2425,6 +2166,7 @@ const layer = Layer.effect(
       prompt: Effect.fn("Session.prompt")((input) =>
         Effect.uninterruptible(
           Effect.gen(function* () {
+            if (input.native && !(yield* input.native.validate())) return yield* new NotFoundError({ sessionID: input.sessionID })
             const session = yield* result.get(input.sessionID)
             // A staged revert must be committed before admitting new input so the prompt
             // continues from the reverted boundary rather than stale post-boundary history.
@@ -2452,7 +2194,7 @@ const layer = Layer.effect(
                 : yield* Effect.gen(function* () {
                     // Resolved lazily so prompt admission only boots location services when an
                     // image attachment actually needs the resizer.
-                    const image = Image.Service.pipe(Effect.provide(locations.get(session.location)))
+                    const image = Image.Service.pipe(Effect.provide(locations.get(session.location, [LocationServiceMap.full])))
                     const prompt = yield* resolvePrompt(
                       { text: input.text, files: input.files, agents: input.agents },
                       image,
@@ -2465,10 +2207,10 @@ const layer = Layer.effect(
                             () => import("../plugin/supervisor"),
                           )
                           const plugins = yield* pluginModule.PluginSupervisor.Service.pipe(
-                            Effect.provide(locations.get(session.location)),
+                            Effect.provide(locations.get(session.location, [LocationServiceMap.full])),
                           )
                           yield* plugins.flush
-                          const skills = yield* Skill.Service.pipe(Effect.provide(locations.get(session.location)))
+                          const skills = yield* Skill.Service.pipe(Effect.provide(locations.get(session.location, [LocationServiceMap.full])))
                           return SessionSkill.mentions(input.text, yield* skills.list())
                         })
                       : []
@@ -2477,11 +2219,12 @@ const layer = Layer.effect(
                       : undefined
                     const metadata = {
                       ...(shared
-                        ? { ...input.metadata, sharedContext: shared.sharedContext }
+                        ? { ...Object.fromEntries(Object.entries(input.metadata ?? {}).filter(([key]) => key !== "remoteMcp" && key !== "nativeSource")), sharedContext: shared.sharedContext }
                         : Object.fromEntries(
-                            Object.entries(input.metadata ?? {}).filter(([key]) => key !== "sharedContext"),
+                            Object.entries(input.metadata ?? {}).filter(([key]) => key !== "sharedContext" && key !== "remoteMcp" && key !== "nativeSource"),
                           )),
-                      inputOrigin: input.origin ?? "human",
+                      inputOrigin: input.origin ?? "direct",
+                      ...(input.native ? { nativeSource: input.native.source } : {}),
                     }
                     const admitted = yield* Effect.gen(function* () {
                       const existing = yield* SessionPending.lookup(db, input.sessionID, messageID)
@@ -2509,7 +2252,7 @@ const layer = Layer.effect(
                           },
                           delivery: input.delivery ?? "steer",
                         }),
-                      })
+                      }, input.native ? { when: input.native.validate() } : undefined)
                       freshlyAdmitted = true
                       // Waking under the inbox lock keeps the runner from promoting this input
                       // while the family still sleeps; a reused ID never wakes.
@@ -2553,7 +2296,7 @@ const layer = Layer.effect(
       ),
       generate: Effect.fn("Session.generate")(function* (input) {
         const session = yield* result.get(input.sessionID)
-        const generate = yield* SessionGenerate.Service.pipe(Effect.provide(locations.get(session.location)))
+        const generate = yield* SessionGenerate.Service.pipe(Effect.provide(locations.get(session.location, [LocationServiceMap.full])))
         return yield* generate.generate(input)
       }),
       command: Effect.fn("Session.command")(
@@ -2579,7 +2322,7 @@ const layer = Layer.effect(
               })
             }
           }
-          const commands = yield* Command.Service.pipe(Effect.provide(locations.get(session.location)))
+          const commands = yield* Command.Service.pipe(Effect.provide(locations.get(session.location, [LocationServiceMap.full])))
           const source = yield* projectArtifactSource(session.location)
           const command = yield* commands.get(input.command)
           if (!command)
@@ -2597,7 +2340,7 @@ const layer = Layer.effect(
           const evaluated = yield* commands.evaluate({ name: input.command, arguments: input.arguments })
           const commandAgent = yield* Effect.gen(function* () {
             if (!command.agent) return undefined
-            const agents = yield* Agent.Service.pipe(Effect.provide(locations.get(session.location)))
+            const agents = yield* Agent.Service.pipe(Effect.provide(locations.get(session.location, [LocationServiceMap.full])))
             return yield* agents.get(Agent.ID.make(command.agent))
           })
           const model = command.model ?? commandAgent?.model ?? input.model
@@ -2688,7 +2431,7 @@ const layer = Layer.effect(
               })
               const info = yield* shell.create(prepared).pipe(Effect.onError(() => reservation.release))
               return { info, warnings: prepared.warnings, reservation }
-            }).pipe(Effect.provide(locations.get(session.location)))
+            }).pipe(Effect.provide(locations.get(session.location, [LocationServiceMap.full])))
             yield* Effect.gen(function* () {
               yield* events.publish(
                 SessionEvent.Shell.Started,
@@ -2715,7 +2458,7 @@ const layer = Layer.effect(
                       .pipe(Effect.catchTag("Shell.NotFoundError", () => Effect.succeed(missingShellOutput())))
                   : missingShellOutput()
                 return { shell: terminal.info, output }
-              }).pipe(Effect.provide(locations.get(session.location)))
+              }).pipe(Effect.provide(locations.get(session.location, [LocationServiceMap.full])))
               yield* events.publish(SessionEvent.Shell.Ended, {
                 sessionID: input.sessionID,
                 shell: completed.shell,
@@ -2734,7 +2477,7 @@ const layer = Layer.effect(
       }),
       skill: Effect.fn("Session.skill")(function* (input) {
         const session = yield* result.get(input.sessionID)
-        const permission = yield* Permission.Service.pipe(Effect.provide(locations.get(session.location)))
+        const permission = yield* Permission.Service.pipe(Effect.provide(locations.get(session.location, [LocationServiceMap.full])))
         const access = yield* permission.evaluateEffective({
           sessionID: session.id,
           agent: session.agent,
@@ -2742,7 +2485,7 @@ const layer = Layer.effect(
           resource: input.skill,
         })
         if (access === "deny") return yield* new SkillNotFoundError({ skill: input.skill })
-        const skills = yield* Skill.Service.pipe(Effect.provide(locations.get(session.location)))
+        const skills = yield* Skill.Service.pipe(Effect.provide(locations.get(session.location, [LocationServiceMap.full])))
         const source = yield* projectArtifactSource(session.location)
         const skill = (yield* skills.list()).find((item) => item.id === input.skill)
         if (!skill) return yield* new SkillNotFoundError({ skill: input.skill })
@@ -2814,6 +2557,41 @@ const layer = Layer.effect(
             },
           )
           .pipe(Effect.asVoid)
+      }),
+      selectModelAtBoundary: Effect.fn("Session.selectModelAtBoundary")(function* (input) {
+        const session = yield* result.get(input.sessionID)
+        if (!sameModel(session.model, input.expectedModel)) return { status: "conflict" } as const
+        if (input.model.profile !== undefined && (!input.targetBinding || input.targetBinding.providerID !== input.model.providerID || input.targetBinding.profile !== input.model.profile))
+          return yield* new SessionRunnerModel.ProfileUnavailableError({ providerID: input.model.providerID, profile: input.model.profile })
+        const models = yield* SessionRunnerModel.Service.pipe(Effect.provide(locations.get(session.location, [LocationServiceMap.full])))
+        const resolved = yield* models.resolve({ ...session, model: input.model }, { binding: input.targetBinding, refresh: false })
+        if (resolved.connectionIdentityDigest !== input.connectionIdentityDigest) return { status: "conflict" } as const
+        const catalog = yield* Catalog.Service.pipe(Effect.provide(locations.get(session.location, [LocationServiceMap.full])))
+        const target = yield* catalog.model.get(input.model.providerID, input.model.id, input.model.profile)
+        const policy = yield* compactionPolicy(session)
+        const capabilities = SessionContextBudget.resolveCapabilities(target ? [target] : [], input.model.providerID, input.model.id, { safetyMarginTokens: policy.contextSafetyMarginTokens })
+        if (capabilities === undefined || SessionContextBudget.safeInputBudget(capabilities) <= 0)
+          return yield* new CompactionConflictError({ sessionID: session.id, jobID: ID.create(), message: "Target model has no positive input budget" })
+        const checked = SessionModelSwitch.decide({ currentModel: session.model, targetModel: input.model, model: input.model, target: capabilities,
+          messages: yield* SessionHistory.forModel(db, session.id), keepRecentMessages: policy.keepRecentMessages })
+        if (checked.status === "blocked") return checked
+        const unchanged = Effect.gen(function* () {
+          if (!(yield* input.guard)) return false
+          const row = yield* db.select().from(SessionTable).where(eq(SessionTable.id, session.id)).get().pipe(Effect.orDie)
+          return row !== undefined && row.time_archived === null && row.directory === session.location.directory &&
+            (row.workspace_id ?? undefined) === session.location.workspaceID && sameModel(row.model ?? undefined, input.expectedModel) &&
+            JSON.stringify(row.profile_binding ?? undefined) === JSON.stringify(input.expectedBinding ?? undefined)
+        })
+        if (sameModel(session.model, input.model) && input.model.profile === undefined && !input.expectedBinding)
+          return { status: (yield* unchanged) ? "switched" : "conflict" } as const
+        const committed = yield* events.publishBatch([
+          { definition: SessionEvent.ModelSelected, data: { sessionID: session.id, model: input.model } },
+          ...(input.targetBinding || input.expectedBinding
+            ? [{ definition: SessionEvent.ProfileBound, data: { sessionID: session.id, binding: input.targetBinding } }]
+            : []),
+        ], { when: unchanged })
+        if (committed.length === 0) return { status: "conflict" } as const
+        return { status: "switched" } as const
       }),
       switchModel: Effect.fn("Session.switchModel")(function* (input) {
         return yield* execution.withTransition(
@@ -2931,7 +2709,7 @@ const layer = Layer.effect(
         if (current.projectID !== project.id) {
           const destination = Location.Ref.make({ directory, workspaceID: input.workspaceID })
           yield* locations.invalidate(destination)
-          const destinationServices = locations.get(destination)
+          const destinationServices = locations.get(destination, [LocationServiceMap.full])
           const oldSource = yield* projectArtifactSource(current.location)
           const oldAgent = current.agent && oldSource ? yield* oldSource.provenance("agent", current.agent) : undefined
           const destinationAgent = yield* Agent.Service.pipe(
@@ -2983,7 +2761,7 @@ const layer = Layer.effect(
             message: "Session has no completed message boundary to compact",
           })
         const policy = yield* Config.Service.pipe(
-          Effect.provide(locations.get(session.location)),
+          Effect.provide(locations.get(session.location, [LocationServiceMap.full])),
           Effect.flatMap((config) => config.entries()),
           Effect.map((entries) =>
             ConfigCompaction.resolve(
@@ -2994,7 +2772,7 @@ const layer = Layer.effect(
           ),
         )
         const resolved = yield* SessionRunnerModel.Service.pipe(
-          Effect.provide(locations.get(session.location)),
+          Effect.provide(locations.get(session.location, [LocationServiceMap.full])),
           Effect.flatMap((models) => models.resolve(session)),
           Effect.mapError(
             (error) => new CompactionConflictError({ sessionID: input.sessionID, jobID, message: error.message }),
@@ -3018,7 +2796,7 @@ const layer = Layer.effect(
           Effect.gen(function* () {
             const compaction = yield* SessionCompaction.Service
             return yield* compaction.manifest(job)
-          }).pipe(Effect.provide(locations.get(session.location)))
+          }).pipe(Effect.provide(locations.get(session.location, [LocationServiceMap.full])))
         return yield* compactionJobs
           .withAdmissionGate(input.sessionID, (admit) =>
             Effect.gen(function* () {
@@ -3075,9 +2853,9 @@ const layer = Layer.effect(
       completions: (input) => SessionCompletion.latest(db, input),
       outstanding: Effect.fn("Session.outstanding")(function* (includeFailures = false) {
         const tasks = yield* db
-          .select({ sessionID: SessionTaskTable.parent_id })
+          .select({ sessionID: SessionTaskTable.session_id, state: SessionTaskTable.state })
           .from(SessionTaskTable)
-          .where(inArray(SessionTaskTable.state, ["starting", "running", "waiting", "cancelling"]))
+          .where(inArray(SessionTaskTable.state, ["starting", "running", "waiting", "cancelling", "supervising"]))
           .all()
           .pipe(Effect.orDie)
         const notices = yield* db
@@ -3100,8 +2878,28 @@ const layer = Layer.effect(
           .all()
           .pipe(Effect.orDie)
         const active = yield* execution.active
-        const running = new Set([
+        const rows = yield* db
+          .select({ id: SessionTable.id, parentID: SessionTable.parent_id })
+          .from(SessionTable)
+          .all()
+          .pipe(Effect.orDie)
+        const parents = new Map(rows.map((row) => [row.id, row.parentID]))
+        const ancestors = (ids: Iterable<SessionSchema.ID>) => {
+          const family = new Set<SessionSchema.ID>()
+          for (const id of ids) {
+            let current: SessionSchema.ID | undefined = id
+            const seen = new Set<SessionSchema.ID>()
+            while (current && !seen.has(current)) {
+              seen.add(current)
+              family.add(current)
+              current = parents.get(current) ?? undefined
+            }
+          }
+          return family
+        }
+        const running = ancestors([
           ...active,
+          ...tasks.filter((task) => ["starting", "running", "cancelling"].includes(task.state)).map((task) => task.sessionID),
           ...(yield* jobs.list()).flatMap((job) => {
             const sessionID = job.metadata?.sessionID
             return job.type === "shell" && job.status === "running" && Schema.is(SessionSchema.ID)(sessionID)
@@ -3109,7 +2907,7 @@ const layer = Layer.effect(
               : []
           }),
         ])
-        const sessions = new Set(
+        const sessions = ancestors(
           [...tasks, ...notices, ...goals, ...pending].map((row) => row.sessionID).concat([...shellJobs, ...active]),
         )
         const lost = new Set([...(yield* ShellLedger.lostSessions(db)), ...(yield* SessionTask.lostSessions(db))])
@@ -3143,12 +2941,6 @@ const layer = Layer.effect(
           .orderBy(asc(EventTable.created), asc(EventTable.id))
           .all()
           .pipe(Effect.orDie)
-        const rows = yield* db
-          .select({ id: SessionTable.id, parentID: SessionTable.parent_id })
-          .from(SessionTable)
-          .all()
-          .pipe(Effect.orDie)
-        const parents = new Map(rows.map((row) => [row.id, row.parentID]))
         const failed = new Set<SessionSchema.ID>()
         for (const event of history) {
           const seen = new Set<SessionSchema.ID>()
@@ -3233,7 +3025,11 @@ const layer = Layer.effect(
           }),
         ),
       ),
-      interrupt: Effect.fn("Session.interrupt")((sessionID) => Effect.uninterruptible(execution.interrupt(sessionID))),
+      interrupt: Effect.fn("Session.interrupt")((sessionID) => Effect.uninterruptible(Effect.gen(function* () {
+        const project = yield* coordination.scopeOf(sessionID)
+        if (project?.masterSessionID === sessionID) yield* coordination.pause(project.groupID)
+        yield* execution.interrupt(sessionID)
+      }))),
       revert: {
         stage: Effect.fn("Session.revert.stage")(function* (input) {
           const session = yield* result.get(input.sessionID)
@@ -3242,7 +3038,7 @@ const layer = Layer.effect(
           return yield* SessionRevert.stage({ session, messageID: input.messageID, files: input.files }).pipe(
             Effect.provideService(Database.Service, database),
             Effect.provideService(EventRuntime.Service, events),
-            Effect.provide(locations.get(session.location)),
+            Effect.provide(locations.get(session.location, [LocationServiceMap.full])),
           )
         }),
         clear: Effect.fn("Session.revert.clear")(function* (sessionID) {
@@ -3250,7 +3046,7 @@ const layer = Layer.effect(
           if ((yield* execution.active).has(sessionID)) return yield* new BusyError({ sessionID })
           const revert = yield* SessionRevert.clear(session).pipe(
             Effect.provideService(EventRuntime.Service, events),
-            Effect.provide(locations.get(session.location)),
+            Effect.provide(locations.get(session.location, [LocationServiceMap.full])),
           )
           yield* execution.wake(sessionID)
           return revert
@@ -3382,7 +3178,10 @@ const materializeAttachment = Effect.fn("Session.materializeAttachment")(functio
       message: `Attachment exceeds the ${MAX_ATTACHMENT_BYTES} byte limit: ${input.uri}`,
     })
 
-  const mime = resolved.mime ?? Mime.detect(resolved.bytes)
+  const sniffed = Mime.detect(resolved.bytes)
+  const mime =
+    resolved.mime ??
+    (sniffed === "text/plain" && declaresDirectoryListing(input.uri) ? "application/x-directory" : sniffed)
   const content =
     mime === "text/plain" && resolved.start !== undefined
       ? Buffer.from(
@@ -3478,6 +3277,11 @@ const readFileAttachment = Effect.fn("Session.readFileAttachment")(function* (fs
   return { bytes, source: { type: "uri" as const, uri }, start, end, name: path.basename(target), mime: undefined }
 })
 
+function declaresDirectoryListing(uri: string) {
+  const comma = uri.indexOf(",")
+  return uri.startsWith("data:") && comma !== -1 && uri.slice(5, comma).split(";")[0]?.toLowerCase() === "application/x-directory"
+}
+
 function decodeDataURL(uri: string) {
   return Effect.try({
     try: () => {
@@ -3536,10 +3340,6 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null
 }
 
-function isMissingLocation(value: unknown) {
-  return isRecord(value) && value._tag === "PlatformError" && isRecord(value.reason) && value.reason._tag === "NotFound"
-}
-
 // Mirrors the shell tool's in-memory preview safety limit.
 const SHELL_MAX_CAPTURE_BYTES = 1024 * 1024
 
@@ -3551,6 +3351,7 @@ export const node = makeGlobalNode({
     Database.node,
     EventRuntime.node,
     Project.node,
+    CoordinationService.node,
     SessionExecution.node,
     SessionAutonomy.node,
     KeepAwake.node,

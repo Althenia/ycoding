@@ -3,8 +3,8 @@ import { REMOTE_SCENARIOS, remoteScenario } from "./remote-scenarios"
 
 describe("remote product-state scenarios", () => {
   test("defines product states on the handoff viewport matrix with unique IDs", () => {
-    expect(REMOTE_SCENARIOS).toHaveLength(27)
-    expect(new Set(REMOTE_SCENARIOS.map((scenario) => scenario.id)).size).toBe(27)
+    expect(REMOTE_SCENARIOS).toHaveLength(30)
+    expect(new Set(REMOTE_SCENARIOS.map((scenario) => scenario.id)).size).toBe(30)
     expect(REMOTE_SCENARIOS.map((scenario) => scenario.name)).toContain("conversation-workspace")
     expect(REMOTE_SCENARIOS.map((scenario) => scenario.name)).toContain("conversation-landing")
     expect(REMOTE_SCENARIOS.map((scenario) => scenario.name)).toContain("session-list")
@@ -16,6 +16,17 @@ describe("remote product-state scenarios", () => {
     expect(REMOTE_SCENARIOS.map((scenario) => scenario.name)).toContain("signed-out")
     expect(REMOTE_SCENARIOS.map((scenario) => scenario.name)).toContain("devices-enrollment")
     expect(REMOTE_SCENARIOS.map((scenario) => scenario.name)).toContain("autonomy-goal-notification-settings")
+    expect(REMOTE_SCENARIOS.map((scenario) => scenario.name)).toContain("coordination-projects")
+  })
+
+  test("the Projects scenario opens the full-screen route with several root Sessions to coordinate", () => {
+    for (const viewport of [1440, 768, 390]) {
+      const projects = remoteScenario(new URLSearchParams(`scenario=coordination-projects-${viewport}`))!
+      expect(projects).toMatchObject({ view: "projects", account: "ok", connection: "open" })
+      expect(projects.sessions.map((session) => session.id)).toEqual(["ses_lead", "ses_docs", "ses_tests", "ses_spare", "ses_api", "ses_audit", "ses_available"])
+      projects.sessions.forEach((session) => expect(session).not.toHaveProperty("parentID"))
+      expect(projects.expectedText).toEqual(["Projects", "Release train", "Docs sweep", "Open project"])
+    }
   })
 
   test("selects the conversation workspace and account/connectivity states by product name and viewport", () => {
@@ -52,11 +63,10 @@ describe("remote product-state scenarios", () => {
     ])
     expect(devices.openControl).toBe("enrollment")
 
-    expect(remoteScenario(new URLSearchParams("scenario=autonomy-goal-notification-settings-1440"))).toMatchObject({ theme: "dark", autonomy: { mode: "normal", yolo: false, autoPermission: true, autoGuardrail: true } })
-    expect(remoteScenario(new URLSearchParams("scenario=autonomy-goal-notification-settings-768"))).toMatchObject({ theme: "light", autonomy: { mode: "normal", yolo: false, autoPermission: true } })
-    expect(remoteScenario(new URLSearchParams("scenario=autonomy-goal-notification-settings-768"))?.autonomy).not.toHaveProperty("autoGuardrail")
-    expect(remoteScenario(new URLSearchParams("scenario=autonomy-goal-notification-settings-390"))).toMatchObject({ theme: "dark", autonomy: { mode: "normal", yolo: false, autoPermission: true, autoGuardrail: true } })
-    expect(remoteScenario(new URLSearchParams("scenario=conversation-workspace-1440"))?.autonomy).toEqual({ mode: "normal", yolo: false })
+    expect(remoteScenario(new URLSearchParams("scenario=autonomy-goal-notification-settings-1440"))).toMatchObject({ theme: "dark", autonomy: { mode: "normal", permissions: "auto", guardrails: "auto", answers: "manual" } })
+    expect(remoteScenario(new URLSearchParams("scenario=autonomy-goal-notification-settings-768"))).toMatchObject({ theme: "light", autonomy: { mode: "normal", permissions: "auto", guardrails: "manual", answers: "manual" } })
+    expect(remoteScenario(new URLSearchParams("scenario=autonomy-goal-notification-settings-390"))).toMatchObject({ theme: "dark", autonomy: { mode: "normal", permissions: "auto", guardrails: "auto", answers: "manual" } })
+    expect(remoteScenario(new URLSearchParams("scenario=conversation-workspace-1440"))?.autonomy).toEqual({ mode: "normal", permissions: "manual", guardrails: "manual", answers: "manual" })
   })
 
   test("rejects incomplete, unsupported product names, and widths outside the scenario matrix", () => {

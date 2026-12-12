@@ -9,6 +9,7 @@ import { Model } from "./model.js"
 import { NonNegativeInt, PositiveInt, RelativePath } from "./schema.js"
 import { FileAttachment } from "./prompt.js"
 import { SessionID } from "./session-id.js"
+import { Origin } from "./session-origin.js"
 import { Location } from "./location.js"
 import { SessionMessage } from "./session-message.js"
 import { Revert } from "./session-revert.js"
@@ -34,6 +35,9 @@ import { Provider } from "./provider.js"
 import { Guardrail } from "./guardrail.js"
 import { SessionReview } from "./session-review.js"
 import { DecisionFailure } from "./decision-failure.js"
+import { Dots } from "./dots.js"
+import { Form } from "./form.js"
+import { ToolInvocation } from "./tool-invocation.js"
 
 export { FileAttachment }
 
@@ -71,6 +75,7 @@ export const Created = Event.durable({
     permissionCeiling: Permission.Ruleset.pipe(optional),
     title: Schema.String,
     subpath: RelativePath.pipe(optional),
+    origin: Origin.pipe(optional),
     created: NonNegativeInt,
   },
 })
@@ -92,6 +97,13 @@ export const AgentSelected = Event.durable({
   },
 })
 export type AgentSelected = typeof AgentSelected.Type
+
+export const DotsAccessChanged = Event.durable({
+  type: "session.dots.access.changed",
+  ...options,
+  schema: { ...Base, enabled: Schema.Boolean, revision: NonNegativeInt },
+})
+export type DotsAccessChanged = typeof DotsAccessChanged.Type
 
 export const ModelSelected = Event.durable({
   type: "session.model.selected",
@@ -142,7 +154,7 @@ export namespace Review {
   export const Decided = Event.durable({
     type: "session.review.decided",
     ...options,
-    schema: { ...Base, itemID: SessionReview.ID, decision: SessionReview.Decision },
+    schema: { ...Base, itemID: SessionReview.ID, decision: SessionReview.Decision, source: Form.ClientReplySource.pipe(optional) },
   })
   export type Decided = typeof Decided.Type
   export const Withdrawn = Event.durable({
@@ -173,6 +185,10 @@ export const GuardrailDecided = Event.durable({
     confidence: Schema.Finite.check(Schema.isBetween({ minimum: 0, maximum: 1 })).pipe(optional),
     ruleIDs: Schema.Array(Schema.String).pipe(optional),
     source: Guardrail.Source.pipe(optional),
+    actor: Schema.Literal("coordinator").pipe(optional),
+    coordinatorSessionID: SessionID.pipe(optional),
+    groupID: Schema.String.pipe(optional),
+    rationale: Schema.String.check(Schema.isMaxLength(500), Schema.isPattern(/\S/)).pipe(optional),
   },
 })
 export type GuardrailDecided = typeof GuardrailDecided.Type
@@ -240,10 +256,14 @@ export const PermissionAssessed = Event.durable({
     ...Base,
     requestID: Schema.String,
     outcome: Schema.Literals(["allow", "deny", "escalate"]),
-    via: Schema.Literals(["auto-permission", "baseline", "yolo"]),
+    via: Schema.Literals(["auto-permission", "baseline", "yolo", "coordination"]),
     reply: Permission.Reply.pipe(optional),
     ...Guardrail.Escalation.fields,
     source: Guardrail.Source.pipe(optional),
+    actor: Schema.Literal("coordinator").pipe(optional),
+    coordinatorSessionID: SessionID.pipe(optional),
+    groupID: Schema.String.pipe(optional),
+    rationale: Schema.String.check(Schema.isMaxLength(500), Schema.isPattern(/\S/)).pipe(optional),
   },
 })
 export type PermissionAssessed = typeof PermissionAssessed.Type
@@ -432,6 +452,42 @@ export const InputConsumed = Event.durable({
 })
 export type InputConsumed = typeof InputConsumed.Type
 
+export const DotsExchangeCreated = Event.durable({
+  type: "session.dots.exchange.created",
+  ...options,
+  schema: Dots.ExchangeRecord.fields,
+})
+export type DotsExchangeCreated = typeof DotsExchangeCreated.Type
+
+export const DotsInstructionRejected = Event.durable({
+  type: "session.dots.instruction.rejected",
+  ...options,
+  schema: { sessionID: SessionID, inputID: SessionMessage.ID, anchorSessionID: SessionID,
+    exchangeID: Dots.ExchangeRead.fields.exchangeID, delegationID: Dots.DelegationRef.fields.id,
+    reason: Schema.Literal("delegation_invalid"),
+  },
+})
+export type DotsInstructionRejected = typeof DotsInstructionRejected.Type
+
+export const DotsDecisionSettled = Event.durable({
+  type: "session.dots.decision.settled",
+  ...options,
+  schema: {
+    ...Base,
+    source: Form.ExternalReplySource,
+    target: Dots.DecisionTarget,
+    reply: Schema.Literals(["once", "reject"]).pipe(optional),
+  },
+})
+export type DotsDecisionSettled = typeof DotsDecisionSettled.Type
+
+export const DotsReportRecorded = Event.durable({
+  type: "session.dots.report.recorded",
+  ...options,
+  schema: { ...Base, ...Dots.ExchangeOutput.fields, callID: Schema.String },
+})
+export type DotsReportRecorded = typeof DotsReportRecorded.Type
+
 export namespace Execution {
   export const Started = Event.durable({ type: "session.execution.started", ...options, schema: Base })
   export type Started = typeof Started.Type
@@ -481,8 +537,9 @@ export const ContextObserved = Event.durable({
   ...options,
   schema: {
     ...Base,
-    source: Schema.Literals(["session-state", "team-view", "step-limit"]),
+    source: Schema.Literals(["session-state", "team-view", "step-limit", "dots"]),
     text: Schema.String,
+    dots: Dots.CoordinationContext.pipe(optional),
   },
 })
 export type ContextObserved = typeof ContextObserved.Type
@@ -523,6 +580,7 @@ export namespace Skill {
       id: SkillSchema.ID,
       name: SkillSchema.Name,
       text: Schema.String,
+      directory: Schema.String.pipe(optional),
       conflicts: SkillSchema.Conflicts.pipe(optional),
       artifact: ArtifactProvenance.pipe(optional),
     },
@@ -661,6 +719,7 @@ export namespace Text {
       assistantMessageID: SessionMessage.ID,
       ordinal: NonNegativeInt,
       text: Schema.String,
+      breaks: Schema.Array(SessionMessage.TextBreak).pipe(optional),
       phase: Schema.Literals(["commentary", "final_answer"]).pipe(optional),
     },
   })
@@ -767,6 +826,16 @@ export namespace Tool {
     },
   })
   export type Progress = typeof Progress.Type
+
+  export const InvocationSettled = Event.durable({
+    type: "session.tool.invocation-settled",
+    ...options,
+    schema: {
+      ...ToolBase,
+      invocation: ToolInvocation.Settled,
+    },
+  })
+  export type InvocationSettled = typeof InvocationSettled.Type
 
   export const Success = Event.durable({
     type: "session.tool.success",
@@ -979,6 +1048,7 @@ export namespace RevertEvent {
 
 export const Definitions = Event.inventory(
   Created,
+  DotsAccessChanged,
   AgentSelected,
   ModelSelected,
   DaybreakSet,
@@ -1006,6 +1076,14 @@ export const Definitions = Event.inventory(
   InputPromoted,
   InputAdmitted,
   InputConsumed,
+  DotsExchangeCreated,
+  Dots.BindingBound,
+  Dots.BindingUnbound,
+  Dots.DeviceDelegationCreated,
+  Dots.DeviceDelegationRevoked,
+  DotsDecisionSettled,
+  DotsInstructionRejected,
+  DotsReportRecorded,
   Execution.Started,
   Execution.Succeeded,
   Execution.Failed,
@@ -1034,6 +1112,7 @@ export const Definitions = Event.inventory(
   Tool.Input.Ended,
   Tool.Called,
   Tool.Progress,
+  Tool.InvocationSettled,
   Tool.Success,
   Tool.Failed,
   FileChange.Recorded,

@@ -1,25 +1,95 @@
-.device-alias {
-  align-items: start;
+.machine-row {
+  display: flex;
+  flex-direction: column;
+  gap: var(--yc-space-2);
+  inline-size: 100%;
+  min-inline-size: 0;
+  margin: 0;
+  padding: 0;
+  list-style: none;
 }
 
-.device-alias .defs__value {
+.machine-row__item {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto auto;
+  align-items: center;
+  gap: var(--yc-space-2);
+  min-inline-size: 0;
+  padding: var(--yc-space-2) var(--yc-space-3);
+  border: 0;
+  border-radius: var(--yc-radius-lg);
+  background: transparent;
+}
+
+.machine-row__item[aria-current="true"] {
+  background: var(--yc-green-soft);
+}
+
+.machine-row__item:not([aria-current="true"]):is(:hover, :focus-within) { background: var(--yc-surface); }
+
+.machine-row__item[data-editing] .machine-row__identity {
+  grid-column: 1 / -1;
+}
+
+.machine-row__item[data-editing] .machine-row__connect {
+  grid-column: 1 / -1;
+}
+
+.machine-row__state {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--yc-space-2);
+  color: var(--yc-text-muted);
+  font-size: var(--yc-size-2xs);
+}
+
+.machine-row__identity {
+  display: grid;
+  gap: var(--yc-space-1);
+  min-inline-size: 0;
+}
+
+.machine-row__name {
+  min-inline-size: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: var(--yc-font-mono);
+  font-size: var(--yc-size-xs);
+  font-weight: var(--yc-weight-semibold);
+}
+
+.machine-row__form {
   display: grid;
   gap: var(--yc-space-2);
 }
 
-.device-alias__actions {
+.machine-row__actions {
   display: flex;
-  flex-wrap: wrap;
   gap: var(--yc-space-2);
 }
 
-.device-alias__actions .button {
+.machine-row__actions .button {
+  flex: 1 1 0;
+}
+
+.machine-row .button {
   min-inline-size: var(--yc-hit-min);
   min-block-size: var(--yc-hit-min);
 }
 
-.device__hostname {
-  color: var(--yc-text-muted);
-  font-family: var(--yc-font-mono);
-  font-size: var(--yc-size-2xs);
+.machine-row__edit {
+  inline-size: var(--yc-hit-min);
+  padding: 0;
+}
+
+.machine-row__edit svg {
+  display: block;
+  flex: none;
+}
+
+.machine-row__empty,
+.machine-row__note,
+.machine-row__scope {
+  margin: 0;
 }

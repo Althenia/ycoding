@@ -1,4 +1,8 @@
 import { Database } from "@ycoding-ai/core/database/database"
+import { CoordinationRuntime } from "@ycoding-ai/core/session/coordination-runtime"
+import { SessionGoalDecisions } from "@ycoding-ai/core/session/goal-decisions"
+import { CoordinationService } from "@ycoding-ai/core/coordination/index"
+import { CoordinationSettings } from "@ycoding-ai/core/coordination-settings"
 import { LayerNode } from "@ycoding-ai/core/effect/layer-node"
 import { httpClient } from "@ycoding-ai/core/effect/app-node-platform"
 import { AppNodeBuilder } from "@ycoding-ai/core/effect/app-node-builder"
@@ -18,6 +22,7 @@ import { ProjectInventory } from "@ycoding-ai/core/project/inventory"
 import { ProjectArtifactStore } from "@ycoding-ai/core/project-artifact"
 import { ProjectArtifactAccounting } from "@ycoding-ai/core/project-artifact/accounting"
 import { Session } from "@ycoding-ai/core/session"
+import { SessionStore } from "@ycoding-ai/core/session/store"
 import { SessionCompaction } from "@ycoding-ai/core/session/compaction"
 import { SessionGenerateNode } from "@ycoding-ai/core/session/generate-node"
 import { SessionModelRequest } from "@ycoding-ai/core/session/model-request"
@@ -25,11 +30,16 @@ import { SessionTitle } from "@ycoding-ai/core/session/title"
 import { Shell } from "@ycoding-ai/core/shell"
 import { Job } from "@ycoding-ai/core/job"
 import { Global } from "@ycoding-ai/core/global"
+import { KV } from "@ycoding-ai/core/kv"
+import { FSUtil } from "@ycoding-ai/core/fs-util"
 import { InstructionDiscovery } from "@ycoding-ai/core/instruction-discovery"
 import { LocationServiceMap } from "@ycoding-ai/core/location-service-map"
+import { UsageViewStart } from "@ycoding-ai/core/usage-view-start"
+import { UsageDashboardRead } from "@ycoding-ai/core/usage-dashboard-read"
 import { ModelsDev } from "@ycoding-ai/core/models-dev"
 import { ModelIncident } from "@ycoding-ai/core/model-incident/index"
 import { SessionRestart } from "@ycoding-ai/core/session/execution/restart"
+import { SessionExecution } from "@ycoding-ai/core/session/execution"
 import { SessionOrchestration } from "@ycoding-ai/core/session/orchestration"
 import { SessionReview } from "@ycoding-ai/core/session/review"
 import { SessionOrchestrationNotifier } from "@ycoding-ai/core/session/orchestration-notifier"
@@ -48,7 +58,7 @@ import { handlers } from "./handlers"
 import { authorizationLayer } from "./middleware/authorization"
 import { schemaErrorLayer } from "./middleware/schema-error"
 import { PtyEnvironment } from "./pty-environment"
-import { layer } from "./location"
+import { catalogLayer, layer } from "./location"
 import { formLocationLayer } from "./middleware/form-location"
 import { sessionLocationLayer } from "./middleware/session-location"
 import { ServerInfo } from "./server-info"
@@ -58,15 +68,23 @@ import { processIdentityLayer } from "./process-identity"
 import { ServiceStatus } from "@ycoding-ai/protocol/groups/health"
 import { RemoteConnection } from "./remote-connection"
 import { TelemetryConsent } from "@ycoding-ai/core/telemetry-consent"
+import { DotsAccess } from "@ycoding-ai/core/dots/access"
 import { RetentionSettings } from "@ycoding-ai/core/retention-settings"
-import { SessionMcpEvents } from "@ycoding-ai/core/mcp-events/index"
-import { McpEventsAuthorization } from "./mcp-events-authorization"
+import { SessionDecisions } from "@ycoding-ai/core/session/decisions"
+import { DecisionHandler } from "./handlers/decision"
 
 const applicationServices = LayerNode.group([
+  CoordinationRuntime.node,
+  SessionGoalDecisions.node,
+  CoordinationService.node,
+  CoordinationSettings.node,
   Database.node,
+  DotsAccess.node,
+  KV.node,
+  Global.node,
+  FSUtil.node,
   EventRuntime.node,
   EventLogger.node,
-  SessionMcpEvents.node,
   httpClient,
   ToolOutputStore.cleanupNode,
   SessionRetention.node,
@@ -76,17 +94,23 @@ const applicationServices = LayerNode.group([
   ProjectArtifactStore.node,
   ProjectArtifactAccounting.node,
   Session.node,
+  SessionStore.node,
   PluginRuntime.providerNode,
   SdkPlugins.node,
   PermissionSaved.node,
   PtyTicket.node,
   Credential.node,
+  Config.globalNode,
   WellKnown.node,
   PtyEnvironment.node,
   LocationServiceMap.node,
+  UsageViewStart.node,
+  UsageDashboardRead.node,
   SessionRestart.node,
+  SessionExecution.node,
   SessionOrchestration.node,
   SessionReview.node,
+  SessionDecisions.node,
   SessionOrchestrationNotifier.node,
   KeepAwake.node,
   TelemetryConsent.node,
@@ -99,6 +123,7 @@ export function createRoutes(
   serviceURLs: () => ReadonlyArray<string> = () => [],
   sourceEpoch: ServiceStatus.Epoch = ServiceStatus.Epoch.make(randomUUID()),
   remote: RemoteConnection.Interface = RemoteConnection.unavailable,
+  replacements: LayerNode.Replacements = [],
 ) {
   return makeRoutes(
     options.password
@@ -108,6 +133,7 @@ export function createRoutes(
     serviceURLs,
     sourceEpoch,
     remote,
+    replacements,
   )
 }
 
@@ -115,7 +141,7 @@ export function createEmbeddedRoutes(
   options: ServerOptions = {},
   sourceEpoch: ServiceStatus.Epoch = ServiceStatus.Epoch.make(randomUUID()),
 ) {
-  return makeRoutes(ServerAuth.Config.configLayer({ password: Option.none() }), options, () => [], sourceEpoch, RemoteConnection.unavailable)
+  return makeRoutes(ServerAuth.Config.configLayer({ password: Option.none() }), options, () => [], sourceEpoch, RemoteConnection.unavailable, [])
 }
 
 function makeRoutes<AuthError, AuthServices>(
@@ -124,10 +150,11 @@ function makeRoutes<AuthError, AuthServices>(
   serviceURLs: () => ReadonlyArray<string>,
   sourceEpoch: ServiceStatus.Epoch,
   remote: RemoteConnection.Interface,
+  extraReplacements: LayerNode.Replacements,
 ) {
   const pluginRuntimeCell = PluginRuntime.makeCell()
   const replacements: LayerNode.Replacements = [
-    [SessionMcpEvents.Authorization.node, McpEventsAuthorization.layer(remote)],
+    ...extraReplacements,
     [Database.node, Database.configured(options.database)],
     [ModelsDev.node, ModelsDev.configured({ ...options.models, client: options.client })],
     [Watcher.node, Watcher.configured({ enabled: options.fs?.filewatcher })],
@@ -175,10 +202,11 @@ function makeRoutes<AuthError, AuthServices>(
         ServerInfo.layer(serviceURLs),
       )
       return HttpApiBuilder.layer(Api, { openapiPath: "/openapi.json" }).pipe(
-        Layer.provide(handlers.pipe(Layer.provide(services), Layer.provide(processIdentityLayer(sourceEpoch)), Layer.provide(Layer.succeed(RemoteConnection.Service, remote)))),
+        Layer.provide(Layer.merge(handlers, DecisionHandler).pipe(Layer.provide(services), Layer.provide(processIdentityLayer(sourceEpoch)), Layer.provide(Layer.succeed(RemoteConnection.Service, remote)))),
         Layer.provide(formLocationLayer),
         Layer.provide(sessionLocationLayer),
         Layer.provide(layer),
+        Layer.provide(catalogLayer),
         Layer.provide(authorizationLayer),
         Layer.provide(schemaErrorLayer),
         Layer.provide(auth),

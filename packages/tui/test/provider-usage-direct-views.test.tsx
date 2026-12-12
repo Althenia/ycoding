@@ -7,7 +7,7 @@ import { ConfigProvider } from "../src/config"
 import { Keymap } from "../src/context/keymap"
 import { ThemeProvider } from "../src/context/theme"
 import { ProviderUsageScreenContent } from "../src/routes/session/provider-usage"
-import type { ProviderUsageView } from "../src/routes/session/provider-usage-reports"
+import type { ProviderUsageView, UsageStatsRead } from "../src/routes/session/provider-usage-reports"
 import { DialogProvider } from "../src/ui/dialog"
 import { ToastProvider } from "../src/ui/toast"
 import { TestTuiContexts } from "./fixture/tui-environment"
@@ -104,12 +104,15 @@ async function renderUsage(input: {
   height?: number
   summary?: ProviderRequestSummary
   load: (query: ReportInput) => Promise<UsageReportOutput>
+  loadStats?: (query: ReportInput) => Promise<UsageStatsRead>
   onBack?: () => void
   initialTab?: ProviderUsageView
   forecast?: ProviderUsageForecastOutput["data"]
   snapshots?: ProviderUsageListOutput["data"]
   mode?: "dark" | "light"
   refreshing?: boolean
+  quotaPreparing?: boolean
+  quotaError?: string
 }) {
   const config = createTuiResolvedConfig()
   const app = await testRender(
@@ -125,10 +128,13 @@ async function renderUsage(input: {
                     backendUsage={() => input.summary ?? usage}
                     now={() => Date.UTC(2026, 8, 22, 12)}
                     loadReport={input.load}
+                    loadStats={input.loadStats}
                     onBack={input.onBack}
                     initialTab={input.initialTab}
                     forecast={() => input.forecast}
                     refreshing={() => input.refreshing ?? false}
+                    quotaPreparing={() => input.quotaPreparing ?? false}
+                    quotaError={() => input.quotaError}
                   />
                 </DialogProvider>
               </ToastProvider>
@@ -178,7 +184,9 @@ test("usage grouping, selected effort, measured populations and missing Session 
     await waitFor(app, (frame) => frame.includes("Usage details"), "measured details")
     expect(app.captureCharFrame()).toContain("median 30.0 tok/s")
     expect(app.captureCharFrame()).toContain("4 measured requests")
-    expect(app.captureCharFrame()).toContain("Known $10.00 + unreported")
+    expect(app.captureCharFrame()).toContain("Cost $10.00")
+    expect(app.captureCharFrame()).toContain("2 priced · 1 unpriced")
+    expect(app.captureCharFrame()).not.toMatch(/unreported|Unknown|Known|\+ \?|N\/A/)
     app.mockInput.pressEscape()
     await waitFor(app, (frame) => !frame.includes("Usage details"), "first details dismissal")
     app.mockInput.pressKey("e")
@@ -200,7 +208,8 @@ test("usage grouping, selected effort, measured populations and missing Session 
     await app.mockInput.typeText("Sessions")
     await waitFor(app, (frame) => frame.includes("Sessions") && !frame.includes("Provider / profile / model"), "filtered Session group")
     app.mockInput.pressEnter()
-    await waitFor(app, (frame) => frame.includes("Session ses_deleted · title unreported"), "retained deleted Session")
+    await waitFor(app, (frame) => frame.includes("Session ses_deleted"), "retained deleted Session")
+    expect(app.captureCharFrame()).not.toMatch(/title|unreported/)
     expect(calls.at(-1)?.group).toBe("session")
   } finally { app.renderer.destroy() }
 })
@@ -235,6 +244,10 @@ test("cycles ten direct views by arrows and tabs and opens views by mouse", asyn
     load: async (query) => {
       calls.push(query)
       return page(query.group, [{ key: query.group, label: `${query.group} row`, ...metrics({ logical: 2, tokens: 2_000, cost: 1, provenance: "recorded", cacheReadReported: true }) }])
+    },
+    loadStats: async (query) => {
+      calls.push(query)
+      return { report: page("day", []), stats: { sessions: 0 } }
     },
   })
   try {
@@ -370,29 +383,25 @@ test("requests server sorting before bounded pagination and gives selection, det
   }
 }, 30_000)
 
-test("derives a full-width colored Stats graph and summary from daily, model, and session reports", async () => {
-  const calls: ReportInput[] = []
+test("derives a full-width colored Stats graph and summary from one prepared Stats read", async () => {
+  const statsCalls: ReportInput[] = []
   const app = await renderUsage({
-    load: async (query) => {
-      calls.push(query)
-      if (query.group === "model")
-        return page("model", [{ key: "openai/gpt-6-luna", label: "openai/gpt-6-luna", ...metrics({ logical: 7, tokens: 7_000, cacheReadReported: true }) }], 3)
-      if (query.group === "session") return page("session", [], 7)
-      if ((query.offset ?? 0) === 0)
-        return page(
-          query.group,
-          [
-            { key: "2026-09-16", label: "2026-09-16", ...metrics({ logical: 1, tokens: 1_000, cost: 0.5, provenance: "recorded", cacheReadReported: true }) },
-            { key: "2026-09-21", label: "2026-09-21", ...metrics({ logical: 2, tokens: 2_000, cost: 1, provenance: "recorded", cacheReadReported: true }) },
-          ],
-          201,
-          200,
-        )
-      return page(
-        query.group,
-        [{ key: "2026-09-22", label: "2026-09-22", ...metrics({ logical: 4, tokens: 4_000, cacheReadReported: false }) }],
+    load: async (query) => page(query.group, []),
+    loadStats: async (query) => {
+      statsCalls.push(query)
+      const first = page(
+        "day",
+        [
+          { key: "2026-09-16", label: "2026-09-16", ...metrics({ logical: 1, tokens: 1_000, cost: 0.5, provenance: "recorded", cacheReadReported: true }) },
+          { key: "2026-09-21", label: "2026-09-21", ...metrics({ logical: 2, tokens: 2_000, cost: 1, provenance: "recorded", cacheReadReported: true }) },
+        ],
         201,
       )
+      const last = { key: "2026-09-22", label: "2026-09-22", ...metrics({ logical: 4, tokens: 4_000, cacheReadReported: false }) }
+      return {
+        report: { ...first, rows: [...first.rows, last] },
+        stats: { favoriteModel: "openai/gpt-6-luna", sessions: 7 },
+      }
     },
   })
   try {
@@ -434,13 +443,8 @@ test("derives a full-width colored Stats graph and summary from daily, model, an
     expect(frame).toContain("Busiest day: 2026-09-22 · ≥5,500 tokens")
     expect(frame).not.toContain("Usage before 2026-09-16")
     expect(frame).not.toContain("est.")
-    expect(calls.filter((call) => call.limit === 200).map((call) => ({ group: call.group, offset: call.offset, limit: call.limit }))).toEqual([
-      { group: "day", offset: 0, limit: 200 },
-      { group: "day", offset: 200, limit: 200 },
-    ])
-    expect(calls.filter((call) => call.limit === 1).map((call) => ({ group: call.group, sort: call.sort, order: call.order }))).toEqual([
-      { group: "model", sort: "tokens", order: "desc" },
-      { group: "session", sort: "key", order: "asc" },
+    expect(statsCalls.map((call) => ({ group: call.group, offset: call.offset, limit: call.limit, sort: call.sort, order: call.order }))).toEqual([
+      { group: "day", offset: 0, limit: 200, sort: "key", order: "asc" },
     ])
   } finally {
     app.renderer.destroy()
@@ -484,13 +488,13 @@ const compactText = [
   "OpenAI plan · Work · updated 30m", "Window five ████████░░ 80% used", "Estimated exhaustion 2026-09-22T15:00:00.000Z · medium evidence",
   "Window weekly ████░░░░░░ 40% used", "Forecast unavailable", "Window monthly ██████████ 100% used", "Exhausted", "No increase observed", "Forecast stale",
   "Forecast unavailable · No matching quota observation", "Recorded consumption · Backend",
-  "openai · Work · gpt-5", "1,235 tok/min", "~$0.42/hour partial", "openai · provider default · mini", "<0.1 tok/min", "$/hour unreported",
+  "openai · Work · gpt-5", "1,235 tok/min", "~$0.42/hour partial", "openai · provider default · mini", "<0.1 tok/min",
   `anthropic · 研究チーム · ${longModel}`, "2,500,001 tok/min", "~$1234.50/hour partial", "xai · provider default · grok-mini", "3 tok/min", "<$0.01/hour",
 ]
 const detailText = [
   "Source provider API · Stability stable", "Recent quota deltas · 15m half-life · 1h horizon · medium evidence", "Quota burn 20 percentage points/hour",
   "Observed 2026-09-22T10:30:00.000Z – 2026-09-22T11:30:00.000Z", "Updated 30m ago", "Warming up after restart, 3 samples", "Observation stale: 2h old",
-  "Recorded consumption 1234.567 tokens/min · 5m 1500 · 60m 1100", "Estimated cost $0.42/hour · 3 priced / 1 unpriced", "60m unreported", "provider default at request time",
+  "Recorded consumption 1234.567 tokens/min · 5m 1500 · 60m 1100", "Estimated cost $0.42/hour · 3 priced / 1 unpriced", "provider default at request time",
   `anthropic · profile 研究チーム · ${longModel}`, "Recorded consumption 2500000.5 tokens/min · 5m 2600000 · 60m 2400000", "Estimated cost $1234.5/hour · 9 priced / 2 unpriced",
   "Estimated cost $0.004/hour · 2 priced / 0 unpriced", "Observed 2026-09-22T11:00:00.000Z – 2026-09-22T12:00:00.000Z", "Local recorded consumption · not provider quota",
 ]
@@ -538,6 +542,9 @@ test.each([{ width: 60, mode: "dark" as const }, { width: 40, mode: "dark" as co
     await app.renderOnce()
     const expanded = await scrolledUsage(app)
     for (const text of [...compactText.filter((text) => !/^Estimated exhaustion|^Forecast (unavailable|stale)$|^No increase observed$/.test(text)), ...detailText]) expect(expanded).toContain(strip(text))
+    expect(expanded).toContain(strip("0 priced / 2 unpriced"))
+    expect(expanded).not.toContain("unreported")
+    expect(expanded).not.toContain("Known")
     app.mockInput.pressKey("d")
     await waitFor(app, (frame) => frame.includes("Details · d") && !frame.includes("Hide details"), "details collapsed")
     const frame = app.captureCharFrame()
@@ -554,7 +561,8 @@ test("recorded consumption rows align token and cost columns and keep the unavai
     const rows = app.captureCharFrame().split("\n").filter((row) => row.includes("tok/min"))
     expect(rows).toHaveLength(2)
     expect(new Set(rows.map((row) => row.indexOf("tok/min"))).size).toBe(1)
-    expect(new Set(rows.map((row) => row.search(/~\$|\$\/hour/))).size).toBe(1)
+    expect(rows.filter((row) => /~\$0\.42\/hour/.test(row))).toHaveLength(1)
+    expect(rows.filter((row) => /tok\/min\s*$/.test(row))).toHaveLength(1)
   } finally { app.renderer.destroy() }
 })
 
@@ -629,4 +637,71 @@ test.each([{ mode: "dark" as const, width: 40 }, { mode: "dark" as const, width:
     expect(frame.replace(/\s/g, "")).toContain("Estimatedexhaustion2026-09-22T12:05:00.000Z")
     expect(frame.replace(/\s/g, "").match(/Quotaburn12percentagepoints\/hour/g)).toHaveLength(2)
   } finally { app.renderer.destroy() }
+}, 30_000)
+
+test("grouped quota windows render one heading before their pivoted rows and ungrouped rows are unchanged", async () => {
+  const grouped = (id: string, label: string, group: string | undefined, used: number) => ({ id, label, ...(group === undefined ? {} : { group }), unit: "percent" as const, used, resetAt: Date.UTC(2026, 8, 25, 12) })
+  const app = await renderUsage({
+    width: 100,
+    height: 60,
+    initialTab: "usage",
+    snapshots: [{
+      providerID: "antigravity", label: "Antigravity", status: "available", source: "provider_internal_api", stability: "client_contract", updatedAt: quotaUpdatedAt,
+      windows: [
+        grouped("overall", "Overall limit", undefined, 10),
+        grouped("Gemini Models/weekly", "Weekly limit", "Gemini Models", 25),
+        grouped("Gemini Models/five-hour", "Five hour limit", "Gemini Models", 100),
+        grouped("Claude and GPT models/weekly", "Weekly limit", "Claude and GPT models", 60),
+        grouped("Gemini 4 Argon/weekly", "Weekly limit", "Gemini 4 Argon", 0),
+      ],
+    }],
+    load: async (input) => page(input.group, []),
+  })
+  try {
+    const frame = await waitFor(app, (value) => value.includes("Gemini 4 Argon"), "grouped quota windows")
+    const lines = frame.split("\n").map((line) => line.trim())
+    const at = (text: string, from = 0) => lines.findIndex((line, index) => index >= from && line.startsWith(text))
+    const overall = at("Overall limit")
+    const gemini = at("Gemini Models")
+    const weekly = at("Weekly limit", gemini)
+    const fiveHour = at("Five hour limit", weekly)
+    const claude = at("Claude and GPT models", fiveHour)
+    const claudeWeekly = at("Weekly limit", claude)
+    const argon = at("Gemini 4 Argon", claudeWeekly)
+    const argonWeekly = at("Weekly limit", argon)
+    expect([overall, gemini, weekly, fiveHour, claude, claudeWeekly, argon, argonWeekly].every((index) => index >= 0)).toBe(true)
+    expect(overall).toBeLessThan(gemini)
+    expect(gemini).toBeLessThan(weekly)
+    expect(lines.filter((line) => line.startsWith("Gemini Models"))).toHaveLength(1)
+    expect(lines.filter((line) => line.startsWith("Claude and GPT models"))).toHaveLength(1)
+    expect(lines.filter((line) => line.startsWith("Weekly limit"))).toHaveLength(3)
+    expect(lines[overall]).not.toContain("Gemini")
+  } finally { app.renderer.destroy() }
+}, 30_000)
+
+test("a preparing quota labels the quota and consumption sections while the accounting overview stays rendered", async () => {
+  const app = await renderUsage({ load: async (query) => page(query.group, []), quotaPreparing: true, snapshots: [] })
+  try {
+    const overview = await waitFor(app, (value) => value.includes("Total") && value.includes("12,000"), "accounting overview")
+    expect(overview).not.toContain("Preparing usage")
+    app.mockInput.pressKey("ARROW_RIGHT")
+    const usage = await waitFor(app, (value) => value.includes("Preparing provider quotas..."), "quota preparing label")
+    expect(usage).toContain("Preparing recorded consumption...")
+    expect(usage).not.toContain("Quota forecasts unavailable")
+    expect(usage).not.toContain("No provider quotas are reported.")
+  } finally {
+    app.renderer.destroy()
+  }
+}, 30_000)
+
+test("a quota error shows its message in place of provider and consumption content while accounting stays rendered", async () => {
+  const app = await renderUsage({ load: async (query) => page(query.group, []), quotaError: "Provider quotas are unavailable right now.", snapshots: [] })
+  try {
+    await waitFor(app, (value) => value.includes("Total") && value.includes("12,000"), "accounting overview")
+    app.mockInput.pressKey("ARROW_RIGHT")
+    const usage = await waitFor(app, (value) => value.includes("Provider quotas are unavailable right now."), "quota error")
+    for (const absent of ["Preparing provider quotas...", "Preparing recorded consumption...", "No provider quotas are reported.", "Quota forecasts unavailable"]) expect(usage).not.toContain(absent)
+  } finally {
+    app.renderer.destroy()
+  }
 }, 30_000)

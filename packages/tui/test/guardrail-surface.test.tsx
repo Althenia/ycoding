@@ -67,7 +67,9 @@ async function route(url: URL, init?: Request) {
   if (url.pathname === `/api/session/${parentID}`) return json({ data: parent })
   if (url.pathname === `/api/session/${childID}`) return json({ data: child })
   if (url.pathname === `/api/session/${parentID}/snapshot` || url.pathname === `/api/session/${childID}/snapshot`)
-    return sessionSnapshot(url.pathname === `/api/session/${childID}/snapshot` ? childID : parentID, [], { session: url.pathname === `/api/session/${childID}/snapshot` ? child : parent })
+    return sessionSnapshot(url.pathname === `/api/session/${childID}/snapshot` ? childID : parentID, [], {
+      session: url.pathname === `/api/session/${childID}/snapshot` ? child : parent,
+    })
   if (url.pathname === `/api/session/${childID}/guardrail/request`) return json({ data: listed })
   if (url.pathname === `/api/session/${parentID}/guardrail/request`) return json({ data: listed })
   if (
@@ -168,7 +170,9 @@ async function until(predicate: () => boolean) {
 }
 
 async function waitForFrameText(screen: { frame(): string }, text: string) {
-  await until(() => screen.frame().includes(text))
+  await until(() => screen.frame().includes(text)).catch(() => {
+    throw new Error(`Missing ${text}:\n${screen.frame()}`)
+  })
   expect(screen.frame()).toContain(text)
 }
 
@@ -179,6 +183,29 @@ const asked = (data: typeof request, id: string) =>
     created: 3,
     data,
   }) satisfies YCodingEvent
+
+test("Project escalation reasons reach the live review prompt without submitting a reply", async () => {
+  const pending = {
+    ...request,
+    coordinationEscalation: {
+      reasons: [
+        { sessionID: "ses_driver", reason: "The proposed operation exceeds the assignment." },
+        { sessionID: "ses_master", reason: "Confirm the expanded scope before proceeding." },
+      ],
+    },
+  }
+  listed = [pending]
+  replies.length = 0
+  const screen = await settle("Guardrail blocked", parentID)
+  try {
+    expect(screen.frame()).toContain("Project escalation")
+    expect(screen.frame()).toContain(pending.coordinationEscalation.reasons[0]!.reason)
+    expect(screen.frame()).toContain(pending.coordinationEscalation.reasons[1]!.reason)
+    expect(replies).toEqual([])
+  } finally {
+    await screen.dispose()
+  }
+}, 30_000)
 
 test("surfaces a pending root guardrail review from the durable list", async () => {
   listed = [request]
@@ -223,10 +250,12 @@ test("surfaces a pending subagent guardrail review that arrives as a live event"
   const screen = await settle("1 of 1", childID)
   try {
     expect(screen.frame()).not.toContain("Guardrail blocked")
+    await waitForFrameText(screen, "SUBAGENT ECONOMICS")
     await screen.waitForEventStream()
     screen.events.emit(asked(childRequest, "evt_child_asked"))
     await waitForFrameText(screen, "Guardrail blocked")
     await waitForFrameText(screen, "needs approval")
+    expect(screen.frame()).not.toContain("SUBAGENT ECONOMICS")
   } finally {
     await screen.dispose()
   }

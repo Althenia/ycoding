@@ -42,5 +42,14 @@ export const migrations = (
     import("./migration/20261018113719_mcp-events"),
     import("./migration/20261018121535_mcp-events-retention"),
     import("./migration/20261020120000_session-yolo-toggle"),
+    import("./migration/20261023093249_coordination-groups"),
+    import("./migration/20261023160000_projects-redesign"),
+    import("./migration/20261024120000_session-decision-modes"),
+    import("./migration/20261024192410_coordination-member-owner"),
+    import("./migration/20261025113826_mcp-event-attention"),
+    import("./migration/20261026223924_client-decision-provenance"),
+    import("./migration/20261028041559_prepared-usage"),
+    import("./migration/20261028131454_usage-telemetry"),
+    import("./migration/20261030011808_session-origin"),
   ])
 ).map((module) => module.default) satisfies DatabaseMigration.Migration[]

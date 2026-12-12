@@ -1,4 +1,4 @@
-import type { RemoteUsageForecast, RemoteUsageProvider, RemoteUsageReportInput, RemoteUsageReportValue, RemoteUsageSummaryValue, RemoteUsageTokens } from "@ycoding-ai/remote"
+import type { RemoteUsageDashboard, RemoteUsageDashboardInput, RemoteUsageForecast, RemoteUsageProvider, RemoteUsageReportInput, RemoteUsageReportValue, RemoteUsageSummaryValue, RemoteUsageTokens } from "@ycoding-ai/remote"
 import type { ModelRefView } from "../projection"
 import { costText, type CostPresentation } from "./usage-accounting"
 import type { UsageFiltersPresentation, UsageGroupPresentation } from "./usage-filter-model"
@@ -10,6 +10,49 @@ export type UsageSummary = RemoteUsageSummaryValue["data"]
 export type UsageReport = RemoteUsageReportValue["data"]
 export type UsageReportRow = UsageReport["rows"][number]
 export type UsageReportInput = RemoteUsageReportInput
+
+export type UsageDashboardInput = RemoteUsageDashboardInput
+export type UsageDashboardReady = Extract<RemoteUsageDashboard, { readonly status: "ready" }>
+export type UsageDashboardSlots = Pick<UsageDashboardReady, "daily" | "monthly" | "breakdown">
+export type UsageDashboardHeld = { readonly sameRecipe: boolean; readonly accounting: UsageDashboardSlots; readonly envelope?: UsageDashboardReady }
+export type UsageDashboardView =
+  | { readonly kind: "idle" | "unsupported" | "preparing" }
+  | { readonly kind: "loading"; readonly retained?: UsageDashboardSlots }
+  | { readonly kind: "error"; readonly message: string; readonly retained?: UsageDashboardSlots }
+  | { readonly kind: "ready"; readonly info: UsageDashboardReady; readonly refreshing: boolean; readonly stale: boolean }
+
+export function usageDashboardView(
+  read: {
+    readonly status: "idle" | "loading" | "ready" | "unsupported" | "error"
+    readonly data?: RemoteUsageDashboard | undefined
+    readonly message?: string | undefined
+  },
+  held?: UsageDashboardHeld,
+): UsageDashboardView {
+  if (read.status === "unsupported") return { kind: "unsupported" }
+  if (read.status === "error") {
+    const message = read.message ?? "Usage could not be loaded."
+    return held !== undefined && !held.sameRecipe ? { kind: "error", message, retained: held.accounting } : { kind: "error", message }
+  }
+  const data = read.data
+  if (data?.status === "error") return { kind: "error", message: data.message }
+  if (data?.status === "preparing") return { kind: "preparing" }
+  if (data?.status === "ready") return { kind: "ready", info: data, refreshing: read.status === "loading", stale: false }
+  if (read.status !== "loading") return { kind: "idle" }
+  if (held === undefined) return { kind: "loading" }
+  return held.envelope === undefined ? { kind: "loading", retained: held.accounting } : { kind: "ready", info: held.envelope, refreshing: true, stale: true }
+}
+
+export type UsageQuotaView =
+  | { readonly kind: "none" | "preparing" }
+  | { readonly kind: "error"; readonly message: string }
+  | { readonly kind: "ready"; readonly providers: readonly UsageProvider[]; readonly forecast: RemoteUsageForecast }
+
+export function usageQuotaView(info: UsageDashboardReady | undefined): UsageQuotaView {
+  if (info === undefined) return { kind: "none" }
+  if (info.quota.status === "error") return { kind: "error", message: info.quota.message }
+  return info.quota.status === "ready" ? { kind: "ready", providers: info.quota.providers, forecast: info.quota.forecast } : { kind: "preparing" }
+}
 
 export function matchingQuotaForecast(provider: UsageProvider, window: UsageWindow, forecasts: RemoteUsageForecast["quotas"] | undefined) {
   return forecasts?.find((quota) => quota.providerID === provider.providerID && quota.profile === provider.profile && quota.windowID === window.id && quota.unit === window.unit && quota.updatedAt === provider.updatedAt)
@@ -91,7 +134,7 @@ export function modelIdentity(key: string, providers: readonly Pick<UsageProvide
 }
 
 export function reportLabel(row: Pick<UsageReportRow, "key" | "label">, group: UsageReportInput["group"]) {
-  return group === "session" && (!row.label.trim() || row.label === row.key) ? `Session ${row.key} · title unreported` : row.label
+  return group === "session" && (!row.label.trim() || row.label === row.key) ? `Session ${row.key}` : row.label
 }
 
 export const visibleProviders = (providers: readonly UsageProvider[]) => providers.filter((provider) =>
@@ -99,7 +142,7 @@ export const visibleProviders = (providers: readonly UsageProvider[]) => provide
     ? provider.source === "response_stream" && provider.stability === "observed" && Boolean(provider.message?.trim())
     : provider.status === "unauthorized" || provider.windows.length > 0 || provider.status === "error" && Boolean(provider.message?.trim()))
 
-export type DistributionSegment = { readonly providerID: string; readonly label: string; readonly value: number; readonly share: number; readonly costLabel?: string }
+export type DistributionSegment = { readonly providerID: string; readonly label: string; readonly value: number; readonly share: number; readonly costLabel: string }
 
 export function providerDistribution(report: UsageReport | undefined, providers: readonly Pick<UsageProvider, "providerID" | "label">[], metric: "spend" | "tokens") {
   if (report === undefined) return { total: 0, segments: [] as DistributionSegment[] }
@@ -141,6 +184,11 @@ export function donutGeometry(segments: readonly DistributionSegment[], radius: 
   const circumference = 2 * Math.PI * radius
   return segments.map((segment, index) => ({ ...segment, length: circumference * segment.share,
     offset: -circumference * segments.slice(0, index).reduce((sum, previous) => sum + previous.share, 0), circumference }))
+}
+
+export function quotaGroupHeading(windows: readonly Pick<UsageWindow, "group">[], index: number) {
+  const group = windows[index]?.group
+  return group !== undefined && group !== windows[index - 1]?.group ? group : undefined
 }
 
 export function quotaWindow(window: UsageWindow, now: number) {
@@ -218,7 +266,7 @@ export function usageReportInputs(now: number, timeZone: string | undefined, bre
   const zone = timeZone === undefined ? {} : { timeZone }
   const range = { from: bounds.from, to: bounds.to, ...zone }
   return {
-    daily: { group: "day", ...range, limit: 30, sort: "key", order: "asc" } satisfies UsageReportInput,
+    daily: { group: "day", ...range, ...(breakdown.providerID ? { providerID: breakdown.providerID } : {}), ...(breakdown.modelID ? { modelID: breakdown.modelID } : {}), limit: 30, sort: "key", order: "asc" } satisfies UsageReportInput,
     monthly: { group: "model", from: bounds.monthFrom, to: bounds.to, ...zone, limit: 200, sort: "cost", order: "desc" } satisfies UsageReportInput,
     breakdown: { group: breakdown.group, ...(breakdown.range === "all" ? zone : breakdown.range === "custom" ? { ...zone, from: breakdown.from, to: breakdown.to } : { ...range, ...(breakdown.range === "last7" ? { from: usageBounds(now, timeZone, 7).from } : {}) }),
       ...(breakdown.providerID ? { providerID: breakdown.providerID } : {}), ...(breakdown.profile ? { profile: breakdown.profile } : {}), ...(breakdown.modelID ? { modelID: breakdown.modelID } : {}), ...(breakdown.selectedEffort ? { selectedEffort: breakdown.selectedEffort } : {}),
@@ -233,8 +281,9 @@ export function reportCost(value: Pick<UsageReportRow, "cost" | "costCoverage" |
 }
 
 export function reportCostText(value: Pick<UsageReportRow, "cost" | "costCoverage" | "costProvenance">) {
-  return value.costCoverage === undefined && value.cost !== undefined ? `Known ${money(value.cost)} · coverage unreported` : costText(reportCost(value))
+  return value.costCoverage === undefined && value.cost !== undefined ? money(value.cost) : costText(reportCost(value))
 }
+
 
 export function reportIdentity(row: UsageReportRow, providers: readonly Pick<UsageProvider, "providerID" | "label">[]) {
   if (row.dimensions === undefined) return modelIdentity(row.key, providers, row.model)
@@ -277,6 +326,6 @@ export function spendMetrics(days: readonly Spend[]): Spend {
 
 export function spendCostText(value: Spend) {
   if (value.requests === 0) return "No retained requests"
-  if (value.costReported === false) return "unreported"
+  if (value.costReported === false) return ""
   return reportCostText({ cost: value.cost, costCoverage: value.costCoverage })
 }

@@ -57,11 +57,7 @@ Client, TUI, and Web code must not import Core or Server implementation modules 
 
 The local CLI connects outbound to the relay and maps a fixed operation set onto the existing authenticated local service. An enrolled machine's authenticated owner can access every Session in that backend. The bridge derives each Location from the paginated backend inventory; a browser cannot supply an arbitrary local URL, HTTP method, filesystem path, or Location header.
 
-Relay MCP is a second ingress to the same operation set. The relay authenticates MCP clients as an OAuth authorization server (opaque, hashed grant and token metadata in D1) and forwards only the fixed `mcp.request` operation with a verified owner, device, and client identity. `packages/remote` owns its frame vocabulary; Core owns the SDK-based MCP transport, which takes tool definitions and a callback and imports neither CLI nor Server; `packages/cli` owns the tool mapping, which calls `executeRemoteOperation` for every tool, and the directory-creation operation. The server state file `remote-mcp.json` holds the toggle and enable epoch, and the existing remote status interface carries the Relay MCP state to the authenticated `/api/remote/mcp` routes.
-
-Core's global MCP Events service owns local subscription/outbox persistence, callback signing, and bounded delivery independently of the lazy MCP request handler. Server supplies the CLI connector's authorization interface through a replaceable global node. The connector uses its existing device credential to resolve forwarded requests and recheck exact grants at the relay; no OAuth bearer is added to connector frames. Protocol owns the authenticated global Events endpoints. See [MCP Events](../specs/mcp-events.md).
-
-CLI owns the ephemeral local HTTP-app registry, constrained upstream dispatcher, MCP facade, trusted embedded wrapper, and the connector's preview host, which runs the gateway against that registry. Remote owns the injectable preview-gateway component, which authenticates short-lived app cookies and delegates each HTTP request to a grant-checked dispatcher, and the preview relay frames. `infra/cloudflare` owns the separate `ycoding-preview` Worker and the `PreviewDirectory` Durable Object, which binds each single-use preview origin permanently to one owner, device, and registration and maps ticket and cookie digests to one lease; the preview Worker reaches devices only through the relay's `DEVICE_RELAY` namespace. Application HTML never shares the primary authentication origin or another registration's origin. The checked-in configuration leaves preview disabled. See [registered local HTTP apps](../specs/local-http-apps.md).
+The browser relay carries a closed operation set. Native Dots task and decision traffic uses a private Core Host injected into the server-process callback; it does not pass through the relay or a public HTTP adapter. Generic preview infrastructure retains its isolated-origin wire helpers and is disabled in checked-in deployment configuration.
 
 The browser batches fixed, content-free latency samples through this same authenticated device connection. The relay forwards them without persistence; the connector writes through a machine-global authenticated Server operation into Core's bounded SQLite store. The browser reads only the selected machine's saved samples through a separate bounded operation, and account/relay-only events are never misattributed to that machine.
 
@@ -134,7 +130,11 @@ Owns:
 - installer and updater integration;
 - artifact and runtime smoke tests.
 
-The release workflow verifies source suites alongside native builds, with independent macOS arm64 legs for isolated-browser integration and source/packaged Chrome extension integration. Packaging and packaged isolated-browser acceptance run in parallel after all native builds succeed. Cloudflare deployment requires every source leg, packaging, and packaged acceptance to succeed; TUI publication requires successful deployment. Manual runs prepare artifacts without deployment or publication.
+The release workflow runs five source-verification legs—types, web and remote contracts, CLI, TUI Project/ownership, and TUI runtime/interaction—alongside four native builds. CI tests use selected unit, stub and mock boundaries. Native and Node compilation, standalone bundle boundaries, signed-app identity, version metadata, archive layout and checksums remain build gates. Each native builder validates its staged payload and prepares its target archive on the target's native host. macOS tar creation excludes extended-attribute metadata; Windows uses the hosted runner's 7-Zip to create a Deflate ZIP. Archives transfer once as separate, uncompressed Actions artifacts. Finalization waits for every source leg and native builder, downloads the target artifacts concurrently, requires exactly the four versioned archives, validates their complete member lists and executable modes, and creates one SHA-256 file covering the archives, `LICENSE`, and `NOTICE`. Its Bun setup installs the runtime without workspace dependencies. Tag-push publication runs only after finalization succeeds. Manual runs complete the same final validation without publication or deployment.
+
+The web source leg uploads its verified `apps/web/dist` output. A separate deployment job with read-only GitHub permission consumes that artifact after successful TUI publication; it does not rebuild the web application. Native build logs report separate compilation, computer-helper, and Chrome-extension durations without changing their execution order.
+
+Real browser rendering, isolated-browser and Chrome extension integration, listening relay flows, publisher HTTP fault scenarios, service lifecycle and packaged-runtime smoke checks run locally with their existing environment requirements. Their maintained suites and commands remain available; mixed files select named mock-only cases in CI. The PR workflow uses selected web, remote and Worker contracts with independent Linux and Windows native and Node build jobs.
 
 ### `packages/tui`
 
@@ -151,7 +151,7 @@ The TUI keeps bounded read models. It does not own canonical Session state.
 
 ### Supporting packages
 
-- `packages/codemode`: code-mode parsing and support behavior.
+- `packages/codemode`: restricted program execution and discovery over host-provided tools; Core owns catalog visibility, leaf authorization, hooks, and provider-facing output bounding. Allocation caps are not hard heap isolation.
 - `packages/httpapi-codegen`: Client code generation.
 - `packages/http-recorder`: deterministic provider and HTTP fixtures.
 - `packages/effect-drizzle-sqlite` and `packages/effect-sqlite-node`: database adapters.
@@ -160,7 +160,7 @@ The TUI keeps bounded read models. It does not own canonical Session state.
 
 ### Remote ingress infrastructure
 
-`infra/cloudflare` owns the `ycoding-cloud` Worker configuration, D1 binding, and SQLite-backed `DeviceRelay` declaration. A relay instance is addressed by `userId:deviceId` and serializes per-WebSocket role and connection metadata so hibernation never depends on ordinary JavaScript memory. The Worker also serves the OAuth endpoints and MCP resource for each device under `/api/mcp` and `/.well-known`, using the same `DB` and `DEVICE_RELAY` bindings.
+`infra/cloudflare` owns the `ycoding-cloud` Worker configuration, D1 binding, and SQLite-backed `DeviceRelay` declaration. A relay instance is addressed by `userId:deviceId` and serializes per-WebSocket role and connection metadata so hibernation never depends on ordinary JavaScript memory. The Worker authenticates browser users and enrolled devices before forwarding closed relay operations.
 
 The local outbound WebSocket client is process-owned in `packages/cli`. It is transport-only and opt-in through the remote connection toggle. One socket carries three delivery classes scheduled by the connector under the relay's frame rate: control frames (responses, status, inventory invalidations, receipts, heartbeats) first, then per-Session `events` batches and chunked bulk responses interleaved so no Session's stream or large read blocks another; socket backpressure defers bulk only. A browser's `priority` hint lengthens the coalescing window for its Sessions while it is hidden, and a browser `cancel` releases a pending request on the relay and aborts it on the connector. The server process that hosts the local backend owns it: `packages/cli` creates one remote host per server listener, the managed service or a `--standalone` private server, and passes `packages/server` a narrow status and on/off interface that backs the authenticated `/api/remote` routes, so Server never imports the connector. Core remains the owner of durable Sessions, Location-scoped execution, tools, filesystem access, and model calls; the TUI remains a client and never owns the remote connection's agent Session.
 
@@ -184,6 +184,10 @@ terminal input
 ```
 
 Prompt admission and provider execution are separate. A prompt is admitted durably before the process-local coordinator wakes execution. One Session is serialized locally; different Sessions may run concurrently.
+
+`CoordinationService` owns local Projects, their single Master and exclusive member roster, optimistic revisions, and process-local activation state. `CoordinationRuntime` admits member messages to the existing Session inbox, exposes live member state, and delivers synthetic member notifications through Session notification machinery. Protocol exposes authenticated global `coordination.settings|list|create|get|update|delete` operations with no caller-selected Location. Execution resolves each target's recorded Location. These local Projects retain `cgrp_` IDs and are independent of repository `Project.ID`.
+
+`SessionContext` and request materialization expose `project` only to a Master and its subagent descendants, without restricting their ordinary tools. `CoordinationModel` reads the latest promoted member input's optional model override without changing Session defaults. `CoordinationDecisionRuntime` resolves native permission, form, and guardrail services from the member's recorded Location. Notifications route to the last sender while that Master subagent runs, otherwise to the Master. Restart pauses every Project; a user message in the Master chat activates it. Location-scoped consumers reuse their canonical Location map when calling these global services.
 
 ## Location scope
 
@@ -234,6 +238,27 @@ The TUI applies events to a Solid store and reconciles canonical Client reads. A
 - Project artifacts use their validated lifecycle instead of writing directly into source directories.
 - Agent permissions and Session guardrails are separate mediation layers; neither approval widens the other layer.
 - Provider usage failures remain isolated from Session startup and model execution.
+
+## Account-hosted connector tools
+
+Core owns account connector composition and ChatGPT discovery in `account-connectors.ts`, Claude account-list and fixed-proxy transport in `account-connectors/claude.ts`, and shared canonical tool construction in `account-connectors/tools.ts`. Configuration selects each provider independently. ChatGPT reuses Integration credential snapshots and refresh; Claude resolves its existing managed profile reference through the Claude credential source and refresh implementation. Both reuse the MCP client, Permission, and SessionGuardrail. Session model-request preparation supplies provider-specific profile bindings and request-local registrations to ToolRegistry; materialization captures executable bindings without changing Location-wide registrations. Schema owns the default ask rules for account connector actions. Permission owns mandatory human-only decisions for Claude organization controls. No native client process, desktop bridge, copied credential store, or browser execution participates.
+
+## Native Dots
+
+- **Core:** `dots/native.ts` owns the private Host and Channels; `native-decisions.ts` and `native-projection.ts` own exact typed decision handling and staged projection. The global `dots/access.ts` service owns the validated KV access preference, transactional revision changes, and safe status assembly. Native and HTTP consumers share this same service instance; it is not Location-scoped.
+- **Server:** builds the Host in global services and passes it as the fifth server-process callback argument. CLI consumes the Channel directly and registers one process-owned read-only transport status adapter through `Host.attachTransport`, unregistering it at shutdown. Core identity-fences attachment lifetime and maps closed problem categories to safe guidance. Effective native configuration drives the existing connector start/stop/retry lifecycle.
+- **Schema:** owns access, native source receipts, and historical Dots event/attribution decoders.
+- **Protocol, Client, Remote:** expose only sessionless `dots.get/set` for global Dots access and status `dots.attach`, which attaches this computer's Dots executor to the account's Dot, `dots.detach`, which detaches it, and `dots.remove`, which deletes this computer from the account and turns Dots access off. Server-only conversation operations `dots.threads`, `dots.task.updates`, `dots.thread.read`, `dots.thread.send`, `dots.thread.interrupt`, `dots.resume`, `dots.thread.requests` and `dots.thread.respond` read and drive the Dot's threads; the relay does not carry them. Server authentication and relay user/device ownership remain enforced. HTTP does not carry native task or settlement authority.
+- **Promotion:** normal pending-input promotion rejects queued historical routine/delegated task authority with the existing durable rejection receipt, without rewriting stored history.
+
+## CCA executor
+
+The CCA executor is a separate process/filesystem JSON-RPC surface. Its wire transport is shared with neither Native Dots Session-prompt Channels nor the browser relay, and it carries no prompt or settlement authority from them.
+
+- **CLI:** the server process calls `startNativeRemoteControl` (`remote-control/bootstrap.ts`), which owns the executor host's lifecycle alongside the Native Dots remote-control transport: it creates `cca-executor-host.ts` with state in the global state directory, starts it after the remote-control host, and stops both at shutdown. The host starts and stops the executor as the effective native configuration changes. CLI owns the relay transport and wire handling in `remote-control/cca-noise.ts`, `cca-relay.ts`, `cca-executor-transport.ts`, and `cca-executor-rpc.ts`, executor registration in `cca-executor-registration.ts`, and computer status, attachment, detachment, and removal in `cca-computer.ts`, which backs `dots.attach`, `dots.detach`, and `dots.remove`. The executor host also owns the durable host connection in `cca-durable-host.ts` (`wss://codex-cloud-backend.chatgpt.com/`), which reports `thread/environmentReady` for Dot threads that use this executor and carries Dot thread messages, interrupts and approval answers; `cca-dot-conversation.ts` backs the conversation operations. The standalone scripts `script/cca-executor-register-proof.ts`, `script/cca-executor-connect-proof.ts`, and `script/cca-executor-task-proof.ts` are diagnostics that reuse these modules; they are not the product entrypoint.
+- **Core:** `cca/policy.ts` (`CcaPolicy`) owns pure local policy — `PathUri` conversion, Location containment, sandbox-request validation and mapping, environment construction, and argv bounds. `cca/executor.ts` (`CcaExecutor`) owns the guarded executor service — per-operation Permission and SessionGuardrail assertion, process groups, filesystem operations, timeouts, and output retention. The Native Dots Host (`dots/native.ts`) supplies each Dots thread's task Session scope, and `cca/transcript.ts` records the task's commands, file changes, and denials in that Session. The CLI transport reaches side effects only through this service.
+
+YCoding owns every part of execution on this surface; the bundled Codex binary never runs as an exec-server. See [the CCA executor contract](../specs/dots-cca-executor.md).
 
 ## Task MCP gateway
 

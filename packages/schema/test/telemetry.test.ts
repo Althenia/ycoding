@@ -10,7 +10,7 @@ const request = {
   queueMs: 5,
   settlementMs: 20,
   totalMs: 25,
-}
+} as const
 
 test("decodes closed client timings and rejects excess properties", () => {
   const sample = { kind: "client", at: request.at, surface: "tui", metric: "prompt.admit", durationMs: 12 } as const
@@ -30,6 +30,35 @@ test("accepts every incident operation name", () => {
   const names = ["incident.report", "incident.recent", "incident.guidance", "incident.guidance.get", "incident.guidance.clear"]
   expect(new Set(names).size).toBe(5)
   for (const operation of names) expect(Schema.decodeUnknownSync(Telemetry.Operation)(operation)).toBe(operation as never)
+})
+
+test("accepts telemetry for deleting a Session through the remote operation", () => {
+  expect(Schema.decodeUnknownSync(Telemetry.Operation)("session.delete")).toBe("session.delete")
+  expect(Schema.decodeUnknownSync(Telemetry.Sample)({ ...request, operation: "session.delete" })).toMatchObject({
+    operation: "session.delete",
+  })
+})
+
+test("accepts request telemetry for every Session Dots control in closed samples and batches", () => {
+  const names = [
+    "dots.get",
+    "dots.set",
+    "dots.attach",
+    "dots.detach",
+    "dots.remove",
+  ] as const
+  for (const operation of names) {
+    expect(Schema.decodeUnknownSync(Telemetry.Operation)(operation)).toBe(operation)
+    expect(Schema.decodeUnknownSync(Telemetry.Sample)({ ...request, operation })).toEqual({ ...request, operation })
+  }
+  expect(Schema.is(Telemetry.Batch)({ samples: names.map((operation) => ({ ...request, operation })) })).toBe(true)
+  for (const input of [
+    { samples: [{ ...request, operation: "session.dots" }] },
+    { samples: [{ ...request, operation: "dots.send" }] },
+    { samples: [{ ...request, operation: "session.dots.cancel" }] },
+    { samples: [{ ...request, operation: "session.dots.send", target: "dot_private" }] },
+  ])
+    expect(Schema.is(Telemetry.Batch)(input)).toBe(false)
 })
 
 test("validates notice versions and omits undecided consent", () => {

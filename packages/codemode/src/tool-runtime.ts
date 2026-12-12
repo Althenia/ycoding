@@ -1,4 +1,5 @@
 import { Cause, Effect, Schema } from "effect"
+import { checkValueSize, ValueLimitError } from "./limits.js"
 import { ToolError, toolError } from "./tool-error.js"
 import {
   decodeInput as decodeToolInput,
@@ -42,12 +43,14 @@ export type ToolCall = {
 }
 
 export type ToolCallStarted = {
+  readonly kind?: "search" | "tool"
   readonly index: number
   readonly name: string
   readonly input: unknown
 }
 
 export type ToolCallEnded = {
+  readonly kind?: "search" | "tool"
   readonly index: number
   readonly name: string
   readonly input: unknown
@@ -144,6 +147,7 @@ const copyBounded = (
   seen: Set<object>,
   preserveCodeModeValues: boolean,
 ): unknown => {
+  checkValueSize(value)
   if (depth > MAX_VALUE_DEPTH) {
     throw new ToolRuntimeError("InvalidDataValue", `${label} exceeds the maximum value depth of ${MAX_VALUE_DEPTH}.`)
   }
@@ -286,7 +290,7 @@ export const copyOut = (value: unknown, mode: CopyOutMode): unknown => {
   return value
 }
 
-// Dots in tool names are namespace separators; the last definition for a canonical path wins.
+// Dots in tool names are namespace separators; two definitions for one canonical path are rejected.
 type ToolNode<R> = {
   definition?: Definition<R>
   readonly children: Map<string, ToolNode<R>>
@@ -294,20 +298,27 @@ type ToolNode<R> = {
 
 const toolTrie = <R>(tools: Tools<R>): ToolNode<R> => {
   const root: ToolNode<R> = { children: new Map() }
-  const insert = (node: ToolNode<R>, group: Tools<R>): void => {
+  const insert = (node: ToolNode<R>, group: Tools<R>, prefix: ReadonlyArray<string>): void => {
     for (const [name, value] of Object.entries(group)) {
       let current = node
+      const path = [...prefix]
       for (const segment of name.split(".")) {
         if (segment === "") throw new TypeError(`Tool name '${name}' contains an empty segment.`)
         const child = current.children.get(segment) ?? { children: new Map() }
         current.children.set(segment, child)
         current = child
+        path.push(segment)
       }
-      if (isDefinition(value)) current.definition = value
-      else insert(current, value)
+      if (!isDefinition(value)) {
+        insert(current, value, path)
+        continue
+      }
+      if (current.definition !== undefined)
+        throw new TypeError(`Tool path '${path.join(".")}' is defined more than once.`)
+      current.definition = value
     }
   }
-  insert(root, tools)
+  insert(root, tools, [])
   return root
 }
 
@@ -660,7 +671,10 @@ export const make = <R>(
   const decodeOutput = (value: unknown, name: string) =>
     Effect.try({
       try: () => copyIn(value, `Result from tool '${name}'`),
-      catch: () => new ToolRuntimeError("InvalidToolOutput", `Invalid output from tool '${name}'.`),
+      catch: (cause) =>
+        cause instanceof ValueLimitError
+          ? cause
+          : new ToolRuntimeError("InvalidToolOutput", `Invalid output from tool '${name}'.`),
     })
 
   const recordCall = (call: ToolCall): void => {
@@ -670,13 +684,13 @@ export const make = <R>(
     calls.push(call)
   }
 
-  const recordAndObserve = (name: string, input: unknown) =>
+  const recordAndObserve = (name: string, input: unknown, kind: "search" | "tool") =>
     Effect.sync(() => {
       recordCall({ name })
       return calls.length - 1
-    }).pipe(Effect.tap((index) => hooks?.onToolCallStart?.({ index, name, input }) ?? Effect.void))
+    }).pipe(Effect.tap((index) => hooks?.onToolCallStart?.({ index, name, input, kind }) ?? Effect.void))
 
-  const invokeDefinition = (name: string, tool: Definition<R>, externalArgs: Array<unknown>) =>
+  const invokeDefinition = (name: string, tool: Definition<R>, externalArgs: Array<unknown>, kind: "search" | "tool") =>
     Effect.gen(function* () {
       if (externalArgs.length !== 1)
         throw new ToolRuntimeError("InvalidToolInput", `Tool '${name}' expects exactly one input object.`)
@@ -685,7 +699,7 @@ export const make = <R>(
         catch: (cause) =>
           new ToolRuntimeError("InvalidToolInput", `Invalid input for tool '${name}': ${String(cause)}`),
       })
-      const index = yield* recordAndObserve(name, input)
+      const index = yield* recordAndObserve(name, input, kind)
       return yield* observeEnd(
         Effect.gen(function* () {
           const raw = yield* runHost(Effect.suspend(() => tool.run(input)))
@@ -695,7 +709,7 @@ export const make = <R>(
           })
           return yield* decodeOutput(result, name)
         }),
-        { index, name, input },
+        { index, name, input, kind },
       )
     })
 
@@ -709,6 +723,7 @@ export const make = <R>(
           "search",
           searchTool,
           args.map((arg) => copyOut(copyIn(arg, "Arguments for tool 'search'"), "json")),
+          "search",
         ),
       ),
     invoke: (path, args) =>
@@ -716,7 +731,7 @@ export const make = <R>(
         const name = canonicalSegments(path).join(".")
         const externalArgs = args.map((arg) => copyOut(copyIn(arg, `Arguments for tool '${name}'`), "json"))
         const tool = resolve(root, path)
-        return yield* invokeDefinition(name, tool, externalArgs)
+        return yield* invokeDefinition(name, tool, externalArgs, "tool")
       }),
   }
 }

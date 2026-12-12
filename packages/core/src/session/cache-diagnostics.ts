@@ -1,6 +1,6 @@
 export * as SessionCacheDiagnostics from "./cache-diagnostics"
 
-import { cacheProfile } from "@ycoding-ai/ai/cache-profile"
+import { cacheProfile, normalizeCacheModelID } from "@ycoding-ai/ai/cache-profile"
 import { Effect, Schema } from "effect"
 import { and, desc, eq, lt, sql } from "drizzle-orm"
 import { Session } from "@ycoding-ai/schema/session"
@@ -13,6 +13,7 @@ import type { CatalogModel } from "../model"
 import { OpenAICodex } from "../plugin/provider/openai-codex"
 import { SessionMessage } from "./message"
 import { SessionUsage } from "./usage"
+import { GenerationMeter } from "./generation-meter"
 import type { Database } from "../database/database"
 import { EventRuntime } from "../event"
 import { EventTable } from "../event/sql"
@@ -79,6 +80,11 @@ export function mechanism(
   model: CatalogModel.Ref,
   tokens: TokenUsage.Info,
 ): Session.CacheMechanism {
+  if (
+    model.providerID === "antigravity" &&
+    (routeID === "ai-sdk:@ai-sdk/google" || routeID === "unknown") &&
+    normalizeCacheModelID(model.id).startsWith("claude-")
+  ) return "anthropic-cache-control"
   const known = ROUTE_MECHANISMS[routeID]
   if (known) return known
   if (routeID === "unknown") {
@@ -97,6 +103,7 @@ export function mechanism(
         return "bedrock-cache-point"
       case "google":
       case "google-vertex":
+      case "antigravity":
         return "gemini-prefix-cache"
       case "cursor":
         return "provider-reported"
@@ -156,10 +163,33 @@ export function generationSpeed(
   const recentRecords = [...records, ...(current === undefined ? [] : [current])]
   const newest = recentRecords.at(-1)?.model
   if (!newest) return undefined
-  const recent = recentRecords.flatMap((record) => {
+  const measured = (timing: Pick<ProviderRequest.Record, "model" | "timing">["timing"]) => {
+    const tokens = timing?.generatedTokens
+    const provider = timing?.generationDurationNs
+    const observed = timing?.observedGenerationDurationNs
+    const durationNs = provider !== undefined && provider >= 1_000_000_000
+      ? provider
+      : observed !== undefined && observed >= 1_000_000_000
+        ? observed
+        : undefined
+    if (!Number.isSafeInteger(tokens) || !tokens || tokens <= 0 ||
+      !Number.isSafeInteger(durationNs) || !durationNs || durationNs <= 0) return undefined
+    const tokensPerSecond = tokens * 1_000_000_000 / durationNs
+    if (!Number.isFinite(tokensPerSecond) || tokensPerSecond <= 0) return undefined
+    return { tokens, durationNs, tokensPerSecond }
+  }
+  const candidates = recentRecords.flatMap((record) => {
     if (record.model.providerID !== newest.providerID || record.model.id !== newest.id) return []
-    const sample = generationSample(record.timing)
-    return sample === undefined ? [] : [{ model: record.model, ...sample }]
+    const counted = measured(record.timing)
+    const estimated = GenerationMeter.sample(record.timing?.receivedOutput)
+    if (counted === undefined && estimated === undefined) return []
+    return [{ model: record.model, counted, estimated }]
+  })
+  const useMeasured = candidates.length > 0 && candidates.every((item) => item.counted !== undefined)
+  type Pooled = { readonly model: (typeof candidates)[number]["model"]; readonly tokens: number; readonly durationNs: number; readonly tokensPerSecond: number; readonly estimated?: true }
+  const recent: Pooled[] = candidates.flatMap((item) => {
+    const sample = useMeasured ? item.counted : item.estimated
+    return sample === undefined ? [] : [{ model: item.model, ...sample }]
   }).slice(-8)
   const tokens = recent.reduce((sum, sample) => sum + sample.tokens, 0)
   const durationNs = recent.reduce((sum, sample) => sum + sample.durationNs, 0)
@@ -167,23 +197,6 @@ export function generationSpeed(
     model: newest, tokens, durationNs, tokensPerSecond: tokens * 1_000_000_000 / durationNs,
     ...(recent.some((sample) => sample.estimated) ? { estimated: true } : {}),
   } }) }
-}
-
-export function generationSample(timing: ProviderRequest.Timing | undefined) {
-  const candidates = [
-    { tokens: timing?.generatedTokens, durationNs: timing?.observedGenerationDurationNs ?? timing?.generationDurationNs },
-    { tokens: timing?.estimatedTokens, durationNs: timing?.estimatedGenerationDurationNs, estimated: true },
-  ]
-  for (const sample of candidates) {
-    const tokens = sample.tokens
-    const durationNs = sample.durationNs
-    if (!Number.isSafeInteger(tokens) || !tokens || tokens <= 0 ||
-      !Number.isSafeInteger(durationNs) || !durationNs || durationNs <= 0) continue
-    const tokensPerSecond = tokens * 1_000_000_000 / durationNs
-    if (!Number.isFinite(tokensPerSecond) || tokensPerSecond <= 0) continue
-    return { tokens, durationNs, tokensPerSecond, ...(sample.estimated ? { estimated: true } : {}) }
-  }
-  return undefined
 }
 
 export const recentGenerationRecords = Effect.fn("SessionCacheDiagnostics.recentGenerationRecords")(function* (
@@ -200,7 +213,7 @@ export const recentGenerationRecords = Effect.fn("SessionCacheDiagnostics.recent
     )).orderBy(desc(SessionProviderRequestTable.request)).limit(10_000).all().pipe(Effect.orDie)
     for (const row of rows) {
       if (row.source !== "step" || row.model.providerID !== model.providerID || row.model.id !== model.id ||
-        !generationSample(row.timing ?? undefined)) continue
+        !GenerationMeter.sample(row.timing?.receivedOutput)) continue
       samples.push(row)
       if (samples.length === 8) break
     }

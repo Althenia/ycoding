@@ -26,6 +26,8 @@ import { createTuiResolvedConfig } from "./fixture/tui-runtime"
 import { DEFAULT_THEMES } from "../src/theme/builtins"
 import { resolveThemeFile } from "../src/theme/resolve"
 import { getGlyph } from "../src/ui/glyph"
+import { autonomyState } from "./fixture/autonomy"
+import { stringWidth } from "../src/util/string-width"
 
 const identity = {
   path: "~/Workspace/Personal/YCoding",
@@ -39,7 +41,33 @@ function labels(width: number) {
   return headerSegments({ ...identity, width }).map((segment) => segment.label)
 }
 
+test("family work and idle ownership have distinct rendered header labels", async () => {
+  for (const [state, label] of [[{ type: "family-running" }, "running background work"], [{ type: "supervising" }, "supervising"]] as const) {
+    const app = await renderHeader(120, state)
+    try {
+      await app.waitForFrame((frame) => frame.includes(label))
+      expect(app.captureCharFrame()).not.toContain("awaiting")
+      expect(app.captureCharFrame()).not.toContain("ready")
+    } finally { app.renderer.destroy() }
+  }
+})
+
 describe("header truncation ladder", () => {
+  test("bounds long paths before they displace branch, agent or model identity", () => {
+    for (const width of [120, 140, 160, 200]) {
+      const path = `/workspace/worktrees/repo_${"a".repeat(64)}/title-prompts`
+      const input = { ...identity, path, width, availableWidth: 85 }
+      const segments = headerSegments(input)
+      const label = segments.find((segment) => segment.key === "path")?.label
+      expect(label).toBeDefined()
+      expect(label).toEndWith("title-prompts")
+      expect(stringWidth(label!)).toBeLessThanOrEqual(Math.floor(width / 3))
+      expect(stringWidth(segments.map((segment) => segment.label).join(" · "))).toBeLessThanOrEqual(85)
+      expect(segments.map((segment) => segment.key)).toEqual(["path", "branch", "agent", "model", "variant"])
+      expect(input.path).toBe(path)
+    }
+  })
+
   test("keeps the full path at 160 columns", () => {
     expect(labels(160)).toEqual([
       "~/Workspace/Personal/YCoding",
@@ -252,6 +280,21 @@ test("displays no variant segment for an absent variant", () => {
 test("labels provider-qualified models with the resolved name", () => {
   expect(headerModelLabel({ providerID: "openai", modelID: "gpt-5-6-terra", name: "GPT-5.6 Terra" })).toBe("openai/GPT-5.6 Terra")
   expect(headerModelLabel({ providerID: "openai", modelID: "gpt-5-6-terra" })).toBe("openai/Gpt 5 6 Terra")
+  expect(
+    headerModelLabel({
+      providerID: "antigravity",
+      providerName: "Antigravity",
+      modelID: "claude-sonnet-5-5",
+      name: "Claude Sonnet 5.5",
+    }),
+  ).toBe("Antigravity/Claude Sonnet 5.5")
+  expect(
+    headerModelLabel({
+      providerID: "antigravity",
+      modelID: "claude-sonnet-5-5",
+      name: "Claude Sonnet 5.5",
+    }),
+  ).toBe("antigravity/Claude Sonnet 5.5")
 })
 
 test("keeps the header model label to provider and model only", () => {
@@ -418,24 +461,44 @@ async function renderHeader(
   return app
 }
 
+for (const width of [119, 120, 139, 140, 159, 160, 200]) {
+  test(`long worktree paths retain useful suffixes and model identity at ${width} columns`, async () => {
+    const path = `/workspace/worktrees/repo_${"b".repeat(64)}/研究/title-prompts`
+    const app = await renderHeader(width, { type: "ready" }, { identity: { ...identity, path } })
+    try {
+      const line = app.captureCharFrame().split("\n")[1]!
+      expect(line).toContain("Build")
+      expect(line).toContain("anthropic/claude-opus-5")
+      expect(line).toContain("main")
+      expect(line.trimEnd()).toEndWith("ready")
+      if (width >= 120) expect(line).toContain("title-prompts")
+      if (width < 120) expect(line).not.toContain("title-prompts")
+      expect(line).not.toContain("b".repeat(64))
+      expect(stringWidth(line)).toBeLessThanOrEqual(width)
+    } finally {
+      app.renderer.destroy()
+    }
+  })
+}
+
 describe("autonomy mode chips", () => {
-  test("shows both modes off for a normal session", () => {
-    expect(modeChips({ autonomy: localAutonomyView({ mode: "normal", yolo: false }) })).toEqual([
+  test("shows goal off and manual autonomy for a normal session", () => {
+    expect(modeChips({ autonomy: localAutonomyView(autonomyState()) })).toEqual([
       { key: "goal", label: "goal off", tone: "off" },
-      { key: "yolo", label: "YOLO off", tone: "off" },
+      { key: "autonomy", label: "autonomy manual", tone: "off" },
     ])
   })
 
-  test("inverts the level chip because it auto-approves", () => {
-    expect(modeChips({ autonomy: localAutonomyView({ mode: "normal", yolo: true }) })[1]).toEqual({
-      key: "yolo",
-      label: "YOLO",
+  test("inverts a YOLO category chip because an evaluator decides", () => {
+    expect(modeChips({ autonomy: localAutonomyView(autonomyState({ permissions: "yolo", guardrails: "yolo", answers: "yolo" })) })[1]).toEqual({
+      key: "permissions",
+      label: "permissions yolo",
       tone: "danger",
     })
   })
 
   test("shows only the goal label while goal mode is active", () => {
-    const autonomy = { mode: "normal", yolo: false, goal: { text: "ship", status: "active", iteration: 7, noProgress: 3, maxNoProgress: 5 },
+    const autonomy = { ...autonomyState(), goal: { text: "ship", status: "active", iteration: 7, noProgress: 3, maxNoProgress: 5 },
     } as const
     const chip = modeChips({ autonomy: localAutonomyView(autonomy) })[0]
     expect(chip).toEqual({ key: "goal", label: "goal", tone: "on" })
@@ -443,7 +506,7 @@ describe("autonomy mode chips", () => {
   })
 
   test("shows goal off after leaving goal mode with retained terminal state", () => {
-    const autonomy = { mode: "normal", yolo: false, goal: { text: "ship", status: "completed", iteration: 7, noProgress: 0, maxNoProgress: 5 },
+    const autonomy = { ...autonomyState(), goal: { text: "ship", status: "completed", iteration: 7, noProgress: 0, maxNoProgress: 5 },
     } as const
     expect(modeChips({ autonomy: localAutonomyView(autonomy) })[0]).toEqual({ key: "goal", label: "goal off", tone: "off" })
   })
@@ -461,20 +524,20 @@ describe("autonomy mode chips", () => {
           <ConfigProvider config={config}>
             <ThemeProvider mode="dark" source={{ discover: () => Promise.resolve({}) }}>
               <box flexDirection="row" gap={2}>
-                <ModeChips autonomy={localAutonomyView({ mode: "normal", yolo: true })} />
+                <ModeChips autonomy={localAutonomyView(autonomyState({ permissions: "yolo", guardrails: "yolo", answers: "yolo" }))} />
               </box>
             </ThemeProvider>
           </ConfigProvider>
         </TestTuiContexts>
       ),
-      { width: 60, height: 4 },
+      { width: 80, height: 4 },
     )
     app.renderer.start()
-    await app.waitForFrame((frame) => frame.includes("YOLO"))
+    await app.waitForFrame((frame) => frame.includes("permissions yolo"))
     const frame = app.captureCharFrame()
     expect(frame).toContain("goal off")
-    expect(frame).toContain("YOLO")
-    expect(frame).not.toContain("YOLO off")
+    expect(frame).toContain("answers yolo")
+    expect(frame).not.toContain("autonomy manual")
     app.renderer.destroy()
   })
 })

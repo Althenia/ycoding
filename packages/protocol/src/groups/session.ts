@@ -4,6 +4,7 @@ import { SessionPending } from "@ycoding-ai/schema/session-pending"
 import { PromptInput } from "@ycoding-ai/schema/prompt-input"
 import { AttachmentDigest, Base64 } from "@ycoding-ai/schema/prompt"
 import { Session } from "@ycoding-ai/schema/session"
+import { SessionAutonomy } from "@ycoding-ai/schema/session-autonomy"
 import { SessionCacheDiagnostics } from "@ycoding-ai/schema/session-cache-diagnostics"
 import { InstructionEntry } from "@ycoding-ai/schema/instruction-entry"
 import { Project } from "@ycoding-ai/schema/project"
@@ -74,6 +75,12 @@ const SessionsQueryFields = {
   }),
   search: Schema.optional(Schema.String),
   parentID: ParentIDFilter.pipe(Schema.optional),
+  background: Schema.Literals(["include", "exclude"])
+    .annotate({
+      description:
+        "Include or exclude background Dots executor sessions. Defaults to include; exclude is applied before ordering, cursors, and limits.",
+    })
+    .pipe(Schema.optional),
 }
 
 const SessionsDirectoryQuery = Schema.Struct({
@@ -176,29 +183,25 @@ export const SessionAutonomyGoal = Schema.Struct({
   maxNoProgress: PositiveInt,
   lastProgressDigest: Schema.String.pipe(Schema.optional),
 }).annotate({ identifier: "SessionAutonomyGoal" })
-export const SessionAutonomyYolo = Schema.Boolean.annotate({ identifier: "SessionAutonomyYolo" })
 export const SessionAutonomySleep = Schema.Struct({}).pipe(Schema.decodeTo(Schema.Struct({}), {
   decode: SchemaGetter.transform(() => ({})),
   encode: SchemaGetter.transform(() => ({})),
 })).annotate({ identifier: "SessionAutonomySleep" })
 export const SessionAutonomyState = Schema.Struct({
   mode: SessionAutonomyMode,
-  yolo: SessionAutonomyYolo,
-  autoPermission: Schema.Boolean.pipe(Schema.optional),
-  autoGuardrail: Schema.Boolean.pipe(Schema.optional),
-  autoAnswer: Schema.Boolean.pipe(Schema.optional),
+  ...SessionAutonomy.Decisions.fields,
   goal: SessionAutonomyGoal.pipe(Schema.optional),
   sleep: SessionAutonomySleep.pipe(Schema.optional),
 }).annotate({ identifier: "SessionAutonomyState" })
 export const SessionAutonomyEffective = Schema.Struct({
-  yolo: SessionAutonomyYolo,
-  permissionsAuto: Schema.Boolean,
-  permissionModelReviews: Schema.Boolean,
+  ...SessionAutonomy.Decisions.fields,
+  inherited: Schema.Struct({
+    permissions: Session.ID.pipe(Schema.optional),
+    guardrails: Session.ID.pipe(Schema.optional),
+    answers: Session.ID.pipe(Schema.optional),
+  }),
   asleep: Schema.Boolean,
   guardrailsEnabled: Schema.Boolean,
-  ordinaryReviewsAuto: Schema.Boolean,
-  modelReviews: Schema.Boolean,
-  hardModelReviews: Schema.Boolean,
 }).annotate({ identifier: "SessionAutonomyEffective" })
 export const SessionAutonomyView = Schema.Struct({
   ...SessionAutonomyState.fields,
@@ -209,6 +212,9 @@ const AutonomyControlsAbsent = {
   autoPermission: Schema.Never.pipe(Schema.optional),
   autoGuardrail: Schema.Never.pipe(Schema.optional),
   autoAnswer: Schema.Never.pipe(Schema.optional),
+  permissions: Schema.Never.pipe(Schema.optional),
+  guardrails: Schema.Never.pipe(Schema.optional),
+  answers: Schema.Never.pipe(Schema.optional),
   sleep: Schema.Never.pipe(Schema.optional),
   goal: Schema.Never.pipe(Schema.optional),
   maxNoProgress: Schema.Never.pipe(Schema.optional),
@@ -216,13 +222,14 @@ const AutonomyControlsAbsent = {
 export const SessionAutonomySet = Schema.Union([
   Schema.Struct({
     ...AutonomyControlsAbsent,
-    yolo: SessionAutonomyYolo.pipe(Schema.optional),
     goal: Schema.Union([Schema.Trim.pipe(Schema.check(Schema.isNonEmpty())), Schema.Literal(true), Schema.Null]),
     maxNoProgress: PositiveInt.pipe(Schema.optional),
   }),
   Schema.Struct({
     ...AutonomyControlsAbsent,
-    yolo: SessionAutonomyYolo,
+    permissions: SessionAutonomy.DecisionMode,
+    guardrails: SessionAutonomy.DecisionMode.pipe(Schema.optional),
+    answers: SessionAutonomy.DecisionMode.pipe(Schema.optional),
   }),
   Schema.Struct({
     ...AutonomyControlsAbsent,
@@ -230,15 +237,15 @@ export const SessionAutonomySet = Schema.Union([
   }),
   Schema.Struct({
     ...AutonomyControlsAbsent,
-    autoAnswer: Schema.Boolean,
+    permissions: SessionAutonomy.DecisionMode.pipe(Schema.optional),
+    guardrails: SessionAutonomy.DecisionMode,
+    answers: SessionAutonomy.DecisionMode.pipe(Schema.optional),
   }),
   Schema.Struct({
     ...AutonomyControlsAbsent,
-    autoPermission: Schema.Boolean,
-  }),
-  Schema.Struct({
-    ...AutonomyControlsAbsent,
-    autoGuardrail: Schema.Boolean,
+    permissions: SessionAutonomy.DecisionMode.pipe(Schema.optional),
+    guardrails: SessionAutonomy.DecisionMode.pipe(Schema.optional),
+    answers: SessionAutonomy.DecisionMode,
   }),
 ]).annotate({ identifier: "SessionAutonomySet" })
 
@@ -262,6 +269,11 @@ export const SessionSubagentAnswer = Schema.Struct({
   text: SessionOrchestration.ControlText.pipe(Schema.optional),
   data: SessionOrchestration.AnswerData.pipe(Schema.optional),
 }).annotate({ identifier: "SessionSubagentAnswer" })
+
+export const SessionSubagentModel = Schema.Struct({
+  expectedModel: Model.Ref,
+  model: Model.Ref,
+}).annotate({ identifier: "SessionSubagentModel" })
 
 const SubagentPageLimit = PositiveInt.check(Schema.isLessThanOrEqualTo(10))
 export const SessionSubagentListQuery = Schema.Struct({
@@ -350,6 +362,7 @@ export const makeSessionGroup = <I extends HttpApiMiddleware.AnyId, S>(sessionLo
         payload: Schema.Struct({
           id: Session.ID.pipe(Schema.optional),
           parentID: Session.ID.pipe(Schema.optional),
+          title: Schema.String.pipe(Schema.optional),
           agent: Agent.ID.pipe(Schema.optional),
           model: Model.Ref.pipe(Schema.optional),
           location: Location.Ref.pipe(Schema.optional),
@@ -635,6 +648,18 @@ export const makeSessionGroup = <I extends HttpApiMiddleware.AnyId, S>(sessionLo
         .annotateMerge(OpenApi.annotations({ identifier: "session.subagent.cancel", summary: "Cancel subagent" })),
     )
     .add(
+      HttpApiEndpoint.post("session.subagent.switchModel", "/api/session/:parentID/subagent/:childID/model", {
+        params: { parentID: Session.ID, childID: Session.ID },
+        payload: SessionSubagentModel,
+        success: Schema.Struct({ data: SessionOrchestration.Task }),
+        error: [SessionNotFoundError, ForbiddenError, ConflictError, InvalidRequestError, ModelSwitchBlockedError, UnknownError],
+      }).annotateMerge(OpenApi.annotations({
+        identifier: "session.subagent.switchModel",
+        summary: "Select a direct managed child's model",
+        description: "Native parent-only selection at the next logical-Step boundary. Compare expectedModel, preserve the existing profile binding, and refuse incompatible model, variant, profile or context without interrupting or waking the child. The response reports the committed selection, not an executing request. Remote and Dots callers have no access.",
+      })),
+    )
+    .add(
       HttpApiEndpoint.post("session.subagent.resume", "/api/session/:parentID/subagent/:childID/resume", {
         params: { parentID: Session.ID, childID: Session.ID },
         success: Schema.Struct({ data: SessionOrchestration.Task }),
@@ -766,7 +791,7 @@ export const makeSessionGroup = <I extends HttpApiMiddleware.AnyId, S>(sessionLo
           metadata: SessionPending.UserData.fields.metadata,
           delivery: SessionPending.Delivery.pipe(Schema.optional),
           resume: Schema.Boolean.pipe(Schema.optional),
-        }),
+        }).annotate({ parseOptions: { onExcessProperty: "error" } }),
         success: Schema.Struct({ data: SessionPending.User }),
         error: [ConflictError, InvalidRequestError, SessionNotFoundError],
       })

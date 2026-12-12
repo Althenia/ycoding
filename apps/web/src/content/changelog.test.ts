@@ -7,8 +7,18 @@ const byVersion = (version: string) => RELEASES.find((item) => item.version === 
 const after = (version: string) => RELEASES[RELEASES.findIndex((item) => item.version === version) + 1]
 
 describe("release entries", () => {
-  test("lists v0.10.25 guardrail history and Muse quota fixes first", () => {
+  test("lists the v0.11.0 release first with its notes", async () => {
     const entry = RELEASES[0]
+    expect(entry).toMatchObject({ version: "0.11.0", date: "2026-11-13", title: "Projects, autonomy modes, native Dots and provider credential refresh", tags: ["Added", "Changed", "Fixed"] })
+    expect(entry?.changes).toHaveLength(191)
+    const notes = await Bun.file(new URL("../../../../docs/releases/v0.11.0.md", import.meta.url)).text()
+    expect(notes).toStartWith("# YCoding v0.11.0\n")
+    for (const change of entry?.changes ?? []) expect(notes).toContain(change.text)
+    expect(after("0.11.0")?.version).toBe("0.10.25")
+  })
+
+  test("retains v0.10.25 guardrail history and Muse quota fixes", () => {
+    const entry = byVersion("0.10.25")
     expect(entry).toMatchObject({ version: "0.10.25", date: "2026-10-22", tags: ["Fixed"] })
     const text = entry?.changes.map((change) => change.text).join("\n") ?? ""
     for (const fragment of ["guardrail", "chronological", "compaction", "audit records", "pending reviews", "Muse", "provider quotas", "reported zero", "workspaces", "replacement accounts"])
@@ -1628,7 +1638,8 @@ describe("release entries", () => {
 
   test("are unique and ordered newest first", () => {
     const versions = RELEASES.map((release) => release.version)
-    expect(versions.slice(0, 44)).toEqual([
+    expect(versions.slice(0, 43)).toEqual([
+      "0.11.0",
       "0.10.25",
       "0.10.24",
       "0.10.23",
@@ -1671,8 +1682,6 @@ describe("release entries", () => {
       "0.8.5",
       "0.8.4",
       "0.8.3",
-      "0.8.2",
-      "0.8.1",
     ])
     expect(new Set(versions).size).toBe(versions.length)
     const sorted = [...versions].sort((a, b) => compare(b, a))

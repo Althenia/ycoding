@@ -8,7 +8,6 @@ import { RemoteLimits, parseChunkedValue, remoteOperations, requireSession, type
 import { Telemetry } from "@ycoding-ai/schema/telemetry"
 import { Schema } from "effect"
 import { SessionOrchestrationIdentity } from "@ycoding-ai/core/session/orchestration-identity"
-import { RemoteMcpDemo } from "../src/remote-mcp-demo"
 import { assertPrivateEndpoint, type LocalLocation, type LocalServer } from "../src/remote-local"
 import { LocalFailure as LocalFailureClass } from "../src/remote-local"
 import {
@@ -24,20 +23,6 @@ import {
   sessionStatus,
   successFrames,
 } from "../src/remote-operations"
-
-test("fixed demo tools dispatch only through closed operations with explicit demo context", async () => {
-  const fixture = await harness({})
-  fixture.calls.length = 0
-  const demo = RemoteMcpDemo.create(() => 1000)
-  for (const operation of ["artifact.demo.preview", "artifact.demo.export"] as const) {
-    const input = { request: { type: "request" as const, id: "fixed_demo", operation }, local: fixture.local, sessions: fixture.registry, subscriptions: fixture.subscriptions }
-    expect(errorOf(await executeRemoteOperation(input)).code).toBe("unknown_operation")
-    expect(valueOf(await executeRemoteOperation({ ...input, demo }))).toEqual(demo.data(operation))
-    expect(errorOf(await executeRemoteOperation({ ...input, demo, request: { ...input.request, sessionID: "ses_1" } })).code).toBe("invalid_message")
-    expect(errorOf(await executeRemoteOperation({ ...input, demo, request: { ...input.request, input: { path: "/etc/passwd" } } })).code).toBe("invalid_message")
-  }
-  expect(fixture.calls).toEqual([])
-})
 
 test("reads admitted pending prompts at their verified Session Location", async () => {
   const pending = [{ id: "msg_pending", sessionID: "ses_1", admittedSeq: 3, timeCreated: 100,
@@ -72,11 +57,73 @@ test("provider authentication projects safe methods and binds attempts to their 
   expect(valueOf(await run("provider.auth.status", { integrationID: "test", attemptID: "con_auth" }))).toMatchObject({ data: { status: "failed", message: "Authentication failed. Try connecting again." } })
   expect(errorOf(await run("provider.auth.complete", { integrationID: "other", attemptID: "con_auth", code: "secret-code" })).code).toBe("invalid_message")
   expect(errorOf(await run("provider.auth.begin", { integrationID: "test", methodID: "browser", label: "New", inputs: {} })).code).toBe("invalid_message")
-  expect(fixture.calls.filter((call) => call.method === "integrationOAuthBegin")).toEqual([{ method: "integrationOAuthBegin", args: [{ directory: "/work" }, "test", "device", {}, "New"] }])
+  expect(fixture.calls.filter((call) => call.method === "integrationOAuthBegin")).toEqual([{ method: "integrationOAuthBegin", args: [{ directory: "/work" }, "test", "device", {}, "New", undefined] }])
   expect(valueOf(await run("provider.auth.begin", { integrationID: "test", methodID: "cli", label: "CLI", inputs: {} }))).toMatchObject({ data: { type: "command" } })
   expect(JSON.stringify(valueOf(await run("provider.auth.status", { integrationID: "test", attemptID: "con_cli" })))).not.toContain("private-token")
   expect(errorOf(await run("provider.auth.key", { target: { sessionID: "ses_missing" }, integrationID: "test", label: "New", key: "secret-key" })).code).toBe("session_not_allowed")
   expect(fixture.calls.some((call) => call.method === "integrationKey")).toBe(false)
+})
+
+test("provider profiles project kind, status and failure message without credential identifiers", async () => {
+  const fixture = await harness({ results: { providerIntegrations: [{ providerID: "test", integrationID: "test" }], integrationList: [{ id: "test", name: "Test", connections: [
+    { type: "credential", id: "cred_work", label: "Work", active: true, kind: "oauth", status: "refresh_failed", message: "invalid_grant" },
+    { type: "credential", id: "cred_old", label: "Old", active: false, kind: "oauth", status: "expired" },
+    { type: "credential", id: "cred_key", label: "Key", active: false, kind: "key", status: "connected" },
+    { type: "env", name: "TEST_API_KEY" },
+  ], methods: [{ type: "key" }] }] } })
+  const frames = await executeRemoteOperation({ request: request("provider.auth.list", { target: { sessionID: "ses_1" } }), local: fixture.local, sessions: fixture.registry, subscriptions: fixture.subscriptions, cache: createOperationCache() })
+  expect(valueOf(frames)).toMatchObject({ data: [{ id: "test", profiles: [
+    { name: "Work", active: true, kind: "oauth", status: "refresh_failed", message: "invalid_grant" },
+    { name: "Old", active: false, kind: "oauth", status: "expired" },
+    { name: "Key", active: false, kind: "key", status: "connected" },
+  ] }] })
+  expect(valueOf(frames)).not.toMatchObject({ data: [{ profiles: [{}, { message: expect.anything() }, {}] }] })
+  expect(JSON.stringify(frames)).not.toMatch(/cred_/)
+})
+
+test("provider key and sign-in replace an existing profile in place and never echo the key", async () => {
+  const fixture = await harness({ results: { providerIntegrations: [{ providerID: "test", integrationID: "test" }],
+    integrationList: [{ id: "test", name: "Test", connections: [{ type: "credential", id: "cred_work", label: "Work", active: true, kind: "key", status: "connected" }],
+      methods: [{ type: "key" }, { type: "oauth", id: "device", label: "Device", remote: true }] }],
+    integrationOAuthBegin: { attemptID: "con_auth", mode: "auto", url: "https://example.com/auth", instructions: "Enter code", time: { created: 1, expires: Date.now() + 10000 } },
+  } })
+  const cache = createOperationCache()
+  const run = (operation: RemoteRequest["operation"], fields: Record<string, unknown>) => executeRemoteOperation({ request: request(operation, { target: { sessionID: "ses_1" }, ...fields }), local: fixture.local, sessions: fixture.registry, subscriptions: fixture.subscriptions, cache })
+  const keyed = [await run("provider.auth.key", { integrationID: "test", label: "Work", key: "sk-synthetic-key" }), await run("provider.auth.key", { integrationID: "test", label: "Fresh", key: "sk-synthetic-key" })]
+  expect(fixture.calls.filter((call) => call.method === "integrationKey").map((call) => call.args)).toEqual([
+    [{ directory: "/work" }, "test", "sk-synthetic-key", "Work", "cred_work"],
+    [{ directory: "/work" }, "test", "sk-synthetic-key", "Fresh", undefined],
+  ])
+  await run("provider.auth.begin", { integrationID: "test", methodID: "device", label: "Work", inputs: {} })
+  await run("provider.auth.begin", { integrationID: "test", methodID: "device", label: "Fresh", inputs: {} })
+  expect(fixture.calls.filter((call) => call.method === "integrationOAuthBegin").map((call) => call.args)).toEqual([
+    [{ directory: "/work" }, "test", "device", {}, "Work", "cred_work"],
+    [{ directory: "/work" }, "test", "device", {}, "Fresh", undefined],
+  ])
+  expect(JSON.stringify(keyed)).not.toContain("sk-synthetic-key")
+})
+
+test("provider refresh resolves the profile label to its credential and reports the machine's outcome", async () => {
+  const results: Partial<Record<keyof LocalServer, unknown>> = { providerIntegrations: [{ providerID: "test", integrationID: "test" }],
+    integrationList: [{ id: "test", name: "Test", connections: [{ type: "credential", id: "cred_work", label: "Work", active: true, kind: "oauth", status: "connected" }], methods: [{ type: "key" }] }],
+    credentialRefresh: { status: "refreshed", expires: 1234 } }
+  const fixture = await harness({ results })
+  const cache = createOperationCache()
+  const run = (fields: Record<string, unknown>) => executeRemoteOperation({ request: request("provider.auth.refresh", { target: { sessionID: "ses_1" }, ...fields }), local: fixture.local, sessions: fixture.registry, subscriptions: fixture.subscriptions, cache })
+  const refreshed = await run({ integrationID: "test", label: "Work" })
+  expect(valueOf(refreshed)).toEqual({ data: { status: "refreshed", expires: 1234 } })
+  expect(fixture.calls.filter((call) => call.method === "credentialRefresh")).toEqual([{ method: "credentialRefresh", args: [{ directory: "/work" }, "cred_work"] }])
+  expect(JSON.stringify(refreshed)).not.toContain("cred_")
+  expect(errorOf(await run({ integrationID: "test", label: "Missing" })).code).toBe("invalid_message")
+  expect(errorOf(await run({ integrationID: "absent", label: "Work" })).code).toBe("invalid_message")
+  expect(fixture.calls.filter((call) => call.method === "credentialRefresh")).toHaveLength(1)
+  results.credentialRefresh = { status: "failed", message: `invalid_grant\n${"x".repeat(3000)}\0tail` }
+  const failed = recordOf(recordOf(valueOf(await run({ integrationID: "test", label: "Work" }))).data)
+  const failedMessage = String(failed.message)
+  expect(failed.status).toBe("failed")
+  expect(failedMessage.length).toBeLessThanOrEqual(2048)
+  expect(failedMessage).toStartWith("invalid_grant")
+  expect(failedMessage).not.toMatch(/[\r\n\0]/)
 })
 
 test("provider authentication reserves its bounded attempt slot before asynchronous authorization starts", async () => {
@@ -804,7 +851,7 @@ describe("backend Session authorization", () => {
 })
 
 describe("workspace inventory and Session creation", () => {
-  test("passes explicit agent and model choices to the local Session create", async () => {
+  test("passes explicit agent, model, and title choices to the local Session create", async () => {
     const directory = process.cwd()
     const sessions = [sessionInfo("ses_seed", { updated: 1, directory })]
     const test = await harness({ sessions, results: {
@@ -819,9 +866,9 @@ describe("workspace inventory and Session creation", () => {
       sessions: test.registry, subscriptions: test.subscriptions }))).data)
     const model = { providerID: "test", id: "model", variant: "high", profile: "work" }
     const outcome = await executeRemoteOperation({ request: request("session.create", { id: "ses_chosen", workspace: recordOf(workspaces[0]).id,
-      agent: "build", model }), local: test.local, sessions: test.registry, subscriptions: test.subscriptions })
+      agent: "build", model, title: "Release review" }), local: test.local, sessions: test.registry, subscriptions: test.subscriptions })
     expect(valueOf(outcome)).toMatchObject({ data: { id: "ses_chosen" } })
-    expect(test.calls.find((call) => call.method === "createSession")?.args).toEqual(["ses_chosen", { directory }, "build", model])
+    expect(test.calls.find((call) => call.method === "createSession")?.args).toEqual(["ses_chosen", { directory }, "build", model, "Release review"])
   })
 
   test("hides temporary and global creation workspaces while listing existing global Sessions read-only", async () => {
@@ -993,6 +1040,36 @@ describe("operation mapping", () => {
     expect(errorOf(await runUsage("usage.report", { group: "model", limit: 201 })).code).toBe("invalid_message")
     expect(errorOf(await runUsage("usage.report", { group: "day", timeZone: "" })).code).toBe("invalid_message")
     expect(test.calls.some((call) => call.method === "usageReport")).toBe(false)
+  })
+
+  test("maps usage.dashboard to one composed local call and never to the separate usage reads", async () => {
+    const info = { status: "ready", asOf: 5, revision: "r1", summary: { logical: 0, physical: 0, helpers: 0, continued: 0, fallback: 0, tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } } },
+      quota: { status: "ready", providers: [], forecast: { asOf: 4, localScope: "backend" } } }
+    const test = await harness({ results: { usageDashboard: info } })
+    const run = (input?: Record<string, unknown>, sessionID?: string) => executeRemoteOperation({
+      request: { ...request("usage.dashboard", input), ...(sessionID ? { sessionID } : {}) }, local: test.local, sessions: test.registry, subscriptions: test.subscriptions,
+    })
+    const reports = { daily: { group: "day", timeZone: "UTC", from: 0, to: 10 }, monthly: { group: "month" }, breakdown: { group: "provider-model", limit: 25 } }
+    expect(valueOf(await run(reports))).toEqual({ data: info })
+    expect(valueOf(await run({ ...reports, refresh: true }))).toEqual({ data: info })
+    expect(valueOf(await run({}))).toEqual({ data: info })
+    expect(valueOf(await run({ refresh: true }))).toEqual({ data: info })
+    expect(valueOf(await run({ breakdown: reports.breakdown }))).toEqual({ data: info })
+    expect(test.calls.filter((call) => call.method.startsWith("usage") || call.method.startsWith("providerUsage"))).toEqual([
+      { method: "usageDashboard", args: [reports] },
+      { method: "usageDashboard", args: [{ ...reports, refresh: true }] },
+      { method: "usageDashboard", args: [{}] },
+      { method: "usageDashboard", args: [{ refresh: true }] },
+      { method: "usageDashboard", args: [{ breakdown: reports.breakdown }] },
+    ])
+    test.calls.length = 0
+    for (const bad of [
+      { daily: null }, { daily: "day" }, { ...reports, refresh: "yes" }, { ...reports, extra: 1 },
+      { ...reports, daily: { group: "day", from: 5, to: 5 } }, { ...reports, monthly: { group: "month", limit: 201 } },
+      { ...reports, breakdown: { group: "nope" } }, { ...reports, breakdown: { group: "provider-model", directory: "/private" } },
+    ]) expect(errorOf(await run(bad)).code).toBe("invalid_message")
+    expect(errorOf(await run(reports, "ses_1")).code).toBe("invalid_message")
+    expect(test.calls.some((call) => call.method.startsWith("usage"))).toBe(false)
   })
 
   test("maps global incident reads to exact local calls without a Session or browser Location", async () => {
@@ -1580,8 +1657,8 @@ describe("operation mapping", () => {
       ["session.prompt", { text: "Hello" }], ["session.command", { command: "test" }], ["session.skill", { skill: "review" }],
       ["session.compact", { id: "cmp_child" }],
       ["session.switchModel", { model: { providerID: "test", id: "model" } }], ["session.switchAgent", { agent: "general" }],
-      ["session.autonomy.set", { yolo: true }], ["session.autonomy.set", { autoPermission: true }], ["session.autonomy.set", { sleep: true }],
-      ["session.autonomy.set", { autoAnswer: true }],
+      ["session.autonomy.set", { permissions: "yolo" }], ["session.autonomy.set", { guardrails: "auto" }], ["session.autonomy.set", { sleep: true }],
+      ["session.autonomy.set", { answers: "manual" }],
       ["session.goal.set", { goal: "Write code" }], ["session.goal.stop", { goal: null }],
     ] as const) expect(errorOf(await send(operation, fields)).code).toBe("subagent_read_only")
     expect(test.calls.some((call) => ["prompt", "command", "compact", "skill", "switchModel", "switchAgent", "autonomySet"].includes(call.method))).toBe(false)
@@ -1664,7 +1741,7 @@ describe("operation mapping", () => {
         formList: async () => [formInfo("frm_1", "ses_1"), formInfo("frm_2", "ses_1")],
         formReply: async () => undefined,
         formCancel: async () => undefined,
-        autonomySet: async () => ({ mode: "yolo" }),
+        autonomySet: async () => ({ mode: "normal" }),
         guardrailRequestList: async () => [{ id: "grq_1", sessionID: "ses_1", rootSessionID: "ses_1" }],
         agentList: [{ id: "build", name: "Build", mode: "subagent", hidden: false }], modelList: [], modelDefault: null, providerList: [], commandList: [], skillList: [], referenceList: [],
         resourceCatalog: { resources: [{ name: "Accepted", uri: "mcp://accepted" }], templates: [] },
@@ -1740,24 +1817,31 @@ describe("operation mapping", () => {
     expect(calls.at(-1)).toEqual({ method: "formCancel", args: ["ses_1", { directory: "/work" }, "frm_2"] })
 
     for (const payload of [
-      { yolo: true }, { yolo: false },
-      { autoPermission: true }, { autoPermission: false },
-      { autoGuardrail: true }, { autoGuardrail: false },
-      { sleep: true }, { sleep: false }, { autoAnswer: true }, { autoAnswer: false },
+      { permissions: "manual" }, { permissions: "yolo" }, { permissions: "auto" },
+      { guardrails: "manual" }, { guardrails: "yolo" }, { guardrails: "auto" },
+      { answers: "manual" }, { answers: "yolo" }, { answers: "auto" },
+      { permissions: "auto", guardrails: "manual" },
+      { permissions: "yolo", guardrails: "yolo", answers: "yolo" },
+      { sleep: true }, { sleep: false },
     ]) {
       await executeRemoteOperation({ request: request("session.autonomy.set", payload), sessions: registry, subscriptions, local })
       expect(calls.at(-1)).toEqual({ method: "autonomySet", args: ["ses_1", { directory: "/work" }, payload] })
     }
 
     for (const payload of [{ guardrailDecision: true }, { guardrailDecision: false, sleep: true },
-      { yolo: 0 }, { yolo: 1 }, { yolo: 2 }, { yolo: 3 }, { autoPermission: 1 }, { autoGuardrail: "on" },
-      { autoAnswer: "true" }, { autoAnswer: null }, { autoAnswer: true, yolo: true },
-      { yolo: true, autoGuardrail: false }, { yolo: true, maxNoProgress: 2 },
-      { autoAnswer: false, sleep: false }, { autoAnswer: true, maxNoProgress: 2 }]) {
+      { yolo: true }, { yolo: false }, { yolo: 2 }, { autoPermission: true }, { autoGuardrail: false }, { autoAnswer: true },
+      { permissions: true }, { permissions: false }, { permissions: 1 }, { permissions: "on" }, { permissions: "" },
+      { guardrails: null }, { guardrails: "AUTO" }, { answers: "true" }, { answers: ["auto"] },
+      { permissions: "auto", yolo: true }, { permissions: "auto", sleep: true }, { answers: "yolo", sleep: false },
+      { permissions: "auto", maxNoProgress: 2 }, { sleep: "yes" }, { sleep: null }]) {
       const before = calls.length
       expect(errorOf(await executeRemoteOperation({ request: request("session.autonomy.set", payload), sessions: registry, subscriptions, local })).code).toBe("invalid_message")
       expect(calls.length).toBe(before)
     }
+
+    expect(errorOf(await executeRemoteOperation({
+      request: request("session.goal.set", { goal: "ship it", yolo: true }), sessions: registry, subscriptions, local,
+    })).code).toBe("invalid_message")
 
     await executeRemoteOperation({
       request: request("session.goal.set", { goal: "ship it" }),
@@ -1771,14 +1855,14 @@ describe("operation mapping", () => {
     })
 
     await executeRemoteOperation({
-      request: request("session.goal.set", { goal: "ship it", yolo: true, maxNoProgress: 2 }),
+      request: request("session.goal.set", { goal: "ship it", maxNoProgress: 2 }),
       sessions: registry,
       subscriptions,
       local,
     })
     expect(calls.at(-1)).toEqual({
       method: "autonomySet",
-      args: ["ses_1", { directory: "/work" }, { goal: "ship it", yolo: true, maxNoProgress: 2 }],
+      args: ["ses_1", { directory: "/work" }, { goal: "ship it", maxNoProgress: 2 }],
     })
 
     await executeRemoteOperation({
@@ -2170,7 +2254,7 @@ describe("session review box", () => {
     { ...base, itemID: "rvw_hard", kind: "guardrail", payload: { type: "guardrail", action: "shell", resources: ["rm -rf build"], ruleIDs: ["standard.hard.delete"], reason: "delete", hardReview: true, directories: [], fingerprint: "a".repeat(64), requestID: "grq_1" } },
     { ...base, itemID: "rvw_question", kind: "question", reason: "free_text", origin: { messageID: "msg_1", callID: "call_1" }, payload: { type: "form", title: "Scope", fields: [{ key: "q0", type: "string" }], questionTool: true } },
     { ...base, itemID: "rvw_child", kind: "subagent_question", reason: "low_confidence", confidence: 0.4, origin: { questionID: "qst_1" }, payload: { type: "subagent_question", text: "Which branch?" } },
-    { ...base, itemID: "rvw_permission", kind: "permission", reason: "sleep_entry", origin: { requestID: "per_1" }, payload: { type: "permission", action: "edit", resources: ["src/a.ts"], fingerprint: "b".repeat(64), requestID: "per_1" } },
+    { ...base, itemID: "rvw_permission", kind: "permission", reason: "sleep_entry", origin: { requestID: "per_1" }, payload: { type: "permission", action: "edit", resources: ["src/a.ts"], fingerprint: "b".repeat(64), fingerprintVersion: 2, requestID: "per_1" } },
   ]
   const reviewHarness = () => harness({
     sessions: [sessionInfo("ses_1", { updated: 1 }), sessionInfo("ses_child", { updated: 1, parentID: "ses_1", agent: "general" })],
@@ -2499,12 +2583,12 @@ describe("strict validation and error mapping", () => {
       [request("session.permission.reply", { requestID: "per_1", reply: "maybe" }), "invalid_message"],
       [request("session.form.reply", { formID: "frm_1", answer: { invalid: { nested: true } } }), "invalid_message"],
       [request("session.form.cancel", { formID: "bad" }), "invalid_message"],
-      [request("session.autonomy.set", { yolo: 9 }), "invalid_message"],
+      [request("session.autonomy.set", { permissions: 9 }), "invalid_message"],
       [request("session.autonomy.set", {}), "invalid_message"],
       [request("session.autonomy.set", { sleep: "yes" }), "invalid_message"],
       [request("session.autonomy.set", { guardrailDecision: 1 }), "invalid_message"],
       [request("session.autonomy.set", { guardrailDecision: true, sleep: null }), "invalid_message"],
-      [request("session.autonomy.set", { yolo: true, sleep: true }), "invalid_message"],
+      [request("session.autonomy.set", { permissions: "yolo", sleep: true }), "invalid_message"],
       [request("session.autonomy.set", { maxNoProgress: 2, guardrailDecision: true }), "invalid_message"],
       [request("session.autonomy.set", { sleep: true, goal: "x" }), "invalid_message"],
       [request("session.autonomy.set", { sleep: true, priorGuardrailDecision: false }), "invalid_message"],
@@ -2515,6 +2599,9 @@ describe("strict validation and error mapping", () => {
       [request("workspace.list", { directory: "/etc" }), "invalid_message"],
       [request("session.create", { id: "invalid", workspace: "wsp_1" }), "invalid_message"],
       [request("session.create", { id: "ses_new", workspace: "wsp_1", directory: "/etc" }), "invalid_message"],
+      [request("session.create", { id: "ses_new", workspace: "wsp_1", title: " Padded" }), "invalid_message"],
+      [request("session.create", { id: "ses_new", workspace: "wsp_1", title: "x".repeat(121) }), "invalid_message"],
+      [request("session.create", { id: "ses_new", workspace: "wsp_1", title: "Bell\u0007" }), "invalid_message"],
       [request("session.switchModel", { model: { providerID: "test", id: "model", profile: "" } }), "invalid_message"],
       [request("session.get", { directory: "/etc" }), "invalid_message"],
       [request("session.active", { limit: 1 }), "invalid_message"],

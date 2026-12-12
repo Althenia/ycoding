@@ -2,6 +2,49 @@
 
 Status: **Historical pre-release compatibility ledger.** Older entries retain the names and behavior that were accurate when written; current contracts live in Protocol, Schema, Core, and the indexed specifications.
 
+## 2026-11-13: Refresh, reconnect, and connection status
+
+- Add optional `status: "connected" | "expired" | "refresh_failed"` and `message` to `Connection.CredentialInfo`. Servers that include this change always populate `status` for stored-credential connections in `integration.list` and `integration.get`; `message` carries the exact refresh failure text only with `refresh_failed`. Environment connections carry no status. Refresh failures live in server memory; no database migration runs.
+- Add `Integration.RefreshResult` (`{ status: "refreshed", expires }` or `{ status: "failed", message }`) and the Location-scoped `credential.refresh` operation (`POST /api/credential/:credentialID/refresh`), which forces a token refresh of a stored OAuth credential.
+- Add optional `credentialID` to the `integration.oauth.connect` and `integration.connect.key` payloads. It names an existing profile of the same integration whose value is replaced in place, keeping its ID and label, after a successful OAuth settlement or key submission; an unknown or foreign target fails with `400`. Replacement advances the credential's account generation; refresh does not.
+- Additive only. Regenerate the Promise and Effect clients from Protocol and Schema.
+
+## 2026-11-05: Report credential connection kind
+
+- Add optional `kind: "oauth" | "key"` to `Connection.CredentialInfo`. Servers that include this change always populate it from the stored credential in `integration.list`, `integration.get`, and the active connection returned to plugins; servers that predate it omit it, and clients decode responses without it. Connections passed to `connection.resolve` may omit `kind` or carry a different value; resolution uses the stored credential. Connection payloads contain no secret fields or values. Regenerate the Promise client types from Schema.
+
+## 2026-10-27: Group provider usage windows
+
+- Add optional non-empty `group` to `ProviderUsage.Window`. The field is additive; windows without it decode and render as before. Regenerate the Promise client types from Schema.
+
+## 2026-10-27: Add received-output speed samples
+
+- Add optional `GenerationSpeedHistory.live` with `requestID`, positive `attempt`, and optional `sample`; add optional `ProviderRequest.Timing.receivedOutput` with positive `estimatedTokens` and `durationNs`. These fields are additive; the final eligible window uses existing timing JSON without a migration.
+
+## 2026-10-25: Persist Project member ownership
+
+- Add optional `owner: { sessionID, title }` to `Coordination.Participant` and the public durable event `coordination.member.owner.changed.1` with Project revision, member identity, optional owner identity, and optional release reason `completed` or `released`.
+- Store nullable `coordination_member.owner_session_id` with `ON DELETE SET NULL`. Existing members remain unowned. Fresh and upgraded schemas preserve the same constraints and indexes.
+- Generate role instructions and control scope from recorded ownership. Add native `project inspect`, `assign`, and `release` actions without changing owner-authenticated HTTP operation shapes.
+
+## 2026-10-25: Retain text delivery boundaries in transcript projections
+
+- Add optional `time: { created, completed? }` and `breaks: { offset, after }[]` to `Session.Message.Assistant.Text`, and optional `breaks` to `session.text.ended.1`.
+- Preserve one canonical text value. Delivery offsets use UTF-16 indices and identify the intervening transcript message; timestamps use existing text events. Historical payloads remain valid without timing or boundaries.
+- Regenerate the Promise client types from Protocol and Schema.
+
+## 2026-10-24: Carry Project escalation reasons on native requests
+
+- Add `Coordination.EscalationReason { sessionID, reason }` (reason 1–500 characters) and `Coordination.Escalation { reasons }` (1–4 entries).
+- Add optional `coordinationEscalation` to `Permission.Request`, `Guardrail.Request`, `Form.Info`, and the review-box `permission`, `guardrail`, and `form` payloads, including `session.review.deferred.1`.
+- Add the public ephemeral event `coordination.request.escalated` with `{ sessionID, rootSessionID?, kind, requestID, coordinationEscalation }`.
+- Additive; stored events and rows are unchanged, payloads without the field decode as before, and a runtime that predates it omits the field and event. Regenerate Promise and Effect clients from Protocol and Schema.
+
+## 2026-10-26: Report display and user-activity assertions
+
+- Add optional `display` and `activity` to `KeepAwake.Status`, each `off`, `on`, `unsupported`, or `error`. `display` reports the scoped display/idle inhibitor; `activity` reports native user-activity declaration success and cleanup. Neither field reports an unlocked screen or proves automatic-lock prevention. Absent values are unreported.
+- Keep `state` as the idle inhibitor status and preserve manual preference, sleeping-family holds, lid ownership, and system-sleep control.
+
 ## 2026-10-21: Report system sleep hold in keep-awake status
 
 - Add optional `system` to `KeepAwake.Status`: `off`, `on`, `held`, `setup`, `unsupported`, or `error`. It reports the root `pmset` system-sleep hold that accompanies effective keep-awake on macOS; `held` mirrors lid `held` for a non-owning process and `setup` means the one-time sudoers rule is absent.

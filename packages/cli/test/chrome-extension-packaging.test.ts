@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test"
 import { BrowserExtension } from "@ycoding-ai/core/browser/extension"
+import { VERSION } from "@ycoding-ai/core/browser/protocol"
 import { cp, copyFile, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises"
 import os from "node:os"
 import path from "node:path"
@@ -30,14 +31,13 @@ async function archive(bin: string, extra: string[] = []) {
 
 test("copies the Chrome extension runtime files beside a built executable", async () => {
   await packaged(async (_, extension) => {
-    const files = (await Array.fromAsync(new Bun.Glob("**/*").scan({ cwd: extension }))).map((file) => file.split(path.sep).join("/")).sort()
+    const files = (await Array.fromAsync(new Bun.Glob("**/*").scan({ cwd: extension })))
+      .map((file) => file.split(path.sep).join("/"))
+      .sort()
     expect(files).toEqual([...BrowserExtension.files])
     expect(files).toEqual(releasedExtensionFiles)
     expect(await readFile(path.join(extension, "manifest.json"), "utf8")).toBe(
       await readFile(path.join(chromeExtensionSource, "manifest.json"), "utf8"),
-    )
-    expect(await readFile(path.join(extension, "protocol.js"), "utf8")).toBe(
-      await readFile(path.join(chromeExtensionSource, "protocol.js"), "utf8"),
     )
   })
 })
@@ -59,26 +59,34 @@ test("the released v0.7.15 updater rejects an archive with an additional extensi
 test("bundles the indicator module into service-worker.js and keeps protocol.js external", async () => {
   await packaged(async (_, extension) => {
     const worker = await readFile(path.join(extension, "service-worker.js"), "utf8")
-    expect([...worker.matchAll(/(?:from|import\()\s*["']([^"']+)["']/g)].map((match) => match[1])).toEqual(["./protocol.js"])
-    expect(worker).toContain('"\u24CE "')
-    expect(worker).toContain("M40 40h40l48 64 48-64h40l-64 96v80h-48v-80z")
-    expect(worker).toContain("markerScript")
+    expect([...worker.matchAll(/(?:from|import\()\s*["']([^"']+)["']/g)].map((match) => match[1])).toEqual([
+      "./protocol.js",
+    ])
+    expect(worker).toContain("data-ycoding-agent-icon")
+    expect(worker).toContain("M40 40h32v64H40zm144 0h32v64h-32zM40 112h64v64H72v-32H40zm112 0h64v32h-32v32h-32zm-40 72h32v32h-32z")
+    expect(worker).toContain("[data-ycoding-agent-marker]")
   })
 })
 
 test("bundles the Geist Sans data into service-worker.js once, without shipping fonts.js or Geist Mono there", async () => {
   await packaged(async (bin, extension) => {
     const worker = await readFile(path.join(extension, "service-worker.js"), "utf8")
-    const sans = Buffer.from(await readFile(path.join(chromeExtensionSource, "../../assets/brand/fonts/Geist.woff2"))).toString("base64")
-    const mono = Buffer.from(await readFile(path.join(chromeExtensionSource, "../../assets/brand/fonts/GeistMono.woff2"))).toString("base64")
+    const sans = Buffer.from(
+      await readFile(path.join(chromeExtensionSource, "../../assets/brand/fonts/Geist.woff2")),
+    ).toString("base64")
+    const mono = Buffer.from(
+      await readFile(path.join(chromeExtensionSource, "../../assets/brand/fonts/GeistMono.woff2")),
+    ).toString("base64")
     expect(worker.split(sans).length - 1).toBe(1)
     expect(worker).not.toContain(mono)
     expect(await Bun.file(path.join(extension, "fonts.js")).exists()).toBe(false)
     const css = await readFile(path.join(extension, "popup.css"), "utf8")
-    expect(css).toBe(await readFile(path.join(chromeExtensionSource, "popup.css"), "utf8"))
+    expect(css).not.toBe(await readFile(path.join(chromeExtensionSource, "popup.css"), "utf8"))
     expect(css).toContain(sans)
     expect(css).toContain(mono)
-    const license = (await readFile(path.join(chromeExtensionSource, "../../assets/brand/fonts/OFL.txt"), "utf8")).trim()
+    const license = (
+      await readFile(path.join(chromeExtensionSource, "../../assets/brand/fonts/OFL.txt"), "utf8")
+    ).trim()
     expect(worker.replaceAll("\r\n", "\n")).toContain(license.replaceAll("\r\n", "\n"))
     expect(css.replaceAll("\r\n", "\n")).toContain(license.replaceAll("\r\n", "\n"))
     await releasedUpdaterAcceptsLinuxArchive(await archive(bin))
@@ -110,3 +118,77 @@ test("the packaged service worker passes the extension lifecycle and marker suit
     expect(stderr).toMatch(/\d+ pass/)
   })
 }, 60000)
+
+test("packages bridge version 6 matching the runtime handshake", async () => {
+  await packaged(async (_, extension) => {
+    const protocol = await import(pathToFileURL(path.join(extension, "protocol.js")).href)
+    const sourceProtocol = await import(pathToFileURL(path.join(chromeExtensionSource, "protocol.js")).href)
+    expect(VERSION).toBe(6)
+    expect(sourceProtocol.VERSION).toBe(VERSION)
+    expect(protocol.VERSION).toBe(6)
+    expect(protocol.VERSION).toBe(VERSION)
+  })
+})
+
+test("ships only bundled, minified entries plus manifest and assets, with no source modules or sourcemaps", async () => {
+  await packaged(async (_, extension) => {
+    const files = (await Array.fromAsync(new Bun.Glob("**/*").scan({ cwd: extension })))
+      .map((file) => file.split(path.sep).join("/"))
+      .sort()
+    expect(files).toEqual([...BrowserExtension.files])
+    expect(files.some((file) => file.endsWith(".map"))).toBe(false)
+    for (const sourceOnly of ["indicator.js", "fonts.js", "DESIGN.md"]) expect(files).not.toContain(sourceOnly)
+
+    const codeLines = (text: string) =>
+      text
+        .replace(/\/\*![\s\S]*?\*\//g, "")
+        .split("\n")
+        .filter((line) => line.trim()).length
+    for (const entry of ["service-worker.js", "protocol.js", "popup.js", "popup.css"] as const) {
+      const packagedText = await readFile(path.join(extension, entry), "utf8")
+      expect(packagedText, entry).not.toBe(await readFile(path.join(chromeExtensionSource, entry), "utf8"))
+      expect(codeLines(packagedText), entry).toBeLessThanOrEqual(2)
+      expect(packagedText, entry).not.toContain("sourceMappingURL")
+    }
+
+    const popup = await readFile(path.join(extension, "popup.js"), "utf8")
+    expect(popup).toContain("#pairing-form")
+    expect(popup).not.toContain("actionRevision")
+
+    const protocol = await import(pathToFileURL(path.join(extension, "protocol.js")).href)
+    const sourceProtocol = await import(pathToFileURL(path.join(chromeExtensionSource, "protocol.js")).href)
+    expect(protocol.VERSION).toBe(sourceProtocol.VERSION)
+    expect(protocol.connectURL("http://127.0.0.1:4096")).toBe("ws://127.0.0.1:4096/api/browser/connect")
+    expect(protocol.tabID()).toMatch(/^btab_[0-9a-f]{32}$/)
+
+    const manifest = JSON.parse(await readFile(path.join(extension, "manifest.json"), "utf8"))
+    expect(manifest.background.service_worker).toBe("service-worker.js")
+    expect(manifest.action.default_popup).toBe("popup.html")
+    const html = await readFile(path.join(extension, "popup.html"), "utf8")
+    expect(html).toContain('src="popup.js"')
+    expect(html).toContain('href="popup.css"')
+  })
+})
+
+test("packages Edge and Brave variants from the same sources with family manifests", async () => {
+  const bin = await mkdtemp(path.join(os.tmpdir(), "ycoding-extension-families-"))
+  try {
+    for (const family of BrowserExtension.families) {
+      await copyChromeExtension(bin, family.id)
+      const extension = path.join(bin, family.directory)
+      const files = (await Array.fromAsync(new Bun.Glob("**/*").scan({ cwd: extension })))
+        .map((file) => file.split(path.sep).join("/"))
+        .sort()
+      expect(files).toEqual([...BrowserExtension.files])
+      const manifest = JSON.parse(await readFile(path.join(extension, "manifest.json"), "utf8"))
+      expect(manifest.manifest_version).toBe(3)
+      expect(manifest.description).toContain(family.label)
+      expect(manifest.background.service_worker).toBe("service-worker.js")
+      expect(await readFile(path.join(extension, "service-worker.js"), "utf8")).toBe(
+        await readFile(path.join(bin, "ycoding-chrome-extension", "service-worker.js"), "utf8"),
+      )
+    }
+  } finally {
+    await rm(bin, { recursive: true, force: true })
+  }
+})

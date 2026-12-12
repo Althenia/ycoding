@@ -19,8 +19,8 @@ import { SessionCompactionExecution } from "./compaction-execution"
 import { SessionMessage } from "./message"
 import { SessionPending } from "./pending"
 import { SessionHistory } from "./history"
-import { SessionTaskTable } from "./sql"
-import { and, eq, inArray } from "drizzle-orm"
+import { SessionPendingTable, SessionTaskTable } from "./sql"
+import { and, eq, inArray, ne } from "drizzle-orm"
 import { SessionOrchestration } from "@ycoding-ai/schema/session-orchestration"
 import { Shell } from "../shell"
 import { SessionGoal } from "./goal"
@@ -29,6 +29,7 @@ import { SessionCompletion } from "./completion"
 import { Job } from "../job"
 import { AppProcess } from "../process"
 import { ShellLedger } from "../shell/ledger"
+import { SessionStatusEvent } from "@ycoding-ai/schema/session-status-event"
 
 export interface Interface {
   /** Snapshots active execution owned by this process. */
@@ -41,6 +42,7 @@ export interface Interface {
   readonly interrupt: (sessionID: SessionSchema.ID) => Effect.Effect<void>
   /** Resolves once this process owns no active execution for the Session. Returns immediately when idle and never starts work. */
   readonly awaitIdle: (sessionID: SessionSchema.ID) => Effect.Effect<void>
+  readonly shutdown: Effect.Effect<void>
   /**
    * Runs one exclusive process-local transition for the Session. Transitions for the same
    * Session serialize; doorbells raised while a transition is reserved are coalesced and
@@ -102,7 +104,7 @@ export const layer = Layer.effect(
         .where(
           and(
             eq(SessionTaskTable.parent_id, sessionID),
-            inArray(SessionTaskTable.state, ["starting", "running", "waiting", "cancelling"]),
+            inArray(SessionTaskTable.state, ["starting", "running", "waiting", "supervising", "cancelling"]),
           ),
         )
         .limit(1)
@@ -115,14 +117,15 @@ export const layer = Layer.effect(
       const activeShell = yield* Effect.gen(function* () {
         const shell = yield* Shell.Service
         return (yield* shell.list()).some((info) => info.metadata.sessionID === sessionID)
-      }).pipe(Effect.provide(locations.get(session.location)))
+      }).pipe(Effect.provide(locations.get(session.location, [LocationServiceMap.full])))
       if (activeShell) return undefined
       const assistant = yield* SessionHistory.latest(db, sessionID, "assistant")
+      if (assistant?.error !== undefined) return undefined
       const latestAssistantText = assistant?.content
         .filter((part): part is Extract<(typeof assistant.content)[number], { type: "text" }> => part.type === "text")
         .map((part) => part.text)
         .join("")
-      const goals = yield* SessionGoal.Service.pipe(Effect.provide(locations.get(session.location)))
+      const goals = yield* SessionGoal.Service.pipe(Effect.provide(locations.get(session.location, [LocationServiceMap.full])))
       const continuation = yield* goals.continuation({
         session,
         goal: snapshot.state.goal,
@@ -132,14 +135,13 @@ export const layer = Layer.effect(
       if (!advanced.applied || !advanced.state.goal || advanced.state.goal.status !== "active") return undefined
       return {
         goal: advanced.state.goal,
-        yolo: advanced.state.yolo,
         steer: continuation.steer,
       }
     })
 
     const admitGoalContinuation = Effect.fnUntraced(function* (
       sessionID: SessionSchema.ID,
-      advanced: { readonly goal: SessionAutonomy.Goal; readonly yolo: boolean; readonly steer: string },
+      advanced: { readonly goal: SessionAutonomy.Goal; readonly steer: string },
     ) {
       const id = SessionMessage.ID.make(
         `msg_goal_${Hash.sha256(`${sessionID}\0${advanced.goal.iteration}`).slice(0, 24)}`,
@@ -149,7 +151,7 @@ export const layer = Layer.effect(
         data: {
           text: advanced.steer,
           description: "Goal · steer",
-          metadata: { autonomy: { yolo: advanced.yolo, goal: true, iteration: advanced.goal.iteration } },
+          metadata: { autonomy: { goal: true, iteration: advanced.goal.iteration } },
         },
         delivery: "steer",
       })
@@ -169,6 +171,44 @@ export const layer = Layer.effect(
     // Sessions woken since their last drain began. A wake rung after the final drain's promotion
     // starts a successor drain, which a completed task would gate out, so completion defers to it.
     const woken = new Set<SessionSchema.ID>()
+    const failedSuccessorLimit = 3
+    const failedPending = new Map<SessionSchema.ID, { count: number; ids: ReadonlySet<SessionMessage.ID> }>()
+    const stopRequested = new Set<SessionSchema.ID>()
+    const drainPendingSnapshot = new Map<SessionSchema.ID, ReadonlySet<SessionMessage.ID>>()
+    const pendingInputIDs = Effect.fnUntraced(function* (sessionID: SessionSchema.ID) {
+      const rows = yield* db
+        .select({ id: SessionPendingTable.id })
+        .from(SessionPendingTable)
+        .where(and(eq(SessionPendingTable.session_id, sessionID), ne(SessionPendingTable.type, "compaction")))
+        .all()
+        .pipe(Effect.orDie)
+      return new Set(rows.map((row) => SessionMessage.ID.make(row.id)))
+    })
+    const retryFailedPending = Effect.fnUntraced(function* (sessionID: SessionSchema.ID) {
+      const snapshot = drainPendingSnapshot.get(sessionID)
+      drainPendingSnapshot.delete(sessionID)
+      if (stopRequested.has(sessionID)) return
+      if (snapshot === undefined || snapshot.size === 0) return
+      const task = yield* db
+        .select({ state: SessionTaskTable.state })
+        .from(SessionTaskTable)
+        .where(eq(SessionTaskTable.session_id, sessionID))
+        .get()
+        .pipe(Effect.orDie)
+      if (task) return
+      const ids = yield* pendingInputIDs(sessionID)
+      if (ids.size === 0) {
+        failedPending.delete(sessionID)
+        return
+      }
+      if ([...snapshot].some((id) => !ids.has(id))) return
+      const previous = failedPending.get(sessionID)
+      const unchanged =
+        previous !== undefined && previous.ids.size === ids.size && [...ids].every((id) => previous.ids.has(id))
+      const count = unchanged ? previous.count + 1 : 1
+      failedPending.set(sessionID, { count, ids })
+      if (count <= failedSuccessorLimit) yield* wake(sessionID)
+    })
     const settleTask = Effect.fnUntraced(function* (sessionID: SessionSchema.ID, outcome: ReturnType<typeof terminal>) {
       const task = yield* db
         .select({ state: SessionTaskTable.state })
@@ -188,11 +228,15 @@ export const layer = Layer.effect(
         })
         return
       }
-      const assistant = yield* SessionHistory.latest(db, sessionID, "assistant")
-      const text = assistant?.content
-        .filter((part): part is Extract<(typeof assistant.content)[number], { type: "text" }> => part.type === "text")
-        .map((part) => part.text)
-        .join("")
+      const latestAssistant = yield* SessionHistory.latest(db, sessionID, "assistant")
+      const assistant = latestAssistant?.error === undefined ? latestAssistant : undefined
+      const text =
+        latestAssistant?.error !== undefined
+          ? latestAssistant.error.message
+          : assistant?.content
+              .filter((part): part is Extract<(typeof assistant.content)[number], { type: "text" }> => part.type === "text")
+              .map((part) => part.text)
+              .join("")
       const excerpt = text === undefined ? undefined : SessionOrchestration.truncateUtf8(text, 16 * 1024)
       yield* events.publishBatch(
         [{ definition: SessionEvent.Task.Updated, data: { sessionID, change: { type: "completed", excerpt } } }],
@@ -210,14 +254,17 @@ export const layer = Layer.effect(
       )
     })
     let wake: (sessionID: SessionSchema.ID) => Effect.Effect<void> = () => Effect.void
-    const coordinator = yield* SessionRunCoordinator.make<SessionSchema.ID, SessionRunner.RunError, InterruptReason>({
+    const coordinator: SessionRunCoordinator.Coordinator<SessionSchema.ID, SessionRunner.RunError, InterruptReason> = yield* SessionRunCoordinator.make<SessionSchema.ID, SessionRunner.RunError, InterruptReason>({
       started: (sessionID) =>
         reportLifecycle(
           sessionID,
           events.publish(SessionEvent.Execution.Started, { sessionID }, clearSuspensionOnCommit(sessionID)),
-        ),
+        ).pipe(Effect.andThen(Effect.suspend(() => publishStatus(sessionID)))),
+      afterSettled: (sessionID) => publishStatus(sessionID),
       drain: Effect.fnUntraced(function* (sessionID: SessionSchema.ID, force) {
         woken.delete(sessionID)
+        stopRequested.delete(sessionID)
+        drainPendingSnapshot.set(sessionID, yield* pendingInputIDs(sessionID))
         const session = yield* store.get(sessionID)
         if (!session) return yield* Effect.die(new Error(`Session not found: ${sessionID}`))
         const task = yield* db
@@ -249,7 +296,7 @@ export const layer = Layer.effect(
           return
         }
         return yield* SessionRunner.Service.use((runner) => runner.drain({ sessionID, force })).pipe(
-          Effect.provide(locations.get(session.location)),
+          Effect.provide(locations.get(session.location, [LocationServiceMap.full])),
           SessionCompactionExecution.bind(compactionExecution),
           Effect.tapCause((cause) => {
             if (Cause.hasInterruptsOnly(cause)) return Effect.void
@@ -322,6 +369,19 @@ export const layer = Layer.effect(
               Effect.logError("Failed to settle managed child task", cause).pipe(Effect.annotateLogs({ sessionID })),
             ),
           )
+          if (outcome.type === "failed")
+            yield* retryFailedPending(sessionID).pipe(
+              Effect.catchCause((cause) =>
+                Effect.logWarning("Failed to schedule a successor drain for pending inputs", cause).pipe(
+                  Effect.annotateLogs({ sessionID }),
+                ),
+              ),
+            )
+          else {
+            failedPending.delete(sessionID)
+            drainPendingSnapshot.delete(sessionID)
+            stopRequested.delete(sessionID)
+          }
           const queued =
             advanced === undefined
               ? false
@@ -337,13 +397,22 @@ export const layer = Layer.effect(
         }),
     })
 
+    const publishStatus = (sessionID: SessionSchema.ID): Effect.Effect<void> => coordinator.active.pipe(
+      Effect.flatMap((active) => events.publish(SessionStatusEvent.Status, {
+        sessionID, status: { type: active.has(sessionID) ? "busy" : "idle" },
+      })),
+      Effect.asVoid,
+      Effect.catchCause((cause) => Effect.logWarning("Failed to publish Session status", cause).pipe(Effect.annotateLogs({ sessionID }))),
+    )
     wake = (sessionID) => Effect.sync(() => woken.add(sessionID)).pipe(Effect.andThen(coordinator.wake(sessionID)))
     return Service.of({
       active: coordinator.active,
-      interrupt: (sessionID) => coordinator.interrupt(sessionID, "user"),
+      interrupt: (sessionID) =>
+        Effect.sync(() => stopRequested.add(sessionID)).pipe(Effect.andThen(coordinator.interrupt(sessionID, "user"))),
       resume: coordinator.run,
       wake,
       awaitIdle: coordinator.awaitIdle,
+      shutdown: coordinator.shutdown("shutdown"),
       withTransition: coordinator.withTransition,
     })
   }),
@@ -373,6 +442,7 @@ export const noopLayer = Layer.succeed(
     wake: () => Effect.void,
     interrupt: () => Effect.void,
     awaitIdle: () => Effect.void,
+    shutdown: Effect.void,
     withTransition: (_sessionID, effect) => effect,
   }),
 )

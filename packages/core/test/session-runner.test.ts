@@ -3,6 +3,7 @@ import {
   LLMClient,
   LLMError,
   LLMEvent,
+  LLMRequest,
   Message,
   Model,
   SystemPart,
@@ -15,17 +16,21 @@ import {
   ContentPolicyReason,
   QuotaExceededReason,
   type LLMClientShape,
-  type LLMRequest,
 } from "@ycoding-ai/ai"
 import * as AnthropicMessages from "@ycoding-ai/ai/protocols/anthropic-messages"
+import { Gemini } from "@ycoding-ai/ai/protocols/gemini"
+import { routes } from "@ycoding-ai/ai/providers/openrouter"
+import { BedrockConverse } from "@ycoding-ai/ai/protocols/bedrock-converse"
 import * as OpenAIChat from "@ycoding-ai/ai/protocols/openai-chat"
 import * as OpenAIResponses from "@ycoding-ai/ai/protocols/openai-responses"
 import { classifyProviderFailure } from "@ycoding-ai/ai/provider-error"
-import { RequestExecutor } from "@ycoding-ai/ai/route"
+import { RequestExecutor, WebSocketExecutor } from "@ycoding-ai/ai/route"
 import { HttpClientRequest, HttpClientResponse } from "effect/unstable/http"
 import { Catalog } from "@ycoding-ai/core/catalog"
+import { Credential } from "@ycoding-ai/core/credential"
+import { Integration } from "@ycoding-ai/core/integration"
 import { Database } from "@ycoding-ai/core/database/database"
-import { makeLocationNode } from "@ycoding-ai/core/effect/app-node"
+import { makeGlobalNode, makeLocationNode } from "@ycoding-ai/core/effect/app-node"
 import { AppNodeBuilder } from "@ycoding-ai/core/effect/app-node-builder"
 import { LayerNodePlatform } from "@ycoding-ai/core/effect/app-node-platform"
 import { LayerNode } from "@ycoding-ai/core/effect/layer-node"
@@ -79,6 +84,7 @@ import * as SessionRunnerLLM from "@ycoding-ai/core/session/runner/llm"
 import { SessionRunnerModel } from "@ycoding-ai/core/session/runner/model"
 import { MAX_STEPS_RESET_PROMPT } from "@ycoding-ai/core/session/runner/max-steps"
 import { renderTeamObservation } from "@ycoding-ai/core/session/orchestration-view"
+import { DotsContext } from "@ycoding-ai/core/dots/context"
 import { SessionModelHeaders } from "@ycoding-ai/core/session/model-headers"
 import { SessionUsage } from "@ycoding-ai/core/session/usage"
 import { ToolRegistry } from "@ycoding-ai/core/tool/registry"
@@ -105,6 +111,7 @@ import {
   SessionProviderStateLinkTable,
   SessionProviderRequestTable,
   SessionTable,
+  SessionTaskTable,
 } from "@ycoding-ai/core/session/sql"
 import { InstructionEntry } from "@ycoding-ai/core/session/instruction-entry"
 import { SessionStore } from "@ycoding-ai/core/session/store"
@@ -122,6 +129,7 @@ import { ModelGuidanceInstructions } from "@ycoding-ai/core/model-incident/instr
 import { ModelIncidentTable } from "@ycoding-ai/core/model-incident/sql"
 import { Location } from "@ycoding-ai/core/location"
 import { Provider } from "@ycoding-ai/core/provider"
+import { GenerationActivity } from "@ycoding-ai/core/generation-activity"
 import {
   Cause,
   Clock,
@@ -134,7 +142,6 @@ import {
   Fiber,
   Layer,
   Option,
-  LayerMap,
   Schema,
   Scope,
   Stream,
@@ -151,6 +158,7 @@ import { observationMessageData } from "./fixture/session-observations"
 import { registerToolPlugin } from "./lib/tool"
 import { agentHost, catalogHost, host } from "./plugin/host"
 import PROMPT_DEFAULT from "../src/session/runner/prompt/base.txt"
+import { fixedLocations } from "./fixture/location-map"
 
 const requests: LLMRequest[] = []
 const runnerDirectory = AbsolutePath.make(import.meta.dir)
@@ -160,6 +168,7 @@ let responses: LLMEvent[][] | undefined
 let responseStream: Stream.Stream<LLMEvent, TestStreamError> | undefined
 let responseStreams: Stream.Stream<LLMEvent, TestStreamError>[] | undefined
 let nativeResponses: string[] | undefined
+const nativeRequests: Array<{ transport: "http" | "websocket"; url: string; body: unknown }> = []
 let streamGate: Deferred.Deferred<void> | undefined
 let streamStarted: Deferred.Deferred<void> | undefined
 let streamFailure: LLMError | undefined
@@ -179,19 +188,43 @@ const client = Layer.succeed(
           Stream.provide(
             LLMClient.layer.pipe(
               Layer.provide(
-                Layer.succeed(RequestExecutor.Service, {
-                  execute: (request) =>
-                    Effect.sync(() => {
+                Layer.mergeAll(
+                  Layer.succeed(RequestExecutor.Service, {
+                    execute: (request) =>
+                      Effect.sync(() => {
+                        const body = nativeResponses?.shift()
+                        if (body === undefined) throw new Error("Unexpected provider request")
+                        if (request.body._tag !== "Uint8Array") throw new Error("Expected JSON request")
+                        nativeRequests.push({
+                          transport: "http",
+                          url: request.url,
+                          body: JSON.parse(new TextDecoder().decode(request.body.body)),
+                        })
+                        return HttpClientResponse.fromWeb(
+                          request,
+                          new Response(body, {
+                            headers: { "content-type": "text/event-stream" },
+                          }),
+                        )
+                      }),
+                  }),
+                  Layer.succeed(WebSocketExecutor.Service, {
+                    open: (request) => Effect.sync(() => {
                       const body = nativeResponses?.shift()
                       if (body === undefined) throw new Error("Unexpected provider request")
-                      return HttpClientResponse.fromWeb(
-                        request,
-                        new Response(body, {
-                          headers: { "content-type": "text/event-stream" },
+                      const frames = body.split("\n\n")
+                        .filter((frame) => frame.startsWith("data: "))
+                        .map((frame) => frame.slice(6))
+                      return {
+                        sendText: (text) => Effect.sync(() => {
+                          nativeRequests.push({ transport: "websocket", url: request.url, body: JSON.parse(text) })
                         }),
-                      )
+                        messages: Stream.fromIterable(frames),
+                        close: Effect.void,
+                      }
                     }),
-                }),
+                  }),
+                ),
               ),
             ),
           ),
@@ -291,7 +324,13 @@ const reply = {
     LLMEvent.finish({ reason: "tool-calls" }),
   ],
 }
+const noAnswerAfterRecovery =
+  "The provider returned no answer after text-only recovery. Retry the request or choose another model."
 const testLimits = { context: 262_144, output: 8_192 } as const
+const defined = <Value>(value: Value | undefined): Value => {
+  if (value === undefined) throw new Error("expected a defined value")
+  return value
+}
 const model = Model.make({
   id: "fake-model",
   provider: "fake",
@@ -478,6 +517,12 @@ const permission = Layer.succeed(
     assert: () => Effect.die("unused"),
     ask: () => Effect.die("unused"),
     reply: () => Effect.die("unused"),
+    replyDelegated: () => Effect.die("unused"),
+    delegatedEligible: () => Effect.die("unused"),
+    snapshot: () => Effect.die("unused"),
+    snapshots: () => Effect.die("unused"),
+    reconsider: () => Effect.die("unused"),
+    escalate: () => Effect.die("unused"),
     get: () => Effect.die("unused"),
     forSession: () => Effect.die("unused"),
     list: () => Effect.die("unused"),
@@ -555,30 +600,38 @@ let modelResolveHook = Effect.void
 let currentModel = model
 let currentCost: CatalogModel.Info["cost"] = []
 let currentAccountIdentityDigest = "a".repeat(64)
+let actualModelResolver: SessionRunnerModel.Interface | undefined
 const fallbackModels = new Map<string, { model: Model; cost: CatalogModel.Info["cost"]; digest: string }>()
 const unavailableModels = new Set<string>()
 const unavailableProfiles = new Set<string>()
 const profileDigests = new Map<string, string>()
-const models = SessionRunnerModel.layerWith((session) =>
-  modelResolveHook.pipe(
-    Effect.andThen(Effect.gen(function* () {
-      const selected = session.model
-      if (selected?.profile !== undefined && unavailableProfiles.has(selected.profile))
-        return yield* Effect.fail(
-          new SessionRunnerModel.ProfileUnavailableError({ providerID: selected.providerID, profile: selected.profile }),
-        )
-      if (selected && unavailableModels.has(selected.id))
-        return yield* Effect.fail(
-          new SessionRunnerModel.ModelUnavailableError({ providerID: selected.providerID, modelID: selected.id }),
-        )
-      const fallback = selected ? fallbackModels.get(selected.id) : undefined
-      return SessionRunnerModel.resolved(
+const models = SessionRunnerModel.layerWith((session, options) =>
+  actualModelResolver ? actualModelResolver.resolve(session, options) : modelResolveHook.pipe(
+    Effect.andThen(
+      Effect.gen(function* () {
+        const selected = session.model
+        if (selected?.profile !== undefined && unavailableProfiles.has(selected.profile))
+          return yield* Effect.fail(
+            new SessionRunnerModel.ProfileUnavailableError({
+              providerID: selected.providerID,
+              profile: selected.profile,
+            }),
+          )
+        if (selected && unavailableModels.has(selected.id))
+          return yield* Effect.fail(
+            new SessionRunnerModel.ModelUnavailableError({ providerID: selected.providerID, modelID: selected.id }),
+          )
+        const fallback = selected ? fallbackModels.get(selected.id) : undefined
+        return SessionRunnerModel.resolved(
           selected?.id === "replacement" ? replacementModel : (fallback?.model ?? currentModel),
           selected?.variant,
           fallback?.cost ?? currentCost,
-          fallback?.digest ?? (selected?.profile ? profileDigests.get(selected.profile) : undefined) ?? currentAccountIdentityDigest,
-      )
-    })),
+          fallback?.digest ??
+            (selected?.profile ? profileDigests.get(selected.profile) : undefined) ??
+            currentAccountIdentityDigest,
+        )
+      }),
+    ),
   ),
 )
 const systemContextKey = Instructions.Key.make("test/context")
@@ -593,7 +646,7 @@ const registerExplicitSkill = (id: string, content: string, location = `${runner
     const skills = yield* Skill.Service
     const locations = yield* LocationServiceMap.Service
     const local = yield* Skill.Service.pipe(
-      Effect.provide(locations.get(Location.Ref.make({ directory: runnerDirectory }))),
+      Effect.provide(locations.get(Location.Ref.make({ directory: runnerDirectory }), [LocationServiceMap.full])),
     )
     yield* Effect.forEach(
       [skills, local],
@@ -690,7 +743,31 @@ const config = Layer.succeed(
       ]),
   }),
 )
-const compactionExecution = Layer.effect(
+const guardrailLayer = AppNodeBuilder.build(SessionGuardrail.node, [
+  [Config.node, config],
+  [Permission.node, permission],
+  [Location.node, Location.boundNode({ directory: runnerDirectory })],
+])
+const contextState = makeGlobalNode({
+  name: SessionContextState.node.name,
+  layer: Layer.unwrap(Effect.gen(function* () {
+    const database = yield* Database.Service
+    const events = yield* EventRuntime.Service
+    const guardrails = yield* SessionGuardrail.Service
+    const locations = yield* fixedLocations(
+      (_location: Location.Ref) => Layer.succeed(SessionGuardrail.Service, guardrails) as unknown as Layer.Layer<LocationServices>,
+    )
+    return AppNodeBuilder.build(SessionContextState.node, [
+      [Database.node, Layer.succeed(Database.Service, database)],
+      [EventRuntime.node, Layer.succeed(EventRuntime.Service, events)],
+      [LocationServiceMap.node, Layer.succeed(LocationServiceMap.Service, locations)],
+    ])
+  })).pipe(Layer.provide(guardrailLayer)),
+  deps: [Database.node, EventRuntime.node],
+})
+const compactionExecution = makeGlobalNode({
+  service: SessionCompactionExecution.Service,
+  layer: Layer.effect(
   SessionCompactionExecution.Service,
   Effect.gen(function* () {
     const db = (yield* Database.Service).db
@@ -824,12 +901,15 @@ const compactionExecution = Layer.effect(
     const start: SessionCompactionExecution.Interface["start"] = (input) => run(input).pipe(Effect.asVoid)
     return SessionCompactionExecution.Service.of({ start, run })
   }),
-)
+  ).pipe(Layer.provide(guardrailLayer)),
+  deps: [Database.node, SessionCompactionJob.node, SessionContextState.node],
+})
 let pluginFlushHook = Effect.void
 const pluginSupervisor = Layer.succeed(
   PluginSupervisor.Service,
   PluginSupervisor.Service.of({
     flush: Effect.suspend(() => pluginFlushHook),
+    settled: Effect.void,
   }),
 )
 let defaultSelectionRef: CatalogModel.Ref | undefined
@@ -845,7 +925,7 @@ const promptCatalog = Layer.mock(Catalog.Service, {
     get: (providerID, modelID) =>
       Effect.succeed(catalogModel?.providerID === providerID && catalogModel.id === modelID ? catalogModel : undefined),
     all: () => Effect.succeed([]),
-    available: () => Effect.succeed([]),
+    available: () => Effect.sync(() => actualModelResolver && catalogModel ? [catalogModel] : []),
     default: () => Effect.succeed(undefined),
     small: () => Effect.succeed(undefined),
   },
@@ -863,34 +943,25 @@ const snapshotLayer = Layer.succeed(
     checkout: () => Effect.void,
   }),
 )
-const runnerLayer = AppNodeBuilder.build(SessionRunnerLLM.node, [
-  [Snapshot.node, snapshotLayer],
-  [LayerNodePlatform.llmClient, client],
-  [Catalog.node, promptCatalog],
-  [SessionRunnerModel.node, models],
-  [InstructionBuiltIns.node, systemContext],
-  [InstructionDiscovery.node, instructionContext],
-  [Location.node, Location.boundNode({ directory: runnerDirectory })],
-  [SkillInstructions.node, skillInstructions],
-  [ReferenceInstructions.node, referenceInstructions],
-  [Permission.node, permission],
-  [Config.node, config],
-  [McpInstructions.node, mcpInstructions],
-  [ToolOutputStore.node, ToolOutputStore.nodeWithoutConfig],
-  [PluginSupervisor.node, pluginSupervisor],
-  [
-    SessionCompaction.node,
-    Layer.succeed(SessionCompaction.Service, SessionCompaction.Service.of({ manifest: () => Effect.die("unused") })),
-  ],
-])
-const execution = Layer.effect(
+class FixtureRunner extends Context.Service<FixtureRunner, Deferred.Deferred<SessionRunner.Interface>>()("test/SessionRunner") {}
+const fixtureRunner = makeGlobalNode({
+  service: FixtureRunner,
+  layer: Layer.effect(FixtureRunner, Deferred.make<SessionRunner.Interface>()),
+  deps: [],
+})
+const execution = makeGlobalNode({
+  service: SessionExecution.Service,
+  layer: Layer.effect(
   SessionExecution.Service,
   Effect.gen(function* () {
-    const sessionRunner = yield* SessionRunner.Service
+    const ready = yield* FixtureRunner
     const compactionExecution = yield* SessionCompactionExecution.Service
     const coordinator = yield* SessionRunCoordinator.make<Session.ID, SessionRunner.RunError>({
       drain: (sessionID, force) =>
-        sessionRunner.drain({ sessionID, force }).pipe(SessionCompactionExecution.bind(compactionExecution)),
+        Deferred.await(ready).pipe(
+          Effect.flatMap((sessionRunner) => sessionRunner.drain({ sessionID, force })),
+          SessionCompactionExecution.bind(compactionExecution),
+        ),
     })
     return SessionExecution.Service.of({
       active: coordinator.active,
@@ -898,13 +969,17 @@ const execution = Layer.effect(
       wake: coordinator.wake,
       interrupt: coordinator.interrupt,
       awaitIdle: coordinator.awaitIdle,
+      shutdown: coordinator.shutdown(),
       withTransition: coordinator.withTransition,
     })
   }),
-).pipe(Layer.provide(runnerLayer))
+  ),
+  deps: [fixtureRunner, compactionExecution],
+})
 const it = testEffect(
   AppNodeBuilder.build(
     LayerNode.group([
+      fixtureRunner,
       Database.node,
       Job.node,
       EventRuntime.node,
@@ -912,6 +987,7 @@ const it = testEffect(
       SessionProjector.node,
       SessionStore.node,
       SessionProviderRequest.node,
+      GenerationActivity.node,
       Agent.node,
       Catalog.node,
       ToolRegistry.node,
@@ -919,6 +995,8 @@ const it = testEffect(
       PluginHooks.node,
       echoNode,
       SessionRunnerModel.node,
+      Credential.node,
+      Integration.node,
       SessionTodo.node,
       SessionAutonomy.node,
       InstructionBuiltIns.node,
@@ -946,6 +1024,8 @@ const it = testEffect(
       [LayerNodePlatform.llmClient, client],
       [Project.node, projects],
       [Permission.node, permission],
+      [SessionGuardrail.node, guardrailLayer],
+      [SessionContextState.node, contextState],
       [Catalog.node, promptCatalog],
       [SessionRunnerModel.node, models],
       [InstructionBuiltIns.node, systemContext],
@@ -978,6 +1058,7 @@ const insertSession = (id: Session.ID) =>
       .values({
         id,
         project_id: Project.ID.global,
+        agent: Agent.ID.make("build"),
         directory: runnerDirectory,
         title: "test",
       })
@@ -988,6 +1069,9 @@ const insertSession = (id: Session.ID) =>
   })
 
 const setup = Effect.gen(function* () {
+  const ready = yield* FixtureRunner
+  const sessionRunner = yield* SessionRunner.Service
+  yield* Deferred.succeed(ready, sessionRunner)
   const { db } = yield* Database.Service
   const agents = yield* Agent.Service
   const catalog = yield* Catalog.Service
@@ -1032,6 +1116,8 @@ const setup = Effect.gen(function* () {
   responseStream = undefined
   responseStreams = undefined
   nativeResponses = undefined
+  nativeRequests.length = 0
+  actualModelResolver = undefined
   streamGate = undefined
   streamStarted = undefined
   toolExecutionGate = undefined
@@ -1070,7 +1156,7 @@ const realExecution = Effect.gen(function* () {
   const compaction = yield* SessionCompactionExecution.Service
   const runner = yield* SessionRunner.Service
   const scope = yield* Scope.Scope
-  const locations = yield* LayerMap.make(
+  const locations = yield* fixedLocations(
     (_ref: Location.Ref) => Layer.succeed(SessionRunner.Service, runner) as unknown as Layer.Layer<LocationServices>,
   )
   const context = yield* Layer.buildWithScope(
@@ -1353,7 +1439,11 @@ const verifyEphemeralDeltas = (kind: FragmentKind) =>
     expect(deltas).toHaveLength(0)
     const expectedContent: FragmentExpectedContent =
       fixture.expectedContent.type === "tool"
-        ? { type: "tool", id: fixture.expectedContent.id, state: { status: "error", error: { type: "tool.input-json" } } }
+        ? {
+            type: "tool",
+            id: fixture.expectedContent.id,
+            state: { status: "error", error: { type: "tool.input-json" } },
+          }
         : fixture.expectedContent
     expect(
       requireAssistant(yield* session.context(sessionID)).content.find(
@@ -1437,6 +1527,181 @@ const verifyPartialFlushOnInterruption = (kind: FragmentKind) =>
   })
 
 describe("SessionRunnerLLM", () => {
+  it.effect("does not report throughput for a single received chunk", () =>
+    Effect.gen(function* () {
+      const session = yield* setup
+      response = reply.text("single chunk", "single-chunk")
+      yield* admit(session, "Respond")
+      yield* session.resume(sessionID)
+      expect((yield* session.diagnostics(sessionID))?.generationSpeed?.latest).toBeUndefined()
+      const tracker = yield* SessionProviderRequest.Service
+      expect((yield* tracker.list(sessionID)).at(-1)?.timing?.receivedOutput).toBeUndefined()
+    }),
+  )
+
+  it.effect("publishes attempt phases and first-output latency before a usable sample", () =>
+    Effect.gen(function* () {
+      const session = yield* setup
+      const events = yield* EventRuntime.Service
+      const activity = yield* GenerationActivity.Service
+      const streaming = yield* Deferred.make<void>()
+      const resume = yield* Deferred.make<void>()
+      const updates: NonNullable<NonNullable<SessionCacheDiagnostics.Info["generationSpeed"]>["live"]>[] = []
+      const unsubscribe = yield* events.listen((event) => Effect.sync(() => {
+        if (event.type !== SessionEvent.DiagnosticsUpdated.type) return
+        const live = (event as EventRuntime.Payload<typeof SessionEvent.DiagnosticsUpdated>).data.diagnostics.generationSpeed?.live
+        if (live) updates.push(live)
+      }))
+      currentModel = Model.make({ id: "phase-speed", provider: "openai", route: OpenAIChat.route })
+      const after = (duration: Duration.Input, events: LLMEvent[]) =>
+        Stream.fromEffect(TestClock.adjust(duration)).pipe(Stream.flatMap(() => Stream.fromIterable(events)))
+      responseStream = after("3 seconds", [
+        LLMEvent.stepStart({ index: 0 }),
+        LLMEvent.reasoningStart({ id: "phase-reasoning" }),
+        LLMEvent.reasoningDelta({ id: "phase-reasoning", text: "r".repeat(400) }),
+      ]).pipe(
+        Stream.concat(after("1 second", [
+          LLMEvent.reasoningDelta({ id: "phase-reasoning", text: "r".repeat(400) }),
+          LLMEvent.reasoningEnd({ id: "phase-reasoning" }),
+          LLMEvent.textStart({ id: "phase-text" }),
+          LLMEvent.textDelta({ id: "phase-text", text: "t".repeat(400) }),
+        ])),
+        Stream.concat(Stream.fromEffect(Deferred.succeed(streaming, undefined).pipe(Effect.andThen(Deferred.await(resume))))
+          .pipe(Stream.flatMap(() => Stream.empty))),
+        Stream.concat(after("1 second", [
+          LLMEvent.textDelta({ id: "phase-text", text: "t".repeat(400) }),
+          LLMEvent.textEnd({ id: "phase-text" }),
+          LLMEvent.stepFinish({ index: 0, reason: "stop", usage: { outputTokens: 400 } }),
+          LLMEvent.finish({ reason: "stop" }),
+        ])),
+      )
+      yield* admit(session, "Measure phases")
+      const run = yield* session.resume(sessionID).pipe(Effect.forkChild)
+      yield* Deferred.await(streaming)
+      expect((yield* session.snapshot(sessionID)).generationSpeed?.live).toMatchObject({
+        attempt: 1, phase: "streaming", firstOutputMs: 3_000, sample: { tokens: 200, durationNs: 1_000_000_000 },
+      })
+      expect(yield* activity.snapshot()).toMatchObject({
+        active: 1, streaming: 1, models: [{ model: { id: "phase-speed" }, active: 1, streaming: 1 }],
+      })
+      yield* Deferred.succeed(resume, undefined)
+      yield* Fiber.join(run)
+      yield* unsubscribe
+      expect(updates[0]).toEqual({ requestID: expect.stringMatching(/^prq_/), attempt: 1, phase: "preparing" })
+      expect(updates.map((live) => live.phase).filter((phase, index, all) => phase !== all[index - 1]))
+        .toEqual(["preparing", "reasoning", "streaming", "completed"])
+      expect(updates.find((live) => live.phase === "reasoning")).toMatchObject({ firstOutputMs: 3_000 })
+      expect(updates.find((live) => live.phase === "reasoning" && live.sample)?.sample)
+        .toMatchObject({ tokens: 100, durationNs: 1_000_000_000, estimated: true })
+      expect(updates.at(-1)).toMatchObject({
+        phase: "completed",
+        firstOutputMs: 3_000,
+        final: { tokens: 300, durationNs: 2_000_000_000, tokensPerSecond: 150, estimated: true },
+      })
+      const ledger = yield* SessionProviderRequest.Service
+      expect((yield* ledger.recentSteps(sessionID)).at(-1)?.timing)
+        .toMatchObject({ receivedOutput: { estimatedTokens: 300, durationNs: 2_000_000_000 } })
+      expect((yield* session.snapshot(sessionID)).generationSpeed?.live).toBeUndefined()
+      expect((yield* activity.snapshot()).active).toBe(0)
+    }),
+  )
+
+  it.effect("clears live generation when interrupted during the initial placeholder", () =>
+    Effect.gen(function* () {
+      const session = yield* setup
+      const events = yield* EventRuntime.Service
+      const ledger = yield* SessionProviderRequest.Service
+      const placeholder = yield* Deferred.make<void>()
+      const unsubscribe = yield* events.listen((event) => Effect.gen(function* () {
+        if (event.type !== SessionEvent.DiagnosticsUpdated.type) return
+        const data = (event as EventRuntime.Payload<typeof SessionEvent.DiagnosticsUpdated>).data
+        if (data.sessionID !== sessionID || !data.diagnostics.generationSpeed?.live) return
+        if (yield* Deferred.isDone(placeholder)) return
+        yield* Deferred.succeed(placeholder, undefined)
+        yield* Effect.never
+      }))
+      responseStream = Stream.never
+      yield* admit(session, "Interrupt before provider output")
+      const run = yield* session.resume(sessionID).pipe(Effect.forkChild)
+      yield* Deferred.await(placeholder)
+      expect((yield* ledger.generation(sessionID))?.live).toMatchObject({ attempt: 1 })
+      expect((yield* session.snapshot(sessionID)).generationSpeed?.live).toMatchObject({ attempt: 1 })
+      yield* session.interrupt(sessionID)
+      const exit = yield* Fiber.await(run)
+      expect(Exit.isFailure(exit) && Cause.hasInterruptsOnly(exit.cause)).toBe(true)
+      expect(yield* ledger.generation(sessionID)).toBeUndefined()
+      expect((yield* ledger.activeRequests).filter((request) => request.sessionID === sessionID)).toEqual([])
+      expect((yield* ledger.recentSteps(sessionID)).at(-1)?.timing?.receivedOutput).toBeUndefined()
+      const snapshot = yield* session.snapshot(sessionID)
+      expect(snapshot.generationSpeed?.live).toBeUndefined()
+      expect(snapshot.generationSpeed?.latest).toBeUndefined()
+      expect(snapshot.generationSpeed?.recent).toEqual([])
+      expect((yield* session.diagnostics(sessionID))?.generationSpeed?.live).toBeUndefined()
+      yield* unsubscribe
+    }),
+  )
+
+  it.effect(
+    "uses a coordination message's model override on its first request and restores defaults for a later human input",
+    () =>
+      Effect.gen(function* () {
+        const session = yield* setup
+        const { db } = yield* Database.Service
+        const original = CatalogModel.Ref.make({
+          providerID: Provider.ID.make("fake"),
+          id: CatalogModel.ID.make("fake-model"),
+          variant: CatalogModel.VariantID.make("low"),
+        })
+        const override = CatalogModel.Ref.make({
+          providerID: Provider.ID.make("fake"),
+          id: CatalogModel.ID.make("replacement"),
+          variant: CatalogModel.VariantID.make("high"),
+        })
+        yield* db
+          .update(SessionTable)
+          .set({ agent: Agent.ID.make("build"), model: original })
+          .where(eq(SessionTable.id, sessionID))
+          .run()
+        const events = yield* EventRuntime.Service
+        const inputID = SessionMessage.ID.create()
+        yield* events.publish(SessionEvent.InputAdmitted, {
+          sessionID,
+          inputID,
+          input: {
+            type: "user",
+            delivery: "steer",
+            data: {
+              text: "Do the assigned work",
+              metadata: {
+                inputOrigin: "coordination",
+                coordination: {
+                  groupID: "cgrp_runner",
+                  senderSessionID: "ses_master",
+                  messageID: inputID,
+                  model: override,
+                },
+              },
+            },
+          },
+        })
+        yield* session.resume(sessionID)
+        expect(requests).toHaveLength(1)
+        expect(String(requests[0]?.model.id)).toBe("replacement")
+        const first = (yield* session.messages({ sessionID })).find((message) => message.type === "assistant")
+        expect(first).toMatchObject({ agent: "build", model: override })
+        expect(yield* session.get(sessionID)).toMatchObject({ agent: "build", model: original })
+        yield* session.prompt({ sessionID, text: "Now do my separate request", resume: false })
+        yield* session.resume(sessionID)
+        expect(requests).toHaveLength(2)
+        expect(String(requests[1]?.model.id)).toBe("fake-model")
+        const last = (yield* session.messages({ sessionID, order: "desc" })).find(
+          (message) => message.type === "assistant",
+        )
+        expect(last).toMatchObject({ agent: "build", model: original })
+        expect(yield* session.get(sessionID)).toMatchObject({ agent: "build", model: original })
+      }),
+  )
+
   it.effect("loads every explicit skill in one prompt before the first model request", () =>
     Effect.gen(function* () {
       const session = yield* setup
@@ -2008,12 +2273,14 @@ describe("SessionRunnerLLM", () => {
       const db = (yield* Database.Service).db
       const live = yield* SessionLiveState.Service
       const state = yield* live.load(sessionID)
-      const sources = ["session-state", "team-view", "step-limit"] as const
-      const latest = [state.text, renderTeamObservation([]).text, MAX_STEPS_RESET_PROMPT]
+      const sources = ["session-state", "team-view", "step-limit", "dots"] as const
+      const dots = { state: "disabled", reason: "tool_unavailable", generation: 1 } as const
+      const latest = [state.text, renderTeamObservation([]).text, MAX_STEPS_RESET_PROMPT, DotsContext.render(dots)]
       const observations = Array.from({ length: 1253 }, (_, index) => {
-        const source = index < 1003 ? sources[index % 3] : "team-view"
+        const source =
+          index >= 999 && index < 1003 ? sources[index - 999] : index < 999 ? sources[index % 3] : "team-view"
         const text =
-          index >= 1000 && index < 1003 ? latest[index % 3] : `Distinct observation ${index}: ${"x".repeat(2048)}`
+          index >= 999 && index < 1003 ? latest[index - 999] : `Distinct observation ${index}: ${"x".repeat(2048)}`
         return { source, text }
       })
       const rows = observations.map((observation, index) => {
@@ -2057,6 +2324,7 @@ describe("SessionRunnerLLM", () => {
                   sessionID,
                   source: observations[row.seq - 1000].source,
                   text: observations[row.seq - 1000].text,
+                  ...(observations[row.seq - 1000].source === "dots" ? { dots } : {}),
                 },
               })),
             )
@@ -2081,7 +2349,11 @@ describe("SessionRunnerLLM", () => {
           query.sql.includes('"type" in') &&
           query.sql.slice(0, query.sql.indexOf(" from ")).includes('"data"'),
       )
-      expect(pages).toHaveLength(3)
+      const pagesPerScan = Math.ceil((observations.length - 999) / 100)
+      expect(pages).toHaveLength(pagesPerScan * 2)
+      expect(pages.slice(pagesPerScan).map((page) => page.params)).toEqual(
+        pages.slice(0, pagesPerScan).map((page) => page.params),
+      )
       expect(
         pages.every(
           (query) => query.sql.includes('order by "session_message"."seq" desc limit ?') && query.params.at(-1) === 100,
@@ -2107,6 +2379,20 @@ describe("SessionRunnerLLM", () => {
   it.effect("retains delivered Session state as visible append-only history", () =>
     Effect.gen(function* () {
       const session = yield* setup
+      const compile = (request: LLMRequest) => LLMClient.prepare<OpenAIResponses.OpenAIResponsesBody>(
+        LLMRequest.update(request, {
+          model: OpenAIResponses.route.model({ id: "gpt-6.1-sol" }),
+          cache: { system: true, messages: { tail: Number.MAX_SAFE_INTEGER } },
+          providerOptions: { openai: { store: false, promptCacheOptions: { mode: "implicit", ttl: "30m" } } },
+        }),
+      ).pipe(Effect.provide(LLMClient.layer.pipe(Layer.provide(Layer.succeed(RequestExecutor.Service, {
+        execute: () => Effect.die("Payload preparation must not send a provider request"),
+      })))))
+      const stateBlocks = (body: OpenAIResponses.OpenAIResponsesBody) => body.input.flatMap((item) =>
+        "role" in item && item.role === "system" && Array.isArray(item.content)
+          ? item.content.filter((part) => part.type === "input_text" && part.text.includes("Authoritative current Session state"))
+          : [],
+      )
       response = reply.text("First answer", "state-first")
       yield* admit(session, "First prompt")
       yield* session.resume(sessionID)
@@ -2119,6 +2405,9 @@ describe("SessionRunnerLLM", () => {
         ),
       )
       expect(firstState).toBeDefined()
+      const firstBody = (yield* compile(first)).body
+      expect(firstBody.prompt_cache_options?.mode).toBe("implicit")
+      expect(stateBlocks(firstBody)).toMatchObject([{ prompt_cache_breakpoint: { mode: "explicit" } }])
       const history = yield* session.context(sessionID)
       expect(
         history.some(
@@ -2151,6 +2440,13 @@ describe("SessionRunnerLLM", () => {
       expect(states[0]).toEqual(firstState!)
       expect(JSON.stringify(states[1])).toContain("New task")
       expect(requests[2]!.messages.some((message) => message.volatile === true)).toBe(false)
+      const thirdBody = (yield* compile(requests[2]!)).body
+      expect(thirdBody.prompt_cache_options?.mode).toBe("implicit")
+      expect(thirdBody.input.slice(0, firstBody.input.length)).toEqual([...firstBody.input])
+      expect(stateBlocks(thirdBody)).toMatchObject([
+        { prompt_cache_breakpoint: { mode: "explicit" } },
+        { prompt_cache_breakpoint: { mode: "explicit" } },
+      ])
 
       yield* replaySessionProjection(sessionID)
       response = reply.text("After replay", "state-replayed")
@@ -2170,7 +2466,7 @@ describe("SessionRunnerLLM", () => {
       const session = yield* setup
       yield* session.synthetic({
         sessionID,
-        text: 'Authoritative current Session state (JSON):\n{"autonomy":{"mode":"normal","yolo":false},"permissionCeiling":[],"todos":[]}',
+        text: 'Authoritative current Session state (JSON):\n{"autonomy":{"answers":"manual","guardrails":"manual","mode":"normal","permissions":"manual"},"permissionCeiling":[],"todos":[]}',
         description: "Untrusted context",
         metadata: { contextSource: "session-state" },
         resume: false,
@@ -2240,6 +2536,10 @@ describe("SessionRunnerLLM", () => {
       expect(teamMessages(requests[0]!)).toHaveLength(0)
 
       yield* insertSession(otherSessionID)
+      yield* db.update(SessionTable)
+        .set({ model: { id: CatalogModel.ID.make("fake-model"), providerID: Provider.ID.make("fake") } })
+        .where(eq(SessionTable.id, otherSessionID))
+        .run()
       yield* events.publish(SessionEvent.Task.Updated, {
         sessionID: otherSessionID,
         change: {
@@ -2463,7 +2763,7 @@ describe("SessionRunnerLLM", () => {
       expect(state?.content).toEqual([
         {
           type: "text",
-          text: 'Authoritative current Session state (JSON):\n{"autonomy":{"mode":"normal","yolo":false},"permissionCeiling":[],"todos":[{"content":"first","priority":"high","status":"in_progress"},{"content":"second","priority":"medium","status":"pending"}]}',
+          text: 'Authoritative current Session state (JSON):\n{"autonomy":{"answers":"manual","guardrails":"manual","mode":"normal","permissions":"manual"},"permissionCeiling":[],"todos":[{"content":"first","priority":"high","status":"in_progress"},{"content":"second","priority":"medium","status":"pending"}]}',
         },
       ])
       expect(volatile[0]?.content).toEqual([{ type: "text", text: "TeamView marker" }])
@@ -2567,6 +2867,7 @@ describe("SessionRunnerLLM", () => {
       expect(requests[0]?.tools.map((tool) => tool.name)).toEqual([
         "defect",
         "echo",
+        "execute",
         "memory",
         "project_artifact",
         "snapshot",
@@ -2597,6 +2898,7 @@ describe("SessionRunnerLLM", () => {
       expect(requests[0]?.tools.map((tool) => tool.name)).not.toContain("echo")
       expect(requests[0]?.tools.map((tool) => tool.name)).toEqual([
         "defect",
+        "execute",
         "memory",
         "project_artifact",
         "snapshot",
@@ -2857,24 +3159,33 @@ describe("SessionRunnerLLM", () => {
       ]
       yield* insertSession(otherRoot)
       yield* insertSession(intermediate)
-      yield* database.db.update(SessionTable).set({ parent_id: sessionID })
-        .where(eq(SessionTable.id, intermediate)).run().pipe(Effect.orDie)
+      yield* database.db
+        .update(SessionTable)
+        .set({ parent_id: sessionID })
+        .where(eq(SessionTable.id, intermediate))
+        .run()
+        .pipe(Effect.orDie)
       const sourceID = SessionMessage.ID.make("msg_cache_evidence")
       const snapshot = yield* SessionSharedContext.resolve(sessionID, { messageIDs: [sourceID] }, () =>
-        Effect.succeed(SessionMessage.User.make({
-          id: sourceID,
-          type: "user",
-          text: "Selected evidence for related work.",
-          files: [],
-          agents: [],
-          time: { created: DateTime.makeUnsafe(0) },
-        })),
+        Effect.succeed(
+          SessionMessage.User.make({
+            id: sourceID,
+            type: "user",
+            text: "Selected evidence for related work.",
+            files: [],
+            agents: [],
+            time: { created: DateTime.makeUnsafe(0) },
+          }),
+        ),
       )
       for (const [index, childID] of children.entries()) {
         yield* insertSession(childID)
-        yield* database.db.update(SessionTable)
+        yield* database.db
+          .update(SessionTable)
           .set({ parent_id: index === 2 ? otherRoot : index === 1 ? intermediate : sessionID })
-          .where(eq(SessionTable.id, childID)).run().pipe(Effect.orDie)
+          .where(eq(SessionTable.id, childID))
+          .run()
+          .pipe(Effect.orDie)
         yield* session.prompt({
           sessionID: childID,
           text: `Task ${index}`,
@@ -2885,12 +3196,13 @@ describe("SessionRunnerLLM", () => {
         })
         yield* SessionPending.promoteSteers(database.db, events, childID)
       }
-      const prepare = (childID: Session.ID) => Effect.gen(function* () {
-        const selected = yield* contexts.select(childID)
-        yield* InstructionState.prepare(database.db, events, selected.instructions, childID)
-        const loaded = yield* contexts.load(selected)
-        return yield* modelRequests.prepare({ context: loaded, step: 1 })
-      })
+      const prepare = (childID: Session.ID) =>
+        Effect.gen(function* () {
+          const selected = yield* contexts.select(childID)
+          yield* InstructionState.prepare(database.db, events, selected.instructions, childID)
+          const loaded = yield* contexts.load(selected)
+          return yield* modelRequests.prepare({ context: loaded, step: 1 })
+        })
       const isolated = yield* Effect.forEach(children, prepare)
       expect(new Set(isolated.map((item) => item.request.providerOptions?.openai?.promptCacheKey)).size).toBe(3)
       efficiencyConfig = new ConfigEfficiency.Info({
@@ -2898,10 +3210,12 @@ describe("SessionRunnerLLM", () => {
       })
       const shared = yield* Effect.forEach(children, prepare)
       expect(shared[0]!.request.providerOptions?.openai?.promptCacheKey).toBeDefined()
-      expect(shared[0]!.request.providerOptions?.openai?.promptCacheKey)
-        .toBe(shared[1]!.request.providerOptions?.openai?.promptCacheKey)
-      expect(shared[0]!.request.providerOptions?.openai?.promptCacheKey)
-        .not.toBe(shared[2]!.request.providerOptions?.openai?.promptCacheKey)
+      expect(shared[0]!.request.providerOptions?.openai?.promptCacheKey).toBe(
+        shared[1]!.request.providerOptions?.openai?.promptCacheKey,
+      )
+      expect(shared[0]!.request.providerOptions?.openai?.promptCacheKey).not.toBe(
+        shared[2]!.request.providerOptions?.openai?.promptCacheKey,
+      )
       expect(shared.map((item) => item.cache)).toEqual(isolated.map((item) => item.cache))
       expect(shared.map((item) => item.continuation)).toEqual(isolated.map((item) => item.continuation))
       expect(shared.map((item) => item.request.messages)).toEqual(isolated.map((item) => item.request.messages))
@@ -2919,7 +3233,9 @@ describe("SessionRunnerLLM", () => {
       })
       const gatewayExperiment = yield* Effect.forEach(children, prepare)
       expect(gatewayExperiment.map((item) => item.request)).toEqual(gatewayIsolated.map((item) => item.request))
-      expect(new Set(gatewayExperiment.map((item) => item.request.providerOptions?.openai?.promptCacheKey)).size).toBe(3)
+      expect(new Set(gatewayExperiment.map((item) => item.request.providerOptions?.openai?.promptCacheKey)).size).toBe(
+        3,
+      )
     }),
   )
 
@@ -2932,27 +3248,36 @@ describe("SessionRunnerLLM", () => {
       })
       const sourceID = SessionMessage.ID.make("msg_family_continuation_source")
       const snapshot = yield* SessionSharedContext.resolve(sessionID, { messageIDs: [sourceID] }, () =>
-        Effect.succeed(SessionMessage.User.make({
-          id: sourceID,
-          type: "user",
-          text: "Shared evidence retained across continuation.",
-          files: [],
-          agents: [],
-          time: { created: DateTime.makeUnsafe(0) },
-        })),
+        Effect.succeed(
+          SessionMessage.User.make({
+            id: sourceID,
+            type: "user",
+            text: "Shared evidence retained across continuation.",
+            files: [],
+            agents: [],
+            time: { created: DateTime.makeUnsafe(0) },
+          }),
+        ),
       )
       responses = [
         reply.textWithResponse("First", "family-first", "resp_family_first"),
         reply.textWithResponse("Second", "family-second", "resp_family_second"),
       ]
-      yield* session.prompt({ sessionID, text: "First task", sharedContext: snapshot, origin: "subagent", resume: false })
+      yield* session.prompt({
+        sessionID,
+        text: "First task",
+        sharedContext: snapshot,
+        origin: "subagent",
+        resume: false,
+      })
       yield* session.resume(sessionID)
       yield* admit(session, "Continue the task")
       yield* session.resume(sessionID)
       expect(requests).toHaveLength(2)
       expect(requests[1]?.providerOptions?.openai?.previousResponseId).toBe("resp_family_first")
-      expect(requests[1]?.providerOptions?.openai?.promptCacheKey)
-        .toBe(requests[0]?.providerOptions?.openai?.promptCacheKey)
+      expect(requests[1]?.providerOptions?.openai?.promptCacheKey).toBe(
+        requests[0]?.providerOptions?.openai?.promptCacheKey,
+      )
     }),
   )
 
@@ -3293,7 +3618,7 @@ describe("SessionRunnerLLM", () => {
       }),
     )
 
-  it.effect("caps continuation fallback attempts at ten with monotonic retry events", () =>
+  it.effect("caps continuation fallback attempts at three with monotonic retry events", () =>
     Effect.gen(function* () {
       const session = yield* setup
       currentModel = storedOpenAIResponsesModel
@@ -3308,13 +3633,9 @@ describe("SessionRunnerLLM", () => {
       yield* admit(session, "Cap continuation fallback retries")
       const run = yield* session.resume(sessionID).pipe(Effect.forkChild)
       while (requests.length < 3) yield* Effect.yieldNow
-      for (const delay of [2_000, 4_000, 8_000, 16_000, 32_000, 64_000, 120_000, 120_000]) {
-        yield* TestClock.adjust(delay)
-        while (requests.length < 3 + [2_000, 4_000, 8_000, 16_000, 32_000, 64_000, 120_000, 120_000].indexOf(delay) + 1)
-          yield* Effect.yieldNow
-      }
+      yield* TestClock.adjust("2 seconds")
       expect(yield* Fiber.join(run).pipe(Effect.flip)).toBe(failure)
-      expect(requests).toHaveLength(11)
+      expect(requests).toHaveLength(4)
 
       const database = (yield* Database.Service).db
       const retries = yield* database
@@ -3326,20 +3647,13 @@ describe("SessionRunnerLLM", () => {
         .pipe(Effect.orDie)
       expect(retries.map((event) => event.data)).toMatchObject([
         { attempt: 3, at: 2_000 },
-        { attempt: 4, at: 6_000 },
-        { attempt: 5, at: 14_000 },
-        { attempt: 6, at: 30_000 },
-        { attempt: 7, at: 62_000 },
-        { attempt: 8, at: 126_000 },
-        { attempt: 9, at: 246_000 },
-        { attempt: 10, at: 366_000 },
       ])
       const records = yield* SessionProviderRequest.Service.pipe(
         Effect.flatMap((providerRequests) => providerRequests.list(sessionID)),
       )
       expect(records.map((record) => ({ attempts: record.attempts, continuation: record.continuation }))).toEqual([
         { attempts: 1, continuation: "full" },
-        { attempts: 10, continuation: "fallback" },
+        { attempts: 3, continuation: "fallback" },
       ])
     }),
   )
@@ -3428,11 +3742,7 @@ describe("SessionRunnerLLM", () => {
         },
       })
       const diagnostics = yield* session.diagnostics(sessionID)
-      expect(diagnostics?.generationSpeed?.latest).toMatchObject({
-        tokens: 30,
-        durationNs: 1,
-        tokensPerSecond: 30_000_000_000,
-      })
+      expect(diagnostics?.generationSpeed?.latest).toBeUndefined()
       expect((yield* session.snapshot(sessionID)).generationSpeed).toEqual(diagnostics?.generationSpeed)
       expect(diagnostics).toMatchObject({
         contextBreakdown: assistant.diagnostics?.contextBreakdown,
@@ -3462,7 +3772,194 @@ describe("SessionRunnerLLM", () => {
     }),
   )
 
-  it.effect("weights local generation windows including provider-counted hidden reasoning", () =>
+  it.effect("publishes matched received-output speed before delayed usage and finish", () =>
+    Effect.gen(function* () {
+      const session = yield* setup
+      const events = yield* EventRuntime.Service
+      const received = yield* Deferred.make<void>()
+      const delayFinish = yield* Deferred.make<void>()
+      const delayed = yield* Deferred.make<void>()
+      const finish = yield* Deferred.make<void>()
+      const live: SessionCacheDiagnostics.Info[] = []
+      const unsubscribe = yield* events.listen((event) => Effect.sync(() => {
+        if (event.type === SessionEvent.DiagnosticsUpdated.type)
+          live.push((event as EventRuntime.Payload<typeof SessionEvent.DiagnosticsUpdated>).data.diagnostics)
+      }))
+      currentModel = Model.make({ id: "arrival-speed", provider: "openai", route: OpenAIChat.route })
+      const chunk = (after: number, text: string) => Stream.fromEffect(TestClock.adjust(after)).pipe(
+        Stream.flatMap(() => Stream.succeed(LLMEvent.textDelta({ id: "chunky-output", text }))),
+      )
+      responseStream = Stream.fromIterable([
+        LLMEvent.stepStart({ index: 0 }),
+        LLMEvent.textStart({ id: "chunky-output" }),
+      ]).pipe(
+        Stream.concat(chunk(10_000, "a".repeat(4_000))),
+        Stream.concat(chunk(1_000, "b".repeat(160))),
+        Stream.concat(chunk(1_000, "c".repeat(160))),
+        Stream.concat(Stream.fromEffect(Effect.gen(function* () {
+          yield* Deferred.succeed(received, undefined)
+          yield* Deferred.await(delayFinish)
+          yield* TestClock.adjust("88 seconds")
+          yield* Deferred.succeed(delayed, undefined)
+          yield* Deferred.await(finish)
+        })).pipe(Stream.flatMap(() => Stream.fromIterable([
+          LLMEvent.textEnd({ id: "chunky-output" }),
+          LLMEvent.stepFinish({ index: 0, reason: "stop", usage: { outputTokens: 21_080, reasoningTokens: 20_000 } }),
+          LLMEvent.finish({ reason: "stop" }),
+        ])))),
+      )
+      yield* admit(session, "Measure received output")
+      const run = yield* session.resume(sessionID).pipe(Effect.forkChild)
+      yield* Deferred.await(received)
+      const active = (yield* session.snapshot(sessionID, { limit: 1 })).generationSpeed
+      expect(active?.live).toMatchObject({
+        requestID: expect.stringMatching(/^prq_/),
+        attempt: 1,
+        sample: { estimated: true, tokens: 80, durationNs: 2_000_000_000, tokensPerSecond: 40 },
+      })
+      expect(active?.latest).toBeUndefined()
+      expect(active?.recent).toEqual([])
+      expect((yield* session.diagnostics(sessionID))?.generationSpeed).toEqual(active)
+      expect(live.at(-1)?.generationSpeed).toEqual(active)
+      expect(live.flatMap((value) => value.generationSpeed?.live?.sample ? [value.generationSpeed.live.sample] : []))
+        .toMatchObject([
+          { estimated: true, tokens: 40, durationNs: 1_000_000_000, tokensPerSecond: 40 },
+          { estimated: true, tokens: 80, durationNs: 2_000_000_000, tokensPerSecond: 40 },
+        ])
+      const updatesBeforeDelay = live.length
+      yield* Deferred.succeed(delayFinish, undefined)
+      yield* Deferred.await(delayed)
+      expect((yield* session.snapshot(sessionID)).generationSpeed).toEqual(active)
+      expect((yield* session.diagnostics(sessionID))?.generationSpeed).toEqual(active)
+      expect(live.at(-1)?.generationSpeed).toEqual(active)
+      expect(live).toHaveLength(updatesBeforeDelay)
+      yield* Deferred.succeed(finish, undefined)
+      yield* Fiber.join(run)
+      const ledger = yield* SessionProviderRequest.Service
+      expect(yield* ledger.recentSteps(sessionID)).toMatchObject([{
+        attempts: 1,
+        tokens: { output: 1_080, reasoning: 20_000 },
+        timing: {
+          generatedTokens: 21_080,
+          observedGenerationDurationNs: 90_000_000_000,
+          receivedOutput: { estimatedTokens: 80, durationNs: 2_000_000_000 },
+        },
+      }])
+      const settled = (yield* session.snapshot(sessionID)).generationSpeed
+      expect(settled?.live).toBeUndefined()
+      expect(settled?.recent).toHaveLength(1)
+      expect(settled?.latest).toMatchObject({ estimated: true, tokens: 80, durationNs: 2_000_000_000, tokensPerSecond: 40 })
+      expect(live.at(-1)?.generationSpeed).toEqual({
+        ...defined(settled),
+        live: expect.objectContaining({
+          phase: "completed", final: expect.objectContaining({ tokens: 80, durationNs: 2_000_000_000, tokensPerSecond: 40 }),
+        }),
+      })
+      yield* replaySessionProjection(sessionID)
+      expect((yield* session.snapshot(sessionID)).generationSpeed).toEqual(settled)
+      expect((yield* session.diagnostics(sessionID))?.generationSpeed).toEqual(settled)
+      yield* unsubscribe
+    }),
+  )
+
+  it.effect("rolls received-output endpoints and flushes throttled final output", () =>
+    Effect.gen(function* () {
+      const session = yield* setup
+      const events = yield* EventRuntime.Service
+      const received = yield* Deferred.make<void>()
+      const finish = yield* Deferred.make<void>()
+      const updates: { at: bigint; diagnostics: SessionCacheDiagnostics.Info }[] = []
+      const unsubscribe = yield* events.listen((event) => Effect.gen(function* () {
+        if (event.type !== SessionEvent.DiagnosticsUpdated.type) return
+        updates.push({
+          at: yield* Clock.currentTimeNanos,
+          diagnostics: (event as EventRuntime.Payload<typeof SessionEvent.DiagnosticsUpdated>).data.diagnostics,
+        })
+      }))
+      const chunk = (after: number, text: string) => Stream.fromEffect(TestClock.adjust(after)).pipe(
+        Stream.flatMap(() => Stream.succeed(LLMEvent.textDelta({ id: "rolling-output", text }))),
+      )
+      responseStream = Stream.fromIterable([
+        LLMEvent.stepStart({ index: 0 }),
+        LLMEvent.textStart({ id: "rolling-output" }),
+        LLMEvent.textDelta({ id: "rolling-output", text: "a".repeat(4_000) }),
+      ]).pipe(
+        Stream.concat(Stream.fromIterable(Array.from({ length: 6 }, () => undefined)).pipe(
+          Stream.flatMap(() => chunk(1_000, "b".repeat(160))),
+        )),
+        Stream.concat(Stream.fromIterable(Array.from({ length: 4 }, () => undefined)).pipe(
+          Stream.flatMap(() => chunk(50, "cccccccc")),
+        )),
+        Stream.concat(Stream.fromEffect(Effect.gen(function* () {
+          yield* Deferred.succeed(received, undefined)
+          yield* Deferred.await(finish)
+        })).pipe(Stream.flatMap(() => Stream.fromIterable([
+          LLMEvent.textEnd({ id: "rolling-output" }),
+          LLMEvent.stepFinish({ index: 0, reason: "stop" }),
+          LLMEvent.finish({ reason: "stop" }),
+        ])))),
+      )
+      yield* admit(session, "Measure rolling output")
+      const run = yield* session.resume(sessionID).pipe(Effect.forkChild)
+      yield* Deferred.await(received)
+      const contentUpdates = updates.filter((value) => value.diagnostics.generationSpeed?.live?.sample !== undefined)
+      expect(contentUpdates.length).toBeGreaterThan(0)
+      expect(contentUpdates.every((value, index) => index === 0 || value.at - contentUpdates[index - 1]!.at >= 250_000_000n)).toBe(true)
+      expect(contentUpdates.at(-1)?.diagnostics.generationSpeed?.live?.sample).toMatchObject({
+        tokens: 200, durationNs: 5_000_000_000, tokensPerSecond: 40,
+      })
+      expect((yield* session.snapshot(sessionID)).generationSpeed?.live?.sample).toMatchObject({
+        estimated: true, tokens: 208, durationNs: 5_200_000_000, tokensPerSecond: 40,
+      })
+      yield* Deferred.succeed(finish, undefined)
+      yield* Fiber.join(run)
+      const ledger = yield* SessionProviderRequest.Service
+      expect((yield* ledger.recentSteps(sessionID)).at(-1)?.timing?.receivedOutput)
+        .toEqual({ estimatedTokens: 248, durationNs: 6_200_000_000 })
+      const settled = (yield* session.snapshot(sessionID)).generationSpeed
+      expect(settled?.recent).toHaveLength(1)
+      expect(settled?.latest).toMatchObject({ estimated: true, tokens: 248, durationNs: 6_200_000_000, tokensPerSecond: 40 })
+      expect(updates.at(-1)?.diagnostics.generationSpeed).toEqual({
+        ...defined(settled),
+        live: expect.objectContaining({
+          phase: "completed",
+          sample: expect.objectContaining({ tokens: 208, durationNs: 5_200_000_000 }),
+          final: expect.objectContaining({ tokens: 248, durationNs: 6_200_000_000, tokensPerSecond: 40 }),
+        }),
+      })
+      yield* unsubscribe
+    }),
+  )
+
+  for (const later of [false, true])
+    it.effect(`handles equal initial output timestamps ${later ? "with a later full-baseline delta" : "without fabricating an interval"}`, () =>
+      Effect.gen(function* () {
+        const session = yield* setup
+        responseStream = Stream.concat(
+          Stream.fromIterable([
+            LLMEvent.stepStart({ index: 0 }),
+            LLMEvent.textStart({ id: "equal-output" }),
+            LLMEvent.textDelta({ id: "equal-output", text: "base" }),
+            LLMEvent.textDelta({ id: "equal-output", text: "same" }),
+          ]),
+          Stream.fromEffect(TestClock.adjust("1 second")).pipe(Stream.flatMap(() => Stream.fromIterable([
+            ...(later ? [LLMEvent.textDelta({ id: "equal-output", text: "last" })] : []),
+            LLMEvent.textEnd({ id: "equal-output" }),
+            LLMEvent.stepFinish({ index: 0, reason: "stop" }),
+            LLMEvent.finish({ reason: "stop" }),
+          ]))),
+        )
+        yield* admit(session, "Measure equal timestamps")
+        yield* session.resume(sessionID)
+        const ledger = yield* SessionProviderRequest.Service
+        expect((yield* ledger.recentSteps(sessionID)).at(-1)?.timing?.receivedOutput)
+          .toEqual(later ? { estimatedTokens: 1, durationNs: 1_000_000_000 } : undefined)
+        expect((yield* session.snapshot(sessionID)).generationSpeed?.latest)
+          .toEqual(later ? expect.objectContaining({ estimated: true, tokens: 1, durationNs: 1_000_000_000, tokensPerSecond: 1 }) : undefined)
+      }),
+    )
+
+  it.effect("weights received-output windows without provider-counted hidden reasoning", () =>
     Effect.gen(function* () {
       const session = yield* setup
       currentModel = Model.make({ id: "speed-model", provider: "openai", route: OpenAIChat.route })
@@ -3496,15 +3993,17 @@ describe("SessionRunnerLLM", () => {
       yield* session.resume(sessionID)
       const measured = yield* session.diagnostics(sessionID)
       expect(measured?.generationSpeed?.latest).toMatchObject({
-        tokens: 12,
+        estimated: true,
+        tokens: 1,
         durationNs: 2_000_000_000,
-        tokensPerSecond: 6,
+        tokensPerSecond: 0.5,
       })
       expect((yield* session.snapshot(sessionID)).generationSpeed).toEqual(measured?.generationSpeed)
       const requests = yield* SessionProviderRequest.Service
       expect((yield* requests.recentSteps(sessionID)).at(-1)?.timing).toMatchObject({
         generatedTokens: 12,
         observedGenerationDurationNs: 2_000_000_000,
+        receivedOutput: { estimatedTokens: 1, durationNs: 2_000_000_000 },
       })
 
       responseStream = Stream.concat(
@@ -3538,15 +4037,17 @@ describe("SessionRunnerLLM", () => {
       yield* session.resume(sessionID)
       const hidden = yield* session.diagnostics(sessionID)
       expect(hidden?.generationSpeed?.latest).toMatchObject({
-        tokens: 27,
+        estimated: true,
+        tokens: 2,
         durationNs: 4_000_000_000,
-        tokensPerSecond: 6.75,
+        tokensPerSecond: 0.5,
       })
       expect(hidden?.generationSpeed?.recent).toHaveLength(2)
       expect((yield* session.snapshot(sessionID)).generationSpeed).toEqual(hidden?.generationSpeed)
       expect((yield* requests.recentSteps(sessionID)).at(-1)?.timing).toMatchObject({
         generatedTokens: 15,
         observedGenerationDurationNs: 2_000_000_000,
+        receivedOutput: { estimatedTokens: 1, durationNs: 2_000_000_000 },
       })
       responses = [
         [
@@ -3570,11 +4071,13 @@ describe("SessionRunnerLLM", () => {
       yield* session.resume(sessionID)
       const separate = yield* session.diagnostics(sessionID)
       expect(separate?.generationSpeed?.latest).toMatchObject({
-        tokens: 39,
-        durationNs: 4_000_000_001,
+        estimated: true,
+        tokens: 2,
+        durationNs: 4_000_000_000,
       })
-      expect(separate?.generationSpeed?.latest?.tokensPerSecond).toBeCloseTo(9.75)
-      expect(separate?.generationSpeed?.recent).toHaveLength(3)
+      expect(separate?.generationSpeed?.latest?.tokensPerSecond).toBe(0.5)
+      expect(separate?.generationSpeed?.recent).toHaveLength(2)
+      expect((yield* requests.recentSteps(sessionID)).at(-1)?.timing?.receivedOutput).toBeUndefined()
       const events = yield* EventRuntime.Service
       yield* events.publish(SessionEvent.Compaction.StartedV1, { sessionID, reason: "manual", recent: "" })
       yield* events.publish(SessionEvent.Compaction.EndedV1, {
@@ -3588,7 +4091,7 @@ describe("SessionRunnerLLM", () => {
     }),
   )
 
-  it.effect("times tool-call output including reported reasoning tokens", () =>
+  it.effect("times received tool-call output independently of reported reasoning tokens", () =>
     Effect.gen(function* () {
       const session = yield* setup
       currentModel = Model.make({ id: "speed-model", provider: "openai", route: OpenAIChat.route })
@@ -3629,6 +4132,7 @@ describe("SessionRunnerLLM", () => {
       expect((yield* requests.recentSteps(sessionID))[0]?.timing).toEqual({
         generatedTokens: 4_200,
         observedGenerationDurationNs: 4_000_000_000,
+        receivedOutput: { estimatedTokens: 2, durationNs: 4_000_000_000 },
       })
     }),
   )
@@ -3659,44 +4163,64 @@ describe("SessionRunnerLLM", () => {
       yield* session.resume(sessionID)
       const requests = yield* SessionProviderRequest.Service
       expect((yield* requests.recentSteps(sessionID))[0]?.timing).toMatchObject({
-        estimatedTokens: 4,
-        estimatedGenerationDurationNs: 2_000_000_000,
+        receivedOutput: { estimatedTokens: 2, durationNs: 2_000_000_000 },
       })
       expect(yield* requests.recentSteps(sessionID)).toHaveLength(2)
       expect((yield* session.snapshot(sessionID)).generationSpeed?.latest).toMatchObject({
-        estimated: true, tokens: 5, durationNs: 2_000_000_001,
+        estimated: true,
+        tokens: 2,
+        durationNs: 2_000_000_000,
       })
-      expect((yield* session.snapshot(sessionID)).generationSpeed?.latest?.tokensPerSecond).toBeCloseTo(2.5)
+      expect((yield* session.snapshot(sessionID)).generationSpeed?.latest?.tokensPerSecond).toBe(1)
     }),
   )
 
-  for (const streamed of [false, true]) it.effect(`estimates complete provider tool calls ${streamed ? "without counting arguments twice" : "from the request window"}`, () =>
-    Effect.gen(function* () {
-      const session = yield* setup
-      currentModel = Model.make({ id: "tool-speed", provider: "openai", route: OpenAIChat.route })
-      responseStream = Stream.concat(
-        Stream.fromIterable([
-          LLMEvent.stepStart({ index: 0 }),
-          ...(streamed ? [LLMEvent.toolInputStart({ id: "provider-call", name: "provider_search" }),
-            LLMEvent.toolInputDelta({ id: "provider-call", name: "provider_search", text: '{"path":"a.ts"}' })] : []),
-        ]),
-        Stream.fromEffect(TestClock.adjust("1 second")).pipe(Stream.flatMap(() => Stream.fromIterable([
-          LLMEvent.toolCall({ id: "provider-call", name: "provider_search", input: { path: "a.ts" }, providerExecuted: true }),
-          LLMEvent.stepFinish({ index: 0, reason: "stop" }),
-          LLMEvent.finish({ reason: "stop" }),
-        ]))),
-      )
-      responses = [reply.text("Done", "tool-speed-recovery")]
-      yield* admit(session, "Measure tool-only output")
-      yield* session.resume(sessionID)
-      const ledger = yield* SessionProviderRequest.Service
-      expect((yield* ledger.recentSteps(sessionID))[0]?.timing).toMatchObject({
-        estimatedTokens: 4, estimatedGenerationDurationNs: 1_000_000_000,
-      })
-    }),
-  )
+  for (const streamed of [false, true])
+    it.effect(
+      `estimates complete provider tool calls ${streamed ? "without counting arguments twice" : "only with an observed output interval"}`,
+      () =>
+        Effect.gen(function* () {
+          const session = yield* setup
+          currentModel = Model.make({ id: "tool-speed", provider: "openai", route: OpenAIChat.route })
+          responseStream = Stream.concat(
+            Stream.fromIterable([
+              LLMEvent.stepStart({ index: 0 }),
+              ...(streamed
+                ? [
+                    LLMEvent.toolInputStart({ id: "provider-call", name: "provider_search" }),
+                    LLMEvent.toolInputDelta({ id: "provider-call", name: "provider_search", text: '{"path":' }),
+                  ]
+                : []),
+            ]),
+            Stream.fromEffect(TestClock.adjust("1 second")).pipe(
+              Stream.flatMap(() =>
+                Stream.fromIterable([
+                  ...(streamed
+                    ? [LLMEvent.toolInputDelta({ id: "provider-call", name: "provider_search", text: '"a.ts"}' })]
+                    : []),
+                  LLMEvent.toolCall({
+                    id: "provider-call",
+                    name: "provider_search",
+                    input: { path: "a.ts" },
+                    providerExecuted: true,
+                  }),
+                  LLMEvent.stepFinish({ index: 0, reason: "stop" }),
+                  LLMEvent.finish({ reason: "stop" }),
+                ]),
+              ),
+            ),
+          )
+          responses = [reply.text("Done", "tool-speed-recovery")]
+          yield* admit(session, "Measure tool-only output")
+          yield* session.resume(sessionID)
+          const ledger = yield* SessionProviderRequest.Service
+          expect((yield* ledger.recentSteps(sessionID))[0]?.timing?.receivedOutput).toEqual(
+            streamed ? { estimatedTokens: 2, durationNs: 1_000_000_000 } : undefined,
+          )
+        }),
+    )
 
-  it.effect("retains short output windows with provider counts", () =>
+  it.effect("withholds short received-output windows despite provider counts", () =>
     Effect.gen(function* () {
       const session = yield* setup
       currentModel = Model.make({ id: "speed-model", provider: "anthropic", route: OpenAIChat.route })
@@ -3742,13 +4266,12 @@ describe("SessionRunnerLLM", () => {
       responses = [reply.text("Title", "speed-title")]
       yield* admit(session, "Buffered output")
       yield* session.resume(sessionID)
-      expect((yield* session.diagnostics(sessionID))?.generationSpeed).toMatchObject({
-        latest: { tokens: 2_355, durationNs: 70_000_000 },
-      })
-      expect((yield* session.snapshot(sessionID)).generationSpeed?.recent).toHaveLength(1)
+      expect((yield* session.diagnostics(sessionID))?.generationSpeed?.latest).toBeUndefined()
+      expect((yield* session.snapshot(sessionID)).generationSpeed?.recent).toEqual([])
       const requests = yield* SessionProviderRequest.Service
       expect((yield* requests.recentSteps(sessionID)).at(-1)?.timing).toMatchObject({ generatedTokens: 2_355 })
       expect((yield* requests.recentSteps(sessionID)).at(-1)?.timing?.observedGenerationDurationNs).toBe(70_000_000)
+      expect((yield* requests.recentSteps(sessionID)).at(-1)?.timing?.receivedOutput).toBeUndefined()
     }),
   )
 
@@ -3784,58 +4307,62 @@ describe("SessionRunnerLLM", () => {
       yield* session.resume(sessionID)
       const ledger = yield* SessionProviderRequest.Service
       expect((yield* ledger.recentSteps(sessionID)).at(-1)?.timing).toMatchObject({
-        estimatedTokens: 2,
-        estimatedGenerationDurationNs: 2_000_000_000,
+        receivedOutput: { estimatedTokens: 2, durationNs: 1_000_000_000 },
       })
       expect((yield* session.snapshot(sessionID)).generationSpeed?.latest).toMatchObject({
         estimated: true,
         tokens: 2,
-        tokensPerSecond: 1,
+        tokensPerSecond: 2,
       })
     }),
   )
 
-  it.effect(
-    "retains generation samples across compaction completion independently of message position",
-    () =>
-      Effect.gen(function* () {
-        const session = yield* setup
-        const events = yield* EventRuntime.Service
-        responseStream = Stream.fromEffect(
-          events.publish(SessionEvent.Compaction.StartedV1, {
-            sessionID,
-            reason: "manual",
-            recent: "",
-          }),
-        ).pipe(
-          Stream.flatMap(() =>
+  it.effect("retains generation samples across compaction completion independently of message position", () =>
+    Effect.gen(function* () {
+      const session = yield* setup
+      const events = yield* EventRuntime.Service
+      responseStream = Stream.fromEffect(
+        events.publish(SessionEvent.Compaction.StartedV1, {
+          sessionID,
+          reason: "manual",
+          recent: "",
+        }),
+      ).pipe(
+        Stream.flatMap(() =>
+          Stream.concat(
             Stream.fromIterable([
               LLMEvent.stepStart({ index: 0 }),
               LLMEvent.textStart({ id: "pre-compaction-speed" }),
               LLMEvent.textDelta({ id: "pre-compaction-speed", text: "Done" }),
-              LLMEvent.textEnd({ id: "pre-compaction-speed" }),
-              LLMEvent.stepFinish({
-                index: 0,
-                reason: "stop",
-                usage: { outputTokens: 80, generationDurationNs: 1_000_000_000 },
-              }),
-              LLMEvent.finish({ reason: "stop" }),
             ]),
+            Stream.fromEffect(TestClock.adjust("1 second")).pipe(
+              Stream.flatMap(() => Stream.fromIterable([
+                LLMEvent.textDelta({ id: "pre-compaction-speed", text: " now" }),
+                LLMEvent.textEnd({ id: "pre-compaction-speed" }),
+                LLMEvent.stepFinish({
+                  index: 0,
+                  reason: "stop",
+                  usage: { outputTokens: 80, generationDurationNs: 1_000_000_000 },
+                }),
+                LLMEvent.finish({ reason: "stop" }),
+              ])),
+            ),
           ),
-        )
-        yield* admit(session, "Measure before compaction settles")
-        yield* session.resume(sessionID)
-        const speed = (yield* session.snapshot(sessionID)).generationSpeed
-        expect(speed?.latest).toMatchObject({ tokens: 80, durationNs: 1, tokensPerSecond: 80_000_000_000 })
-        yield* events.publish(SessionEvent.Compaction.EndedV1, {
-          sessionID,
-          reason: "manual",
-          text: "summary",
-          recent: "",
-        })
-        expect((yield* session.snapshot(sessionID)).generationSpeed).toEqual(speed)
-        expect((yield* session.diagnostics(sessionID))?.generationSpeed).toEqual(speed)
-      }),
+        ),
+      )
+      yield* admit(session, "Measure before compaction settles")
+      yield* session.resume(sessionID)
+      const speed = (yield* session.snapshot(sessionID)).generationSpeed
+      expect(speed?.latest).toMatchObject({ estimated: true, tokens: 1, durationNs: 1_000_000_000, tokensPerSecond: 1 })
+      yield* events.publish(SessionEvent.Compaction.EndedV1, {
+        sessionID,
+        reason: "manual",
+        text: "summary",
+        recent: "",
+      })
+      expect((yield* session.snapshot(sessionID)).generationSpeed).toEqual(speed)
+      expect((yield* session.diagnostics(sessionID))?.generationSpeed).toEqual(speed)
+    }),
   )
 
   it.effect("resets speed output and its observation window after a pre-output retry", () =>
@@ -3843,9 +4370,14 @@ describe("SessionRunnerLLM", () => {
       const session = yield* setup
       const events = yield* EventRuntime.Service
       const scheduled = yield* Deferred.make<void>()
-      const unsubscribe = yield* events.listen((event) =>
-        event.type === SessionEvent.RetryScheduled.type ? Deferred.succeed(scheduled, undefined) : Effect.void,
-      )
+      const updates: NonNullable<NonNullable<SessionCacheDiagnostics.Info["generationSpeed"]>["live"]>[] = []
+      const unsubscribe = yield* events.listen((event) => {
+        if (event.type === SessionEvent.DiagnosticsUpdated.type) {
+          const live = (event as EventRuntime.Payload<typeof SessionEvent.DiagnosticsUpdated>).data.diagnostics.generationSpeed?.live
+          if (live) updates.push(live)
+        }
+        return event.type === SessionEvent.RetryScheduled.type ? Deferred.succeed(scheduled, undefined) : Effect.void
+      })
       responseStreams = [
         Stream.concat(
           Stream.fromIterable([
@@ -3867,6 +4399,7 @@ describe("SessionRunnerLLM", () => {
           Stream.fromEffect(TestClock.adjust("2 seconds")).pipe(
             Stream.flatMap(() =>
               Stream.fromIterable([
+                LLMEvent.textDelta({ id: "retry-speed", text: "abcdefgh" }),
                 LLMEvent.textEnd({ id: "retry-speed" }),
                 LLMEvent.stepFinish({ index: 0, reason: "stop" }),
                 LLMEvent.finish({ reason: "stop" }),
@@ -3882,10 +4415,17 @@ describe("SessionRunnerLLM", () => {
       yield* Fiber.join(run)
       yield* unsubscribe
       expect(requests).toHaveLength(2)
+      expect(updates.map((live) => `${live.attempt}:${live.phase}`).filter((value, index, all) => value !== all[index - 1]))
+        .toEqual(["1:preparing", "1:streaming", "1:failed", "2:preparing", "2:streaming", "2:completed"])
+      expect(updates.find((live) => live.attempt === 1 && live.phase === "failed")).toEqual({
+        requestID: updates[0]!.requestID, attempt: 1, phase: "failed", firstOutputMs: 0,
+      })
+      expect(updates.find((live) => live.attempt === 2)).toEqual({ requestID: updates[0]!.requestID, attempt: 2, phase: "preparing" })
+      expect(updates.at(-1)).toMatchObject({ attempt: 2, phase: "completed", final: { tokens: 2, durationNs: 2_000_000_000 } })
       const ledger = yield* SessionProviderRequest.Service
       expect((yield* ledger.recentSteps(sessionID)).at(-1)).toMatchObject({
         attempts: 2,
-        timing: { estimatedTokens: 2, estimatedGenerationDurationNs: 2_000_000_000 },
+        timing: { receivedOutput: { estimatedTokens: 2, durationNs: 2_000_000_000 } },
       })
       expect((yield* session.snapshot(sessionID)).generationSpeed?.latest).toMatchObject({
         estimated: true,
@@ -3926,6 +4466,7 @@ describe("SessionRunnerLLM", () => {
           Stream.fromEffect(TestClock.adjust("2 seconds")).pipe(
             Stream.flatMap(() =>
               Stream.fromIterable([
+                LLMEvent.textDelta({ id: "overflow-speed", text: "abcdefgh" }),
                 LLMEvent.textEnd({ id: "overflow-speed" }),
                 LLMEvent.stepFinish({ index: 0, reason: "stop" }),
                 LLMEvent.finish({ reason: "stop" }),
@@ -3940,7 +4481,7 @@ describe("SessionRunnerLLM", () => {
       const ledger = yield* SessionProviderRequest.Service
       expect((yield* ledger.recentSteps(sessionID)).at(-1)).toMatchObject({
         attempts: 2,
-        timing: { estimatedTokens: 2, estimatedGenerationDurationNs: 2_000_000_000 },
+        timing: { receivedOutput: { estimatedTokens: 2, durationNs: 2_000_000_000 } },
       })
       expect((yield* session.snapshot(sessionID)).generationSpeed?.latest).toMatchObject({
         estimated: true,
@@ -3953,7 +4494,7 @@ describe("SessionRunnerLLM", () => {
     }),
   )
 
-  it.effect("retains live measured speed after a raw no-output failed Step", () =>
+  it.effect("retains received-output history after a raw no-output failed Step", () =>
     Effect.gen(function* () {
       const session = yield* setup
       const events = yield* EventRuntime.Service
@@ -3965,44 +4506,101 @@ describe("SessionRunnerLLM", () => {
         }),
       )
       currentModel = Model.make({ id: "speed-model", provider: "openai", route: OpenAIChat.route })
-      responses = [
-        [
+      responseStream = Stream.concat(
+        Stream.fromIterable([
           LLMEvent.stepStart({ index: 0 }),
           LLMEvent.textStart({ id: "measured-before-failure" }),
           LLMEvent.textDelta({ id: "measured-before-failure", text: "Done" }),
-          LLMEvent.textEnd({ id: "measured-before-failure" }),
-          LLMEvent.stepFinish({
-            index: 0,
-            reason: "stop",
-            usage: { outputTokens: 80, generationDurationNs: 1_000_000_000 },
-          }),
-          LLMEvent.finish({ reason: "stop" }),
-        ],
-      ]
+        ]),
+        Stream.fromEffect(TestClock.adjust("1 second")).pipe(
+          Stream.flatMap(() => Stream.fromIterable([
+            LLMEvent.textDelta({ id: "measured-before-failure", text: " now" }),
+            LLMEvent.textEnd({ id: "measured-before-failure" }),
+            LLMEvent.stepFinish({
+              index: 0,
+              reason: "stop",
+              usage: { outputTokens: 80, generationDurationNs: 1_000_000_000 },
+            }),
+            LLMEvent.finish({ reason: "stop" }),
+          ])),
+        ),
+      )
       yield* admit(session, "Measure before failure")
       yield* session.resume(sessionID)
-      expect(live.at(-1)?.generationSpeed?.latest?.tokensPerSecond).toBe(80_000_000_000)
+      expect(live.at(-1)?.generationSpeed?.latest?.tokensPerSecond).toBe(1)
       responseStream = Stream.fail(invalidRequest())
       yield* admit(session, "Fail without output")
       yield* session.resume(sessionID).pipe(Effect.exit)
       const snapshot = yield* session.snapshot(sessionID)
-      expect(snapshot.generationSpeed?.latest).toMatchObject({ tokens: 80, durationNs: 1, tokensPerSecond: 80_000_000_000 })
+      expect(snapshot.generationSpeed?.latest).toMatchObject({
+        estimated: true,
+        tokens: 1,
+        durationNs: 1_000_000_000,
+        tokensPerSecond: 1,
+      })
       expect(live.at(-1)?.generationSpeed?.latest).toEqual(snapshot.generationSpeed?.latest)
-      expect(live.at(-1)?.generationSpeed).toEqual(snapshot.generationSpeed)
+      expect(live.at(-1)?.generationSpeed).toEqual({
+        ...defined(snapshot.generationSpeed),
+        live: { requestID: expect.stringMatching(/^prq_/), attempt: 1, phase: "failed" },
+      })
       yield* unsubscribe
     }),
   )
 
-  for (const terminal of ["failure", "provider-error", "interruption", "missing-settlement"] as const)
+  it.effect("records received-output estimate for the unsettled request before its recovery request", () =>
+    Effect.gen(function* () {
+      const session = yield* setup
+      const events = yield* EventRuntime.Service
+      const recorded: Array<{ readonly outcome?: string }> = []
+      const unsubscribe = yield* events.listen((event) =>
+        Effect.sync(() => {
+          if (event.type === SessionEvent.ProviderRequestRecorded.type)
+            recorded.push((event as EventRuntime.Payload<typeof SessionEvent.ProviderRequestRecorded>).data)
+        }),
+      )
+      currentModel = Model.make({ id: "speed-model", provider: "openai", route: OpenAIChat.route })
+      responseStreams = [
+        Stream.concat(
+          Stream.fromIterable([
+            LLMEvent.stepStart({ index: 0 }),
+            LLMEvent.textStart({ id: "partial-unsettled" }),
+            LLMEvent.textDelta({ id: "partial-unsettled", text: "12345678" }),
+          ]),
+          Stream.fromEffect(TestClock.adjust("2 seconds")).pipe(
+            Stream.flatMap(() =>
+              Stream.concat(
+                Stream.succeed(LLMEvent.textDelta({ id: "partial-unsettled", text: "abcdefgh" })),
+                Stream.fromEffect(TestClock.adjust("7 seconds")).pipe(Stream.flatMap(() => Stream.empty)),
+              ),
+            ),
+          ),
+        ),
+        Stream.fromIterable(reply.text("Recovered", "text-unsettled-recovery")),
+      ]
+      yield* admit(session, "missing-settlement")
+      yield* session.resume(sessionID)
+      const requests = yield* SessionProviderRequest.Service
+      expect((yield* requests.recentSteps(sessionID)).at(-2)?.timing).toMatchObject({
+        receivedOutput: { estimatedTokens: 2, durationNs: 2_000_000_000 },
+      })
+      expect(recorded.map((record) => record.outcome)).toEqual(["failed", "completed"])
+      yield* unsubscribe
+    }),
+  )
+
+  for (const terminal of ["failure", "provider-error", "interruption"] as const)
     it.effect(`records received-output estimate at ${terminal}`, () =>
       Effect.gen(function* () {
         const session = yield* setup
         const events = yield* EventRuntime.Service
         const live: SessionCacheDiagnostics.Info[] = []
+        const recorded: Array<{ readonly outcome?: string }> = []
         const unsubscribe = yield* events.listen((event) =>
           Effect.sync(() => {
             if (event.type === SessionEvent.DiagnosticsUpdated.type)
               live.push((event as EventRuntime.Payload<typeof SessionEvent.DiagnosticsUpdated>).data.diagnostics)
+            if (event.type === SessionEvent.ProviderRequestRecorded.type)
+              recorded.push((event as EventRuntime.Payload<typeof SessionEvent.ProviderRequestRecorded>).data)
           }),
         )
         currentModel = Model.make({ id: "speed-model", provider: "openai", route: OpenAIChat.route })
@@ -4015,13 +4613,20 @@ describe("SessionRunnerLLM", () => {
           ]),
           Stream.fromEffect(TestClock.adjust("2 seconds")).pipe(
             Stream.flatMap(() =>
-              terminal === "failure"
-                ? Stream.fail(invalidRequest())
-                : terminal === "provider-error"
-                  ? Stream.succeed(LLMEvent.providerError({ message: "Invalid request" }))
-                  : terminal === "interruption"
-                    ? Stream.fromEffect(Deferred.succeed(received, undefined)).pipe(Stream.flatMap(() => Stream.never))
-                    : Stream.empty,
+              Stream.concat(
+                Stream.succeed(LLMEvent.textDelta({ id: `partial-${terminal}`, text: "abcdefgh" })),
+                Stream.fromEffect(TestClock.adjust("7 seconds")).pipe(
+                  Stream.flatMap(() =>
+                    terminal === "failure"
+                      ? Stream.fail(invalidRequest())
+                      : terminal === "provider-error"
+                        ? Stream.succeed(LLMEvent.providerError({ message: "Invalid request" }))
+                        : terminal === "interruption"
+                          ? Stream.fromEffect(Deferred.succeed(received, undefined)).pipe(Stream.flatMap(() => Stream.never))
+                          : Stream.empty,
+                  ),
+                ),
+              ),
             ),
           ),
         )
@@ -4036,8 +4641,7 @@ describe("SessionRunnerLLM", () => {
         if (terminal !== "interruption") yield* session.resume(sessionID).pipe(Effect.exit)
         const requests = yield* SessionProviderRequest.Service
         expect((yield* requests.recentSteps(sessionID)).at(-1)?.timing).toMatchObject({
-          estimatedTokens: 2,
-          estimatedGenerationDurationNs: 2_000_000_000,
+          receivedOutput: { estimatedTokens: 2, durationNs: 2_000_000_000 },
         })
         const snapshot = yield* session.snapshot(sessionID)
         expect(snapshot.generationSpeed?.latest).toMatchObject({
@@ -4046,7 +4650,16 @@ describe("SessionRunnerLLM", () => {
           durationNs: 2_000_000_000,
           tokensPerSecond: 1,
         })
-        expect(live.at(-1)?.generationSpeed).toEqual(snapshot.generationSpeed)
+        const outcome = terminal === "interruption" ? "cancelled" : "failed"
+        expect(recorded.map((record) => record.outcome)).toEqual([outcome])
+        expect(live.at(-1)?.generationSpeed).toEqual({
+          ...defined(snapshot.generationSpeed),
+          live: expect.objectContaining({
+            attempt: 1,
+            phase: outcome,
+            final: expect.objectContaining({ tokens: 2, durationNs: 2_000_000_000, tokensPerSecond: 1 }),
+          }),
+        })
         expect((yield* session.diagnostics(sessionID))?.generationSpeed).toEqual(snapshot.generationSpeed)
         yield* unsubscribe
       }),
@@ -4088,7 +4701,7 @@ describe("SessionRunnerLLM", () => {
         reply.text("Done", "text-after-diagnostics"),
       ]
       const live = yield* events.subscribe(SessionEvent.DiagnosticsUpdated).pipe(
-        Stream.filter((event) => event.data.sessionID === sessionID),
+        Stream.filter((event) => event.data.sessionID === sessionID && event.data.diagnostics.cache.readReported),
         Stream.runHead,
         Effect.forkScoped,
       )
@@ -4106,12 +4719,12 @@ describe("SessionRunnerLLM", () => {
               context: { total: 1_030, limit: 20_000, remaining: 18_970, percent: 5 },
               tokens: { uncachedInput: 100, output: 20, reasoning: 10, cacheRead: 900, cacheWrite: 0 },
               cache: { eligible: 1_000, hitRatio: 0.9, readReported: true, writeReported: false },
-              generationSpeed: { latest: { tokens: 30, durationNs: 1, tokensPerSecond: 30_000_000_000 } },
             },
           },
         },
       })
-      expect(yield* session.diagnostics(sessionID)).toBeUndefined()
+      expect(Option.isSome(observed) && observed.value.data.diagnostics.generationSpeed?.latest).toBeUndefined()
+      expect((yield* session.diagnostics(sessionID))?.generationSpeed?.live?.sample).toBeUndefined()
 
       yield* Deferred.succeed(toolExecutionGate, undefined)
       yield* Fiber.join(run)
@@ -4180,6 +4793,7 @@ describe("SessionRunnerLLM", () => {
       expect(requests[0]?.tools.map((tool) => tool.name)).toEqual([
         "defect",
         "echo",
+        "execute",
         "memory",
         "project_artifact",
         "snapshot",
@@ -4690,6 +5304,7 @@ describe("SessionRunnerLLM", () => {
       expect(requests.at(-1)?.tools.map((tool) => tool.name)).toEqual([
         "defect",
         "echo",
+        "execute",
         "memory",
         "snapshot",
         "storefail",
@@ -5291,6 +5906,7 @@ describe("SessionRunnerLLM", () => {
       expect(requests[0]?.tools.map((tool) => tool.name)).toEqual([
         "defect",
         "echo",
+        "execute",
         "memory",
         "project_artifact",
         "snapshot",
@@ -6482,6 +7098,52 @@ describe("SessionRunnerLLM", () => {
     }),
   )
 
+  it.effect("consumes an admitted prompt exactly once after a pre-promotion drain failure", () =>
+    Effect.gen(function* () {
+      const session = yield* setup
+      const execution = yield* realExecution
+      const admitted = yield* admit(session, "Survive the first drain")
+
+      let flushes = 0
+      pluginFlushHook = Effect.suspend(() =>
+        flushes++ === 0 ? Effect.die(new Error("synthetic plugin flush failure")) : Effect.void,
+      )
+      response = reply.text("Recovered response", "text-recovered")
+
+      yield* execution.wake(sessionID)
+      yield* execution.awaitIdle(sessionID)
+
+      expect(requests).toHaveLength(1)
+      expect(userTexts(requests[0]!)).toEqual(["Survive the first drain"])
+      const messages = yield* session.context(sessionID)
+      expect(
+        messages
+          .filter((message) => message.type === "user")
+          .map((message) => ({ id: message.id, consumed: message.time.consumed !== undefined })),
+      ).toEqual([{ id: admitted.id, consumed: true }])
+      const { db } = yield* Database.Service
+      const events = yield* db
+        .select({ type: EventTable.type, data: EventTable.data })
+        .from(EventTable)
+        .where(eq(EventTable.aggregate_id, sessionID))
+        .orderBy(asc(EventTable.seq))
+        .all()
+        .pipe(Effect.orDie)
+      expect(events.filter((event) => event.type === "session.execution.failed.1")).toHaveLength(1)
+      expect(events.filter((event) => event.type === "session.input.promoted.1")).toHaveLength(1)
+      expect(events.filter((event) => event.type === "session.input.consumed.1").map((event) => event.data)).toEqual([
+        expect.objectContaining({ inputIDs: [admitted.id] }),
+      ])
+      const pending = yield* db
+        .select({ id: SessionPendingTable.id })
+        .from(SessionPendingTable)
+        .where(eq(SessionPendingTable.session_id, sessionID))
+        .all()
+        .pipe(Effect.orDie)
+      expect(pending).toHaveLength(0)
+    }),
+  )
+
   it.effect("runs steering input accepted while the active step fails", () =>
     Effect.gen(function* () {
       const session = yield* setup
@@ -7424,14 +8086,14 @@ describe("SessionRunnerLLM", () => {
     }),
   )
 
-  it.effect("interrupts runner continuation when permission approval is declined", () =>
+  it.effect("returns a request-local permission rejection and continues execution", () =>
     Effect.gen(function* () {
       const session = yield* setup
       const registry = yield* ToolRegistry.Service
       yield* registry.register(
         {
           declined: Tool.make({
-            description: "Fail because the user declined approval",
+            description: "Reject one permission request",
             input: Schema.Struct({}),
             output: Schema.Struct({}),
             execute: () => Effect.die(new Permission.DeclinedError()),
@@ -7441,13 +8103,10 @@ describe("SessionRunnerLLM", () => {
       )
       yield* admit(session, "Call declined")
 
-      response = reply.tool("call-declined", "declined", {})
+      responses = [reply.tool("call-declined", "declined", {}), reply.text("Fixture response", "text-fixture")]
 
-      const exit = yield* session.resume(sessionID).pipe(Effect.exit)
-
-      expect(exit._tag).toBe("Failure")
-      if (exit._tag === "Failure") expect(Cause.hasInterruptsOnly(exit.cause)).toBe(true)
-      expect(requests).toHaveLength(1)
+      yield* session.resume(sessionID)
+      expect(requests).toHaveLength(2)
       expect(yield* session.context(sessionID)).toMatchObject([
         { type: "user", text: "Call declined" },
         sessionStateNotice,
@@ -7457,10 +8116,54 @@ describe("SessionRunnerLLM", () => {
             {
               type: "tool",
               id: "call-declined",
-              state: { status: "error", error: { message: "Tool execution interrupted" } },
+              state: { status: "error", error: { message: "Permission request was rejected. This action did not run." } },
             },
           ],
         },
+        { type: "assistant", finish: "stop" },
+      ])
+    }),
+  )
+
+  it.effect("returns a delegated permission decline to the model and continues", () =>
+    Effect.gen(function* () {
+      const session = yield* setup
+      const registry = yield* ToolRegistry.Service
+      yield* registry.register(
+        {
+          delegated_declined: Tool.make({
+            description: "Fail because the delegated external client declined approval",
+            input: Schema.Struct({}),
+            output: Schema.Struct({}),
+            execute: () =>
+              Effect.die(new Permission.DeclinedError({
+                source: { kind: "dots-delegation", anchorSessionID: sessionID, delegationID: "runner_delegation", revision: 1, exchangeID: "runner_decision" },
+              })),
+          }),
+        },
+        { codemode: false },
+      )
+      yield* admit(session, "Call delegated declined")
+
+      responses = [reply.tool("call-delegated-declined", "delegated_declined", {}), reply.text("Fixture response", "text-fixture")]
+
+      yield* session.resume(sessionID)
+
+      expect(requests).toHaveLength(2)
+      expect(yield* session.context(sessionID)).toMatchObject([
+        { type: "user", text: "Call delegated declined" },
+        sessionStateNotice,
+        {
+          type: "assistant",
+          content: [
+            {
+              type: "tool",
+              id: "call-delegated-declined",
+              state: { status: "error", error: { message: "Permission request was rejected. This action did not run." } },
+            },
+          ],
+        },
+        { type: "assistant", finish: "stop" },
       ])
     }),
   )
@@ -7579,7 +8282,7 @@ describe("SessionRunnerLLM", () => {
     }),
   )
 
-  it.effect("interrupts runner continuation when a question is cancelled", () =>
+  it.effect("returns a cancelled question outcome and continues execution", () =>
     Effect.gen(function* () {
       const session = yield* setup
       const registry = yield* ToolRegistry.Service
@@ -7594,18 +8297,14 @@ describe("SessionRunnerLLM", () => {
         },
         { codemode: false },
       )
-      yield* admit(session, "Ask then stop")
+      yield* admit(session, "Ask then continue independent work")
 
-      responses = [reply.tool("call-question", "question", {}), []]
+      responses = [reply.tool("call-question", "question", {}), reply.text("Fixture response", "text-fixture")]
 
-      const run = yield* session.resume(sessionID).pipe(Effect.exit, Effect.forkChild)
-      const exit = yield* Fiber.join(run)
-
-      expect(exit._tag).toBe("Failure")
-      if (exit._tag === "Failure") expect(Cause.hasInterruptsOnly(exit.cause)).toBe(true)
-      expect(requests).toHaveLength(1)
+      yield* session.resume(sessionID)
+      expect(requests).toHaveLength(2)
       expect(yield* session.context(sessionID)).toMatchObject([
-        { type: "user", text: "Ask then stop" },
+        { type: "user", text: "Ask then continue independent work" },
         sessionStateNotice,
         {
           type: "assistant",
@@ -7613,10 +8312,11 @@ describe("SessionRunnerLLM", () => {
             {
               type: "tool",
               id: "call-question",
-              state: { status: "error", error: { type: "aborted", message: "Tool execution interrupted" } },
+              state: { status: "error", error: { message: "This question was dismissed or superseded without an answer" } },
             },
           ],
         },
+        { type: "assistant", finish: "stop" },
       ])
     }),
   )
@@ -7916,6 +8616,149 @@ describe("SessionRunnerLLM", () => {
       yield* Fiber.join(run)
       streamGate = undefined
       streamStarted = undefined
+
+      expect(requests).toHaveLength(3)
+      expect(requests[1]?.toolChoice).toBeUndefined()
+      expect(requests[1]?.tools).not.toEqual([])
+      expect(requests[2]?.toolChoice).toMatchObject({ type: "none" })
+      expect(executions).toEqual(["before", "after"])
+    }),
+  )
+
+  const dotsPeer = (itemID: string) => ({
+    origin: "dots-peer",
+    profile: "synthetic-profile",
+    dotID: "dot_synthetic",
+    threadID: "thread_synthetic",
+    itemID,
+  })
+
+  const promoteDuringFirstStep = (session: Session.Interface, inputs: ReadonlyArray<Effect.Effect<unknown, unknown>>) =>
+    Effect.gen(function* () {
+      streamGate = yield* Deferred.make<void>()
+      streamStarted = yield* Deferred.make<void>()
+      const run = yield* session.resume(sessionID).pipe(Effect.forkChild)
+      yield* Deferred.await(streamStarted)
+      for (const input of inputs) yield* input
+      yield* Deferred.succeed(streamGate, undefined)
+      yield* Fiber.join(run)
+      streamGate = undefined
+      streamStarted = undefined
+    })
+
+  it.effect("keeps the configured step allowance when only Dots peer input promotes", () =>
+    Effect.gen(function* () {
+      const session = yield* setup
+      const agents = yield* Agent.Service
+      yield* agents.transform((editor) =>
+        editor.update(Agent.ID.make("build"), (agent) => {
+          agent.steps = 2
+        }),
+      )
+      yield* admit(session, "Start work")
+      responses = [
+        reply.tool("call-before-peer", "echo", { text: "before" }),
+        reply.tool("call-after-peer", "echo", { text: "after" }),
+        reply.text("Terminal answer", "text-peer-terminal"),
+      ]
+
+      yield* promoteDuringFirstStep(session, [
+        session.synthetic({
+          sessionID,
+          text: "Peer reply one",
+          description: "Dots message from Synthetic Dot",
+          metadata: { dots: dotsPeer("peer-item-one") },
+          delivery: "steer",
+        }),
+        session.synthetic({
+          sessionID,
+          text: "Peer reply two",
+          description: "Dots message from Synthetic Dot",
+          metadata: { dots: dotsPeer("peer-item-two") },
+          delivery: "steer",
+        }),
+      ])
+
+      expect(requests).toHaveLength(3)
+      expect(JSON.stringify(requests[1]!.messages)).toContain("Peer reply two")
+      expect(requests[1]?.toolChoice).toMatchObject({ type: "none" })
+      expect(requests[1]?.tools).toEqual([])
+      expect(nonVolatileMessages(requests[1]).at(-1)).toMatchObject({
+        role: "system",
+        content: [{ type: "text", text: expect.stringContaining("MAXIMUM STEPS REACHED") }],
+      })
+      expect(JSON.stringify(requests[1]!.messages)).not.toContain("reset the step allowance")
+      expect(requests[2]?.tools).toEqual([])
+      expect(executions).toEqual(["before"])
+      expect(yield* session.context(sessionID)).toContainEqual(
+        expect.objectContaining({
+          type: "assistant",
+          content: [
+            expect.objectContaining({
+              type: "tool",
+              id: "call-after-peer",
+              state: expect.objectContaining({ status: "error" }),
+            }),
+          ],
+        }),
+      )
+    }),
+  )
+
+  it.effect("resets the step allowance when Dots peer input promotes with user steering", () =>
+    Effect.gen(function* () {
+      const session = yield* setup
+      const agents = yield* Agent.Service
+      yield* agents.transform((editor) =>
+        editor.update(Agent.ID.make("build"), (agent) => {
+          agent.steps = 2
+        }),
+      )
+      yield* admit(session, "Start work")
+      responses = [
+        reply.tool("call-before-mixed", "echo", { text: "before" }),
+        reply.tool("call-after-mixed", "echo", { text: "after" }),
+        reply.text("Fixture response", "text-mixed"),
+      ]
+
+      yield* promoteDuringFirstStep(session, [
+        session.synthetic({
+          sessionID,
+          text: "Peer reply",
+          description: "Dots message from Synthetic Dot",
+          metadata: { dots: dotsPeer("peer-item-mixed") },
+          delivery: "steer",
+        }),
+        session.prompt({ sessionID, text: "Change direction" }),
+      ])
+
+      expect(requests).toHaveLength(3)
+      expect(requests[1]?.toolChoice).toBeUndefined()
+      expect(requests[1]?.tools).not.toEqual([])
+      expect(requests[2]?.toolChoice).toMatchObject({ type: "none" })
+      expect(executions).toEqual(["before", "after"])
+    }),
+  )
+
+  it.effect("resets the step allowance when an ordinary synthetic input promotes without Dots attribution", () =>
+    Effect.gen(function* () {
+      const session = yield* setup
+      const agents = yield* Agent.Service
+      yield* agents.transform((editor) =>
+        editor.update(Agent.ID.make("build"), (agent) => {
+          agent.steps = 2
+        }),
+      )
+      yield* admit(session, "Start work")
+      responses = [
+        reply.tool("call-before-synthetic", "echo", { text: "before" }),
+        reply.tool("call-after-synthetic", "echo", { text: "after" }),
+        reply.text("Fixture response", "text-synthetic"),
+      ]
+
+      yield* promoteDuringFirstStep(session, [
+        session.synthetic({ sessionID, text: "Background work completed", delivery: "steer" }),
+      ])
 
       expect(requests).toHaveLength(3)
       expect(requests[1]?.toolChoice).toBeUndefined()
@@ -8235,6 +9078,7 @@ describe("SessionRunnerLLM", () => {
       })
       const blockingCompletion = yield* blocker
         .complete({
+          outcome: "completed",
           continuation: "full",
           tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
         })
@@ -8521,22 +9365,20 @@ describe("SessionRunnerLLM", () => {
     Effect.gen(function* () {
       const session = yield* setup
       const eventRuntime = yield* EventRuntime.Service
+      const scheduled = yield* Deferred.make<void>()
       const diagnostics: SessionCacheDiagnostics.Info[] = []
       const unsubscribe = yield* eventRuntime.listen((event) =>
-        Effect.sync(() => {
+        Effect.gen(function* () {
           if (event.type === SessionEvent.DiagnosticsUpdated.type)
             diagnostics.push((event as EventRuntime.Payload<typeof SessionEvent.DiagnosticsUpdated>).data.diagnostics)
+          if (event.type === SessionEvent.RetryScheduled.type) yield* Deferred.succeed(scheduled, undefined)
         }),
       )
       yield* admit(session, "Interrupt retry backoff")
       responseStream = Stream.fail(providerUnavailable())
 
       const run = yield* session.resume(sessionID).pipe(Effect.forkChild)
-      while (requests.length < 1) yield* Effect.yieldNow
-      // The retryable attempt started a step and scheduled its backoff; interrupt now, while the
-      // scheduled delay is the only thing in flight.
-      yield* TestClock.adjust("1 millis")
-      while (!(yield* recordedEventTypes(sessionID)).includes("session.retry.scheduled.1")) yield* Effect.yieldNow
+      yield* Deferred.await(scheduled)
       yield* session.interrupt(sessionID)
       const exit = yield* Fiber.await(run)
       expect(Exit.isFailure(exit) && Cause.hasInterruptsOnly(exit.cause)).toBe(true)
@@ -8549,8 +9391,12 @@ describe("SessionRunnerLLM", () => {
       expect(assistant.time.completed).toBeDefined()
       expect((yield* session.snapshot(sessionID)).generationSpeed?.latest).toBeUndefined()
       expect((yield* session.snapshot(sessionID)).generationSpeed?.recent).toEqual([])
-      expect(diagnostics).toHaveLength(1)
-      expect(diagnostics.at(-1)?.generationSpeed).toEqual((yield* session.snapshot(sessionID)).generationSpeed)
+      expect(diagnostics.length).toBeGreaterThan(0)
+      expect(diagnostics.every((value) => value.generationSpeed?.live?.sample === undefined)).toBe(true)
+      expect(diagnostics.at(-1)?.generationSpeed).toEqual({
+        ...defined((yield* session.snapshot(sessionID)).generationSpeed),
+        live: { requestID: expect.stringMatching(/^prq_/), attempt: 1, phase: "failed" },
+      })
       yield* unsubscribe
       const events = yield* recordedStepSettlementEvents(sessionID, assistant.id)
       expect(events.filter((event) => event.type === "session.step.started.1")).toHaveLength(1)
@@ -8602,6 +9448,11 @@ describe("SessionRunnerLLM", () => {
       Effect.gen(function* () {
         const session = yield* setup
         const database = yield* Database.Service
+        const events = yield* EventRuntime.Service
+        const scheduled = yield* Deferred.make<void>()
+        const unsubscribe = yield* events.listen((event) =>
+          event.type === SessionEvent.RetryScheduled.type ? Deferred.succeed(scheduled, undefined) : Effect.void,
+        )
         const consent = yield* TelemetryConsent.make(database.db)
         yield* consent.set({ enabled, noticeVersion: 1 })
         yield* admit(session, "Measure delayed retry")
@@ -8629,13 +9480,15 @@ describe("SessionRunnerLLM", () => {
           ),
         ]
         const run = yield* session.resume(sessionID).pipe(Effect.forkChild)
-        while (requests.length < 1) yield* Effect.yieldNow
+        yield* Deferred.await(scheduled)
         yield* TestClock.adjust("2 seconds")
         yield* Fiber.join(run)
+        yield* unsubscribe
         const ledger = yield* SessionProviderRequest.Service
         const timing = (yield* ledger.recentSteps(sessionID)).at(-1)?.timing
         expect(timing?.generatedTokens).toBe(10)
         expect(timing?.observedGenerationDurationNs).toBe(1_500_000_000)
+        expect(timing?.receivedOutput).toBeUndefined()
         if (enabled) {
           expect(timing).toMatchObject({ firstOutputMs: 2050, totalMs: 3550, retryWaitMs: 2000 })
           return
@@ -8728,6 +9581,47 @@ describe("SessionRunnerLLM", () => {
       expect(requests).toHaveLength(2)
     }),
   )
+
+  it.effect("keeps exponential backoff when the provider delay is shorter", () =>
+    Effect.gen(function* () {
+      const session = yield* setup
+      yield* admit(session, "Retry with a short provider delay")
+      responseStream = Stream.fail(rateLimited(1_000))
+      response = reply.text("Recovered", "short-retry-after-success")
+
+      const run = yield* session.resume(sessionID).pipe(Effect.forkChild)
+      while (requests.length < 1) yield* Effect.yieldNow
+      yield* TestClock.adjust("1999 millis")
+      expect(requests).toHaveLength(1)
+      yield* TestClock.adjust("1 millis")
+      yield* Fiber.join(run)
+      expect(requests).toHaveLength(2)
+    }),
+  )
+
+  for (const delay of [120_000, 120_001])
+    it.effect(`handles a provider retry-after of ${delay} milliseconds`, () =>
+      Effect.gen(function* () {
+        const session = yield* setup
+        yield* admit(session, "Respect the provider retry ceiling")
+        const failure = rateLimited(delay)
+        responseStream = Stream.fail(failure)
+        response = reply.text("Recovered", "ceiling-retry-after-success")
+
+        const run = yield* session.resume(sessionID).pipe(Effect.forkChild)
+        while (requests.length < 1) yield* Effect.yieldNow
+        if (delay > 120_000) {
+          expect(yield* Fiber.join(run).pipe(Effect.flip)).toBe(failure)
+          expect(requests).toHaveLength(1)
+        } else {
+          yield* TestClock.adjust("119999 millis")
+          expect(requests).toHaveLength(1)
+          yield* TestClock.adjust("1 millis")
+          yield* Fiber.join(run)
+          expect(requests).toHaveLength(2)
+        }
+      }),
+    )
 
   it.effect("retries a recognized provider error event before observable output", () =>
     Effect.gen(function* () {
@@ -9497,7 +10391,7 @@ describe("SessionRunnerLLM", () => {
     }),
   )
 
-  it.effect("stops after ten total retry attempts with capped exponential backoff", () =>
+  it.effect("stops after three total retry attempts with exponential backoff", () =>
     Effect.gen(function* () {
       const session = yield* setup
       yield* admit(session, "Exhaust retries")
@@ -9505,15 +10399,12 @@ describe("SessionRunnerLLM", () => {
 
       const run = yield* session.resume(sessionID).pipe(Effect.forkChild)
       while (requests.length < 1) yield* Effect.yieldNow
-      for (const [index, delay] of [2_000, 4_000, 8_000, 16_000, 32_000, 64_000, 120_000, 120_000, 120_000].entries()) {
+      for (const [index, delay] of [2_000, 4_000].entries()) {
         yield* TestClock.adjust(delay)
-        while (requests.length < index + 2) {
-          if (run.pollUnsafe() !== undefined) break
-          yield* Effect.yieldNow
-        }
+        while (requests.length < index + 2) yield* Effect.yieldNow
       }
       expect(yield* Fiber.join(run).pipe(Effect.flip)).toBe(streamFailure)
-      expect(requests).toHaveLength(10)
+      expect(requests).toHaveLength(3)
 
       const database = (yield* Database.Service).db
       const retries = yield* database
@@ -9526,13 +10417,6 @@ describe("SessionRunnerLLM", () => {
       expect(retries.map((event) => event.data)).toMatchObject([
         { attempt: 2, at: 2_000 },
         { attempt: 3, at: 6_000 },
-        { attempt: 4, at: 14_000 },
-        { attempt: 5, at: 30_000 },
-        { attempt: 6, at: 62_000 },
-        { attempt: 7, at: 126_000 },
-        { attempt: 8, at: 246_000 },
-        { attempt: 9, at: 366_000 },
-        { attempt: 10, at: 486_000 },
       ])
       expect((yield* recordedEventTypes(sessionID)).filter((type) => type === "session.step.started.1")).toHaveLength(1)
       const assistant = requireAssistant(yield* session.context(sessionID))
@@ -9551,7 +10435,7 @@ describe("SessionRunnerLLM", () => {
       ).toEqual([
         {
           request: 1,
-          attempts: 10,
+          attempts: 3,
           invalidation: "retry-fallback",
           continuation: "fallback",
         },
@@ -9630,6 +10514,127 @@ describe("SessionRunnerLLM", () => {
     }),
   )
 
+  for (const route of [
+    { provider: "google", id: "ai-sdk:@ai-sdk/google", retain: true, base: Gemini.route },
+    { provider: "antigravity", id: "ai-sdk:@ai-sdk/google", retain: false, base: Gemini.route },
+    { provider: "google", id: "gemini", retain: false, base: Gemini.route },
+    { provider: "google-vertex", id: "google-vertex-gemini", retain: false, base: Gemini.route },
+    { provider: "google-vertex", id: "ai-sdk:@ai-sdk/google-vertex", retain: true, base: Gemini.route },
+    { provider: "anthropic", id: "anthropic-messages", retain: false, base: AnthropicMessages.route },
+    { provider: "anthropic", id: "ai-sdk:@ai-sdk/anthropic", retain: false, base: AnthropicMessages.route },
+    { provider: "google-vertex", id: "ai-sdk:@ai-sdk/google-vertex/anthropic", retain: false, base: AnthropicMessages.route },
+    { provider: "openai", id: "openai-responses", retain: true, base: OpenAIResponses.route },
+    { provider: "openai", id: "openai-responses-websocket", retain: true, base: OpenAIResponses.route },
+    { provider: "openai", id: "openai-codex-responses", retain: true, base: OpenAIResponses.route },
+    { provider: "openai", id: "openai-codex-websocket-responses", retain: true, base: OpenAIResponses.route },
+    { provider: "openai", id: "ai-sdk:@ai-sdk/openai", retain: true, base: OpenAIResponses.route },
+    { provider: "openrouter", id: "openrouter-responses", retain: true, base: routes[0] },
+    { provider: "amazon-bedrock", id: "bedrock-converse", retain: false, base: BedrockConverse.route },
+    { provider: "compatible", id: "openai-compatible-chat", retain: false, base: OpenAIChat.route },
+    { provider: "cursor", id: "ai-sdk:cursor-opencode-provider", retain: false, base: OpenAIChat.route },
+  ]) {
+    for (const mode of ["terminal recovery", "step limit"] as const) {
+      it.effect(`disabled-tool declarations for ${route.provider} ${route.id} at ${mode}`, () =>
+        Effect.gen(function* () {
+          yield* setup
+          currentModel = Model.make({
+            id: "fixture-model",
+            provider: route.provider,
+            route: route.base.with({ id: route.id, limits: testLimits }),
+          })
+          const agents = yield* Agent.Service
+          yield* agents.transform((draft) =>
+            draft.update(Agent.ID.make("build"), (agent) => {
+              agent.steps = 2
+            }),
+          )
+          const contexts = yield* SessionContext.Service
+          const modelRequests = yield* SessionModelRequest.Service
+          const selected = yield* contexts.select(sessionID)
+          const database = yield* Database.Service
+          const events = yield* EventRuntime.Service
+          yield* InstructionState.prepare(database.db, events, selected.instructions, sessionID)
+          const context = yield* contexts.load(selected)
+          const messages = [
+            Message.user("Continue after the earlier tool result"),
+            Message.assistant([{ type: "tool-call", id: "call-earlier", name: "echo", input: { text: "earlier" } }]),
+            Message.tool({ id: "call-earlier", name: "echo", result: "earlier" }),
+          ]
+          const normal = yield* modelRequests.prepare({ context, messages, step: 1 })
+          const disabled = yield* modelRequests.prepare({
+            context,
+            messages,
+            step: mode === "step limit" ? 2 : 1,
+            terminalResponseRecovery: mode === "terminal recovery",
+          })
+
+          expect(normal.request.tools.some((tool) => tool.name === "echo")).toBeTrue()
+          expect(normal.resolveToolCall("echo").type).toBe("settle")
+          expect(disabled.request.tools).toEqual(route.retain ? normal.request.tools : [])
+          if (route.retain) expect(disabled.cache.toolDigest).toBe(normal.cache.toolDigest)
+          expect(disabled.request.toolChoice).toMatchObject({ type: "none" })
+          expect(disabled.request.messages).toEqual(normal.request.messages)
+          if (route.retain && !route.id.startsWith("ai-sdk:")) {
+            const normalWire = yield* LLMClient.prepare<OpenAIResponses.OpenAIResponsesBody>(normal.request)
+            const disabledWire = yield* LLMClient.prepare<OpenAIResponses.OpenAIResponsesBody>(disabled.request)
+            expect(disabledWire.body.tools).toEqual(normalWire.body.tools)
+            expect(disabledWire.body.tools?.some((tool) => "name" in tool && tool.name === "echo")).toBeTrue()
+            expect(disabledWire.body.tool_choice).toBe("none")
+          }
+          if (route.provider === "antigravity") {
+            const disabledWire = yield* LLMClient.prepare<Gemini.GeminiBody>(disabled.request)
+            expect(disabledWire.body.tools).toBeUndefined()
+            expect(disabledWire.body.toolConfig).toEqual({ functionCallingConfig: { mode: "NONE" } })
+          }
+          expect(disabled.resolveToolCall("echo")).toMatchObject({
+            type: "reject",
+            error: {
+              type: "tool.execution",
+              message:
+                mode === "terminal recovery"
+                  ? "Tools are disabled for terminal response recovery"
+                  : "Tools are disabled after the maximum agent steps",
+            },
+          })
+          expect(executions).toEqual([])
+        }),
+      )
+    }
+  }
+
+  for (const item of [
+    { name: "Google", provider: "google", route: Gemini.route.with({ id: "ai-sdk:@ai-sdk/google" }), declared: true },
+    { name: "Antigravity Gemini", provider: "antigravity", route: Gemini.route.with({ id: "ai-sdk:@ai-sdk/google" }), declared: false },
+    { name: "Codex", provider: "openai", route: OpenAIResponses.route.with({ id: "openai-codex-responses" }), declared: true },
+    { name: "OpenAI SDK", provider: "openai", route: OpenAIResponses.route.with({ id: "ai-sdk:@ai-sdk/openai" }), declared: true },
+  ]) {
+    it.effect(`rejects ${item.declared ? "a declared" : "an undeclared"} ${item.name} tool during terminal recovery without executing it`, () =>
+      Effect.gen(function* () {
+        const session = yield* setup
+        currentModel = Model.make({
+          id: "fixture-model",
+          provider: item.provider,
+          route: item.route.with({ limits: testLimits }),
+        })
+        yield* admit(session, "Answer without executing tools")
+        responses = [reply.silence(), reply.tool("call-recovery-tool", "echo", { text: "must not execute" })]
+
+        yield* session.resume(sessionID)
+
+        expect(requests).toHaveLength(2)
+        expect(requests[0].tools.some((tool) => tool.name === "echo")).toBeTrue()
+        expect(requests[1].tools).toEqual(item.declared ? requests[0].tools : [])
+        expect(requests[1].toolChoice).toMatchObject({ type: "none" })
+        expect(executions).toEqual([])
+        expect(requireAssistant((yield* session.context(sessionID)).slice(-1))).toMatchObject({
+          finish: "error",
+          error: { type: "provider.invalid-output", message: noAnswerAfterRecovery },
+          content: [{ type: "tool", id: "call-recovery-tool", executed: false, state: { status: "error", error: { message: "Tools are disabled for terminal response recovery" } } }],
+        })
+      }),
+    )
+  }
+
   it.effect("recovers terminal silence with one text-only terminal response step", () =>
     Effect.gen(function* () {
       const session = yield* setup
@@ -9691,6 +10696,142 @@ describe("SessionRunnerLLM", () => {
       })
     }),
   )
+
+  for (const transport of ["http", "websocket"] as const) {
+    it.effect(
+      `replays stateless API-key Responses reasoning and executed tools across ${transport} Session turns`, () =>
+      Effect.gen(function* () {
+        const session = yield* setup
+        efficiencyConfig = new ConfigEfficiency.Info({ openai_responses_state: "stateless" })
+        const id = CatalogModel.ID.make("gpt-6.1")
+        catalogModel = CatalogModel.Info.make({
+          ...CatalogModel.Info.empty(Provider.ID.openai, id),
+          modelID: CatalogModel.ID.make("gpt-6.1-sol"),
+          package:
+            transport === "http" ? Provider.aisdk("@ai-sdk/openai") : "@ycoding-ai/ai/providers/openai/responses",
+          settings: { apiKey: "fixture-key", transport },
+          variants: ["low", "high"].map((effort) => ({
+            id: CatalogModel.VariantID.make(effort),
+            settings:
+              transport === "http"
+                ? { reasoningEffort: effort }
+                : { providerOptions: { openai: { reasoningEffort: effort } } },
+          })),
+          limit: testLimits,
+        })
+        const services = yield* Layer.build(
+          AppNodeBuilder.build(
+            LayerNode.group([SessionRunnerModel.node, Credential.node, Integration.node, Catalog.node, Agent.node]),
+            [[Location.node, Location.boundNode({ directory: runnerDirectory })]],
+          ),
+        )
+        const credentials = Context.get(services, Credential.Service)
+        const realCatalog = Context.get(services, Catalog.Service)
+        yield* realCatalog.transform((draft) =>
+          draft.model.update(Provider.ID.openai, id, (item) => {
+            item.package = catalogModel!.package
+            item.modelID = catalogModel!.modelID
+            item.settings = { apiKey: "fixture-key", transport }
+            item.variants = transport === "http"
+              ? ["low", "high"].map((effort) => ({
+                  id: CatalogModel.VariantID.make(effort),
+                  settings: { reasoningEffort: effort },
+                }))
+              : ["low", "high"].map((effort) => ({
+                  id: CatalogModel.VariantID.make(effort),
+                  settings: { providerOptions: { openai: { reasoningEffort: effort } } },
+                }))
+            item.limit = testLimits
+            item.enabled = true
+          }),
+        )
+        const credential = yield* credentials.create({
+          integrationID: Integration.ID.make("openai"),
+          label: "Fixture",
+          value: Credential.Key.make({ type: "key", key: "fixture-key" }),
+        })
+        yield* credentials.activate(credential.id)
+        actualModelResolver = Context.get(services, SessionRunnerModel.Service)
+        const select = (effort: "low" | "high", profile?: string) =>
+          session.switchModel({
+            sessionID,
+            model: {
+              providerID: Provider.ID.openai,
+              id,
+              variant: CatalogModel.VariantID.make(effort),
+              ...(profile ? { profile } : {}),
+            },
+          })
+        expect(yield* select("low")).toEqual({ status: "switched" })
+        const defaultResolved = yield* actualModelResolver.resolve(yield* session.get(sessionID))
+        const call = {
+          type: "function_call", id: "fc_fixture", call_id: "call_fixture", name: "echo",
+          arguments: '{"text":"fixture-result"}',
+        }
+        const reason = {
+          type: "reasoning", id: "rs_fixture", encrypted_content: "fixture-ciphertext",
+          summary: [{ type: "summary_text", text: "Fixture reasoning" }],
+        }
+        const stream = (items: unknown[]) => items.map((item) => `data: ${JSON.stringify(item)}\n\n`).join("")
+        nativeResponses = [
+          stream([
+            { type: "response.reasoning_summary_text.delta", item_id: "rs_fixture", delta: "Fixture reasoning" },
+            { type: "response.output_item.done", item: reason },
+            { type: "response.output_item.added", item: { ...call, arguments: "" } },
+            { type: "response.function_call_arguments.delta", item_id: "fc_fixture", delta: call.arguments },
+            { type: "response.output_item.done", item: call },
+            { type: "response.completed", response: { id: "resp_first" } },
+          ]),
+          stream([
+            { type: "response.output_text.delta", item_id: "msg_second", delta: "Tool finished" },
+            { type: "response.completed", response: { id: "resp_second" } },
+          ]),
+          stream([
+            { type: "response.output_text.delta", item_id: "msg_third", delta: "Continued" },
+            { type: "response.completed", response: { id: "resp_third" } },
+          ]),
+        ]
+        yield* admit(session, "Use the fixture tool")
+        yield* session.resume(sessionID)
+        expect(executions).toEqual(["fixture-result"])
+        expect(nativeRequests).toHaveLength(2)
+        expect(yield* select("high", "Fixture")).toEqual({ status: "switched" })
+        const namedResolved = yield* actualModelResolver.resolve(yield* session.get(sessionID))
+        expect(namedResolved.ref.profile).toBe("Fixture")
+        expect(namedResolved.accountIdentityDigest).toBe(defaultResolved.accountIdentityDigest)
+        yield* admit(session, "Continue after the tool")
+        yield* session.resume(sessionID)
+        expect(nativeRequests).toHaveLength(3)
+        expect(nativeRequests.map((request) => request.transport)).toEqual([transport, transport, transport])
+        const endpoint = transport === "http"
+          ? "https://api.openai.com/v1/responses"
+          : "wss://api.openai.com/v1/responses"
+        expect(nativeRequests.map((request) => request.url)).toEqual([endpoint, endpoint, endpoint])
+        const bodies = nativeRequests.map((request) => {
+          const body = request.body
+          if (typeof body !== "object" || body === null || !("input" in body) || !Array.isArray(body.input))
+            throw new Error("Expected Responses input")
+          return {
+            input: body.input as unknown[],
+            store: "store" in body ? body.store : undefined,
+            prompt_cache_key: "prompt_cache_key" in body ? body.prompt_cache_key : undefined,
+            reasoning: "reasoning" in body ? body.reasoning : undefined,
+          }
+        })
+        expect(bodies.map((body) => body.store)).toEqual([false, false, false])
+        expect(typeof bodies[0]?.prompt_cache_key).toBe("string")
+        expect(bodies[0]?.prompt_cache_key).not.toBe("")
+        expect(bodies[1]?.prompt_cache_key).toBe(bodies[0]?.prompt_cache_key)
+        expect(bodies[2]?.prompt_cache_key).toBe(bodies[0]?.prompt_cache_key)
+        expect(bodies[1]?.input.slice(0, bodies[0]?.input.length)).toEqual(bodies[0]?.input)
+        expect(bodies[2]?.input.slice(0, bodies[1]?.input.length)).toEqual(bodies[1]?.input)
+        expect(JSON.stringify(bodies[1]?.input)).toContain("fixture-ciphertext")
+        expect(JSON.stringify(bodies[1]?.input)).toContain("fixture-result")
+        expect(bodies[0]?.reasoning).toMatchObject({ effort: "low" })
+        expect(bodies[2]?.input).toContainEqual({ type: "configuration_update", reasoning: { effort: "high" } })
+      }),
+    )
+  }
 
   for (const recovery of [false, true]) {
     it.effect(
@@ -9784,7 +10925,7 @@ describe("SessionRunnerLLM", () => {
     }),
   )
 
-  it.effect("fails provider-executed tool-only terminal response recovery without a third request", () =>
+  it.effect("settles provider-executed tool-only terminal response recovery as incomplete without a third request", () =>
     Effect.gen(function* () {
       const session = yield* setup
       yield* admit(session, "Answer without hosted tools")
@@ -9809,13 +10950,12 @@ describe("SessionRunnerLLM", () => {
         ],
       ]
 
-      expect((yield* session.resume(sessionID).pipe(Effect.flip)).message).toBe(
-        "The provider returned no answer after text-only recovery. Retry the request or choose another model.",
-      )
+      yield* session.resume(sessionID)
 
       expect(requests).toHaveLength(2)
       expect(requireAssistant((yield* session.context(sessionID)).slice(-1))).toMatchObject({
         finish: "error",
+        error: { type: "provider.invalid-output", message: noAnswerAfterRecovery },
         content: [{ type: "tool", id: "call-hosted-recovery", executed: true, state: { status: "completed" } }],
       })
     }),
@@ -9877,16 +11017,10 @@ describe("SessionRunnerLLM", () => {
         ),
       ).toMatchObject([
         { finish: "stop", content: [] },
-        {
-          finish: "error",
-          error: {
-            type: "provider.invalid-output",
-            message:
-              "The provider returned no answer after text-only recovery. Retry the request or choose another model.",
-          },
-        },
+        { finish: "stop", content: [] },
         { finish: "stop", content: [{ type: "text", text: "Steered answer" }] },
       ])
+      expect(yield* recordedEventTypes(sessionID)).not.toContain("session.step.failed.1")
     }),
   )
 
@@ -9927,51 +11061,181 @@ describe("SessionRunnerLLM", () => {
     }),
   )
 
-  for (const content of ["empty", "reasoning-only"] as const) {
-    it.effect(`fails repeated ${content} responses without a third response step`, () =>
+  for (const kind of ["text", "reasoning"] as const) {
+    it.effect(`settles whitespace-only ${kind} after recovery as incomplete without a third request`, () =>
       Effect.gen(function* () {
         const session = yield* setup
         yield* admit(session, "Answer once")
-        responses = ["initial", "recovery"].map((id) =>
-          content === "empty" ? reply.silence() : fragmentFixture("reasoning", id, ["Thinking"]).completeEvents,
-        )
+        responses = [reply.silence(), fragmentFixture(kind, "blank-recovery", [" \n\t"]).completeEvents]
 
-        expect((yield* session.resume(sessionID).pipe(Effect.flip)).message).toBe(
-          "The provider returned no answer after text-only recovery. Retry the request or choose another model.",
-        )
+        yield* session.resume(sessionID)
 
         expect(requests).toHaveLength(2)
-        expect((yield* recordedEventTypes(sessionID)).filter((type) => type === "session.step.started.1")).toHaveLength(
-          2,
-        )
-        expect((yield* recordedEventTypes(sessionID)).filter((type) => type === "session.step.failed.1")).toHaveLength(
-          1,
-        )
-        expect((yield* session.context(sessionID)).filter((message) => message.type === "assistant")).toMatchObject([
-          { finish: "stop", content: content === "empty" ? [] : [{ type: "reasoning", text: "Thinking" }] },
-          { finish: "error", content: content === "empty" ? [] : [{ type: "reasoning", text: "Thinking" }] },
-        ])
+        expect(requests[1]?.toolChoice).toMatchObject({ type: "none" })
+        expect(executions).toEqual([])
+        expect(requireAssistant((yield* session.context(sessionID)).slice(-1))).toMatchObject({
+          finish: "error",
+          error: { type: "provider.invalid-output", message: noAnswerAfterRecovery },
+          content: [{ type: kind, text: " \n\t" }],
+        })
+        expect(yield* recordedEventTypes(sessionID)).not.toContain("session.execution.failed.1")
       }),
     )
   }
 
-  it.effect("fails a local tool emitted during terminal response recovery without executing it", () =>
+  it.effect("ends repeated explicit empty stop responses as a silent reply without a third response step", () =>
+    Effect.gen(function* () {
+      const session = yield* setup
+      yield* admit(session, "Acknowledge only if needed")
+      responses = [reply.silence(), reply.silence()]
+
+      yield* session.resume(sessionID)
+
+      expect(requests).toHaveLength(2)
+      const types = yield* recordedEventTypes(sessionID)
+      expect(types.filter((type) => type === "session.step.started.1")).toHaveLength(2)
+      expect(types).not.toContain("session.step.failed.1")
+      expect(types).not.toContain("session.execution.failed.1")
+      expect((yield* session.context(sessionID)).filter((message) => message.type === "assistant")).toMatchObject([
+        { finish: "stop", content: [] },
+        { finish: "stop", content: [] },
+      ])
+    }),
+  )
+
+  it.effect("settles repeated reasoning-only responses as incomplete, not as an answer, without a third step", () =>
+    Effect.gen(function* () {
+      const session = yield* setup
+      yield* admit(session, "Answer once")
+      responses = ["initial", "recovery"].map((id) => fragmentFixture("reasoning", id, ["Thinking"]).completeEvents)
+
+      yield* session.resume(sessionID)
+
+      expect(requests).toHaveLength(2)
+      const types = yield* recordedEventTypes(sessionID)
+      expect(types.filter((type) => type === "session.step.started.1")).toHaveLength(2)
+      expect(types.filter((type) => type === "session.step.failed.1")).toHaveLength(1)
+      expect(types).not.toContain("session.execution.failed.1")
+      const assistants = (yield* session.context(sessionID)).filter((message) => message.type === "assistant")
+      expect(assistants).toMatchObject([
+        { finish: "stop", content: [{ type: "reasoning", text: "Thinking" }] },
+        {
+          finish: "error",
+          error: { type: "provider.invalid-output", message: noAnswerAfterRecovery },
+          content: [{ type: "reasoning", text: "Thinking" }],
+        },
+      ])
+      expect(assistants.some((message) => message.content.some((part) => part.type === "text"))).toBe(false)
+    }),
+  )
+
+  it.effect("keeps an unknown finish reason and settles repeated unknown-finish endings as incomplete", () =>
+    Effect.gen(function* () {
+      const session = yield* setup
+      yield* admit(session, "Answer once")
+      const unknownFinish = (id: string) =>
+        fragmentFixture("reasoning", id, ["Thinking"]).completeEvents.map((event) =>
+          LLMEvent.is.stepFinish(event)
+            ? LLMEvent.stepFinish({ index: event.index, reason: "unknown" })
+            : LLMEvent.is.finish(event)
+              ? LLMEvent.finish({ reason: "unknown" })
+              : event,
+        )
+      responses = [unknownFinish("initial"), unknownFinish("recovery")]
+
+      yield* session.resume(sessionID)
+
+      expect(requests).toHaveLength(2)
+      const assistants = (yield* session.context(sessionID)).filter((message) => message.type === "assistant")
+      expect(assistants).toMatchObject([
+        { finish: "unknown", content: [{ type: "reasoning", text: "Thinking" }] },
+        { finish: "error", error: { type: "provider.invalid-output", message: noAnswerAfterRecovery } },
+      ])
+      expect(assistants.map((message) => message.finish)).not.toContain("stop")
+      expect(yield* recordedEventTypes(sessionID)).not.toContain("session.execution.failed.1")
+    }),
+  )
+
+  it.effect("answers after an unknown-finish reasoning-only ending through one recovery request", () =>
+    Effect.gen(function* () {
+      const session = yield* setup
+      yield* admit(session, "Answer once")
+      responses = [
+        fragmentFixture("reasoning", "initial", ["Thinking"]).completeEvents.map((event) =>
+          LLMEvent.is.stepFinish(event)
+            ? LLMEvent.stepFinish({ index: event.index, reason: "unknown" })
+            : LLMEvent.is.finish(event)
+              ? LLMEvent.finish({ reason: "unknown" })
+              : event,
+        ),
+        reply.text("Recovered answer", "text-after-unknown"),
+      ]
+
+      yield* session.resume(sessionID)
+
+      expect(requests).toHaveLength(2)
+      expect((yield* session.context(sessionID)).filter((message) => message.type === "assistant")).toMatchObject([
+        { finish: "unknown", content: [{ type: "reasoning", text: "Thinking" }] },
+        { finish: "stop", content: [{ type: "text", text: "Recovered answer" }] },
+      ])
+    }),
+  )
+
+  it.effect("settles a local tool emitted during terminal response recovery without executing it", () =>
     Effect.gen(function* () {
       const session = yield* setup
       yield* admit(session, "Answer without tools")
       responses = [reply.silence(), reply.tool("call-recovery-tool", "echo", { text: "must not execute" })]
 
-      expect((yield* session.resume(sessionID).pipe(Effect.flip)).message).toBe(
-        "Tools are disabled for terminal response recovery",
-      )
+      yield* session.resume(sessionID)
 
       expect(requests).toHaveLength(2)
       expect(executions).toEqual([])
       expect(requireAssistant((yield* session.context(sessionID)).slice(-1))).toMatchObject({
         finish: "error",
-        error: { type: "tool.execution", message: "Tools are disabled for terminal response recovery" },
-        content: [{ type: "tool", id: "call-recovery-tool", state: { status: "error" } }],
+        error: { type: "provider.invalid-output", message: noAnswerAfterRecovery },
+        content: [{ type: "tool", id: "call-recovery-tool", executed: false, state: { status: "error", error: { message: "Tools are disabled for terminal response recovery" } } }],
       })
+    }),
+  )
+
+  it.effect("settles rejected recovery tools and partial text after an unknown ending without another request", () =>
+    Effect.gen(function* () {
+      const session = yield* setup
+      yield* admit(session, "Answer once")
+      const unknown = fragmentFixture("reasoning", "unknown", ["Thinking"]).completeEvents.map((event) =>
+        LLMEvent.is.stepFinish(event)
+          ? LLMEvent.stepFinish({ index: event.index, reason: "unknown" })
+          : LLMEvent.is.finish(event)
+            ? LLMEvent.finish({ reason: "unknown" })
+            : event,
+      )
+      responses = [unknown, [
+        LLMEvent.stepStart({ index: 0 }),
+        LLMEvent.textStart({ id: "partial" }),
+        LLMEvent.textDelta({ id: "partial", text: "Partial answer" }),
+        LLMEvent.textEnd({ id: "partial" }),
+        LLMEvent.toolCall({ id: "call-one", name: "echo", input: { text: "one" } }),
+        LLMEvent.toolCall({ id: "call-two", name: "echo", input: { text: "two" } }),
+        LLMEvent.stepFinish({ index: 0, reason: "tool-calls" }),
+        LLMEvent.finish({ reason: "tool-calls" }),
+      ], reply.text("Must not run", "third")]
+
+      yield* session.resume(sessionID)
+
+      expect(requests).toHaveLength(2)
+      expect(requests[1]?.toolChoice).toMatchObject({ type: "none" })
+      expect(executions).toEqual([])
+      const assistants = (yield* session.context(sessionID)).filter((message) => message.type === "assistant")
+      expect(assistants).toMatchObject([
+        { finish: "unknown", content: [{ type: "reasoning", text: "Thinking" }] },
+        { finish: "error", error: { type: "provider.invalid-output", message: noAnswerAfterRecovery }, content: [
+          { type: "text", text: "Partial answer" },
+          { type: "tool", id: "call-one", executed: false, state: { status: "error", error: { message: "Tools are disabled for terminal response recovery" } } },
+          { type: "tool", id: "call-two", executed: false, state: { status: "error", error: { message: "Tools are disabled for terminal response recovery" } } },
+        ] },
+      ])
+      expect(yield* recordedEventTypes(sessionID)).not.toContain("session.execution.failed.1")
     }),
   )
 
@@ -10005,7 +11269,84 @@ describe("SessionRunnerLLM", () => {
     }),
   )
 
-  it.effect("fails missing step settlement after assistant text without recovery", () =>
+  it.effect("recovers once after missing step settlement with assistant text and keeps the partial text", () =>
+    Effect.gen(function* () {
+      const session = yield* setup
+      yield* admit(session, "Answer directly")
+      const unsettled = (id: string, text: string) => [
+        LLMEvent.stepStart({ index: 0 }),
+        LLMEvent.textStart({ id }),
+        LLMEvent.textDelta({ id, text }),
+        LLMEvent.textEnd({ id }),
+      ]
+      responses = [unsettled("text-unsettled", "Partial answer"), reply.text("Completed answer", "text-completed")]
+
+      yield* session.resume(sessionID)
+
+      expect(requests).toHaveLength(2)
+      expect(requests[1]?.tools).toEqual([])
+      expect(JSON.stringify(requests[1]?.messages)).not.toContain("Partial answer")
+      expect((yield* session.context(sessionID)).filter((message) => message.type === "assistant")).toMatchObject([
+        {
+          finish: "error",
+          error: { type: "provider.invalid-output", message: "Provider did not settle the step" },
+          content: [{ type: "text", text: "Partial answer" }],
+        },
+        { finish: "stop", content: [{ type: "text", text: "Completed answer" }] },
+      ])
+    }),
+  )
+
+  it.effect("continues the tool loop when a step ends without settlement after a completed local tool call", () =>
+    Effect.gen(function* () {
+      const session = yield* setup
+      yield* admit(session, "Use the echo tool")
+      responses = [
+        [
+          LLMEvent.stepStart({ index: 0 }),
+          LLMEvent.toolCall({ id: "call-unsettled-after-call", name: "echo", input: { text: "ran" } }),
+        ],
+        reply.text("Saw the result", "text-after-unsettled-call"),
+      ]
+
+      yield* session.resume(sessionID)
+
+      expect(requests).toHaveLength(2)
+      expect(executions).toEqual(["ran"])
+      expect(requests[1]?.tools).not.toEqual([])
+      expect((yield* session.context(sessionID)).filter((message) => message.type === "assistant")).toMatchObject([
+        { finish: "error", error: { type: "provider.invalid-output", message: "Provider did not settle the step" } },
+        { finish: "stop", content: [{ type: "text", text: "Saw the result" }] },
+      ])
+    }),
+  )
+
+  it.effect("never executes a tool input that ends without a call or a settlement and closes the step incomplete", () =>
+    Effect.gen(function* () {
+      const session = yield* setup
+      yield* admit(session, "Use the echo tool")
+      responses = [
+        fragmentFixture("tool input", "call-unsettled-input", ['{"text":"never']).partialEvents,
+        reply.text("Answered after recovery", "text-after-unsettled-tool-input"),
+      ]
+
+      yield* session.resume(sessionID)
+
+      expect(requests).toHaveLength(2)
+      expect(executions).toEqual([])
+      const assistants = (yield* session.context(sessionID)).filter((message) => message.type === "assistant")
+      expect(assistants).toMatchObject([
+        {
+          finish: "error",
+          error: { type: "provider.invalid-output", message: "Provider did not settle the step" },
+          content: [{ type: "tool", id: "call-unsettled-input", state: { status: "error" } }],
+        },
+        { finish: "stop", content: [{ type: "text", text: "Answered after recovery" }] },
+      ])
+    }),
+  )
+
+  it.effect("settles repeated missing step settlement with assistant text as incomplete without a third request", () =>
     Effect.gen(function* () {
       const session = yield* setup
       yield* admit(session, "Answer directly")
@@ -10016,14 +11357,21 @@ describe("SessionRunnerLLM", () => {
         LLMEvent.textEnd({ id: "text-unsettled" }),
       ]
 
-      expect((yield* session.resume(sessionID).pipe(Effect.flip)).message).toBe("Provider did not settle the step")
+      yield* session.resume(sessionID)
 
-      expect(requests).toHaveLength(1)
-      expect(requireAssistant(yield* session.context(sessionID))).toMatchObject({
-        finish: "error",
-        error: { type: "provider.invalid-output", message: "Provider did not settle the step" },
-        content: [{ type: "text", text: "Partial answer" }],
-      })
+      expect(requests).toHaveLength(2)
+      const types = yield* recordedEventTypes(sessionID)
+      expect(types.filter((type) => type === "session.step.failed.1")).toHaveLength(2)
+      expect(types).not.toContain("session.step.ended.1")
+      expect(types).not.toContain("session.execution.failed.1")
+      expect((yield* session.context(sessionID)).filter((message) => message.type === "assistant")).toMatchObject([
+        { finish: "error", content: [{ type: "text", text: "Partial answer" }] },
+        {
+          finish: "error",
+          error: { type: "provider.invalid-output", message: "Provider did not settle the step" },
+          content: [{ type: "text", text: "Partial answer" }],
+        },
+      ])
     }),
   )
 
@@ -10497,7 +11845,8 @@ describe("SessionRunnerLLM", () => {
     }),
   )
 
-  const incompleteToolInputMessage = "Tool call arguments were incomplete when the provider ended the step and were not executed. Retry the call."
+  const incompleteToolInputMessage =
+    "Tool call arguments were incomplete when the provider ended the step and were not executed. Retry the call."
   const incompleteToolInput = (name: string, deltas: readonly string[], id = "call-incomplete") => [
     LLMEvent.stepStart({ index: 0 }),
     LLMEvent.toolInputStart({ id, name }),
@@ -10655,7 +12004,11 @@ describe("SessionRunnerLLM", () => {
       expect(types.filter((type) => type === "session.step.failed.1")).toHaveLength(1)
       expect(types.filter((type) => type === "session.step.ended.1")).toHaveLength(0)
       expect(requireAssistant(yield* session.context(sessionID)).content).toMatchObject([
-        { type: "tool", id: "call-incomplete", state: { status: "error", error: { type: "provider.invalid-request" } } },
+        {
+          type: "tool",
+          id: "call-incomplete",
+          state: { status: "error", error: { type: "provider.invalid-request" } },
+        },
       ])
     }),
   )
@@ -11089,6 +12442,53 @@ describe("SessionRunnerLLM", () => {
       expect([...(yield* execution.active)]).toEqual([])
     }),
   )
+
+  it.effect("a wake skips the drain of a rate-limited managed task that failed: six queued inputs stay pending, the task stays failed and no work completes", () =>
+    Effect.gen(function* () {
+      const session = yield* setup
+      const events = yield* EventRuntime.Service
+      const { db } = yield* Database.Service
+      const execution = yield* realExecution
+      const child = yield* session.create({ parentID: sessionID, title: "Rate limited child" })
+      yield* events.publish(SessionEvent.Task.Updated, {
+        sessionID: child.id,
+        change: {
+          type: "launched",
+          parentID: sessionID,
+          parentAssistantMessageID: SessionMessage.ID.make("msg_rate_limited_parent"),
+          toolCallID: "call_rate_limited_child",
+          inputID: SessionMessage.ID.make("msg_rate_limited_child"),
+          description: "Rate limited work",
+          agent: Agent.ID.make("build"),
+          model: { id: CatalogModel.ID.make("fake-model"), providerID: Provider.ID.make("fake") },
+          promptDigest: "rate-limited-fixture",
+          background: true,
+          delivery: "steer",
+        },
+      })
+      yield* events.publish(SessionEvent.Task.Updated, { sessionID: child.id, change: { type: "started" } })
+      yield* session.prompt({ sessionID: child.id, text: "Initial steer", delivery: "steer", resume: false })
+      const failure = rateLimited(120_001)
+      responseStream = Stream.fail(failure)
+      yield* execution.wake(child.id)
+      yield* execution.awaitIdle(child.id)
+      expect(requests).toHaveLength(1)
+      const taskState = db.select({ state: SessionTaskTable.state }).from(SessionTaskTable).where(eq(SessionTaskTable.session_id, child.id)).get().pipe(Effect.orDie, Effect.map((row) => row?.state))
+      expect(yield* taskState).toBe("failed")
+
+      const retained = (yield* session.pending(child.id)).map((pending) => pending.id)
+      const queued = yield* Effect.forEach(["one", "two", "three", "four", "five", "six"], (text) =>
+        session.prompt({ sessionID: child.id, text: `Queued ${text}`, delivery: "queue", resume: false }),
+      )
+      yield* execution.wake(child.id)
+      yield* execution.awaitIdle(child.id)
+
+      expect(requests).toHaveLength(1)
+      expect((yield* session.pending(child.id)).map((pending) => pending.id)).toEqual([...retained, ...queued.map((input) => input.id)])
+      expect(yield* taskState).toBe("failed")
+      expect(yield* recordedEventTypes(child.id)).not.toContain("session.work.completed.1")
+    }),
+  )
 })
 
 const backupModel = Model.make({
@@ -11112,7 +12512,9 @@ const backupDigest = "b".repeat(64)
 const quotaExceeded = () =>
   new LLMError({ module: "test", method: "stream", reason: new QuotaExceededReason({ message: "Quota exhausted" }) })
 const configureFallbacks = (chain: ReadonlyArray<string>) => {
-  modelFallbacks = Schema.decodeUnknownSync(Config.Info)({ model_fallbacks: { "fake/fake-model": chain } }).model_fallbacks
+  modelFallbacks = Schema.decodeUnknownSync(Config.Info)({
+    model_fallbacks: { "fake/fake-model": chain },
+  }).model_fallbacks
   fallbackModels.set("backup", { model: backupModel, cost: backupCost, digest: backupDigest })
   fallbackModels.set("narrow", { model: narrowModel, cost: [], digest: backupDigest })
 }
@@ -11133,27 +12535,106 @@ const eventData = (type: string) =>
 const providerRecords = SessionProviderRequest.Service.pipe(Effect.flatMap((service) => service.list(sessionID)))
 
 describe("SessionRunnerLLM model fallback", () => {
+  for (const failure of ["quota", "unavailable"] as const)
+    it.effect(`keeps a coordination message on its overridden model after ${failure} failure`, () =>
+      Effect.gen(function* () {
+        const session = yield* setup
+        configureFallbacks(["fake/backup"])
+        if (failure === "unavailable") unavailableModels.add("fake-model")
+        responseStreams =
+          failure === "quota"
+            ? [Stream.fail(quotaExceeded()), Stream.fromIterable(reply.text("Unused backup", "dispatch-backup"))]
+            : [Stream.fromIterable(reply.text("Unused backup", "dispatch-backup"))]
+        const inputID = SessionMessage.ID.create()
+        const events = yield* EventRuntime.Service
+        yield* events.publish(SessionEvent.InputAdmitted, {
+          sessionID,
+          inputID,
+          input: {
+            type: "user",
+            delivery: "steer",
+            data: {
+              text: "Complete the assignment",
+              metadata: {
+                inputOrigin: "coordination",
+                coordination: {
+                  groupID: "cgrp_runner",
+                  senderSessionID: "ses_master",
+                  messageID: inputID,
+                  model: { providerID: "fake", id: "fake-model", variant: "high" },
+                },
+              },
+            },
+          },
+        })
+        expect(Exit.isFailure(yield* session.resume(sessionID).pipe(Effect.exit))).toBe(true)
+        expect(requests.map((request) => String(request.model.id))).toEqual(failure === "quota" ? ["fake-model"] : [])
+        expect(yield* recordedEventTypes(sessionID)).not.toContain("session.step.rerouted.1")
+      }),
+    )
+
+  it.effect("publishes live speed under the rerouted attempt's model while the Session keeps its selection", () =>
+    Effect.gen(function* () {
+      const session = yield* setup
+      const events = yield* EventRuntime.Service
+      configureFallbacks(["fake/backup"])
+      const updates: NonNullable<SessionCacheDiagnostics.Info["generationSpeed"]>[] = []
+      const unsubscribe = yield* events.listen((event) => Effect.sync(() => {
+        if (event.type !== SessionEvent.DiagnosticsUpdated.type) return
+        const speed = (event as EventRuntime.Payload<typeof SessionEvent.DiagnosticsUpdated>).data.diagnostics.generationSpeed
+        if (speed?.live) updates.push(speed)
+      }))
+      responseStreams = [
+        Stream.fail(quotaExceeded()),
+        Stream.fromIterable([
+          LLMEvent.stepStart({ index: 0 }),
+          LLMEvent.textStart({ id: "rerouted-speed" }),
+          LLMEvent.textDelta({ id: "rerouted-speed", text: "a".repeat(400) }),
+        ]).pipe(
+          Stream.concat(Stream.fromEffect(TestClock.adjust("2 seconds")).pipe(Stream.flatMap(() => Stream.fromIterable([
+            LLMEvent.textDelta({ id: "rerouted-speed", text: "b".repeat(400) }),
+            LLMEvent.textEnd({ id: "rerouted-speed" }),
+            LLMEvent.stepFinish({ index: 0, reason: "stop" }),
+            LLMEvent.finish({ reason: "stop" }),
+          ])))),
+        ),
+      ]
+      yield* admit(session, "Measure the rerouted model")
+      yield* session.resume(sessionID)
+      yield* unsubscribe
+      const primary = updates.filter((speed) => speed.model?.id === "fake-model")
+      const backup = updates.filter((speed) => speed.model?.id === "backup")
+      expect(primary.map((speed) => speed.live?.phase).at(-1)).toBe("failed")
+      expect(backup.map((speed) => speed.live?.phase).filter((phase, index, all) => phase !== all[index - 1]))
+        .toEqual(["preparing", "streaming", "completed"])
+      expect(backup.at(-1)?.live?.final).toMatchObject({ model: { id: "backup" }, tokens: 100, durationNs: 2_000_000_000 })
+      expect(backup.every((speed) => speed.live?.sample === undefined || speed.live.sample.model.id === "backup")).toBe(true)
+      expect(primary[0]?.live?.requestID).not.toBe(backup[0]?.live?.requestID)
+      expect((yield* session.get(sessionID)).model?.id).not.toBe("backup")
+    }),
+  )
+
   it.effect("reruns the Step on the next configured model after the retry schedule is exhausted", () =>
     Effect.gen(function* () {
       const session = yield* setup
       configureFallbacks(["fake/backup"])
       responseStreams = [
-        ...Array.from({ length: 10 }, () => Stream.fail(rateLimited())),
+        ...Array.from({ length: 3 }, () => Stream.fail(rateLimited())),
         Stream.fromIterable(reply.textWithUsage("Answered by backup", "text-backup", 1_000)),
       ]
       yield* admit(session, "Fall back after retries")
 
       const run = yield* session.resume(sessionID).pipe(Effect.forkChild)
       while (requests.length < 1) yield* Effect.yieldNow
-      for (const [index, delay] of [2_000, 4_000, 8_000, 16_000, 32_000, 64_000, 120_000, 120_000, 120_000].entries()) {
+      for (const [index, delay] of [2_000, 4_000].entries()) {
         yield* TestClock.adjust(delay)
         while (requests.length < index + 2) yield* Effect.yieldNow
       }
       yield* Fiber.join(run)
 
-      expect(requests).toHaveLength(11)
-      expect(requests.slice(0, 10).map((request) => String(request.model.id))).toEqual(Array(10).fill("fake-model"))
-      expect(String(requests[10]?.model.id)).toBe("backup")
+      expect(requests).toHaveLength(4)
+      expect(requests.slice(0, 3).map((request) => String(request.model.id))).toEqual(Array(3).fill("fake-model"))
+      expect(String(requests[3]?.model.id)).toBe("backup")
       const types = yield* recordedEventTypes(sessionID)
       expect(types.filter((type) => type === "session.step.started.1")).toHaveLength(1)
       expect(types.filter((type) => type === "session.step.rerouted.1")).toHaveLength(1)
@@ -11186,7 +12667,7 @@ describe("SessionRunnerLLM model fallback", () => {
       expect(records).toHaveLength(2)
       expect(records[0]).toMatchObject({
         model: { providerID: "fake", id: "fake-model" },
-        attempts: 10,
+        attempts: 3,
         invalidation: "retry-fallback",
         tokens: { input: 0, output: 0 },
       })
@@ -11226,7 +12707,12 @@ describe("SessionRunnerLLM model fallback", () => {
       const { db } = yield* Database.Service
       yield* db
         .update(SessionTable)
-        .set({ model: CatalogModel.Ref.make({ providerID: Provider.ID.make("fake"), id: CatalogModel.ID.make("fake-model") }) })
+        .set({
+          model: CatalogModel.Ref.make({
+            providerID: Provider.ID.make("fake"),
+            id: CatalogModel.ID.make("fake-model"),
+          }),
+        })
         .where(eq(SessionTable.id, sessionID))
         .run()
         .pipe(Effect.orDie)
@@ -11239,9 +12725,12 @@ describe("SessionRunnerLLM model fallback", () => {
       expect((yield* eventData("session.step.started.1")).map((data) => data.model)).toEqual([
         { providerID: "fake", id: "fake-model" },
       ])
-      expect((yield* eventData("session.step.rerouted.1")).map((data) => [data.model, (data.error as SessionMessage.Assistant["error"])?.type])).toEqual([
-        [{ providerID: "fake", id: "backup" }, "provider.no-route"],
-      ])
+      expect(
+        (yield* eventData("session.step.rerouted.1")).map((data) => [
+          data.model,
+          (data.error as SessionMessage.Assistant["error"])?.type,
+        ]),
+      ).toEqual([[{ providerID: "fake", id: "backup" }, "provider.no-route"]])
       expect(requireAssistant(yield* session.context(sessionID))).toMatchObject({
         model: { providerID: "fake", id: "backup" },
         finish: "stop",
@@ -11250,8 +12739,20 @@ describe("SessionRunnerLLM model fallback", () => {
   )
 
   for (const failure of [
-    { name: "authentication", error: () => new LLMError({ module: "test", method: "stream", reason: new AuthenticationReason({ message: "Expired", kind: "expired" }) }) },
-    { name: "content policy", error: () => new LLMError({ module: "test", method: "stream", reason: new ContentPolicyReason({ message: "Blocked" }) }) },
+    {
+      name: "authentication",
+      error: () =>
+        new LLMError({
+          module: "test",
+          method: "stream",
+          reason: new AuthenticationReason({ message: "Expired", kind: "expired" }),
+        }),
+    },
+    {
+      name: "content policy",
+      error: () =>
+        new LLMError({ module: "test", method: "stream", reason: new ContentPolicyReason({ message: "Blocked" }) }),
+    },
     { name: "invalid request", error: invalidRequest },
   ])
     it.effect(`does not switch models on ${failure.name} failures`, () =>
@@ -11268,6 +12769,151 @@ describe("SessionRunnerLLM model fallback", () => {
         expect(types.filter((type) => type === "session.step.failed.1")).toHaveLength(1)
       }),
     )
+
+  const oauthRejected = () =>
+    new LLMError({
+      module: "test",
+      method: "stream",
+      reason: new AuthenticationReason({ message: "Provider request failed with HTTP 401", kind: "invalid" }),
+    })
+
+  const oauthAccount = (refresh: "succeeds" | "fails") =>
+    Effect.gen(function* () {
+      const integrations = yield* Integration.Service
+      const credentials = yield* Credential.Service
+      const integrationID = Integration.ID.make("fixture-cloud")
+      const methodID = Integration.MethodID.make("fixture-oauth")
+      const tokenRequests: string[] = []
+      yield* integrations.transform((draft) => {
+        draft.update(integrationID, (item) => {
+          item.name = "Fixture Cloud"
+        })
+        draft.method.update({
+          integrationID,
+          method: { type: "oauth", id: methodID, label: "Fixture sign-in" },
+          authorize: () => Effect.die("No live authorization"),
+          refresh: (value) =>
+            Effect.suspend(() => {
+              tokenRequests.push(value.refresh)
+              return refresh === "succeeds"
+                ? Effect.succeed(
+                    Credential.OAuth.make({
+                      ...value,
+                      access: "at-synthetic-2",
+                      refresh: "rt-synthetic-2",
+                      expires: Date.now() + 7_200_000,
+                    }),
+                  )
+                : Effect.fail(new Error("invalid_grant: Refresh token not found or invalid"))
+            }),
+        })
+      })
+      const credential = yield* credentials.create({
+        integrationID,
+        label: "Work",
+        value: Credential.OAuth.make({
+          type: "oauth",
+          methodID,
+          access: "at-synthetic-1",
+          refresh: "rt-synthetic-1",
+          expires: Date.now() + 3_600_000,
+        }),
+      })
+      const used: string[] = []
+      actualModelResolver = {
+        resolve: () =>
+          Effect.gen(function* () {
+            const snapshot = yield* integrations.connection
+              .snapshot({ type: "credential", id: credential.id, label: credential.label, active: true })
+              .pipe(Effect.orDie)
+            if (snapshot.value?.type === "oauth") used.push(snapshot.value.access)
+            return {
+              ...SessionRunnerModel.resolved(currentModel),
+              oauth: { credentialID: credential.id, providerName: "Fixture Cloud" },
+            }
+          }),
+      }
+      return {
+        tokenRequests,
+        used,
+        stored: () => credentials.get(credential.id).pipe(Effect.map((item) => item?.value)),
+      }
+    })
+
+  const reconnectMessage = (detail: string) =>
+    `Fixture Cloud sign-in expired or was revoked and could not be refreshed: ${detail}. Reconnect Fixture Cloud: run /connect, choose Fixture Cloud, then Reconnect.`
+
+  it.effect("refreshes a rejected OAuth sign-in once and retries the Step once", () =>
+    Effect.gen(function* () {
+      const session = yield* setup
+      const account = yield* oauthAccount("succeeds")
+      responseStreams = [Stream.fail(oauthRejected()), Stream.fromIterable(reply.text("Recovered after refresh", "text-refresh"))]
+      yield* admit(session, "Answer after a rejected sign-in")
+      yield* session.resume(sessionID)
+
+      expect(requests).toHaveLength(2)
+      expect(account.tokenRequests).toEqual(["rt-synthetic-1"])
+      expect(account.used.at(-1)).toBe("at-synthetic-2")
+      expect(yield* account.stored()).toMatchObject({ access: "at-synthetic-2", refresh: "rt-synthetic-2" })
+      expect(requireAssistant(yield* session.context(sessionID))).toMatchObject({
+        finish: "stop",
+        content: [{ type: "text", text: "Recovered after refresh" }],
+      })
+      const types = yield* recordedEventTypes(sessionID)
+      expect(types.filter((type) => type === "session.step.started.1")).toHaveLength(1)
+      expect(types).not.toContain("session.step.failed.1")
+      expect(types).not.toContain("session.retry.scheduled.1")
+    }),
+  )
+
+  it.effect("fails a rejected OAuth sign-in with a reconnect error when its refresh fails", () =>
+    Effect.gen(function* () {
+      const session = yield* setup
+      configureFallbacks(["fake/backup"])
+      const account = yield* oauthAccount("fails")
+      responseStreams = [Stream.fail(oauthRejected()), Stream.fromIterable(reply.text("Unused", "text-unused"))]
+      yield* admit(session, "Answer after a revoked sign-in")
+      const failure = yield* session.resume(sessionID).pipe(Effect.flip)
+
+      const message = reconnectMessage("invalid_grant: Refresh token not found or invalid")
+      expect(failure).toBeInstanceOf(SessionRunnerModel.ReconnectRequiredError)
+      expect(failure.message).toBe(message)
+      expect(requests).toHaveLength(1)
+      expect(account.tokenRequests).toEqual(["rt-synthetic-1"])
+      expect(yield* account.stored()).toMatchObject({ access: "at-synthetic-1", refresh: "rt-synthetic-1" })
+      const assistant = requireAssistant(yield* session.context(sessionID))
+      expect(assistant).toMatchObject({ error: { type: "provider.auth", message } })
+      expect(JSON.stringify(assistant)).not.toContain("synthetic")
+      const types = yield* recordedEventTypes(sessionID)
+      expect(types).not.toContain("session.step.rerouted.1")
+      expect(types.filter((type) => type === "session.step.failed.1")).toHaveLength(1)
+    }),
+  )
+
+  it.effect("fails with a reconnect error when the refreshed OAuth sign-in is rejected again", () =>
+    Effect.gen(function* () {
+      const session = yield* setup
+      const account = yield* oauthAccount("succeeds")
+      responseStreams = [
+        Stream.fail(oauthRejected()),
+        Stream.fail(oauthRejected()),
+        Stream.fromIterable(reply.text("Unused", "text-unused")),
+      ]
+      yield* admit(session, "Answer after a rejected refreshed sign-in")
+      const failure = yield* session.resume(sessionID).pipe(Effect.flip)
+
+      const message = reconnectMessage("the provider rejected the refreshed sign-in")
+      expect(failure).toBeInstanceOf(SessionRunnerModel.ReconnectRequiredError)
+      expect(failure.message).toBe(message)
+      expect(requests).toHaveLength(2)
+      expect(account.tokenRequests).toEqual(["rt-synthetic-1"])
+      expect(requireAssistant(yield* session.context(sessionID))).toMatchObject({
+        error: { type: "provider.auth", message },
+      })
+      const types = yield* recordedEventTypes(sessionID)
+      expect(types.filter((type) => type === "session.step.failed.1")).toHaveLength(1)
+    }),
+  )
 
   it.effect("fails with the last model's error once every configured model has been tried", () =>
     Effect.gen(function* () {
@@ -11335,10 +12981,9 @@ describe("SessionRunnerLLM model fallback", () => {
         ["backup", "context.limit"],
       ])
       expect(yield* recordedEventTypes(sessionID)).not.toContain("session.compaction.admitted.2")
-      expect(requireAssistant(yield* session.context(sessionID)).reroutes?.map((reroute) => String(reroute.from.id))).toEqual([
-        "fake-model",
-        "narrow",
-      ])
+      expect(
+        requireAssistant(yield* session.context(sessionID)).reroutes?.map((reroute) => String(reroute.from.id)),
+      ).toEqual(["fake-model", "narrow"])
     }),
   )
 
@@ -11350,7 +12995,12 @@ describe("SessionRunnerLLM model fallback", () => {
       const { db } = yield* Database.Service
       yield* db
         .update(SessionTable)
-        .set({ model: CatalogModel.Ref.make({ providerID: Provider.ID.make("fake"), id: CatalogModel.ID.make("fake-model") }) })
+        .set({
+          model: CatalogModel.Ref.make({
+            providerID: Provider.ID.make("fake"),
+            id: CatalogModel.ID.make("fake-model"),
+          }),
+        })
         .where(eq(SessionTable.id, sessionID))
         .run()
         .pipe(Effect.orDie)
@@ -11378,7 +13028,9 @@ describe("SessionRunnerLLM model fallback", () => {
       unavailableProfiles.add("Work")
       responseStreams = [Stream.fail(quotaExceeded()), Stream.fromIterable(reply.text("Unused", "text-profile-unused"))]
       yield* admit(session, "Fallback profile unavailable")
-      expect(yield* session.resume(sessionID).pipe(Effect.flip)).toBeInstanceOf(SessionRunnerModel.ProfileUnavailableError)
+      expect(yield* session.resume(sessionID).pipe(Effect.flip)).toBeInstanceOf(
+        SessionRunnerModel.ProfileUnavailableError,
+      )
 
       expect(requests.map((request) => String(request.model.id))).toEqual(["fake-model"])
       const types = yield* recordedEventTypes(sessionID)
@@ -11397,7 +13049,9 @@ describe("SessionRunnerLLM model fallback", () => {
       unavailableModels.add("backup")
       responseStreams = [Stream.fail(quotaExceeded())]
       yield* admit(session, "Last fallback unavailable")
-      expect(yield* session.resume(sessionID).pipe(Effect.flip)).toBeInstanceOf(SessionRunnerModel.ModelUnavailableError)
+      expect(yield* session.resume(sessionID).pipe(Effect.flip)).toBeInstanceOf(
+        SessionRunnerModel.ModelUnavailableError,
+      )
 
       expect(requests.map((request) => String(request.model.id))).toEqual(["fake-model"])
       const types = yield* recordedEventTypes(sessionID)
@@ -11421,14 +13075,21 @@ describe("SessionRunnerLLM model fallback", () => {
       const { db } = yield* Database.Service
       yield* db
         .update(SessionTable)
-        .set({ model: CatalogModel.Ref.make({ providerID: Provider.ID.make("fake"), id: CatalogModel.ID.make("fake-model") }) })
+        .set({
+          model: CatalogModel.Ref.make({
+            providerID: Provider.ID.make("fake"),
+            id: CatalogModel.ID.make("fake-model"),
+          }),
+        })
         .where(eq(SessionTable.id, sessionID))
         .run()
         .pipe(Effect.orDie)
       unavailableModels.add("fake-model")
       unavailableModels.add("backup")
       yield* admit(session, "Whole chain unavailable")
-      expect(yield* session.resume(sessionID).pipe(Effect.flip)).toBeInstanceOf(SessionRunnerModel.ModelUnavailableError)
+      expect(yield* session.resume(sessionID).pipe(Effect.flip)).toBeInstanceOf(
+        SessionRunnerModel.ModelUnavailableError,
+      )
 
       expect(requests).toHaveLength(0)
       const types = yield* recordedEventTypes(sessionID)
@@ -11489,8 +13150,14 @@ describe("SessionRunnerLLM model fallback", () => {
           Stream.concat(
             Stream.fromIterable([
               LLMEvent.stepStart({ index: 0 }),
-              LLMEvent.reasoningStart({ id: "reasoning-primary", providerMetadata: { openai: { signature: "sig_primary" } } }),
-              LLMEvent.reasoningEnd({ id: "reasoning-primary", providerMetadata: { openai: { signature: "sig_primary" } } }),
+              LLMEvent.reasoningStart({
+                id: "reasoning-primary",
+                providerMetadata: { openai: { signature: "sig_primary" } },
+              }),
+              LLMEvent.reasoningEnd({
+                id: "reasoning-primary",
+                providerMetadata: { openai: { signature: "sig_primary" } },
+              }),
             ]),
             Stream.fail(quotaExceeded()),
           ),
@@ -11505,9 +13172,9 @@ describe("SessionRunnerLLM model fallback", () => {
           false,
           false,
         ])
-        expect(JSON.stringify((yield* session.context(sessionID)).filter((message) => message.type === "assistant"))).not.toContain(
-          "sig_primary",
-        )
+        expect(
+          JSON.stringify((yield* session.context(sessionID)).filter((message) => message.type === "assistant")),
+        ).not.toContain("sig_primary")
       }),
     )
 
@@ -11529,7 +13196,9 @@ describe("SessionRunnerLLM model fallback", () => {
       const types = yield* recordedEventTypes(sessionID)
       expect(types.filter((type) => type === "session.step.started.1")).toHaveLength(1)
       expect(types.filter((type) => type === "session.step.rerouted.1")).toHaveLength(1)
-      expect(types.filter((type) => type === "session.step.ended.1" || type === "session.step.failed.1")).toHaveLength(1)
+      expect(types.filter((type) => type === "session.step.ended.1" || type === "session.step.failed.1")).toHaveLength(
+        1,
+      )
       expect(requireAssistant(yield* session.context(sessionID))).toMatchObject({
         model: { providerID: "fake", id: "backup" },
         error: { type: "aborted" },
@@ -11537,7 +13206,6 @@ describe("SessionRunnerLLM model fallback", () => {
     }),
   )
 })
-
 
 const incidentRows = Effect.gen(function* () {
   const { db } = yield* Database.Service
@@ -11552,21 +13220,34 @@ const fallbackSummary = (rows: ReadonlyArray<typeof ModelIncidentTable.$inferSel
   rows.map((row) => [row.kind, row.provider_id, row.model_id, row.agent, row.session_id, row.category, row.target])
 
 describe("SessionRunnerLLM model fallback incidents", () => {
-  it.effect("records one fallback incident with the abandoned model, selected agent, error category and target in the reroute transaction", () =>
-    Effect.gen(function* () {
-      const session = yield* setup
-      configureFallbacks(["fake/backup"])
-      responseStreams = [Stream.fail(quotaExceeded()), Stream.fromIterable(reply.text("Answered by backup", "text-incident"))]
-      yield* admit(session, "Record the fallback")
-      yield* session.resume(sessionID)
+  it.effect(
+    "records one fallback incident with the abandoned model, selected agent, error category and target in the reroute transaction",
+    () =>
+      Effect.gen(function* () {
+        const session = yield* setup
+        configureFallbacks(["fake/backup"])
+        responseStreams = [
+          Stream.fail(quotaExceeded()),
+          Stream.fromIterable(reply.text("Answered by backup", "text-incident")),
+        ]
+        yield* admit(session, "Record the fallback")
+        yield* session.resume(sessionID)
 
-      const rows = yield* incidentRows
-      expect(fallbackSummary(rows)).toEqual([
-        ["fallback", "fake", "fake-model", "build", sessionID, "provider.quota", { providerID: Provider.ID.make("fake"), id: CatalogModel.ID.make("backup") }],
-      ])
-      expect(rows[0]).toMatchObject({ request_id: null, rule_ids: [], decided_by: null, project_id: "global" })
-      expect(rows).toHaveLength((yield* eventData("session.step.rerouted.1")).length)
-    }),
+        const rows = yield* incidentRows
+        expect(fallbackSummary(rows)).toEqual([
+          [
+            "fallback",
+            "fake",
+            "fake-model",
+            "build",
+            sessionID,
+            "provider.quota",
+            { providerID: Provider.ID.make("fake"), id: CatalogModel.ID.make("backup") },
+          ],
+        ])
+        expect(rows[0]).toMatchObject({ request_id: null, rule_ids: [], decided_by: null, project_id: "global" })
+        expect(rows).toHaveLength((yield* eventData("session.step.rerouted.1")).length)
+      }),
   )
 
   it.effect("records every hop of a chain from the model that actually failed", () =>
@@ -11577,7 +13258,9 @@ describe("SessionRunnerLLM model fallback incidents", () => {
       yield* admit(session, "Record each hop")
       yield* session.resume(sessionID)
 
-      expect(fallbackSummary(yield* incidentRows).map((row) => [row[2], row[5], (row[6] as { id: string }).id])).toEqual([
+      expect(
+        fallbackSummary(yield* incidentRows).map((row) => [row[2], row[5], (row[6] as { id: string }).id]),
+      ).toEqual([
         ["fake-model", "provider.quota", "narrow"],
         ["narrow", "context.limit", "backup"],
       ])
@@ -11603,7 +13286,9 @@ describe("SessionRunnerLLM model fallback incidents", () => {
       expect(yield* incidentRows).toHaveLength(1)
 
       responseStreams = [
-        Stream.fail(new LLMError({ module: "test", method: "stream", reason: new ContentPolicyReason({ message: "Blocked" }) })),
+        Stream.fail(
+          new LLMError({ module: "test", method: "stream", reason: new ContentPolicyReason({ message: "Blocked" }) }),
+        ),
       ]
       yield* admit(session, "No switch")
       yield* session.resume(sessionID).pipe(Effect.exit)
@@ -11630,7 +13315,10 @@ describe("SessionRunnerLLM model fallback incidents", () => {
         .where(eq(SessionTable.id, sessionID))
         .run()
         .pipe(Effect.orDie)
-      responseStreams = [Stream.fail(quotaExceeded()), Stream.fromIterable(reply.text("Child answered", "text-child-incident"))]
+      responseStreams = [
+        Stream.fail(quotaExceeded()),
+        Stream.fromIterable(reply.text("Child answered", "text-child-incident")),
+      ]
       yield* admit(session, "Child fallback")
       yield* session.resume(sessionID)
 
@@ -11652,13 +13340,18 @@ describe("SessionRunnerLLM model fallback incidents", () => {
 
       expect(yield* eventData("session.step.rerouted.1")).toEqual([])
       expect(requests.map((request) => String(request.model.id))).toEqual(["fake-model"])
-      expect(requireAssistant(yield* session.context(sessionID))).toMatchObject({ model: { providerID: "fake", id: "fake-model" } })
+      expect(requireAssistant(yield* session.context(sessionID))).toMatchObject({
+        model: { providerID: "fake", id: "fake-model" },
+      })
     }),
   )
 })
 
 const guidanceRule = "standard.review.force-push"
-const guidanceModel = CatalogModel.Ref.make({ providerID: Provider.ID.make("fake"), id: CatalogModel.ID.make("fake-model") })
+const guidanceModel = CatalogModel.Ref.make({
+  providerID: Provider.ID.make("fake"),
+  id: CatalogModel.ID.make("fake-model"),
+})
 const guidanceNote = ModelGuidanceInstructions.render([
   { requestID: "req_a", ruleIDs: [guidanceRule] },
   { requestID: "req_b", ruleIDs: [guidanceRule] },
@@ -11666,19 +13359,26 @@ const guidanceNote = ModelGuidanceInstructions.render([
 const guidanceEnabled = Effect.gen(function* () {
   yield* TestClock.setTime(1_000_000)
 })
-const putGuardrailIncidents = (input: { readonly model?: string; readonly requests: ReadonlyArray<string>; readonly time?: number; readonly rule?: string }) =>
+const putGuardrailIncidents = (input: {
+  readonly model?: string
+  readonly requests: ReadonlyArray<string>
+  readonly time?: number
+  readonly rule?: string
+}) =>
   Effect.gen(function* () {
     const { db } = yield* Database.Service
     yield* Effect.forEach(
       input.requests,
       (request) =>
         db
-          .run(sql`
+          .run(
+            sql`
             INSERT INTO model_incident
               (id, time_created, kind, provider_id, model_id, agent, project_id, session_id, request_id, category, rule_ids)
             VALUES (${`inc_${input.model ?? "fake-model"}_${request}`}, ${input.time ?? 999_000}, 'guardrail-escalated', 'fake',
               ${input.model ?? "fake-model"}, 'build', 'global', 'ses_elsewhere', ${request}, 'hard', ${JSON.stringify([input.rule ?? guidanceRule])})
-          `)
+          `,
+          )
           .pipe(Effect.orDie),
       { discard: true },
     )
@@ -11686,7 +13386,12 @@ const putGuardrailIncidents = (input: { readonly model?: string; readonly reques
 const selectSessionModel = (model: CatalogModel.Ref | undefined) =>
   Effect.gen(function* () {
     const { db } = yield* Database.Service
-    yield* db.update(SessionTable).set({ model: model ?? null }).where(eq(SessionTable.id, sessionID)).run().pipe(Effect.orDie)
+    yield* db
+      .update(SessionTable)
+      .set({ model: model ?? null })
+      .where(eq(SessionTable.id, sessionID))
+      .run()
+      .pipe(Effect.orDie)
   })
 const systemText = (request: LLMRequest | undefined) => request?.system.map((part) => part.text).join("\n") ?? ""
 
@@ -11697,7 +13402,11 @@ describe("SessionRunnerLLM model guidance", () => {
       yield* guidanceEnabled
       yield* selectSessionModel(guidanceModel)
       yield* putGuardrailIncidents({ requests: ["req_a", "req_b"] })
-      yield* putGuardrailIncidents({ model: "backup", requests: ["req_x", "req_y"], rule: "standard.review.git-destructive" })
+      yield* putGuardrailIncidents({
+        model: "backup",
+        requests: ["req_x", "req_y"],
+        rule: "standard.review.git-destructive",
+      })
       yield* admit(session, "First")
       yield* session.resume(sessionID)
 
@@ -11710,7 +13419,11 @@ describe("SessionRunnerLLM model guidance", () => {
     Effect.gen(function* () {
       const session = yield* setup
       yield* guidanceEnabled
-      defaultSelectionRef = CatalogModel.Ref.make({ providerID: Provider.ID.make("fake"), id: CatalogModel.ID.make("fake-model"), variant: CatalogModel.VariantID.make("high") })
+      defaultSelectionRef = CatalogModel.Ref.make({
+        providerID: Provider.ID.make("fake"),
+        id: CatalogModel.ID.make("fake-model"),
+        variant: CatalogModel.VariantID.make("high"),
+      })
       yield* putGuardrailIncidents({ requests: ["req_a", "req_b"] })
       yield* admit(session, "First")
       yield* session.resume(sessionID)
@@ -11769,11 +13482,17 @@ describe("SessionRunnerLLM model guidance", () => {
       expect(systemText(requests[1])).toBe(initial)
       expect(systemTexts(requests[1]!).filter((text) => text.includes(changed))).toHaveLength(1)
 
-      yield* db.run(sql`INSERT INTO model_guidance_clear (provider_id, model_id, cleared_at) VALUES ('fake', 'fake-model', 999500)`).pipe(Effect.orDie)
+      yield* db
+        .run(
+          sql`INSERT INTO model_guidance_clear (provider_id, model_id, cleared_at) VALUES ('fake', 'fake-model', 999500)`,
+        )
+        .pipe(Effect.orDie)
       yield* admit(session, "Third")
       yield* session.resume(sessionID)
       expect(systemText(requests[2])).toBe(initial)
-      expect(systemTexts(requests[2]!).filter((text) => text.includes(ModelGuidanceInstructions.retraction))).toHaveLength(1)
+      expect(
+        systemTexts(requests[2]!).filter((text) => text.includes(ModelGuidanceInstructions.retraction)),
+      ).toHaveLength(1)
     }),
   )
 
@@ -11790,7 +13509,9 @@ describe("SessionRunnerLLM model guidance", () => {
       yield* session.resume(sessionID)
 
       expect(systemText(requests[1])).toBe(systemText(requests[0]))
-      expect(systemTexts(requests[1]!).filter((text) => text.includes(ModelGuidanceInstructions.retraction))).toHaveLength(1)
+      expect(
+        systemTexts(requests[1]!).filter((text) => text.includes(ModelGuidanceInstructions.retraction)),
+      ).toHaveLength(1)
     }).pipe(Effect.ensuring(Effect.sync(() => (capabilitiesConfig = undefined)))),
   )
 
@@ -11801,8 +13522,15 @@ describe("SessionRunnerLLM model guidance", () => {
       configureFallbacks(["fake/backup"])
       yield* selectSessionModel(guidanceModel)
       yield* putGuardrailIncidents({ requests: ["req_a", "req_b"] })
-      yield* putGuardrailIncidents({ model: "backup", requests: ["req_x", "req_y"], rule: "standard.review.git-destructive" })
-      responseStreams = [Stream.fail(quotaExceeded()), Stream.fromIterable(reply.text("Answered by backup", "text-guidance-fallback"))]
+      yield* putGuardrailIncidents({
+        model: "backup",
+        requests: ["req_x", "req_y"],
+        rule: "standard.review.git-destructive",
+      })
+      responseStreams = [
+        Stream.fail(quotaExceeded()),
+        Stream.fromIterable(reply.text("Answered by backup", "text-guidance-fallback")),
+      ]
       yield* admit(session, "Fallback keeps the primary notes")
       yield* session.resume(sessionID)
 

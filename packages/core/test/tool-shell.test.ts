@@ -168,6 +168,12 @@ const permission = Layer.succeed(
       ),
     ask: () => Effect.die("unused"),
     reply: () => Effect.die("unused"),
+    replyDelegated: () => Effect.die("unused"),
+    delegatedEligible: () => Effect.die("unused"),
+    snapshot: () => Effect.die("unused"),
+    snapshots: () => Effect.die("unused"),
+    reconsider: () => Effect.die("unused"),
+    escalate: () => Effect.die("unused"),
     get: () => Effect.die("unused"),
     forSession: () => Effect.die("unused"),
     list: () => Effect.die("unused"),
@@ -374,6 +380,7 @@ const executionNode = makeGlobalNode({
         wake: (id) => Effect.sync(() => wakes.push(id)).pipe(Effect.andThen(Effect.suspend(() => onWake(id)))),
         interrupt: () => Effect.void,
         awaitIdle: (id) => complete(id).pipe(Effect.exit, Effect.asVoid),
+        shutdown: Effect.void,
         withTransition: (_sessionID, effect) => effect,
       })
     }),
@@ -520,7 +527,7 @@ const withSession = <A, E, R>(
       model: sessionModel,
     })
     const locations = yield* LocationServiceMap.Service
-    const locationLayer = locations.get(location)
+    const locationLayer = locations.get(location, [LocationServiceMap.full])
     return yield* Effect.gen(function* () {
       const registry = yield* ToolRegistry.Service
       yield* waitForTool(registry, ShellTool.name)
@@ -541,6 +548,27 @@ const requiredShellID = (settled: { output?: { structured?: unknown } }) =>
   Schema.decodeUnknownSync(Schema.Struct({ shellID: ShellSchema.ID }))(settled.output?.structured).shellID
 
 describe("ShellTool", () => {
+  ;(isWindows ? it.live.skip : it.live)("runs nested shell jobs concurrently without joining them", () =>
+    Effect.acquireUseRelease(
+      Effect.promise(() => tmpdir()),
+      (tmp) => {
+        reset()
+        return withSession(tmp.path, (registry) => Effect.gen(function* () {
+          const fifo = path.join(tmp.path, "gate")
+          expect(Bun.spawnSync(["mkfifo", fifo]).exitCode).toBe(0)
+          const first = `read value < '${fifo}'; printf first`
+          const second = `printf ready > '${fifo}'; printf second`
+          const code = `const values = await Promise.all([tools.shell({command:${JSON.stringify(first)}}), tools.shell({command:${JSON.stringify(second)}})]); return values.length`
+          const result = yield* settleTool(registry, { ...call({ command: "unused" }, "nested-shell"), call: { type: "tool-call", id: "nested-shell", name: "execute", input: { code } } }).pipe(Effect.timeout("10 seconds"))
+          expect(result.result).toEqual({ type: "text", value: "2" })
+          const receipt = Schema.decodeUnknownSync(Schema.Struct({ toolCalls: Schema.Array(Schema.Struct({ id: Schema.String, name: Schema.String, status: Schema.String })) }))(result.output?.structured)
+          expect(receipt.toolCalls.map((item) => [item.name, item.status])).toEqual([["shell", "completed"], ["shell", "completed"]])
+          expect(new Set(receipt.toolCalls.map((item) => item.id)).size).toBe(2)
+        }))
+      },
+      (tmp) => Effect.promise(() => tmp[Symbol.asyncDispose]().then(() => undefined)),
+    ),
+  )
   it.live("counts background shell reservations while foreground commands complete", () =>
     Effect.acquireUseRelease(
       Effect.promise(() => tmpdir()),
@@ -1199,11 +1227,11 @@ describe("ShellTool", () => {
 
   it.live("reports external command arguments as advisory warnings without enforcing approval", () =>
     Effect.acquireUseRelease(
-      Effect.promise(() => Promise.all([tmpdir(), tmpdir()])),
-      ([active, outside]) => {
+      Effect.promise(() => tmpdir()),
+      (active) => {
         reset()
         denyAction = "external_directory"
-        const target = path.join(outside.path, "secret.txt")
+        const target = path.join(os.homedir(), "ycoding-shell-scan-outside", "secret.txt")
         return withSession(active.path, (registry) => settleTool(registry, call({ command: `cat ${target}` }))).pipe(
           Effect.andThen((settled) =>
             Effect.sync(() => {
@@ -1211,16 +1239,38 @@ describe("ShellTool", () => {
               expect(settled.output?.structured).not.toHaveProperty("warnings")
               expect(settled.output?.content[1]).toMatchObject({
                 type: "text",
-                text: expect.stringContaining("Warnings:"),
+                text: expect.stringContaining(
+                  `Command argument references external directory ${path.join(os.homedir(), "ycoding-shell-scan-outside", "*")}`,
+                ),
               })
             }),
           ),
         )
       },
-      ([active, outside]) =>
-        Effect.promise(() =>
-          Promise.all([active[Symbol.asyncDispose](), outside[Symbol.asyncDispose]()]).then(() => undefined),
-        ),
+      (active) => Effect.promise(() => active[Symbol.asyncDispose]().then(() => undefined)),
+    ),
+  )
+
+  it.live("does not warn about API request paths, device paths, or temporary roots", () =>
+    Effect.acquireUseRelease(
+      Effect.promise(() => tmpdir()),
+      (active) => {
+        reset()
+        const command =
+          "true || ycoding api GET /api/session/x; true || gh api /repos/x/y; ls /tmp/ 2>/dev/null >/dev/null; true"
+        return withSession(active.path, (registry) => settleTool(registry, call({ command }))).pipe(
+          Effect.andThen((settled) =>
+            Effect.sync(() => {
+              expect(settled.output?.structured).toMatchObject({ exit: 0 })
+              expect(settled.output?.content[1]).toMatchObject({
+                type: "text",
+                text: expect.not.stringContaining("Warnings:"),
+              })
+            }),
+          ),
+        )
+      },
+      (active) => Effect.promise(() => active[Symbol.asyncDispose]().then(() => undefined)),
     ),
   )
 

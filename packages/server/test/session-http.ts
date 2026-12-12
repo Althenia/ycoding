@@ -29,6 +29,7 @@ export function sessionHttp(
   } = {},
 ) {
   const location = Context.makeUnsafe<LocationServices>(options.location?.mapUnsafe ?? new Map())
+  const requestContext = Context.empty()
   const services = Layer.mergeAll(
     Layer.mock(Session.Service, {
       autonomy: { get: () => Effect.die("unused"), set: () => Effect.die("unused"), effective: () => Effect.die("unused") },
@@ -66,7 +67,7 @@ export function sessionHttp(
     ),
   )
   return {
-    request: (path: string, init?: RequestInit) => handler.handler(new Request(`http://localhost${path}`, init)),
+    request: (path: string, init?: RequestInit) => handler.handler(new Request(`http://localhost${path}`, init), requestContext),
     json: (path: string, method: string, body: unknown) =>
       handler.handler(
         new Request(`http://localhost${path}`, {
@@ -74,6 +75,7 @@ export function sessionHttp(
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify(body),
         }),
+        requestContext,
       ),
     [Symbol.asyncDispose]: () => handler.dispose(),
   }

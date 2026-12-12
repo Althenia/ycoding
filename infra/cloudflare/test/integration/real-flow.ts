@@ -675,6 +675,71 @@ try {
   expect(localReport.status === "ok" && isRecord(localReport.value) && isRecord(localReport.value.data) && localReport.value.data.group === "day",
     `local-time usage report failed: ${JSON.stringify(localReport)}`)
   checks.push("normalized provider quotas, retained summary, and grouped report crossed the real relay")
+  const dashboardRead = async (input: Record<string, unknown>) => {
+    const outcome = await probeRequest("usage.dashboard", { input })
+    expect(outcome.status === "ok" && isRecord(outcome.value) && !("location" in outcome.value) && isRecord(outcome.value.data) &&
+      typeof outcome.value.data.status === "string", `usage dashboard failed: ${JSON.stringify(outcome)}`)
+    const data = outcome.status === "ok" && isRecord(outcome.value) && isRecord(outcome.value.data) ? outcome.value.data : {}
+    expect(data.status !== "error", `usage dashboard reported an error: ${JSON.stringify(data)}`)
+    return data
+  }
+  const dashboardReady = (input: Record<string, unknown>) =>
+    waitFor(async () => {
+      const data = await dashboardRead(input)
+      return data.status === "ready" ? data : undefined
+    }, 10_000, `usage dashboard did not become ready for ${JSON.stringify(input)}`)
+  const dashboardHeaderKeys = ["asOf", "live", "quota", "revision", "status", "summary"]
+  const dashboardKeys = (data: Record<string, unknown>) => Object.keys(data).sort()
+  const standaloneUsage = async () => {
+    const [summaryRead, reportRead] = [await probeRequest("usage.summary"), await probeRequest("usage.report", { input: { group: "model", limit: 2 } })]
+    return {
+      summary: summaryRead.status === "ok" && isRecord(summaryRead.value) ? JSON.stringify(summaryRead.value.data) : undefined,
+      report: reportRead.status === "ok" && isRecord(reportRead.value) && isRecord(reportRead.value.data) ? reportRead.value.data : undefined,
+    }
+  }
+  await waitFor(() => {
+    const status = store.state().sessionStatus
+    return status === undefined || status.running.size === 0 ? true : undefined
+  }, 30_000, "a Session stayed running before the dashboard accounting comparison")
+  const dashboardMatched = await waitFor(async () => {
+    const before = await standaloneUsage()
+    const none = await dashboardReady({})
+    const breakdown = await dashboardReady({ breakdown: { group: "model", limit: 2 } })
+    const after = await standaloneUsage()
+    if (before.summary === undefined || before.report === undefined || JSON.stringify(before) !== JSON.stringify(after)) return undefined
+    return { none, breakdown, standalone: { summary: before.summary, report: before.report } }
+  }, 10_000, "the dashboard never matched the standalone summary and report over a stable accounting window")
+  const { none: dashboardNone, breakdown: dashboardBreakdown, standalone } = dashboardMatched
+  expect(JSON.stringify(dashboardKeys(dashboardNone)) === JSON.stringify(dashboardHeaderKeys),
+    `an empty dashboard request carried defaults or lacked required fields: ${JSON.stringify(dashboardKeys(dashboardNone))}`)
+  expect(typeof dashboardNone.asOf === "number" && Number.isSafeInteger(dashboardNone.asOf) && dashboardNone.asOf >= 0 &&
+    typeof dashboardNone.revision === "string" && isRecord(dashboardNone.quota) &&
+    (dashboardNone.quota.status === "preparing" ? Object.keys(dashboardNone.quota).length === 1
+      : dashboardNone.quota.status === "error" ? Object.keys(dashboardNone.quota).sort().join() === "message,status" && typeof dashboardNone.quota.message === "string"
+      : dashboardNone.quota.status === "ready" && Array.isArray(dashboardNone.quota.providers) &&
+        isRecord(dashboardNone.quota.forecast) && dashboardNone.quota.forecast.localScope === "backend"),
+    `dashboard header fields were invalid: ${JSON.stringify(dashboardNone)}`)
+  const liveOf = (data: Record<string, unknown>) => isRecord(data.live) ? data.live : undefined
+  const dashboardLive = liveOf(dashboardNone)
+  expect(dashboardLive !== undefined && [dashboardLive.asOf, dashboardLive.active, dashboardLive.streaming].every((n) => typeof n === "number" && Number.isSafeInteger(n) && n >= 0) &&
+    Array.isArray(dashboardLive.models) && dashboardLive.models.length <= 50 && Array.isArray(dashboardLive.history) && dashboardLive.history.length <= 120 &&
+    (dashboardLive.outputTokensPerSecond === undefined || (typeof dashboardLive.outputTokensPerSecond === "number" && dashboardLive.outputTokensPerSecond >= 0)),
+    `dashboard live activity was invalid: ${JSON.stringify(dashboardLive)}`)
+  expect(JSON.stringify(dashboardNone.summary) === standalone.summary && JSON.stringify(dashboardBreakdown.summary) === standalone.summary,
+    `dashboard summary differs from the standalone summary: ${JSON.stringify(dashboardNone.summary)}`)
+  expect(JSON.stringify(dashboardKeys(dashboardBreakdown)) === JSON.stringify([...dashboardHeaderKeys, "breakdown"].sort()),
+    `a breakdown-only dashboard request returned unrequested slots: ${JSON.stringify(dashboardKeys(dashboardBreakdown))}`)
+  const dashboardReport = isRecord(dashboardBreakdown.breakdown) ? dashboardBreakdown.breakdown : undefined
+  expect(dashboardReport?.group === "model" && Array.isArray(dashboardReport.rows) && dashboardReport.rows.length <= 2 &&
+    JSON.stringify(dashboardReport.total) === JSON.stringify(standalone.report.total) && dashboardReport.rowCount === standalone.report.rowCount,
+    `dashboard breakdown differs from the standalone report: ${JSON.stringify(dashboardReport)}`)
+  for (const input of [{}, { breakdown: { group: "model", limit: 2 } }])
+    expect((await dashboardRead(input)).status === "ready", `a warm dashboard read was not already ready for ${JSON.stringify(input)}`)
+  const dashboardInvalid = await probeRequest("usage.dashboard", { input: { daily: { group: "not-a-group" } } })
+  expect(dashboardInvalid.status === "failed" && dashboardInvalid.error.code === "invalid_message", `invalid dashboard input was not rejected: ${JSON.stringify(dashboardInvalid)}`)
+  const dashboardScoped = await probeRequest("usage.dashboard", { sessionID, input: {} })
+  expect(dashboardScoped.status === "failed" && dashboardScoped.error.code === "invalid_message", `a Session-scoped dashboard request was not rejected: ${JSON.stringify(dashboardScoped)}`)
+  checks.push("the composed usage dashboard read an empty and a breakdown-only request to ready, matched the standalone summary and report, stayed warm, and rejected invalid and Session-scoped input over the real relay")
   const beforeCreate = providerRequests.length
   const createdID = await store.createSession({ workspaceID: candidate.id })
   if (!createdID) throw new Error(`remote creation failed: ${JSON.stringify(store.state().sessionCreation)}`)
@@ -703,40 +768,41 @@ try {
   checks.push("explicit skill selection crossed the browser, relay, and connector into the first provider request without a model tool decision")
 
   await Bun.sleep(RemoteLimits.clientRateWindowMs + 1)
-  for (const enabled of [true, false]) {
-    await store.setYolo(enabled)
-    const autonomy = await local.autonomyGet(createdID, { directory: openedWorkspace })
-    expect(isRecord(autonomy) && autonomy.yolo === enabled, `YOLO ${enabled} did not persist on the selected Session`)
-    expect(store.state().view?.autonomy.yolo === enabled, `YOLO ${enabled} did not reach the browser store`)
-    expect(autonomy.autoPermission !== true && autonomy.autoGuardrail !== true && autonomy.autoAnswer !== true,
-      "YOLO changed independent automation flags")
+  const readModes = async (sessionID: string, directory: string) => {
+    const autonomy = await local.autonomyGet(sessionID, { directory })
+    expect(isRecord(autonomy), "autonomy read failed")
+    return autonomy as Record<string, unknown>
   }
-  for (const enabled of [true, false]) {
-    expect(await store.setAutoAnswer(enabled), "Session auto-answer update failed")
-    const autonomy = await local.autonomyGet(createdID, { directory: openedWorkspace })
-    expect(isRecord(autonomy) && autonomy.autoAnswer === enabled, "Session auto-answer did not persist")
-    expect(store.state().view?.autonomy.autoAnswer === enabled, "Session auto-answer did not reach the browser store")
-    const unrelated = await local.autonomyGet(sessionID, { directory: workspace })
-    expect(isRecord(unrelated) && unrelated.autoAnswer !== true, "Session auto-answer propagated to another Session")
+  for (const category of ["permissions", "guardrails", "answers"] as const) {
+    for (const mode of ["yolo", "auto", "manual"] as const) {
+      expect(await store.setAutonomous({ [category]: mode }), `Session ${category} ${mode} update failed`)
+      const autonomy = await readModes(createdID, openedWorkspace)
+      expect(autonomy[category] === mode, `${category} ${mode} did not persist on the selected Session`)
+      expect(store.state().view?.autonomy[category] === mode, `${category} ${mode} did not reach the browser store`)
+      for (const other of ["permissions", "guardrails", "answers"] as const)
+        if (other !== category) expect(autonomy[other] === "manual", `${category} changed the independent ${other} mode`)
+      const unrelated = await readModes(sessionID, workspace)
+      expect(unrelated[category] === "manual", `Session ${category} mode propagated to another Session`)
+    }
   }
-  for (const enabled of [true, false]) {
-    expect(await store.setAutoGuardrail(enabled), "Session auto-guardrail update failed")
-    const autonomy = await local.autonomyGet(createdID, { directory: openedWorkspace })
-    expect(isRecord(autonomy) && autonomy.autoGuardrail === enabled, "Session auto-guardrail did not persist")
-    expect(autonomy.yolo === false && autonomy.autoPermission !== true && autonomy.autoAnswer === false,
-      "auto-guardrail changed another automation control")
-    expect(store.state().view?.autonomy.autoGuardrail === enabled, "Session auto-guardrail did not reach the browser store")
-  }
-  checks.push("boolean YOLO and Session-local auto-answer round-trip independently through the relay")
-  await store.setAutoPermission(true)
+  expect(await store.setAutonomous({ permissions: "yolo", guardrails: "auto", answers: "auto" }), "combined autonomy update failed")
+  const combined = await readModes(createdID, openedWorkspace)
+  expect(combined.permissions === "yolo" && combined.guardrails === "auto" && combined.answers === "auto",
+    "a combined autonomy write did not persist every category")
+  const combinedView = store.state().view?.autonomy
+  expect(combinedView?.permissions === "yolo" && combinedView.guardrails === "auto" && combinedView.answers === "auto",
+    "a combined autonomy write did not reach the browser store")
+  expect(await store.setAutonomous({ permissions: "manual", guardrails: "manual", answers: "manual" }), "autonomy reset failed")
+  checks.push("permissions, guardrails, and answers modes round-trip independently and atomically through the relay")
+  expect(await store.setAutonomous({ permissions: "auto" }), "Session auto permissions update failed")
   providerFollowUpText = "Reply after the rule-approved shell call."
-  providerTurn = { tool: { id: "call_flow_yolo", name: "shell", input: { command: "touch yolo-approved.txt" } }, text: "", prompt: "Run the harmless YOLO approval check" }
-  await store.sendPrompt({ text: "Run the harmless YOLO approval check", delivery: "steer" })
+  providerTurn = { tool: { id: "call_flow_yolo", name: "shell", input: { command: "touch yolo-approved.txt" } }, text: "", prompt: "Run the harmless auto-permission check" }
+  await store.sendPrompt({ text: "Run the harmless auto-permission check", delivery: "steer" })
   await waitFor(() => existsSync(join(openedWorkspace, "yolo-approved.txt")) ? true : undefined,
-    30_000, "auto-permission did not approve the ask-permission shell call with YOLO off")
+    30_000, "auto permissions did not approve the ask-permission shell call")
   await waitFor(async () => JSON.stringify(await local.messages(createdID, { directory: openedWorkspace })).includes(providerFollowUpText) ? true : undefined,
     30_000, "the rule-approved step did not settle")
-  await store.setAutoPermission(false)
+  expect(await store.setAutonomous({ permissions: "manual" }), "Session permissions reset failed")
   await store.setGoal("Finish the remote lifecycle verification")
   await waitFor(() => store.state().view?.autonomy.goal?.status === "active" ? true : undefined,
     30_000, "goal start did not reach the browser store")
@@ -748,7 +814,7 @@ try {
     const active = await local.activeSessions()
     return isRecord(active) && !(createdID in active) ? true : undefined
   }, 30_000, "the stopped goal Session did not become idle")
-  checks.push("auto-permission approved a real tool call independently of YOLO, and goal start/stop reached durable runtime state")
+  checks.push("auto permissions approved a real tool call, and goal start/stop reached durable runtime state")
   await Bun.sleep(RemoteLimits.clientRateWindowMs + 1)
   providerFollowUpText = providerText
   providerTurn = { text: providerText }

@@ -4,6 +4,7 @@ import {
   AbsolutePath,
   Agent,
   Config,
+  Coordination,
   FileSystem,
   Form,
   Integration,
@@ -25,6 +26,11 @@ import { SessionMessage } from "../src/session-message.js"
 import { WorkspaceEvent } from "../src/workspace-event.js"
 
 describe("public event manifest", () => {
+  test("publishes coordination invalidation without persisting it as a durable fact", () => {
+    expect(EventManifest.Latest.get("coordination.updated")).toBe(Coordination.Event.Updated)
+    expect(EventManifest.Server.get("coordination.updated")).toBe(Coordination.Event.Updated)
+    expect(EventManifest.Durable.has("coordination.updated.1")).toBe(false)
+  })
   test("matches documented guardrail durable-event visibility", async () => {
     const specification = await Bun.file(new URL("../../../specs/session-guardrails.md", import.meta.url)).text()
     const claims = Array.from(specification.matchAll(/\b(public|private) durable `(session\.guardrail\.[a-z]+)`/g))
@@ -152,7 +158,7 @@ describe("public event manifest", () => {
     expect(Config.Event.Definitions).toEqual([Config.Event.Updated])
     expect(FileSystem.Event.Definitions).toEqual([FileSystem.Event.Changed])
     expect(Integration.Event.Definitions).toEqual([Integration.Event.Updated, Integration.Event.ConnectionUpdated])
-    expect(Permission.Event.Definitions).toEqual([Permission.Event.Asked, Permission.Event.Replied, Permission.Event.Deferred])
+    expect(Permission.Event.Definitions).toEqual([Permission.Event.Asked, Permission.Event.Replied, Permission.Event.Deferred, Permission.Event.Cancelled])
     expect(EventManifest.Latest.get("permission.asked")).toBe(Permission.Event.Asked)
     expect(EventManifest.Latest.get("permission.replied")).toBe(Permission.Event.Replied)
     expect(EventManifest.Latest.get("question.asked")).toBe(Question.Event.Asked)
@@ -165,7 +171,9 @@ describe("public event manifest", () => {
       Form.Event.Cancelled,
       Form.Event.TimedOut,
       Form.Event.Deferred,
+      Form.Event.Assessed,
     ])
+    expect(EventManifest.Latest.get("form.assessed")).toBe(Form.Event.Assessed)
     expect(Reference.Event.Definitions).toEqual([Reference.Event.Updated])
     expect(Plugin.Event.Definitions).toEqual([Plugin.Event.Added, Plugin.Event.Updated])
     expect(McpEvent.Definitions).toEqual([McpEvent.ToolsChanged, McpEvent.ResourcesChanged, McpEvent.StatusChanged])
@@ -240,6 +248,10 @@ describe("public event manifest", () => {
   test("derives durable definitions from current explicit durability", () => {
     expect(Array.from(EventManifest.Durable.keys()).toSorted()).toEqual(
       [
+        "coordination.group.created.2",
+        "coordination.group.changed.1",
+        "coordination.group.deleted.1",
+        "coordination.member.owner.changed.1",
         "session.created.2",
         "session.deleted.2",
         "session.archived.2",
@@ -253,6 +265,15 @@ describe("public event manifest", () => {
         "session.guardrail.decided.1",
         "session.daybreak.set.1",
         "session.decision.audited.1",
+        "session.dots.access.changed.1",
+        "session.dots.binding.bound.1",
+        "session.dots.binding.unbound.1",
+        "session.dots.decision.settled.1",
+        "session.dots.device-delegation.created.1",
+        "session.dots.device-delegation.revoked.1",
+        "session.dots.exchange.created.1",
+        "session.dots.instruction.rejected.1",
+        "session.dots.report.recorded.1",
         "session.permission.assessed.1",
         "session.project-artifacts-ended.1",
         "session.moved.1",
@@ -292,6 +313,7 @@ describe("public event manifest", () => {
         "session.tool.input.started.1",
         "session.tool.input.ended.1",
         "session.tool.called.1",
+        "session.tool.invocation-settled.1",
         "session.tool.success.1",
         "session.tool.failed.1",
         "session.reasoning.started.1",

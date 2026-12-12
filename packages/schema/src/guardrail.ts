@@ -1,6 +1,7 @@
 export * as Guardrail from "./guardrail.js"
 
 import { Schema } from "effect"
+import { Coordination } from "./coordination.js"
 import { DecisionFailure } from "./decision-failure.js"
 import { ephemeral, inventory } from "./event.js"
 import { ascending } from "./identifier.js"
@@ -122,7 +123,9 @@ export class Request extends Schema.Class<Request>("Guardrail.Request")({
   hardReview: Schema.Boolean.pipe(optional),
   risk: Risk.pipe(optional),
   escalation: Escalation.pipe(optional),
+  coordinationEscalation: Coordination.Escalation.pipe(optional),
   metadata: Schema.Record(Schema.String, Schema.Json).pipe(optional),
+  source: Source.pipe(optional),
 }) {}
 
 export const Reply = Schema.Literals(["once", "always", "reject"]).annotate({ identifier: "Guardrail.Reply" })
@@ -201,4 +204,5 @@ const Deferred = ephemeral({
   type: "guardrail.deferred",
   schema: { rootSessionID: SessionID, sessionID: SessionID, requestID: RequestID, itemID: SessionReviewID },
 })
-export const Event = { Asked, Replied, Decided, Deferred, Definitions: inventory(Asked, Replied, Decided, Deferred) }
+const Cancelled = ephemeral({ type: "guardrail.cancelled", schema: { rootSessionID: SessionID, sessionID: SessionID, requestID: RequestID } })
+export const Event = { Asked, Replied, Decided, Deferred, Cancelled, Definitions: inventory(Asked, Replied, Decided, Deferred, Cancelled) }

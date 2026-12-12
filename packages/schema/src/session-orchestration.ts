@@ -2,6 +2,7 @@ export * as SessionOrchestration from "./session-orchestration.js"
 
 import { Schema } from "effect"
 import { Agent } from "./agent.js"
+import { Form } from "./form.js"
 import { Model } from "./model.js"
 import { NonNegativeInt, optional } from "./schema.js"
 import { SessionDelivery } from "./session-delivery.js"
@@ -50,6 +51,7 @@ export const State = Schema.Literals([
   "starting",
   "running",
   "waiting",
+  "supervising",
   "cancelling",
   "cancelled",
   "completed",
@@ -83,6 +85,7 @@ export const Answer = Schema.Struct({
   questionID: QuestionID,
   text: ControlText.pipe(optional),
   data: AnswerData.pipe(optional),
+  source: Form.ClientReplySource.pipe(optional),
 }).annotate({ identifier: "SessionOrchestration.Answer" })
 export interface Answer extends Schema.Schema.Type<typeof Answer> {}
 
@@ -158,6 +161,12 @@ export const Control = Schema.Union([
   }),
   Schema.Struct({ action: Schema.Literal("cancel"), sessionID: SessionID }),
   Schema.Struct({ action: Schema.Literal("resume"), sessionID: SessionID }),
+  Schema.Struct({
+    action: Schema.Literal("switch_model"),
+    sessionID: SessionID,
+    expectedModel: Model.Ref,
+    model: Model.Ref,
+  }),
 ]).pipe(Schema.toTaggedUnion("action"))
 export type Control = typeof Control.Type
 
@@ -167,7 +176,7 @@ export const Report = Schema.Union([
 ]).pipe(Schema.toTaggedUnion("action"))
 export type Report = typeof Report.Type
 
-export const NotificationType = Schema.Literals(["question", "completed", "failed", "cancelled", "lost", "resumed"])
+export const NotificationType = Schema.Literals(["question", "completed", "failed", "cancelled", "lost", "resumed", "progress", "handback"])
 export type NotificationType = typeof NotificationType.Type
 
 export const Notification = Schema.Struct({
@@ -194,8 +203,9 @@ export const Change = Schema.Union([
     background: Schema.Boolean,
     delivery: SessionDelivery.Delivery,
   }),
-  Schema.Struct({ type: Schema.Literal("started") }),
+  Schema.Struct({ type: Schema.Literal("started"), source: Form.ClientReplySource.pipe(optional) }),
   Schema.Struct({ type: Schema.Literal("backgrounded") }),
+  Schema.Struct({ type: Schema.Literal("supervising") }),
   Schema.Struct({ type: Schema.Literal("progressed"), progress: Progress }),
   Schema.Struct({ type: Schema.Literal("question_asked"), question: Question }),
   Schema.Struct({ type: Schema.Literal("question_answered"), answer: Answer }),
@@ -208,7 +218,7 @@ export const Change = Schema.Union([
     error: FailureText,
     excerpt: TerminalExcerpt.pipe(optional),
   }),
-  Schema.Struct({ type: Schema.Literal("lost"), excerpt: TerminalExcerpt.pipe(optional) }),
+  Schema.Struct({ type: Schema.Literal("lost"), excerpt: TerminalExcerpt.pipe(optional), source: Form.ClientReplySource.pipe(optional) }),
   Schema.Struct({ type: Schema.Literal("resumed") }),
 ]).pipe(Schema.toTaggedUnion("type"))
 export type Change = typeof Change.Type

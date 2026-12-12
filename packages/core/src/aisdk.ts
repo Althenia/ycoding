@@ -402,6 +402,7 @@ function modelFromLanguage(info: CatalogModel.Info, language: LanguageModelV3) {
         prepared as LanguageModelV3CallOptions,
         defaultAnthropicThinking,
         packageName === CURSOR_PACKAGE,
+        packageName === "@ai-sdk/google",
       ),
   }
   return Model.make({ id: info.modelID ?? info.id, provider: info.providerID, route })
@@ -741,6 +742,7 @@ function streamLanguage(
   options: LanguageModelV3CallOptions,
   defaultAnthropicThinking: boolean,
   cursor: boolean,
+  google: boolean,
 ) {
   const thinking = options.providerOptions?.anthropic?.thinking
   const reasoningConfig = options.providerOptions?.bedrock?.reasoningConfig
@@ -748,6 +750,7 @@ function streamLanguage(
     step: 0,
     toolNames: {} as Record<string, string>,
     cursor,
+    google,
     outputMayIncludeUnreportedReasoning:
       (ProviderShared.isRecord(thinking)
         ? thinking.type === "enabled" || thinking.type === "adaptive"
@@ -758,7 +761,7 @@ function streamLanguage(
     Stream.make(LLMEvent.stepStart({ index: state.step })),
     Stream.unwrap(
       Effect.tryPromise({
-        try: () => language.doStream(options),
+        try: () => language.doStream(google ? { ...options, includeRawChunks: true } : options),
         catch: (error) => llmError("doStream", error),
       }).pipe(
         Effect.map((result) =>
@@ -780,14 +783,18 @@ function streamPartEvents(
     step: number
     toolNames: Record<string, string>
     cursor: boolean
+    google: boolean
     outputMayIncludeUnreportedReasoning: boolean
   },
   event: LanguageModelV3StreamPart,
 ): Effect.Effect<ReadonlyArray<LLMEvent>, LLMError> {
   switch (event.type) {
+    case "raw": {
+      const failure = state.google ? googleStreamError(event.rawValue) : undefined
+      return failure === undefined ? Effect.succeed([]) : Effect.fail(failure)
+    }
     case "stream-start":
     case "response-metadata":
-    case "raw":
     case "file":
     case "source":
     case "tool-approval-request":
@@ -884,7 +891,7 @@ function streamPartEvents(
     case "finish": {
       const reported = state.cursor
         ? cursorUsage(event.providerMetadata, event.usage)
-        : usage(event.usage, event.providerMetadata, state.outputMayIncludeUnreportedReasoning)
+        : usage(event.usage, event.providerMetadata, state.outputMayIncludeUnreportedReasoning, state.google)
       return Effect.succeed([
         LLMEvent.stepFinish({
           index: state.step++,
@@ -908,12 +915,15 @@ function usage(
   input: Extract<LanguageModelV3StreamPart, { type: "finish" }>["usage"],
   metadata?: unknown,
   outputMayIncludeUnreportedReasoning = false,
+  google = false,
 ): UsageInput | undefined {
   const normalized = ProviderShared.normalizeInputUsage({
     semantics: "ai-sdk",
     total: input.inputTokens.total,
     nonCached: input.inputTokens.noCache,
-    cacheRead: input.inputTokens.cacheRead,
+    cacheRead: google
+      ? nonNegativeCount(ProviderShared.isRecord(input.raw) ? input.raw.cachedContentTokenCount : undefined)
+      : input.inputTokens.cacheRead,
     cacheWrite: input.inputTokens.cacheWrite,
   })
   const output = {
@@ -1283,6 +1293,23 @@ function streamedProviderReason(error: Record<string, unknown>) {
     sources.map((source) => meaningfulProviderMessage(text(source.message))).find((value) => value !== undefined) ??
     (code ? `Provider reported ${code}` : "Provider stream failed")
   return classifyProviderFailure({ message, code })
+}
+
+function googleStreamError(value: unknown) {
+  if (!isRecord(value) || !isRecord(value.error)) return undefined
+  const error = value.error
+  const code = typeof error.status === "string" && error.status.length > 0 ? error.status : undefined
+  return new LLMError({
+    module: "AISDK",
+    method: "stream",
+    reason: classifyProviderFailure({
+      status: typeof error.code === "number" ? error.code : undefined,
+      code,
+      message:
+        meaningfulProviderMessage(typeof error.message === "string" ? error.message : undefined) ??
+        (code ? `Provider reported ${code}` : "Provider stream failed"),
+    }),
+  })
 }
 
 function llmError(method: string, error: unknown) {

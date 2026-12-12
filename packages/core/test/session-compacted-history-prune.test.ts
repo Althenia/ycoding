@@ -6,7 +6,7 @@ import { Money } from "@ycoding-ai/schema/money"
 import { ProviderRequest } from "@ycoding-ai/schema/provider-request"
 import { SessionCompaction } from "@ycoding-ai/schema/session-compaction"
 import { eq, sql } from "drizzle-orm"
-import { Clock, DateTime, Duration, Effect, Exit, Layer, LayerMap, Schema } from "effect"
+import { Clock, DateTime, Duration, Effect, Exit, Layer, Schema } from "effect"
 import { TestClock } from "effect/testing"
 import { Agent } from "@ycoding-ai/core/agent"
 import { Config } from "@ycoding-ai/core/config"
@@ -42,7 +42,9 @@ import {
   SessionTable,
 } from "@ycoding-ai/core/session/sql"
 import { Snapshot } from "@ycoding-ai/core/snapshot"
+import { UsageStage } from "../src/usage-stage"
 import { testEffect } from "./lib/effect"
+import { fixedLocations } from "./fixture/location-map"
 
 const location = Location.Ref.make({ directory: AbsolutePath.make("/project") })
 const model = Model.make({
@@ -63,6 +65,7 @@ const execution = Layer.succeed(
     wake: () => Effect.void,
     interrupt: () => Effect.void,
     awaitIdle: () => Effect.void,
+    shutdown: Effect.void,
     withTransition: (_sessionID, effect) => effect,
   }),
 )
@@ -78,7 +81,7 @@ const projects = Layer.succeed(
 )
 const locations = Layer.effect(
   LocationServiceMap.Service,
-  LayerMap.make(
+  fixedLocations(
     () =>
       // oxlint-disable-next-line typescript-eslint/no-unsafe-type-assertion
       Layer.mergeAll(
@@ -445,6 +448,7 @@ describe("compacted history pruning", () => {
         sql`INSERT INTO session_provider_request (id, session_id, input_id, assistant_message_id, source, agent, model, route_id, prompt_cache_key, system_digest, tool_digest, request, attempts, invalidation, continuation, tokens, cost, time_created)
           VALUES ('preq_covered', ${fixture.sessionID}, ${fixture.ids.firstUser}, ${fixture.ids.firstAnswer}, 'step', 'build', ${JSON.stringify(ref)}, 'openai-chat', 'key', 'system', 'tools', 1, 1, 'none', 'full', ${JSON.stringify(usage)}, 0.5, 0)`,
       )
+      yield* UsageStage.backfill(db)
       const ledger = () =>
         db.all(sql`SELECT * FROM session_provider_request WHERE session_id = ${fixture.sessionID}`).pipe(Effect.orDie)
       const usageBefore = yield* totals()

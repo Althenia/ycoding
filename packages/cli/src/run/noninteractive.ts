@@ -6,6 +6,7 @@ import type {
   YCodingClient,
   SessionMessageAssistantTool,
 } from "@ycoding-ai/client/promise"
+import { ToolInvocation } from "@ycoding-ai/schema/tool-invocation"
 import { SessionMessage } from "@ycoding-ai/schema/session-message"
 import { EOL } from "node:os"
 import { toolOutputText, type MiniToolPart } from "@ycoding-ai/tui/mini/tool"
@@ -80,6 +81,7 @@ export async function runNonInteractivePrompt(input: Input) {
   let submitted = false
   let promoted = false
   let emittedError = false
+  const deferredEndings: Array<{ time: number; error: { type: string; message: string } }> = []
   let blockerRejected = false
   let interrupted = false
   let admission: AbortController | undefined
@@ -194,7 +196,27 @@ export async function runNonInteractivePrompt(input: Input) {
     })
   }
 
+  const reportError = (time: number, error: { type: string; message: string }) => {
+    emittedError = true
+    process.exitCode = 1
+    if (!emit("error", time, { error })) UI.error(error.message)
+  }
+
+  const flushDeferredEndings = () => {
+    const endings = deferredEndings.splice(0)
+    for (const ending of endings) reportError(ending.time, ending.error)
+    if (endings.length > 0 && interrupted) process.exitCode = 130
+  }
+
   const consume = async () => {
+    try {
+      await consumeEvents()
+    } finally {
+      if (terminal !== "succeeded") flushDeferredEndings()
+    }
+  }
+
+  const consumeEvents = async () => {
     while (!controller.signal.aborted) {
       const next = await stream.next().catch((error) => {
         if (!emittedError) throw error
@@ -366,10 +388,22 @@ export async function runNonInteractivePrompt(input: Input) {
         })
         continue
       }
+      if (event.type === "session.tool.invocation-settled") {
+        const current = tools.get(toolKey(event.data.assistantMessageID, event.data.callID))
+        if (current?.tool === "execute")
+          current.structured = ToolInvocation.settle(
+            current.structured,
+            event.data.invocation,
+          ) as typeof current.structured
+        continue
+      }
       if (event.type === "session.tool.progress") {
         const current = tools.get(toolKey(event.data.assistantMessageID, event.data.callID))
         if (current) {
-          current.structured = event.data.structured
+          current.structured =
+            current.tool === "execute"
+              ? ToolInvocation.mergeStructured(current.structured, event.data.structured)
+              : event.data.structured
           current.content = event.data.content
         }
         continue
@@ -377,6 +411,10 @@ export async function runNonInteractivePrompt(input: Input) {
       if (event.type === "session.tool.success") {
         const key = toolKey(event.data.assistantMessageID, event.data.callID)
         const current = tools.get(key) ?? fallbackTool(event)
+        const structured =
+          current.tool === "execute"
+            ? ToolInvocation.mergeStructured(current.structured, event.data.structured)
+            : event.data.structured
         const tool: SessionMessageAssistantTool = {
           type: "tool",
           id: event.data.callID,
@@ -387,7 +425,7 @@ export async function runNonInteractivePrompt(input: Input) {
           state: {
             status: "completed",
             input: current.input,
-            structured: event.data.structured,
+            structured,
             content: event.data.content,
             result: event.data.result,
           },
@@ -406,7 +444,7 @@ export async function runNonInteractivePrompt(input: Input) {
             output: toolOutputText(current.tool, event.data.content),
             title: current.tool,
             metadata: {
-              structured: event.data.structured,
+              structured,
               content: event.data.content,
               result: event.data.result,
               providerCall: current.provider,
@@ -453,6 +491,7 @@ export async function runNonInteractivePrompt(input: Input) {
             input: current.input,
             error,
             metadata: {
+              ...(current.tool === "execute" ? { structured: current.structured } : {}),
               result: event.data.result,
               providerCall: current.provider,
               providerResult: { executed: event.data.executed, state: event.data.resultState },
@@ -501,13 +540,17 @@ export async function runNonInteractivePrompt(input: Input) {
       if (event.type === "session.step.failed") {
         metrics.settled(event.data)
         if (interrupted || blockerRejected) continue
-        emittedError = true
-        process.exitCode = 1
-        if (!emit("error", time, { error: event.data.error })) UI.error(event.data.error.message)
+        if (event.data.error.type === "provider.invalid-output") {
+          deferredEndings.push({ time, error: event.data.error })
+          continue
+        }
+        flushDeferredEndings()
+        reportError(time, event.data.error)
         continue
       }
       if (event.type === "session.execution.failed") {
         terminal = "failed"
+        flushDeferredEndings()
         if (!emittedError && !blockerRejected) {
           emittedError = true
           process.exitCode = 1
@@ -517,6 +560,7 @@ export async function runNonInteractivePrompt(input: Input) {
       }
       if (event.type === "session.execution.interrupted") {
         terminal = "interrupted"
+        flushDeferredEndings()
         if (event.data.reason === "user" && interrupted) process.exitCode = 130
         if (event.data.reason !== "user" && !emittedError) {
           emittedError = true
@@ -528,6 +572,10 @@ export async function runNonInteractivePrompt(input: Input) {
       }
       if (event.type === "session.execution.succeeded") {
         terminal = "succeeded"
+        if (input.format !== "json")
+          for (const ending of deferredEndings.splice(0))
+            UI.println(`${UI.Style.TEXT_DIM}${ending.error.message}${UI.Style.TEXT_NORMAL}`)
+        deferredEndings.length = 0
         return
       }
     }

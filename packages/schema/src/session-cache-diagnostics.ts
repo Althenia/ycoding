@@ -49,6 +49,14 @@ export const GenerationSpeedHistory = Schema.Struct({
   unreportedReason: Schema.String.pipe(optional),
   latest: GenerationSpeed.pipe(optional),
   recent: Schema.Array(GenerationSpeed).check(Schema.isMaxLength(8)),
+  live: Schema.Struct({
+    requestID: ProviderRequest.ID,
+    attempt: PositiveInt,
+    phase: Schema.Literals(["preparing", "waiting", "reasoning", "streaming", "tool", "completed", "failed", "cancelled"]),
+    firstOutputMs: NonNegativeInt.pipe(optional),
+    sample: GenerationSpeed.pipe(optional),
+    final: GenerationSpeed.pipe(optional),
+  }).pipe(optional),
 }).annotate({ identifier: "Session.GenerationSpeedHistory" })
 export interface GenerationSpeedHistory extends Schema.Schema.Type<typeof GenerationSpeedHistory> {}
 

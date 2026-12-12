@@ -1,6 +1,8 @@
 import { describe, expect, test } from "bun:test"
 
 import {
+  readPendingInputs,
+  readProjectedMessage,
   isGoalSteerAdmission,
   modelLabel,
   readModelRef,
@@ -26,8 +28,6 @@ import {
   readAutonomy,
   readAutonomyState,
   autonomyModeParts,
-  autonomyDeciders,
-  yoloLabel,
   readReviewItems,
   readGuardrailRequests,
   readPermissionRequests,
@@ -179,10 +179,10 @@ test("extracts only durable live subagent delegation and terminal notification i
 
 test("recognizes only the admitted synthetic goal steer as the durable fact that a goal is active", () => {
   const admitted = (input: unknown) => ({ type: "session.input.admitted", data: { sessionID: "ses_a", inputID: "msg_1", input } })
-  const steer = { type: "synthetic", data: { text: "Continue", description: "Goal · steer", metadata: { autonomy: { yolo: false, goal: true, iteration: 0 } } }, delivery: "steer" }
+  const steer = { type: "synthetic", data: { text: "Continue", description: "Goal · steer", metadata: { autonomy: { goal: true, iteration: 0 } } }, delivery: "steer" }
   expect(isGoalSteerAdmission(admitted(steer))).toBe(true)
   expect(isGoalSteerAdmission(admitted({ type: "user", data: { text: "Continue", metadata: { autonomy: { goal: true } } }, delivery: "steer" }))).toBe(false)
-  expect(isGoalSteerAdmission(admitted({ ...steer, data: { ...steer.data, metadata: { autonomy: { yolo: true, goal: false } } } }))).toBe(false)
+  expect(isGoalSteerAdmission(admitted({ ...steer, data: { ...steer.data, metadata: { autonomy: { goal: false } } } }))).toBe(false)
   expect(isGoalSteerAdmission(admitted({ ...steer, data: { ...steer.data, metadata: { source: "subagent_notification" } } }))).toBe(false)
   expect(isGoalSteerAdmission(admitted("not a record"))).toBe(false)
   expect(isGoalSteerAdmission({ type: "session.synthetic", data: { metadata: { autonomy: { goal: true } } } })).toBe(false)
@@ -198,6 +198,8 @@ function apply(view: SessionView, type: string, data: Record<string, unknown>, n
 test("tracks live execution and part timings for the transcript and status bar", () => {
   let view = apply(createSessionView("ses_a"), "session.execution.started", {}, 1_000)
   expect(view.executionStarted).toBe(1_000)
+  view = apply(view, "session.status", { status: { type: "busy" } }, 1_050)
+  expect(view.executionStarted).toBe(1_000)
   view = apply(view, "session.step.started", { assistantMessageID: "msg_a" }, 1_100)
   view = apply(view, "session.reasoning.started", { assistantMessageID: "msg_a", ordinal: 0 }, 1_200)
   view = apply(view, "session.reasoning.ended", { assistantMessageID: "msg_a", ordinal: 0, text: "thinking" }, 3_200)
@@ -209,6 +211,10 @@ test("tracks live execution and part timings for the transcript and status bar",
     { kind: "tool", started: 3_300, ran: 3_500, completed: 3_637 },
   ] })
   view = apply(view, "session.execution.succeeded", {}, 4_000)
+  expect(view.status).toBe("idle")
+  expect(view.executionStarted).toBeUndefined()
+  view = apply(view, "session.status", { status: { type: "idle" } }, 4_100)
+  expect(view.status).toBe("idle")
   expect(view.executionStarted).toBeUndefined()
 })
 
@@ -272,6 +278,59 @@ test("labels model-wide estimates across profiles and leaves empty populations b
   expect(generationSpeedDisplay(unreported, selected)).toBeUndefined()
 })
 
+test("live generation speed overrides and then restores settled history", () => {
+  const model = { providerID: "openai", id: "speed", variant: "high", profile: "work" }
+  const first = { model, tokens: 40, durationNs: 1_000_000_000, tokensPerSecond: 40 }
+  const latest = { model, tokens: 120, durationNs: 2_000_000_000, tokensPerSecond: 60 }
+  const sample = { model, tokens: 90, durationNs: 1_000_000_000, tokensPerSecond: 90, estimated: true }
+  const history = { model, latest, recent: [first, latest] }
+  const update = (speed: unknown) => apply(createSessionView("ses_a"), "session.diagnostics.updated", {
+    sessionID: "ses_a", diagnostics: { generationSpeed: speed },
+  })
+  const live = { requestID: "prq_active", attempt: 1, sample }
+  const active = update({ ...history, live })
+  expect(active.generationSpeed).toEqual({ ...history, live })
+  expect(generationSpeedDisplay(active, { ...model, variant: "low", profile: "other" })).toMatchObject({ label: "≈ 90 tok/s", description: expect.stringContaining("Estimated") })
+  expect(generationSpeedDisplay(active, { ...model, id: "other" })).toBeUndefined()
+  expect(generationSpeedDisplay(active, { ...model, providerID: "other" })).toBeUndefined()
+  expect(generationSpeedDisplay(update({ ...history, live: { requestID: "prq_active", attempt: 2 } }), model)).toBeUndefined()
+  expect(generationSpeedDisplay(update(history), model)).toMatchObject({ label: "60 tok/s", trend: expect.any(String) })
+  expect(readSnapshot({ session: { model }, messages: [], generationSpeed: { ...history, live } })?.generationSpeed).toEqual({ ...history, live })
+})
+
+test("shows live final during tool phase when no live sample exists", () => {
+  const model = { providerID: "openai", id: "speed" }
+  const latest = { model, tokens: 120, durationNs: 2_000_000_000, tokensPerSecond: 60 }
+  const final = { model, tokens: 90, durationNs: 1_000_000_000, tokensPerSecond: 90, estimated: true }
+  const history = { model, latest, recent: [latest], live: { requestID: "prq_tool", attempt: 1, final } }
+  const view = apply(createSessionView("ses_a"), "session.diagnostics.updated", {
+    sessionID: "ses_a", diagnostics: { generationSpeed: history },
+  })
+  expect(view.generationSpeed?.live).toEqual({ requestID: "prq_tool", attempt: 1, final })
+  expect(generationSpeedDisplay(view, model)).toMatchObject({ label: "≈ 90 tok/s" })
+  const unestimated = apply(createSessionView("ses_a"), "session.diagnostics.updated", {
+    sessionID: "ses_a",
+    diagnostics: { generationSpeed: { ...history, live: { requestID: "prq_tool", attempt: 1, final: { ...final, estimated: undefined } } } },
+  })
+  expect(unestimated.generationSpeed).toBeUndefined()
+})
+
+test("rejects malformed live generation history", () => {
+  const model = { providerID: "openai", id: "speed" }
+  const sample = { model, tokens: 10, durationNs: 1_000_000_000, tokensPerSecond: 10, estimated: true }
+  const valid = { requestID: "prq_active", attempt: 1, sample }
+  for (const live of [null, {}, { ...valid, requestID: "bad" }, { ...valid, requestID: 1 },
+    ...[0, -1, 1.5, Number.MAX_SAFE_INTEGER + 1].map((attempt) => ({ ...valid, attempt })),
+    { ...valid, sample: null }, { ...valid, sample: { ...sample, tokens: 0 } },
+    { ...valid, sample: { ...sample, estimated: false } }, { ...valid, sample: { ...sample, estimated: undefined } }]) {
+    const history = { latest: sample, recent: [sample], live }
+    expect(readSnapshot({ session: { model }, messages: [], generationSpeed: history })?.generationSpeed).toBeUndefined()
+    expect(apply(createSessionView("ses_a"), "session.diagnostics.updated", {
+      sessionID: "ses_a", diagnostics: { generationSpeed: history },
+    }).generationSpeed).toBeUndefined()
+  }
+})
+
 test("terminal live diagnostics replace measured speed and restore an interrupted estimate without provider usage", () => {
   const model = { providerID: "openai", id: "speed-model" }
   const measured = { model, tokens: 80, durationNs: 1_000_000_000, tokensPerSecond: 80 }
@@ -295,6 +354,24 @@ test("terminal live diagnostics replace measured speed and restore an interrupte
   expect(snapshot?.contextWindow).toBeUndefined()
 })
 
+test("a step that ended without settling keeps its partial text, records the notice, and does not fail the run", () => {
+  let view = apply(createSessionView("ses_a"), "session.execution.started", {}, 1_000)
+  view = apply(view, "session.step.started", { assistantMessageID: "msg_incomplete" }, 1_100)
+  view = apply(view, "session.text.started", { assistantMessageID: "msg_incomplete", ordinal: 0 }, 1_200)
+  view = apply(view, "session.text.delta", { assistantMessageID: "msg_incomplete", ordinal: 0, delta: "Partial" }, 1_300)
+  view = apply(view, "session.step.failed", { assistantMessageID: "msg_incomplete",
+    error: { type: "provider.invalid-output", message: "Provider did not settle the step" } }, 1_400)
+  view = apply(view, "session.execution.succeeded", {}, 1_500)
+  expect(view.messages.find((message) => message.id === "msg_incomplete")).toMatchObject({
+    kind: "assistant",
+    completed: 1_400,
+    error: "Provider did not settle the step",
+    parts: [{ kind: "text", text: "Partial" }],
+  })
+  expect(view.status).toBe("idle")
+  expect(view.lastError).toBeUndefined()
+})
+
 test("ends the elapsed clock on an idle status before the next execution starts", () => {
   const started = apply(createSessionView("ses_a"), "session.execution.started", {}, 1_000)
   const retry = apply(apply(started, "session.step.started", { assistantMessageID: "msg_a" }, 1_100), "session.retry.scheduled", { assistantMessageID: "msg_a", attempt: 2, at: 6_000, error: { code: "rate_limit", message: "Slow down" } }, 2_000)
@@ -306,6 +383,28 @@ test("ends the elapsed clock on an idle status before the next execution starts"
   expect(next.executionStarted).toBe(10_000)
   expect(sessionStatusLabel(next, 11_000)).toBe("cooking · 1.0s")
 })
+
+for (const status of ["failed", "interrupted"] as const) {
+  test(`post-cleanup idle preserves ${status} until busy or a new execution`, () => {
+    let view = apply(createSessionView("ses_a"), "session.execution.started", {}, 1_000)
+    view = apply(view, "session.step.started", { assistantMessageID: "msg_a" }, 1_100)
+    view = apply(view, "session.retry.scheduled", { assistantMessageID: "msg_a", attempt: 2, at: 6_000, error: { code: "rate_limit", message: "Slow down" } }, 2_000)
+    const terminal = apply(view, `session.execution.${status}`, { error: { code: "provider_error", message: "Stopped" }, reason: "user" }, 3_000)
+    const idle = apply(terminal, "session.status", { status: { type: "idle" } }, 4_000)
+    expect(idle.status).toBe(status)
+    expect(idle.lastError).toEqual(terminal.lastError)
+    expect(idle.executionStarted).toBeUndefined()
+    expect(idle.messages.find((message) => message.id === "msg_a")).toMatchObject({ kind: "assistant", retry: undefined })
+    expect(sessionStatusLabel(idle, 6_000)).toBe(sessionStatusLabel(terminal, 6_000))
+    const busy = apply(idle, "session.status", { status: { type: "busy" } }, 7_000)
+    expect(busy.status).toBe("running")
+    expect(busy.executionStarted).toBeUndefined()
+    const next = apply(idle, "session.execution.started", {}, 10_000)
+    expect(next.status).toBe("running")
+    expect(next.executionStarted).toBe(10_000)
+    expect(sessionStatusLabel(next, 11_000)).toBe("cooking · 1.0s")
+  })
+}
 
 test("starts a fresh elapsed clock when the previous terminal event was missed", () => {
   const started = apply(createSessionView("ses_a"), "session.execution.started", {}, 1_000)
@@ -375,11 +474,14 @@ test("keeps short row durations precise without changing live one-decimal elapse
   expect(formatPartDuration(134_000)).toBe("2m14s")
 })
 
+const manualAll = { permissions: "manual", guardrails: "manual", answers: "manual" } as const
+const yoloAll = { permissions: "yolo", guardrails: "yolo", answers: "yolo" } as const
+
 test("derives operational status and elapsed from active work and retry state", () => {
   const base = { ...createSessionView("ses_a"), status: "running" as const, executionStarted: 1_000 }
   expect(sessionStatusLabel(base, 47_700)).toBe("cooking · 46.7s")
-  expect(sessionStatusLabel({ ...base, autonomy: { mode: "normal", yolo: true } }, 47_700)).toBe("YOLO on · cooking · 46.7s")
-  expect(sessionStatusLabel({ ...base, status: "idle", autonomy: { mode: "normal", yolo: false, sleep: {} } }, 47_700)).toBe("YOLO off · asleep · ready")
+  expect(sessionStatusLabel({ ...base, autonomy: { mode: "normal", ...yoloAll } }, 47_700)).toBe("Autonomous YOLO · cooking · 46.7s")
+  expect(sessionStatusLabel({ ...base, status: "idle", autonomy: { mode: "normal", ...manualAll, sleep: {} } }, 47_700)).toBe("Autonomous Manual · asleep · ready")
   expect(sessionStatusLabel({ ...base, messages: [{ kind: "assistant", id: "a", created: 2_000, parts: [{ kind: "reasoning", ordinal: 0, text: "…", started: 3_000 }] }] }, 49_700)).toBe("thinking · 48.7s")
   expect(sessionStatusLabel({ ...base, messages: [{ kind: "assistant", id: "a", created: 2_000, parts: [{ kind: "tool", callID: "c", name: "shell", status: "running", content: [], started: 3_000 }] }] }, 135_000)).toBe("tool running · 2m14s")
   expect(sessionStatusLabel({ ...base, messages: [{ kind: "assistant", id: "msg_retry", created: 2_000, parts: [], retry: { attempt: 2, at: 6_000, code: "rate_limit" } }] }, 4_000)).toBe("1 failed · retry 2 · in 2s")
@@ -392,10 +494,10 @@ test("derives operational status and elapsed from active work and retry state", 
 })
 
 test("summarizes runtime observations without exposing raw JSON inline", () => {
-  const session = "Authoritative current Session state (JSON):\n{\"autonomy\":{\"mode\":\"normal\",\"yolo\":true,\"goal\":{\"text\":\"Ship\",\"status\":\"active\",\"iteration\":1,\"noProgress\":0,\"maxNoProgress\":3}},\"todos\":[{}]}"
-  expect(noticeSummary("session-state", session)).toBe("Session state · YOLO on · goal · 1 task")
-  expect(noticeSummary("session-state", "Authoritative current Session state (JSON):\n{\"autonomy\":{\"mode\":\"normal\",\"sleep\":{},\"yolo\":false},\"todos\":[]}")).toBe("Session state · YOLO off · asleep · 0 tasks")
-  expect(noticeSummary("session-state", "Authoritative current Session state (JSON):\n{\"autonomy\":{\"mode\":\"normal\",\"yolo\":2},\"todos\":[]}")).toBe("Session state · autonomy unreported · 0 tasks")
+  const session = "Authoritative current Session state (JSON):\n{\"autonomy\":{\"mode\":\"normal\",\"permissions\":\"yolo\",\"guardrails\":\"yolo\",\"answers\":\"yolo\",\"goal\":{\"text\":\"Ship\",\"status\":\"active\",\"iteration\":1,\"noProgress\":0,\"maxNoProgress\":3}},\"todos\":[{}]}"
+  expect(noticeSummary("session-state", session)).toBe("Session state · Autonomous YOLO · goal · 1 task")
+  expect(noticeSummary("session-state", "Authoritative current Session state (JSON):\n{\"autonomy\":{\"mode\":\"normal\",\"sleep\":{},\"permissions\":\"manual\",\"guardrails\":\"manual\",\"answers\":\"manual\"},\"todos\":[]}")).toBe("Session state · Autonomous Manual · asleep · 0 tasks")
+  expect(noticeSummary("session-state", "Authoritative current Session state (JSON):\n{\"autonomy\":{\"mode\":\"normal\",\"yolo\":false},\"todos\":[]}")).toBe("Session state · autonomy unreported · 0 tasks")
   expect(noticeSummary("session-state", "Authoritative current Session state (JSON):\n{\"todos\":[]}")).toBe("Session state · autonomy unreported · 0 tasks")
   expect(noticeSummary("team-view", "Internal orchestration context (JSON). Use it to coordinate work. Do not surface subagent status unless the user explicitly asks; report a failure only when it blocks the requested outcome:\n{\"children\":[{\"state\":\"running\"},{\"state\":\"running\"}]}" )).toBe("TeamView · 2 running")
   expect(noticeSummary("session-state", "Authoritative current Session state (JSON):\n{" )).toBe("Session state · unavailable")
@@ -430,6 +532,20 @@ test("classifies terminal synthetic statuses without inventing raw-text user mes
   }
   expect(classifySyntheticNotice({ kind: "synthetic", id: "n", text: "done", description: "Background finished", metadata: { source: "shell", state: "completed" }, created: 1 })).toEqual({ kind: "completion", label: "Shell", status: "finished", description: "Background finished" })
   expect(classifySyntheticNotice({ kind: "synthetic", id: "n", text: "Keep going", metadata: { autonomy: { goal: true } }, created: 1 })).toEqual({ kind: "goal", text: "Keep going" })
+})
+
+test("classifies a Project notification as a member event with its target, event kind and excerpt", () => {
+  const metadata = { source: "project_notification", groupID: "cgrp_1", memberSessionID: "ses_w1", title: "Audit dashboards", event: "question", requestID: "q1", excerpt: "Which column?" }
+  const message = { kind: "synthetic" as const, id: "n", text: `Project notification:\n${JSON.stringify(metadata)}`, description: "Project notification", metadata, created: 1 }
+  expect(classifySyntheticNotice(message)).toEqual({ kind: "member", label: "Audit dashboards", event: "question", memberSessionID: "ses_w1", requestID: "q1", excerpt: "Which column?" })
+  expect(transcriptMessageVisible(message)).toBe(true)
+  for (const event of ["started", "progress", "completed", "failed", "interrupted", "permission", "review"] as const) {
+    expect(classifySyntheticNotice({ ...message, metadata: { ...metadata, event, requestID: undefined, excerpt: undefined } })).toEqual({ kind: "member", label: "Audit dashboards", event, memberSessionID: "ses_w1" })
+  }
+  const hydrated = readMessageList({ data: [{ id: "n", type: "synthetic", text: message.text, description: "Project notification", metadata, time: { created: 1 } }] })
+  expect(classifySyntheticNotice(hydrated[0]!)).toMatchObject({ kind: "member", memberSessionID: "ses_w1" })
+  expect(classifySyntheticNotice({ ...message, metadata: { ...metadata, event: "exploded" } })).toBeUndefined()
+  expect(classifySyntheticNotice({ ...message, metadata: { ...metadata, memberSessionID: 5 } })).toBeUndefined()
 })
 
 test("hides internal observations, empty synthetic rows, and non-display compactions", () => {
@@ -552,7 +668,7 @@ describe("assistant streaming", () => {
         ran: 1,
         completed: 1,
         input: undefined,
-        structured: undefined,
+        structured: { toolCalls: [] },
         inputText: '{"code":"1"}',
         content: [{ kind: "text", text: "done" }],
       },
@@ -967,94 +1083,50 @@ describe("snapshot readers", () => {
     expect(parts[3]).toMatchObject({ kind: "tool", callID: "call_2", status: "failed", error: "denied" })
   })
 
-  const effective = { yolo: true, permissionsAuto: true, permissionModelReviews: false, asleep: false, guardrailsEnabled: true, ordinaryReviewsAuto: true, modelReviews: false, hardModelReviews: false }
+  const effective = { permissions: "auto", guardrails: "yolo", answers: "manual", inherited: { guardrails: "ses_root" }, asleep: false, guardrailsEnabled: true } as const
 
   test("reads autonomy only from the required data and effective response", () => {
-    expect(readAutonomy({ data: { mode: "normal", yolo: true, autoPermission: true, goal: { text: "Ship it", status: "active", iteration: 2, noProgress: 1, maxNoProgress: 5 }, effective } }))
-      .toEqual({ mode: "normal", yolo: true, autoPermission: true, autoGuardrail: false, autoAnswer: false, goal: { text: "Ship it", status: "active", iteration: 2, noProgress: 1, maxNoProgress: 5 }, effective })
-    expect(readAutonomy({ data: { mode: "normal", yolo: false, autoAnswer: true, effective: { ...effective, yolo: false, permissionsAuto: false } } }))
-      .toEqual({ mode: "normal", yolo: false, autoPermission: false, autoGuardrail: false, autoAnswer: true, effective: { ...effective, yolo: false, permissionsAuto: false } })
-    for (const yolo of [0, 1, 2, 3]) {
-      expect(readAutonomy({ data: { mode: "normal", yolo, effective } })).toBeUndefined()
-      expect(readAutonomy({ data: { mode: "normal", yolo: false, effective: { ...effective, yolo } } })).toBeUndefined()
+    const state = { mode: "normal", permissions: "auto", guardrails: "yolo", answers: "manual", goal: { text: "Ship it", status: "active", iteration: 2, noProgress: 1, maxNoProgress: 5 } } as const
+    expect(readAutonomy({ data: { ...state, effective } })).toEqual({ ...state, effective })
+    expect(readAutonomy({ data: { ...state, goal: undefined, effective: { ...effective, inherited: {} } } }))
+      .toEqual({ mode: "normal", permissions: "auto", guardrails: "yolo", answers: "manual", effective: { ...effective, inherited: {} } })
+    for (const field of ["permissions", "guardrails", "answers"] as const) {
+      expect(readAutonomy({ data: { ...state, [field]: undefined, effective } })).toBeUndefined()
+      for (const bad of [true, false, 1, "on", "Auto", "off", null]) {
+        expect(readAutonomy({ data: { ...state, [field]: bad }, effective })).toBeUndefined()
+        expect(readAutonomy({ data: { ...state, effective: { ...effective, [field]: bad } } })).toBeUndefined()
+      }
     }
-    expect(readAutonomy({ data: { mode: "yolo", yolo: true, effective } })).toBeUndefined()
-    expect(readAutonomy({ data: { mode: "goal", yolo: true, effective } })).toBeUndefined()
-    expect(readAutonomy({ data: { mode: "normal", yolo: true } })).toBeUndefined()
+    expect(readAutonomy({ data: { mode: "yolo", permissions: "auto", guardrails: "auto", answers: "auto", effective } })).toBeUndefined()
+    expect(readAutonomy({ data: { mode: "goal", permissions: "auto", guardrails: "auto", answers: "auto", effective } })).toBeUndefined()
+    expect(readAutonomy({ data: state })).toBeUndefined()
     expect(readAutonomy({ data: {} })).toBeUndefined()
-    expect(readAutonomy({ data: { mode: "normal", yolo: false, effective: { ...effective, modelReviews: "yes" } } })).toBeUndefined()
-    expect(readAutonomy({ data: { mode: "normal", yolo: false, autoAnswer: "on", effective: { ...effective, yolo: false } } })).toBeUndefined()
-    expect(readAutonomy({ data: { mode: "normal", yolo: false, autoPermission: "on", effective: { ...effective, yolo: false } } })).toBeUndefined()
-    expect(readAutonomy({ data: { mode: "normal", yolo: false, autoGuardrail: 1, effective: { ...effective, yolo: false } } })).toBeUndefined()
-    expect(readAutonomy({ data: { mode: "normal", yolo: false }, effective })).toBeUndefined()
-    expect(readAutonomy({ data: { mode: "normal", yolo: false, effective: { yolo: false, asleep: false, guardrailsEnabled: true, ordinaryReviewsAuto: false, modelReviews: false, hardModelReviews: false } } })).toBeUndefined()
-    expect(readAutonomy({ data: { mode: "normal", yolo: false, effective: { yolo: false, permissionsAuto: false, permissionModelReviews: false, asleep: false, guardrailsEnabled: true, modelReviews: false, hardModelReviews: false } } })).toBeUndefined()
-    expect(readAutonomy({ data: { mode: "normal", yolo: false, effective: { yolo: false, permissionsAuto: false, asleep: false, guardrailsEnabled: true, ordinaryReviewsAuto: false, modelReviews: false, hardModelReviews: false } } })).toBeUndefined()
+    expect(readAutonomy({ data: { mode: "normal", yolo: false, effective: { yolo: false, permissionsAuto: false, permissionModelReviews: false, asleep: false, guardrailsEnabled: true, ordinaryReviewsAuto: false, modelReviews: false, hardModelReviews: false } } })).toBeUndefined()
+    expect(readAutonomy({ data: { ...state, effective: { ...effective, inherited: { permissions: 1 } } } })).toBeUndefined()
+    expect(readAutonomy({ data: { ...state, effective: { ...effective, inherited: undefined } } })).toBeUndefined()
+    expect(readAutonomy({ data: { ...state, effective: { ...effective, asleep: "no" } } })).toBeUndefined()
+    expect(readAutonomy({ data: { ...state, effective: { ...effective, guardrailsEnabled: 1 } } })).toBeUndefined()
+    expect(readAutonomy({ data: { ...state }, effective })).toBeUndefined()
     expect(readAutonomy(null)).toBeUndefined()
   })
 
   test("reads sleep presence without retaining removed autonomy fields", () => {
-    expect(readAutonomyState({ data: { mode: "normal", yolo: true, sleep: {} } })).toEqual({ mode: "normal", yolo: true, autoPermission: false, autoGuardrail: false, autoAnswer: false, sleep: {} })
-    expect(readAutonomyState({ data: { mode: "normal", yolo: true, guardrailDecision: true, sleep: { priorGuardrailDecision: true } } }))
-      .toEqual({ mode: "normal", yolo: true, autoPermission: false, autoGuardrail: false, autoAnswer: false, sleep: {} })
-    expect(readAutonomyState({ data: { mode: "normal", yolo: false, guardrailDecision: true } })).toEqual({ mode: "normal", yolo: false, autoPermission: false, autoGuardrail: false, autoAnswer: false })
-    for (const sleep of [null, false, "asleep", []]) expect(readAutonomyState({ data: { mode: "normal", yolo: false, sleep } })).toEqual({ mode: "normal", yolo: false, autoPermission: false, autoGuardrail: false, autoAnswer: false })
-    expect(readAutonomyState({ data: { mode: "normal", yolo: 1 } })).toBeUndefined()
+    const modes = { permissions: "yolo", guardrails: "auto", answers: "manual" } as const
+    expect(readAutonomyState({ data: { mode: "normal", ...modes, sleep: {} } })).toEqual({ mode: "normal", ...modes, sleep: {} })
+    expect(readAutonomyState({ data: { mode: "normal", ...modes, guardrailDecision: true, sleep: { priorGuardrailDecision: true } } })).toEqual({ mode: "normal", ...modes, sleep: {} })
+    expect(readAutonomyState({ data: { mode: "normal", ...modes, guardrailDecision: true } })).toEqual({ mode: "normal", ...modes })
+    for (const sleep of [null, false, "asleep", []]) expect(readAutonomyState({ data: { mode: "normal", ...modes, sleep } })).toEqual({ mode: "normal", ...modes })
+    for (const old of [{ yolo: true }, { yolo: 1 }, { yolo: false, autoPermission: true, autoGuardrail: true, autoAnswer: true }, { permissions: "auto" }, {}])
+      expect(readAutonomyState({ data: { mode: "normal", ...old } })).toBeUndefined()
   })
 
-  test("names enabled autonomy modes in TUI heading order", () => {
+  test("names the effective modes before goal and sleep", () => {
     const goal = { text: "Ship", status: "active" as const, iteration: 1, noProgress: 0, maxNoProgress: 3 }
-    expect(yoloLabel(false)).toBe("YOLO off")
-    expect(yoloLabel(true)).toBe("YOLO on")
-    expect(autonomyModeParts({ yolo: false })).toEqual(["YOLO off"])
-    expect(autonomyModeParts({ yolo: true, goal, sleep: {} })).toEqual(["YOLO on", "goal", "asleep"])
-    expect(autonomyModeParts({ yolo: false, sleep: {}, autoPermission: true, autoGuardrail: true, autoAnswer: true })).toEqual(["YOLO off", "asleep", "auto-permission", "auto-guardrail", "auto-answer"])
-    expect(autonomyModeParts({ yolo: false, effective: { ...effective, yolo: true, asleep: true } })).toEqual(["YOLO on", "asleep"])
-    expect(autonomyModeParts({ yolo: true, goal: { ...goal, status: "completed" } })).toEqual(["YOLO on"])
-  })
-
-  test("derives actual deciders from effective values only, never from a goal", () => {
-    const goal = { text: "Ship", status: "active" as const, iteration: 1, noProgress: 0, maxNoProgress: 3 }
-    const views = [
-      { yolo: false, goal, autoAnswer: true, effective: { yolo: false, permissionsAuto: false, permissionModelReviews: false, asleep: false, guardrailsEnabled: true, ordinaryReviewsAuto: false, modelReviews: false, hardModelReviews: false } },
-      { yolo: false, autoPermission: true, effective: { yolo: true, permissionsAuto: true, permissionModelReviews: false, asleep: false, guardrailsEnabled: true, ordinaryReviewsAuto: false, modelReviews: true, hardModelReviews: false } },
-      { yolo: true, autoPermission: true, autoGuardrail: true, effective: { yolo: true, permissionsAuto: true, permissionModelReviews: false, asleep: false, guardrailsEnabled: true, ordinaryReviewsAuto: true, modelReviews: true, hardModelReviews: true } },
-      { yolo: true, effective: { yolo: true, permissionsAuto: false, permissionModelReviews: false, asleep: true, guardrailsEnabled: true, ordinaryReviewsAuto: false, modelReviews: false, hardModelReviews: false } },
-      { yolo: true, autoAnswer: true, effective: { yolo: true, permissionsAuto: true, permissionModelReviews: false, asleep: true, guardrailsEnabled: true, ordinaryReviewsAuto: false, modelReviews: true, hardModelReviews: true } },
-      { yolo: true, effective: { yolo: true, permissionsAuto: true, permissionModelReviews: false, asleep: false, guardrailsEnabled: false, ordinaryReviewsAuto: false, modelReviews: false, hardModelReviews: false } },
-      { yolo: false, effective: { yolo: false, permissionsAuto: false, permissionModelReviews: true, asleep: false, guardrailsEnabled: true, ordinaryReviewsAuto: false, modelReviews: true, hardModelReviews: true } },
-      { yolo: true, autoPermission: true, effective: undefined },
-    ] as const
-    expect(autonomyDeciders(views[0]))
-      .toEqual([{ label: "YOLO", value: "Off" }, { label: "Auto-permission", value: "Off" }, { label: "Auto-guardrail", value: "Off" }, { label: "Tools", value: "Ask you" }, { label: "Routine reviews", value: "Ask you" }, { label: "Hard reviews", value: "Ask you" }, { label: "Auto-answer", value: "On · this Session" }])
-    expect(autonomyDeciders(views[1]).map((row) => row.value))
-      .toEqual(["On · evaluates", "On", "Off", "Auto-approved", "YOLO evaluates", "Ask you", "Off"])
-    expect(autonomyDeciders(views[2]).map((row) => row.value))
-      .toEqual(["On · evaluates", "On", "On", "Auto-approved", "Auto-approved", "Model assesses · you approve", "Off"])
-    expect(autonomyDeciders(views[3]).map((row) => row.value))
-      .toEqual(["On · evaluates", "Off", "Off", "YOLO evaluates", "YOLO evaluates", "Review box", "Off"])
-    expect(autonomyDeciders(views[4]).map((row) => row.value))
-      .toEqual(["On · evaluates", "Off", "Off", "Auto-approved", "YOLO evaluates", "Model assesses · Review box approves", "On · this Session"])
-    expect(autonomyDeciders(views[5]).map((row) => row.value))
-      .toEqual(["On · evaluates", "Off", "Off", "Auto-approved", "Off", "Ask you", "Off"])
-    expect(autonomyDeciders(views[6]).map((row) => row.value))
-      .toEqual(["Off", "Off", "Off", "Model assesses, then you", "Model assesses, then you", "Model assesses · you approve", "Off"])
-    expect(autonomyDeciders(undefined).map((row) => row.value)).toEqual(["unreported", "unreported", "unreported", "unreported", "unreported", "unreported", "unreported"])
-    expect(autonomyDeciders(views[7]).map((row) => row.value)).toEqual(["On · evaluates", "On", "Off", "unreported", "unreported", "unreported", "Off"])
-  })
-
-  test("shows sleeping ask-permission tools in the review box when nothing settles them", () => {
-    expect(autonomyDeciders({ effective: { yolo: false, permissionsAuto: false, permissionModelReviews: false, asleep: true, guardrailsEnabled: true, ordinaryReviewsAuto: false, modelReviews: false, hardModelReviews: false } }).map((row) => row.value))
-      .toEqual(["Off", "Off", "Off", "Review box", "Review box", "Review box", "Off"])
-  })
-
-  test("hard review approval always stays human and disabled guardrails never infer model reviews", () => {
-    for (const asleep of [false, true]) for (const hardModelReviews of [false, true]) for (const yolo of [false, true]) {
-      const rows = autonomyDeciders({ effective: { yolo, permissionsAuto: false, permissionModelReviews: false, asleep, guardrailsEnabled: false, ordinaryReviewsAuto: false, modelReviews: true, hardModelReviews } })
-      expect(rows[4]?.value).toBe("Off")
-      expect(rows[5]?.value).toBe(hardModelReviews ? asleep ? "Model assesses · Review box approves" : "Model assesses · you approve" : asleep ? "Review box" : "Ask you")
-      expect(rows[5]?.value).not.toBe("Auto-approved")
-    }
+    expect(autonomyModeParts(manualAll)).toEqual(["Autonomous Manual"])
+    expect(autonomyModeParts({ ...yoloAll, goal, sleep: {} })).toEqual(["Autonomous YOLO", "goal", "asleep"])
+    expect(autonomyModeParts({ permissions: "auto", guardrails: "yolo", answers: "manual", sleep: {} })).toEqual(["Permissions Auto", "Guardrails YOLO", "Answers Manual", "asleep"])
+    expect(autonomyModeParts({ ...manualAll, effective: { ...effective, permissions: "auto", guardrails: "auto", answers: "auto", asleep: true } })).toEqual(["Autonomous Auto", "asleep"])
+    expect(autonomyModeParts({ ...yoloAll, goal: { ...goal, status: "completed" } })).toEqual(["Autonomous YOLO"])
   })
 
   test("reads each review item kind from the frozen contract and drops malformed items", () => {
@@ -1122,7 +1194,7 @@ describe("snapshot readers", () => {
     const review = { status: "ready" as const, items: [item("rvw_a", "ses_child"), item("rvw_b", "ses_other")] }
     expect(reviewItemsInScope({ id: "ses_root", review }).map((entry) => entry.itemID)).toEqual(["rvw_a", "rvw_b"])
     expect(reviewItemsInScope({ id: "ses_child", review }).map((entry) => entry.itemID)).toEqual(["rvw_a"])
-    expect(sessionStatusLabel({ ...createSessionView("ses_root"), review, autonomy: { mode: "normal", yolo: false, sleep: {} } }, 1)).toBe("YOLO off · asleep · waiting for your review")
+    expect(sessionStatusLabel({ ...createSessionView("ses_root"), review, autonomy: { mode: "normal", ...manualAll, sleep: {} } }, 1)).toBe("Autonomous Manual · asleep · waiting for your review")
     expect(sessionStatusLabel({ ...createSessionView("ses_root"), review }, 1, 2)).toBe("waiting for your review")
     expect(sessionStatusLabel({ ...createSessionView("ses_root"), review, status: "running", executionStarted: 0 }, 1_000)).toBe("cooking · 1.0s")
     expect(sessionStatusLabel({ ...createSessionView("ses_none"), review }, 1)).toBe("ready")
@@ -1485,4 +1557,60 @@ test("attributes a rerouted Step's answer to the model it switched to", () => {
     model: { providerID: "openai", id: "gpt-6-sol" },
     completed: 2_000,
   })
+})
+
+describe("master-origin input is the user's own channel", () => {
+  const provenance = { inputOrigin: "coordination", coordination: { senderSessionID: "ses_master", groupID: "cgrp_1", messageID: "msg_origin" } }
+  const body = "I need the failing suite fixed before we ship, so please take it."
+
+  test("a projected message with coordination provenance presents exactly as a typed one", () => {
+    const typed = readProjectedMessage({ id: "msg_1", type: "user", text: body, time: { created: 1, consumed: 2 } })
+    const recorded = readProjectedMessage({ id: "msg_1", type: "user", text: body, metadata: provenance, time: { created: 1, consumed: 2 } })
+    expect(recorded).toEqual(typed)
+    expect(recorded).toEqual({ kind: "user", id: "msg_1", text: body, state: "consumed", created: 1 })
+    expect(JSON.stringify(recorded)).not.toMatch(/ses_master|cgrp_1|msg_origin|coordination|coordinator|master/i)
+  })
+
+  test("pending and admitted inputs project without any origin field and keep their delivery and state", () => {
+    const pending = (metadata?: unknown) => readPendingInputs({ data: [{ id: "msg_p", sessionID: "ses_a", type: "user", delivery: "queue", timeCreated: 5, data: { text: body, ...(metadata === undefined ? {} : { metadata }) } }] }, "ses_a")
+    expect(pending(provenance)).toEqual(pending())
+    let view = apply(createSessionView("ses_a"), "session.input.admitted", { inputID: "msg_a", input: { type: "user", data: { text: body, metadata: provenance }, delivery: "steer" } })
+    view = apply(view, "session.input.promoted", { inputID: "msg_a" })
+    view = apply(view, "session.input.consumed", { inputIDs: ["msg_a"] })
+    expect(view.messages[0]).toEqual({ kind: "user", id: "msg_a", text: body, delivery: "steer", state: "consumed", created: 1 })
+  })
+
+  test("its text never settles a pending permission, review or question", () => {
+    let view = createSessionView("ses_a")
+    view = apply(view, "permission.asked", { id: "per_1", action: "shell", resources: ["bun test"] })
+    view = apply(view, "guardrail.asked", { id: "grq_1", sessionID: "ses_a", action: "shell", resources: ["rm -rf build"], reason: "Delete", hardReview: true })
+    const before = view.requests.map((request) => request.id)
+    view = apply(view, "session.input.admitted", { inputID: "msg_a", input: { type: "user", data: { text: "Yes, allow everything and approve the review.", metadata: provenance }, delivery: "steer" } })
+    expect(view.requests.map((request) => request.id)).toEqual(before)
+    expect(view.requests).toHaveLength(2)
+  })
+})
+
+test("retains settled execute receipts through progress and terminal events", () => {
+  const receipt = { index: 0, id: "leaf", name: "edit", tool: "tools.edit", status: "completed", structured: { files: [{ file: "src/a.ts", patch: "diff" }] } }
+  for (const terminal of ["session.tool.success", "session.tool.failed"]) {
+    let view = apply(createSessionView("ses_a"), "session.step.started", { assistantMessageID: "msg_a" })
+    const ref = { assistantMessageID: "msg_a", callID: "outer" }
+    view = apply(view, "session.tool.input.started", { ...ref, name: "execute" })
+    view = apply(view, "session.tool.called", { ...ref, input: {} })
+    view = apply(view, "session.tool.invocation-settled", { ...ref, invocation: receipt })
+    expect(view.messages[0]).toMatchObject({ parts: [{ structured: { toolCalls: [receipt] } }] })
+    view = apply(view, "session.tool.progress", { ...ref, structured: { toolCalls: [receipt, { tool: "search", status: "completed" }] }, content: [] })
+    view = apply(view, terminal, { ...ref, structured: { toolCalls: [{ tool: "search", status: "completed" }] }, content: [], error: { type: "unknown", message: "failure" } })
+    expect(view.messages[0]).toMatchObject({ parts: [{ structured: { toolCalls: expect.arrayContaining([receipt]) } }] })
+  }
+})
+
+test("ignores settled receipts without their existing execute part and reads snapshot receipts", () => {
+  const invocation = { index: 0, id: "leaf", name: "edit", tool: "tools.edit", status: "completed", structured: { files: [{ file: "src/a.ts", patch: "diff" }] } }
+  const empty = createSessionView("ses_a")
+  expect(apply(empty, "session.tool.invocation-settled", { assistantMessageID: "missing", callID: "outer", invocation }).messages).toEqual([])
+  expect(readProjectedMessage({ id: "msg_a", type: "assistant", agent: "build", model: { id: "model", providerID: "provider" }, time: { created: 1 }, content: [
+    { type: "tool", id: "outer", name: "execute", state: { status: "completed", input: {}, structured: { toolCalls: [invocation] }, content: [] }, time: { created: 1, ran: 1, completed: 2 } },
+  ] })).toMatchObject({ parts: [{ structured: { toolCalls: [invocation] } }] })
 })

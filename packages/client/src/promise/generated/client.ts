@@ -57,6 +57,8 @@ import type {
   SessionSubagentAnswerOutput,
   SessionSubagentCancelInput,
   SessionSubagentCancelOutput,
+  SessionSubagentSwitchModelInput,
+  SessionSubagentSwitchModelOutput,
   SessionSubagentResumeInput,
   SessionSubagentResumeOutput,
   SessionTodoListInput,
@@ -187,6 +189,8 @@ import type {
   IntegrationCommandStatusOutput,
   IntegrationCommandCancelInput,
   IntegrationCommandCancelOutput,
+  IntegrationAccountSkillsReadInput,
+  IntegrationAccountSkillsReadOutput,
   McpListInput,
   McpListOutput,
   McpAddInput,
@@ -203,6 +207,8 @@ import type {
   CredentialUpdateOutput,
   CredentialActivateInput,
   CredentialActivateOutput,
+  CredentialRefreshInput,
+  CredentialRefreshOutput,
   CredentialRemoveInput,
   CredentialRemoveOutput,
   ProjectListOutput,
@@ -381,6 +387,8 @@ import type {
   UsageGetOutput,
   UsageReportInput,
   UsageReportOutput,
+  UsageDashboardInput,
+  UsageDashboardOutput,
   IncidentReportInput,
   IncidentReportOutput,
   IncidentRecentInput,
@@ -392,9 +400,6 @@ import type {
   RemoteGetOutput,
   RemoteSetInput,
   RemoteSetOutput,
-  RemoteMcpGetOutput,
-  RemoteMcpSetInput,
-  RemoteMcpSetOutput,
   KeepAwakeGetOutput,
   KeepAwakeSetInput,
   KeepAwakeSetOutput,
@@ -404,13 +409,40 @@ import type {
   ReviewListOutput,
   ReviewDecideInput,
   ReviewDecideOutput,
-  McpEventsStatusOutput,
-  McpEventsListInput,
-  McpEventsListOutput,
-  McpEventsSubscribeInput,
-  McpEventsSubscribeOutput,
-  McpEventsUnsubscribeInput,
-  McpEventsUnsubscribeOutput,
+  CoordinationSettingsOutput,
+  CoordinationListOutput,
+  CoordinationCreateInput,
+  CoordinationCreateOutput,
+  CoordinationGetInput,
+  CoordinationGetOutput,
+  CoordinationUpdateInput,
+  CoordinationUpdateOutput,
+  CoordinationDeleteInput,
+  CoordinationDeleteOutput,
+  DotsGetOutput,
+  DotsSetInput,
+  DotsSetOutput,
+  DotsAttachInput,
+  DotsAttachOutput,
+  DotsDetachInput,
+  DotsDetachOutput,
+  DotsRemoveInput,
+  DotsRemoveOutput,
+  DotsThreadsOutput,
+  DotsTaskUpdatesInput,
+  DotsTaskUpdatesOutput,
+  DotsThreadReadInput,
+  DotsThreadReadOutput,
+  DotsThreadSendInput,
+  DotsThreadSendOutput,
+  DotsThreadInterruptInput,
+  DotsThreadInterruptOutput,
+  DotsResumeOutput,
+  DotsThreadRequestsInput,
+  DotsThreadRequestsOutput,
+  DotsThreadRespondInput,
+  DotsThreadRespondOutput,
+  DecisionListOutput,
 } from "./types"
 import { ClientError } from "./client-error"
 
@@ -681,6 +713,7 @@ export function make(options: ClientOptions) {
               order: input?.["order"],
               search: input?.["search"],
               parentID: input?.["parentID"],
+              background: input?.["background"],
               directory: input?.["directory"],
               project: input?.["project"],
               subpath: input?.["subpath"],
@@ -700,6 +733,7 @@ export function make(options: ClientOptions) {
             body: {
               id: input?.["id"],
               parentID: input?.["parentID"],
+              title: input?.["title"],
               agent: input?.["agent"],
               model: input?.["model"],
               location: input?.["location"],
@@ -936,6 +970,18 @@ export function make(options: ClientOptions) {
               path: `/api/session/${encodeURIComponent(input.parentID)}/subagent/${encodeURIComponent(input.childID)}/cancel`,
               successStatus: 200,
               declaredStatuses: [404, 403, 409, 400, 401],
+              empty: false,
+            },
+            requestOptions,
+          ).then((value) => value.data),
+        switchModel: (input: SessionSubagentSwitchModelInput, requestOptions?: RequestOptions) =>
+          request<{ readonly data: SessionSubagentSwitchModelOutput }>(
+            {
+              method: "POST",
+              path: `/api/session/${encodeURIComponent(input.parentID)}/subagent/${encodeURIComponent(input.childID)}/model`,
+              body: { expectedModel: input["expectedModel"], model: input["model"] },
+              successStatus: 200,
+              declaredStatuses: [404, 403, 409, 400, 500, 401],
               empty: false,
             },
             requestOptions,
@@ -1687,7 +1733,7 @@ export function make(options: ClientOptions) {
               method: "POST",
               path: `/api/integration/${encodeURIComponent(input.integrationID)}/connect/key`,
               query: { location: input["location"] },
-              body: { key: input["key"], label: input["label"] },
+              body: { key: input["key"], label: input["label"], credentialID: input["credentialID"] },
               successStatus: 204,
               declaredStatuses: [400, 401],
               empty: true,
@@ -1702,7 +1748,12 @@ export function make(options: ClientOptions) {
               method: "POST",
               path: `/api/integration/${encodeURIComponent(input.integrationID)}/connect/oauth`,
               query: { location: input["location"] },
-              body: { methodID: input["methodID"], inputs: input["inputs"], label: input["label"] },
+              body: {
+                methodID: input["methodID"],
+                inputs: input["inputs"],
+                label: input["label"],
+                credentialID: input["credentialID"],
+              },
               successStatus: 200,
               declaredStatuses: [400, 401],
               empty: false,
@@ -1782,6 +1833,26 @@ export function make(options: ClientOptions) {
               successStatus: 204,
               declaredStatuses: [401, 400],
               empty: true,
+            },
+            requestOptions,
+          ),
+      },
+      accountSkills: {
+        read: (input: IntegrationAccountSkillsReadInput, requestOptions?: RequestOptions) =>
+          request<IntegrationAccountSkillsReadOutput>(
+            {
+              method: "GET",
+              path: `/api/integration/${encodeURIComponent(input.integrationID)}/account-skills`,
+              query: {
+                location: input["location"],
+                sessionID: input["sessionID"],
+                agent: input["agent"],
+                profile: input["profile"],
+                id: input["id"],
+              },
+              successStatus: 200,
+              declaredStatuses: [400, 401],
+              empty: false,
             },
             requestOptions,
           ),
@@ -1887,6 +1958,18 @@ export function make(options: ClientOptions) {
             successStatus: 204,
             declaredStatuses: [401, 400],
             empty: true,
+          },
+          requestOptions,
+        ),
+      refresh: (input: CredentialRefreshInput, requestOptions?: RequestOptions) =>
+        request<CredentialRefreshOutput>(
+          {
+            method: "POST",
+            path: `/api/credential/${encodeURIComponent(input.credentialID)}/refresh`,
+            query: { location: input["location"] },
+            successStatus: 200,
+            declaredStatuses: [401, 400],
+            empty: false,
           },
           requestOptions,
         ),
@@ -2905,7 +2988,12 @@ export function make(options: ClientOptions) {
           {
             method: "POST",
             path: `/api/session/${encodeURIComponent(input.sessionID)}/browser/observe`,
-            body: { tabID: input["tabID"], generation: input["generation"], callID: input["callID"] },
+            body: {
+              tabID: input["tabID"],
+              generation: input["generation"],
+              callID: input["callID"],
+              diff: input["diff"],
+            },
             successStatus: 200,
             declaredStatuses: [404, 403, 409, 400, 503, 401],
             empty: false,
@@ -3046,6 +3134,7 @@ export function make(options: ClientOptions) {
               tabID: input["tabID"],
               generation: input["generation"],
               callID: input["callID"],
+              diff: input["diff"],
               instanceID: input["instanceID"],
             },
             successStatus: 200,
@@ -3122,6 +3211,23 @@ export function make(options: ClientOptions) {
               limit: input["limit"],
               sort: input["sort"],
               order: input["order"],
+            },
+            successStatus: 200,
+            declaredStatuses: [401, 400],
+            empty: false,
+          },
+          requestOptions,
+        ).then((value) => value.data),
+      dashboard: (input?: UsageDashboardInput, requestOptions?: RequestOptions) =>
+        request<{ readonly data: UsageDashboardOutput }>(
+          {
+            method: "POST",
+            path: `/api/usage/dashboard`,
+            body: {
+              daily: input?.["daily"],
+              monthly: input?.["monthly"],
+              breakdown: input?.["breakdown"],
+              refresh: input?.["refresh"],
             },
             successStatus: 200,
             declaredStatuses: [401, 400],
@@ -3206,25 +3312,6 @@ export function make(options: ClientOptions) {
           },
           requestOptions,
         ).then((value) => value.data),
-      mcp: {
-        get: (requestOptions?: RequestOptions) =>
-          request<{ readonly data: RemoteMcpGetOutput }>(
-            { method: "GET", path: `/api/remote/mcp`, successStatus: 200, declaredStatuses: [401, 400], empty: false },
-            requestOptions,
-          ).then((value) => value.data),
-        set: (input: RemoteMcpSetInput, requestOptions?: RequestOptions) =>
-          request<{ readonly data: RemoteMcpSetOutput }>(
-            {
-              method: "PUT",
-              path: `/api/remote/mcp`,
-              body: { enabled: input["enabled"] },
-              successStatus: 200,
-              declaredStatuses: [401, 400],
-              empty: false,
-            },
-            requestOptions,
-          ).then((value) => value.data),
-      },
     },
     keepAwake: {
       get: (requestOptions?: RequestOptions) =>
@@ -3284,52 +3371,242 @@ export function make(options: ClientOptions) {
           requestOptions,
         ),
     },
-    mcpEvents: {
-      status: (requestOptions?: RequestOptions) =>
-        request<{ readonly data: McpEventsStatusOutput }>(
+    coordination: {
+      settings: (requestOptions?: RequestOptions) =>
+        request<{ readonly data: CoordinationSettingsOutput }>(
           {
             method: "GET",
-            path: `/api/remote/mcp/events/status`,
+            path: `/api/coordination/settings`,
             successStatus: 200,
-            declaredStatuses: [401, 400],
+            declaredStatuses: [409, 401, 400],
             empty: false,
           },
           requestOptions,
         ).then((value) => value.data),
-      list: (input?: McpEventsListInput, requestOptions?: RequestOptions) =>
-        request<{ readonly data: McpEventsListOutput }>(
+      list: (requestOptions?: RequestOptions) =>
+        request<{ readonly data: CoordinationListOutput }>(
           {
             method: "GET",
-            path: `/api/remote/mcp/events/catalog`,
-            query: { cursor: input?.["cursor"] },
+            path: `/api/coordination`,
             successStatus: 200,
-            declaredStatuses: [401, 400],
+            declaredStatuses: [409, 401, 400],
             empty: false,
           },
           requestOptions,
         ).then((value) => value.data),
-      subscribe: (input: McpEventsSubscribeInput, requestOptions?: RequestOptions) =>
-        request<{ readonly data: McpEventsSubscribeOutput }>(
+      create: (input: CoordinationCreateInput, requestOptions?: RequestOptions) =>
+        request<{ readonly data: CoordinationCreateOutput }>(
           {
             method: "POST",
-            path: `/api/remote/mcp/events/subscribe`,
-            body: { context: input["context"], subscription: input["subscription"] },
+            path: `/api/coordination`,
+            body: {
+              name: input["name"],
+              masterSessionID: input["masterSessionID"],
+              memberSessionIDs: input["memberSessionIDs"],
+            },
+            successStatus: 200,
+            declaredStatuses: [409, 401, 400],
+            empty: false,
+          },
+          requestOptions,
+        ).then((value) => value.data),
+      get: (input: CoordinationGetInput, requestOptions?: RequestOptions) =>
+        request<{ readonly data: CoordinationGetOutput }>(
+          {
+            method: "GET",
+            path: `/api/coordination/${encodeURIComponent(input.groupID)}`,
+            successStatus: 200,
+            declaredStatuses: [409, 401, 400],
+            empty: false,
+          },
+          requestOptions,
+        ).then((value) => value.data),
+      update: (input: CoordinationUpdateInput, requestOptions?: RequestOptions) =>
+        request<{ readonly data: CoordinationUpdateOutput }>(
+          {
+            method: "PATCH",
+            path: `/api/coordination/${encodeURIComponent(input.groupID)}`,
+            body: {
+              revision: input["revision"],
+              name: input["name"],
+              masterSessionID: input["masterSessionID"],
+              memberSessionIDs: input["memberSessionIDs"],
+              settings: input["settings"],
+            },
+            successStatus: 200,
+            declaredStatuses: [409, 401, 400],
+            empty: false,
+          },
+          requestOptions,
+        ).then((value) => value.data),
+      delete: (input: CoordinationDeleteInput, requestOptions?: RequestOptions) =>
+        request<CoordinationDeleteOutput>(
+          {
+            method: "DELETE",
+            path: `/api/coordination/${encodeURIComponent(input.groupID)}`,
+            successStatus: 204,
+            declaredStatuses: [409, 401, 400],
+            empty: true,
+          },
+          requestOptions,
+        ),
+    },
+    dots: {
+      get: (requestOptions?: RequestOptions) =>
+        request<{ readonly data: DotsGetOutput }>(
+          { method: "GET", path: `/api/dots`, successStatus: 200, declaredStatuses: [400, 401], empty: false },
+          requestOptions,
+        ).then((value) => value.data),
+      set: (input: DotsSetInput, requestOptions?: RequestOptions) =>
+        request<{ readonly data: DotsSetOutput }>(
+          {
+            method: "PUT",
+            path: `/api/dots`,
+            body: { enabled: input["enabled"], expectedRevision: input["expectedRevision"] },
+            successStatus: 200,
+            declaredStatuses: [409, 400, 401],
+            empty: false,
+          },
+          requestOptions,
+        ).then((value) => value.data),
+      attach: (input: DotsAttachInput, requestOptions?: RequestOptions) =>
+        request<{ readonly data: DotsAttachOutput }>(
+          {
+            method: "POST",
+            path: `/api/dots/computer`,
+            body: { replaceOthers: input["replaceOthers"], expectedTarget: input["expectedTarget"] },
             successStatus: 200,
             declaredStatuses: [400, 401],
             empty: false,
           },
           requestOptions,
         ).then((value) => value.data),
-      unsubscribe: (input: McpEventsUnsubscribeInput, requestOptions?: RequestOptions) =>
-        request<{ readonly data: McpEventsUnsubscribeOutput }>(
+      detach: (input?: DotsDetachInput, requestOptions?: RequestOptions) =>
+        request<{ readonly data: DotsDetachOutput }>(
           {
             method: "POST",
-            path: `/api/remote/mcp/events/unsubscribe`,
-            body: { context: input["context"], subscription: input["subscription"] },
+            path: `/api/dots/computer/detach`,
+            body: { expectedTarget: input?.["expectedTarget"] },
             successStatus: 200,
             declaredStatuses: [400, 401],
             empty: false,
           },
+          requestOptions,
+        ).then((value) => value.data),
+      remove: (input?: DotsRemoveInput, requestOptions?: RequestOptions) =>
+        request<{ readonly data: DotsRemoveOutput }>(
+          {
+            method: "POST",
+            path: `/api/dots/computer/remove`,
+            body: { expectedTarget: input?.["expectedTarget"] },
+            successStatus: 200,
+            declaredStatuses: [400, 401],
+            empty: false,
+          },
+          requestOptions,
+        ).then((value) => value.data),
+      threads: (requestOptions?: RequestOptions) =>
+        request<{ readonly data: DotsThreadsOutput }>(
+          {
+            method: "GET",
+            path: `/api/dots/threads`,
+            successStatus: 200,
+            declaredStatuses: [409, 400, 401],
+            empty: false,
+          },
+          requestOptions,
+        ).then((value) => value.data),
+      task: {
+        updates: (input: DotsTaskUpdatesInput, requestOptions?: RequestOptions) =>
+          request<{ readonly data: DotsTaskUpdatesOutput }>(
+            {
+              method: "GET",
+              path: `/api/dots/tasks/${encodeURIComponent(input.taskID)}/updates`,
+              query: { cursor: input["cursor"], limit: input["limit"] },
+              successStatus: 200,
+              declaredStatuses: [409, 400, 401],
+              empty: false,
+            },
+            requestOptions,
+          ).then((value) => value.data),
+      },
+      thread: {
+        read: (input: DotsThreadReadInput, requestOptions?: RequestOptions) =>
+          request<{ readonly data: DotsThreadReadOutput }>(
+            {
+              method: "GET",
+              path: `/api/dots/thread/${encodeURIComponent(input.threadID)}`,
+              query: { cursor: input["cursor"], limit: input["limit"] },
+              successStatus: 200,
+              declaredStatuses: [409, 400, 401],
+              empty: false,
+            },
+            requestOptions,
+          ).then((value) => value.data),
+        send: (input: DotsThreadSendInput, requestOptions?: RequestOptions) =>
+          request<{ readonly data: DotsThreadSendOutput }>(
+            {
+              method: "POST",
+              path: `/api/dots/thread/${encodeURIComponent(input.threadID)}/message`,
+              body: { text: input["text"], clientMessageID: input["clientMessageID"], mode: input["mode"] },
+              successStatus: 200,
+              declaredStatuses: [409, 400, 401],
+              empty: false,
+            },
+            requestOptions,
+          ).then((value) => value.data),
+        interrupt: (input: DotsThreadInterruptInput, requestOptions?: RequestOptions) =>
+          request<{ readonly data: DotsThreadInterruptOutput }>(
+            {
+              method: "POST",
+              path: `/api/dots/thread/${encodeURIComponent(input.threadID)}/interrupt`,
+              body: { turnID: input["turnID"] },
+              successStatus: 200,
+              declaredStatuses: [409, 400, 401],
+              empty: false,
+            },
+            requestOptions,
+          ).then((value) => value.data),
+        requests: (input: DotsThreadRequestsInput, requestOptions?: RequestOptions) =>
+          request<{ readonly data: DotsThreadRequestsOutput }>(
+            {
+              method: "GET",
+              path: `/api/dots/thread/${encodeURIComponent(input.threadID)}/requests`,
+              successStatus: 200,
+              declaredStatuses: [409, 400, 401],
+              empty: false,
+            },
+            requestOptions,
+          ).then((value) => value.data),
+        respond: (input: DotsThreadRespondInput, requestOptions?: RequestOptions) =>
+          request<{ readonly data: DotsThreadRespondOutput }>(
+            {
+              method: "POST",
+              path: `/api/dots/thread/${encodeURIComponent(input.threadID)}/requests/${encodeURIComponent(input.requestID)}`,
+              body: { decision: input["decision"], answers: input["answers"] },
+              successStatus: 200,
+              declaredStatuses: [409, 400, 401],
+              empty: false,
+            },
+            requestOptions,
+          ).then((value) => value.data),
+      },
+      resume: (requestOptions?: RequestOptions) =>
+        request<{ readonly data: DotsResumeOutput }>(
+          {
+            method: "POST",
+            path: `/api/dots/resume`,
+            successStatus: 200,
+            declaredStatuses: [409, 400, 401],
+            empty: false,
+          },
+          requestOptions,
+        ).then((value) => value.data),
+    },
+    decision: {
+      list: (requestOptions?: RequestOptions) =>
+        request<{ readonly data: DecisionListOutput }>(
+          { method: "GET", path: `/api/decision`, successStatus: 200, declaredStatuses: [401, 400], empty: false },
           requestOptions,
         ).then((value) => value.data),
     },

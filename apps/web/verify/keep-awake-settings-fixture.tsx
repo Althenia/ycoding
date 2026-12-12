@@ -24,6 +24,7 @@ const status = (state: KeepAwakeStatus["state"], message?: string): RemoteReques
   value: { data: { state, ...(message === undefined ? {} : { message }) } },
 })
 const answer = (mode: string): RemoteRequestOutcome => {
+  if (mode === "assertions-on" || mode === "activity-error") return { status: "ok", value: { data: { state: "on", display: "on", activity: mode === "activity-error" ? "error" : "on", lid: "held", system: "held", sleepHold: false } } }
   if (mode === "foreign-owner") return { status: "ok", value: { data: { state: "on", lid: "held", manual: false, sleepHold: true, message: "Lid control is held by another YCoding process." } } }
   if (mode === "sleep-held") return { status: "ok", value: { data: { state: "on", lid: "on", manual: false, sleepHold: true } } }
   if (mode === "lid-error") return { status: "ok", value: { data: { state: "on", lid: "error", sleepHold: false } } }
@@ -48,6 +49,7 @@ const http: RemoteHttp = {
   devices: async () => ({ ok: true, value: devices }),
   createEnrollment: async () => ({ ok: false, status: 503, message: "Not available in this fixture", kind: "http" }),
   revokeDevice: async () => ({ ok: true, value: undefined }),
+  setDeviceAlias: async (deviceID, alias) => ({ ok: true, value: { deviceID, alias } }),
   removeRevokedDevices: async () => ({ ok: true, value: undefined }),
   logout: async () => ({ ok: true, value: undefined }),
 }

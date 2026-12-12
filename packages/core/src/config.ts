@@ -1,6 +1,6 @@
 export * as Config from "./config"
 
-import { makeLocationNode } from "./effect/app-node"
+import { makeGlobalNode, makeLocationNode } from "./effect/app-node"
 import path from "path"
 import { isDeepStrictEqual } from "node:util"
 import { type ParseError, parse, printParseErrorCode } from "jsonc-parser"
@@ -18,9 +18,12 @@ import { Location } from "./location"
 import { Policy } from "./policy"
 import { AbsolutePath, PositiveInt } from "./schema"
 import { ConfigAgent } from "./config/agent"
+import { ConfigAccountConnectors } from "./config/account-connectors"
 import { ConfigAttachments } from "./config/attachments"
 import { ConfigCapabilities } from "./config/capabilities"
 import { ConfigCompaction } from "./config/compaction"
+import { ConfigCoordination } from "./config/coordination"
+import { ConfigDots } from "./config/dots"
 import { ConfigCommand } from "./config/command"
 import { ConfigEfficiency } from "./config/efficiency"
 import { ConfigExperimental } from "./config/experimental"
@@ -114,6 +117,9 @@ export class Info extends Schema.Class<Info>("Config.Info")({
   mcp: ConfigMCP.Info.pipe(Schema.optional).annotate({
     description: "MCP server configuration",
   }),
+  account_connectors: ConfigAccountConnectors.Info.pipe(Schema.optional).annotate({
+    description: "Opt-in account-hosted connector tools with isolated provider profiles and connector policies",
+  }),
   compaction: ConfigCompaction.Info.pipe(Schema.optional).annotate({
     description: "Conversation compaction behavior",
   }),
@@ -129,6 +135,12 @@ export class Info extends Schema.Class<Info>("Config.Info")({
   }),
   guardrails: ConfigGuardrail.Info.pipe(Schema.optional).annotate({
     description: "Session-wide guardrail enablement and runtime caps",
+  }),
+  coordination: ConfigCoordination.Info.pipe(Schema.optional).annotate({
+    description: "Global-only default policy for delegated routine coordination decisions; groups may only narrow it",
+  }),
+  dots: ConfigDots.Info.pipe(Schema.optional).annotate({
+    description: "Dots remote connector enablement (default: disabled)",
   }),
   skills: Schema.String.pipe(Schema.Array, Schema.optional).annotate({
     description: "Additional paths or URLs to discover skills from",
@@ -168,6 +180,7 @@ export class Info extends Schema.Class<Info>("Config.Info")({
 
 export class Document extends Schema.Class<Document>("Config.Document")({
   type: Schema.Literal("document"),
+  scope: Schema.optional(Schema.Literal("global")),
   path: Schema.String.pipe(Schema.optional),
   info: Info,
 }) {}
@@ -200,17 +213,32 @@ export function latest<K extends keyof Info>(entries: readonly Entry[], key: K):
     .findLast((entry) => entry.info[key] !== undefined)?.info[key]
 }
 
-export function capabilities(entries: readonly Entry[]) {
-  return ConfigCapabilities.resolve(
-    entries.flatMap((entry) => (entry.type === "document" ? [entry.info.capabilities] : [])),
-  )
+export function capabilities(entries: readonly Entry[]): ConfigCapabilities.Resolved {
+  const documents = entries.filter((entry): entry is Document => entry.type === "document")
+  return {
+    ...ConfigCapabilities.resolve(documents.map((entry) => entry.info.capabilities)),
+    ...(documents.some((entry) => entry.info.dots !== undefined) ? { dots: dots(entries).enabled } : {}),
+  }
+}
+
+export function dots(entries: readonly Entry[]): { readonly enabled: false } | { readonly enabled: true; readonly profile: string } {
+  const configured = entries.filter((entry): entry is Document => entry.type === "document" && entry.scope === "global")
+    .findLast((entry) => entry.info.dots !== undefined)?.info.dots
+  return configured?.enabled === true && configured.profile !== undefined
+    ? { enabled: true, profile: configured.profile }
+    : { enabled: false }
+}
+
+export function dotsName(entries: readonly Entry[]) {
+  return entries.filter((entry): entry is Document => entry.type === "document" && entry.scope === "global")
+    .findLast((entry) => entry.info.dots !== undefined)?.info.dots?.name
 }
 
 export interface Interface {
   /** Returns location config documents and discovery sources from lowest to highest priority. */
   readonly entries: () => Effect.Effect<Entry[]>
   readonly diagnostics: () => Effect.Effect<Diagnostic[]>
-  readonly reload: () => Effect.Effect<void>
+  readonly reload: (options?: { readonly notify?: boolean }) => Effect.Effect<void>
 }
 
 export const Options = Schema.Struct({
@@ -222,12 +250,79 @@ export type Options = typeof Options.Type
 
 export class Service extends Context.Service<Service, Interface>()("@ycoding/Config") {}
 
+export interface GlobalDocuments {
+  readonly entries: readonly Document[]
+  readonly diagnostics: readonly Diagnostic[]
+}
+
+export class GlobalService extends Context.Service<GlobalService, {
+  readonly snapshot: () => Effect.Effect<GlobalDocuments>
+  readonly reload: () => Effect.Effect<void>
+  readonly subscribe: (listener: () => void) => () => void
+}>()("@ycoding/Config.Global") {}
+
+const parseDocument = Effect.fnUntraced(function* (text: string, target: string) {
+  const errors: ParseError[] = []
+  const input: unknown = parse(text, errors, { allowTrailingComma: true })
+  if (errors.length) {
+    const message = errors.map((error) => `${printParseErrorCode(error.error)} at offset ${error.offset}`).join("; ")
+    yield* Effect.logWarning("ignored config file with invalid JSON", { target, message })
+    return { info: undefined, diagnostics: [{ path: target, reason: "invalid-json" as const, message }] }
+  }
+  const recovered = recoverInfo(input, target)
+  for (const diagnostic of recovered.diagnostics) yield* Effect.logWarning("recovered config item", diagnostic)
+  return recovered
+})
+
+export const globalLayer = Layer.effect(GlobalService, Effect.gen(function* () {
+  const fs = yield* FSUtil.Service
+  const global = yield* Global.Service
+  const watcher = yield* Watcher.Service
+  const listeners = new Set<() => void>()
+  const lock = Semaphore.makeUnsafe(1)
+  const load = Effect.fnUntraced(function* () {
+    const entries: Document[] = []
+    const diagnostics: Diagnostic[] = []
+    for (const name of ["ycoding.json", "ycoding.jsonc"]) {
+      const target = path.join(global.config, name)
+      const text = yield* fs.readFileStringSafe(target).pipe(Effect.orDie)
+      if (!text) continue
+      const substituted = yield* ConfigVariable.substitute({ type: "path", path: target, text }).pipe(
+        Effect.provideService(FSUtil.Service, fs),
+        Effect.orDie,
+      )
+      const parsed = yield* parseDocument(substituted, target)
+      diagnostics.push(...parsed.diagnostics)
+      if (parsed.info) entries.push(new Document({ type: "document", scope: "global", path: target, info: parsed.info }))
+    }
+    return { entries, diagnostics } satisfies GlobalDocuments
+  })
+  let snapshot = yield* load()
+  const reload = () => lock.withPermit(Effect.gen(function* () {
+    const next = yield* load()
+    if (isDeepStrictEqual(snapshot, next)) return
+    snapshot = next
+    yield* Effect.sync(() => { for (const listener of listeners) listener() })
+  }))
+  yield* watcher.subscribe({ type: "directory", path: AbsolutePath.make(global.config) }).pipe(
+    Stream.runForEach(() => reload().pipe(Effect.catchCause((cause) => Effect.logError("failed to reload global config", { cause })))),
+    Effect.forkScoped({ startImmediately: true }),
+  )
+  return GlobalService.of({ snapshot: () => Effect.sync(() => snapshot), reload, subscribe: (listener) => {
+    listeners.add(listener)
+    return () => { listeners.delete(listener) }
+  } })
+}))
+
+export const globalNode = makeGlobalNode({ service: GlobalService, layer: globalLayer, deps: [Global.node, FSUtil.node, Watcher.node] })
+
 export const layer = (options?: Options) =>
   Layer.effect(
     Service,
     Effect.gen(function* () {
       const fs = yield* FSUtil.Service
       const global = yield* Global.Service
+      const globalDocuments = yield* GlobalService
       const location = yield* Location.Service
       const policy = yield* Policy.Service
       const watcher = yield* Watcher.Service
@@ -239,31 +334,18 @@ export const layer = (options?: Options) =>
       const context = yield* Effect.context<Scope.Scope | FSUtil.Service>()
       let discoveredDiagnostics: Diagnostic[] = []
       const parseInfo = Effect.fnUntraced(function* (text: string, target: string) {
-        const errors: ParseError[] = []
-        const input: unknown = parse(text, errors, { allowTrailingComma: true })
-        if (errors.length) {
-          const message = errors
-            .map((error) => `${printParseErrorCode(error.error)} at offset ${error.offset}`)
-            .join("; ")
-          yield* Effect.logWarning("ignored config file with invalid JSON", { target, message })
-          discoveredDiagnostics.push({ path: target, reason: "invalid-json", message })
-          return undefined
-        }
-        const recovered = recoverInfo(input, target)
-        for (const diagnostic of recovered.diagnostics) {
-          yield* Effect.logWarning("recovered config item", diagnostic)
-          discoveredDiagnostics.push(diagnostic)
-        }
+        const recovered = yield* parseDocument(text, target)
+        discoveredDiagnostics.push(...recovered.diagnostics)
         return recovered.info
       })
 
-      const loadFile = Effect.fnUntraced(function* (filepath: string) {
+      const loadFile = Effect.fnUntraced(function* (filepath: string, scope?: "global") {
         const text = yield* fs.readFileStringSafe(filepath)
         if (!text) return undefined
         const substituted = yield* ConfigVariable.substitute({ type: "path", path: filepath, text })
         const info = yield* parseInfo(substituted, filepath)
         if (!info) return undefined
-        return new Document({ type: "document", path: filepath, info })
+        return new Document({ type: "document", path: filepath, info, ...(scope === undefined ? {} : { scope }) })
       })
 
       const loadWellknown = Effect.fn("Config.loadWellknown")(function* () {
@@ -301,8 +383,14 @@ export const layer = (options?: Options) =>
       })
 
       const loadDirectory = Effect.fnUntraced(function* (directory: AbsolutePath) {
+        if (directory === global.config) {
+          yield* globalDocuments.reload()
+          const snapshot = yield* globalDocuments.snapshot()
+          discoveredDiagnostics.push(...snapshot.diagnostics)
+          return [...snapshot.entries, new Directory({ type: "directory", path: directory })]
+        }
         return [
-          ...(yield* Effect.forEach(names, (file) => loadFile(path.join(directory, file))).pipe(
+          ...(yield* Effect.forEach(names, (file) => loadFile(path.join(directory, file), directory === global.config ? "global" : undefined)).pipe(
             Effect.map((configs) => configs.filter((config): config is Document => config !== undefined)),
           )),
           new Directory({ type: "directory", path: directory }),
@@ -421,9 +509,13 @@ export const layer = (options?: Options) =>
       let configs = initial.entries
       let diagnostics = initial.diagnostics
       const updates = yield* PubSub.unbounded<Watcher.Update>()
+      yield* Effect.acquireRelease(
+        Effect.sync(() => globalDocuments.subscribe(() => { PubSub.publishUnsafe(updates, { path: global.config, type: "update" as const }) })),
+        (unsubscribe) => Effect.sync(unsubscribe),
+      )
       const subscriptions = new Map<string, Effect.Effect<unknown>>()
       const reconcile = Effect.fn("Config.reconcileWatches")(function* (entries: readonly Entry[]) {
-        const directories = entries.flatMap((entry) => (entry.type === "directory" ? [entry.path] : []))
+        const directories = entries.flatMap((entry) => (entry.type === "directory" && entry.path !== global.config ? [entry.path] : []))
         const files = entries.flatMap((entry) => (entry.type === "file" ? [entry.path] : []))
         const targets = [
           ...directories.map((path) => ({ path, type: "directory" as const })),
@@ -523,7 +615,7 @@ export const layer = (options?: Options) =>
         diagnostics: Effect.fn("Config.diagnostics")(function* () {
           return diagnostics
         }),
-        reload: () => reload({ notify: true }).pipe(Effect.provideContext(context)),
+        reload: (options) => reload({ notify: options?.notify ?? true }).pipe(Effect.provideContext(context)),
       })
     }),
   )
@@ -537,6 +629,7 @@ export function configured(options?: Options) {
       EventRuntime.node,
       FSUtil.node,
       Global.node,
+      globalNode,
       Location.node,
       Policy.node,
       Credential.node,
@@ -551,12 +644,24 @@ const recoveryOptions = { errors: "all", onExcessProperty: "error", propertyOrde
 const decodeInfo = Schema.decodeUnknownResult(Info, recoveryOptions)
 const decodeRule = Schema.decodeUnknownResult(Permission.Rule, recoveryOptions)
 const decodeGuardrails = Schema.decodeUnknownResult(ConfigGuardrail.Info, recoveryOptions)
+const decodeCoordination = Schema.decodeUnknownResult(ConfigCoordination.Info, recoveryOptions)
 
 function recoverInfo(input: unknown, target: string) {
   const diagnostics: Diagnostic[] = []
   const record = configRecord(input) ? input : {}
-  const report = (keys: readonly PropertyKey[], reason: Diagnostic["reason"], message: string, failClosed?: boolean) => {
-    diagnostics.push({ path: target, jsonPath: configJsonPath(keys), reason, message, ...(failClosed ? { failClosed } : {}) })
+  const report = (
+    keys: readonly PropertyKey[],
+    reason: Diagnostic["reason"],
+    message: string,
+    failClosed?: boolean,
+  ) => {
+    diagnostics.push({
+      path: target,
+      jsonPath: configJsonPath(keys),
+      reason,
+      message,
+      ...(failClosed ? { failClosed } : {}),
+    })
   }
   if (!configRecord(input)) report([], "invalid-values", "Expected a configuration object")
 
@@ -572,7 +677,12 @@ function recoverInfo(input: unknown, target: string) {
     const rules = scope.value.permissions
     if (!Array.isArray(rules)) {
       scope.value.permissions = [{ action: "*", resource: "*", effect: "deny" }]
-      report(keys, "invalid-values", "Invalid permission ruleset; fails closed by denying every action on every resource", true)
+      report(
+        keys,
+        "invalid-values",
+        "Invalid permission ruleset; fails closed by denying every action on every resource",
+        true,
+      )
       continue
     }
     const denied: Permission.Rule[] = []
@@ -609,6 +719,11 @@ function recoverInfo(input: unknown, target: string) {
     }
   }
 
+  if (Object.hasOwn(record, "coordination") && Result.isFailure(decodeCoordination(record.coordination))) {
+    record.coordination = { delegated_decisions: { enabled: false } }
+    report(["coordination"], "invalid-values", "Invalid coordination policy; delegated decisions are disabled", true)
+  }
+
   while (true) {
     const decoded = decodeInfo(record)
     if (Result.isSuccess(decoded)) return { info: decoded.success, diagnostics }
@@ -619,10 +734,15 @@ function recoverInfo(input: unknown, target: string) {
         : ["providers", "commands", "references"].includes(String(keys[0])) && keys.length > 1 ? 2 : keys.length
       return { ...issue, keys: issue.tag === "UnexpectedKey" ? keys : keys.slice(0, named) }
     })
-    const units = issues.filter((issue, index) => !issues.some((other, otherIndex) =>
-      (other.keys.length < issue.keys.length || (other.keys.length === issue.keys.length && otherIndex < index)) &&
-      other.keys.every((key, offset) => key === issue.keys[offset]),
-    ))
+    const units = issues.filter(
+      (issue, index) =>
+        !issues.some(
+          (other, otherIndex) =>
+            (other.keys.length < issue.keys.length ||
+              (other.keys.length === issue.keys.length && otherIndex < index)) &&
+            other.keys.every((key, offset) => key === issue.keys[offset]),
+        ),
+    )
     for (const unit of units) {
       report(
         unit.keys,
@@ -631,9 +751,15 @@ function recoverInfo(input: unknown, target: string) {
       )
     }
     for (const unit of units.toReversed()) {
-      const parent = unit.keys.slice(0, -1).reduce<unknown>((value, key) =>
-        value !== null && typeof value === "object" && Object.hasOwn(value, key) ? Reflect.get(value, key) : undefined,
-      record)
+      const parent = unit.keys
+        .slice(0, -1)
+        .reduce<unknown>(
+          (value, key) =>
+            value !== null && typeof value === "object" && Object.hasOwn(value, key)
+              ? Reflect.get(value, key)
+              : undefined,
+          record,
+        )
       const key = unit.keys.at(-1)
       if (Array.isArray(parent) && typeof key === "number") {
         parent.splice(key, 1)
@@ -649,22 +775,37 @@ function configRecord(input: unknown): input is Record<string, unknown> {
 }
 
 function configJsonPath(keys: readonly PropertyKey[]) {
-  return "$" + keys.map((key) => typeof key === "number"
-    ? `[${key}]`
-    : /^[a-zA-Z_$][\w$]*$/.test(String(key)) ? `.${String(key)}` : `[${JSON.stringify(String(key))}]`,
-  ).join("")
+  return (
+    "$" +
+    keys
+      .map((key) =>
+        typeof key === "number"
+          ? `[${key}]`
+          : /^[a-zA-Z_$][\w$]*$/.test(String(key))
+            ? `.${String(key)}`
+            : `[${JSON.stringify(String(key))}]`,
+      )
+      .join("")
+  )
 }
 
-function configIssues(issue: SchemaIssue.Issue, keys: readonly PropertyKey[] = []): { keys: readonly PropertyKey[]; tag: SchemaIssue.Issue["_tag"] }[] {
+function configIssues(
+  issue: SchemaIssue.Issue,
+  keys: readonly PropertyKey[] = [],
+): { keys: readonly PropertyKey[]; tag: SchemaIssue.Issue["_tag"] }[] {
   switch (issue._tag) {
     case "Pointer": return configIssues(issue.issue, [...keys, ...issue.path])
     case "Encoding": return configIssues(issue.issue, keys)
     case "Composite": return issue.issues.flatMap((child) => configIssues(child, keys))
     case "AnyOf": {
       if (issue.issues.length === 1) return configIssues(issue.issues[0], keys)
-      return issue.issues.map((child) => configIssues(child, keys))
-        .find((alternative) => alternative.length > 0 && alternative.every((child) => child.tag === "UnexpectedKey"))
-        ?? [{ keys, tag: issue._tag }]
+      return (
+        issue.issues
+          .map((child) => configIssues(child, keys))
+          .find(
+            (alternative) => alternative.length > 0 && alternative.every((child) => child.tag === "UnexpectedKey"),
+          ) ?? [{ keys, tag: issue._tag }]
+      )
     }
     default: return [{ keys, tag: issue._tag }]
   }

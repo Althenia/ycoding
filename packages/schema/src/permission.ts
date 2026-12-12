@@ -8,6 +8,7 @@ import { SessionID } from "./session-id.js"
 import { statics } from "./schema.js"
 import { SessionReviewID } from "./session-review-id.js"
 import { Guardrail } from "./guardrail.js"
+import { Coordination } from "./coordination.js"
 
 export const ID = Schema.String.check(Schema.isStartsWith("per")).pipe(
   Schema.brand("Permission.ID"),
@@ -32,6 +33,7 @@ const RequestFields = {
   metadata: Schema.Record(Schema.String, Schema.Unknown).pipe(optional),
   source: Source.pipe(optional),
   escalation: Guardrail.Escalation.pipe(optional),
+  coordinationEscalation: Coordination.Escalation.pipe(optional),
 }
 
 export const Request = Schema.Struct({
@@ -56,7 +58,8 @@ const Deferred = ephemeral({
   type: "permission.deferred",
   schema: { sessionID: SessionID, requestID: ID, itemID: SessionReviewID },
 })
-export const Event = { Asked, Replied, Deferred, Definitions: inventory(Asked, Replied, Deferred) }
+const Cancelled = ephemeral({ type: "permission.cancelled", schema: { sessionID: SessionID, requestID: ID } })
+export const Event = { Asked, Replied, Deferred, Cancelled, Definitions: inventory(Asked, Replied, Deferred, Cancelled) }
 
 export const Effect = Schema.Literals(["allow", "deny", "ask"]).annotate({ identifier: "Permission.Effect" })
 export type Effect = typeof Effect.Type

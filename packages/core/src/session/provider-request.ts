@@ -8,7 +8,7 @@ import type { TokenUsage } from "@ycoding-ai/schema/token-usage"
 import type { TransportAttempt } from "@ycoding-ai/ai/route"
 import type { LLMEvent } from "@ycoding-ai/ai"
 import { and, asc, desc, eq, gt, gte, lt } from "drizzle-orm"
-import { Cause, Clock, Context, Data, DateTime, Effect, Layer, Option, Schema, Semaphore } from "effect"
+import { Cause, Clock, Context, Data, DateTime, Effect, Exit, Layer, Option, Schema, Semaphore } from "effect"
 import { Database } from "../database/database"
 import { makeGlobalNode } from "../effect/app-node"
 import { EventRuntime } from "../event"
@@ -19,6 +19,7 @@ import { SessionCacheDiagnostics } from "./cache-diagnostics"
 import { SessionUsageAttribution } from "./usage-attribution"
 import { UsageAnalytics } from "../usage-analytics"
 import type { UsageAnchor } from "@ycoding-ai/schema/usage-anchor"
+import type { GenerationMeter } from "./generation-meter"
 import {
   SessionCompactionJobTable,
   SessionContextStateTable,
@@ -54,6 +55,7 @@ export interface CompleteInput {
   readonly continuation: ProviderRequest.Continuation
   readonly cacheReadReported?: boolean
   readonly timing?: ProviderRequest.Timing
+  readonly outcome: ProviderRequest.Outcome
   readonly cost?: Money.USD
   readonly tokens: TokenUsage.Info
 }
@@ -67,12 +69,16 @@ export interface Tracker {
   readonly retryWait: () => Effect.Effect<void>
   readonly retryResume: () => Effect.Effect<void>
   readonly settle: () => Effect.Effect<void>
+  readonly attachMeter: (meter: GenerationMeter.Meter) => Effect.Effect<void>
   readonly complete: (input: CompleteInput) => Effect.Effect<void>
 }
 
 export interface Interface {
   readonly activeRequests: Effect.Effect<
     ReadonlyArray<{ readonly sessionID: ProviderRequest.Record["sessionID"]; readonly usageAnchor?: UsageAnchor.Ref }>
+  >
+  readonly generation: (sessionID: ProviderRequest.Record["sessionID"]) => Effect.Effect<
+    { readonly model: ProviderRequest.Record["model"]; readonly live: GenerationMeter.Live } | undefined
   >
   readonly next: {
     (input: BeginInput & { readonly expectedContextRevision: number }): Effect.Effect<Tracker, StaleContextRevision>
@@ -107,6 +113,7 @@ type Pending = {
   ended?: bigint
   waiting?: bigint
   retryWaitNs: bigint
+  meter?: GenerationMeter.Meter
 }
 
 type PreviousRequest = {
@@ -129,6 +136,13 @@ const addTokens = (left: TokenUsage.Info, right: TokenUsage.Info): TokenUsage.In
   cache: { read: left.cache.read + right.cache.read, write: left.cache.write + right.cache.write },
 })
 
+export const outcome = (exit: Exit.Exit<unknown, unknown>, failed: boolean): ProviderRequest.Outcome =>
+  exit._tag === "Failure" && Cause.hasInterrupts(exit.cause)
+    ? "cancelled"
+    : exit._tag === "Failure" || failed
+      ? "failed"
+      : "completed"
+
 export type CostedRecord = ProviderRequest.Record & { readonly costProvenance?: ProviderRequest.CostProvenance }
 
 export function reportSpeed(records: readonly CostedRecord[]): ProviderRequest.Speed | undefined {
@@ -139,12 +153,20 @@ export function reportSpeed(records: readonly CostedRecord[]): ProviderRequest.S
     .flatMap((record) => (record.timing?.totalMs === undefined ? [] : [record.timing.totalMs]))
     .toSorted((a, b) => a - b)
   const generation = records.flatMap((record) => {
-    const duration = record.timing?.generationDurationNs ?? record.timing?.observedGenerationDurationNs
-    if (record.timing?.generationDurationNs === undefined && (duration ?? 0) < 1_000_000_000) return []
-    const sample = SessionCacheDiagnostics.generationSample({ ...record.timing, observedGenerationDurationNs: duration })
-    return sample === undefined || sample.estimated
-      ? []
-      : [{ ...sample, providerTimed: record.timing?.generationDurationNs !== undefined }]
+    const provider = record.timing?.generationDurationNs
+    const observed = record.timing?.observedGenerationDurationNs
+    const duration = provider !== undefined && provider >= 1_000_000_000
+      ? provider
+      : observed !== undefined && observed >= 1_000_000_000
+        ? observed
+        : undefined
+    if (duration === undefined) return []
+    const tokens = record.timing?.generatedTokens
+    if (!Number.isSafeInteger(tokens) || !tokens || tokens <= 0 ||
+      !Number.isSafeInteger(duration) || !duration || duration <= 0) return []
+    const tokensPerSecond = tokens * 1_000_000_000 / duration
+    if (!Number.isFinite(tokensPerSecond) || tokensPerSecond <= 0) return []
+    return [{ tokens, durationNs: duration, tokensPerSecond, providerTimed: duration === provider }]
   })
   const duration = generation.reduce((sum, sample) => sum + sample.durationNs, 0)
   const rates = generation.map((sample) => sample.tokensPerSecond).toSorted((a, b) => a - b)
@@ -154,23 +176,27 @@ export function reportSpeed(records: readonly CostedRecord[]): ProviderRequest.S
     generationSamples: generation.length,
     providerTimedSamples: generation.filter((sample) => sample.providerTimed).length,
     observedSamples: generation.filter((sample) => !sample.providerTimed).length,
-    ...(rates.length === 0
+    ...(rates.length < 3
       ? {}
       : {
           generationP50TokensPerSecond: rates[Math.ceil(rates.length * 0.5) - 1],
           generationP90TokensPerSecond: rates[Math.ceil(rates.length * 0.9) - 1],
+          generationP95TokensPerSecond: rates[Math.ceil((rates.length * 95) / 100) - 1],
+          meanTokensPerSecond: generation.reduce((sum, sample) => sum + sample.tokensPerSecond, 0) / generation.length,
         }),
     ...(first.length === 0
       ? {}
       : {
           firstOutputP50Ms: first[Math.ceil(first.length * 0.5) - 1]!,
           firstOutputP95Ms: first[Math.ceil(first.length * 0.95) - 1]!,
+          firstOutputP99Ms: first[Math.ceil((first.length * 99) / 100) - 1]!,
         }),
     ...(total.length === 0
       ? {}
       : {
           totalP50Ms: total[Math.ceil(total.length * 0.5) - 1]!,
           totalP95Ms: total[Math.ceil(total.length * 0.95) - 1]!,
+          totalP99Ms: total[Math.ceil((total.length * 99) / 100) - 1]!,
         }),
     ...(duration === 0
       ? {}
@@ -201,6 +227,15 @@ export function reportMetrics(records: readonly CostedRecord[]): ProviderRequest
     ...(records.length === 0
       ? {}
       : { cacheReadReported: records.every((record) => record.cacheReadReported === true) }),
+    ...(records.some((record) => record.outcome !== undefined)
+      ? {
+          outcomes: {
+            completed: records.filter((record) => (record.outcome ?? "completed") === "completed").length,
+            failed: records.filter((record) => record.outcome === "failed").length,
+            cancelled: records.filter((record) => record.outcome === "cancelled").length,
+          },
+        }
+      : {}),
   }
 }
 
@@ -343,6 +378,7 @@ export const rowRecord = (row: typeof SessionProviderRequestTable.$inferSelect):
   continuation: row.continuation,
   ...(row.cache_read_reported === null ? {} : { cacheReadReported: row.cache_read_reported }),
   ...(row.timing === null ? {} : { timing: row.timing }),
+  ...(row.outcome === null ? {} : { outcome: row.outcome }),
   ...(row.cost === null ? {} : { cost: Money.USD.make(row.cost) }),
   tokens: row.tokens,
   time: DateTime.makeUnsafe(row.time_created),
@@ -357,14 +393,14 @@ const layer = Layer.effect(
     const lock = Semaphore.makeUnsafe(1)
     const pending = new Map<string, Pending>()
 
-    const observeAttempt: TransportAttempt.Observer = (info) =>
-      Effect.sync(() => {
-        if (info.phase !== "started") return
-        const current = pending.get(info.requestID)
-        if (!current || current.completed) return
-        current.attempts += 1
-        current.ended = undefined
-      })
+    const observeAttempt: TransportAttempt.Observer = Effect.fnUntraced(function* (info: TransportAttempt.Info) {
+      if (info.phase !== "started") return
+      const current = pending.get(info.requestID)
+      if (!current || current.completed) return
+      current.attempts += 1
+      current.ended = undefined
+      current.meter?.waiting(yield* Clock.currentTimeNanos)
+    })
 
     yield* ProviderRequestObserver.register(observeAttempt)
 
@@ -622,6 +658,9 @@ const layer = Layer.effect(
                             ...(completion.timing.loadDurationNs === undefined
                               ? {}
                               : { loadDurationNs: completion.timing.loadDurationNs }),
+                            ...(completion.timing.receivedOutput === undefined
+                              ? {}
+                              : { receivedOutput: completion.timing.receivedOutput }),
                           }
                     const millis = (duration: bigint) => Math.max(0, Number(duration / 1_000_000n))
                     const timing = {
@@ -664,6 +703,7 @@ const layer = Layer.effect(
                           ? {}
                           : { cacheReadReported: completion.cacheReadReported }),
                         ...(Object.keys(timing).length === 0 ? {} : { timing }),
+                        outcome: completion.outcome,
                         ...(completion.cost === undefined ? {} : { cost: completion.cost }),
                         tokens: completion.tokens,
                         time,
@@ -685,6 +725,10 @@ const layer = Layer.effect(
               ...(usageAnchor === undefined ? {} : { usageAnchor }),
               defaultInvalidation: pending.get(requestID)?.defaultInvalidation ?? "first-request",
               observeAttempt,
+              attachMeter: (meter: GenerationMeter.Meter) => Effect.sync(() => {
+                const current = pending.get(requestID)
+                if (current && !current.completed) current.meter = meter
+              }),
               observeEvent: Effect.fnUntraced(function* (event) {
                 const current = pending.get(requestID)
                 if (!current || current.completed) return
@@ -733,6 +777,11 @@ const layer = Layer.effect(
           .filter((request) => !request.completed)
           .map((request) => ({ sessionID: request.input.sessionID, usageAnchor: request.usageAnchor })),
       ),
+      generation: (sessionID) => Effect.sync(() => {
+        const current = [...pending.values()].findLast((request) =>
+          request.input.sessionID === sessionID && !request.completed && request.meter !== undefined)
+        return current?.meter ? { model: current.input.model, live: current.meter.live() } : undefined
+      }),
     })
   }),
 )

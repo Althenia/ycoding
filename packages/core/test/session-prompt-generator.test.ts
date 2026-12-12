@@ -113,7 +113,7 @@ const setup = (options: { child?: boolean; goal?: boolean; pending?: boolean; ru
   yield* database.db.insert(ProjectTable).values({ id: Project.ID.global, worktree: AbsolutePath.make("/project"), sandboxes: [] }).onConflictDoNothing().run().pipe(Effect.orDie)
   yield* database.db.insert(SessionTable).values({ id: sessionID, project_id: Project.ID.global, directory: options.directory ?? "/project", title: "Prompt", agent: "build",
     ...(options.child ? { parent_id: Session.ID.make("ses_parent") } : {}),
-    ...(options.goal ? { autonomy: { mode: "normal" as const, yolo: false, goal: { text: "Finish", status: "active" as const, iteration: 0, noProgress: 0, maxNoProgress: 3 } } } : {}),
+    ...(options.goal ? { autonomy: { mode: "normal" as const, permissions: "manual", guardrails: "manual", answers: "manual", goal: { text: "Finish", status: "active" as const, iteration: 0, noProgress: 0, maxNoProgress: 3 } } } : {}),
   }).run().pipe(Effect.orDie)
   if (options.user !== "") {
     const inputID = SessionMessage.ID.create()
@@ -163,6 +163,27 @@ it.effect("returns generated text for an idle Session and records prompt usage w
   expect((yield* store.get(f.sessionID))?.tokens.output).toBe(5)
   expect((yield* store.get(f.sessionID))?.cost).toBeCloseTo(0.00002)
   expect((yield* store.context(f.sessionID)).map((message) => message.type)).toEqual(["user", "assistant"])
+}))
+
+it.effect("sends the user-constraint policy in the assembled system request for every prompt mode, outside the untrusted user message", () => Effect.gen(function* () {
+  const policy = [
+    "In every mode, including goal, carry the applicable user configuration and constraints into the prompt: required model, provider and profile bindings, permissions, ownership, workflow, tests and checks, toolchain and filesystem.",
+    "Never direct a workaround that substitutes a binding, widens access, or redirects toolchain, cache, build or config locations or invents directories (for example CARGO_HOME, CARGO_TARGET_DIR, --config, custom target or cache paths, a repository .cache or macOS Library path).",
+    "Where the work cannot proceed within them, direct reporting the exact gap and the decision needed.",
+    "Keep any explicit user-authorized exception or later change through a supported control valid, and preserve the objective and its completion criteria.",
+  ]
+  for (const mode of ["start", "steer", "queue", "goal"] as const) {
+    const f = yield* setup()
+    expect(yield* request(f.sessionID, { mode, intent: "Ship the fix" })).toEqual({ status: "generated", text: output })
+    expect(requests).toHaveLength(1)
+    const system = JSON.stringify(requests[0]?.system)
+    for (const clause of policy) expect(system.split(JSON.stringify(clause).slice(1, -1))).toHaveLength(2)
+    expect(system).toContain("Output only the prompt text")
+    expect(system).not.toContain("Main-session controls:")
+    expect(requests[0]?.tools).toEqual([])
+    expect(JSON.parse(helperText() ?? "")).toMatchObject({ mode, intent: "Ship the fix" })
+    expect(helperText()).not.toContain("CARGO_HOME")
+  }
 }))
 
 it.effect("generates for a running child Session with an active goal, pending input, and an unfinished reply", () => Effect.gen(function* () {

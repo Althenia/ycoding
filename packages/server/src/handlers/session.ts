@@ -97,11 +97,13 @@ export const SessionHandler = HttpApiBuilder.group(Api, "server.session", (handl
                   ? {
                       id: ctx.payload.id,
                       parentID: ctx.payload.parentID,
+                      title: ctx.payload.title,
                       agent: ctx.payload.agent,
                       model: ctx.payload.model,
                     }
                   : {
                       id: ctx.payload.id,
+                      title: ctx.payload.title,
                       agent: ctx.payload.agent,
                       model: ctx.payload.model,
                       location: ctx.payload.location ?? { directory: AbsolutePath.make(process.cwd()) },
@@ -442,6 +444,28 @@ export const SessionHandler = HttpApiBuilder.group(Api, "server.session", (handl
         }),
       )
       .handle(
+        "session.subagent.switchModel",
+        Effect.fn(function* (ctx) {
+          return {
+            data: yield* orchestration.switchModel({
+              parentID: ctx.params.parentID,
+              childID: ctx.params.childID,
+              expectedModel: ctx.payload.expectedModel,
+              model: ctx.payload.model,
+              source: { type: "native" },
+            }).pipe(Effect.mapError((error) => {
+              if (error._tag === "SessionOrchestration.ModelBlockedError") return new ModelSwitchBlockedError(error.blocked)
+              if (error._tag === "SessionRunnerModel.ProfileUnavailableError") return profileSelectionFailure()
+              if (error._tag === "SessionOrchestration.InvalidRequestError" || error._tag === "Session.CompactionConflictError")
+                return new InvalidRequestError({ field: "model", message: "The selected model cannot be used without changing the child's context or profile." })
+              if (error._tag === "Session.NotFoundError" || error._tag === "SessionOrchestration.NotFoundError" || error._tag === "SessionOrchestration.ForbiddenError" || error._tag === "SessionOrchestration.ConflictError")
+                return mapControlError(error)
+              return new InvalidRequestError({ field: "model", message: "The model, variant, provider or authority is unavailable; the child's selection is unchanged." })
+            })),
+          }
+        }),
+      )
+      .handle(
         "session.todo.list",
         Effect.fn(function* (ctx) {
           const todo = yield* SessionTodo.Service
@@ -515,7 +539,7 @@ export const SessionHandler = HttpApiBuilder.group(Api, "server.session", (handl
                 "SessionRunnerModel.VariantUnavailableError": () => modelSwitchFailure(ctx.params.sessionID, "variant-unavailable", "Target model variant is unavailable. Select a supported variant."),
                 "SessionRunnerModel.UnsupportedPackageError": () => modelSwitchFailure(ctx.params.sessionID, "unsupported-provider", "Target model uses an unsupported provider package. Check provider configuration."),
                 "Integration.Authorization": () => modelSwitchFailure(ctx.params.sessionID, "provider-authorization", "Provider authorization failed. Reconnect the provider and retry the model switch."),
-                "SessionRunnerModel.ClaudeCodeReconnectError": () => modelSwitchFailure(ctx.params.sessionID, "provider-authorization", "Claude profile requires reconnect. Sign in to the selected profile and retry the model switch."),
+                "SessionRunnerModel.ReconnectRequiredError": (error) => modelSwitchFailure(ctx.params.sessionID, "provider-authorization", error.message),
                 "Session.CompactionConflictError": () => modelSwitchFailure(ctx.params.sessionID, "compaction-failed", "Context compaction could not complete the model switch. The prior model remains selected; inspect compaction status before retrying."),
               }),
               Effect.catchTag("Session.NotFoundError", (error) =>

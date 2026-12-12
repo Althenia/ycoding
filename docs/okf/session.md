@@ -43,7 +43,7 @@ A drain discovers the session Location when execution starts; there is no cluste
 
 One step is one logical LLM request; retryable pre-output failures reuse the same logical request ID while each transport start increments its physical-attempt count, and a tool-result continuation is a new logical request.[^runtime-doc]
 
-Every started logical step closes with exactly one durable terminal event; a settled silent response may receive one bounded text-only recovery step with tools disabled, while post-output transport failures close durably and may start one distinct recovery step from reloaded history.[^runtime-doc]
+Every started logical step closes with exactly one durable terminal event; a settled silent response, or an unsettled response without a completed local tool call, may receive one bounded text-only recovery step per promoted input with tools disabled and the unfinished assistant tail omitted, while post-output transport failures close durably and may start one distinct recovery step from reloaded history. A response that stays answerless or unsettled after recovery closes its step as `provider.invalid-output` without failing the Session (an explicit empty `stop` response is a silent reply), and delegated children and Project members report that error message instead of partial text.[^runtime-doc]
 
 The durable provider-request ledger stores identifiers, model and route identity, stable prompt and cache digests, attempt counts, normalized tokens, cost, continuation mode, and invalidation reason, and never stores prompt, message, tool-result, or response text.[^runtime-doc]
 
@@ -57,11 +57,11 @@ Promoting new user input resets the selected agent step allowance; a batch of st
 
 ## Explicit Decision Judgments
 
-Decision judgments run only when an agent calls decision with provider: "agent", self-contained authorized evidence, and bounded typed questions. Startup uses normal default agent/model selection, question forms use deterministic auto-answering, and goal continuation uses the goal helper with explicit goal state/tool rules. Judgments cannot execute tools, override owner choices, grant permission, supply the user’s answer, certify completion, or change the objective; refusal, errors, and low or close uncalibrated confidence are uncertainty.[^runtime-doc][^decision-core]
+Agent-invoked decision judgments use provider: "agent", self-contained authorized evidence, and bounded typed questions; they grant no permission, user answer, completion evidence, or objective-changing authority. Runtime category evaluators apply only under their effective YOLO mode, with separate validation and safety gates. Refusal, errors, and low or close uncalibrated confidence preserve human review.[^runtime-doc][^decision-core]
 
 ## Autonomy Modes
 
-Session autonomy is durable with normal, yolo levels 0-2, and goal modes; yolo 0 (Ask first) is manual, yolo 1 (Allow tools) auto-approves ask permissions only, and yolo 2 (Tools + reviews) also auto-approves awake ordinary guardrail reviews. Levels above 2 are rejected and a stored 3 migrates once to 2. An active goal grants no permission, answer, or review authority; automatic answers require the Session's own Session-local /auto-answer toggle on (default off); hard reviews require a fresh human decision.[^runtime-doc]
+The Autonomous dialog controls three durable categories: permissions, guardrails, and answers, each Manual by default, YOLO for its hidden evaluator, or Auto for deterministic rules without a model fallback. Manual leaves unresolved requests to humans. Auto answers use only valid explicit defaults or exactly one Recommended option; only YOLO generates validated free text. Effective modes identify inherited authority. Explicit denies and permission ceilings remain enforced, hard and custom-rule review approvals are human-only, and an active goal grants no decision authority.[^runtime-doc]
 
 Goal mode terminates explicitly as completed, stopped, or exhausted; reports are reserved for unresolved blockers after reasonable self-resolution and each accepted report consumes one no-progress attempt.[^runtime-doc]
 

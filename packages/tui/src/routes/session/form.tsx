@@ -25,6 +25,10 @@ import {
   isFormAnswerField,
 } from "../../util/form"
 import type { FormAnswerField } from "../../util/form"
+import { ProjectEscalation } from "./project-escalation"
+import { Form } from "@ycoding-ai/schema/form"
+import { Schema } from "effect"
+import { escapeTerminalText } from "../../util/terminal-text"
 
 const FORM_MODE = "form"
 
@@ -52,6 +56,7 @@ export function FormPrompt(props: {
   const { theme, mode: themeMode } = useTheme().contextual("elevated")
   const renderer = useRenderer()
   const dimensions = useTerminalDimensions()
+  const contentMaxHeight = () => Math.max(3, Math.floor(dimensions().height * 0.65) - 2)
   const keymap = Keymap.use()
   const clipboard = useClipboard()
   const toast = useToast()
@@ -71,6 +76,10 @@ export function FormPrompt(props: {
 
   let textarea: TextareaRenderable | undefined
   let review: ScrollBoxRenderable | undefined
+  let content: ScrollBoxRenderable | undefined
+  createEffect(() => {
+    revealOption()
+  })
   createEffect(() => {
     if (props.disabled && textarea && !textarea.isDestroyed) textarea.blur()
   })
@@ -142,6 +151,22 @@ export function FormPrompt(props: {
     return formCustom(answerField())
   })
   const multi = createMemo(() => answerField()?.type === "multiselect")
+  function revealOption() {
+    if (!content) return
+    if (textual() || store.editing) {
+      const editor = content.content.findDescendantById(`${props.form.id}-${answerField()?.key}-editor`)
+      if (
+        editor &&
+        (editor.y < content.viewport.y || editor.y + editor.height > content.viewport.y + content.viewport.height)
+      )
+        content.scrollBy(editor.y - content.viewport.y)
+      return
+    }
+    const row = content.content.findDescendantById(`${props.form.id}-${answerField()?.key}-option-${store.selected}`)
+    if (!row) return
+    if (row.y < content.viewport.y || row.y + row.height > content.viewport.y + content.viewport.height)
+      content.scrollBy(row.y - content.viewport.y)
+  }
   const actionLabel = createMemo(() => {
     if (confirm()) return "submit"
     const external = externalField()
@@ -642,10 +667,22 @@ export function FormPrompt(props: {
       borderColor={theme.hue.interactive[themeMode() === "light" ? 800 : 200]}
       customBorderChars={SplitBorder.customBorderChars}
     >
-      <box gap={1} paddingLeft={1} paddingRight={3} paddingTop={1} paddingBottom={1}>
+      <scrollbox
+        gap={1}
+        paddingLeft={1}
+        paddingRight={3}
+        paddingTop={1}
+        paddingBottom={1}
+        maxHeight={contentMaxHeight()}
+        contentOptions={{ flexShrink: 0, minHeight: 0 }}
+        scrollbarOptions={{ visible: false }}
+        ref={(value: ScrollBoxRenderable) => (content = value)}
+      >
         <box paddingLeft={1}>
           <text fg={theme.text.subdued}>{props.form.title}</text>
         </box>
+        <box paddingLeft={1}><ProjectEscalation value={props.form.coordinationEscalation} /></box>
+        <Show when={props.form.assessment}><box paddingLeft={1}><FormAssessment value={props.form.assessment} fieldKey={answerField()?.key} multiple={multi()} /></box></Show>
         <Show when={message()}>
           <box paddingLeft={1}>
             <text fg={theme.text.default}>{message()}</text>
@@ -766,7 +803,11 @@ export function FormPrompt(props: {
               </text>
             </box>
             <Show when={textual() ? answerField()!.key : undefined} keyed>
-              <box paddingLeft={1}>
+              <box
+                id={`${props.form.id}-${answerField()?.key}-editor`}
+                paddingLeft={1}
+                onSizeChange={() => revealOption()}
+              >
                 <textarea
                   ref={(val: TextareaRenderable) => {
                     textarea = val
@@ -782,7 +823,7 @@ export function FormPrompt(props: {
                   placeholder={placeholder()}
                   placeholderColor={theme.text.subdued}
                   minHeight={1}
-                  maxHeight={6}
+                  maxHeight={Math.min(6, contentMaxHeight())}
                   textColor={theme.text.default}
                   focusedTextColor={theme.text.default}
                   cursorColor={theme.text.default}
@@ -800,7 +841,8 @@ export function FormPrompt(props: {
                       return value === row.value
                     }
                     return (
-                      <box
+                      <box id={`${props.form.id}-${answerField()?.key}-option-${i()}`}
+                        onSizeChange={() => { if (active()) revealOption() }}
                         onMouseOver={() => setStore("selected", i())}
                         onMouseDown={() => setStore("selected", i())}
                         onMouseUp={() => {
@@ -845,6 +887,9 @@ export function FormPrompt(props: {
                             <text fg={theme.text.subdued}>{row.description}</text>
                           </box>
                         </Show>
+                        <Show when={props.form.assessment?.fields.find((field) => field.key === answerField()?.key)?.grades?.find((grade) => grade.choice === row.value)}>
+                          {(grade) => <box paddingLeft={3}><text fg={theme.text.feedback.warning.default} wrapMode="word">{`confidence ${grade().confidence} · ${escapeTerminalText(grade().evidence)}`}</text></box>}
+                        </Show>
                       </box>
                     )
                   }}
@@ -887,7 +932,11 @@ export function FormPrompt(props: {
                       </Show>
                     </box>
                     <Show when={store.editing}>
-                      <box paddingLeft={3}>
+                      <box
+                        id={`${props.form.id}-${answerField()?.key}-editor`}
+                        paddingLeft={3}
+                        onSizeChange={() => revealOption()}
+                      >
                         <textarea
                           ref={(val: TextareaRenderable) => {
                             textarea = val
@@ -901,7 +950,7 @@ export function FormPrompt(props: {
                           placeholder="Type your own answer"
                           placeholderColor={theme.text.subdued}
                           minHeight={1}
-                          maxHeight={6}
+                          maxHeight={Math.min(6, contentMaxHeight())}
                           textColor={theme.text.default}
                           focusedTextColor={theme.text.default}
                           cursorColor={theme.text.default}
@@ -979,7 +1028,7 @@ export function FormPrompt(props: {
             </For>
           </scrollbox>
         </Show>
-      </box>
+      </scrollbox>
       <box
         flexDirection="row"
         flexShrink={0}
@@ -1030,4 +1079,33 @@ export function FormPrompt(props: {
       </box>
     </box>
   )
+}
+
+export function FormAssessment(props: { value: unknown; fieldKey?: string; settled?: "automatic" | "client"; source?: unknown; grades?: boolean; multiple?: boolean }) {
+  const { theme } = useTheme()
+  const assessment = createMemo(() => Schema.decodeUnknownOption(Form.Assessment)(props.value).pipe(
+    (value) => value._tag === "Some" ? value.value : undefined,
+  ))
+  const fields = () => assessment()?.fields.filter((field) => props.fieldKey === undefined || field.key === props.fieldKey) ?? []
+  const source = createMemo(() => Schema.decodeUnknownOption(Form.ReplySource)(props.source).pipe(
+    (value) => value._tag === "Some" ? value.value : undefined,
+  ))
+  const settlement = () => {
+    if (!props.settled) return "awaiting an authorized client decision"
+    const reply = source()
+    if (reply?.kind === "dots-delegation" || reply?.kind === "dots-client") return `answered by external client via Dots delegation ${escapeTerminalText(reply.delegationID)} · anchor ${escapeTerminalText(reply.anchorSessionID)}`
+    if (reply?.kind === "dots-native") return `answered by native Dots client · root ${escapeTerminalText(reply.rootSessionID)}`
+    if (reply?.kind === "coordinator") return `answered by coordinator ${escapeTerminalText(reply.coordinatorSessionID)}${reply.via === "goal" ? " via Goal agent" : reply.via === "yolo" ? " via Answers YOLO" : reply.via === "auto-answer" ? " via Answers Auto" : ""}`
+    if (props.source !== undefined) return "answer source unreported"
+    return props.settled === "automatic" ? "automatically answered" : "answered by client"
+  }
+  return <Show when={assessment()} fallback={<Show when={props.settled || props.source !== undefined}><text fg={theme.text.feedback.warning.default} wrapMode="word">{settlement()}</text></Show>}>{(value) => <box flexDirection="column">
+    <text fg={theme.text.feedback.warning.default} wrapMode="word">{`Answers ${value().mode === "yolo" ? "YOLO" : value().mode === "auto" ? "Auto" : "Manual"} · source ${escapeTerminalText(value().sourceSessionID)}`}</text>
+    <For each={fields()}>{(field) => <box flexDirection="column">
+      <text fg={theme.text.feedback.warning.default} wrapMode="word">{`${field.status === "pending" ? "Assessing options" : field.status === "assessed" ? "Assessed" : field.status === "unavailable" ? "Assessment unavailable" : "Not assessed"} · ${settlement()}`}</text>
+      <text fg={theme.text.feedback.warning.default} wrapMode="word">{escapeTerminalText(field.reason)}</text>
+      <Show when={field.recommendation?.length}><text fg={theme.text.feedback.warning.default} wrapMode="word">{`Recommended${props.multiple || (field.recommendation?.length ?? 0) > 1 ? " compatible set" : ""}: ${field.recommendation?.map(escapeTerminalText).join(", ")}`}</text></Show>
+      <Show when={props.grades}><For each={field.grades}>{(grade) => <text fg={theme.text.feedback.warning.default} wrapMode="word">{`${escapeTerminalText(grade.choice)} · confidence ${grade.confidence} · ${escapeTerminalText(grade.evidence)}`}</text>}</For></Show>
+    </box>}</For>
+  </box>}</Show>
 }

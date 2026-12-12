@@ -3,6 +3,8 @@ export * as ServerProcess from "./process"
 import { NodeHttpServer, NodeHttpServerRequest } from "@effect/platform-node"
 import { InstallationVersion } from "@ycoding-ai/core/installation/version"
 import { SdkPlugins } from "@ycoding-ai/core/plugin/sdk"
+import type { LayerNode } from "@ycoding-ai/core/effect/layer-node"
+import { SessionExecution } from "@ycoding-ai/core/session/execution"
 import { SessionRestart } from "@ycoding-ai/core/session/execution/restart"
 import { ServiceStatus } from "@ycoding-ai/protocol/groups/health"
 import { hasPtyConnectTicketURL } from "@ycoding-ai/protocol/groups/pty"
@@ -19,6 +21,7 @@ import { ServerInfo } from "./server-info"
 import { Status } from "./service-status"
 import type { ServerOptions } from "./options"
 import { RemoteConnection } from "./remote-connection"
+import { NativeDots } from "@ycoding-ai/core/dots/native"
 
 export interface Lifecycle<E = never, R = never> {
   readonly instanceID: string
@@ -39,6 +42,8 @@ export const start = Effect.fn("ServerProcess.start")(function* <E, R>(
   lifecycle?: Lifecycle<E, R>,
   remoteFactory?: (address: HttpServer.Address, password: string) => Promise<RemoteConnection.Interface>,
   plugins: ReadonlyArray<Parameters<SdkPlugins.Interface["register"]>[0]> = [],
+  nativeFactory?: (host: NativeDots.Host) => Promise<void | (() => Promise<void>)>,
+  replacements: LayerNode.Replacements = [],
 ) {
   const password = options.password
   if (!password) return yield* Effect.fail(new Error("Missing server password"))
@@ -97,11 +102,19 @@ export const start = Effect.fn("ServerProcess.start")(function* <E, R>(
         },
         sourceEpoch,
         remote,
+        replacements,
       ).pipe(Layer.provide(NodeHttpServer.layerHttpServices)),
       applicationScope,
     )
     const hostPlugins = Context.get(context, SdkPlugins.Service)
     yield* Effect.forEach(plugins, (plugin) => hostPlugins.register(plugin), { discard: true })
+    if (nativeFactory) {
+      const host = yield* NativeDots.live.pipe(Effect.provideContext(Context.add(context, Scope.Scope, applicationScope)))
+      const stop = yield* Effect.promise(() => nativeFactory(host))
+      if (stop) yield* Effect.addFinalizer(() => Effect.promise(stop)).pipe(Effect.provideService(Scope.Scope, applicationScope))
+    }
+    const execution = Context.get(context, SessionExecution.Service)
+    yield* Effect.addFinalizer(() => execution.shutdown).pipe(Effect.provideService(Scope.Scope, applicationScope))
     const restart = Context.get(context, SessionRestart.Service)
     if (lifecycle) yield* installRestartContinuity(restart).pipe(Effect.provideService(Scope.Scope, applicationScope))
     if (!lifecycle) yield* restart.loseStaleTasks

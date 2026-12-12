@@ -28,6 +28,46 @@ afterAll(async () => {
 })
 
 describe("remote shell layout", () => {
+  test("uses a 56px navigation rail on a coarse 844x390 landscape phone and restores portrait navigation", async () => {
+    for (const theme of ["light", "dark"] as const) {
+      const page = await fixture("view=chat", 390, "Stream remote output safely", theme, 844)
+      try {
+        await page.setCoarsePointer(true)
+        await page.evaluate(`document.fonts.ready`)
+        await page.evaluate(`(() => { document.querySelector('.fixture__banner')?.remove(); document.querySelector('.fixture__controls')?.remove(); Object.assign(document.querySelector('.fixture').style, {height:'100dvh', minHeight:'0', overflow:'hidden'}); })()`)
+        const portrait = await page.evaluate<{ destinations: number; newSession: boolean; navBottom: number; railWidth: number }>(`(() => ({
+          destinations: [...document.querySelectorAll('.bottom-nav__item')].filter(link => link.getBoundingClientRect().height >= 44).length,
+          newSession: document.querySelector('.bottom-nav__new').getClientRects().length > 0,
+          navBottom: document.querySelector('.bottom-nav').getBoundingClientRect().bottom,
+          railWidth: document.querySelector('.workspace__rail').getBoundingClientRect().width,
+        }))()`)
+        expect(portrait).toEqual({ destinations: 3, newSession: false, navBottom: 844, railWidth: 0 })
+        await page.setViewport(844, 390)
+        await page.evaluate(`new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))`)
+        const landscape = await page.evaluate<{ phone: string; rail: number; navigation: number; left: number; top: number; height: number; targets: boolean; labels: string[]; header: number; overflow: boolean }>(`(() => {
+          const nav = document.querySelector('.bottom-nav').getBoundingClientRect(), header = document.querySelector('.app > .app-header').getBoundingClientRect();
+          return { phone:getComputedStyle(document.documentElement).getPropertyValue('--yc-phone-layout').trim(), rail:document.querySelector('.workspace__rail').getBoundingClientRect().width,
+            navigation:nav.width, left:nav.left, top:nav.top, height:nav.height, header:header.height,
+            labels:[...document.querySelectorAll('.bottom-nav__item .bottom-nav__label')].map(label => label.textContent.trim()),
+            targets:[...document.querySelectorAll('.bottom-nav a')].every(link => {const box=link.getBoundingClientRect();return box.width>=44 && box.height>=44 && box.left>=nav.left && box.right<=nav.right && box.bottom<=nav.bottom}),
+            overflow:document.documentElement.scrollWidth>innerWidth };
+        })()`)
+        expect(landscape).toEqual({ phone:"1", rail:0, navigation:56, left:0, top:0, height:390, targets:true, labels:["Sessions", "Usage", "Settings"], header:44, overflow:false })
+        expect(await page.evaluate<boolean>(`document.querySelector('.app > .app-header') !== document.querySelector('.workspace__topbar') && document.querySelector('.app > .app-header').hasAttribute('data-toast-clearance')`)).toBe(true)
+        await page.evaluate(`(() => { window.landscapeNativeViewport=window.visualViewport; const stub=Object.assign(new EventTarget(), {height:200, width:844, offsetTop:0, offsetLeft:0, scale:1, pageTop:0, pageLeft:0}); Object.defineProperty(window,'visualViewport',{configurable:true,value:stub}); window.landscapeViewport=stub; window.dispatchEvent(new Event('resize')); })()`)
+        expect(await page.evaluate<boolean>(`document.querySelector('.app').hasAttribute('data-keyboard-open') && getComputedStyle(document.querySelector('.bottom-nav')).display === 'none' && document.querySelector('.workspace').getBoundingClientRect().left === 0`)).toBe(true)
+        await page.evaluate(`window.landscapeViewport.height=390; window.dispatchEvent(new Event('resize')); document.querySelector('.bottom-nav__new').focus()`)
+        await page.pressKey("Enter", "Enter", 13, "\r")
+        for (let attempt=0; attempt<40 && !await page.evaluate<boolean>(`location.pathname === '/remote' && document.querySelector('.route-panel:not([inert]) .new-session-composer') !== null`); attempt+=1) await Bun.sleep(25)
+        expect(await page.evaluate<string>(`location.pathname`)).toBe("/remote")
+        expect(await page.evaluate<number>(`window.remoteMutationReport().filter(item => item.operation === 'session.create' || item.operation === 'session.prompt').length`)).toBe(0)
+        await page.evaluate(`void Object.defineProperty(window,'visualViewport',{configurable:true,value:window.landscapeNativeViewport})`)
+        await page.setViewport(390, 844)
+        expect(await page.evaluate<boolean>(`document.querySelector('.bottom-nav').getBoundingClientRect().width === 390 && document.querySelector('.bottom-nav__new').getClientRects().length === 0 && document.querySelector('.workspace__rail').getBoundingClientRect().width === 0`)).toBe(true)
+      } finally { await page.close() }
+    }
+  }, 30_000)
+
   test("renders the undecided consent notice and records explicit Agree and Not now decisions", async () => {
     const page = await fixture("view=settings&noSelection=1&telemetryConsent=undecided", 390, "Help improve YCoding")
     try {
@@ -47,35 +87,39 @@ describe("remote shell layout", () => {
     } finally { await second.close() }
   }, 20_000)
 
-  test("keeps browser-local machine aliases in Settings and the command palette", async () => {
+  test("keeps account-shared machine aliases in Settings and the command palette", async () => {
     const page = await requireBrowser().openPage()
     const url = `http://127.0.0.1:${port}/verify/remote.html?view=settings`
+    const row = `[aria-labelledby="machine-settings"] .machine-row`
+    const nameOf = (name: string) => `[...document.querySelectorAll('${row}__item')].find(node => node.querySelector('.machine-row__name')?.textContent === ${JSON.stringify(name)})`
     try {
       await page.setViewport(1440, 1366)
       await page.navigate(url)
-      for (let attempt = 0; attempt < 50 && !await page.evaluate<boolean>(`document.querySelector('#device-display-name') !== null`); attempt += 1) await Bun.sleep(50)
-      await page.evaluate(`(() => { const input = document.querySelector('#device-display-name'); input.value = 'Studio Alias'; input.dispatchEvent(new InputEvent('input', { bubbles: true })); input.form.requestSubmit() })()`)
+      await page.evaluate(`localStorage.removeItem('ycoding.remote.device-aliases')`)
+      for (let attempt = 0; attempt < 50 && !await page.evaluate<boolean>(`document.querySelector('${row}__edit') !== null`); attempt += 1) await Bun.sleep(50)
+      await page.evaluate(`document.querySelector('${row}__item .machine-row__edit').click()`)
+      for (let attempt = 0; attempt < 40 && !await page.evaluate<boolean>(`document.querySelector('${row}__input') !== null`); attempt += 1) await Bun.sleep(50)
+      await page.evaluate(`(() => { const input = document.querySelector('${row}__input'); input.value = 'Studio Alias'; input.dispatchEvent(new InputEvent('input', { bubbles: true })); input.form.requestSubmit() })()`)
       for (let attempt = 0; attempt < 40 && !await page.evaluate<boolean>(`document.querySelector('.device__name')?.textContent?.trim() === 'Studio Alias'`); attempt += 1) await Bun.sleep(50)
-      const aliased = await page.evaluate<{ readonly picker: string; readonly name: string; readonly hostname: string; readonly title: string | null }>(`(() => {
-        const picker = document.querySelector('[aria-labelledby="machine-settings"] [aria-label="Machine"]')
+      const aliased = await page.evaluate<{ readonly row: string; readonly rowHostnames: number; readonly name: string; readonly hostnames: number; readonly title: string | null }>(`(() => {
+        const item = ${nameOf("Studio Alias")}
         const name = document.querySelector('.device__name')
-        const hostname = name?.parentElement?.querySelector('.device__hostname')
-        return { picker: picker?.textContent?.trim() ?? '', name: name?.textContent?.trim() ?? '', hostname: hostname?.textContent?.trim() ?? '', title: name?.getAttribute('title') ?? null }
+        return { row: item?.querySelector('.machine-row__name')?.textContent?.trim() ?? '', rowHostnames: document.querySelectorAll('.machine-row__hostname').length, name: name?.textContent?.trim() ?? '', hostnames: document.querySelectorAll('.device__hostname').length, title: name?.getAttribute('title') ?? null }
       })()`)
-      expect(aliased).toEqual({ picker: "Studio Alias", name: "Studio Alias", hostname: "Studio Mac", title: "Studio Mac" })
-      await page.evaluate(`document.querySelector('[aria-labelledby="machine-settings"] [aria-label="Machine"]')?.click()`)
-      for (let attempt = 0; attempt < 40 && !await page.evaluate<boolean>(`document.querySelector('.custom-select__option') !== null`); attempt += 1) await Bun.sleep(50)
-      await page.evaluate(`[...document.querySelectorAll('.custom-select__option')].find(option => option.textContent.includes('Laptop'))?.click()`)
-      for (let attempt = 0; attempt < 40 && !await page.evaluate<boolean>(`document.querySelector('[aria-labelledby="machine-settings"] [aria-label="Machine"]')?.textContent?.includes('Laptop') ?? false`); attempt += 1) await Bun.sleep(50)
+      expect(aliased).toEqual({ row: "Studio Alias", rowHostnames: 0, name: "Studio Alias", hostnames: 0, title: "Studio Mac" })
+      await page.evaluate(`${nameOf("Laptop")}.querySelector('.machine-row__connect').click()`)
+      for (let attempt = 0; attempt < 40 && !await page.evaluate<boolean>(`${nameOf("Laptop")}?.getAttribute('aria-current') === 'true'`); attempt += 1) await Bun.sleep(50)
       await page.evaluate(`document.querySelector('.app-header__palette')?.click()`)
       for (let attempt = 0; attempt < 40 && !await page.evaluate<boolean>(`document.querySelector('dialog.overlay--command-palette[open]') !== null`); attempt += 1) await Bun.sleep(50)
       expect(await page.evaluate<string[]>(`[...document.querySelectorAll('dialog.overlay--command-palette [role=option] .command-palette__title')].map(title => title.textContent.trim())`)).toContain("Switch machine: Studio Alias")
-      await page.navigate(url)
-      for (let attempt = 0; attempt < 50 && !await page.evaluate<boolean>(`document.querySelector('#device-display-name') !== null`); attempt += 1) await Bun.sleep(50)
+      await page.pressEscape()
+      for (let attempt = 0; attempt < 50 && !await page.evaluate<boolean>(`document.querySelector('dialog.overlay--command-palette[open]') === null`); attempt += 1) await Bun.sleep(50)
       expect(await page.evaluate<string>(`document.querySelector('.device__name')?.textContent?.trim() ?? ''`)).toBe("Studio Alias")
-      await page.evaluate(`document.querySelector('#device-display-name').form.querySelector('button[type="button"]').click()`)
+      await page.evaluate(`${nameOf("Studio Alias")}.querySelector('.machine-row__edit').click()`)
+      for (let attempt = 0; attempt < 40 && !await page.evaluate<boolean>(`document.querySelector('${row}__input') !== null`); attempt += 1) await Bun.sleep(50)
+      await page.evaluate(`(() => { const input = document.querySelector('${row}__input'); input.value = ''; input.dispatchEvent(new InputEvent('input', { bubbles: true })); input.form.requestSubmit() })()`)
       for (let attempt = 0; attempt < 40 && !await page.evaluate<boolean>(`document.querySelector('.device__name')?.textContent?.trim() === 'Studio Mac'`); attempt += 1) await Bun.sleep(50)
-      expect(await page.evaluate<{ readonly name: string; readonly hostname: boolean }>(`(() => ({ name: document.querySelector('.device__name')?.textContent?.trim() ?? '', hostname: document.querySelector('.device__hostname') !== null }))()`)).toEqual({ name: "Studio Mac", hostname: false })
+      expect(await page.evaluate<{ readonly name: string; readonly hostname: boolean; readonly rowHostname: boolean }>(`(() => ({ name: document.querySelector('.device__name')?.textContent?.trim() ?? '', hostname: document.querySelector('.device__hostname') !== null, rowHostname: document.querySelector('${row}__hostname') !== null }))()`)).toEqual({ name: "Studio Mac", hostname: false, rowHostname: false })
     } finally { await page.close() }
   }, 30_000)
 
@@ -205,37 +249,56 @@ describe("remote shell layout", () => {
     }
   }, 20_000)
 
-  test("records goal inputs and keeps the selected YOLO setting through goal set and stop", async () => {
+  test("records goal inputs and keeps the selected Autonomous modes through goal set and stop", async () => {
     const page = await fixture("view=chat", 1440, "Stream remote output safely")
     try {
-      await page.evaluate(`document.querySelector('.workspace__main .session-status__yolo-trigger')?.click()`)
-      await page.evaluate(`[...document.querySelectorAll('.session-status__yolo-popover .session-status__auto-answer')].find(row => row.querySelector('strong')?.textContent === 'YOLO')?.querySelector('input[type="checkbox"]')?.click()`)
-      for (let attempt = 0; attempt < 40 && !await page.evaluate<boolean>(`document.querySelector('.session-status__yolo-trigger')?.textContent?.includes('YOLO on') === true`); attempt += 1) await Bun.sleep(50)
+      await page.evaluate(`document.querySelector('.workspace__main .session-status__autonomous-trigger')?.click()`)
+      for (let attempt = 0; attempt < 40 && !await page.evaluate<boolean>(`document.querySelector('dialog.overlay--autonomous[open]') !== null`); attempt += 1) await Bun.sleep(50)
+      await page.evaluate(`document.querySelector('[aria-label="Set all to YOLO"]')?.click()`)
+      for (let attempt = 0; attempt < 40 && !await page.evaluate<boolean>(`document.querySelector('.session-status__autonomous-trigger')?.textContent?.includes('Autonomous YOLO') === true`); attempt += 1) await Bun.sleep(50)
+      await page.pressEscape()
+      for (let attempt = 0; attempt < 40 && !await page.evaluate<boolean>(`document.querySelector('dialog.overlay--autonomous') === null`); attempt += 1) await Bun.sleep(50)
       await page.evaluate(`document.querySelector('.workspace__main .session-status__goal-trigger')?.click()`)
       await page.evaluate(`(() => { const input = document.querySelector('.session-status__goal-popover input[aria-label="Goal"]'); input.value = 'Ship a reliable Session'; input.dispatchEvent(new InputEvent('input', { bubbles: true })); input.closest('form')?.requestSubmit(); })()`)
       for (let attempt = 0; attempt < 40 && !await page.evaluate<boolean>(`window.remoteMutationReport().some(item => item.operation === 'session.goal.set')`); attempt += 1) await Bun.sleep(50)
       expect(await page.evaluate<unknown>(`window.remoteMutationReport().find(item => item.operation === 'session.goal.set')`)).toEqual({ operation: "session.goal.set", input: { goal: "Ship a reliable Session" } })
       for (let attempt = 0; attempt < 40 && !await page.evaluate<boolean>(`document.querySelector('.session-status__goal-count')?.textContent === '0'`); attempt += 1) await Bun.sleep(50)
-      expect(await page.evaluate<{ readonly goal: string; readonly yolo: string }>(`({ goal: document.querySelector('.session-status__goal-count')?.textContent ?? '', yolo: document.querySelector('.session-status__yolo-full')?.textContent ?? '' })`)).toEqual({ goal: "0", yolo: "YOLO on" })
+      expect(await page.evaluate<{ readonly goal: string; readonly yolo: string }>(`({ goal: document.querySelector('.session-status__goal-count')?.textContent ?? '', yolo: document.querySelector('.session-status__autonomous-full')?.textContent ?? '' })`)).toEqual({ goal: "0", yolo: "Autonomous YOLO" })
       await page.evaluate(`document.querySelector('.workspace__main .session-status__goal-trigger')?.click()`)
       expect(await page.evaluate<string>(`document.querySelector('.session-status__goal-popover')?.textContent ?? ''`)).toContain("Ship a reliable Session")
       await page.evaluate(`document.querySelector('.session-status__goal-popover button')?.click()`)
       for (let attempt = 0; attempt < 40 && !await page.evaluate<boolean>(`window.remoteMutationReport().some(item => item.operation === 'session.goal.stop')`); attempt += 1) await Bun.sleep(50)
       expect(await page.evaluate<unknown>(`window.remoteMutationReport().find(item => item.operation === 'session.goal.stop')`)).toEqual({ operation: "session.goal.stop", input: { goal: null } })
       for (let attempt = 0; attempt < 40 && !await page.evaluate<boolean>(`document.querySelector('.session-status__goal-trigger')?.getAttribute('aria-label') === 'Goal off'`); attempt += 1) await Bun.sleep(50)
-      expect(await page.evaluate<{ readonly goal: string | null; readonly count: boolean; readonly yolo: string }>(`({ goal: document.querySelector('.session-status__goal-trigger')?.getAttribute('aria-label') ?? null, count: document.querySelector('.session-status__goal-count') !== null, yolo: document.querySelector('.session-status__yolo-full')?.textContent ?? '' })`)).toEqual({ goal: "Goal off", count: false, yolo: "YOLO on" })
+      expect(await page.evaluate<{ readonly goal: string | null; readonly count: boolean; readonly yolo: string }>(`({ goal: document.querySelector('.session-status__goal-trigger')?.getAttribute('aria-label') ?? null, count: document.querySelector('.session-status__goal-count') !== null, yolo: document.querySelector('.session-status__autonomous-full')?.textContent ?? '' })`)).toEqual({ goal: "Goal off", count: false, yolo: "Autonomous YOLO" })
       expect(await page.evaluate<number>(labelAsymmetry(".workspace__main .session-status__goal-trigger"))).toBeLessThanOrEqual(1)
     } finally { await page.close() }
   }, 15_000)
 
-  test("anchors the autonomy and Goal panels to their pills in the resident composer", async () => {
-    for (const [width, height] of [[1440, 900], [1024, 768], [390, 844]] as const) for (const kind of ["yolo", "goal"] as const) {
+  test("anchors the Goal panel to its pill in the resident composer", async () => {
+    for (const [width, height] of [[1440, 900], [1024, 768], [390, 844]] as const) for (const kind of ["goal"] as const) {
       const page = await fixture("view=chat", width, "Stream remote output safely", undefined, height)
       try {
         const trigger = `.workspace__main .session-status__${kind}-trigger`
         await page.evaluate(`(() => { document.querySelector('.fixture__banner')?.remove(); document.querySelector('.fixture__controls')?.remove(); const fixture = document.querySelector('.fixture'); fixture.style.height = '100dvh'; fixture.style.minHeight = '0'; fixture.style.overflow = 'hidden'; })()`)
         if (kind === "goal") expect(await page.evaluate<number>(labelAsymmetry(trigger))).toBeLessThanOrEqual(1)
-        await page.evaluate(`document.querySelector('${trigger}')?.click()`)
+        await page.evaluate(`(() => { const trigger = document.querySelector('${trigger}'); trigger.focus({ preventScroll: true }); trigger.click() })()`)
+        if (width < 768) {
+          for (let attempt = 0; attempt < 40 && !await page.evaluate<boolean>(`document.querySelector('dialog[aria-label="Goal"]')?.open === true`); attempt += 1) await Bun.sleep(50)
+          await page.evaluate(`Promise.all(document.querySelector('dialog[aria-label="Goal"]').getAnimations({ subtree: true }).filter(animation => animation.effect?.getComputedTiming().iterations !== Infinity).map(animation => animation.finished))`)
+          expect(await page.evaluate<{ readonly modal: boolean; readonly sheet: boolean; readonly popover: boolean; readonly inside: boolean; readonly contentSized: boolean; readonly focused: boolean }>(`(() => {
+            const dialog = document.querySelector('dialog[aria-label="Goal"]'), surface = dialog.querySelector('.overlay__surface').getBoundingClientRect(), viewport = visualViewport;
+            return { modal: dialog.matches(':modal'), sheet: dialog.querySelector('.session-status__goal-sheet') !== null, popover: document.querySelector('.session-status__popover') !== null,
+              inside: surface.left >= viewport.offsetLeft && surface.top >= viewport.offsetTop && surface.right <= viewport.offsetLeft + viewport.width && surface.bottom <= viewport.offsetTop + viewport.height,
+              contentSized: surface.height < viewport.height, focused: dialog.contains(document.activeElement) };
+          })()`)).toEqual({ modal: true, sheet: true, popover: false, inside: true, contentSized: true, focused: true })
+          await page.evaluate(`(() => { const controls = [...document.querySelector('dialog[aria-label="Goal"]').querySelectorAll('button:not([disabled]),input:not([disabled]),textarea:not([disabled]),[tabindex]:not([tabindex="-1"])')].filter(control => control.getClientRects().length > 0); controls.at(-1).focus() })()`)
+          await page.pressKey("Tab", "Tab", 9)
+          expect(await page.evaluate<boolean>(`document.activeElement === document.querySelector('dialog[aria-label="Goal"] .overlay__close')`)).toBe(true)
+          await page.pressKey("Escape", "Escape", 27)
+          expect(await page.evaluate<boolean>(`document.activeElement === document.querySelector('${trigger}') && !document.querySelector('dialog[aria-label="Goal"]')?.open`)).toBe(true)
+          continue
+        }
         for (let attempt = 0; attempt < 40 && !await page.evaluate<boolean>(`document.querySelector('.session-status__popover') !== null`); attempt += 1) await Bun.sleep(50)
         await page.evaluate(`Promise.all([...document.querySelector('.session-status__popover').getAnimations()].map(animation => animation.finished))`)
         const placement = await page.evaluate<{ readonly gap: number; readonly overlap: boolean; readonly inside: boolean }>(`(() => { const pill = document.querySelector('${trigger}').getBoundingClientRect(), panel = document.querySelector('.session-status__popover').getBoundingClientRect(); return { gap: Math.max(pill.top - panel.bottom, panel.top - pill.bottom), overlap: panel.left < pill.right && panel.right > pill.left, inside: panel.left >= 0 && panel.top >= 0 && panel.right <= innerWidth && panel.bottom <= innerHeight, pill: [pill.left, pill.top, pill.right, pill.bottom].map(Math.round), panel: [panel.left, panel.top, panel.right, panel.bottom].map(Math.round), viewport: [innerWidth, innerHeight] } })()`)
@@ -706,6 +769,101 @@ describe("remote shell layout", () => {
     }
   }, 120_000)
 
+  test("short conversation viewports move metadata once into the existing scroller without replacing controls or drafts", async () => {
+    for (const theme of ["dark", "light"] as const) {
+      const page = await fixture("view=chat", 390, "Stream remote output safely", theme, 844)
+      try {
+        await page.setCoarsePointer(true)
+        await page.evaluate(`document.fonts.ready`)
+        await page.evaluate(`(() => {
+          document.querySelector('.fixture__banner')?.remove(); document.querySelector('.fixture__controls')?.remove();
+          Object.assign(document.querySelector('.fixture').style, { height:'100dvh', minHeight:'0', overflow:'hidden' });
+          const input = document.querySelector('.composer__input'); input.value = 'Keep this viewport draft'; input.dispatchEvent(new InputEvent('input', { bubbles:true })); input.focus();
+          window.metadataOriginal = { input, autonomous:document.querySelector('.composer__summary .session-status__autonomous-trigger'), goal:document.querySelector('.composer__summary .session-status__goal-trigger') };
+        })()`)
+        const composerReads = () => page.evaluate<readonly string[]>(`window.requestLog.filter(request => request.operation === 'session.catalog').map(request => request.operation).sort()`)
+        const reads = await composerReads()
+        expect(reads).toEqual(["session.catalog"])
+        const placement = () => page.evaluate<{ readonly detached: boolean; readonly emptyHeight: number; readonly primary: number; readonly slots: number; readonly modes: number; readonly goals: number; readonly same: boolean; readonly focused: boolean; readonly draft: string; readonly visible: boolean; readonly targets: boolean; readonly scrollOwner: boolean }>(`(() => {
+          const mount = document.querySelector('.conversation-metadata'), composer = document.querySelector('.composer'), row = composer.querySelector('.composer__row').getBoundingClientRect(), nav = document.querySelector('.bottom-nav').getBoundingClientRect();
+          return { detached:mount?.querySelector('.session-status--metadata') !== null && mount !== null, emptyHeight:mount?.getBoundingClientRect().height ?? -1,
+            primary:document.querySelectorAll('.session-status__autonomous-trigger,.session-status__goal-trigger').length,
+            slots:document.querySelectorAll('.session-status__slot').length, modes:document.querySelectorAll('.session-status__modes').length, goals:document.querySelectorAll('.session-status__active-goal').length,
+            same:window.metadataOriginal.input === composer.querySelector('.composer__input') && window.metadataOriginal.autonomous === composer.querySelector('.session-status__autonomous-trigger') && window.metadataOriginal.goal === composer.querySelector('.session-status__goal-trigger'),
+            focused:document.activeElement === window.metadataOriginal.input, draft:window.metadataOriginal.input.value,
+            visible:row.top >= -1 && row.bottom <= innerHeight + 1 && row.left >= -1 && row.right <= innerWidth + 1 && (nav.width === 0 || nav.height === 0 || row.right <= nav.left + 1 || row.left >= nav.right - 1 || row.bottom <= nav.top + 1 || row.top >= nav.bottom - 1),
+            targets:[...composer.querySelectorAll('button')].filter(button => button.getBoundingClientRect().width > 0).every(button => button.getBoundingClientRect().height >= 44),
+            scrollOwner:mount?.parentElement.classList.contains('workspace__scroll') === true && !['auto','scroll'].includes(getComputedStyle(mount).overflowY) };
+        })()`)
+        expect(await placement()).toMatchObject({ detached:false, emptyHeight:0, primary:2, slots:1, modes:1, goals:1, same:true, focused:true, draft:"Keep this viewport draft", visible:true, targets:true, scrollOwner:true })
+        const inventoryReads = await page.evaluate<number>(`window.requestLog.filter(request => request.operation === 'workspace.list').length`)
+        await page.evaluate(`window.remoteInvalidateSessions()`)
+        for (let attempt = 0; attempt < 40 && !await page.evaluate<boolean>(`window.requestLog.filter(request => request.operation === 'workspace.list').length > ${inventoryReads}`); attempt += 1) await Bun.sleep(25)
+        expect(await page.evaluate<number>(`window.requestLog.filter(request => request.operation === 'workspace.list').length`)).toBeGreaterThan(inventoryReads)
+        for (const [width, height, detached] of [[320, 380, true], [390, 480, true], [844, 390, true], [390, 481, false], [390, 844, false], [320, 380, true]] as const) {
+          await page.setViewport(width, height)
+          await page.evaluate(`new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))`)
+          expect(await placement(), `${theme} ${width}x${height}`).toMatchObject({ detached, primary:2, slots:1, modes:1, goals:1, same:true, focused:true, draft:"Keep this viewport draft", visible:true, targets:true, scrollOwner:true })
+          if (width === 844) {
+            const scroll = await page.evaluate<{ readonly x: number; readonly y: number }>(`(() => { const rect = document.querySelector('.workspace__scroll').getBoundingClientRect(); return { x:rect.left + rect.width / 2, y:rect.top + rect.height / 2 } })()`)
+            await page.wheel(scroll.x, scroll.y, 0, 1000)
+            await page.evaluate(`new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))`)
+            expect(await page.evaluate<boolean>(`(() => {
+              const node = document.querySelector('.conversation-metadata .session-status__active-goal'); node.scrollIntoView({ block:'center' });
+              const range = document.createRange(); range.selectNodeContents(node); const host = document.querySelector('.workspace__scroll'), frame = host.getBoundingClientRect();
+              return [...range.getClientRects()].every((_, index) => { host.scrollTop += range.getClientRects()[index].top - frame.top; const text = range.getClientRects()[index]; return text.top >= frame.top - 1 && text.bottom <= frame.bottom + 1 });
+            })()`), `${theme} landscape goal words remain reachable`).toBe(true)
+          }
+        }
+        expect(await composerReads()).toEqual(reads)
+        expect(await page.evaluate<string>(`document.querySelector('.conversation-metadata').innerText`)).toContain("Waiting for your decision")
+        expect(await page.evaluate<string>(`document.querySelector('.conversation-metadata').innerText`)).toContain("Permissions Auto")
+        expect(await page.evaluate<string>(`document.querySelector('.conversation-metadata').innerText`)).toContain("Guardrails Auto")
+        expect(await page.evaluate<string>(`document.querySelector('.conversation-metadata').innerText`)).toContain("Goal active")
+        const scroll = await page.evaluate<{ readonly x: number; readonly y: number }>(`(() => { const rect = document.querySelector('.workspace__scroll').getBoundingClientRect(); return { x:rect.left + rect.width / 2, y:rect.top + rect.height / 2 } })()`)
+        await page.wheel(scroll.x, scroll.y, 0, 1000)
+        await page.evaluate(`new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))`)
+        for (const selector of [".session-status__label", ".session-status__mode-full", ".session-status__active-goal"]) {
+          expect(await page.evaluate<boolean>(`(() => {
+            const node = document.querySelector('.conversation-metadata ${selector}'); node.scrollIntoView({ block:'center' });
+            const range = document.createRange(); range.selectNodeContents(node); const host = document.querySelector('.workspace__scroll'), frame = host.getBoundingClientRect();
+            return [...range.getClientRects()].every((_, index) => { host.scrollTop += range.getClientRects()[index].top - frame.top; const text = range.getClientRects()[index]; return text.top >= frame.top - 1 && text.bottom <= frame.bottom + 1 });
+          })()`), `${theme} scroll reaches ${selector}`).toBe(true)
+        }
+        await page.evaluate(`document.querySelector('.session-status__goal-trigger').click(); window.metadataGoalDialog = document.querySelector('dialog[aria-label="Goal"]')`)
+        await page.setViewport(390, 844)
+        await page.evaluate(`new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))`)
+        expect(await page.evaluate<boolean>(`window.metadataGoalDialog === document.querySelector('dialog[aria-label="Goal"]') && window.metadataGoalDialog.open && window.metadataGoalDialog.contains(document.activeElement)`)).toBe(true)
+        await page.pressEscape()
+        for (let attempt = 0; attempt < 40 && !await page.evaluate<boolean>(`!window.metadataGoalDialog.isConnected`); attempt += 1) await Bun.sleep(25)
+        await page.evaluate(`(() => {
+          window.metadataOriginal.input.focus(); window.metadataNativeViewport = window.visualViewport;
+          const stub = Object.assign(new EventTarget(), { height:420, width:390, offsetTop:0, offsetLeft:0, scale:1, pageTop:0, pageLeft:0 });
+          const add = stub.addEventListener.bind(stub), remove = stub.removeEventListener.bind(stub), listeners = new Map();
+          stub.addEventListener = (type, listener, options) => { if (!listeners.has(type)) listeners.set(type, new Set()); listeners.get(type).add(listener); add(type, listener, options) };
+          stub.removeEventListener = (type, listener, options) => { listeners.get(type)?.delete(listener); remove(type, listener, options) };
+          stub.listenerCount = () => [...listeners.values()].reduce((sum, group) => sum + group.size, 0);
+          window.metadataViewportStub = stub; Object.defineProperty(window, 'visualViewport', { configurable:true, value:stub }); window.dispatchEvent(new Event('resize'));
+        })()`)
+        expect(await placement()).toMatchObject({ detached:true, primary:2, slots:1, modes:1, goals:1, same:true, focused:true, draft:"Keep this viewport draft" })
+        await page.evaluate(`window.metadataViewportStub.height = 700; window.metadataViewportStub.dispatchEvent(new Event('resize'))`)
+        expect(await placement()).toMatchObject({ detached:false, emptyHeight:0, same:true, focused:true, draft:"Keep this viewport draft" })
+        await page.evaluate(`Object.defineProperty(window, 'visualViewport', { configurable:true, value:window.metadataNativeViewport }); window.dispatchEvent(new Event('resize'))`)
+        expect(await page.evaluate<number>(`window.metadataViewportStub.listenerCount()`)).toBe(0)
+        expect(await composerReads()).toEqual(reads)
+        await page.setViewport(320, 380)
+        await page.evaluate(`new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))`)
+        await page.evaluate(`document.querySelector('.composer__dock-toggle').click()`)
+        expect(await page.evaluate<boolean>(`document.querySelector('.conversation-metadata').children.length === 0 && document.querySelector('.composer--collapsed .session-status__slot') !== null`)).toBe(true)
+        await page.evaluate(`document.querySelector('.composer__dock-toggle').click()`)
+        expect(await placement()).toMatchObject({ detached:true, primary:2, slots:1, modes:1, goals:1, focused:true, draft:"Keep this viewport draft" })
+        await page.evaluate(`document.querySelector('.bottom-nav a[href="/remote/settings"]').click()`)
+        for (let attempt = 0; attempt < 40 && !await page.evaluate<boolean>(`document.querySelector('.conversation-metadata').children.length === 0`); attempt += 1) await Bun.sleep(25)
+        expect(await page.evaluate<boolean>(`document.querySelector('.conversation-metadata').children.length === 0 && document.querySelector('.conversation-metadata').getBoundingClientRect().height === 0`)).toBe(true)
+      } finally { await page.close() }
+    }
+  }, 45_000)
+
   test("follows a VisualViewport that shrinks and shifts while the layout viewport stays put (stubbed VisualViewport, not a real on-screen keyboard)", async () => {
     const page = await fixture("view=chat", 390, "Stream remote output safely", "dark", 844)
     try {
@@ -1168,7 +1326,13 @@ describe("remote shell layout", () => {
     const page = await fixture("view=chat&largeCatalog=1", width, "Stream remote output safely")
     try {
       for (const creating of [false, true]) {
-        if (creating) await page.evaluate(`document.querySelector('[aria-label="New session"]').click()`)
+        if (creating) {
+          if (width < 768) {
+            await page.evaluate(`document.querySelector('[aria-label="Open sessions"]').click()`)
+            for (let attempt = 0; attempt < 40 && !await page.evaluate<boolean>(`document.querySelector('.overlay--sessions-sheet[open] .new-session__trigger') !== null`); attempt += 1) await Bun.sleep(25)
+          }
+          await page.evaluate(`document.querySelector('${width < 768 ? ".overlay--sessions-sheet[open]" : ".workspace-new-session"} .new-session__trigger').click()`)
+        }
         const root = creating ? ".new-session-composer" : ".mini-composer__mount"
         for (let attempt = 0; attempt < 80 && !await page.evaluate<boolean>(`document.querySelector('${root} .model-control__trigger')?.disabled === false`); attempt++) await Bun.sleep(25)
         expect(await page.evaluate<boolean>(`document.querySelector('${root} .model-control__trigger')?.disabled`)).toBe(false)
@@ -1274,11 +1438,11 @@ describe("remote shell layout", () => {
     } finally { await page.close() }
   }, 60_000)
 
-  test("uses the SVG chevron primitive without polluting the Device control name at compact and desktop widths", async () => {
+  test("uses the SVG chevron primitive without polluting the Color scheme control name at compact and desktop widths", async () => {
     for (const width of [390, 1440] as const) {
       const page = await fixture("scenario=conversation-workspace-768", width, "Studio Mac")
       await page.evaluate(`document.querySelector('a[href="/remote/settings"]')?.click()`)
-      for (let attempt = 0; attempt < 40 && !await page.evaluate<boolean>(`document.querySelector('[aria-labelledby="machine-settings"] [aria-label="Machine"]') !== null`); attempt += 1) await Bun.sleep(50)
+      for (let attempt = 0; attempt < 40 && !await page.evaluate<boolean>(`document.querySelector('[aria-label="Color scheme"]') !== null`); attempt += 1) await Bun.sleep(50)
       const state = await page.evaluate<{
         readonly controlName: string
         readonly glyph: boolean
@@ -1287,7 +1451,7 @@ describe("remote shell layout", () => {
         readonly icon: { readonly top: number; readonly bottom: number; readonly triggerTop: number; readonly triggerBottom: number }
         readonly label: { readonly right: number; readonly iconLeft: number; readonly scrollWidth: number; readonly width: number }
       }>(`(() => {
-        const trigger=document.querySelector('[aria-label="Machine"]');
+        const trigger=document.querySelector('[aria-label="Color scheme"]');
         const icon=trigger?.querySelector('.custom-select__chevron');
         const label=trigger?.querySelector('.custom-select__value');
         const iconBox=icon?.getBoundingClientRect();
@@ -1302,7 +1466,7 @@ describe("remote shell layout", () => {
           label:{right:labelBox?.right ?? 0,iconLeft:iconBox?.left ?? 0,scrollWidth:label?.scrollWidth ?? 0,width:label?.clientWidth ?? 0},
         };
       })()`)
-      expect(state.controlName).toBe("Machine")
+      expect(state.controlName).toBe("Color scheme")
       expect(state.glyph).toBe(false)
       expect(state.path).toBe(true)
       expect(state.hidden).toBe("true")
@@ -1310,11 +1474,11 @@ describe("remote shell layout", () => {
       expect(state.icon.bottom).toBeLessThanOrEqual(state.icon.triggerBottom)
       expect(state.label.right).toBeLessThanOrEqual(state.label.iconLeft)
       expect(state.label.scrollWidth).toBeGreaterThanOrEqual(state.label.width)
-      await page.evaluate(`document.querySelector('[aria-label="Machine"]')?.focus()`)
+      await page.evaluate(`document.querySelector('[aria-label="Color scheme"]')?.focus()`)
       await page.pressKey("Enter", "Enter", 13)
-      expect(await page.evaluate<boolean>(`document.querySelector('[aria-label="Machine"]')?.getAttribute('aria-expanded') === 'true' && document.querySelector('[role="listbox"]') !== null`)).toBe(true)
+      expect(await page.evaluate<boolean>(`document.querySelector('[aria-label="Color scheme"]')?.getAttribute('aria-expanded') === 'true' && document.querySelector('[role="listbox"]') !== null`)).toBe(true)
       await page.pressEscape()
-      expect(await page.evaluate<boolean>(`document.activeElement?.getAttribute('aria-label') === 'Machine'`)).toBe(true)
+      expect(await page.evaluate<boolean>(`document.activeElement?.getAttribute('aria-label') === 'Color scheme'`)).toBe(true)
       await page.close()
     }
   }, 30_000)
@@ -1405,12 +1569,12 @@ describe("remote shell layout", () => {
     }
   }, 30_000)
 
-  test("keeps the mobile Settings machine picker usable with three-destination navigation", async () => {
+  test("keeps the mobile Settings color scheme picker usable with three-destination navigation", async () => {
     for (const theme of ["dark", "light"] as const) {
       const page = await fixture("scenario=conversation-workspace-390", 390, "Token expiry refactor", theme, 620)
       await page.evaluate(`document.querySelector('a[href="/remote/settings"]')?.click()`)
-      for (let attempt = 0; attempt < 40 && !await page.evaluate<boolean>(`document.querySelector('[aria-labelledby="machine-settings"] [aria-label="Machine"]') !== null`); attempt += 1) await Bun.sleep(50)
-      await page.evaluate(`document.querySelector('[aria-labelledby="machine-settings"] [aria-label="Machine"]')?.click()`)
+      for (let attempt = 0; attempt < 40 && !await page.evaluate<boolean>(`document.querySelector('[aria-label="Color scheme"]') !== null`); attempt += 1) await Bun.sleep(50)
+      await page.evaluate(`document.querySelector('[aria-label="Color scheme"]')?.click()`)
       await page.evaluate(`Promise.all([...document.querySelector('.custom-select__dialog .overlay__surface')?.getAnimations() ?? []].map(animation => animation.finished))`)
       const state = await page.evaluate<{
         readonly resumeVisible: boolean
@@ -1432,14 +1596,18 @@ describe("remote shell layout", () => {
       expect(state.tabs).toEqual(["Sessions", "Usage", "Settings"])
       expect(state.sheet.bottom).toBeCloseTo(620, 0)
       expect(state.sheet.top).toBeLessThan(state.sheet.bottom)
-      expect(state.options.map((option) => option.label)).toEqual(["Studio Mac", "Dev Linux"])
+      expect(state.options.map((option) => option.label)).toEqual(["Default", "One Dark", "One Dark Pro", "High contrast"])
       expect(state.options.every((option) => option.height >= 44)).toBe(true)
       expect(state.overflow).toBe(false)
+      const schemeValue = `document.querySelector('[aria-label="Color scheme"] .custom-select__value')?.textContent?.trim() ?? ''`
+      const before = await page.evaluate<string>(schemeValue)
+      const target = await page.evaluate<string>(`document.querySelector('.custom-select__option[aria-selected="false"] .custom-select__option-body')?.textContent.trim() ?? ''`)
       await page.evaluate(`document.querySelector('.custom-select__option[aria-selected="false"]')?.click()`)
-      expect(await page.evaluate<string>(`document.querySelector('[aria-label="Machine"] .custom-select__value')?.textContent?.trim() ?? ''`)).toBe("Studio Mac")
+      expect(await page.evaluate<string>(schemeValue)).toBe(before)
       await page.evaluate(`document.querySelector('.custom-select__confirm')?.click()`)
-      for (let attempt = 0; attempt < 40 && !await page.evaluate<boolean>(`document.querySelector('[aria-label="Machine"] .custom-select__value')?.textContent?.includes('Dev Linux') ?? false`); attempt += 1) await Bun.sleep(50)
-      expect(await page.evaluate<string>(`document.querySelector('[aria-label="Machine"] .custom-select__value')?.textContent?.trim() ?? ''`)).toBe("Dev Linux")
+      for (let attempt = 0; attempt < 40 && await page.evaluate<string>(schemeValue) === before; attempt += 1) await Bun.sleep(50)
+      expect(await page.evaluate<string>(schemeValue)).toBe(target)
+      expect(target).not.toBe(before)
       expect(await page.evaluate<boolean>(`(() => { const dialog = document.querySelector('.custom-select__dialog'); return dialog === null || (!dialog.open && dialog.inert) })()`)).toBe(true)
       for (let attempt = 0; attempt < 20 && await page.evaluate<boolean>(`document.querySelector('.custom-select__dialog') !== null`); attempt += 1) await Bun.sleep(50)
       expect(await page.evaluate<boolean>(`document.querySelector('.custom-select__dialog') === null`)).toBe(true)
@@ -1450,8 +1618,16 @@ describe("remote shell layout", () => {
   test("keeps the mobile composer compact and sizes dense controls for the active pointer", async () => {
     for (const theme of ["dark", "light"] as const) {
       const page = await fixture("scenario=conversation-tool-terminal-output-390", 390, "Run sanity checks on worker threads.", theme, 620)
+      await page.evaluate(`(() => { document.querySelector('.fixture__banner')?.remove(); document.querySelector('.fixture__controls')?.remove(); const fixture = document.querySelector('.fixture'); fixture.style.height = '100dvh'; fixture.style.minHeight = '0'; fixture.style.overflow = 'hidden'; })()`)
       const state = await page.evaluate<{
         readonly height: number
+        readonly budget: number
+        readonly hit: number
+        readonly space: number
+        readonly rows: readonly number[]
+        readonly ordered: boolean
+        readonly summaryNamed: boolean
+        readonly transcriptVisible: boolean
         readonly input: number
         readonly mobileTrigger: number
         readonly actions: readonly { readonly label: string; readonly height: number }[]
@@ -1459,8 +1635,15 @@ describe("remote shell layout", () => {
         readonly overflow: boolean
       }>(`(() => {
         const composer=document.querySelector('.composer');
+        const root=getComputedStyle(document.documentElement), hit=parseFloat(root.getPropertyValue('--yc-hit-min')), space=parseFloat(root.getPropertyValue('--yc-space-1')), border=parseFloat(root.getPropertyValue('--yc-border-width'));
+        const dock=composer.querySelector('.composer__dock').getBoundingClientRect(), summary=composer.querySelector('.composer__summary'), summaryRect=summary.getBoundingClientRect(), input=composer.querySelector('.composer__input').getBoundingClientRect(), actions=composer.querySelector('.composer__actions').getBoundingClientRect(), transcript=document.querySelector('.workspace__scroll').getBoundingClientRect();
         return {
           height:composer?.getBoundingClientRect().height ?? 0,
+          budget:4*hit+4*space+2*border,hit,space,
+          rows:[dock.height,summaryRect.height,input.height,actions.height],
+          ordered:summaryRect.bottom<=input.top && input.bottom<=actions.top && actions.bottom<=dock.top,
+          summaryNamed:['.composer__mobile-trigger','.session-status__autonomous-trigger','.session-status__goal-trigger'].every(selector=>!!summary.querySelector(selector)?.getAttribute('aria-label')),
+          transcriptVisible:transcript.height>=2*hit && transcript.top>=0 && transcript.bottom<=composer.getBoundingClientRect().top+1 && composer.getBoundingClientRect().bottom<=innerHeight,
           input:composer?.querySelector('.composer__input')?.getBoundingClientRect().height ?? 0,
           mobileTrigger:document.querySelector('.composer__mobile-trigger')?.getBoundingClientRect().height ?? 0,
           actions:[...composer?.querySelectorAll('button') ?? []].filter(button=>button.getBoundingClientRect().width>0).map(button=>({label:button.getAttribute('aria-label') ?? button.textContent.trim(),height:button.getBoundingClientRect().height})),
@@ -1468,7 +1651,14 @@ describe("remote shell layout", () => {
           overflow:document.documentElement.scrollWidth > innerWidth,
         };
       })()`)
-      expect(state.height).toBeLessThanOrEqual(160)
+      expect(state.height).toBeLessThanOrEqual(state.budget)
+      expect(state.rows[0]).toBeLessThanOrEqual(state.hit)
+      expect(state.rows[1]).toBeLessThanOrEqual(state.hit + state.space)
+      expect(state.rows[2]).toBeLessThanOrEqual(state.hit)
+      expect(state.rows[3]).toBeLessThanOrEqual(state.hit + state.space)
+      expect(state.ordered).toBe(true)
+      expect(state.summaryNamed).toBe(true)
+      expect(state.transcriptVisible).toBe(true)
       expect(state.input).toBeGreaterThanOrEqual(44)
       expect(state.mobileTrigger).toBeGreaterThanOrEqual(44)
       expect(state.actions.map((action) => action.label)).toContain("Send prompt")
@@ -1477,8 +1667,10 @@ describe("remote shell layout", () => {
       expect(state.overflow).toBe(false)
       await page.setCoarsePointer(true)
       expect(await page.evaluate<boolean>(`[...document.querySelectorAll('.composer button,.composer__mobile-trigger')].filter(button => button.getBoundingClientRect().width > 0).every(button => button.getBoundingClientRect().height >= 44)`)).toBe(true)
+      await page.evaluate(`(() => { const field = document.querySelector('.composer__input'); field.value = 'Keep this phone draft'; field.dispatchEvent(new InputEvent('input', { bubbles: true })) })()`)
       await page.evaluate(`document.querySelector('.composer__delivery-toggle')?.click()`)
       expect(await page.evaluate<string | null>(`document.querySelector('.composer__delivery-toggle')?.getAttribute('aria-pressed') ?? null`)).toBe("true")
+      expect(await page.evaluate<string>(`document.querySelector('.composer__input').value`)).toBe("Keep this phone draft")
       await page.close()
     }
   }, 30_000)

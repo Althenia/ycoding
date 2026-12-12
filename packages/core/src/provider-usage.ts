@@ -9,13 +9,15 @@ import { httpClient } from "./effect/app-node-platform"
 import { Integration } from "./integration"
 import { ProviderUsage } from "@ycoding-ai/schema/provider-usage"
 import { Provider } from "@ycoding-ai/schema/provider"
-import { Context, Effect, Layer, Schema } from "effect"
+import { Effect, Layer, Schema, Semaphore } from "effect"
 import { HttpClient, HttpClientRequest } from "effect/unstable/http"
 import { Global } from "./global"
 import { InstallationVersion } from "./installation/version"
 import { createClaudeCodeCredentialStore } from "./plugin/provider/anthropic-claude-code-account"
 import { createManagedClaudeCodeCredentialSource } from "./plugin/provider/anthropic-claude-code-login"
+import { OpenAICodex } from "./plugin/provider/openai-codex"
 import { join } from "node:path"
+import { AntigravityUsage } from "./provider-usage/antigravity"
 import { CopilotUsage } from "./provider-usage/copilot"
 import { ClaudeUsage } from "./provider-usage/claude"
 import { CodexUsage } from "./provider-usage/codex"
@@ -26,7 +28,8 @@ import { OpenRouterUsage } from "./provider-usage/openrouter"
 import { GrokUsage } from "./provider-usage/grok"
 import { ZAIUsage } from "./provider-usage/zai"
 import { CursorUsage } from "./provider-usage/cursor"
-import { SessionRunnerModel } from "./session/runner/model"
+import { Service, accountIdentityDigest, type GetInput, type Interface } from "./provider-usage/service"
+export { Service, type GetInput, type Interface } from "./provider-usage/service"
 import { GoUsage } from "./provider-usage/go"
 import { ProviderUsageCache } from "./provider-usage/cache"
 import { ProviderUsageObservations } from "./provider-usage/observations"
@@ -42,24 +45,12 @@ const minute = 60_000
 
 const copilotOrgLogins = new Map<string, string>()
 
-export interface GetInput {
-  readonly providerID: Provider.ID
-  readonly credentialID?: Credential.ID
-  readonly refresh?: boolean
-}
-
-export interface Interface {
-  readonly get: (input: GetInput) => Effect.Effect<ProviderUsage.Snapshot>
-  readonly list: (input?: { readonly refresh?: boolean }) => Effect.Effect<ReadonlyArray<ProviderUsage.Snapshot>>
-  readonly observe: (observation: ProviderUsage.Observation, profileSource?: string) => Effect.Effect<void>
-  readonly forecast: (input: UsageForecast.Input) => Effect.Effect<UsageForecast.Info>
-}
-
 export interface AdapterInput {
   readonly providerID: Provider.ID
   readonly label: string
   readonly credential: Credential.Info
   readonly updatedAt: number
+  readonly refresh?: boolean
 }
 
 export type Adapter = (input: AdapterInput) => Effect.Effect<ProviderUsage.Snapshot, Error>
@@ -80,7 +71,10 @@ export interface MakeInput {
     scope: UsageForecast.LocalScope,
     asOf: number,
   ) => Effect.Effect<ReadonlyArray<LocalUsageBin>, unknown>
-  readonly accountUnknown?: (refresh?: boolean, cachedOnly?: boolean) => Effect.Effect<ReadonlyArray<ProviderUsage.Snapshot>>
+  readonly accountUnknown?: (
+    refresh?: boolean,
+    cachedOnly?: boolean,
+  ) => Effect.Effect<ReadonlyArray<ProviderUsage.Snapshot>>
 }
 
 const localSpendProviders = new Set(["anthropic", "openai", "opencode", "opencode-go", "xai"])
@@ -128,8 +122,6 @@ export class RequestError extends Schema.TaggedErrorClass<RequestError>()("Provi
   status: Schema.Number.pipe(Schema.optional),
   retryAfter: Schema.Number.pipe(Schema.optional),
 }) {}
-
-export class Service extends Context.Service<Service, Interface>()("@ycoding/ProviderUsage") {}
 
 export function make(input: MakeInput): Interface {
   const now = input.now ?? Date.now
@@ -190,7 +182,7 @@ export function make(input: MakeInput): Interface {
         (selected.value.type === "oauth" &&
           selected.value.metadata?.managed === true &&
           typeof selected.value.metadata.source === "string"))
-        ? SessionRunnerModel.accountIdentityDigest(selected)
+        ? accountIdentityDigest(selected)
         : undefined
     const observed = () =>
       profileSource !== undefined
@@ -222,11 +214,29 @@ export function make(input: MakeInput): Interface {
               ...(snapshot.message === undefined ? {} : { message: snapshot.message }),
             })
           : snapshot
-      return yield* retain(value, bound ? SessionRunnerModel.accountIdentityDigest(current) : undefined)
+      return yield* retain(value, bound ? accountIdentityDigest(current) : undefined)
     })
 
     const current = observed()
-    if (!refresh && current) return yield* profiled(current, profileSource !== undefined)
+    const cacheKey = selected ? `${providerID}:${selected.id}:${selected.accountGeneration}` : undefined
+    const mergeClaudeObservation = (observation: ProviderUsage.Snapshot, fetched: ProviderUsage.Snapshot) => {
+      const windows = ClaudeUsage.merge(observation, fetched).windows
+      if (windows.length === observation.windows.length && fetched.status === "available" && !fetched.message)
+        return observation
+      return new ProviderUsage.Snapshot({ ...fetched, windows,
+        status: fetched.status === "stale" || now() - fetched.updatedAt >= (input.ttlMs?.[providerID] ?? minute)
+          ? "stale" : fetched.status })
+    }
+    if (!refresh && current) {
+      const claudeHeaders = providerID === "anthropic" && profileSource && selected && cacheKey &&
+        current.source === "response_headers" && input.adapters[providerID]
+      if (claudeHeaders && cachedOnly && cacheKey && selected) {
+        const cached = yield* cache.peek({ key: cacheKey, generation: selected.generation })
+        if (cached && cached.source === "provider_internal_api" && (cached.status === "available" || cached.status === "stale"))
+          return yield* profiled(mergeClaudeObservation(current, cached))
+      }
+      if (!claudeHeaders || cachedOnly) return yield* profiled(current, profileSource !== undefined)
+    }
 
     const adapter = input.adapters[providerID]
     if (!adapter) return unavailable(providerID, "unsupported", "Provider usage is unsupported")
@@ -237,9 +247,9 @@ export function make(input: MakeInput): Interface {
         : unavailable(providerID, "unsupported", "No supported credential is configured")
     }
 
-    const cacheKey = `${providerID}:${selected.id}:${selected.accountGeneration}`
+    const selectedCacheKey = `${providerID}:${selected.id}:${selected.accountGeneration}`
     if (cachedOnly) {
-      const cached = yield* cache.peek({ key: cacheKey, generation: selected.generation })
+      const cached = yield* cache.peek({ key: selectedCacheKey, generation: selected.generation })
       return cached
         ? yield* profiled(cached)
         : unavailable(providerID, "unsupported", "Provider usage has not been loaded", selected.value)
@@ -248,7 +258,7 @@ export function make(input: MakeInput): Interface {
     const updatedAt = Math.max(0, Math.trunc(now()))
     const snapshot = yield* cache
       .get({
-        key: cacheKey,
+        key: selectedCacheKey,
         generation: selected.generation,
         ttlMs: input.ttlMs?.[providerID] ?? minute,
         refresh,
@@ -257,6 +267,7 @@ export function make(input: MakeInput): Interface {
           label: providerLabel(providerID),
           credential: selected,
           updatedAt,
+          refresh,
         }),
       })
       .pipe(
@@ -279,13 +290,27 @@ export function make(input: MakeInput): Interface {
       )
     const fetched = yield* profiled(snapshot)
     const latest = observed()
+    if (latest && providerID === "anthropic" && profileSource && latest.source === "response_headers" &&
+      (snapshot.status === "error" || snapshot.status === "unauthorized" || snapshot.status === "unsupported"))
+      return yield* profiled(new ProviderUsage.Snapshot({ providerID: latest.providerID, label: latest.label,
+        status: latest.status, source: latest.source, stability: latest.stability, updatedAt: latest.updatedAt,
+        windows: latest.windows, ...(latest.profile === undefined ? {} : { profile: latest.profile }),
+        ...(snapshot.message === undefined ? {} : { message: snapshot.message }) }))
     // A no-data unsupported snapshot (for example the Muse placeholder, whose timestamp is
     // only its generation time) carries no quota, so it cannot supersede a stored observation.
     if (
       latest &&
-      (latest.updatedAt >= snapshot.updatedAt || (snapshot.status === "unsupported" && snapshot.windows.length === 0))
+      (latest.updatedAt >= snapshot.updatedAt ||
+        (snapshot.status === "unsupported" &&
+          snapshot.windows.length === 0 &&
+          (providerID !== "muse" || snapshot.message === "Quota is reported after the next Muse response")))
     )
-      return yield* profiled(latest, profileSource !== undefined)
+      return yield* profiled(
+        providerID === "anthropic" && profileSource && latest.source === "response_headers" &&
+          fetched.source === "provider_internal_api" && (fetched.status === "available" || fetched.status === "stale")
+          ? mergeClaudeObservation(latest, fetched) : latest,
+        profileSource !== undefined,
+      )
     return fetched
   })
 
@@ -305,7 +330,8 @@ export function make(input: MakeInput): Interface {
     })
     const snapshots = yield* Effect.forEach(
       targets,
-      (target) => load(target.providerID, target.candidates, target.credentialID, request?.refresh, request?.cachedOnly),
+      (target) =>
+        load(target.providerID, target.candidates, target.credentialID, request?.refresh, request?.cachedOnly),
       { concurrency: 4 },
     )
     const local =
@@ -356,36 +382,38 @@ export function make(input: MakeInput): Interface {
         ],
         { concurrency: 2 },
       )
-      const localRates = yield* Effect.sync(() => bins === undefined ? undefined : localRateForecasts(bins, asOf)).pipe(
-        Effect.catchCause(() => Effect.succeed(undefined)),
-      )
+      const localRates = yield* Effect.sync(() =>
+        bins === undefined ? undefined : localRateForecasts(bins, asOf),
+      ).pipe(Effect.catchCause(() => Effect.succeed(undefined)))
       return yield* Effect.sync(() => ({
         asOf,
         localScope: request.localScope,
         ...(localRates === undefined ? {} : { localRates }),
-        ...(snapshots === undefined ? {} : { quotas: snapshots.flatMap((snapshot) =>
-          snapshot.source === "local_session"
-            ? []
-            : snapshot.windows.map((window) => ({
-                providerID: snapshot.providerID,
-                ...(snapshot.profile === undefined ? {} : { profile: snapshot.profile }),
-                windowID: window.id,
-                unit: window.unit,
-                ...forecast.quota({
-                  account: accounts.get(snapshot),
-                  snapshot,
-                  window,
-                  now: asOf,
-                  semantics: quotaSemantics(snapshot, window),
-                  wholeWindowMean:
-                    (snapshot.providerID === "cursor" && window.id === "included") ||
-                    (snapshot.providerID === "xai" && window.id === "weekly"),
-                }),
-              })),
-        ) }),
-      })).pipe(
-        Effect.catchCause(() => Effect.succeed({ asOf, localScope: request.localScope })),
-      )
+        ...(snapshots === undefined
+          ? {}
+          : {
+              quotas: snapshots.flatMap((snapshot) =>
+                snapshot.source === "local_session"
+                  ? []
+                  : snapshot.windows.map((window) => ({
+                      providerID: snapshot.providerID,
+                      ...(snapshot.profile === undefined ? {} : { profile: snapshot.profile }),
+                      windowID: window.id,
+                      unit: window.unit,
+                      ...forecast.quota({
+                        account: accounts.get(snapshot),
+                        snapshot,
+                        window,
+                        now: asOf,
+                        semantics: quotaSemantics(snapshot, window),
+                        wholeWindowMean:
+                          (snapshot.providerID === "cursor" && window.id === "included") ||
+                          (snapshot.providerID === "xai" && window.id === "weekly"),
+                      }),
+                    })),
+              ),
+            }),
+      })).pipe(Effect.catchCause(() => Effect.succeed({ asOf, localScope: request.localScope })))
     }),
     observe: Effect.fn("ProviderUsage.observe")(function* (observation, profileSource) {
       yield* Effect.gen(function* () {
@@ -440,6 +468,7 @@ function quotaSemantics(
         (snapshot.providerID === "xai" && window.id === "weekly") ||
         (["zai", "zai-coding-plan"].includes(snapshot.providerID) && ["session", "weekly"].includes(window.id)) ||
         (snapshot.providerID === "cursor" && window.id === "included") ||
+        snapshot.providerID === "antigravity" ||
         (snapshot.providerID === "opencode-go" && ["weekly", "monthly"].includes(window.id)))) ||
     (["zai", "zai-coding-plan"].includes(snapshot.providerID) &&
       window.id === "web-searches" &&
@@ -531,12 +560,13 @@ const layer = Layer.effect(
           openrouter: (input) => openRouter(http, input),
           openai: (input) => openAI(http, input, integrations.connection),
           meta: (input) => meta(http, input),
-          muse,
+          muse: createMuseUsageAdapter(http),
           "github-copilot": (input) => githubCopilot(http, input),
           xai: (input) => grok(http, input),
           zai: (input) => zai(http, input),
           "zai-coding-plan": (input) => zai(http, input),
           cursor: (input) => cursor(http, input),
+          antigravity: (input) => antigravity(http, input, integrations.connection),
           "opencode-go": (input) => goUsage(http, input),
         },
         ttlMs: { anthropic: 5 * minute },
@@ -549,27 +579,27 @@ const layer = Layer.effect(
                       .peek({ key: "openai:codex-app-server" })
                       .pipe(Effect.map((snapshot) => (snapshot ? [snapshot] : [])))
                   : cache
-                  .get({
-                    key: "openai:codex-app-server",
-                    ttlMs: minute,
-                    refresh,
-                    load: Effect.tryPromise(() =>
-                      CodexUsage.loadAppServer({
-                        providerID: Provider.ID.make("openai"),
-                        label: "Codex",
-                        updatedAt: Date.now(),
-                        client: CodexUsage.connectAppServer(providerUsage.codex_app_server!),
-                      }),
-                    ).pipe(
-                      Effect.map(
-                        (snapshot) => new ProviderUsage.Snapshot({ ...snapshot, profile: "Codex app-server" }),
+                      .get({
+                        key: "openai:codex-app-server",
+                        ttlMs: minute,
+                        refresh,
+                        load: Effect.tryPromise(() =>
+                          CodexUsage.loadAppServer({
+                            providerID: Provider.ID.make("openai"),
+                            label: "Codex",
+                            updatedAt: Date.now(),
+                            client: CodexUsage.connectAppServer(providerUsage.codex_app_server!),
+                          }),
+                        ).pipe(
+                          Effect.map(
+                            (snapshot) => new ProviderUsage.Snapshot({ ...snapshot, profile: "Codex app-server" }),
+                          ),
+                        ),
+                      })
+                      .pipe(
+                        Effect.map((snapshot) => [snapshot]),
+                        Effect.catch(() => Effect.succeed([])),
                       ),
-                    ),
-                  })
-                  .pipe(
-                    Effect.map((snapshot) => [snapshot]),
-                    Effect.catch(() => Effect.succeed([])),
-                  ),
             }),
         ...localReads(database, location),
       }),
@@ -596,7 +626,58 @@ export const node = makeLocationNode({
 
 export const muse: Adapter = (input) => Effect.succeed(MuseUsage.unreported(input.updatedAt))
 
-const claudeOAuth = (
+const MuseMint = Schema.Struct({
+  require_payment: Schema.optional(Schema.Boolean),
+  is_subs_active: Schema.optional(Schema.Boolean),
+  subs_tier_name: Schema.optional(Schema.NullOr(Schema.String)),
+  subs_usage: Schema.optional(Schema.Unknown),
+})
+const decodeMuseMint = Schema.decodeUnknownOption(MuseMint)
+
+export function createMuseUsageAdapter(http: HttpClient.HttpClient): Adapter {
+  const cache = new Map<string, { readonly at: number; readonly snapshot: ProviderUsage.Snapshot }>()
+  const locks = new Map<string, Semaphore.Semaphore>()
+  return (input) => {
+    const oauth = input.credential.value
+    if (input.refresh !== true || oauth.type !== "oauth") return Effect.succeed(MuseUsage.unreported(input.updatedAt))
+    const id = accountIdentityDigest(input.credential)
+    const lock = locks.get(id) ?? Semaphore.makeUnsafe(1)
+    locks.set(id, lock)
+    return lock.withPermit(
+      Effect.gen(function* () {
+        const existing = cache.get(id)
+        if (existing && input.updatedAt - existing.at < 60_000) return existing.snapshot
+        if (oauth.expires !== 0 && oauth.expires <= input.updatedAt) return yield* new RequestError({ status: 401 })
+        const response = yield* http
+          .execute(
+            HttpClientRequest.post("https://api.meta.ai/muse-code/key").pipe(
+              HttpClientRequest.acceptJson,
+              HttpClientRequest.bearerToken(oauth.access),
+              HttpClientRequest.setHeader("x-api-version", "1.0.0"),
+              HttpClientRequest.bodyText(JSON.stringify({ onboard: false }), "application/json"),
+            ),
+          )
+          .pipe(Effect.mapError(() => new RequestError({})))
+        if (response.status < 200 || response.status >= 300) return yield* new RequestError({ status: response.status })
+        const body = yield* response.json.pipe(Effect.mapError(() => new RequestError({ status: response.status })))
+        const decoded = decodeMuseMint(body)
+        if (decoded._tag === "None") return yield* new RequestError({ status: response.status })
+        const minted = decoded.value
+        const quota = MuseUsage.normalizeSubscription(minted.subs_usage, input.updatedAt, minted.subs_tier_name)
+        const snapshot =
+          minted.require_payment === true || minted.is_subs_active === false
+            ? MuseUsage.inactive(input.updatedAt)
+            : quota && quota.windows.length > 0
+              ? quota
+              : MuseUsage.unreported(input.updatedAt, minted.subs_tier_name)
+        cache.set(id, { at: input.updatedAt, snapshot })
+        return snapshot
+      }),
+    )
+  }
+}
+
+export const claudeOAuth = (
   http: HttpClient.HttpClient,
   store: ReturnType<typeof createClaudeCodeCredentialStore>,
   input: AdapterInput,
@@ -619,7 +700,8 @@ const claudeOAuth = (
         message: "Claude subscription usage requires a Claude Code OAuth account",
       })
     const source = input.credential.value.metadata.source
-    return yield* Effect.tryPromise({
+    let accessToken = ""
+    const snapshot = yield* Effect.tryPromise({
       try: () =>
         ClaudeUsage.loadOAuth({
           providerID: input.providerID,
@@ -627,12 +709,14 @@ const claudeOAuth = (
           updatedAt: input.updatedAt,
           resolve: () => store.resolve(source),
           refresh: () => store.refresh(source),
-          request: (accessToken) =>
-            Effect.runPromise(
-              jsonResponse(http, "https://api.anthropic.com/api/oauth/usage", accessToken, {
+          request: (token) => {
+            accessToken = token
+            return Effect.runPromise(
+              jsonResponse(http, "https://api.anthropic.com/api/oauth/usage", token, {
                 "anthropic-beta": "oauth-2025-04-20",
               }),
-            ),
+            )
+          },
         }),
       catch: (cause) =>
         cause instanceof ClaudeUsage.RequestError
@@ -641,6 +725,28 @@ const claudeOAuth = (
               ...(cause.retryAfter === undefined ? {} : { retryAfter: cause.retryAfter }),
             })
           : new Error("Claude usage refresh failed"),
+    })
+    const balance = yield* Effect.gen(function* () {
+      const profile = yield* json(http, "https://api.anthropic.com/api/oauth/profile", accessToken)
+      const org = record(profile) && record(profile.organization) ? profile.organization.uuid : undefined
+      if (typeof org !== "string" || !/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(org))
+        return yield* Effect.fail(new Error("Invalid Claude organization"))
+      const current = yield* Effect.tryPromise(() => store.reload(source))
+      if (!current || current.accessToken !== accessToken) return yield* Effect.fail(new Error("Claude account changed"))
+      const body = yield* json(http, `https://api.anthropic.com/api/oauth/organizations/${org}/prepaid/credits`, accessToken, {
+        "x-organization-uuid": org,
+        "anthropic-version": "2023-06-01",
+      })
+      if (!record(body) || typeof body.amount !== "number" || !Number.isFinite(body.amount) || body.amount < 0 ||
+        typeof body.currency !== "string" || body.currency.toUpperCase() !== "USD")
+        return yield* Effect.fail(new Error("Invalid Claude prepaid balance"))
+      const latest = yield* Effect.tryPromise(() => store.reload(source))
+      if (!latest || latest.accessToken !== accessToken) return yield* Effect.fail(new Error("Claude account changed"))
+      return new ProviderUsage.Window({ id: "prepaid-balance", label: "Prepaid balance", unit: "usd", remaining: body.amount / 100 })
+    }).pipe(Effect.option)
+    return new ProviderUsage.Snapshot({ ...snapshot,
+      windows: [...snapshot.windows, ...(balance._tag === "Some" ? [balance.value] : [])],
+      ...(balance._tag === "None" ? { message: "Prepaid balance unavailable" } : {}),
     })
   })
 
@@ -754,6 +860,54 @@ export const cursor = (http: HttpClient.HttpClient, input: AdapterInput) =>
       usage,
       ...(plan._tag === "Some" ? { plan: plan.value } : {}),
     })
+  })
+
+export const antigravity = (
+  http: HttpClient.HttpClient,
+  input: AdapterInput,
+  connection: Pick<Integration.Interface["connection"], "snapshot">,
+) =>
+  Effect.gen(function* () {
+    if (input.credential.value.type !== "oauth")
+      return yield* Effect.fail(new Error("Antigravity usage requires an OAuth credential"))
+    const current = yield* connection
+      .snapshot({
+        type: "credential",
+        id: input.credential.id,
+        label: input.credential.label,
+        active: input.credential.active,
+      })
+      .pipe(Effect.catch(() => Effect.succeed(undefined)))
+    const credential =
+      current?.credential?.accountGeneration === input.credential.accountGeneration && current.value?.type === "oauth"
+        ? current.value
+        : input.credential.value
+    const { antigravityBaseURL, antigravityUserAgent } = yield* Effect.promise(
+      () => import("./plugin/provider/antigravity"),
+    )
+    const project = credential.metadata?.projectID
+    const response = yield* http
+      .execute(
+        HttpClientRequest.post(`${antigravityBaseURL}/v1internal:retrieveUserQuotaSummary`).pipe(
+          HttpClientRequest.acceptJson,
+          HttpClientRequest.bearerToken(credential.access),
+          HttpClientRequest.setHeader("User-Agent", antigravityUserAgent()),
+          HttpClientRequest.bodyText(
+            JSON.stringify(typeof project === "string" && project ? { project } : {}),
+            "application/json",
+          ),
+        ),
+      )
+      .pipe(Effect.mapError(() => new RequestError({})))
+    if (response.status < 200 || response.status >= 300)
+      return yield* new RequestError({
+        status: response.status,
+        retryAfter: retryAfter(response.headers["retry-after"]),
+      })
+    const payload = yield* response.json.pipe(Effect.mapError(() => new RequestError({ status: response.status })))
+    const snapshot = AntigravityUsage.normalize(payload, input.updatedAt)
+    if (!snapshot) return yield* new RequestError({ status: response.status })
+    return snapshot
   })
 
 const cursorRpc = Effect.fnUntraced(function* (http: HttpClient.HttpClient, method: string, token: string) {
@@ -887,12 +1041,10 @@ export const openAI = (
         !CodexUsage.isChatGPTCredential(snapshot.value)
       )
         return yield* Effect.fail(new Error("OpenAI usage account changed during refresh"))
-      const response = yield* json(
-        http,
-        "https://chatgpt.com/backend-api/wham/usage",
-        snapshot.value.access,
-        CodexUsage.accountHeaders(snapshot.value),
-      )
+      const response = yield* json(http, "https://chatgpt.com/backend-api/wham/usage", snapshot.value.access, {
+        ...OpenAICodex.headers(),
+        ...CodexUsage.accountHeaders(snapshot.value),
+      })
       return CodexUsage.normalize({
         providerID: input.providerID,
         label: "Codex",
@@ -904,41 +1056,43 @@ export const openAI = (
     }
     if (input.credential.value.type !== "key")
       return yield* Effect.fail(new Error("OpenAI usage requires an API key or ChatGPT OAuth credential"))
-    if (!OpenAIUsage.isAdminCredential(input.credential.value.metadata))
-      return new ProviderUsage.Snapshot({
-        providerID: input.providerID,
-        label: input.label,
-        status: "unauthorized",
-        source: "provider_api",
-        stability: "stable",
-        updatedAt: input.updatedAt,
-        windows: [],
-        message: "Organization usage requires an explicitly configured admin credential",
-      })
+    const key = input.credential.value.key
+    const balance = Effect.gen(function* () {
+      const body = yield* json(http, "https://api.openai.com/v1/dashboard/billing/credit_grants", key)
+      if (!record(body) || typeof body.total_available !== "number" || !Number.isFinite(body.total_available) || body.total_available < 0)
+        return yield* Effect.fail(new Error("Invalid OpenAI API credit balance"))
+      return new ProviderUsage.Window({ id: "api-credit-balance", label: "API credit balance", unit: "usd", remaining: body.total_available })
+    })
+    if (!OpenAIUsage.isAdminCredential(input.credential.value.metadata)) {
+      const window = yield* balance
+      return new ProviderUsage.Snapshot({ providerID: input.providerID, label: input.label, status: "available",
+        source: "provider_internal_api", stability: "best_effort", updatedAt: input.updatedAt, windows: [window] })
+    }
     const now = new Date(input.updatedAt)
     const weekStart = utcWeekStart(now)
     const monthStart = Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1) / 1000
     const end = Math.floor(now.getTime() / 1000)
     const query = `start_time=${Math.min(weekStart, monthStart)}&end_time=${end}&bucket_width=1d&limit=31`
-    const usage = yield* pages(
-      http,
-      `https://api.openai.com/v1/organization/usage/completions?${query}`,
-      input.credential.value.key,
-    )
-    const costs = yield* pages(
-      http,
-      `https://api.openai.com/v1/organization/costs?${query}`,
-      input.credential.value.key,
-    )
-    return OpenAIUsage.normalize({
-      providerID: input.providerID,
-      label: input.label,
-      updatedAt: input.updatedAt,
-      weekStart,
-      monthStart,
-      usage,
-      costs,
-    })
+    let usageFailure: Error | undefined
+    const snapshot = yield* Effect.gen(function* () {
+      const usage = yield* pages(http, `https://api.openai.com/v1/organization/usage/completions?${query}`, key)
+      const costs = yield* pages(http, `https://api.openai.com/v1/organization/costs?${query}`, key)
+      return OpenAIUsage.normalize({ providerID: input.providerID, label: input.label, updatedAt: input.updatedAt,
+        weekStart, monthStart, usage, costs })
+    }).pipe(Effect.catch((error) => {
+      usageFailure = error
+      return Effect.succeed(undefined)
+    }))
+    if (!snapshot) {
+      const window = yield* balance.pipe(Effect.catch((error) => Effect.fail(usageFailure ?? error)))
+      return new ProviderUsage.Snapshot({ providerID: input.providerID, label: input.label, status: "available",
+        source: "provider_internal_api", stability: "best_effort", updatedAt: input.updatedAt, windows: [window],
+        message: "Organization usage unavailable" })
+    }
+    const credit = yield* balance.pipe(Effect.option)
+    return credit._tag === "Some"
+      ? new ProviderUsage.Snapshot({ ...snapshot, source: "provider_internal_api", stability: "best_effort", windows: [...snapshot.windows, credit.value] })
+      : new ProviderUsage.Snapshot({ ...snapshot, message: "API credit balance unavailable" })
   })
 
 const meta = (http: HttpClient.HttpClient, input: AdapterInput) =>

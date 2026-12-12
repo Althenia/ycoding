@@ -1,6 +1,6 @@
 export * as ToolRegistry from "./registry"
 
-import { ToolOutput, type ToolCall, type ToolDefinition, type ToolResultValue } from "@ycoding-ai/ai"
+import { ToolFailure, ToolOutput, type ToolCall, type ToolDefinition, type ToolResultValue } from "@ycoding-ai/ai"
 import { Context, Effect, Layer, Scope, Semaphore } from "effect"
 import type { Agent } from "../agent"
 import { ConfigCapabilities } from "../config/capabilities"
@@ -18,7 +18,9 @@ import {
   RegistrationError,
   settle,
   validateNamespace,
+  validPath,
   type AnyTool,
+  type Tool,
 } from "./tool"
 import { Tools } from "./tools"
 import { ToolHooks } from "./hooks"
@@ -43,11 +45,13 @@ export interface Interface {
   readonly materialize: (
     permissions?: Permission.Ruleset,
     capabilities?: ConfigCapabilities.Resolved,
+    registrations?: Parameters<Tools.Interface["registerBatch"]>[0],
   ) => Effect.Effect<Materialization>
   /** Names of every tool a request with these rules would expose, including CodeMode tools behind `execute`. */
   readonly available: (
     permissions?: Permission.Ruleset,
     capabilities?: ConfigCapabilities.Resolved,
+    registrations?: Parameters<Tools.Interface["registerBatch"]>[0],
   ) => Effect.Effect<ReadonlySet<string>>
   /** Internal registration capability exposed publicly only through Tools.Service. */
   readonly register: (
@@ -120,10 +124,34 @@ const registryLayer = Layer.effect(
       readonly tool: AnyTool
       readonly name: string
       readonly namespace?: string
+      readonly path: string
       readonly codemode: boolean
     }
     const local = new Map<string, Array<{ readonly token: object; readonly registration: Registration }>>()
     const registrationLock = Semaphore.makeUnsafe(1)
+
+    const invokeNested = (name: string, tool: AnyTool, value: unknown, context: Tool.Context) =>
+      Effect.gen(function* () {
+        const before: ToolHooks.BeforeEvent = { tool: name, ...context, input: value }
+        yield* toolHooks.runBefore(before)
+        const pending = yield* settle(tool, { input: before.input }, context).pipe(
+          Effect.map((output) => ({ output })),
+          Effect.catchTag("LLM.ToolFailure", (failure) => Effect.succeed({ failure })),
+        )
+        const output = "output" in pending ? pending.output : undefined
+        const after: ToolHooks.AfterEvent = {
+          tool: name,
+          ...context,
+          input: before.input,
+          result: "failure" in pending ? { type: "error", value: pending.failure.message } : ToolOutput.toResultValue(pending.output),
+          ...(output ? { output } : {}),
+        }
+        yield* toolHooks.runAfter(after)
+        if (after.result.type === "error")
+          return yield* new ToolFailure({ message: String(after.result.value) })
+        if (after.output) return after.output
+        return yield* new ToolFailure({ message: `Tool ${name} returned no output` })
+      })
 
     const settleTool = Effect.fn("ToolRegistry.settleTool")(function* (input: ExecuteInput, tool: AnyTool) {
       // Hooks fire only for hosted/local tools; provider-executed calls never reach settleTool.
@@ -214,9 +242,17 @@ const registryLayer = Layer.effect(
         const planned = yield* Effect.forEach(registrations, ({ tools, options }) =>
           Effect.gen(function* () {
             if (options?.namespace !== undefined) yield* validateNamespace(options.namespace)
-            const entries = registrationEntries(tools, options?.namespace)
+            const entries = registrationEntries(tools, options?.namespace, options?.paths)
+            const invalid = entries.find((entry) => !validPath(entry.path))
+            if (invalid)
+              return yield* Effect.fail(
+                new RegistrationError({
+                  name: invalid.key,
+                  message: `Invalid Code Mode path: ${JSON.stringify(invalid.path)}`,
+                }),
+              )
             const codemode = options?.codemode ?? true
-            const reserved = codemode ? undefined : entries.find((entry) => entry.key === "execute")
+            const reserved = entries.find((entry) => entry.key === "execute")
             if (reserved)
               return yield* Effect.fail(
                 new RegistrationError({ name: reserved.key, message: 'Tool name "execute" is reserved for CodeMode' }),
@@ -239,6 +275,7 @@ const registryLayer = Layer.effect(
                         tool: entry.tool,
                         name: entry.name,
                         namespace: entry.namespace,
+                        path: entry.path,
                         codemode,
                       },
                     },
@@ -264,16 +301,50 @@ const registryLayer = Layer.effect(
 
     // Catalog visibility: permission rules that wholly deny a tool's action and capability
     // toggles that exclude its name both remove it from every request and from CodeMode.
-    const select = (rules: Permission.Ruleset, capabilities: ConfigCapabilities.Resolved) => {
+    const select = (
+      rules: Permission.Ruleset,
+      capabilities: ConfigCapabilities.Resolved,
+      registrations: Parameters<Tools.Interface["registerBatch"]>[0] = [],
+    ) => {
       const direct = new Map<string, Registration>()
       const codemode = new Map<string, Registration>()
-      for (const [name, entries] of local) {
-        const registration = entries.at(-1)?.registration
-        if (!registration) continue
+      const selected = new Map(
+        Array.from(local).flatMap(([name, entries]) => {
+          const registration = entries.at(-1)?.registration
+          return registration ? [[name, registration] as const] : []
+        }),
+      )
+      for (const registration of registrations)
+        for (const entry of registrationEntries(
+          registration.tools,
+          registration.options?.namespace,
+          registration.options?.paths,
+        )) {
+          if (entry.key === "execute") throw new Error('Tool name "execute" is reserved for CodeMode')
+          if (selected.has(entry.key)) throw new Error(`Request tool collides with a registered tool: ${entry.key}`)
+          if (!validPath(entry.path)) throw new Error(`Invalid Code Mode path: ${JSON.stringify(entry.path)}`)
+          selected.set(entry.key, {
+            tool: entry.tool,
+            name: entry.name,
+            namespace: entry.namespace,
+            path: entry.path,
+            codemode: registration.options?.codemode ?? true,
+          })
+        }
+      for (const [name, registration] of selected) {
         if (whollyDisabled(permission(registration.tool, name), rules)) continue
         if (!ConfigCapabilities.allowsTool(capabilities, name)) continue
-        if (registration.codemode) codemode.set(name, registration)
-        else direct.set(name, registration)
+        codemode.set(name, registration)
+        if (!registration.codemode) direct.set(name, registration)
+      }
+      const callable = new Map<string, string>()
+      for (const [name, registration] of codemode) {
+        const existing = callable.get(registration.path)
+        if (existing !== undefined)
+          throw new Error(
+            `Code Mode path ${registration.path} is claimed by both ${[existing, name].toSorted().join(" and ")}`,
+          )
+        callable.set(registration.path, name)
       }
       const execute =
         codemode.size > 0 && !whollyDisabled("execute", rules) && ConfigCapabilities.allowsTool(capabilities, "execute")
@@ -290,23 +361,23 @@ const registryLayer = Layer.effect(
         ]),
       ),
       registerBatch,
-      available: Effect.fn("ToolRegistry.available")((permissions, capabilities) =>
+      available: Effect.fn("ToolRegistry.available")((permissions, capabilities, registrations) =>
         registrationLock.withPermit(
           Effect.sync(() => {
-            const visible = select(permissions ?? [], capabilities ?? {})
+            const visible = select(permissions ?? [], capabilities ?? {}, registrations)
             return new Set([...visible.direct.keys(), ...(visible.execute ? visible.codemode.keys() : [])])
           }),
         ),
       ),
-      materialize: Effect.fn("ToolRegistry.materialize")((permissions, capabilities) =>
+      materialize: Effect.fn("ToolRegistry.materialize")((permissions, capabilities, registrations) =>
         registrationLock.withPermit(
           Effect.sync(() => {
-            const visible = select(permissions ?? [], capabilities ?? {})
+            const visible = select(permissions ?? [], capabilities ?? {}, registrations)
             const ordered = (registrations: Map<string, Registration>) =>
               new Map([...registrations].toSorted(([left], [right]) => (left < right ? -1 : left > right ? 1 : 0)))
             const orderedDirect = ordered(visible.direct)
             const orderedCodemode = ordered(visible.codemode)
-            const execute = visible.execute ? ExecuteTool.create(orderedCodemode) : undefined
+            const execute = visible.execute ? ExecuteTool.create(orderedCodemode, invokeNested) : undefined
             return {
               definitions: [
                 ...Array.from(orderedDirect, ([name, registration]) => definition(name, registration.tool)),

@@ -16,6 +16,7 @@ export function createFakePage() {
     fontLoadFails: false,
     fontFaceMissing: false,
     fontLoadDeferred: false,
+    faviconBlocked: false,
   }
   const faces = new Set()
   const fontLoads = []
@@ -68,6 +69,12 @@ export function createFakePage() {
     }
     setAttribute(name, value) {
       this.attributes.set(name, String(value))
+    }
+    getAttribute(name) {
+      return this.attributes.get(name) ?? null
+    }
+    removeAttribute(name) {
+      this.attributes.delete(name)
     }
     append(...nodes) {
       for (const node of nodes) {
@@ -152,6 +159,21 @@ export function createFakePage() {
       listeners.set(name, (listeners.get(name) ?? []).filter((item) => item !== listener)),
   }
 
+  class FakeImage {
+    naturalWidth = 0
+    onload
+    onerror
+    set src(_value) {
+      queueMicrotask(() => {
+        if (state.faviconBlocked) this.onerror?.()
+        else {
+          this.naturalWidth = 256
+          this.onload?.()
+        }
+      })
+    }
+  }
+
   class MutationObserver {
     constructor(callback) {
       this.callback = callback
@@ -174,6 +196,7 @@ export function createFakePage() {
       return state.fontFaceMissing ? undefined : FontFace
     },
     MutationObserver,
+    Image: FakeImage,
     Date: { now: () => clock.now },
     setTimeout: clock.setTimeout,
     clearTimeout: clock.clearTimeout,
@@ -221,6 +244,9 @@ export function createFakePage() {
     set fontFaceMissing(value) {
       state.fontFaceMissing = value
     },
+    set faviconBlocked(value) {
+      state.faviconBlocked = value
+    },
     fontFaces: () => Array.from(faces),
     fontLoads,
     setVisibility: (value) => (state.visibility = value),
@@ -232,6 +258,16 @@ export function createFakePage() {
     },
     dispatch: (name) => Promise.all((listeners.get(name) ?? []).map((listener) => listener())),
     markers: () => documentElement.querySelectorAll("[data-ycoding-agent-marker]"),
+    iconLinks: () =>
+      head.querySelectorAll("link").filter((node) => (node.getAttribute("rel") ?? "").split(/\s+/).includes("icon")),
+    setPageIcon(href) {
+      for (const node of this.iconLinks()) node.remove()
+      const link = new Node("link")
+      link.setAttribute("rel", "icon")
+      link.setAttribute("href", href)
+      head.append(link)
+      return link
+    },
     hosts: () => documentElement.querySelectorAll("[data-ycoding-agent-cursor]"),
     chipText: () => {
       const walk = (node) => [node, ...node.children.flatMap(walk), ...(node.shadow ? walk(node.shadow) : [])]
@@ -279,9 +315,105 @@ export function createFakePage() {
       state.fontLoadFails = false
       state.fontFaceMissing = false
       state.fontLoadDeferred = false
+      state.faviconBlocked = false
       faces.clear()
       fontLoads.length = 0
       pendingLoads.length = 0
+    },
+  }
+}
+
+export function createFakeControls() {
+  const byId = new Map()
+  let active
+  const ownerDocument = {
+    getElementById: (id) => byId.get(id) ?? null,
+    createRange: () => ({
+      node: undefined,
+      selectNodeContents(node) {
+        this.node = node
+      },
+    }),
+    getSelection: () => ({
+      removeAllRanges() {},
+      addRange(range) {
+        if (range.node) range.node.selectedAll = true
+      },
+    }),
+  }
+  return {
+    label(id, textContent) {
+      const node = { id, textContent }
+      byId.set(id, node)
+      return node
+    },
+    control({
+      tag,
+      attributes = {},
+      value = "",
+      labels = [],
+      options = [],
+      multiple = false,
+      checked = false,
+      indeterminate = false,
+      disabled = false,
+      readOnly = false,
+      contentEditable = false,
+      maxLength,
+    }) {
+      const attributeMap = new Map(Object.entries(attributes))
+      let current = value
+      return {
+        localName: tag,
+        nodeName: tag.toUpperCase(),
+        type: tag === "input" ? (attributeMap.get("type") ?? "text").toLowerCase() : undefined,
+        ownerDocument,
+        labels: ["input", "textarea", "select"].includes(tag) ? labels : undefined,
+        isContentEditable: contentEditable,
+        disabled,
+        readOnly,
+        multiple,
+        checked,
+        indeterminate,
+        options: options.map((option, index) => ({
+          value: option.value ?? option.label,
+          label: option.label,
+          text: option.label,
+          index,
+          disabled: !!option.disabled,
+          selected: !!option.selected,
+        })),
+        get selectedOptions() {
+          return this.options.filter((option) => option.selected)
+        },
+        get value() {
+          return current
+        },
+        set value(next) {
+          current = next.slice(0, maxLength ?? Infinity)
+        },
+        get innerText() {
+          return current
+        },
+        get focused() {
+          return active === this
+        },
+        events: [],
+        selectedAll: false,
+        isConnected: true,
+        attributeList: () => [...attributeMap].flat(),
+        getAttribute: (name) => attributeMap.get(name) ?? null,
+        focus() {
+          active = this
+        },
+        select() {
+          this.selectedAll = true
+        },
+        dispatchEvent(event) {
+          this.events.push({ type: event.type, bubbles: event.bubbles, composed: event.composed })
+          return true
+        },
+      }
     },
   }
 }

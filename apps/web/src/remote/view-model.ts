@@ -7,14 +7,96 @@
  * or absent.
  */
 
-import type { CreateEnrollmentResponse } from "@ycoding-ai/remote"
+import type { CreateEnrollmentResponse, ProviderAuthInfo, RemoteDotsComputerTarget, RemoteDotsStatus } from "@ycoding-ai/remote"
+import { autonomySummary, autonomyTone, type AutonomyMode } from "./autonomy"
 import type { KeepAwakeState } from "./keep-awake"
+import type { ProviderAuthState } from "./provider-auth"
 import type { RemoteRequestOutcome, RemoteTransportStatus } from "./transport"
 import { describeOutcome } from "./outcome"
 import type { PendingMutation } from "./store"
 import type { FormAnswerView, FormFieldView, FormView, SessionView, ShellOutputFetch, ShellOutputView } from "./projection"
 
 export type FormDraft = Readonly<Record<string, FormAnswerView[string] | undefined>>
+
+export function familyTaskActivity(tasks: readonly { readonly state: string }[]) {
+  const waiting = tasks.filter((task) => task.state === "waiting").length
+  const running = tasks.some((task) => ["starting", "running", "cancelling"].includes(task.state))
+  return { running, waiting, supervising: !running && waiting === 0 && tasks.some((task) => task.state === "supervising") }
+}
+
+export function modelEffortNotice(input: { readonly known: boolean; readonly blocked: boolean; readonly variants: number }) {
+  return input.known && !input.blocked && input.variants === 0
+    ? "This model has no adjustable effort; it uses its own settings."
+    : undefined
+}
+
+export function providerProfileRefreshVisible(input: { readonly phase: ProviderAuthState["phase"]; readonly hasAttempt: boolean }) {
+  return !input.hasAttempt && (input.phase === "failed" || input.phase === "unknown" || input.phase === "unsupported")
+}
+
+export function providerProfileView(profile: ProviderAuthInfo["profiles"][number]) {
+  return {
+    kind: profile.kind === "oauth" ? "OAuth" : "API key",
+    state: profile.status === "connected" ? "Connected" : profile.status === "expired" ? "Expired" : profile.message ? `Refresh failed: ${profile.message}` : "Refresh failed",
+    tone: profile.status === "connected" ? "ok" : profile.status === "expired" ? "warning" : "danger",
+    canRefresh: profile.kind === "oauth",
+  } as const
+}
+
+export function providerProfileMethod(profile: Pick<ProviderAuthInfo["profiles"][number], "kind">, methods: ProviderAuthInfo["methods"]) {
+  return methods.find((method) => method.available && method.type === profile.kind)
+}
+
+export function dotsConnectionView(input: { readonly status?: RemoteDotsStatus; readonly computer?: string; readonly online: boolean; readonly loading: boolean; readonly refreshing: boolean; readonly pending: boolean; readonly error?: string }) {
+  const status = input.status
+  return {
+    computer: status?.connection.hostname ?? input.computer ?? "Unreported",
+    name: status?.connection.name,
+    profile: status?.configuration.profile ?? "Unreported",
+    configuration: status ? status.configuration.ready ? "Ready" : "Not ready" : "Unreported",
+    configurationMessage: status && !status.configuration.ready ? status.configuration.message ?? "Configure dots.enabled and dots.profile on this machine, then Refresh." : status?.configuration.message,
+    access: status ? status.access.enabled ? "On" : "Off" : "Unreported",
+    transport: status ? { unavailable: "Unavailable", off: "Off", connecting: "Connecting", connected: "Connected", error: "Error" }[status.connection.state] : "Unreported",
+    connectionMessage: status?.connection.message,
+    action: status?.access.enabled ? "Disconnect" : "Connect",
+    canChange: input.online && !!status && !input.loading && !input.pending && !input.error && (status.access.enabled || status.configuration.ready),
+    executor: status?.access.enabled && status.computer ? {
+      label: { attached: "Attached", detached: "Not attached", unavailable: "Unavailable", removed: "Removed" }[status.computer.state],
+      ...(status.computer.message === undefined ? {} : { message: status.computer.message }),
+      ...(status.computer.name === undefined ? {} : { name: status.computer.name }),
+      ...(status.computer.readiness === undefined ? {} : { readiness: { connected: "Connected", offline: "Offline", unknown: "Unknown" }[status.computer.readiness] }),
+      ...(status.computer.usableForTasks === undefined ? {} : { usableForTasks: status.computer.usableForTasks ? "Usable" : "Not usable" }),
+      ...(status.computer.dotEnvironment === undefined ? {} : { dotEnvironment: [status.computer.dotEnvironment.status, ...status.computer.dotEnvironment.capabilities.map((item) => `${item.type} ${item.status}`)].join(" · ") }),
+    } : undefined,
+    canAttach: input.online && !input.loading && !input.pending && !input.error && status?.access.enabled === true && status.computer?.state === "detached",
+    canDetach: input.online && !input.loading && !input.pending && !input.error && status?.access.enabled === true && status.computer?.state === "attached",
+    refreshing: input.refreshing,
+    detachAction: "Detach this computer from Dots tasks",
+    detachConfirmation: "This computer will stop running Dots tasks. Other computers stay connected. Continue?",
+    attachAction: "Use this computer for Dots tasks",
+    attachConfirmation: "Other computers stay connected. Choose which computer runs a Dots task in ChatGPT. Continue?",
+    notice: !input.online ? "Reconnect to this machine to read or change Dots."
+      : input.pending ? "Changing Dots access…"
+      : input.loading ? "Loading Dots connection…"
+      : input.error ? `${input.error} Refresh to check the current state.` : undefined,
+  }
+}
+
+function confirmationValid(state: "attached" | "detached", input: { readonly status?: RemoteDotsStatus; readonly online: boolean; readonly error?: string; readonly target?: RemoteDotsComputerTarget }) {
+  const computer = input.status?.computer
+  const current = computer?.target
+  const same = current === input.target
+    || (current !== undefined && input.target !== undefined && current.dotID === input.target.dotID && current.threadID === input.target.threadID && current.environmentID === input.target.environmentID && current.revision === input.target.revision)
+  return input.online && !input.error && input.status?.access.enabled === true && computer?.state === state && same
+}
+
+export function attachConfirmationValid(input: { readonly status?: RemoteDotsStatus; readonly online: boolean; readonly error?: string; readonly target?: RemoteDotsComputerTarget }) {
+  return confirmationValid("detached", input)
+}
+
+export function detachConfirmationValid(input: { readonly status?: RemoteDotsStatus; readonly online: boolean; readonly error?: string; readonly target?: RemoteDotsComputerTarget }) {
+  return confirmationValid("attached", input)
+}
 
 export function keepAwakeIndicator(awake: KeepAwakeState): { readonly label: string; readonly tone: "success" | "danger" | "attention"; readonly detail?: string } | undefined {
   if (awake.read === "idle" || awake.read === "loading") return
@@ -25,8 +107,8 @@ export function keepAwakeIndicator(awake: KeepAwakeState): { readonly label: str
   if (status.state === "error") return { label: "keep-awake error", tone: "danger", detail: status.message }
   if (status.state === "unsupported") return { label: "keep-awake unsupported", tone: "attention", detail: status.message }
   return {
-    label: `keep-awake on · lid ${status.lid === "on" || status.lid === "held" ? "held" : status.lid ?? "unreported"}${status.sleepHold ? " · sleep held" : ""}`,
-    tone: status.lid === "error" ? "danger" : status.lid === "unsupported" ? "attention" : "success",
+    label: `keep-awake on · lid ${status.lid === "on" || status.lid === "held" ? "held" : status.lid ?? "unreported"}${status.display === undefined ? "" : ` · display ${status.display}`}${status.activity === undefined ? "" : ` · activity ${status.activity}`}${status.sleepHold ? " · sleep held" : ""}`,
+    tone: [status.lid, status.display, status.activity].includes("error") ? "danger" : [status.lid, status.display, status.activity].includes("unsupported") ? "attention" : "success",
     detail: status.message,
   }
 }
@@ -167,12 +249,11 @@ export type RemoteSessionSummary = {
   readonly agent?: string
   readonly model?: string
   readonly autonomy?: "normal"
-  readonly yolo?: boolean
+  readonly permissions?: AutonomyMode
+  readonly guardrails?: AutonomyMode
+  readonly answers?: AutonomyMode
   readonly goalActive?: boolean
   readonly asleep?: boolean
-  readonly autoPermission?: boolean
-  readonly autoGuardrail?: boolean
-  readonly autoAnswer?: boolean
   readonly updatedAt?: string
 }
 
@@ -383,12 +464,13 @@ export function sessionStateChips(session: RemoteSessionSummary): readonly Sessi
   if (session.pinned) chips.push({ label: "Pinned", tone: "neutral" })
 
   if (session.autonomy !== undefined) {
-    chips.push(session.yolo === true ? { label: "YOLO on", tone: "attention" } : { label: "YOLO off", tone: "neutral" })
+    if (session.permissions !== undefined && session.guardrails !== undefined && session.answers !== undefined) {
+      const summary = autonomySummary({ permissions: session.permissions, guardrails: session.guardrails, answers: session.answers })
+      if (summary.chips.length === 0) chips.push({ label: summary.label, tone: autonomyTone({ permissions: session.permissions, guardrails: session.guardrails, answers: session.answers }) })
+      else chips.push(...summary.chips.map((chip) => ({ label: chip.label, tone: chip.mode === "yolo" ? "attention" as const : "neutral" as const })))
+    }
     if (session.goalActive === true) chips.push({ label: "goal", tone: "neutral" })
     if (session.asleep === true) chips.push({ label: "asleep", tone: "success" })
-    if (session.autoPermission === true) chips.push({ label: "auto-permission", tone: "neutral" })
-    if (session.autoGuardrail === true) chips.push({ label: "auto-guardrail", tone: "neutral" })
-    if (session.autoAnswer === true) chips.push({ label: "auto-answer", tone: "neutral" })
   }
 
   return chips

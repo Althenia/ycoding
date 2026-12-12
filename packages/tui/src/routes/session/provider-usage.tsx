@@ -1,5 +1,4 @@
 import type {
-  UsageReportOutput,
   ProviderRequestSummary,
   ProviderUsageListOutput,
   ProviderUsageForecastOutput,
@@ -29,9 +28,14 @@ import {
   PROVIDER_USAGE_VIEWS,
   ProviderUsageReports,
   providerUsageViewLabel,
+  usagePreparingDelay,
   type ProviderUsageReportInput,
   type ProviderUsageView,
+  type UsageReportRead,
+  type UsageStatsRead,
 } from "./provider-usage-reports"
+import { createUsageLivePoll, readBreakdown, readStats, type DashboardLoader, type UsageLive } from "./usage-dashboard"
+import { formatTokensPerSecond, speedTrend } from "../../util/generation-speed"
 
 export type ProviderUsageSnapshot = ProviderUsageListOutput["data"][number]
 const NAV_CELL_WIDTH = 12
@@ -72,68 +76,107 @@ export function ProviderUsageScreen() {
   const router = useRoute()
   const client = useClient()
   const guard = createProviderUsageGenerationGuard()
-  const backendUsageGuard = createProviderUsageGenerationGuard()
-  const forecastGuard = createProviderUsageGenerationGuard()
   const [snapshots, setSnapshots] = createSignal<ProviderUsageSnapshot[]>([])
   const [refreshing, setRefreshing] = createSignal(true)
+  const [summaryLoading, setSummaryLoading] = createSignal(true)
+  const [preparing, setPreparing] = createSignal(false)
+  const [quotaPreparing, setQuotaPreparing] = createSignal(false)
+  const [quotaError, setQuotaError] = createSignal<string>()
   const [failed, setFailed] = createSignal(false)
   const [forecast, setForecast] = createSignal<ProviderUsageForecastOutput["data"]>()
-  const [forecastFailed, setForecastFailed] = createSignal(false)
   const [backendUsage, setBackendUsage] = createSignal<ProviderRequestSummary>()
-  const [backendUsageRefreshing, setBackendUsageRefreshing] = createSignal(true)
-  const [backendUsageFailed, setBackendUsageFailed] = createSignal(false)
-  const refresh = () => {
-    const backendToken = backendUsageGuard.next()
-    setBackendUsageRefreshing(true)
-    setBackendUsageFailed(false)
-    void client.api.usage
-      .get()
-      .then((summary) => {
-        if (backendUsageGuard.current(backendToken)) setBackendUsage(summary)
-      })
-      .catch(() => {
-        if (backendUsageGuard.current(backendToken)) setBackendUsageFailed(true)
-      })
-      .finally(() => {
-        if (backendUsageGuard.current(backendToken)) setBackendUsageRefreshing(false)
-      })
+  const [live, setLive] = createSignal<UsageLive>()
+  const [liveFailed, setLiveFailed] = createSignal(false)
+  let timer: ReturnType<typeof setTimeout> | undefined
+  const loadDashboard: DashboardLoader = (input) => client.api.usage.dashboard(input)
+  const livePoll = createUsageLivePoll({
+    load: loadDashboard,
+    onLive: (next) => {
+      setLive(next)
+      setLiveFailed(false)
+    },
+    onFailed: () => setLiveFailed(true),
+    onPreparing: () => refresh(false),
+  })
+  const refresh = (force: boolean, attempt = 0) => {
+    if (timer !== undefined) clearTimeout(timer)
+    timer = undefined
     const token = guard.next()
-    setRefreshing(true)
-    setFailed(false)
-    void client.api.providerUsage
-      .list({ refresh: true })
-      .then((result) => {
+    if (attempt === 0) {
+      setRefreshing(true)
+      setSummaryLoading(true)
+      setFailed(false)
+    }
+    const poll = () => {
+      timer = setTimeout(() => {
+        if (guard.current(token)) refresh(false, attempt + 1)
+      }, usagePreparingDelay(attempt))
+    }
+    void loadDashboard(force ? { refresh: true } : {}).then(
+      (info) => {
         if (!guard.current(token)) return
-        setSnapshots(visibleProviderSnapshots(result.data))
-      })
-      .catch(() => {
-        if (guard.current(token)) setFailed(true)
-      })
-      .finally(() => {
-        if (!guard.current(token)) return
+        if (info.status === "preparing") {
+          setSnapshots([])
+          setBackendUsage(undefined)
+          setForecast(undefined)
+          setQuotaPreparing(false)
+          setQuotaError(undefined)
+          setPreparing(true)
+          poll()
+          return
+        }
+        setPreparing(false)
+        setSummaryLoading(false)
+        if (info.status === "error") {
+          setSnapshots([])
+          setBackendUsage(undefined)
+          setForecast(undefined)
+          setQuotaPreparing(false)
+          setQuotaError(undefined)
+          setRefreshing(false)
+          setFailed(true)
+          return
+        }
+        setBackendUsage(info.summary)
+        setQuotaError(undefined)
+        livePoll.accept(info.live)
+        if (info.quota.status === "error") {
+          setSnapshots([])
+          setForecast(undefined)
+          setQuotaPreparing(false)
+          setRefreshing(false)
+          setQuotaError(info.quota.message)
+          return
+        }
+        if (info.quota.status === "preparing") {
+          setSnapshots([])
+          setForecast(undefined)
+          setQuotaPreparing(true)
+          setRefreshing(false)
+          poll()
+          return
+        }
+        setQuotaPreparing(false)
         setRefreshing(false)
-        readForecast()
-      })
-    readForecast()
-  }
-  const readForecast = () => {
-    const token = forecastGuard.next()
-    void client.api.providerUsage.forecast({ localScope: "backend" }).then(
-      (result) => {
-        if (!forecastGuard.current(token)) return
-        setForecastFailed(false)
-        setForecast(result.data)
+        setSnapshots(visibleProviderSnapshots(info.quota.providers))
+        setForecast(info.quota.forecast)
       },
       () => {
-        if (forecastGuard.current(token)) setForecastFailed(true)
+        if (!guard.current(token)) return
+        setPreparing(false)
+        setQuotaPreparing(false)
+        setQuotaError(undefined)
+        setSummaryLoading(false)
+        setRefreshing(false)
+        setFailed(true)
       },
     )
   }
-  onMount(refresh)
+  onMount(() => refresh(false))
   onCleanup(() => {
     guard.invalidate()
-    forecastGuard.invalidate()
-    backendUsageGuard.invalidate()
+    livePoll.stop()
+    if (timer !== undefined) clearTimeout(timer)
   })
 
   const back = () => router.navigate(route.sessionID ? { type: "session", sessionID: route.sessionID } : { type: "home" })
@@ -141,15 +184,21 @@ export function ProviderUsageScreen() {
     <ProviderUsageScreenContent
       snapshots={snapshots}
       backendUsage={backendUsage}
-      backendUsageRefreshing={backendUsageRefreshing}
-      backendUsageFailed={backendUsageFailed}
+      backendUsageRefreshing={summaryLoading}
+      backendUsageFailed={failed}
+      live={live}
+      liveFailed={liveFailed}
       refreshing={refreshing}
+      preparing={preparing}
+      quotaPreparing={quotaPreparing}
+      quotaError={quotaError}
       failed={failed}
-      forecast={() => forecastFailed() ? undefined : forecast()}
-      forecastFailed={forecastFailed}
+      forecast={() => (failed() ? undefined : forecast())}
+      forecastFailed={failed}
       onBack={back}
-      onRefresh={refresh}
-      loadReport={(input) => client.api.usage.report(input)}
+      onRefresh={() => refresh(true)}
+      loadReport={(input) => readBreakdown(loadDashboard, input)}
+      loadStats={(input) => readStats(loadDashboard, input)}
       incidents={{
         report: (input) => client.api.incident.report(input),
         recent: (input) => client.api.incident.recent(input),
@@ -165,15 +214,22 @@ export function ProviderUsageScreenContent(props: {
   backendUsage?: Accessor<ProviderRequestSummary | undefined>
   backendUsageRefreshing?: Accessor<boolean>
   backendUsageFailed?: Accessor<boolean>
+  live?: Accessor<UsageLive | undefined>
+  liveFailed?: Accessor<boolean>
   now?: Accessor<number>
   refreshing?: Accessor<boolean>
+  preparing?: Accessor<boolean>
+  quotaPreparing?: Accessor<boolean>
+  quotaError?: Accessor<string | undefined>
   failed?: Accessor<boolean>
   forecast?: Accessor<ProviderUsageForecastOutput["data"] | undefined>
   forecastFailed?: Accessor<boolean>
   onBack?: () => void
   onRefresh?: () => void
   initialTab?: ProviderUsageView
-  loadReport?: (input: ProviderUsageReportInput) => Promise<UsageReportOutput>
+  loadReport?: (input: ProviderUsageReportInput) => Promise<UsageReportRead>
+  loadStats?: (input: ProviderUsageReportInput) => Promise<UsageStatsRead>
+  pollDelay?: (attempt: number) => number
   incidents?: ModelIncidentLoaders
 }) {
   const { theme } = useTheme()
@@ -299,7 +355,10 @@ export function ProviderUsageScreenContent(props: {
         }}
         paddingBottom={1}
       >
-        <Show when={view() === "overview" && props.backendUsageRefreshing?.() && props.backendUsage?.()}>
+        <Show when={(view() === "overview" || view() === "usage") && props.preparing?.()}>
+          <text fg={theme.text.feedback.warning.default}>Preparing usage...</text>
+        </Show>
+        <Show when={view() === "overview" && !props.preparing?.() && props.backendUsageRefreshing?.() && props.backendUsage?.()}>
           <text fg={theme.text.feedback.warning.default}>Refreshing YCoding backend usage · showing previous data</text>
         </Show>
         <Show when={view() === "overview" && props.backendUsageFailed?.() && props.backendUsage?.()}>
@@ -308,19 +367,27 @@ export function ProviderUsageScreenContent(props: {
         <Show when={view() === "usage" && props.failed?.()}>
           <text fg={theme.text.feedback.warning.default}>Some provider usage could not be refreshed.</text>
         </Show>
+        <Show when={view() === "overview" && props.live?.()}>
+          {(current) => <LiveOverview live={current()} failed={props.liveFailed?.() ?? false} width={dimensions().width} />}
+        </Show>
         <Show when={view() === "overview" && aggregateUsage()}>
           {(items) => <OverviewTable items={items()} width={dimensions().width} sorting={overviewSorting} onSort={changeOverviewSort} />}
         </Show>
         <Show when={view() === "usage"}>
           <box flexDirection="column" flexShrink={0} width={scrollColumnWidth()}>
             <text fg={theme.text.feedback.info.default} onMouseUp={() => setDetailsOpen((open) => !open)}>{detailsOpen() ? "Hide details" : "Details"} · d</text>
-            <Show when={props.forecast?.()?.quotas === undefined}><text fg={theme.text.subdued}>Quota forecasts unavailable</text></Show>
+            <Show when={!props.quotaPreparing?.() && !props.quotaError?.() && props.forecast?.()?.quotas === undefined}><text fg={theme.text.subdued}>Quota forecasts unavailable</text></Show>
             <For each={visibleProviderSnapshots(props.snapshots())}>
               {(snapshot) => <QuotaSection snapshot={snapshot} now={props.now?.() ?? Date.now()} asOf={props.forecast?.()?.asOf} forecasts={props.forecastFailed?.() ? undefined : props.forecast?.()?.quotas} forecastFailed={props.forecastFailed?.()} details={detailsOpen()} />}
             </For>
-            <RecordedConsumption rates={props.forecast?.()?.localRates} width={scrollColumnWidth()} details={detailsOpen()} />
-            <Show when={visibleProviderSnapshots(props.snapshots()).length === 0}>
-              <text fg={theme.text.subdued}>{props.refreshing?.() ? "Loading provider quotas..." : props.failed?.() ? "Provider quotas could not be loaded." : "No provider quotas are reported."}</text>
+            <Show when={props.quotaError?.()}>{(message) => <text fg={theme.text.feedback.error.default} wrapMode="word">{message()}</text>}</Show>
+            <Show when={!props.quotaError?.()}>
+              <Show when={props.quotaPreparing?.()} fallback={<RecordedConsumption rates={props.forecast?.()?.localRates} width={scrollColumnWidth()} details={detailsOpen()} />}>
+                <text fg={theme.text.subdued}>Preparing recorded consumption...</text>
+              </Show>
+            </Show>
+            <Show when={!props.quotaError?.() && visibleProviderSnapshots(props.snapshots()).length === 0}>
+              <text fg={theme.text.subdued}>{props.quotaPreparing?.() ? "Preparing provider quotas..." : props.refreshing?.() ? "Loading provider quotas..." : props.failed?.() ? "Provider quotas could not be loaded." : "No provider quotas are reported."}</text>
             </Show>
           </box>
         </Show>
@@ -330,7 +397,7 @@ export function ProviderUsageScreenContent(props: {
           <text fg={theme.text.subdued}>
             {props.backendUsageFailed?.()
               ? "YCoding backend usage could not be loaded."
-              : props.backendUsageRefreshing?.()
+              : props.preparing?.() ? "Preparing usage..." : props.backendUsageRefreshing?.()
                 ? "Loading YCoding backend usage..."
                 : "No retained usage is reported across the YCoding backend."}
           </text>
@@ -343,6 +410,8 @@ export function ProviderUsageScreenContent(props: {
           refresh={reportRefresh()}
           now={props.now}
           load={props.loadReport}
+          loadStats={props.loadStats}
+          pollDelay={props.pollDelay}
         />
       )}</Show>
       <Show when={view() === "incidents"}>
@@ -392,9 +461,38 @@ function OverviewTable(props: {
     <Show when={!narrow()}><OverviewHeader geometry={geometry()} sorting={props.sorting} onSort={props.onSort} /></Show>
     <For each={orderedItems()}>{(item, index) => {
       const identity = index() === 0 ? "Total" : item.model
-      if (narrow()) return <box flexDirection="column" paddingTop={1}><text fg={index() === 0 ? theme.text.feedback.info.default : theme.text.default}>{identity} · {item.input} in · {item.output} out · {item.spent}</text><text fg={theme.text.subdued}>  steps {item.steps} · reasoning {item.reasoning} · cache {item.cacheRead}/{item.cacheWrite}</text></box>
+      if (narrow()) return <box flexDirection="column" paddingTop={1}><text fg={index() === 0 ? theme.text.feedback.info.default : theme.text.default}>{identity} · {item.input} in · {item.output} out{item.spent ? ` · ${item.spent}` : ""}</text><text fg={theme.text.subdued}>  steps {item.steps} · reasoning {item.reasoning} · cache {item.cacheRead}/{item.cacheWrite}</text></box>
       return <OverviewRow item={item} identity={identity} geometry={geometry()} total={index() === 0} />
     }}</For>
+  </box>
+}
+
+function LiveOverview(props: { live: UsageLive; failed: boolean; width: number }) {
+  const { theme } = useTheme()
+  const rule = () => "─".repeat(Math.max(1, Math.min(props.width - 6, 96)))
+  const rate = (value: number | undefined) => value === undefined ? undefined : formatTokensPerSecond(value, true)
+  const trend = createMemo(() => {
+    const points = props.live.history.slice(-Math.max(1, Math.min(60, props.width - 20)))
+    return points.some((point) => point.outputTokensPerSecond !== undefined)
+      ? speedTrend(points.map((point) => point.outputTokensPerSecond ?? 0))
+      : undefined
+  })
+  return <box flexDirection="column" paddingTop={1} flexShrink={0}>
+    <text fg={theme.text.subdued}>LIVE · YCODING BACKEND</text>
+    <text fg={theme.border.default}>{rule()}</text>
+    <Show when={props.failed}>
+      <text fg={theme.text.feedback.warning.default}>Live updates paused · refresh to resume</text>
+    </Show>
+    <text>
+      <span style={{ fg: props.live.active > 0 ? theme.text.feedback.success.default : theme.text.subdued }}>{props.live.active.toLocaleString("en-US")} active</span>
+      <span style={{ fg: theme.text.subdued }}> · </span>
+      <span>{props.live.streaming.toLocaleString("en-US")} streaming</span>
+      <Show when={rate(props.live.outputTokensPerSecond)}>{(value) => <><span style={{ fg: theme.text.subdued }}> · </span><span style={{ fg: theme.text.feedback.info.default }}>{value()} aggregate</span></>}</Show>
+      <Show when={trend()}>{(value) => <span style={{ fg: theme.text.subdued }}> {value()}</span>}</Show>
+    </text>
+    <For each={props.live.models}>{(entry) =>
+      <text fg={theme.text.subdued}>{Locale.truncate(`  ${modelIdentity(entry.model)} · ${entry.active} active · ${entry.streaming} streaming${rate(entry.outputTokensPerSecond) === undefined ? "" : ` · ${rate(entry.outputTokensPerSecond)}`}`, Math.max(1, props.width - 6))}</text>
+    }</For>
   </box>
 }
 
@@ -479,7 +577,7 @@ function RecordedConsumption(props: { rates?: ProviderUsageForecastOutput["data"
           <For each={rates()} fallback={<text fg={theme.text.subdued}>No recorded consumption</text>}>
             {(rate) => {
               const row = recordedRateRow(rate)
-              const measures = `  ${padCells(row.tokens, tokensWidth(), "start")}  ${row.cost}`
+              const measures = `  ${padCells(row.tokens, tokensWidth(), "start")}${row.cost ? `  ${row.cost}` : ""}`
               return (
                 <box flexDirection="column">
                   <Show when={stacked()} fallback={<text fg={theme.text.subdued} wrapMode="word">{padCells(row.identity, identityWidth(), "end")}{measures}<Show when={row.partial}><span style={{ fg: theme.text.feedback.warning.default }}>{PARTIAL}</span></Show></text>}>
@@ -529,7 +627,7 @@ function QuotaSection(props: { snapshot: ProviderUsageSnapshot; now: number; asO
         <text fg={theme.text.subdued}> Source {humanize(props.snapshot.source)} · Stability {humanize(props.snapshot.stability)}</text>
       </Show>
       <For each={props.snapshot.windows}>
-        {(window) => {
+        {(window, index) => {
           const ratio = quotaRatio(window)
           const deadline =
             props.snapshot.providerID === "meta" && window.id === "current-bill"
@@ -543,6 +641,9 @@ function QuotaSection(props: { snapshot: ProviderUsageSnapshot; now: number; asO
                 : theme.text.feedback.success.default
           return (
             <box flexDirection="column" paddingBottom={1}>
+              <Show when={window.group !== undefined && window.group !== props.snapshot.windows[index() - 1]?.group}>
+                <text fg={theme.text.label}> {window.group}</text>
+              </Show>
               <text>
                 {" "}
                 {window.label} <span style={{ fg: color }}>{ratio === undefined ? "" : `${progressBar(ratio)} `}</span>
@@ -594,7 +695,7 @@ function summaryPresentation(summary: ProviderRequestSummary): OverviewItem {
     input: summary.tokens.input.toLocaleString("en-US"),
     output: summary.tokens.output.toLocaleString("en-US"),
     reasoning: summary.tokens.reasoning.toLocaleString("en-US"),
-    cacheRead: summary.cacheReadReported ? summary.tokens.cache.read.toLocaleString("en-US") : "Unknown",
+    cacheRead: summary.cacheReadReported ? summary.tokens.cache.read.toLocaleString("en-US") : "",
     cacheWrite: summary.tokens.cache.write.toLocaleString("en-US"),
     spent: money(summary.cost),
     values: { steps: summary.logical, input: summary.tokens.input, output: summary.tokens.output, reasoning: summary.tokens.reasoning, cacheRead: summary.tokens.cache.read, cacheWrite: summary.tokens.cache.write, tokens: summary.tokens.input + summary.tokens.output + summary.tokens.reasoning + summary.tokens.cache.read + summary.tokens.cache.write, cost: summary.cost ?? 0 },
@@ -602,19 +703,23 @@ function summaryPresentation(summary: ProviderRequestSummary): OverviewItem {
 }
 
 function money(value: number | undefined) {
-  return value === undefined ? "unreported" : `Known $${value.toFixed(2)}`
+  return value === undefined ? "" : `$${value.toFixed(2)}`
+}
+
+function modelIdentity(model: { providerID: string; id: string; variant?: string; profile?: string }) {
+  return `${model.providerID}/${model.id}${model.variant ? ` · selected effort ${model.variant}` : ""}${model.profile === undefined ? "" : ` · profile ${model.profile}`}`
 }
 
 function spendPresentation(
   spend: NonNullable<ProviderRequestSummary["models"]>[number],
 ): OverviewItem {
   return {
-    model: `${spend.model.providerID}/${spend.model.id}${spend.model.variant ? ` · selected effort ${spend.model.variant}` : ""}${spend.model.profile === undefined ? "" : ` · profile ${spend.model.profile}`}`,
+    model: modelIdentity(spend.model),
     steps: spend.requests.toLocaleString("en-US"),
     input: spend.tokens.input.toLocaleString("en-US"),
     output: spend.tokens.output.toLocaleString("en-US"),
     reasoning: spend.tokens.reasoning.toLocaleString("en-US"),
-    cacheRead: spend.cacheReadReported ? spend.tokens.cache.read.toLocaleString("en-US") : "Unknown",
+    cacheRead: spend.cacheReadReported ? spend.tokens.cache.read.toLocaleString("en-US") : "",
     cacheWrite: spend.tokens.cache.write.toLocaleString("en-US"),
     spent: money(spend.cost),
     values: { steps: spend.requests, input: spend.tokens.input, output: spend.tokens.output, reasoning: spend.tokens.reasoning, cacheRead: spend.tokens.cache.read, cacheWrite: spend.tokens.cache.write, tokens: spend.tokens.input + spend.tokens.output + spend.tokens.reasoning + spend.tokens.cache.read + spend.tokens.cache.write, cost: spend.cost ?? 0 },

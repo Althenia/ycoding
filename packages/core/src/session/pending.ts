@@ -14,6 +14,7 @@ import {
   UserData,
 } from "@ycoding-ai/schema/session-pending"
 import { Event } from "@ycoding-ai/schema/event"
+import { Dots } from "@ycoding-ai/schema/dots"
 import type { Database } from "../database/database"
 import type { EventRuntime } from "../event"
 import { EventTable } from "../event/sql"
@@ -223,6 +224,7 @@ export const admit = Effect.fn("SessionPending.admit")(function* (
     readonly input: Message
     readonly causedBy?: UsageAnchor.Ref
   },
+  options?: { readonly when: Effect.Effect<boolean> },
 ) {
   const existing = yield* find(db, request.id)
   if (existing !== undefined) {
@@ -232,14 +234,16 @@ export const admit = Effect.fn("SessionPending.admit")(function* (
   const promoted = yield* promotedFromHistory(db, request.sessionID, request.id)
   if (promoted !== undefined) return promoted
   return yield* events
-    .publish(SessionEvent.InputAdmitted, {
+    .publishBatch([{ definition: SessionEvent.InputAdmitted, data: {
       inputID: request.id,
       sessionID: request.sessionID,
       input: request.input,
       causedBy: request.causedBy,
-    })
+    } }], options)
     .pipe(
-      Effect.flatMap((event) => {
+      Effect.flatMap((committed) => {
+        const event = committed[0]
+        if (event === undefined) return Effect.die(new LifecycleConflict({ id: request.id }))
         if (event.durable === undefined)
           return Effect.die(new Error("Session input admission event is missing aggregate sequence"))
         const base = {
@@ -457,32 +461,54 @@ const publish = Effect.fn("SessionPending.publish")(function* <E = never>(
   return yield* inboxLocks.withLock(sessionID)(
     Effect.gen(function* () {
       if (yield* compaction(db, sessionID)) return 0
-      yield* Effect.forEach(
+      const results = yield* Effect.forEach(
         rows,
         (row) =>
           Effect.gen(function* () {
             const entry = fromRow(row)
             if (entry.type === "compaction") return yield* Effect.die(new LifecycleConflict({ id: entry.id }))
-            if (prepare) yield* prepare(entry)
-            yield* events
-              .publish(SessionEvent.InputPromoted, {
-                sessionID,
-                inputID: entry.id,
-              })
-              .pipe(
-                Effect.catchDefect((defect) =>
-                  defect instanceof LifecycleConflict
-                    ? promotedFromHistory(db, sessionID, entry.id).pipe(
-                        Effect.flatMap((stored) => (stored !== undefined ? Effect.void : Effect.die(defect))),
-                      )
-                    : Effect.die(defect),
-                ),
-              )
-            return yield* (promoted ? promoted(entry) : Effect.void)
+            if (!(yield* find(db, entry.id))) return false
+            const exchange = yield* db.select({ data: EventTable.data }).from(EventTable).where(and(
+              eq(EventTable.type, Event.versionedType(SessionEvent.DotsExchangeCreated.type, SessionEvent.DotsExchangeCreated.durable.version)),
+              sql`json_extract(${EventTable.data}, '$.inputID') = ${entry.id}`,
+              sql`json_extract(${EventTable.data}, '$.targetSessionID') = ${sessionID}`,
+            )).limit(1).get().pipe(Effect.orDie)
+            const record = exchange ? Schema.decodeUnknownSync(Dots.ExchangeRecord)(exchange.data) : undefined
+            const delegation = record?.routine?.delegation ?? (record?.delegated?.instruction.operation === "task" ? record.delegated.delegation : undefined)
+            const metadata = entry.type === "user" && entry.data.metadata?.inputOrigin === "plugin" ? entry.data.metadata : undefined
+            const association = metadata?.dotsExchange
+            const receipt = Dots.routine(metadata) ?? Dots.delegated(metadata)
+            if (record && delegation && receipt?.delegation.id === delegation.id &&
+              typeof association === "object" && association !== null &&
+              "sessionID" in association && association.sessionID === record.sessionID &&
+              "exchangeID" in association && association.exchangeID === record.exchangeID) {
+              yield* events.publishBatch([{ definition: SessionEvent.DotsInstructionRejected, data: {
+                sessionID, inputID: entry.id, anchorSessionID: record.sessionID, exchangeID: record.exchangeID,
+                delegationID: delegation.id, reason: "delegation_invalid",
+              } }], { when: find(db, entry.id).pipe(Effect.map((pending) => pending !== undefined)) })
+              return false
+            }
+            const promote = (when?: Effect.Effect<boolean>) => Effect.gen(function* () {
+              if (prepare) yield* prepare(entry)
+              const published = yield* events
+                .publishBatch([{ definition: SessionEvent.InputPromoted, data: { sessionID, inputID: entry.id } }], { when })
+                .pipe(
+                  Effect.catchDefect((defect) =>
+                    defect instanceof LifecycleConflict
+                      ? promotedFromHistory(db, sessionID, entry.id).pipe(
+                          Effect.flatMap((stored) => (stored !== undefined ? Effect.succeed([stored]) : Effect.die(defect))),
+                        )
+                      : Effect.die(defect),
+                  ),
+                )
+              if (!published.length) return false
+              if (promoted) yield* promoted(entry)
+              return true
+            })
+            return yield* promote()
           }),
-        { discard: true },
       )
-      return rows.length
+      return results.filter(Boolean).length
     }),
   )
 })
@@ -512,14 +538,19 @@ export const promoteNextQueued = Effect.fn("SessionPending.promoteNextQueued")(f
   prepare?: (entry: Info) => Effect.Effect<void, E>,
   promoted?: (entry: Info) => Effect.Effect<void, E>,
 ) {
-  if (yield* compaction(db, sessionID)) return false
-  const row = yield* db
-    .select()
-    .from(SessionPendingTable)
-    .where(and(eq(SessionPendingTable.session_id, sessionID), eq(SessionPendingTable.delivery, "queue")))
-    .orderBy(asc(SessionPendingTable.admitted_seq))
-    .limit(1)
-    .get()
-    .pipe(Effect.orDie)
-  return row === undefined ? false : yield* publish(db, events, sessionID, [row], prepare, promoted).pipe(Effect.as(true))
+  for (;;) {
+    if (yield* compaction(db, sessionID)) return false
+    const row = yield* db
+      .select()
+      .from(SessionPendingTable)
+      .where(and(eq(SessionPendingTable.session_id, sessionID), eq(SessionPendingTable.delivery, "queue")))
+      .orderBy(asc(SessionPendingTable.admitted_seq))
+      .limit(1)
+      .get()
+      .pipe(Effect.orDie)
+    if (!row) return false
+    if ((yield* publish(db, events, sessionID, [row], prepare, promoted)) > 0) return true
+    if (yield* find(db, row.id)) return false
+    yield* Effect.yieldNow
+  }
 })

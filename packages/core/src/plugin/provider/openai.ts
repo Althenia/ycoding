@@ -1,6 +1,6 @@
 import { createServer } from "node:http"
 import type { IntegrationOAuthMethodRegistration } from "@ycoding-ai/plugin/effect/integration"
-import { define } from "@ycoding-ai/plugin/effect/plugin"
+import { define } from "../catalog-host"
 import { Deferred, Effect, FileSystem, Option, Schema, Semaphore, Stream } from "effect"
 import {
   FetchHttpClient,
@@ -12,12 +12,12 @@ import {
 import { Credential } from "../../credential"
 import { Catalog } from "../../catalog"
 import { EventRuntime } from "../../event"
-import { InstallationVersion } from "../../installation/version"
 import { Integration } from "../../integration"
 import { CatalogModel } from "../../model"
 import { OauthCallbackPage } from "../../oauth/page"
+import { LocationAnnouncements } from "../../location-announcements"
 import { Provider } from "../../provider"
-import type { PluginInternal } from "../internal"
+import type { PluginCatalogHost } from "../catalog-host"
 import { OpenAICodex } from "./openai-codex"
 
 const clientID = "app_EMoamEEZ73f0CkXaXp7hrann"
@@ -210,7 +210,7 @@ export const OpenAIPlugin = define({
             HttpClientRequest.setUrlParam("client_version", OpenAICodex.catalogClientVersion),
             HttpClientRequest.bearerToken(snapshot.value.access),
             HttpClientRequest.setHeader("chatgpt-account-id", accountID),
-            HttpClientRequest.setHeader("User-Agent", `ycoding/${InstallationVersion}`),
+            HttpClientRequest.setHeaders(OpenAICodex.headers()),
             HttpClientRequest.acceptJson,
           ),
         )
@@ -299,7 +299,7 @@ export const OpenAIPlugin = define({
       }
     })
 
-    yield* discover(initial).pipe(Effect.forkScoped({ startImmediately: true }))
+    yield* LocationAnnouncements.initial(discover(initial)).pipe(Effect.forkScoped({ startImmediately: true }))
     const refresh = () =>
       loading.withPermit(
         Effect.gen(function* () {
@@ -329,10 +329,10 @@ export const OpenAIPlugin = define({
       }),
     )
   }),
-} satisfies PluginInternal.InternalPlugin)
+} satisfies PluginCatalogHost.Contribution)
 
 function headers(contentType: string) {
-  return { "Content-Type": contentType, "User-Agent": `ycoding/${InstallationVersion}` }
+  return { "Content-Type": contentType, ...OpenAICodex.headers() }
 }
 
 function exchange(code: string, redirect: string, pkce: Pkce) {
@@ -349,7 +349,7 @@ function exchange(code: string, redirect: string, pkce: Pkce) {
   })
 }
 
-function refresh(methodID: Integration.MethodID, value: Pick<Credential.OAuth, "refresh" | "metadata">) {
+export function refresh(methodID: Integration.MethodID, value: Pick<Credential.OAuth, "refresh" | "metadata">) {
   return request<TokenResponse>(`${issuer}/oauth/token`, {
     method: "POST",
     headers: headers("application/x-www-form-urlencoded"),
@@ -400,7 +400,7 @@ function base64UrlEncode(buffer: ArrayBuffer) {
   return Buffer.from(buffer).toString("base64url")
 }
 
-function authorizeURL(redirect: string, pkce: Pkce, state: string) {
+export function authorizeURL(redirect: string, pkce: Pkce, state: string) {
   return `${issuer}/oauth/authorize?${new URLSearchParams({
     response_type: "code",
     client_id: clientID,
@@ -411,7 +411,7 @@ function authorizeURL(redirect: string, pkce: Pkce, state: string) {
     id_token_add_organizations: "true",
     codex_cli_simplified_flow: "true",
     state,
-    originator: "ycoding",
+    originator: OpenAICodex.originator,
   })}`
 }
 

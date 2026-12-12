@@ -6,6 +6,9 @@ import { Browser } from "@ycoding-ai/schema/browser"
 import { Integration } from "@ycoding-ai/schema/integration"
 import { Context, Deferred, Duration, Effect, Layer, Schema, Stream, Types } from "effect"
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto"
+import { mkdir, stat, writeFile } from "node:fs/promises"
+import { isAbsolute, join } from "node:path"
+import { Global } from "./global"
 import { BrowserProtocol } from "./browser/protocol"
 import { BrowserAdmission } from "./browser/admission"
 import { Credential } from "./credential"
@@ -27,6 +30,8 @@ export const OpenInput = Browser.OpenInput
 export const CloseInput = Browser.CloseInput
 export const ReleaseInput = Browser.ReleaseInput
 export const ActionResult = Browser.ActionResult
+export const HistoryInput = Browser.HistoryInput
+export const HistoryResult = Browser.HistoryResult
 export const ControlInput = Browser.ControlInput
 export const MAX_CAPTURE_BYTES = Browser.MAX_CAPTURE_BYTES
 
@@ -40,6 +45,8 @@ export type OpenInput = Browser.OpenInput
 export type CloseInput = Browser.CloseInput
 export type ReleaseInput = Browser.ReleaseInput
 export type ActionResult = Browser.ActionResult
+export type HistoryInput = Browser.HistoryInput
+export type HistoryResult = Browser.HistoryResult
 
 export class UnavailableError extends Schema.TaggedErrorClass<UnavailableError>()("Browser.UnavailableError", {
   message: Schema.String,
@@ -60,6 +67,19 @@ export class BridgeError extends Schema.TaggedErrorClass<BridgeError>()("Browser
   message: Schema.String,
 }) {}
 
+export type DepartureReason = BrowserProtocol.RevokedReason
+
+export type TabState =
+  | { readonly state: "present"; readonly mode: "owned" | "profile" }
+  | {
+      readonly state: "departed"
+      readonly mode: "owned" | "profile"
+      readonly reason?: DepartureReason
+      readonly detachReason?: string
+      readonly successorID?: Browser.TabID
+    }
+  | { readonly state: "unknown" }
+
 export interface Transport {
   readonly send: (message: BrowserProtocol.ServerMessage) => boolean
   readonly close: (code: number, reason: string) => void
@@ -74,11 +94,16 @@ export interface Interface {
   readonly actionIdentity: (input: Omit<ActionInput, "callID">) => Effect.Effect<BrowserOperation.Identity, SessionErrors.NotFoundError | OwnershipError | FenceError | UnavailableError>
   readonly status: (sessionID: Browser.Tab["sessionID"]) => Effect.Effect<Status, SessionErrors.NotFoundError>
   readonly list: (sessionID: Browser.Tab["sessionID"]) => Effect.Effect<ReadonlyArray<Tab>, SessionErrors.NotFoundError>
+  readonly tabState: (
+    sessionID: Browser.Tab["sessionID"],
+    tabID: Browser.TabID,
+  ) => Effect.Effect<TabState, SessionErrors.NotFoundError>
   readonly start: (
     sessionID: Browser.Tab["sessionID"],
   ) => Effect.Effect<Pairing, SessionErrors.NotFoundError | BusyError>
   readonly open: (input: OpenInput) => Effect.Effect<Tab, SessionErrors.NotFoundError | OwnershipError | FenceError | BusyError | UnavailableError | BridgeError>
   readonly close: (input: CloseInput) => Effect.Effect<void, SessionErrors.NotFoundError | OwnershipError | FenceError | BusyError | UnavailableError | BridgeError>
+  readonly deliver: (input: CloseInput) => Effect.Effect<Tab, SessionErrors.NotFoundError | OwnershipError | FenceError | UnavailableError>
   readonly release: (
     input: ReleaseInput,
   ) => Effect.Effect<void, SessionErrors.NotFoundError | OwnershipError | FenceError | BusyError | UnavailableError | BridgeError>
@@ -93,10 +118,21 @@ export interface Interface {
       readonly ref: string
     },
   ) => Effect.Effect<Browser.Page | undefined, SessionErrors.NotFoundError | OwnershipError | FenceError | UnavailableError>
+  readonly elementFrame: (
+    input: Pick<ActionInput, "sessionID" | "tabID" | "generation" | "documentGeneration" | "observationRevision"> & {
+      readonly ref: string
+    },
+  ) => Effect.Effect<Browser.Page | undefined, SessionErrors.NotFoundError | OwnershipError | FenceError | UnavailableError>
   readonly action: (
     input: ActionInput,
   ) => Effect.Effect<
     ActionResult,
+    SessionErrors.NotFoundError | OwnershipError | FenceError | BusyError | UnavailableError | BridgeError
+  >
+  readonly history: (
+    input: HistoryInput,
+  ) => Effect.Effect<
+    HistoryResult,
     SessionErrors.NotFoundError | OwnershipError | FenceError | BusyError | UnavailableError | BridgeError
   >
   readonly control: (
@@ -127,12 +163,14 @@ const DEFAULT_PAIRING_TTL = Duration.minutes(2)
 const DEFAULT_COMMAND_TIMEOUT = Duration.seconds(30)
 const MAX_PAIRING_ATTEMPTS = 5
 const SETTLEMENT_LIMIT = 64
+const DEPARTED_LIMIT = 64
 const LEASE_HELD = "Chrome tab is controlled by another Session; wait for it to release control"
 
 type MutableTab = Types.DeepMutable<Tab> & {
   pageIdentity: string
   elements: Map<string, BrowserOperation.Element>
   allowedOrigins?: Set<string>
+  frameOrigins?: Set<string>
   leaseSessionID?: Browser.Tab["sessionID"]
 }
 type PairingState = {
@@ -168,9 +206,18 @@ type Pending = PendingBase &
         readonly mutation: boolean
         readonly fingerprint: string
         readonly documentGeneration: number
+        readonly actionType?: Browser.Action["type"]
+        exportData?: string
       }
     | { readonly kind: "open" | "close"; readonly mutation: true; readonly fingerprint: string }
   )
+type Departure = {
+  readonly mode: "owned" | "profile"
+  readonly sessionID: Browser.Tab["sessionID"]
+  readonly reason?: DepartureReason
+  readonly detachReason?: string
+  successorID?: Browser.TabID
+}
 type Settlement = {
   readonly fingerprint: string
   readonly result: ActionResult
@@ -182,6 +229,7 @@ type Connection = {
   readonly generation: number
   readonly transport: Transport
   readonly tabs: Map<Browser.TabID, MutableTab>
+  readonly departed: Map<Browser.TabID, Departure>
   readonly settlements: Map<string, Settlement>
   readonly openCalls: Map<string, { readonly url: string; readonly tabID: Browser.TabID }>
   readonly closeCalls: Set<string>
@@ -189,6 +237,11 @@ type Connection = {
   paused: boolean
   profileGranted: boolean
   pending?: Pending
+  historyPending?: {
+    readonly callID: string
+    readonly sessionID: Browser.Tab["sessionID"]
+    readonly deferred: Deferred.Deferred<HistoryResult, BridgeError>
+  }
 }
 
 export const layer = (options: Options = {}) =>
@@ -241,7 +294,7 @@ export const layer = (options: Options = {}) =>
       })
 
       function publicTab(tab: MutableTab, sessionID: Browser.Tab["sessionID"]): Tab {
-        const { elements: _elements, pageIdentity: _pageIdentity, allowedOrigins: _allowedOrigins, leaseSessionID, ...info } = tab
+        const { elements: _elements, pageIdentity: _pageIdentity, allowedOrigins: _allowedOrigins, frameOrigins: _frameOrigins, leaseSessionID, ...info } = tab
         return {
           ...info,
           sessionID: tab.mode === "owned" ? tab.sessionID : sessionID,
@@ -311,7 +364,27 @@ export const layer = (options: Options = {}) =>
         }
       }
 
+      function depart(current: Connection, tab: MutableTab, reason?: DepartureReason, detachReason?: string) {
+        current.tabs.delete(tab.id)
+        current.departed.delete(tab.id)
+        current.departed.set(tab.id, {
+          mode: tab.mode ?? "profile",
+          sessionID: tab.sessionID,
+          ...(reason ? { reason } : {}),
+          ...(detachReason ? { detachReason } : {}),
+        })
+        while (current.departed.size > DEPARTED_LIMIT) {
+          const oldest = current.departed.keys().next().value
+          if (oldest === undefined) break
+          current.departed.delete(oldest)
+        }
+      }
+
       function failPending(current: Connection, message: string) {
+        if (current.historyPending) {
+          Deferred.doneUnsafe(current.historyPending.deferred, Effect.fail(new BridgeError({ message })))
+          current.historyPending = undefined
+        }
         const pending = current.pending
         if (!pending) return
         const tab = current.tabs.get(pending.tabID)
@@ -368,6 +441,32 @@ export const layer = (options: Options = {}) =>
           .map((tab) => publicTab(tab, sessionID))
       })
 
+      const tabState = Effect.fn("Browser.tabState")(function* (
+        sessionID: Browser.Tab["sessionID"],
+        tabID: Browser.TabID,
+      ): Effect.fn.Return<TabState, SessionErrors.NotFoundError> {
+        yield* assertSession(sessionID)
+        const current = connection
+        if (!current || admission.current(sessionID) === "isolated") return { state: "unknown" }
+        const tab = current.tabs.get(tabID)
+        if (tab) {
+          if (tab.mode === "owned" && tab.sessionID !== sessionID) return { state: "unknown" }
+          return { state: "present", mode: tab.mode ?? "profile" }
+        }
+        const gone = current.departed.get(tabID)
+        if (!gone || (gone.mode === "owned" && gone.sessionID !== sessionID)) return { state: "unknown" }
+        let successorID = gone.successorID
+        for (let hops = 0; successorID && !current.tabs.has(successorID) && hops < DEPARTED_LIMIT; hops++)
+          successorID = current.departed.get(successorID)?.successorID
+        return {
+          state: "departed",
+          mode: gone.mode,
+          ...(gone.reason ? { reason: gone.reason } : {}),
+          ...(gone.detachReason ? { detachReason: gone.detachReason } : {}),
+          ...(successorID && current.tabs.has(successorID) ? { successorID } : {}),
+        }
+      })
+
       const start = Effect.fn("Browser.start")(function* (sessionID: Browser.Tab["sessionID"]) {
         yield* assertSession(sessionID)
         if (!admission.claim(sessionID, "selected"))
@@ -415,6 +514,8 @@ export const layer = (options: Options = {}) =>
           return yield* new OwnershipError({ message: LEASE_HELD })
         if (current.pending)
           return yield* new BusyError({ message: `Browser command ${current.pending.callID} is still unsettled` })
+        if (current.historyPending)
+          return yield* new BusyError({ message: `Browser command ${current.historyPending.callID} is still unsettled` })
         const claimed = claim.filter((tab) => tab.mode === "profile" && tab.leaseSessionID === undefined)
         for (const tab of claimed) tab.leaseSessionID = pending.sessionID
         const unclaim = () => {
@@ -426,10 +527,14 @@ export const layer = (options: Options = {}) =>
           unclaim()
           return yield* new UnavailableError({ message: "Chrome extension bridge output queue is full" })
         }
+        const deadline = Duration.sum(
+          Duration.fromInputUnsafe(commandTimeout),
+          Duration.millis(message.type === "action" ? BrowserOperation.waitBudgetMs(message.action) : 0),
+        )
         const result = yield* Deferred.await(pending.deferred).pipe(
           Effect.tapError(() => Effect.sync(unclaim)),
           Effect.timeoutOrElse({
-            duration: commandTimeout,
+            duration: deadline,
             orElse: () => Effect.succeed(undefined),
           }),
         )
@@ -465,6 +570,9 @@ export const layer = (options: Options = {}) =>
           return yield* new FenceError({ message: "Chrome tab control is paused" })
         if (tab.generation !== input.generation)
           return yield* new FenceError({ message: "Chrome bridge generation is stale" })
+        const previous = input.diff
+          ? { revision: tab.observationRevision, documentGeneration: tab.documentGeneration, elements: new Map(tab.elements) }
+          : undefined
         const deferred = yield* Deferred.make<Observation | ActionResult, BridgeError>()
         const result = yield* dispatch(
           current,
@@ -478,12 +586,89 @@ export const layer = (options: Options = {}) =>
             deferred,
             timedOut: false,
           },
-          { type: "observe", callID: input.callID, tabID: input.tabID, generation: input.generation },
+          {
+            type: "observe",
+            callID: input.callID,
+            tabID: input.tabID,
+            generation: input.generation,
+            frameOrigins: [...(tab.frameOrigins ?? [])],
+          },
           [tab],
         )
         if (!("elements" in result))
           return yield* new BridgeError({ message: "Extension returned an action result for observe" })
+        if (!previous || previous.elements.size === 0 || previous.documentGeneration !== result.documentGeneration)
+          return result
+        if (result.elements.some((element) => !element.locator)) return result
+        const previousByLocator = new Map(
+          Array.from(previous.elements.values()).flatMap((element) =>
+            element.locator ? [[element.locator, element] as const] : [],
+          ),
+        )
+        const currentByLocator = new Map(result.elements.map((element) => [element.locator!, element]))
+        const changed = result.elements.filter((element) => {
+          const before = previousByLocator.get(element.locator!)
+          if (!before) return true
+          const now = tab.elements.get(element.ref)
+          return !now || now.identity !== before.identity || !BrowserOperation.sameElementState(now, before)
+        })
+        const removed = Array.from(previousByLocator.keys()).filter((locator) => !currentByLocator.has(locator))
+        return { ...result, elements: changed, delta: { baseRevision: previous.revision, removed } }
+      })
+
+      const history = Effect.fn("Browser.history")(function* (input: HistoryInput) {
+        const current = yield* requireConnection(input.sessionID)
+        if (current.paused)
+          return yield* new FenceError({ message: "Chrome tab control is paused" })
+        if (input.generation !== current.generation)
+          return yield* new FenceError({ message: "Chrome bridge generation is stale" })
+        if (current.pending)
+          return yield* new BusyError({ message: `Browser command ${current.pending.callID} is still unsettled` })
+        if (current.historyPending)
+          return yield* new BusyError({ message: `Browser command ${current.historyPending.callID} is still unsettled` })
+        const deferred = yield* Deferred.make<HistoryResult, BridgeError>()
+        const pending = { callID: input.callID, sessionID: input.sessionID, deferred }
+        current.historyPending = pending
+        if (
+          !current.transport.send({
+            type: "history",
+            callID: input.callID,
+            generation: current.generation,
+            query: input.query,
+            limit: input.limit,
+            startTime: input.startTime,
+            endTime: input.endTime,
+          })
+        ) {
+          if (current.historyPending === pending) current.historyPending = undefined
+          return yield* new UnavailableError({ message: "Chrome extension bridge output queue is full" })
+        }
+        const result = yield* Deferred.await(deferred).pipe(
+          Effect.timeoutOrElse({ duration: commandTimeout, orElse: () => Effect.succeed(undefined) }),
+        )
+        if (current.historyPending === pending) current.historyPending = undefined
+        if (result === undefined)
+          return yield* new UnavailableError({ message: "Chrome extension did not answer before the command deadline" })
         return result
+      })
+
+      const writeExport = Effect.fn("Browser.writeExport")(function* (tab: MutableTab, data: string) {
+        return yield* Effect.tryPromise({
+          try: async () => {
+            const bytes = Buffer.byteLength(data, "utf8")
+            if (bytes > Browser.MAX_EXPORT_BYTES) throw new Error("Export exceeds the 8 MiB limit")
+            const directory = join(Global.Path.data, "browser-exports")
+            await mkdir(directory, { recursive: true, mode: 0o700 })
+            const name = `${(tab.title || "page").replace(/[^a-zA-Z0-9._-]+/g, "-").slice(0, 64) || "page"}-${Date.now()}-${randomBytes(3).toString("hex")}.mhtml`
+            const path = join(directory, name)
+            await writeFile(path, data, { encoding: "utf8", mode: 0o600 })
+            return { path, bytes }
+          },
+          catch: (cause) =>
+            new BridgeError({
+              message: bounded(cause instanceof Error ? cause.message : "Browser export could not be saved", 1024),
+            }),
+        })
       })
 
       const open = Effect.fn("Browser.open")(function* (input: OpenInput) {
@@ -538,6 +723,17 @@ export const layer = (options: Options = {}) =>
         if (!("status" in result) || result.status !== "completed")
           return yield* new BridgeError({ message: "Chrome tab close did not settle" })
         return yield* Effect.void
+      })
+
+      const deliver = Effect.fn("Browser.deliver")(function* (input: CloseInput) {
+        const { current, tab } = yield* requireTab(input.sessionID, input.tabID)
+        if (tab.mode !== "owned")
+          return yield* new OwnershipError({ message: "Only agent-created tabs can be marked deliverable" })
+        if (tab.generation !== input.generation)
+          return yield* new FenceError({ message: "Chrome bridge generation is stale" })
+        tab.deliverable = true
+        current.transport.send({ type: "deliver", tabID: tab.id, generation: current.generation })
+        return publicTab(tab, input.sessionID)
       })
 
       const relinquishTab = Effect.fn("Browser.relinquishTab")(function* (
@@ -615,10 +811,28 @@ export const layer = (options: Options = {}) =>
           tab.observationRevision !== input.observationRevision
         )
           return yield* new FenceError({ message: "Chrome tab observation is stale; observe again" })
-        const element = tab.elements.get(input.ref)
+        const element = BrowserOperation.resolveElement(tab.elements, { ref: input.ref })
         if (!element || element.disabled)
           return yield* new FenceError({ message: "Semantic element reference is stale or disabled" })
         return element.destination
+      })
+
+      const elementFrame = Effect.fn("Browser.elementFrame")(function* (
+        input: Parameters<Interface["elementFrame"]>[0],
+      ) {
+        const { current, tab } = yield* requireTab(input.sessionID, input.tabID)
+        if (current.paused || tab.status !== "shared")
+          return yield* new FenceError({ message: "Chrome tab control is paused" })
+        if (
+          tab.generation !== input.generation ||
+          tab.documentGeneration !== input.documentGeneration ||
+          tab.observationRevision !== input.observationRevision
+        )
+          return yield* new FenceError({ message: "Chrome tab observation is stale; observe again" })
+        const element = BrowserOperation.resolveElement(tab.elements, { ref: input.ref })
+        if (!element || element.disabled)
+          return yield* new FenceError({ message: "Semantic element reference is stale or disabled" })
+        return element.frame
       })
 
       const actionIdentity: Interface["actionIdentity"] = Effect.fn("Browser.actionIdentity")(function* (input) {
@@ -657,17 +871,27 @@ export const layer = (options: Options = {}) =>
           tab.observationRevision !== input.observationRevision
         )
           return yield* new FenceError({ message: "Chrome tab observation is stale; observe again" })
-        if (input.action.type === "click" || input.action.type === "type") {
-          const element = tab.elements.get(input.action.ref)
-          if (!element) return yield* new FenceError({ message: "Semantic element reference is stale" })
-          if (element.disabled) return yield* new FenceError({ message: "Semantic element is disabled" })
+        const classification = BrowserOperation.classify(input.action)
+        const resolvedAction = yield* resolveTarget(input.action, tab.elements)
+        if (input.action.type === "upload") {
+          const uploadPaths = input.action.paths
+          yield* Effect.tryPromise({
+            try: async () => {
+              for (const path of uploadPaths) {
+                if (!isAbsolute(path)) throw new Error("Upload paths must be absolute")
+                const info = await stat(path)
+                if (!info.isFile()) throw new Error("Upload path is not a regular file")
+              }
+            },
+            catch: () => new FenceError({ message: "Upload file does not exist or is not a regular file" }),
+          })
         }
         const destination = yield* Effect.try({
           try: () =>
             input.action.type === "navigate"
               ? safePage(input.action.url)
               : input.action.type === "click"
-                ? tab.elements.get(input.action.ref)?.destination
+                ? BrowserOperation.resolveElement(tab.elements, input.action)?.destination
                 : undefined,
           catch: () => new FenceError({ message: "Only credential-free HTTP and HTTPS navigation is supported" }),
         })
@@ -675,21 +899,27 @@ export const layer = (options: Options = {}) =>
           ...((input.action.type === "group" || input.action.type === "ungroup")
             ? input.action.tabIDs.map((id) => current.tabs.get(id)!.page.origin) : [])])]
         if (tab.mode === "owned") tab.allowedOrigins = new Set(allowedOrigins)
+        const actionRef = "ref" in resolvedAction ? resolvedAction.ref : undefined
+        const targetElement = actionRef ? tab.elements.get(actionRef) : undefined
+        const frameOrigins = [...new Set([...(tab.frameOrigins ?? []),
+          ...(targetElement?.frame ? [targetElement.frame.origin] : [])])]
         const deferred = yield* Deferred.make<Observation | ActionResult, BridgeError>()
+        const pendingAction: Pending = {
+          kind: "action",
+          callID: input.callID,
+          tabID: input.tabID,
+          sessionID: input.sessionID,
+          generation: input.generation,
+          documentGeneration: input.documentGeneration,
+          mutation: classification.mutation,
+          fingerprint,
+          actionType: input.action.type,
+          deferred,
+          timedOut: false,
+        }
         const result = yield* dispatch(
           current,
-          {
-            kind: "action",
-            callID: input.callID,
-            tabID: input.tabID,
-            sessionID: input.sessionID,
-            generation: input.generation,
-            documentGeneration: input.documentGeneration,
-            mutation: ["navigate", "click", "type", "group", "ungroup"].includes(input.action.type),
-            fingerprint,
-            deferred,
-            timedOut: false,
-          },
+          pendingAction,
           {
             type: "action",
             callID: input.callID,
@@ -698,7 +928,8 @@ export const layer = (options: Options = {}) =>
             documentGeneration: input.documentGeneration,
             observationRevision: input.observationRevision,
             allowedOrigins,
-            action: input.action,
+            frameOrigins,
+            action: resolvedAction,
           },
           input.action.type === "group" || input.action.type === "ungroup"
             ? input.action.tabIDs.flatMap((id) => current.tabs.get(id) ?? [])
@@ -706,8 +937,14 @@ export const layer = (options: Options = {}) =>
         )
         if (!("status" in result))
           return yield* new BridgeError({ message: "Extension returned an observation for action" })
-        remember(current, fingerprint, result, settlementKey)
-        return { ...result, tab: { ...result.tab, sessionID: input.sessionID } }
+        let finalResult = result
+        if (input.action.type === "export" && result.status === "completed") {
+          const exportData = pendingAction.kind === "action" ? pendingAction.exportData : undefined
+          if (!exportData) return yield* new BridgeError({ message: "Extension returned no MHTML data for export" })
+          finalResult = { ...result, savedFile: yield* writeExport(tab, exportData) }
+        }
+        remember(current, fingerprint, finalResult, settlementKey)
+        return { ...finalResult, tab: { ...finalResult.tab, sessionID: input.sessionID } }
       })
 
       const control = Effect.fn("Browser.control")(function* (
@@ -800,6 +1037,7 @@ export const layer = (options: Options = {}) =>
           generation: nextGeneration++,
           transport: input.transport,
           tabs: new Map(),
+          departed: new Map(),
           settlements: new Map(),
           openCalls: new Map(),
           closeCalls: new Set(),
@@ -827,10 +1065,22 @@ export const layer = (options: Options = {}) =>
         ) {
           if (connection !== current || !current.connected) return
           if (message.type === "pong") return
+          if (message.type === "history_result" || message.type === "history_error") {
+            const historyPending = current.historyPending
+            if (!historyPending || historyPending.callID !== message.callID || message.generation !== current.generation) return
+            current.historyPending = undefined
+            Deferred.doneUnsafe(
+              historyPending.deferred,
+              message.type === "history_error"
+                ? Effect.fail(new BridgeError({ message: bounded(message.message, 1024) }))
+                : Effect.succeed(sanitizeHistory(message)),
+            )
+            return
+          }
           if (message.type === "profile_access") {
             current.profileGranted = message.enabled
             if (!message.enabled)
-              for (const tab of current.tabs.values()) if (tab.mode === "profile") current.tabs.delete(tab.id)
+              for (const tab of current.tabs.values()) if (tab.mode === "profile") depart(current, tab, "access_revoked")
             return
           }
           if (message.type === "forget") {
@@ -855,6 +1105,8 @@ export const layer = (options: Options = {}) =>
               })
               return
             }
+            const predecessor = message.replaces === undefined ? undefined : current.departed.get(message.replaces)
+            if (predecessor?.mode === "profile") predecessor.successorID = message.tabID
             current.tabs.set(message.tabID, {
               id: message.tabID,
               sessionID: current.sessionID,
@@ -872,7 +1124,8 @@ export const layer = (options: Options = {}) =>
           }
           if (message.type === "revoked") {
             if (current.pending?.tabID === message.tabID) failPending(current, "Chrome tab was revoked")
-            current.tabs.delete(message.tabID)
+            const revoked = current.tabs.get(message.tabID)
+            if (revoked) depart(current, revoked, message.reason, message.detachReason)
             return
           }
           const pending = current.pending
@@ -939,7 +1192,7 @@ export const layer = (options: Options = {}) =>
             const page = safePageMaybe(message.url)
             if (!page) return
             if (tab.mode === "owned" && !tab.allowedOrigins?.has(page.origin)) {
-              current.tabs.delete(tab.id)
+              depart(current, tab, "navigated")
               current.transport.send({ type: "close", callID: "unapproved-origin", tabID: tab.id, generation: current.generation })
               return
             }
@@ -990,7 +1243,7 @@ export const layer = (options: Options = {}) =>
           }
           if (message.type === "closed" && pending.kind === "close") {
             const result: ActionResult = { callID: pending.callID, tab: publicTab(tab, pending.sessionID), status: "completed" }
-            current.tabs.delete(tab.id)
+            depart(current, tab, "closed")
             Deferred.doneUnsafe(pending.deferred, Effect.succeed(result))
             current.pending = undefined
             return
@@ -1010,13 +1263,28 @@ export const layer = (options: Options = {}) =>
             tab.pageIdentity = Hash.sha256(message.url)
             tab.documentGeneration = observation.documentGeneration
             tab.observationRevision = observation.revision
-            tab.elements = new Map(observation.elements.map((element) => [element.ref, { ...element,
-              identity: BrowserOperation.elementIdentity(message.url, element, message.elements.find((raw) => raw.ref === element.ref)?.destination) }]))
+            tab.elements = new Map(observation.elements.map((element) => {
+              const raw = message.elements.find((candidate) => candidate.ref === element.ref)
+              return [element.ref, { ...element,
+                identity: BrowserOperation.elementIdentity(raw?.frame ?? message.url, element, raw?.destination) }]
+            }))
+            tab.frameOrigins = new Set([...(tab.frameOrigins ?? []),
+              ...(observation.frames ?? []).map((frame) => frame.page.origin),
+              ...observation.elements.flatMap((element) => element.frame ? [element.frame.origin] : [])])
             Deferred.doneUnsafe(pending.deferred, Effect.succeed(observation))
             current.pending = undefined
             return
           }
           if (message.type !== "result" || pending.kind !== "action") return
+          if (message.data !== undefined && Buffer.byteLength(message.data, "utf8") > Browser.MAX_EXPORT_BYTES) {
+            Deferred.doneUnsafe(
+              pending.deferred,
+              Effect.fail(new BridgeError({ message: "Extension returned an export larger than the 8 MiB limit" })),
+            )
+            current.pending = undefined
+            return
+          }
+          if (message.data !== undefined) pending.exportData = message.data
           const page = safePageMaybe(message.url)
           if (!page) {
             Deferred.doneUnsafe(
@@ -1045,8 +1313,15 @@ export const layer = (options: Options = {}) =>
             message: message.message,
             capture: message.capture,
             groupID: message.groupID,
+            text: message.text === undefined ? undefined : boundedUtf8Text(message.text, Browser.MAX_CLIPBOARD_BYTES),
+            download: sanitizeDownload(message.download),
+            logs: sanitizeLogs(message.logs),
+            webmcpTools: sanitizeWebMcpTools(message.webmcpTools),
+            dialog: sanitizeDialog(message.dialog),
+            control: BrowserOperation.sanitizeControl(message.control),
+            frame: message.frame === undefined ? undefined : safePageMaybe(message.frame),
           }
-          remember(current, pending.fingerprint, result, `${pending.sessionID}\0${pending.callID}`)
+          if (pending.actionType !== "export") remember(current, pending.fingerprint, result, `${pending.sessionID}\0${pending.callID}`)
           Deferred.doneUnsafe(pending.deferred, Effect.succeed(result))
           current.pending = undefined
         })
@@ -1147,7 +1422,7 @@ export const layer = (options: Options = {}) =>
         return { sessionID: trust.sessionID, serverID: trust.serverID, secret: undefined }
       })
 
-      return Service.of({ status, list, start, open, close, release, observe, clickDestination, actionIdentity, action, control, stop, forget, attach })
+      return Service.of({ status, list, tabState, start, open, close, deliver, release, observe, clickDestination, elementFrame, actionIdentity, action, history, control, stop, forget, attach })
     }),
   )
 
@@ -1209,7 +1484,107 @@ function actionFingerprint(input: ActionInput) {
   if (input.action.type === "click") return JSON.stringify([...fence, "click", input.action.ref])
   if (input.action.type === "type") return JSON.stringify([...fence, "type", input.action.ref, input.action.text])
   if (input.action.type === "scroll") return JSON.stringify([...fence, "scroll", input.action.deltaY])
-  return JSON.stringify([...fence, "capture"])
+  return JSON.stringify([...fence, input.action])
+}
+
+const utf8Encoder = new TextEncoder()
+
+function boundedUtf8Text(input: string, bytes: number) {
+  if (utf8Encoder.encode(input).byteLength <= bytes) return input
+  let used = 0
+  let output = ""
+  for (const char of input) {
+    const size = utf8Encoder.encode(char).byteLength
+    if (used + size > bytes) break
+    used += size
+    output += char
+  }
+  return output
+}
+
+function sanitizeDownload(
+  download: Extract<BrowserProtocol.ClientMessage, { readonly type: "result" }>["download"],
+): Browser.DownloadInfo | undefined {
+  if (!download) return undefined
+  const count = (value: number | undefined) =>
+    value !== undefined && Number.isFinite(value) && value >= 0 ? Math.floor(value) : undefined
+  return {
+    filename: bounded(download.filename, 1024),
+    state: bounded(download.state, 32),
+    bytesReceived: count(download.bytesReceived),
+    totalBytes: count(download.totalBytes),
+    mime: download.mime ? bounded(download.mime, 128) : undefined,
+  }
+}
+
+function sanitizeLogs(logs: Extract<BrowserProtocol.ClientMessage, { readonly type: "result" }>["logs"]) {
+  if (!logs) return undefined
+  return logs.slice(0, Browser.MAX_LOG_ENTRIES).map((entry) => ({
+    level: bounded(entry.level, 16),
+    text: bounded(entry.text, Browser.MAX_NAME_LENGTH),
+    frame: entry.frame ? safePageMaybe(entry.frame) : undefined,
+  }))
+}
+
+function sanitizeWebMcpTools(tools: Extract<BrowserProtocol.ClientMessage, { readonly type: "result" }>["webmcpTools"]) {
+  if (!tools) return undefined
+  return tools.slice(0, Browser.MAX_LOG_ENTRIES).map((tool) => ({
+    name: bounded(tool.name, 128),
+    description: tool.description ? bounded(tool.description, Browser.MAX_NAME_LENGTH) : undefined,
+  }))
+}
+
+function sanitizeHistory(
+  message: Extract<BrowserProtocol.ClientMessage, { readonly type: "history_result" }>,
+): HistoryResult {
+  const entries: Browser.HistoryEntry[] = []
+  for (const entry of message.entries) {
+    try {
+      const url = new URL(entry.url)
+      if (!["http:", "https:"].includes(url.protocol) || url.username || url.password) continue
+      entries.push({
+        url: boundedUtf8Text(url.toString(), 2048),
+        title: bounded(entry.title, Browser.MAX_TITLE_LENGTH),
+        lastVisitTime: Number.isFinite(entry.lastVisitTime) && entry.lastVisitTime >= 0 ? Math.floor(entry.lastVisitTime) : 0,
+        visitCount:
+          entry.visitCount !== undefined && Number.isFinite(entry.visitCount) && entry.visitCount >= 0
+            ? Math.floor(entry.visitCount)
+            : undefined,
+      })
+    } catch {}
+    if (entries.length >= Browser.MAX_HISTORY_RESULTS) break
+  }
+  return { entries }
+}
+
+function sanitizeDialog(
+  dialog: Extract<BrowserProtocol.ClientMessage, { readonly type: "result" }>["dialog"],
+): Browser.DialogInfo | undefined {
+  if (!dialog) return undefined
+  if (!["alert", "confirm", "prompt", "beforeunload"].includes(dialog.kind)) return undefined
+  return {
+    kind: dialog.kind as Browser.DialogInfo["kind"],
+    message: bounded(dialog.message, Browser.MAX_NAME_LENGTH),
+    defaultPrompt: dialog.defaultPrompt ? bounded(dialog.defaultPrompt, Browser.MAX_NAME_LENGTH) : undefined,
+  }
+}
+
+function resolveTarget(action: Browser.Action, elements: ReadonlyMap<string, BrowserOperation.Element>) {
+  return Effect.gen(function* () {
+    if (action.type !== "wait" && !BrowserOperation.isElementAction(action)) return action
+    if (action.locator !== undefined && !BrowserOperation.parseLocator(action.locator))
+      return yield* new FenceError({ message: "Locator is malformed" })
+    if (action.type === "wait") {
+      if (action.ref === undefined) return action
+      const { locator: _locator, ...wait } = action
+      return wait
+    }
+    const element = BrowserOperation.resolveElement(elements, action)
+    if (!element) return yield* new FenceError({ message: "Semantic element reference is stale" })
+    if (element.disabled) return yield* new FenceError({ message: "Semantic element is disabled" })
+    const { locator: _locator, ...target } = action
+    return { ...target, ref: element.ref } as BrowserOperation.ElementAction
+  })
 }
 
 function sanitizeObservation(
@@ -1223,8 +1598,27 @@ function sanitizeObservation(
     name: bounded(element.name, Browser.MAX_NAME_LENGTH),
     description: element.description ? bounded(element.description, Browser.MAX_NAME_LENGTH) : undefined,
     disabled: element.disabled,
+    checked: element.checked,
+    pressed: element.pressed,
+    expanded: element.expanded,
+    selected: element.selected,
+    ...(element.sensitive || element.value === undefined ? {} : { value: bounded(element.value, Browser.MAX_NAME_LENGTH) }),
+    sensitive: element.sensitive,
+    locator: element.locator ? bounded(element.locator, Browser.MAX_LOCATOR_LENGTH) : undefined,
     destination: element.destination ? safePageMaybe(element.destination) : undefined,
+    frame: element.frame ? safePageMaybe(element.frame) : undefined,
   }))
+  const texts = (message.texts ?? []).slice(0, Browser.MAX_OBSERVATION_TEXTS).map((text) => ({
+    role: bounded(text.role, 64),
+    name: bounded(text.name, Browser.MAX_NAME_LENGTH),
+    frame: text.frame ? safePageMaybe(text.frame) : undefined,
+  }))
+  const frames = (message.frames ?? [])
+    .slice(0, Browser.MAX_OBSERVATION_FRAMES)
+    .flatMap((frame) => {
+      const framePage = safePageMaybe(frame.url)
+      return framePage ? [{ page: framePage, observed: frame.observed }] : []
+    })
   return {
     tabID: message.tabID,
     generation: message.generation,
@@ -1233,6 +1627,12 @@ function sanitizeObservation(
     title: bounded(message.title, Browser.MAX_TITLE_LENGTH),
     page,
     elements,
-    truncated: message.truncated || message.elements.length > Browser.MAX_OBSERVATION_ELEMENTS,
+    ...(texts.length ? { texts } : {}),
+    ...(frames.length ? { frames } : {}),
+    truncated:
+      message.truncated ||
+      message.elements.length > Browser.MAX_OBSERVATION_ELEMENTS ||
+      (message.texts?.length ?? 0) > Browser.MAX_OBSERVATION_TEXTS ||
+      (message.frames?.length ?? 0) > Browser.MAX_OBSERVATION_FRAMES,
   }
 }

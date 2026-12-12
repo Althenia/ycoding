@@ -309,6 +309,23 @@ test("usage operations are global and validate refresh and bounded ReportInput",
     expect(parseClientMessage(JSON.stringify({ type: "request", id: "r", operation, sessionID: "ses_1", input: operation === "usage.report" ? { group: "model" } : undefined })).ok).toBe(false)
 })
 
+test("usage.dashboard is one global read that validates each provided bounded report and a one-shot refresh", () => {
+  const input = { daily: { group: "day", timeZone: "UTC", from: 0, to: 10 }, monthly: { group: "month" }, breakdown: { group: "provider-model", limit: 25 } }
+  const parse = (value: unknown, sessionID?: string) => parseClientMessage(JSON.stringify({ type: "request", id: "r", operation: "usage.dashboard", ...(sessionID ? { sessionID } : {}), ...(value === undefined ? {} : { input: value }) }))
+  expect(parse(input)).toMatchObject({ ok: true })
+  expect(parse({ ...input, refresh: true })).toMatchObject({ ok: true })
+  expect(parse({ ...input, refresh: false })).toMatchObject({ ok: true })
+  for (const slots of [{}, { refresh: true }, { breakdown: input.breakdown }, { daily: input.daily, monthly: input.monthly }]) expect(parse(slots)).toMatchObject({ ok: true })
+  for (const bad of [
+    undefined, [], { ...input, extra: 1 }, { daily: "day" }, { breakdown: { group: "provider-model", limit: 201 } }, { ...input, refresh: "true" },
+    { ...input, daily: { group: "day", from: 10, to: 10 } }, { ...input, monthly: { group: "month", limit: 201 } },
+    { ...input, breakdown: { group: "secret" } }, { ...input, daily: { group: "day", timeZone: "" } },
+    { ...input, breakdown: { group: "provider-model", directory: "/private" } }, { ...input, daily: "day" },
+  ]) expect(parse(bad)).toMatchObject({ ok: false, error: { code: "invalid_message" } })
+  expect(parse(input, "ses_1").ok).toBe(false)
+  expect(remoteOperationAccess["usage.dashboard"]).toBe("read")
+})
+
 test("incident operations classify as read except guidance clear, and none requires a Session", () => {
   expect(remoteOperationAccess["incident.report"]).toBe("read")
   expect(remoteOperationAccess["incident.recent"]).toBe("read")
@@ -371,7 +388,7 @@ test("incident wire types carry canonical Schema shapes with plain string identi
   } satisfies RemoteIncidentReport
   const recent = {
     data: { items: [{ id: "inc_1", time: 1, kind: "fallback", category: "rate_limit", ruleIDs: [], agent: "build", variant: "high", profile: "work",
-      target: { id: "n", providerID: "q", variant: "low", profile: "w" }, decidedBy: "human" }] },
+      target: { id: "n", providerID: "q", variant: "low", profile: "w" }, decidedBy: "client" }] },
   } satisfies RemoteIncidentRecent
   const guidance = { data: { text: "note", clearedAt: 5, enabled: true } } satisfies RemoteIncidentGuidance
   const reportInput = { group: "agent", from: 1, to: 2, offset: 0, limit: 5 } satisfies RemoteIncidentReportInput
@@ -473,6 +490,8 @@ describe("remote envelope: request", () => {
       ["session.skill", { skill: "test", resume: false }, "ses_1"],
       ["session.create", { id: "ses_new", workspace: "wsp_1", agent: "build", model: { providerID: "openai", id: "gpt" } }],
       ["session.create", { id: "ses_new", workspace: "wsp_1", model: { providerID: "openai", id: "gpt", profile: "work" } }],
+      ["session.create", { id: "ses_new", workspace: "wsp_1", title: "Release review" }],
+      ["session.create", { id: "ses_new", workspace: "wsp_1", title: "😀".repeat(120) }],
       ["session.prompt", { text: "test", files: [{ uri: "file:///work/a.ts" }], agents: [{ name: "build" }], resume: false }, "ses_1"],
     ] as const) {
       const request = { type: "request", id: "a", operation, ...(sessionID === undefined ? {} : { sessionID }), ...(input === undefined ? {} : { input }) }
@@ -484,6 +503,10 @@ describe("remote envelope: request", () => {
       ["workspace.file.find", { workspace: "wsp_1", query: "" }],
       ["workspace.file.find", { workspace: "wsp_1", query: "x", limit: 51 }],
       ["session.create", { id: "ses_new", workspace: "wsp_1", model: { providerID: "a", id: "b", secret: "x" } }],
+      ...["", " ", " Padded", "Padded ", "Bell\u0007", "Line\nbreak", "Bidi\u202eflip", "x".repeat(121), "😀".repeat(121)]
+        .map((title) => ["session.create", { id: "ses_new", workspace: "wsp_1", title }] as const),
+      ["session.create", { id: "ses_new", workspace: "wsp_1", title: 42 }],
+      ["session.create", { id: "ses_new", workspace: "wsp_1", title: null }],
     ] as const) expect(parseClientMessage(JSON.stringify({ type: "request", id: "a", operation, input }))).toMatchObject({ ok: false, error: { code: "invalid_message" } })
     expect(parseClientMessage(JSON.stringify({ type: "request", id: "a", operation: "session.switchModel", sessionID: "ses_1", input: { model: { providerID: "a", id: "b", profile: "" } } })))
       .toMatchObject({ ok: false, error: { code: "invalid_message" } })
@@ -781,24 +804,18 @@ describe("remote envelope: event, advertisement, heartbeat", () => {
 describe("remote operations", () => {
   test("exposes exactly the session operations the relay proxies", () => {
     expect(remoteOperations).toEqual([
-      "local.app.register",
-      "local.app.list",
-      "local.app.revoke",
-      "local.app.open",
-      "local.app.status",
-      "local.app.http",
-      "artifact.demo.preview",
-      "artifact.demo.export",
       "provider.auth.list",
       "provider.auth.key",
       "provider.auth.begin",
       "provider.auth.status",
       "provider.auth.complete",
       "provider.auth.cancel",
+      "provider.auth.refresh",
       "workspace.list",
       "session.list",
       "session.active",
       "session.get",
+      "session.delete",
       "session.messages",
       "session.capturedChanges.list",
       "session.compaction.list",
@@ -851,6 +868,11 @@ describe("remote operations", () => {
       "session.switchModel",
       "session.switchAgent",
       "session.command",
+      "dots.get",
+      "dots.set",
+      "dots.attach",
+      "dots.detach",
+      "dots.remove",
       "session.skill",
       "usage.providers",
       "usage.summary",
@@ -859,10 +881,17 @@ describe("remote operations", () => {
       "session.promptCosts",
       "session.taskCosts",
       "usage.forecast",
+      "usage.dashboard",
       "incident.report",
       "incident.recent",
       "incident.guidance",
       "incident.guidance.clear",
+      "coordination.settings",
+      "coordination.list",
+      "coordination.create",
+      "coordination.get",
+      "coordination.update",
+      "coordination.delete",
       "machine.keepAwake.get",
     "machine.keepAwake.set",
     "machine.telemetry.consent.get",
@@ -892,6 +921,14 @@ describe("remote operations", () => {
     expect(RemoteProtocolVersion).toBe(4)
     expect(RemoteWebSocketPath).toEqual({ client: "/ws/v4/client", agent: "/ws/v4/agent" })
     expect(parseClientMessage('{"type":"request","id":"r","operation":"session.question.list","sessionID":"ses_1"}').ok).toBe(false)
+  })
+
+  test("bounds Dots request budgets inside the client default and above the work they cover", () => {
+    const [observe, status, connect, attach] = [RemoteLimits.dotsComputerObserveMs, RemoteLimits.dotsStatusMs, RemoteLimits.dotsConnectMs, RemoteLimits.dotsAttachMs]
+    expect(observe).toBeLessThan(status)
+    expect(status).toBeLessThanOrEqual(30_000)
+    expect(attach).toBeGreaterThan(2 * observe + connect)
+    expect(attach).toBeLessThanOrEqual(2 * 60_000)
   })
 
   test("validates a complete bounded unique status frame on the agent surface", () => {

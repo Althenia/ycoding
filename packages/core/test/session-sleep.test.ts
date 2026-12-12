@@ -1,5 +1,6 @@
 import { describe, expect } from "bun:test"
 import { Context, Deferred, Effect, Exit, Fiber, Layer, Schema, Scope } from "effect"
+import { ChildProcess } from "effect/unstable/process"
 import { eq } from "drizzle-orm"
 import path from "path"
 import { Database } from "@ycoding-ai/core/database/database"
@@ -47,7 +48,7 @@ let decisionCalls = 0
 const keepAwake = Layer.effect(
   KeepAwake.Service,
   Effect.gen(function* () {
-    const awake = yield* KeepAwake.make({ spawner: yield* AppProcess.Service, platform: "linux", pid: process.pid, clamshell: { set: () => "unsupported" }, systemSleep: { permitted: Effect.succeed(false), set: () => Effect.succeed("off") } })
+    const awake = yield* KeepAwake.make({ spawner: yield* AppProcess.Service, platform: "linux", pid: process.pid, userActivity: { set: () => "unsupported" }, clamshell: { set: () => "unsupported" }, systemSleep: { permitted: Effect.succeed(false), set: () => Effect.succeed("off") } })
     return KeepAwake.Service.of({
       ...awake,
       hold: (id) =>
@@ -164,14 +165,15 @@ describe("Session sleep", () => {
   it.effect("sleep defers pending reviews across family Locations into the review box", () => Effect.gen(function* () {
     const session = yield* Session.Service
     const root = yield* session.create({ location: yield* tmpLocation })
+    yield* session.autonomy.set({ sessionID: root.id, guardrails: "yolo" })
     const child = yield* session.create({ parentID: root.id })
     const other = yield* session.create({ location: root.location })
     const events = yield* EventRuntime.Service
     const childLocation = yield* tmpLocation
     yield* events.publish(SessionEvent.Moved, { sessionID: child.id, location: childLocation })
     const locations = yield* LocationServiceMap.Service
-    const rootGuardrail = yield* SessionGuardrail.Service.pipe(Effect.provide(locations.get(root.location)))
-    const childGuardrail = yield* SessionGuardrail.Service.pipe(Effect.provide(locations.get(childLocation)))
+    const rootGuardrail = yield* SessionGuardrail.Service.pipe(Effect.provide(locations.get(root.location, [LocationServiceMap.full])))
+    const childGuardrail = yield* SessionGuardrail.Service.pipe(Effect.provide(locations.get(childLocation, [LocationServiceMap.full])))
     const plain = yield* requestReview(rootGuardrail, root.id)
     const unrelated = yield* requestReview(rootGuardrail, other.id)
     const escalatedRoot = yield* requestReview(rootGuardrail, root.id)
@@ -203,8 +205,8 @@ describe("Session sleep", () => {
     yield* events.publish(SessionEvent.Moved, { sessionID: unavailable.id, location: locationFor(path.join(root.location.directory, "unavailable")) })
     yield* events.publish(SessionEvent.Moved, { sessionID: child.id, location: childLocation })
     const locations = yield* LocationServiceMap.Service
-    const rootGuardrail = yield* SessionGuardrail.Service.pipe(Effect.provide(locations.get(root.location)))
-    const childGuardrail = yield* SessionGuardrail.Service.pipe(Effect.provide(locations.get(childLocation)))
+    const rootGuardrail = yield* SessionGuardrail.Service.pipe(Effect.provide(locations.get(root.location, [LocationServiceMap.full])))
+    const childGuardrail = yield* SessionGuardrail.Service.pipe(Effect.provide(locations.get(childLocation, [LocationServiceMap.full])))
     const waitingRoot = yield* requestReview(rootGuardrail, root.id)
     const waitingChild = yield* requestReview(childGuardrail, child.id)
     expect((yield* session.autonomy.set({ sessionID: root.id, sleep: true })).sleep).toBeDefined()
@@ -260,7 +262,7 @@ describe("Session sleep", () => {
       )
       yield* events.publish(SessionEvent.Task.Updated, { sessionID: child.id, change: { type: "started" } })
       yield* sessions.autonomy.set({ sessionID: root.id, sleep: true })
-      yield* sessions.autonomy.set({ sessionID: child.id, yolo: true })
+      yield* sessions.autonomy.set({ sessionID: child.id, answers: "yolo" })
       const orchestration = yield* SessionOrchestration.Service
       decisionConfidence = 0.9
       expect(
@@ -302,7 +304,7 @@ describe("Session sleep", () => {
       )
       yield* events.publish(SessionEvent.Task.Updated, { sessionID: child.id, change: { type: "started" } })
       yield* sessions.autonomy.set({ sessionID: root.id, sleep: true })
-      yield* sessions.autonomy.set({ sessionID: child.id, autoAnswer: true })
+      yield* sessions.autonomy.set({ sessionID: child.id, answers: "auto" })
       const orchestration = yield* SessionOrchestration.Service
       decisionCalls = 0
       expect(
@@ -377,8 +379,8 @@ describe("Session sleep", () => {
       const session = yield* Session.Service
       const root = yield* session.create({ location: yield* tmpLocation })
       const child = yield* session.create({ parentID: root.id })
-      yield* session.autonomy.set({ sessionID: child.id, yolo: true })
-      expect((yield* session.autonomy.get(child.id)).yolo).toBe(true)
+      yield* session.autonomy.set({ sessionID: child.id, permissions: "yolo", guardrails: "yolo", answers: "yolo" })
+      expect(yield* session.autonomy.get(child.id)).toMatchObject({ permissions: "yolo", guardrails: "yolo", answers: "yolo" })
       yield* session.autonomy.set({ sessionID: child.id, sleep: true })
       expect(held).toEqual([root.id])
       expect((yield* session.autonomy.get(child.id)).sleep).toEqual({})
@@ -412,7 +414,7 @@ describe("Session sleep", () => {
       const root = yield* session.create({ location: locationFor(directory.path) })
       const locations = yield* LocationServiceMap.Service
       yield* PluginSupervisor.Service.use((supervisor) => supervisor.flush).pipe(
-        Effect.provide(locations.get(root.location)),
+        Effect.provide(locations.get(root.location, [LocationServiceMap.full])),
       )
       yield* session.autonomy.set({ sessionID: root.id, sleep: true })
       yield* session.command({ sessionID: root.id, command: "note", origin: "plugin", resume: false })
@@ -467,20 +469,28 @@ describe("Session sleep", () => {
         yield* Effect.addFinalizer(() => Effect.promise(() => directory[Symbol.asyncDispose]()))
         const databasePath = path.join(directory.path, "sleep.db")
         const firstHeld = yield* Deferred.make<string>()
+        const activityCalls: boolean[][] = []
         const recording = (signal: typeof firstHeld) =>
           Layer.effect(
             KeepAwake.Service,
             Effect.gen(function* () {
+              const calls: boolean[] = []
+              activityCalls.push(calls)
               const awake = yield* KeepAwake.make({
                 spawner: yield* AppProcess.Service,
-                platform: "linux",
+                platform: "darwin",
                 pid: process.pid,
+                lidFile: path.join(directory.path, "lid.json"),
+                command: () => ChildProcess.make(process.execPath, ["-e", "setInterval(() => {}, 1000)"]),
+                userActivity: { set: (on) => { calls.push(on); return on ? "on" : "off" } },
                 clamshell: { set: () => "unsupported" },
                 systemSleep: { permitted: Effect.succeed(false), set: () => Effect.succeed("off") },
               })
               return KeepAwake.Service.of({
                 ...awake,
-                hold: (id) => awake.hold(id).pipe(Effect.tap(() => Deferred.succeed(signal, id))),
+                hold: (id) => awake.hold(id).pipe(Effect.tap((status) => Effect.sync(() => {
+                  expect(status).toMatchObject({ state: "on", display: "on", activity: "on", sleepHold: true })
+                })), Effect.tap(() => Deferred.succeed(signal, id))),
               })
             }),
           ).pipe(Layer.provide(LayerNode.compile(AppProcess.node)))
@@ -510,6 +520,7 @@ describe("Session sleep", () => {
         yield* first.autonomy.set({ sessionID: created.id, sleep: true })
         expect(yield* Deferred.await(firstHeld)).toBe(created.id)
         yield* Scope.close(firstScope, Exit.void)
+        expect(activityCalls.every((calls) => calls.at(-1) === false)).toBe(true)
         const secondHeld = yield* Deferred.make<string>()
         const secondScope = yield* Scope.make()
         yield* Effect.addFinalizer(() => Scope.close(secondScope, Exit.void))
@@ -518,6 +529,7 @@ describe("Session sleep", () => {
           Session.Service,
         )
         expect(yield* Deferred.await(secondHeld)).toBe(created.id)
+        expect(activityCalls.some((calls) => calls.at(-1) === true)).toBe(true)
         expect((yield* second.autonomy.get(created.id)).sleep).toEqual({})
       }),
     60_000,

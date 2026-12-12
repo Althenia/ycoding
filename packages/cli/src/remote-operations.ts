@@ -1,10 +1,7 @@
 export * as RemoteOperations from "./remote-operations"
 
-import { RemoteMcpDemo } from "./remote-mcp-demo"
-import type { RemoteMcpApps } from "./remote-mcp-apps"
-import type { McpEvents } from "@ycoding-ai/schema/mcp-events"
-
 import { createHash } from "node:crypto"
+import { Dots } from "@ycoding-ai/schema/dots"
 import { realpath, stat } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { basename, isAbsolute, relative, resolve, sep } from "node:path"
@@ -15,11 +12,12 @@ import { capturedChildSessionIDs, summarizeCapturedChanges } from "@ycoding-ai/c
 import { SessionOrchestrationIdentity } from "@ycoding-ai/core/session/orchestration-identity"
 import {
   RemoteLimits,
-  localAppOperations,
+  readDotsComputerTarget,
   alertTitle,
   isRemoteLatencySample,
   isRemoteReviewItemID,
   isSessionID,
+  isSessionTitle,
   remoteError,
   remoteRecoveryChoices,
   parseProviderAuthInput,
@@ -34,6 +32,7 @@ import {
   type RemoteWorkspaceInfo,
   type RemoteFamilyActivity,
   type RemoteUsageReportInput,
+  type RemoteUsageDashboardInput,
   type RemoteIncidentGuidanceInput,
   type RemoteIncidentRecentInput,
   type RemoteIncidentReportInput,
@@ -45,6 +44,7 @@ import {
   LocalFailure,
   findSession,
   type LocalAutonomy,
+  type LocalAutonomyModes,
   type LocalLocation,
   type LocalPrompt,
   type LocalServer,
@@ -66,6 +66,7 @@ const unscopedOperations: ReadonlySet<RemoteOperation> = new Set([
   "usage.providers",
   "usage.summary",
   "usage.report",
+  "usage.dashboard",
   "incident.report",
   "incident.recent",
   "session.create",
@@ -554,11 +555,12 @@ async function workspaceList(input: OperationInput): Promise<readonly RemoteWork
 
 async function sessionWorkspaces(local: LocalServer, sessions: readonly SessionInfo[], cache?: OperationCache): Promise<readonly RemoteWorkspaceInfo[]> {
   const projects = new Map((await local.projectList()).map((project) => [project.id, project]))
-  const directories = [...new Set(sessions.map((session) => resolve(session.location.directory)))]
+  const visible = sessions.filter((session) => session.origin === undefined)
+  const directories = [...new Set(visible.map((session) => resolve(session.location.directory)))]
   if (cache !== undefined) for (const [directory, entry] of cache.directories) if (entry.expiresAt <= cache.now()) cache.directories.delete(directory)
   const permitted = new Set((await Promise.all(directories.map(async (directory) => await cachedWorkspaceDirectory(directory, cache) ? directory : undefined)))
     .filter((directory): directory is string => directory !== undefined))
-  return [...new Map(sessions.filter((session) => permitted.has(resolve(session.location.directory))).map((session) => {
+  return [...new Map(visible.filter((session) => permitted.has(resolve(session.location.directory))).map((session) => {
     const projectID = session.projectID
     const directory = resolve(session.location.directory)
     const id = workspaceKey(projectID, directory, session.location.workspaceID)
@@ -684,6 +686,11 @@ async function requireAgentMentions(local: LocalServer, location: LocalLocation,
     throw new OperationError("invalid_message", "Agent mention is unavailable at the Session Location")
 }
 
+function sessionTitle(value: unknown) {
+  if (!isSessionTitle(value)) throw new OperationError("invalid_message", `Title must be trimmed, nonblank, at most ${RemoteLimits.maxSessionTitleChars} characters, and free of control characters`)
+  return value
+}
+
 function modelSelection(value: unknown): ModelSelection {
   if (typeof value !== "object" || value === null || Array.isArray(value)) throw new OperationError("invalid_message", "Invalid model")
   if (Object.keys(value).some((key) => !["providerID", "id", "variant", "profile"].includes(key))) throw new OperationError("invalid_message", "Invalid model")
@@ -696,7 +703,9 @@ function modelSelection(value: unknown): ModelSelection {
     ...(profile === undefined ? {} : { profile: requireString(profile, "profile", 128) }) }
 }
 
-async function createRootSession(input: OperationInput, id: string, workspaceID: string, agent?: string, model?: ModelSelection): Promise<SessionInfo> {
+type RootChoices = { readonly agent?: string; readonly model?: ModelSelection; readonly title?: string }
+
+async function createRootSession(input: OperationInput, id: string, workspaceID: string, choices: RootChoices): Promise<SessionInfo> {
   const candidate = (await workspaceInventory(input)).find((item) => item.info.id === workspaceID)
   if (candidate === undefined) throw new OperationError("invalid_message", "Workspace is unavailable; refresh the workspace list and reopen it")
   if (!(await stat(candidate.location.directory).then((value) => value.isDirectory(), () => false)))
@@ -704,10 +713,10 @@ async function createRootSession(input: OperationInput, id: string, workspaceID:
   const currentProject = await input.local.projectCurrent(candidate.location)
   if (currentProject.id !== candidate.info.projectID)
     throw new OperationError("invalid_message", "Workspace project changed; refresh the workspace list and reopen it")
-  return adoptOrCreateRoot(input, id, candidate, agent, model)
+  return adoptOrCreateRoot(input, id, candidate, choices)
 }
 
-async function adoptOrCreateRoot(input: Pick<OperationInput, "local" | "sessions" | "signal">, id: string, candidate: WorkspaceCandidate, agent?: string, model?: ModelSelection): Promise<SessionInfo> {
+async function adoptOrCreateRoot(input: Pick<OperationInput, "local" | "sessions" | "signal">, id: string, candidate: WorkspaceCandidate, choices: RootChoices): Promise<SessionInfo> {
   const existing = input.sessions.snapshot().find((session) => session.id === id) ?? await findSession(input.local, id)
   if (existing !== undefined) {
     assertRootPlacement(existing, id, candidate)
@@ -717,7 +726,7 @@ async function adoptOrCreateRoot(input: Pick<OperationInput, "local" | "sessions
     return current
   }
 
-  const created = await input.local.createSession(id, candidate.location, agent, model)
+  const created = await input.local.createSession(id, candidate.location, choices.agent, choices.model, choices.title)
   assertRootPlacement(created, id, candidate)
   await input.sessions.add(id, locationInfo(created))
   const verified = await input.sessions.verify(id, input.signal)
@@ -759,9 +768,6 @@ export type OperationInput = {
   readonly subscriptions: SubscriptionRegistry
   readonly local: LocalServer
   readonly cache?: OperationCache
-  readonly demo?: ReturnType<typeof RemoteMcpDemo.create>
-  readonly apps?: ReturnType<typeof RemoteMcpApps.create>
-  readonly appContext?: McpEvents.RequestContext
 }
 
 export async function executeRemoteOperation(input: OperationInput): Promise<readonly RemoteResponse[]> {
@@ -778,43 +784,6 @@ async function settle(request: RemoteRequest, work: () => Promise<unknown>): Pro
     if (cause instanceof LocalFailure) return [failureFrame(request.id, ...localError(cause, request))]
     return [failureFrame(request.id, "internal_error", "The local agent could not complete the request")]
   }
-}
-
-export type DirectorySessionInput = Omit<OperationInput, "request" | "uploads" | "cache"> & {
-  readonly id: string
-  readonly home: string
-  readonly input: Readonly<Record<string, unknown>>
-}
-
-export async function executeRemoteDirectorySession(input: DirectorySessionInput): Promise<readonly RemoteResponse[]> {
-  return settle({ type: "request", id: input.id, operation: "session.create" }, async () => {
-    for (const key of Object.keys(input.input))
-      if (!["id", "directory", "agent", "model"].includes(key)) throw new OperationError("invalid_message", `Unknown input field "${key}"`)
-    const id = sessionID(input.input.id, "id")
-    const directory = requireString(input.input.directory, "directory", 4_096)
-    const agent = input.input.agent === undefined ? undefined : requireString(input.input.agent, "agent", 128)
-    const model = input.input.model === undefined ? undefined : modelSelection(input.input.model)
-    const location = { directory: await homeDescendant(input.home, directory) }
-    const current = await input.local.projectCurrent(location)
-    const candidate: WorkspaceCandidate = {
-      location,
-      info: { id: workspaceKey(current.id, location.directory), projectID: current.id, directory: location.directory, name: basename(location.directory) },
-    }
-    return { data: await adoptOrCreateRoot(input, id, candidate, agent, model) }
-  })
-}
-
-async function homeDescendant(home: string, directory: string) {
-  if (!isAbsolute(directory)) throw new OperationError("invalid_message", "Directory must be an absolute path")
-  const root = await realpath(home).catch(() => undefined)
-  if (root === undefined) throw new OperationError("internal_error", "The home directory is unavailable")
-  const canonical = await realpath(directory).catch(() => undefined)
-  if (canonical === undefined || !(await stat(canonical).then((value) => value.isDirectory(), () => false)))
-    throw new OperationError("invalid_message", "Directory does not exist")
-  const path = relative(root, canonical)
-  if (path === "" || path === ".." || path.startsWith(`..${sep}`) || isAbsolute(path))
-    throw new OperationError("invalid_message", "Directory must be strictly below the home directory")
-  return canonical
 }
 
 async function run(input: OperationInput) {
@@ -834,34 +803,11 @@ async function run(input: OperationInput) {
   // Validation is complete before any local call, so a malformed request never
   // causes local side effects.
   const validated = validate(request)
-  if (validated.kind === "local.app") {
-    if (input.apps === undefined || input.appContext === undefined) return unknownOperation()
-    if (request.sessionID === undefined || await input.sessions.renew(request.sessionID) === undefined)
-      throw new OperationError("session_not_allowed", "Session is not available at its recorded location")
-    const { RemoteMcpApps } = await import("./remote-mcp-apps")
-    try {
-      return await input.apps.execute(validated.operation, {
-        sessionID: request.sessionID,
-        ...(request.input === undefined ? {} : { input: request.input }),
-      }, input.appContext, input.signal ?? new AbortController().signal)
-    } catch (error) {
-      if (error instanceof RemoteMcpApps.Error) throw new OperationError(
-        error.reason === "too_large" ? "message_too_large" : error.reason === "access_unavailable" ? "forbidden"
-          : error.reason === "rate_limited" ? "rate_limited" : error.reason === "authorization_unavailable" ? "agent_unavailable" : "invalid_message",
-        `Registered app request failed: ${error.reason}`,
-      )
-      throw error
-    }
-  }
-  if (validated.kind === "artifact.demo.preview" || validated.kind === "artifact.demo.export") {
-    if (!input.demo) return unknownOperation()
-    try {
-      return input.demo.data(validated.kind)
-    } catch (error) {
-      if (error instanceof RemoteMcpDemo.ExpiredError) throw new OperationError("invalid_message", "Demo resource expired")
-      throw error
-    }
-  }
+  if (validated.kind === "dots.get") return { data: await input.local.dotsGet() }
+  if (validated.kind === "dots.set") return { data: await input.local.dotsSet(validated.input) }
+  if (validated.kind === "dots.attach") return { data: await input.local.dotsAttach({ replaceOthers: validated.replaceOthers, ...(validated.expectedTarget === undefined ? {} : { expectedTarget: validated.expectedTarget }) }) }
+  if (validated.kind === "dots.detach") return { data: await input.local.dotsDetach(validated.input) }
+  if (validated.kind === "dots.remove") return { data: await input.local.dotsRemove(validated.input) }
   if (validated.kind === "workspace.list") return { data: validated.sessionsOnly
     ? await sessionWorkspaces(input.local, input.sessions.snapshot(), input.cache)
     : await workspaceList(input) }
@@ -873,7 +819,7 @@ async function run(input: OperationInput) {
     return validated.kind === "workspace.catalog" ? catalog(input.local, candidate.location) : findFiles(input.local, candidate.location, validated.query, validated.limit)
   }
   if (validated.kind === "session.create")
-    return { data: await createRootSession(input, validated.id, validated.workspace, validated.agent, validated.model) }
+    return { data: await createRootSession(input, validated.id, validated.workspace, { agent: validated.agent, model: validated.model, title: validated.title }) }
   if (validated.kind === "list") {
     const sessions = input.sessions.snapshot()
     if (validated.query.status === undefined && validated.query.order !== "active") return listPage(sessions, validated.query)
@@ -907,6 +853,7 @@ async function run(input: OperationInput) {
   if (validated.kind === "usage.providers") return { data: (await input.local.providerUsageList(validated.refresh)).data }
   if (validated.kind === "usage.summary") return { data: await input.local.usageSummary() }
   if (validated.kind === "usage.report") return { data: await input.local.usageReport(validated.input) }
+  if (validated.kind === "usage.dashboard") return { data: await input.local.usageDashboard(validated.input) }
   if (validated.kind === "usage.forecast" && validated.localScope === "backend") return { data: (await input.local.usageForecast("backend")).data }
   if (validated.kind === "incident.report") return { data: await input.local.incidentReport(validated.input) }
   if (validated.kind === "incident.recent") return { data: await input.local.incidentRecent(validated.input) }
@@ -918,6 +865,10 @@ async function run(input: OperationInput) {
   if (validated.kind === "keepAwake.set") return { data: await input.local.keepAwakeSet(validated.enabled) }
   if (validated.kind === "telemetryConsent.get") return { data: await input.local.telemetryConsentGet() }
   if (validated.kind === "telemetryConsent.set") return { data: await input.local.telemetryConsentSet({ enabled: validated.enabled, noticeVersion: 1 }) }
+  if (validated.kind === "coordination") {
+    const data = await executeCoordination(input, validated.operation, validated.input)
+    return validated.operation === "coordination.delete" ? {} : { data }
+  }
   if (!scopedOperation(request.operation)) return unknownOperation()
   const sessionID = request.sessionID
   if (sessionID === undefined) throw new OperationError("session_required", "Operation requires a session")
@@ -957,6 +908,9 @@ async function run(input: OperationInput) {
       return { data: await input.local.incidentGuidanceClear(validated.input, location) }
     case "get":
       return { data: verified }
+    case "delete":
+      await input.local.deleteSession(sessionID, location)
+      return {}
     case "pending.list": {
       const pending = await input.local.pendingList(sessionID, location)
       if (!Array.isArray(pending) || pending.length > maxPendingInputs ||
@@ -1195,8 +1149,10 @@ function unknownOperation(): never {
 type Reply = "once" | "always" | "reject"
 
 type Validated =
-  | { readonly kind: "local.app"; readonly operation: RemoteMcpApps.Operation }
-  | { readonly kind: "artifact.demo.preview" | "artifact.demo.export" }
+  | { readonly kind: "dots.get" }
+  | { readonly kind: "dots.set"; readonly input: Dots.AccessSet }
+  | { readonly kind: "dots.attach"; readonly replaceOthers: boolean; readonly expectedTarget?: Dots.ComputerTarget }
+  | { readonly kind: "dots.detach" | "dots.remove"; readonly input: Dots.ComputerDetach }
   | { readonly kind: "latency.append"; readonly samples: readonly RemoteLatencySample[] }
   | { readonly kind: "latency.list"; readonly input: { readonly limit?: number; readonly before?: string } }
   | { readonly kind: "keepAwake.get" }
@@ -1211,13 +1167,14 @@ type Validated =
   | { readonly kind: "usage.providers"; readonly refresh?: boolean }
   | { readonly kind: "usage.summary" }
   | { readonly kind: "usage.report"; readonly input: RemoteUsageReportInput }
+  | { readonly kind: "usage.dashboard"; readonly input: RemoteUsageDashboardInput }
   | { readonly kind: "session.usageReport"; readonly input: RemoteUsageReportInput }
   | { readonly kind: "session.promptCosts" | "session.taskCosts"; readonly ids: readonly [string, ...string[]] }
   | { readonly kind: "usage.forecast"; readonly localScope: "backend" | "location" }
   | { readonly kind: "incident.report"; readonly input: RemoteIncidentReportInput }
   | { readonly kind: "incident.recent"; readonly input: RemoteIncidentRecentInput }
   | { readonly kind: "incident.guidance" | "incident.guidance.clear"; readonly input: RemoteIncidentGuidanceInput }
-  | { readonly kind: "session.create"; readonly id: string; readonly workspace: string; readonly agent?: string; readonly model?: ModelSelection }
+  | { readonly kind: "session.create"; readonly id: string; readonly workspace: string; readonly agent?: string; readonly model?: ModelSelection; readonly title?: string }
   | { readonly kind: "workspace.catalog"; readonly workspace: string }
   | { readonly kind: "workspace.file.find"; readonly workspace: string; readonly query: string; readonly limit: number }
   | { readonly kind: "catalog" }
@@ -1228,6 +1185,7 @@ type Validated =
   | { readonly kind: "command"; readonly input: CommandInput }
   | { readonly kind: "skill"; readonly input: { readonly id?: string; readonly skill: string; readonly resume?: boolean } }
   | { readonly kind: "get" }
+  | { readonly kind: "delete" }
   | { readonly kind: "snapshot"; readonly limit?: number; readonly before?: string }
   | { readonly kind: "capturedChanges.list"; readonly cursor?: string }
   | { readonly kind: "attachment.read"; readonly digest: string }
@@ -1268,9 +1226,11 @@ type Validated =
   | { readonly kind: "goal.stop" }
   | { readonly kind: "review.list" }
   | { readonly kind: "review.decide"; readonly itemID: string; readonly decision: ReviewDecision }
+  | { readonly kind: "coordination"; readonly operation: RemoteOperation; readonly input?: Readonly<Record<string, unknown>> }
 
 const plainKinds: Readonly<Record<string, Validated["kind"]>> = {
   "session.get": "get",
+  "session.delete": "delete",
   "session.pending.list": "pending.list",
   "session.catalog": "catalog",
   "session.messages": "messages",
@@ -1289,13 +1249,154 @@ const plainKinds: Readonly<Record<string, Validated["kind"]>> = {
   "session.team.shell.list": "team.shell.list",
 }
 
+function coordinationRecord(value: unknown, field: string, keys: readonly string[]): Readonly<Record<string, unknown>> {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) throw new OperationError("invalid_message", `Invalid ${field}`)
+  const fields = value as Readonly<Record<string, unknown>>
+  for (const key of Object.keys(fields)) if (!keys.includes(key)) throw new OperationError("invalid_message", `Unknown ${field} field "${key}"`)
+  return fields
+}
+
+function coordinationInteger(value: unknown, field: string, minimum: number, maximum: number): number {
+  const parsed = optionalInteger(value, field, minimum, maximum)
+  if (parsed === undefined) throw new OperationError("invalid_message", `Invalid ${field}`)
+  return parsed
+}
+
+function coordinationIDOf(value: unknown, prefix: string, field: string): string {
+  const id = requireString(value, field, 96)
+  if (!id.startsWith(prefix) || id.length === prefix.length || !/^[A-Za-z0-9_-]+$/.test(id.slice(prefix.length)))
+    throw new OperationError("invalid_message", `Invalid ${field}`)
+  return id
+}
+
+function coordinationTexts(value: unknown, field: string, maxItems: number, maxChars: number): readonly string[] {
+  if (!Array.isArray(value) || value.length > maxItems) throw new OperationError("invalid_message", `Invalid ${field}`)
+  return value.map((item) => requireString(item, field, maxChars))
+}
+
+function coordinationDelegated(value: unknown) {
+  const fields = coordinationRecord(value, "delegatedDecisions", ["categories", "actions", "resources", "expiresAt"])
+  if (!Array.isArray(fields.categories) || fields.categories.length > 3) throw new OperationError("invalid_message", "Invalid delegatedDecisions categories")
+  return {
+    categories: fields.categories.map((category) => literal(category, ["question", "permission", "review"] as const, "categories")),
+    ...(fields.actions === undefined ? {} : { actions: coordinationTexts(fields.actions, "actions", 32, 512) }),
+    ...(fields.resources === undefined ? {} : { resources: coordinationTexts(fields.resources, "resources", 32, 512) }),
+    ...(fields.expiresAt === undefined ? {} : { expiresAt: coordinationInteger(fields.expiresAt, "expiresAt", 0, Number.MAX_SAFE_INTEGER) }),
+  }
+}
+
+function coordinationSettings(value: unknown) {
+  const fields = coordinationRecord(value, "settings", ["concurrency", "delegatedDecisions"])
+  return {
+    concurrency: fields.concurrency === null ? null : coordinationInteger(fields.concurrency, "concurrency", 1, Number.MAX_SAFE_INTEGER),
+    ...(fields.delegatedDecisions === undefined ? {} : { delegatedDecisions: coordinationDelegated(fields.delegatedDecisions) }),
+  }
+}
+
+function coordinationMemberSessionIDs(value: unknown) {
+  if (!Array.isArray(value) || value.length > 64) throw new OperationError("invalid_message", "Invalid memberSessionIDs")
+  return value.map((id) => sessionID(id, "memberSessionIDs"))
+}
+
+function coordinationPayload(operation: RemoteOperation, fields: Readonly<Record<string, unknown>>): Readonly<Record<string, unknown>> | undefined {
+  if (operation === "coordination.settings" || operation === "coordination.list") return undefined
+  if (operation === "coordination.create")
+    return { name: requireString(fields.name, "name", 120), masterSessionID: sessionID(fields.masterSessionID, "masterSessionID"), memberSessionIDs: coordinationMemberSessionIDs(fields.memberSessionIDs) }
+  const groupID = coordinationIDOf(fields.groupID, "cgrp_", "groupID")
+  if (operation === "coordination.get" || operation === "coordination.delete") return { groupID }
+  const revision = coordinationInteger(fields.revision, "revision", 0, Number.MAX_SAFE_INTEGER)
+  if (operation === "coordination.update")
+    return { groupID, revision,
+      ...(fields.name === undefined ? {} : { name: requireString(fields.name, "name", 120) }),
+      ...(fields.masterSessionID === undefined ? {} : { masterSessionID: sessionID(fields.masterSessionID, "masterSessionID") }),
+      ...(fields.memberSessionIDs === undefined ? {} : { memberSessionIDs: coordinationMemberSessionIDs(fields.memberSessionIDs) }),
+      ...(fields.settings === undefined ? {} : { settings: coordinationSettings(fields.settings) }) }
+  return unknownOperation()
+}
+
+async function executeCoordination(input: OperationInput, operation: RemoteOperation, payload: Readonly<Record<string, unknown>> | undefined) {
+  const local = input.local
+  if (operation === "coordination.settings") return local.coordinationSettings()
+  if (operation === "coordination.list") return local.coordinationList()
+  if (payload === undefined) return unknownOperation()
+  if (operation === "coordination.create" || operation === "coordination.update") {
+    const ids = [...(payload.memberSessionIDs as readonly string[] | undefined ?? []), ...(typeof payload.masterSessionID === "string" ? [payload.masterSessionID] : [])]
+    for (const id of ids)
+      if (await input.sessions.verify(id, input.signal) === undefined)
+        throw new OperationError("session_not_allowed", "A Project Session is not available at its recorded location")
+    return operation === "coordination.create"
+      ? local.coordinationCreate(payload as Parameters<LocalServer["coordinationCreate"]>[0])
+      : local.coordinationUpdate(payload as Parameters<LocalServer["coordinationUpdate"]>[0])
+  }
+  if (operation === "coordination.get") return local.coordinationGet(payload as Parameters<LocalServer["coordinationGet"]>[0])
+  if (operation === "coordination.delete") return local.coordinationDelete(payload as Parameters<LocalServer["coordinationDelete"]>[0])
+  return unknownOperation()
+}
+
+export async function coordinationCoordinatorMap(local: LocalServer): Promise<ReadonlyMap<string, readonly string[]>> {
+  const summaries = await local.coordinationList()
+  const map = new Map<string, string[]>()
+  if (!Array.isArray(summaries)) return map
+  for (const summary of summaries) {
+    const id = summary.masterSessionID
+    if (typeof id === "string") map.set(id, [id])
+  }
+  return map
+}
+
+function parseUsageReportInput(fields: Readonly<Record<string, unknown>>): RemoteUsageReportInput {
+  const group = literal(fields.group, ["model", "hour", "day", "month", "session", "project", "agent", "provider", "provider-profile-model", "provider-model", "model-id", "profile", "prompt", "task"], "group")
+  const from = optionalInteger(fields.from, "from", 0, Number.MAX_SAFE_INTEGER)
+  const to = optionalInteger(fields.to, "to", 0, Number.MAX_SAFE_INTEGER)
+  if (from !== undefined && to !== undefined && from >= to) throw new OperationError("invalid_message", "Usage report from must precede to")
+  return { group,
+    ...(fields.providerID === undefined ? {} : { providerID: requireString(fields.providerID, "providerID", 128) }),
+    ...(fields.profile === undefined ? {} : { profile: requireString(fields.profile, "profile", 128) }),
+    ...(fields.modelID === undefined ? {} : { modelID: requireString(fields.modelID, "modelID", 128) }),
+    ...(fields.selectedEffort === undefined ? {} : { selectedEffort: requireString(fields.selectedEffort, "selectedEffort", 128) }),
+    ...(fields.timeZone === undefined ? {} : { timeZone: requireString(fields.timeZone, "timeZone", 128) }),
+    ...(from === undefined ? {} : { from }), ...(to === undefined ? {} : { to }),
+    ...(fields.offset === undefined ? {} : { offset: optionalInteger(fields.offset, "offset", 0, Number.MAX_SAFE_INTEGER)! }),
+    ...(fields.limit === undefined ? {} : { limit: optionalInteger(fields.limit, "limit", 1, 200)! }),
+    ...(fields.sort === undefined ? {} : { sort: literal(fields.sort, ["key", "tokens", "cost", "steps", "input", "output", "reasoning", "cacheRead", "cacheWrite"], "sort") }),
+    ...(fields.order === undefined ? {} : { order: literal(fields.order, ["asc", "desc"], "order") }),
+  }
+}
+
+function dashboardReport(value: unknown, field: string): Readonly<Record<string, unknown>> {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) throw new OperationError("invalid_message", `Usage dashboard ${field} must be a report input`)
+  for (const key of Object.keys(value))
+    if (!allowedFields["usage.report"]!.includes(key)) throw new OperationError("invalid_message", `Unknown input field "${field}.${key}"`)
+  return value as Readonly<Record<string, unknown>>
+}
+
 function validate(request: RemoteRequest): Validated {
   const fields = validateFields(request)
-  if ((localAppOperations as readonly string[]).includes(request.operation))
-    return { kind: "local.app", operation: request.operation as RemoteMcpApps.Operation }
-  if (request.operation === "artifact.demo.preview" || request.operation === "artifact.demo.export") {
-    if (request.sessionID !== undefined || request.input !== undefined) throw new OperationError("invalid_message", "Fixed demo does not accept a Session or input")
-    return { kind: request.operation }
+  if (request.operation === "dots.get" || request.operation === "dots.set" || request.operation === "dots.attach" || request.operation === "dots.detach" || request.operation === "dots.remove") {
+    if (request.sessionID !== undefined) throw new OperationError("invalid_message", "Dots controls do not accept a Session")
+    if (request.operation === "dots.get") {
+      if (request.input !== undefined) throw new OperationError("invalid_message", "Dots status does not accept input")
+      return { kind: "dots.get" }
+    }
+    if (request.operation === "dots.detach" || request.operation === "dots.remove") {
+      const expectedTarget = fields.expectedTarget === undefined ? undefined : readDotsComputerTarget(fields.expectedTarget)
+      if (expectedTarget === null) throw new OperationError("invalid_message", "The Dots target receipt is invalid. Refresh and confirm the current computer.")
+      return { kind: request.operation, input: expectedTarget === undefined ? {} : { expectedTarget } }
+    }
+    if (request.operation === "dots.attach") {
+      if (typeof fields.replaceOthers !== "boolean") throw new OperationError("invalid_message", "Attaching this computer requires an explicit replaceOthers choice")
+      const expectedTarget = fields.expectedTarget === undefined ? undefined : readDotsComputerTarget(fields.expectedTarget)
+      if (expectedTarget === null) throw new OperationError("invalid_message", "The Dots target receipt is invalid. Refresh and confirm the current computer.")
+      return { kind: "dots.attach", replaceOthers: fields.replaceOthers, ...(expectedTarget === undefined ? {} : { expectedTarget }) }
+    }
+    const enabled = requireBoolean(fields.enabled, "enabled")
+    if (typeof fields.expectedRevision !== "number" || !Number.isSafeInteger(fields.expectedRevision) || fields.expectedRevision < 0)
+      throw new OperationError("invalid_message", "Expected revision must be a non-negative integer")
+    return { kind: "dots.set", input: { enabled, expectedRevision: fields.expectedRevision } }
+  }
+  if (request.operation.startsWith("coordination.")) {
+    if (request.sessionID !== undefined) throw new OperationError("invalid_message", "Coordination operations do not accept a Session")
+    return { kind: "coordination", operation: request.operation, input: coordinationPayload(request.operation, fields) }
   }
   if (request.operation === "machine.latency.append" || request.operation === "machine.latency.list") {
     if (request.sessionID !== undefined) throw new OperationError("invalid_message", "Machine latency does not accept a Session")
@@ -1363,22 +1464,15 @@ function validate(request: RemoteRequest): Validated {
     if (first === undefined) throw new OperationError("invalid_message", "Accounting lookup requires an ID")
     return { kind: request.operation, ids: [first, ...parsed.slice(1)] }
   }
-  if (request.operation === "usage.report" || request.operation === "session.usageReport") {
-    const group = literal(fields.group, ["model", "hour", "day", "month", "session", "project", "agent", "provider", "provider-profile-model", "provider-model", "model-id", "profile", "prompt", "task"], "group")
-    const from = optionalInteger(fields.from, "from", 0, Number.MAX_SAFE_INTEGER)
-    const to = optionalInteger(fields.to, "to", 0, Number.MAX_SAFE_INTEGER)
-    if (from !== undefined && to !== undefined && from >= to) throw new OperationError("invalid_message", "Usage report from must precede to")
-    return { kind: request.operation, input: { group,
-      ...(fields.providerID === undefined ? {} : { providerID: requireString(fields.providerID, "providerID", 128) }),
-      ...(fields.profile === undefined ? {} : { profile: requireString(fields.profile, "profile", 128) }),
-      ...(fields.modelID === undefined ? {} : { modelID: requireString(fields.modelID, "modelID", 128) }),
-      ...(fields.selectedEffort === undefined ? {} : { selectedEffort: requireString(fields.selectedEffort, "selectedEffort", 128) }),
-      ...(fields.timeZone === undefined ? {} : { timeZone: requireString(fields.timeZone, "timeZone", 128) }),
-      ...(from === undefined ? {} : { from }), ...(to === undefined ? {} : { to }),
-      ...(fields.offset === undefined ? {} : { offset: optionalInteger(fields.offset, "offset", 0, Number.MAX_SAFE_INTEGER)! }),
-      ...(fields.limit === undefined ? {} : { limit: optionalInteger(fields.limit, "limit", 1, 200)! }),
-      ...(fields.sort === undefined ? {} : { sort: literal(fields.sort, ["key", "tokens", "cost", "steps", "input", "output", "reasoning", "cacheRead", "cacheWrite"], "sort") }),
-      ...(fields.order === undefined ? {} : { order: literal(fields.order, ["asc", "desc"], "order") }),
+  if (request.operation === "usage.report" || request.operation === "session.usageReport")
+    return { kind: request.operation, input: parseUsageReportInput(fields) }
+  if (request.operation === "usage.dashboard") {
+    if (request.sessionID !== undefined) throw new OperationError("invalid_message", "Usage dashboard does not accept a Session")
+    return { kind: "usage.dashboard", input: {
+      ...(fields.daily === undefined ? {} : { daily: parseUsageReportInput(dashboardReport(fields.daily, "daily")) }),
+      ...(fields.monthly === undefined ? {} : { monthly: parseUsageReportInput(dashboardReport(fields.monthly, "monthly")) }),
+      ...(fields.breakdown === undefined ? {} : { breakdown: parseUsageReportInput(dashboardReport(fields.breakdown, "breakdown")) }),
+      ...(fields.refresh === undefined ? {} : { refresh: requireBoolean(fields.refresh, "refresh") }),
     } }
   }
   if (request.operation === "incident.report") {
@@ -1441,6 +1535,7 @@ function validate(request: RemoteRequest): Validated {
       workspace: requireString(fields.workspace, "workspace", 128),
       ...(fields.agent === undefined ? {} : { agent: requireString(fields.agent, "agent", 128) }),
       ...(fields.model === undefined ? {} : { model: modelSelection(fields.model) }),
+      ...(fields.title === undefined ? {} : { title: sessionTitle(fields.title) }),
     }
   const plain = plainKinds[request.operation]
   if (plain !== undefined) return { kind: plain } as Validated
@@ -1515,7 +1610,6 @@ function validate(request: RemoteRequest): Validated {
         kind: "goal.set",
         payload: {
           goal: requireString(fields.goal, "goal", 8_192),
-          ...(fields.yolo === undefined ? {} : { yolo: requireBoolean(fields.yolo, "yolo") }),
           ...maxNoProgress(fields),
         },
       }
@@ -1941,6 +2035,7 @@ export type ListQuery = {
   readonly workspace?: string
   readonly status?: "waiting" | "running" | "idle"
   readonly parentID?: string | null
+  readonly background?: "include" | "exclude"
   readonly limit: number
   readonly anchor?: Cursor
   readonly around?: string
@@ -1963,6 +2058,7 @@ export function parseListQuery(fields: Readonly<Record<string, unknown>>): ListQ
     workspace: fields.workspace === undefined ? undefined : requireString(fields.workspace, "workspace", 128),
     status: fields.status === undefined ? undefined : literal(fields.status, ["waiting", "running", "idle"], "status"),
     parentID: fields.parentID === undefined ? undefined : fields.parentID === null ? null : sessionID(fields.parentID, "parentID"),
+    background: fields.background === undefined ? undefined : literal(fields.background, ["include", "exclude"], "background"),
     limit: fields.limit === undefined ? 50 : optionalInteger(fields.limit, "limit", 1, RemoteLimits.maxSessionListPage)!,
     anchor,
     around: fields.around === undefined ? undefined : sessionID(fields.around, "around"),
@@ -1984,6 +2080,7 @@ export function listPage(sessions: readonly SessionInfo[], query: ListQuery, run
     waiting: isWaiting(session), running: !isWaiting(session) && session.parentID === undefined && runningRoots.has(session.id) })
   const needle = search?.toLowerCase()
   const matching = sessions
+    .filter((session) => query.background !== "exclude" || session.origin === undefined)
     .filter((session) => query.workspace === undefined || workspaceKey(session.projectID, resolve(session.location.directory), session.location.workspaceID) === query.workspace)
     .filter((session) => needle === undefined || (query.searchFields === "summary"
       ? [session.title, session.agent ?? "", ...(session.model === undefined ? [] : [`${session.model.providerID}/${session.model.id}${session.model.variant === undefined ? "" : `#${session.model.variant}`}${session.model.profile === undefined ? "" : ` profile ${session.model.profile}`}`])]
@@ -2082,12 +2179,6 @@ function afterAnchor(session: SessionInfo, anchor: Cursor, order: "asc" | "desc"
 }
 
 const allowedFields: Readonly<Record<string, readonly string[]>> = {
-  "local.app.register": ["host", "port", "entryPath", "routes", "ttlMs"],
-  "local.app.list": [],
-  "local.app.revoke": ["id"],
-  "local.app.open": ["id", "generation"],
-  "local.app.status": ["id"],
-  "local.app.http": ["id", "generation", "method", "path", "headers", "body"],
   "machine.latency.append": ["samples"],
   "machine.latency.list": ["limit", "before"],
   "machine.keepAwake.get": [],
@@ -2095,10 +2186,11 @@ const allowedFields: Readonly<Record<string, readonly string[]>> = {
   "machine.telemetry.consent.get": [],
   "machine.telemetry.consent.set": ["enabled", "noticeVersion"],
   "workspace.list": ["sessionsOnly"],
-  "session.list": ["limit", "order", "search", "searchFields", "parentID", "cursor", "workspace", "status", "around", "before"],
+  "session.list": ["limit", "order", "search", "searchFields", "parentID", "background", "cursor", "workspace", "status", "around", "before"],
   "session.active": [],
   "usage.providers": ["refresh"],
   "usage.summary": [],
+  "usage.dashboard": ["daily", "monthly", "breakdown", "refresh"],
   "usage.report": ["group", "timeZone", "from", "to", "offset", "limit", "sort", "order", "providerID", "profile", "modelID", "selectedEffort"],
   "session.usageReport": ["group", "timeZone", "from", "to", "offset", "limit", "sort", "order", "providerID", "profile", "modelID", "selectedEffort"],
   "session.promptCosts": ["inputIDs"],
@@ -2108,6 +2200,12 @@ const allowedFields: Readonly<Record<string, readonly string[]>> = {
   "incident.recent": ["provider", "model", "agent", "limit"],
   "incident.guidance": ["provider", "model"],
   "incident.guidance.clear": ["provider", "model"],
+  "coordination.settings": [],
+  "coordination.list": [],
+  "coordination.create": ["name", "masterSessionID", "memberSessionIDs"],
+  "coordination.get": ["groupID"],
+  "coordination.update": ["groupID", "revision", "name", "masterSessionID", "memberSessionIDs", "settings"],
+  "coordination.delete": ["groupID"],
   "session.status": [],
   "session.catalog": [],
   "workspace.catalog": ["workspace"],
@@ -2116,6 +2214,11 @@ const allowedFields: Readonly<Record<string, readonly string[]>> = {
   "session.switchModel": ["model"],
   "session.switchAgent": ["agent"],
   "session.command": ["id", "command", "arguments", "files", "agents", "delivery"],
+  "dots.get": [],
+  "dots.set": ["enabled", "expectedRevision"],
+  "dots.attach": ["replaceOthers", "expectedTarget"],
+  "dots.detach": ["expectedTarget"],
+  "dots.remove": ["expectedTarget"],
   "session.attachment.upload": ["uploadID", "index", "last", "data"],
   "session.skill": ["id", "skill", "resume"],
   "session.get": [],
@@ -2158,10 +2261,10 @@ const allowedFields: Readonly<Record<string, readonly string[]>> = {
   "session.guardrail.reply": ["requestID", "reply"],
   "session.form.reply": ["formID", "answer"],
   "session.form.cancel": ["formID"],
-  "session.autonomy.set": ["yolo", "autoPermission", "autoGuardrail", "autoAnswer", "sleep"],
-  "session.goal.set": ["goal", "maxNoProgress", "yolo"],
+  "session.autonomy.set": ["permissions", "guardrails", "answers", "sleep"],
+  "session.goal.set": ["goal", "maxNoProgress"],
   "session.goal.stop": ["goal"],
-  "session.create": ["id", "workspace", "agent", "model"],
+  "session.create": ["id", "workspace", "agent", "model", "title"],
 }
 
 function validateFields(request: RemoteRequest): Readonly<Record<string, unknown>> {
@@ -2177,10 +2280,15 @@ const mutations: ReadonlySet<string> = new Set([
   "provider.auth.begin",
   "provider.auth.complete",
   "provider.auth.cancel",
+  "provider.auth.refresh",
   "machine.latency.append",
   "machine.telemetry.consent.set",
   "machine.keepAwake.set",
   "incident.guidance.clear",
+  "coordination.create",
+  "coordination.update",
+  "coordination.delete",
+  "session.delete",
   "session.compact",
   "session.create",
   "session.subagent.cancel",
@@ -2190,6 +2298,10 @@ const mutations: ReadonlySet<string> = new Set([
   "session.switchModel",
   "session.switchAgent",
   "session.command",
+  "dots.set",
+  "dots.attach",
+  "dots.detach",
+  "dots.remove",
   "session.skill",
   "session.prompt",
   "session.interrupt",
@@ -2288,20 +2400,17 @@ function reviewDecision(value: unknown): ReviewDecision {
 }
 
 function autonomyPayload(fields: Readonly<Record<string, unknown>>): LocalAutonomy {
-  const toggles = (["yolo", "autoPermission", "autoGuardrail", "autoAnswer"] as const).filter(
-    (field) => fields[field] !== undefined,
+  const modes = (["permissions", "guardrails", "answers"] as const).flatMap((category) =>
+    fields[category] === undefined
+      ? []
+      : [[category, literal(fields[category], ["manual", "yolo", "auto"] as const, category)] as const],
   )
-  const [field] = toggles
-  if (field !== undefined) {
-    if (toggles.length > 1 || fields.sleep !== undefined)
-      throw new OperationError("invalid_message", "Set one autonomy toggle per request")
-    return { [field]: requireBoolean(fields[field], field) } as LocalAutonomy
+  if (modes.length > 0) {
+    if (fields.sleep !== undefined) throw new OperationError("invalid_message", "Set sleep in a separate request")
+    return Object.fromEntries(modes) as LocalAutonomyModes
   }
   if (fields.sleep !== undefined) return { sleep: requireBoolean(fields.sleep, "sleep") }
-  throw new OperationError(
-    "invalid_message",
-    "Autonomy changes require one of yolo, autoPermission, autoGuardrail, autoAnswer, or sleep",
-  )
+  throw new OperationError("invalid_message", "Autonomy changes require permissions, guardrails, answers, or sleep")
 }
 
 function maxNoProgress(fields: Readonly<Record<string, unknown>>) {

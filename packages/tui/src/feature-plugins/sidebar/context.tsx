@@ -9,6 +9,7 @@ import {
   contextModelLabel,
   formatDiagnosticsModel,
 } from "../../util/cache-diagnostics"
+import { generationSpeedDisplay } from "../../util/generation-speed"
 import { Locale } from "../../util/locale"
 import { railMetrics, railWidth } from "../../routes/session/rail"
 import { RailRow, RailSection, RailSubheading, useRail } from "../../routes/session/rail-section"
@@ -36,6 +37,7 @@ export function SidebarCacheContent(props: {
   const summarizing = createMemo(() => props.summarizing?.() ?? false)
   const pressure = createMemo(() => (summarizing() ? props.pressure?.() : undefined))
   const fallback = createMemo(() => props.fallback?.())
+  const cachePercent = createMemo(() => diagnostics()?.cache.readReported ? cacheHitPercent(diagnostics()?.cache.hitRatio) : undefined)
   // A rail row right-aligns its value, so an over-long model identity would run into it. Rows are bounded
   // by the docked rail width minus its horizontal padding; outside a rail the section spans the terminal.
   const rowWidth = createMemo(() => {
@@ -65,9 +67,9 @@ export function SidebarCacheContent(props: {
             : value?.context.percent === undefined
               ? undefined
               : `${value.context.percent}%`,
-          cacheHitPercent(value?.cache.hitRatio) === undefined
+          cachePercent() === undefined
             ? undefined
-            : `${cacheHitPercent(value?.cache.hitRatio)}% hit`,
+            : `${cachePercent()}% hit`,
         ]
           .filter((item): item is string => item !== undefined)
           .join(" · ")
@@ -88,25 +90,15 @@ export function SidebarCacheContent(props: {
     return `${value.total.toLocaleString()} / ${value.limit.toLocaleString()}`
   })
   const cache = createMemo(() => {
-    const percent = cacheHitPercent(diagnostics()?.cache.hitRatio)
+    const percent = cachePercent()
     return percent === undefined ? "unreported" : `${percent}%`
   })
   const speed = createMemo(() => {
-    const value = diagnostics()?.generationSpeed
-    const latest = value?.latest
-    const model = latest?.model ?? value?.model
-    if (!model) return undefined
-    const selected = props.selectedModel?.()
-    if (selected && (selected.providerID !== model.providerID || selected.id !== model.id)) return undefined
-    if (!latest) return undefined
-    const rate = latest.tokensPerSecond >= 1
-      ? Math.round(latest.tokensPerSecond).toLocaleString("en-US") : latest.tokensPerSecond.toPrecision(2)
-    const label = Locale.truncateWidth(`${latest.estimated ? "≈ " : ""}${rate} tok/s`, Math.max(1, rowWidth() - "Speed".length - 1))
-    if (!value || latest.estimated || value.recent.length < 2) return { label }
-    const peak = Math.max(...value.recent.map((sample) => sample.tokensPerSecond))
-    const levels = "▁▂▃▄▅▆▇█"
-    const trend = value.recent.map((sample) => levels[Math.floor(sample.tokensPerSecond / peak * 7)]).join("")
-    return { label: rowWidth() >= "Speed".length + 1 + label.length + 1 + trend.length ? `${label} ${trend}` : label }
+    const display = generationSpeedDisplay(diagnostics()?.generationSpeed, props.selectedModel?.())
+    if (!display) return undefined
+    const label = Locale.truncateWidth(display.label, Math.max(1, rowWidth() - "Speed".length - 1))
+    if (!display.trend) return { label }
+    return { label: rowWidth() >= "Speed".length + 1 + label.length + 1 + display.trend.length ? `${label} ${display.trend}` : label }
   })
   const modelSpend = createMemo(() =>
     (usage()?.models ?? []).map((entry) => {
@@ -137,15 +129,11 @@ export function SidebarCacheContent(props: {
       <Show when={diagnostics() || pressure()}>
         <RailRow label="Context" value={context()} />
       </Show>
-      <Show when={diagnostics()}>
-        <RailRow label="Cache" value={cache()} valueColor={theme.text.feedback.success.default} />
-      </Show>
+      <RailRow label="Cache" value={cache()} valueColor={cachePercent() === undefined ? theme.text.subdued : theme.text.feedback.success.default} />
       <Show when={speed()}>{(value) => <RailRow label="Speed" value={value().label} />}</Show>
       <Show when={hasSpend()}>
         <>
-          <Show when={diagnostics()}>
-            <box height={1} flexShrink={0} />
-          </Show>
+          <box height={1} flexShrink={0} />
           <RailSubheading>SPEND</RailSubheading>
           <For each={modelSpend()}>{(entry) => <RailRow label={entry.label} value={entry.value} />}</For>
           <Show when={spent()}>{(total) => <RailRow label="Total" value={money.format(total().value)} />}</Show>

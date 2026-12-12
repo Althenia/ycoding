@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test"
 import { EffectDrizzleSqlite } from "@ycoding-ai/effect-drizzle-sqlite"
-import { Deferred, Duration, Effect, Fiber, Layer, LayerMap } from "effect"
+import { Deferred, Duration, Effect, Fiber, Layer } from "effect"
 import { Database } from "../src/database/database"
 import { DatabaseMigration } from "../src/database/migration"
 import { sqliteLayer } from "../src/database/sqlite.bun"
@@ -13,6 +13,7 @@ import { Session } from "../src/session"
 import { SessionSchema } from "../src/session/schema"
 import { SessionProviderRequestTable, SessionTable } from "../src/session/sql"
 import { UsageAnalytics } from "../src/usage-analytics"
+import { UsageStage } from "../src/usage-stage"
 import { SessionExecution } from "../src/session/execution"
 import { Catalog } from "../src/catalog"
 import { CatalogModel } from "../src/model"
@@ -23,6 +24,7 @@ import { Money } from "@ycoding-ai/schema/money"
 import { Location } from "../src/location"
 import { LocationServiceMap } from "../src/location-service-map"
 import type { LocationServices } from "../src/location-services"
+import { fixedLocations } from "./fixture/location-map"
 
 for (const mode of ["summary", "report", "shared", "cancel"] as const)
   test(
@@ -52,8 +54,8 @@ for (const mode of ["summary", "report", "shared", "cancel"] as const)
                     Effect.gen(function* () {
                       const selected =
                         mode === "summary"
-                          ? /cost["`]?\s+is\s+null/i.test(query)
-                          : mode === "report" && query.includes("firstOutputMs")
+                          ? /\bunpriced\s*>\s*0/i.test(query)
+                          : mode === "report" && query.includes("sum(r.first_output)")
                       if (!armed || !selected || !db) return
                       armed = false
                       yield* Deferred.succeed(start, undefined)
@@ -123,19 +125,20 @@ for (const mode of ["summary", "report", "shared", "cancel"] as const)
           const locations = Layer.effect(
             LocationServiceMap.Service,
             Effect.gen(function* () {
-              const map = yield* LayerMap.make(
+              const map = yield* fixedLocations(
                 (_ref: Location.Ref) => cold as unknown as Layer.Layer<LocationServices>,
                 { idleTimeToLive: Duration.zero },
               )
               return {
                 ...map,
-                contextEffect: Effect.fn(function* (ref: Location.Ref) {
-                  acquisitions += 1
-                  if (acquisitions === 2) yield* Deferred.succeed(readerJoined, undefined)
-                  expect(ref.directory).toBe(location.directory)
-                  expect(ref.workspaceID).toBe(location.workspaceID)
-                  return yield* map.contextEffect(location)
-                }),
+                contextEffect: (ref, nodes) =>
+                  Effect.gen(function* () {
+                    acquisitions += 1
+                    if (acquisitions === 2) yield* Deferred.succeed(readerJoined, undefined)
+                    expect(ref.directory).toBe(location.directory)
+                    expect(ref.workspaceID).toBe(location.workspaceID)
+                    return yield* map.contextEffect(location, nodes)
+                  }),
               }
             }),
           ).pipe(Layer.provide(database))
@@ -160,7 +163,7 @@ for (const mode of ["summary", "report", "shared", "cancel"] as const)
                 time_created: id === "old" ? 0 : 1,
               })
               .run()
-              .pipe(Effect.andThen(db.transaction(() => UsageAnalytics.backfill(db))), Effect.orDie)
+              .pipe(Effect.andThen(db.transaction(() => UsageAnalytics.backfill(db).pipe(Effect.andThen(UsageStage.backfill(db))))), Effect.orDie)
           yield* Effect.gen(function* () {
             const database = yield* Database.Service
             const session = yield* Session.Service
@@ -170,6 +173,7 @@ for (const mode of ["summary", "report", "shared", "cancel"] as const)
               const outside = yield* locations
                 .contextEffect(
                   Location.Ref.make({ directory: AbsolutePath.make("/cold-pricing"), workspaceID: undefined }),
+                  [LocationServiceMap.full],
                 )
                 .pipe(Effect.andThen(Deferred.await(outsideHeld)), Effect.scoped, Effect.forkScoped)
               yield* Deferred.await(coldStarted)

@@ -51,11 +51,13 @@ Supported project resource domains are:
 
 Maintained built-in agent Markdown frontmatter is the source for each built-in's description, mode, color, and request temperature. Visible primary and subagent built-ins use role-specific temperatures from 0.4 to 0.6. Their shared prompt requires current todo state and tool calls constructed from supplied schemas or discovered signatures rather than capability prose. Invalid-input results identify fields to correct only after the preceding call is known not to have mutated state; denial and unavailability are distinct, and uncertain mutations are never automatically replayed. Effective permissions remain runtime defaults and policies, not agent-file frontmatter. Configured Markdown agents continue to use the normal configuration merge.
 
+Active coordination roles add the `ycoding/coordination-voice` instruction source for master Sessions. It specifies the owner's first-person instruction channel, assignment-based agent and reasoning selection, and a receipt reason for every dispatch. Exact agent IDs and model variants must be available in the target Location. Decision claims require recorded instructions or current delegation. Originating Session identity is audit metadata, not a sender persona. Native control settlement remains separate from message text.
+
 There is no generic `.ycoding/tool` loader. Custom tools must be provided by a plugin or MCP server.
 
 ## Built-in workspace memory
 
-The built-in `memory` tool stores explicit folder-scoped knowledge outside repository resource discovery. Configure it through the runtime `memory` object; it does not scan `.ycoding` for concepts or automatically load knowledge as instructions. Its actions are `status`, `list`, `search`, `read`, `write`, and offline `graph` export. See [Workspace knowledge memory](./memory.md) for storage, format, permissions, and update semantics.
+The built-in `memory` tool stores explicit folder-scoped knowledge outside repository resource discovery. Configure it through the runtime `memory` object; it does not scan `.ycoding` for concepts or automatically load knowledge as instructions. Its actions are `status`, `list`, `search`, `read`, `write`, offline `graph` export, and explicit maintenance: `delete`, `trash`, `restore`, `purge`, and `vacuum`. See [Workspace knowledge memory](./memory.md) for storage, format, permissions, search, and maintenance semantics.
 
 ## Built-in Git worktrees
 
@@ -194,7 +196,7 @@ The body is stored as `system`.
 
 An omitted mode preserves a built-in mode or uses the runtime default for a new agent.
 
-The maintained primary catalog includes `GSD`, `architech`, `god`, and `yangi`; `god` is the default. `GSD` (Get shit done) handles read-only and implementation requests and delivers the complete authorized outcome efficiently. Each selectable built-in primary agent reports in its own style and names each changed file path and the exact checks for changed work. See [Built-in agents](./runtime.md#built-in-agents) for roles and permission boundaries. Configure `{"default_agent": "GSD"}` in JSON to select it by default.
+The maintained primary catalog includes `GSD`, `architech`, `god`, and `yangi`; `god` is the default. Primaries answer read-only requests and orchestrate implementation through their own bounded subagents. `GSD` (Get shit done) emphasizes the critical path and early independent lanes; each primary retains its specialist decision and reporting style. Changed-work reports state the outcome and exact checks and leave the captured-path inventory to the native change summaries. See [Built-in agents](./runtime.md#built-in-agents) for roles and permission boundaries. Configure `{"default_agent": "GSD"}` in JSON to select it by default.
 
 ## Commands
 
@@ -264,7 +266,7 @@ YCoding adds skill sources from:
 
 `.claude` and `.agents` are compatibility skill roots only. They do not define YCoding agents or commands.
 
-`capabilities.skills` filters skills by ID after discovery from every source above, managed project-artifact skills, MCP-served skills, and the built-in `ycoding` and `report` skills; a filtered skill is absent from the catalog and cannot be loaded by explicit ID. `capabilities.skills.enabled: false` also hides the `skill` tool.
+`capabilities.skills` filters skills by ID after discovery from every source above, managed project-artifact skills, MCP-served skills, and the built-in `ycoding`, `chatgpt-connectors` and `report` skills; a filtered skill is absent from the catalog and cannot be loaded by explicit ID. `capabilities.skills.enabled: false` also hides the `skill` tool.
 
 ### Supported layouts
 
@@ -331,6 +333,8 @@ Invoke a registered local skill with `$skill-id` at the start of a prompt or aft
 ### Loading and reload
 
 Directory skill files are read whenever the skill list is requested. This avoids stale skill content in ecosystem roots that are not watched.
+
+Once a local skill activates, supporting reads use the directory retained by that durable activation, not another source currently selected for the same catalog ID. `skill({ id, resource })` reads one requested file relative to that loaded directory or accepts an absolute path lexically inside it. Both lexical and realpath containment and the normal external_directory/read authorization remain required. A missing file or unusable activation directory fails without searching another source. Instruction text cannot supply directory provenance. A symlinked base is resolved and its canonical target authorized for each read; local content is not frozen at activation. Compaction, agent switches and conflict deactivation end access through that activation. Catalog listing and sampled file names do not eagerly inject supporting file contents.
 
 HTTP(S) sources are pulled and their resolved directories are memoized for the current Location lifetime.
 
@@ -448,15 +452,40 @@ Do not create `.ycoding/hooks.json`, `.ycoding/hooks/`, or a top-level `hooks` c
 
 ## Tools
 
-Use `/sleep` to enable durable family sleep and its keep-awake hold, `/wake` to clear sleep, and `/keep-awake` to toggle the backend's manual keep-awake preference. These TUI controls are built-ins, not discovered command templates. Autonomy toggles are likewise built-ins: `/yolo [on|off]`, `/auto-permission [on|off]`, `/auto-guardrail [on|off]`, and `/auto-answer [on|off]`, each independent and off by default (a bare command toggles; a numeric YOLO value is rejected). Baseline permission and guardrail model assessment follows `guardrails.decide_reviews` (on when omitted; explicit `false` disables), runtime thresholds, and `guardrails.decide_hard_reviews`. Deterministic automatic answers require the Session's own `autoAnswer` on (Session-local, no family propagation); evaluator answers require effective `yolo` on. See [configuration](./configuration.md) for thresholds, scopes, and machine warnings.
+Use `/sleep` to enable durable family sleep and its keep-awake hold, `/wake` to clear sleep, and `/keep-awake` to toggle the backend's manual keep-awake preference. These TUI controls are built-ins, not discovered command templates. Autonomy is likewise a built-in: `/autonomous` opens one dialog with Permissions, Guardrails, and Answers rows, each `Manual` (default), `YOLO`, or `Auto`. Guardrail YOLO model evaluation follows runtime thresholds, `guardrails.decide_reviews` for standard-match verification (on when omitted; explicit `false` disables), and `guardrails.decide_hard_reviews`. Auto answers use only a valid explicit default or exactly one `Recommended` option in the Session itself; evaluator answers require effective answers `yolo`. See [configuration](./configuration.md) for thresholds, scopes, and machine warnings.
 
 The built-in `decision` tool accepts `{ provider: "agent", request }`. Requests contain JSON `state` and ordered named questions and expose validated model-estimate results as TOON. Permission action `decision` uses resource `agent`; an explicit denial blocks the call. Credentials stay outside agent arguments and results. Send only evidence authorized for disclosure to the helper model route. The hidden primary `decision` agent and the hidden `yolo-permission`, `yolo-guardrail`, and `yolo-answer` evaluators have all tools denied, are reserved for internal evaluation rather than foreground Session or command selection, and use `agents.decision.model`, then `efficiency.helper_models.decision`, then the owner Session/default model, over the same authentication route. Its confidence is self-reported and uncalibrated. See [agent input and TOON](../specs/decisions.md#decision-agent-inputs) and [configuration](./configuration.md#decisions).
 
-Agent judgments require explicit `decision` calls. Questions are typed `predicate`, `choice`, `score`, or `text` (bounded by optional `maxLength`, default 8192); existing answer fields are unchanged, with text answers adding their bounded `text` value. Choice questions accept `grade: true` to return every listed choice exactly once with confidence and bounded evidence, without a single pick; default false preserves single-pick mode. The runtime also uses the helper for baseline assessment — standard guardrail match verification, permission asks, and graded reviews — under `guardrails.decide_reviews` (on when omitted), and for the YOLO evaluators while effective `yolo` is on, under their separate thresholds and strict allow/deny/escalate fail-closed rules with a visible reason and next action; no runtime switch affects the explicit tool. Main, child, and side-chat Sessions share the tool and its `core/decision-use` guidance; effective permission denies and inherited ceilings remain enforced. Predicates, choices, scores, and text questions can abstain with `type: refusal`, null answer values, confidence `0`, and no grades. Refusal means insufficient evidence or inability to judge, not a selected option or approval; gather missing evidence or ask the user.
+Agent judgments require explicit `decision` calls. Questions are typed `predicate`, `choice`, `score`, or `text` (bounded by optional `maxLength`, default 8192); existing answer fields are unchanged, with text answers adding their bounded `text` value. Choice questions accept `grade: true` to return every listed choice exactly once with confidence and bounded evidence, without a single pick; default false preserves single-pick mode. The runtime also uses the helper for standard-match verification and graded reviews only while guardrails are effective `yolo` (verification also needs `guardrails.decide_reviews`, on when omitted), and for the permission and answer evaluators only while that category is effective `yolo`, under their separate thresholds and strict allow/deny/escalate fail-closed rules with a visible reason and next action; no runtime switch affects the explicit tool. Main, child, and side-chat Sessions share the tool and its `core/decision-use` guidance; effective permission denies and inherited ceilings remain enforced. Predicates, choices, scores, and text questions can abstain with `type: refusal`, null answer values, confidence `0`, and no grades. Refusal means insufficient evidence or inability to judge, not a selected option or approval; gather missing evidence or ask the user.
+
+Native Dots task admission and typed decisions use private server-process Channels, not agent tools or Code Mode. Trusted global enablement and an explicit pinned OpenAI OAuth profile gate the Host. A separate persisted global preference defaults Off and, when On, covers every existing and future eligible Session on the backend. Session creation and historical family preferences do not enable it. The built-in **Dots connection** command is available from TUI and web landing, root, and child views and shows configuration, profile, machine, access, and actual transport status. Clients administer only sessionless `dots.get/set`, with an exact global revision required for writes. Candidate, source, revision, ownership, archive, deny, ceiling, and connection-lifetime checks remain enforced. Off retires native authority without stopping admitted work or consuming pending decisions. Historical events and external attribution remain readable; uncertain work is never replayed automatically. See [Native Dots access](./runtime.md#native-dots-access).
 
 YCoding does not auto-load `.ycoding/tool/*.ts` or `.ycoding/tools/*.ts`.
 
 `capabilities.tools` allows or denies tools by registered name, including MCP tools named `<server>_<tool>`, through the same catalog filter that permission rules use; see [capability toggles](./configuration.md#capability-toggles) for the built-in tool names.
+
+The `execute` catalog exposes visible built-in, plugin, and MCP tools. Search for an intent and copy the exact returned path and signature; a catalog entry does not grant permission. Calls use the same leaf permission and guardrail checks as direct calls. A plugin registration or MCP server with `codemode: false` also advertises direct definitions, which remain available if `execute` is disabled separately.
+
+For example, first discover the local read and search tools and an MCP issue lookup:
+
+```js
+return search({ query: "read grep files and MCP issue lookup" })
+```
+
+The following second program is illustrative: it applies only if search returns these exact paths and signatures, including an installed `tracker` server. Its issue fields depend on that server's result schema. Independent reads run in parallel; the subsequent lookup uses a filtered local result and returns only the needed fields.
+
+```js
+const [file, matches] = await Promise.all([
+  tools.read({ path: "README.md" }),
+  tools.grep({ pattern: "ISSUE-[0-9]+", path: "docs", limit: 10 }),
+])
+const keys = matches.flatMap((match) => match.text.match(/ISSUE-[0-9]+/g) ?? [])
+if (keys.length === 0) return { matches: 0 }
+const issue = await tools.tracker.lookup({ key: keys[0] })
+return { readType: file.type, issue: { key: issue.key, status: issue.status } }
+```
+
+Use actual returned signatures and relevant matches. Await calls whose completion matters, and reduce returned data to the fields needed by the task.
 
 Local selective compaction is runtime-owned rather than a model tool. At configured `consider` pressure, the context hook durably admits and starts or joins one process-global background worker without waiting for settlement. It admits once more only if the same pressure cycle rises to `advised`, and rearms after returning to `normal`; failed admission remains retryable, while successful or deduplicated admission latches. `mandatory` never starts this soft path. Explicit `/compact` and the mandatory hard-limit gate remain synchronous settlement paths, and all three paths share one per-Session admission gate. Local compaction resolves the configured `efficiency.helper_models.compaction.main` or `.subagent` model and reuses a deterministic taskless child Session with that model and the hidden built-in `compaction` agent, which remains `mode: primary`. The worker validates a bounded canonical TOON checkpoint containing objective, requirements, acceptance criteria, progress, pending work, decisions, blockers, skills, and a bounded fact capsule for every covered source item. Helper timeout or failure uses the local canonical fallback. Required semantic evidence that cannot fit fails closed; arbitrary covered bytes are not guaranteed to survive lossy compression. Codex remote compaction uses the owner model without a helper and falls back to local compaction if the remote request fails. Activation creates a new immutable context revision without deleting canonical messages or transcript events.
 

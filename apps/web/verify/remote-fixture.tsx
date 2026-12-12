@@ -13,6 +13,7 @@ import { onMount } from "solid-js"
 import { ThemeProvider } from "../src/theme/theme-store"
 import { App } from "../src/app"
 import { pwaInstall } from "../src/pwa/install"
+import { readAutonomyMode, type AutonomyMode, type AutonomyModes } from "../src/remote/autonomy"
 import { createRemoteStore, type RemoteStore } from "../src/remote/store"
 import { createRemoteTransport } from "../src/remote/transport"
 import { OFFICE_PREFERENCES_KEY, WORKSPACE_PRESENTATION_KEY } from "../src/remote/office/storage"
@@ -24,8 +25,9 @@ import type {
   RemoteTransportStatus,
 } from "../src/remote/transport"
 import { RemoteLimits, isRemoteLatencySample, noticePageValue, noticeSequence, type RemoteCapturedChangesPage, type RemoteDeviceInfo, type RemoteLatencySample, type RemoteNotice, type RemoteNoticeFrame, type RemoteNoticeOperation, type RemoteOperation } from "@ycoding-ai/remote"
-import { remoteScenario } from "./remote-scenarios"
+import { remoteScenario, type WireSession } from "./remote-scenarios"
 import { createProviderAuthFixture } from "./provider-auth-fixture"
+import type { Form } from "../../../packages/schema/src/form"
 import "../src/styles/tokens.css"
 import "../src/styles/base.css"
 import "../src/styles/site.css"
@@ -56,6 +58,7 @@ let devices: readonly RemoteDeviceInfo[] = [
 ]
 
 const accountParams = new URLSearchParams(window.location.search)
+const projectCards = accountParams.get("projectCards") === "1"
 let telemetryConsentEnabled = accountParams.get("telemetryConsent") !== "undecided"
 const requestLatencyMs = Number(accountParams.get("latency") ?? 0)
 const fixtureGrades = [
@@ -64,6 +67,7 @@ const fixtureGrades = [
   { choice: "reject", confidence: 0.07, evidence: "No blocking evidence was found." },
   { choice: "escalate", confidence: 0.61, evidence: "Confirm the remaining scope. " + "x".repeat(471) },
 ]
+let dashboardCalls = 0
 const requestLog: { readonly at: number; readonly operation: string; readonly input?: unknown }[] = []
 Object.assign(window, { requestLog })
 const deviceRequests: { readonly deviceID: string; readonly operation: string; readonly sessionID?: string; readonly sent?: boolean }[] = []
@@ -109,6 +113,8 @@ if (fixtureTheme !== undefined) localStorage.setItem("ycoding.theme", fixtureThe
 if (remoteScenarioData !== undefined) devices = remoteScenarioData.devices
 const machineName = accountParams.get("machineName")
 if (machineName !== null) devices = devices.map((device, index) => index === 0 ? { ...device, name: machineName } : device)
+const machineAlias = accountParams.get("machineAlias")
+if (machineAlias !== null) devices = devices.map((device, index) => index === 0 ? { ...device, alias: machineAlias } : device)
 if (deviceMode === "none") devices = []
 if (deviceMode === "offline") devices = devices.map((device) => ({ ...device, online: false }))
 if (deviceMode === "revoked") devices = devices.map((device) => ({ ...device, status: "revoked", online: false }))
@@ -147,6 +153,8 @@ window.fetch = Object.assign(async (input: RequestInfo | URL, init?: RequestInit
 Object.assign(window, { remoteCleanupReport: () => cleanupRequests })
 
 let accountReads = 0
+const aliasRequests: { readonly deviceID: string; readonly alias: string | null }[] = []
+Object.assign(window, { remoteAliasReport: () => ({ requests: aliasRequests, devices }) })
 const syntheticHttp: RemoteHttp = {
   me: async () => {
     accountReads++
@@ -159,6 +167,12 @@ const syntheticHttp: RemoteHttp = {
     return ok({ user: { id: remoteScenarioData?.accountID ?? "user_fixture" }, session: { expiresAt: Date.now() + 86_400_000 }, devices })
   },
   devices: async () => ok(devices),
+  setDeviceAlias: async (deviceID, alias) => {
+    aliasRequests.push({ deviceID, alias })
+    if (accountParams.get("aliasFailure") === "1") return { ok: false, status: 503, kind: "http", message: "Machine name could not be saved" }
+    devices = devices.map((device) => device.id === deviceID ? { ...device, alias } : device)
+    return ok({ deviceID, alias })
+  },
   createEnrollment: async () =>
     ok({ enrollmentID: "enr_fixture", code: "AAAA-BBBB-CCCC-DDDD-EEEE", expiresAt: Date.now() + 600_000 }),
   revokeDevice: async (deviceID) => {
@@ -171,7 +185,7 @@ const syntheticHttp: RemoteHttp = {
   logout: async () => ok(undefined),
 }
 
-const defaultSessions = [
+const defaultSessions: readonly WireSession[] = [
   { id: sessionID, title: "Stream remote output safely", projectID: "prj_remote", location: { directory: "/workspace/ycoding" }, agent: "god", model, time: { created: ago(42), updated: ago(1) }, running: true },
   { id: "ses_archived", title: "Archived: release notes", time: { created: ago(300), updated: ago(280), archived: ago(280) } },
   { id: "ses_child", title: "Child: fix flaky suite", parentID: sessionID, time: { created: ago(30), updated: ago(4) } },
@@ -181,7 +195,7 @@ const defaultSessions = [
   ...(accountParams.get("team") === "two" ? [{ id: "ses_second", title: "Child: inspect source", parentID: sessionID, time: { created: ago(20), updated: ago(2) } }] : []),
   ...(accountParams.get("team") === "two" ? [{ id: "ses_btw", title: "Side question", parentID: sessionID, agent: "btw", time: { created: ago(19), updated: ago(2) } }] : []),
 ]
-const sessions = [...(remoteScenarioData?.sessions ?? defaultSessions), ...(accountParams.has("carouselFamily") ? [{
+const sessions: readonly WireSession[] = [...(remoteScenarioData?.sessions ?? defaultSessions), ...(accountParams.get("masterInput") === "1" ? [{ id: "ses_master", title: "Release master", projectID: "prj_remote", location: { directory: "/workspace/ycoding" }, agent: "god", model, time: { created: ago(50), updated: ago(1) } }] : []), ...(accountParams.has("carouselFamily") ? [{
   id: "ses_postgres_child", title: "Inspect Postgres indexes", parentID: "ses_postgres", projectID: "project-auth",
   location: { directory: "/workspace/db-pruner" }, time: { created: ago(15), updated: ago(2) }, running: true,
 }] : [])]
@@ -397,6 +411,10 @@ const transcriptProbe = accountParams.get("transcriptProbe") === "1"
 const responseProbe = accountParams.get("responseProbe") === "1"
 const childQuestion = accountParams.get("childQuestion") === "1"
 const questionFlow = accountParams.get("questionFlow") === "1"
+let questionAssessment: Form.Assessment | undefined = accountParams.get("questionGrades") === "1" ? {
+  mode: "yolo", sourceSessionID: sessionID,
+  fields: [{ key: "q0", status: "pending", reason: "Answers evaluator is assessing the options." }],
+} : undefined
 let childQuestionAnswered = false
 let releaseChildAnswer: (() => void) | undefined
 Object.assign(window, { remoteReleaseChildAnswer: () => releaseChildAnswer?.() })
@@ -410,7 +428,12 @@ let messages: readonly unknown[] = transcriptProbe ? [...Array.from({ length: 12
     { id: "probe_mixed_reply", type: "assistant", agent: "god", model, content: [{ type: "reasoning", text: "Planning" }, { type: "text", text: "A real assistant reply" }], time: { created: 29, completed: 30 } },
   ] : responseProbe ? [] : accountParams.has("backgroundShellLifecycle") ? defaultMessages.filter((message) => message.id === "msg_assistant") : remoteScenarioData?.messages ?? defaultMessages
 
-const permission = { id: "per_fixture", sessionID, action: "shell", resources: ["bun test *"], metadata: {} }
+const permissionDisplay = accountParams.get("permissionDisplay")
+const permission = permissionDisplay ? {
+  id: "per_fixture", sessionID, action: "chatgpt_connector_42_list_events_012345abcdef", resources: ["connector-42"],
+  ...(permissionDisplay === "no-save" ? {} : { save: ["connector-42"] }),
+  metadata: { connector: "connector-42", connectorLabel: "Work Calendar\u202e\n", tool: "list_events", ...(permissionDisplay === "human" ? { requireHuman: true } : {}) },
+} : { id: "per_fixture", sessionID, action: "shell", resources: ["bun test *"], metadata: {} }
 const guardrail = {
   id: "grq_fixture",
   sessionID,
@@ -443,6 +466,10 @@ const form = {
     },
   ],
 }
+if (accountParams.get("masterInput") === "1") messages = [...messages,
+  { id: "msg_typed", type: "user", text: "Please review the auth change before lunch.", time: { created: ago(4), consumed: ago(3) } },
+  { id: "msg_master", type: "user", text: "I need the flaky suite fixed before we ship, so please take it.", metadata: { inputOrigin: "coordination", coordination: { coordinatorSessionID: "ses_master", groupID: "cgrp_release", dispatchID: "cdsp_9", generation: 1 } }, time: { created: ago(2), consumed: ago(1) } },
+]
 if (questionFlow) messages = [{ id: "msg_question_flow", type: "assistant", content: [{ type: "tool", id: "call_question_flow", name: "question", state: { status: "running", input: { questions: [{ header: "Scope", question: "Which sessions should the workspace reload after reconnect?", options: [{ label: "Active only", description: "Reload just the session you are watching" }, { label: "All advertised", description: "Reload every session in the advertisement" }] }] }, content: [] } }], time: { created: ago(1) } }]
 const allForm = {
   id: "frm_all_fixture",
@@ -597,6 +624,7 @@ type Fixture = {
   readonly transcriptRefresh: () => Promise<void>
   readonly readingTail: (kind: "progress" | "decisions" | "settle" | "epoch") => Promise<void>
   readonly responseSnapshot: (messages: readonly unknown[], captured: RemoteCapturedChangesPage["data"], running: boolean) => Promise<void>
+  readonly assessQuestion: (assessment: Form.Assessment) => void
 }
 
 function createFixtureStore(): Fixture {
@@ -620,30 +648,166 @@ function createFixtureStore(): Fixture {
   let createdSideChatID: string | undefined
   let liveReads = 0
   let backgroundReads = 0
+  const dotsStates = new Map([["dev_studio", { enabled: accountParams.get("dots") === "on", revision: 1 }]])
+  const dotsState = (deviceID: string) => {
+    const state = dotsStates.get(deviceID) ?? { enabled: false, revision: 1 }
+    dotsStates.set(deviceID, state)
+    return state
+  }
+  let dotsTransport = accountParams.get("dotsTransport")
+  let dotsReadCount = 0
+  const dotsAttached = new Set<string>()
+  const dotsTarget = (deviceID: string) => ({ dotID: "dot_fixture", threadID: "thread_fixture", environmentID: `env_${deviceID}`, revision: "a".repeat(64) })
+  const dotsStatus = (deviceID: string) => ({
+    access: { ...dotsState(deviceID) },
+    configuration: { ready: accountParams.get("dotsCapability") !== "off", profile: accountParams.get("dotsProfile") ?? "native-test", ...(accountParams.get("dotsCapability") === "off" ? { message: "Configure Dots on this machine, then Refresh." } : {}) },
+    connection: { state: dotsTransport ?? (accountParams.get("dotsCapability") === "off" ? "unavailable" : dotsState(deviceID).enabled ? "connected" : "off"), hostname: deviceID === "dev_laptop" ? "Laptop" : "Studio Mac", ...(accountParams.get("dotsName") ? { name: accountParams.get("dotsName")! } : {}), ...(dotsTransport === "error" ? { message: "Native transport failed. Refresh to check recovery." } : {}) },
+    ...(accountParams.get("dotsExecutorName") ? { computer: { state: dotsAttached.has(deviceID) ? "attached" : "detached", name: accountParams.get("dotsExecutorName")!, target: dotsTarget(deviceID) } } : {}),
+  })
+  let releaseDotsRuntime: (() => void) | undefined
+  let holdNextDotsRead = false
+  Object.assign(window, { dotsFixture: {
+    release: () => releaseDotsRuntime?.(),
+    holdNextRead: () => { holdNextDotsRead = true },
+    change: (enabled: boolean) => {
+      const state = dotsState("dev_studio")
+      state.enabled = enabled
+      state.revision++
+    },
+    transport: (state: string) => { dotsTransport = state },
+    select: (id: string) => store.selectSession(id),
+    connect: (id: string) => store.connect(id),
+  } })
   const formRequests: { operation: string; input: Readonly<Record<string, unknown>> | undefined }[] = []
   const mutationRequests: { operation: string; input: Readonly<Record<string, unknown>> | undefined }[] = []
+  const dotsOutcome = (operation: "dots.get" | "dots.set" | "dots.attach", input: Readonly<Record<string, unknown>> | undefined, deviceID: string): RemoteRequestOutcome | Promise<RemoteRequestOutcome> => {
+    if (operation === "dots.attach") {
+      mutationRequests.push({ operation, input })
+      if (!dotsState(deviceID).enabled || !accountParams.get("dotsExecutorName") || typeof input?.replaceOthers !== "boolean" || JSON.stringify(input.expectedTarget) !== JSON.stringify(dotsTarget(deviceID)))
+        return { status: "failed", error: { code: "invalid_message", message: "Refresh and confirm the current computer." } }
+      dotsAttached.add(deviceID)
+      return { status: "ok", value: { data: dotsStatus(deviceID) } }
+    }
+    if (operation === "dots.get") {
+      if (accountParams.get("dotsCapability") === "unavailable") return { status: "failed", error: { code: "agent_unavailable", message: "Dots status is unavailable" } }
+      const value = { status: "ok" as const, value: { data: dotsStatus(deviceID) } }
+      if (holdNextDotsRead) {
+        holdNextDotsRead = false
+        return new Promise<RemoteRequestOutcome>((resolve) => { releaseDotsRuntime = () => resolve(value) })
+      }
+      if (accountParams.get("dotsRead") === "hold" && ++dotsReadCount === 1) return new Promise<RemoteRequestOutcome>((resolve) => { releaseDotsRuntime = () => resolve(value) })
+      return value
+    }
+    mutationRequests.push({ operation, input })
+    const state = dotsState(deviceID)
+    if (accountParams.get("dotsOutcome") === "failed" || input?.expectedRevision !== state.revision) return { status: "failed", error: { code: "invalid_message", message: "Dots access changed." } }
+    if (accountParams.get("dotsOutcome") === "unknown") return { status: "unknown", error: { code: "outcome_unknown", message: "Dots access outcome is unknown." } }
+    const settle = (): RemoteRequestOutcome => {
+      state.enabled = input?.enabled === true
+      state.revision++
+      return { status: "ok", value: { data: dotsStatus(deviceID) } }
+    }
+    if (accountParams.get("dotsOutcome") === "hold") return new Promise<RemoteRequestOutcome>((resolve) => { releaseDotsRuntime = () => resolve(settle()) })
+    return settle()
+  }
   const inventoryInputs: Readonly<Record<string, unknown>>[] = []
   let transportsCreated = 0
-  let currentYolo = remoteScenarioData?.autonomy.yolo === true
-  let currentAutoPermission = remoteScenarioData === undefined ? true : remoteScenarioData.autonomy.autoPermission === true
-  let currentAutoGuardrail = remoteScenarioData === undefined ? true : remoteScenarioData.autonomy.autoGuardrail === true
-  let currentAutoAnswer = accountParams.get("autoAnswer") === "1"
+  type FixtureGroup = { id: string; name: string; active: boolean; pausedReason?: "interrupted" | "restart"; revision: number; settings: Record<string, unknown>; masterSessionID: string; memberSessionIDs: string[]; created: number; updated: number }
+  const coordinationMode = accountParams.get("coordination")
+  const coordinationDelay = Number(accountParams.get("coordinationDelay") ?? 0)
+  let coordinationSeq = 0
+  let coordinationGroups: FixtureGroup[] = coordinationMode === "empty" ? [] : [
+    { id: "cgrp_release", name: "Release train", active: true, revision: 3, created: ago(60), updated: ago(2), settings: { concurrency: 2 }, masterSessionID: "ses_lead", memberSessionIDs: ["ses_docs", "ses_tests", "ses_api", "ses_audit"] },
+    { id: "cgrp_docs", name: "Docs sweep", active: false, pausedReason: "interrupted", revision: 1, created: ago(30), updated: ago(30), settings: { concurrency: null }, masterSessionID: "ses_spare", memberSessionIDs: [] },
+  ]
+  const participant = (id: string) => {
+    const session = createdSessions.get(id) ?? sessions.find((entry) => entry.id === id)
+    return { sessionID: id, title: session?.title ?? id, location: session?.location ?? { directory: "/workspace/ycoding" }, state: id === "ses_lead" || id === "ses_api" ? "running" : id === "ses_tests" ? "waiting" : id === "ses_audit" ? "failed" : "idle", lastActivity: id === "ses_api" ? Date.now() - 12_000 : ago(4), pending: id === "ses_tests" ? [{ kind: "question", requestID: "q_member", fingerprint: "fp_member", summary: "Which column should checkout read?" }] : [], ...(id === "ses_api" ? { drivenBy: { sessionID: "ses_driver", title: "Migration agent" } } : {}) }
+  }
+  const coordinationInfo = (group: FixtureGroup) => ({ id: group.id, name: group.name, active: group.active, pausedReason: group.pausedReason, revision: group.revision, settings: group.settings, master: participant(group.masterSessionID), members: group.memberSessionIDs.map(participant), time: { created: group.created, updated: group.updated } })
+  const coordinationOutcome = (operation: string, input: Readonly<Record<string, unknown>> | undefined): RemoteRequestOutcome | Promise<RemoteRequestOutcome> => {
+    if (coordinationMode === "unsupported") return { status: "failed", error: { code: "unknown_operation", message: "Update YCoding on this machine" } }
+    const group = coordinationGroups.find((entry) => entry.id === input?.groupID)
+    const missing: RemoteRequestOutcome = { status: "failed", error: { code: "invalid_message", message: "Group not found" } }
+    const mutate = (apply: () => RemoteRequestOutcome): RemoteRequestOutcome | Promise<RemoteRequestOutcome> => {
+      mutationRequests.push({ operation, input })
+      return coordinationDelay > 0 ? new Promise((resolve) => setTimeout(() => resolve(apply()), coordinationDelay)) : apply()
+    }
+    const stale = () => group !== undefined && input?.revision !== group.revision
+    const staleOutcome: RemoteRequestOutcome = { status: "failed", error: { code: "invalid_message", message: "Group revision changed" } }
+    if (operation === "coordination.list") {
+      if (coordinationMode === "error") return { status: "failed", error: { code: "internal_error", message: "Projects are unavailable" } }
+      if (coordinationMode === "loading") return new Promise(() => {})
+      return { status: "ok", value: { data: coordinationGroups.map((entry) => ({ ...coordinationInfo(entry), masterSessionID: entry.masterSessionID, memberCount: entry.memberSessionIDs.length })) } }
+    }
+    if (operation === "coordination.settings") {
+      const central = accountParams.get("central")
+      if (central === "unavailable") return { status: "failed", error: { code: "unknown_operation", message: "Update YCoding on this machine" } }
+      return { status: "ok", value: { data: { enabled: central !== "off", categories: ["question", "permission", "review"] } } }
+    }
+    if (operation === "coordination.get") return group === undefined ? missing : { status: "ok", value: { data: coordinationInfo(group) } }
+    const ineligible = (groupID: string | undefined, master: string, members: readonly string[]): RemoteRequestOutcome | undefined => {
+      const ids = [master, ...members]
+      const refuse = (message: string): RemoteRequestOutcome => ({ status: "failed", error: { code: "invalid_message", message } })
+      if (new Set(ids).size !== ids.length) return refuse("A Project lists each Session once, and the Master is not a member")
+      for (const id of ids) {
+        if (!createdSessions.has(id) && !sessions.some((entry) => entry.id === id)) return refuse(`Session ${id} does not exist`)
+        const owner = coordinationGroups.find((entry) => entry.id !== groupID && (entry.masterSessionID === id || entry.memberSessionIDs.includes(id)))
+        if (owner) return refuse(`Session ${id} already belongs to Project ${owner.id}`)
+      }
+      return undefined
+    }
+    if (operation === "coordination.create") return mutate(() => {
+      const refused = ineligible(undefined, String(input?.masterSessionID), input?.memberSessionIDs as string[])
+      if (refused) return refused
+      const created: FixtureGroup = { id: `cgrp_new_${++coordinationSeq}`, name: String(input?.name), active: false, revision: 0, created: Date.now(), updated: Date.now(), settings: { concurrency: null }, masterSessionID: String(input?.masterSessionID), memberSessionIDs: structuredClone(input?.memberSessionIDs) as string[] }
+      coordinationGroups = [...coordinationGroups, created]
+      return { status: "ok", value: { data: coordinationInfo(created) } }
+    })
+    if (operation === "coordination.update") return mutate(() => {
+      if (group === undefined) return missing
+      if (stale()) return staleOutcome
+      const refused = ineligible(group.id, typeof input?.masterSessionID === "string" ? input.masterSessionID : group.masterSessionID, (input?.memberSessionIDs ?? group.memberSessionIDs) as string[])
+      if (refused) return refused
+      if (typeof input?.name === "string") group.name = input.name
+      if (input?.memberSessionIDs !== undefined) group.memberSessionIDs = structuredClone(input.memberSessionIDs) as string[]
+      if (typeof input?.masterSessionID === "string") group.masterSessionID = input.masterSessionID
+      if (input?.settings !== undefined) group.settings = structuredClone(input.settings) as Record<string, unknown>
+      group.revision += 1
+      return { status: "ok", value: { data: coordinationInfo(group) } }
+    })
+    if (operation === "coordination.delete") return mutate(() => { coordinationGroups = coordinationGroups.filter((entry) => entry.id !== input?.groupID); return { status: "ok", value: undefined } })
+    return { status: "failed", error: { code: "unknown_operation", message: "Unsupported coordination operation" } }
+  }
+  Object.assign(window, { coordinationBump: (groupID: string) => { const group = coordinationGroups.find((entry) => entry.id === groupID); if (group) group.revision += 1 } })
+  const readMode = (value: unknown, fallback: AutonomyMode) => readAutonomyMode(value) ?? fallback
+  let currentModes: AutonomyModes = {
+    permissions: readMode(remoteScenarioData?.autonomy.permissions, remoteScenarioData === undefined ? "auto" : "manual"),
+    guardrails: readMode(remoteScenarioData?.autonomy.guardrails, remoteScenarioData === undefined ? "auto" : "manual"),
+    answers: readMode(remoteScenarioData?.autonomy.answers, readMode(accountParams.get("answers"), "manual")),
+  }
   let sleep: Readonly<Record<string, never>> | undefined = accountParams.get("asleep") === "1" ? {} : undefined
   let keepAwakeManual = accountParams.get("keepAwake") === "on"
   let keepAwakeOverride: { state: "off" | "on" | "error" | "unsupported"; lid?: "off" | "on" | "held" | "error" | "unsupported"; sleepHold?: boolean; manual?: boolean; message?: string } | undefined
   Object.assign(window, { remoteSetKeepAwake: (status: typeof keepAwakeOverride) => { keepAwakeOverride = status } })
+  const projectChain = accountParams.get("projectEscalation") === "1"
+    ? { reasons: [{ sessionID: "ses_driver_fixture", reason: "The driver has no authority to approve this." }, { sessionID, reason: "The Master cannot grant access outside the assigned worktree." }] }
+    : undefined
+  const withChain = <T extends object>(item: T) => projectChain === undefined ? item : { ...item, coordinationEscalation: projectChain }
   const reviewBase = { rootSessionID: sessionID, created: 1_000 }
   let reviewItems: Record<string, unknown>[] = accountParams.get("review") === "1" ? [
     { ...reviewBase, itemID: "rvw_question", sessionID, sessionTitle: "Stream remote output safely", kind: "question", reason: "free_text", origin: { messageID: "msg_review", callID: "call_review" },
-      payload: { type: "form", title: "Release", questionTool: true, fields: [{ key: "q0", type: "string", title: "Branch", description: "Which branch should ship?", options: [{ value: "main", label: "main" }, { value: "next", label: "next" }], custom: true }] } },
+      payload: withChain({ type: "form", title: "Release", questionTool: true, fields: [{ key: "q0", type: "string", title: "Branch", description: "Which branch should ship?", options: [{ value: "main", label: "main" }, { value: "next", label: "next" }], custom: true }] }) },
     { ...reviewBase, itemID: "rvw_child", sessionID: "ses_child", sessionTitle: "Child", kind: "subagent_question", reason: "low_confidence", choice: "main", confidence: 0.4237, origin: { questionID: "qst_review" },
       child: { agent: "general", description: "Prepare the release" }, payload: { type: "subagent_question", text: "Which changelog section?" } },
     { ...reviewBase, itemID: "rvw_hard", sessionID, sessionTitle: "Stream remote output safely", kind: "guardrail", reason: "escalated", choice: "escalate", confidence: 0.61, ...(accountParams.get("grades") === "1" ? { grades: fixtureGrades } : {}), origin: { requestID: "grq_review" },
-      payload: { type: "guardrail", action: "shell", resources: ["rm -rf <build>"], ruleIDs: ["standard.hard.delete"], reason: "Deletes a project directory", hardReview: true, directories: [], fingerprint: "a".repeat(64), requestID: "grq_review" } },
+      payload: withChain({ type: "guardrail", action: "shell", resources: ["rm -rf <build>"], ruleIDs: ["standard.hard.delete"], reason: "Deletes a project directory", hardReview: true, directories: [], fingerprint: "a".repeat(64), requestID: "grq_review" }) },
     { ...reviewBase, itemID: "rvw_outside", sessionID, sessionTitle: "Stream remote output safely", kind: "guardrail", reason: "sleep_entry", origin: { requestID: "grq_outside" },
-      payload: { type: "guardrail", action: "write", resources: ["/etc/hosts"], ruleIDs: ["standard.review.outside"], reason: "Writes outside the repository", hardReview: false, directories: ["/etc"], fingerprint: "b".repeat(64), requestID: "grq_outside" } },
+      payload: withChain({ type: "guardrail", action: "write", resources: ["/etc/hosts"], ruleIDs: ["standard.review.outside"], reason: "Writes outside the repository", hardReview: false, directories: ["/etc"], fingerprint: "b".repeat(64), requestID: "grq_outside" }) },
     { ...reviewBase, itemID: "rvw_permission", sessionID, sessionTitle: "Stream remote output safely", kind: "permission", reason: "refused", origin: { requestID: "per_review" },
-      payload: { type: "permission", action: "edit", resources: ["src/remote.ts"], fingerprint: "c".repeat(64), requestID: "per_review" } },
+      payload: withChain({ type: "permission", action: permissionDisplay ? permission.action : "edit", resources: permissionDisplay ? permission.resources : ["src/remote.ts"],
+        ...(permissionDisplay === "no-save" || permissionDisplay === "human" ? {} : { save: permissionDisplay ? ["connector-42"] : ["src/remote.ts"] }),
+        fingerprint: "c".repeat(64), requestID: "per_review" }) },
   ] : accountParams.get("review") === "disabled" ? [
     { ...reviewBase, itemID: "rvw_off_question", sessionID, sessionTitle: "Stream remote output safely", kind: "question", reason: "disabled", origin: { messageID: "msg_review", callID: "call_review" },
       payload: { type: "form", title: "Release", questionTool: true, fields: [{ key: "q0", type: "string", title: "Branch", description: "Which branch should ship?" }] } },
@@ -657,8 +821,7 @@ function createFixtureStore(): Fixture {
       payload: { type: "recovery", tools: [{ messageID: "msg_restart", callID: "call_<img src=x onerror=window.recoveryEscape=1>", name: "shell<b>" }, { messageID: "msg_restart", callID: "call_2", name: "edit" }] } },
   ] : []
   const autonomyExtras = () => sleep === undefined ? {} : { sleep }
-  const sessionFlags = () => ({ yolo: currentYolo, autoPermission: currentAutoPermission, autoGuardrail: currentAutoGuardrail, autoAnswer: currentAutoAnswer })
-  const autonomyResponse = (data: Record<string, unknown>, flags: ReturnType<typeof sessionFlags> = sessionFlags()): RemoteRequestOutcome => ({ status: "ok", value: { data: { ...data, ...flags, effective: { yolo: flags.yolo, permissionsAuto: flags.autoPermission, permissionModelReviews: accountParams.get("permissionModelReviews") === "1", asleep: sleep !== undefined, guardrailsEnabled: accountParams.get("guardrails") !== "off", ordinaryReviewsAuto: accountParams.has("ordinaryReviewsAuto") ? accountParams.get("ordinaryReviewsAuto") === "1" : flags.autoGuardrail && sleep === undefined && accountParams.get("guardrails") !== "off", modelReviews: accountParams.get("modelReviews") === "1", hardModelReviews: accountParams.get("hardModelReviews") === "1" } } } })
+  const autonomyResponse = (data: Record<string, unknown>, modes: AutonomyModes = currentModes): RemoteRequestOutcome => ({ status: "ok", value: { data: { ...data, ...modes, effective: { ...modes, inherited: {}, asleep: sleep !== undefined, guardrailsEnabled: accountParams.get("guardrails") !== "off" } } } })
   const operationCounts = new Map<string, number>()
   const workspaces = [
     { id: "workspace_fixture", projectID: "prj_remote", directory: "/workspace/ycoding", name: "YCoding" },
@@ -790,10 +953,18 @@ function createFixtureStore(): Fixture {
     if (transcriptProbe && operation === "session.todo.list") return { status: "ok", value: { data: [{ content: "Verify stable transcript", status: "in_progress", priority: "high" }] } }
     if (transcriptProbe && operation === "session.capturedChanges.list") return { status: "ok", value: { data: [{ placementMessageID: "probe_reply_4", path: "src/probe.ts", additions: 1, deletions: 1, status: "modified", files: [{ path: "src/probe.ts", diff: `@@ -1 +1 @@\n-before\n+${probeCaptured}`, additions: 1, deletions: 1, status: "modified" }] }] } }
     if (connectionMode === "offline") return { status: "failed", error: { code: "agent_unavailable", message: "No local agent is connected" } }
+    if (operation.startsWith("coordination.")) return coordinationOutcome(operation, input)
+    if (operation === "dots.get" || operation === "dots.set" || operation === "dots.attach") return dotsOutcome(operation, input, "dev_studio")
+    if (operation === "session.delete") {
+      mutationRequests.push({ operation, input: { sessionID: targetSessionID } })
+      coordinationGroups = coordinationGroups.filter((group) => group.masterSessionID !== targetSessionID).map((group) => ({ ...group, memberSessionIDs: group.memberSessionIDs.filter((id) => id !== targetSessionID), revision: group.revision + 1 }))
+      createdSessions.delete(targetSessionID)
+      return { status: "ok", value: undefined }
+    }
     if (accountParams.get("teamControls") === "unsupported" && ["session.taskCosts", "session.team.economics", "session.team.shell.list", "session.team.shell.kill", "session.side-chat.list", "session.side-chat.create", "session.subagent.cancel", "session.subagent.answer"].includes(operation))
       return { status: "failed", error: { code: "unknown_operation", message: "Update YCoding on this machine" } }
     if ([
-      "session.prompt", "session.autonomy.set", "session.goal.set", "session.goal.stop", "session.guardrail.reply", "session.create", "machine.keepAwake.set", "session.review.decide",
+      "session.prompt", "session.autonomy.set", "session.goal.set", "session.goal.stop", "session.guardrail.reply", "session.permission.reply", "session.create", "machine.keepAwake.set", "session.review.decide",
       "session.command", "session.skill", "session.switchModel", "session.switchAgent",
       "session.subagent.cancel", "session.subagent.answer", "session.team.shell.kill", "session.side-chat.create",
     ].includes(operation)) {
@@ -811,18 +982,24 @@ function createFixtureStore(): Fixture {
       failed: [...statusFailed],
       lost: [...statusLost],
     } }
-    if (operation === "usage.providers") return { status: "ok", value: { data: fixtureUsageProviders(Date.now()) } }
-    if (operation === "usage.forecast" && accountParams.get("usageForecast") === "unsupported") return { status: "failed", error: { code: "unknown_operation", message: "Update YCoding on this machine" } }
-    if (operation === "usage.forecast" && accountParams.get("usageForecast") === "error") return { status: "failed", error: { code: "internal_error", message: "Synthetic forecast failure" } }
-    if (operation === "usage.forecast" && accountParams.get("usageForecast") === "empty") return { status: "ok", value: { data: { asOf: Date.now(), localScope: "backend", localRates: [], quotas: [] } } }
-    if (operation === "usage.forecast" && paceFixture) return { status: "ok", value: { data: { asOf: paceFixtureNow, localScope: "backend", localRates: [], quotas: paceWindows.map((window, index) => ({
+    if (operation === "usage.dashboard") {
+      const mode = accountParams.get("usageForecast")
+      if (mode === "unsupported") return { status: "failed", error: { code: "unknown_operation", message: "Update YCoding on this machine" } }
+      dashboardCalls += 1
+      if (accountParams.get("usageDashboard") === "error") return { status: "ok", value: { data: { status: "error", message: "Synthetic dashboard failure" } } }
+      if (accountParams.get("usageDashboard") === "preparing" && dashboardCalls <= 2) return { status: "ok", value: { data: { status: "preparing" } } }
+      const forecast = paceFixture ? { asOf: paceFixtureNow, localScope: "backend", localRates: [], quotas: paceWindows.map((window, index) => ({
       providerID: "anthropic", windowID: window.id, unit: "percent", source: "provider_internal_api", stability: "best_effort", updatedAt: paceProviderUpdatedAt,
       state: "estimated", method: "quota-delta-ema", evidence: "medium", ratePerHour: 12,
       ...(index === 0 ? { exhaustionAt: paceFixtureNow + 300_000 } : {}),
       pace: { ...window.pace, ...(window.pace.verdict === "will-run-out" ? { exhaustionAt: paceFixtureNow + 36 * 3_600_000 } : {}) },
-    })) } } }
-    if (operation === "usage.summary") return { status: "ok", value: { data: usageMetrics(10, 26.3) } }
-    if (operation === "usage.report") return { status: "ok", value: fixtureUsageReport(input) }
+    })) }
+        : mode === "error" ? { asOf: Date.now(), localScope: "backend" } : { asOf: Date.now(), localScope: "backend", localRates: [], quotas: [] }
+      const slots = input as Partial<Readonly<Record<"daily" | "monthly" | "breakdown", Readonly<Record<string, unknown>>>>> | undefined
+      return { status: "ok", value: { data: { status: "ready", asOf: Date.now(), revision: "fixture", summary: usageMetrics(10, 26.3), live: { asOf: Date.now(), active: 0, streaming: 0, models: [], history: [] }, quota: { status: "ready", providers: fixtureUsageProviders(Date.now()), forecast },
+        ...(slots?.daily ? { daily: fixtureUsageReport(slots.daily).data } : {}), ...(slots?.monthly ? { monthly: fixtureUsageReport(slots.monthly).data } : {}),
+        ...(slots?.breakdown ? { breakdown: fixtureUsageReport(slots.breakdown).data } : {}) } } }
+    }
     if (operation === "session.command") return { status: "ok", value: { data: { ...input, admittedSeq: 44 } } }
     if (operation === "session.skill" || operation === "session.switchModel" || operation === "session.switchAgent") return { status: "ok", value: null }
     if (operation === "workspace.list") {
@@ -833,7 +1010,7 @@ function createFixtureStore(): Fixture {
       if (accountParams.get("workspaces") === "many") return { status: "ok", value: { data: [
         { id: "workspace_fixture", projectID: "prj_remote", directory: "/workspace/ycoding", name: "ycoding" },
         { id: "workspace_agents", projectID: "12fd42415fd3fa9c65332dd8ad2128cc83499df6", directory: "/Users/me/.agents", name: ".agents" },
-        { id: "workspace_worktree", projectID: "3e5803fe818b6335dfb7f71ec17671f3fa4cd538", directory: "/Users/me/Project/ycoding.worktrees/office", name: "office" },
+        { id: "workspace_worktree", projectID: "3e5803fe818b6335dfb7f71ec17671f3fa4cd538", directory: "/Users/me/.local/share/ycoding/worktrees/repo_abc/office", name: "office" },
         { id: "workspace_archive", projectID: "8139fb02d3972656a258b05074bf17af4f6a9a6a", directory: "/Users/me/Archive/ycoding", name: "ycoding" },
         { id: "workspace_proxy", projectID: "6c9b1273dcfa1c7614271448a568d2e27f6db3d3", directory: "/Users/me/Project/llama-cpp-proxy-with-a-long-repository-name", name: "llama-cpp-proxy-with-a-long-repository-name" },
       ] } }
@@ -850,7 +1027,7 @@ function createFixtureStore(): Fixture {
       if (!workspace || typeof input?.id !== "string") return { status: "failed", error: { code: "invalid_message", message: "Unknown workspace" } }
       if (accountParams.get("creation") === "failed") return { status: "failed", error: { code: "invalid_message", message: "Workspace directory is unavailable" } }
       const existing = createdSessions.get(input.id)
-      const created = existing ?? { id: input.id, title: "New session", projectID: workspace.projectID, location: { directory: workspace.directory }, time: { created: Date.now(), updated: Date.now() },
+      const created = existing ?? { id: input.id, title: typeof input.title === "string" ? input.title : "New session", projectID: workspace.projectID, location: { directory: workspace.directory }, time: { created: Date.now(), updated: Date.now() },
         ...(typeof input.agent === "string" ? { agent: input.agent } : {}), ...(input.model === undefined ? {} : { model: input.model }) }
       createdSessions.set(created.id, created)
       if (existing === undefined) setTimeout(() => handlers?.onSessions?.(), 0)
@@ -986,34 +1163,48 @@ function createFixtureStore(): Fixture {
         value: {
           sourceEpoch,
           session: createdSessions.get(targetSessionID) ?? sessions.find((item) => item.id === targetSessionID),
-          messages: targetSessionID === sessionID ? structuredClone(messages) : targetSessionID === "ses_child" && accountParams.has("childTranscript") ? structuredClone(defaultMessages) : [],
+          messages: targetSessionID === "ses_lead" ? [
+            { id: "project_user", type: "user", text: "Prepare the release, update the checkout API and draft rollout notes.", time: { created: ago(30), consumed: ago(30) } },
+            { id: "project_reply", type: "assistant", agent: "build", content: [{ type: "text", text: "I’ll split the work between the members and report their progress here." }], time: { created: ago(29), completed: ago(29) } },
+            ...(projectCards ? [
+              { title: "Coordinate-the-release-train-checkout-api-migration-and-rollout-notes-for-every-region", event: "completed", excerpt: "## Summary\n- Updated `packages/core/src/session/coordination-runtime.ts` and `apps/web/src/remote/ui/conversation.tsx`\n- Verified **commit** 9f3c2a7d41b8e6f05c9d2e1a7b3f8c4d6e0a1b2c3d4e5f60718293a4b5c6d7e8\n```\nbun test ./test/coordination-runtime.test.ts\n```\nAll cases passed; see /workspace/release/checkout-api/very/long/path/to/the/generated/report.json for detail." },
+              { title: "Build worker", event: "failed", excerpt: "Build failed." },
+              { title: "Lint worker", event: "interrupted" },
+              { title: "Schema reviewer", event: "question", requestID: "q_cards", excerpt: "Which column should checkout read: `orders.total_cents` or `orders.amount`?" },
+              { title: "Update checkout API", event: "escalated", requestID: "per_cards", excerpt: "Needs production credentials.", escalatedBy: { sessionID: "ses_migration", title: "Migration agent" } },
+            ].map((card, index) => ({ id: `project_card_${index}`, type: "synthetic", text: "Project notification", description: "Project notification", metadata: { source: "project_notification", groupID: "cgrp_release", memberSessionID: `ses_card_${index}`, ...card }, time: { created: ago(18 - index) } })) : [
+              { id: "project_done", type: "synthetic", text: "Project notification", description: "Project notification", metadata: { source: "project_notification", groupID: "cgrp_release", memberSessionID: "ses_docs", title: "Docs worker", event: "completed", excerpt: "Rollout notes drafted." }, time: { created: ago(18) } },
+              { id: "project_ask", type: "synthetic", text: "Project notification", description: "Project notification", metadata: { source: "project_notification", groupID: "cgrp_release", memberSessionID: "ses_tests", title: "Test runner", event: "question", requestID: "q_member", excerpt: "Which column should checkout read?" }, time: { created: ago(4) } },
+            ]),
+            ...(projectChain === undefined ? [] : [{ id: "project_escalated", type: "synthetic", text: "Project notification", description: "Project notification", metadata: { source: "project_notification", groupID: "cgrp_release", memberSessionID: "ses_api", title: "Update checkout API", event: "escalated", requestID: "per_api", kind: "permission", excerpt: "Needs production credentials.", escalatedBy: { sessionID: "ses_driver", title: "Migration agent" } }, time: { created: ago(2) } }]),
+          ] : targetSessionID === sessionID ? structuredClone(messages) : targetSessionID === "ses_child" && accountParams.has("childTranscript") ? structuredClone(defaultMessages) : [],
           watermark: { type: "log.synced", aggregateID: targetSessionID, seq: targetSessionID === sessionID ? snapshotWatermark : 0 },
         },
       }
     }
     if (operation === "session.autonomy.get") {
-      if (createdSessions.has(targetSessionID)) return autonomyResponse({ mode: "normal" }, { yolo: false, autoPermission: false, autoGuardrail: false, autoAnswer: false })
+      if (createdSessions.has(targetSessionID)) return autonomyResponse({ mode: "normal" }, { permissions: "manual", guardrails: "manual", answers: "manual" })
       return autonomyResponse(remoteScenarioData?.autonomy ?? {
             mode: "normal",
             ...(accountParams.get("goal") === "none" ? {} : { goal: { text: "Ship the remote workspace", status: "active", iteration: 3, noProgress: 0, maxNoProgress: 5 } }),
             ...autonomyExtras(),
           })
     }
-    if (operation === "session.permission.list") return { status: "ok", value: { data: targetSessionID === sessionID && accountParams.get("team") !== "two" ? unreplied(permissions) : [] } }
-    if (operation === "session.guardrail.request.list") return { status: "ok", value: { data: targetSessionID === sessionID && accountParams.get("team") !== "two" ? unreplied(guardrails).map((item) => accountParams.get("grades") === "1" ? { ...item, escalation: { choice: "escalate", confidence: 0.61, grades: fixtureGrades } } : item) : [] } }
+    if (operation === "session.permission.list") return { status: "ok", value: { data: targetSessionID === sessionID && accountParams.get("team") !== "two" ? unreplied(permissions).map(withChain) : [] } }
+    if (operation === "session.guardrail.request.list") return { status: "ok", value: { data: targetSessionID === sessionID && accountParams.get("team") !== "two" ? unreplied(guardrails).map((item) => withChain(accountParams.get("grades") === "1" ? { ...item, escalation: { choice: "escalate", confidence: 0.61, grades: fixtureGrades } } : item)) : [] } }
     if (operation === "session.guardrail.status") return { status: "ok", value: { data: {
       rootSessionID: sessionID, profile: "default", customRules: 0, approvals: 0, blocked: 0, counters: [], invalidFiles: [],
       decisions: accountParams.get("grades") === "1" ? [
-        { sessionID, requestID: "grq_graded", created: 4, reply: "always", choice: "approve_all", confidence: 0.934567, grades: fixtureGrades },
-        { sessionID, requestID: "grq_legacy", created: 5, reply: "reject", choice: "reject", confidence: 0.71 },
+        { sessionID, requestID: "grq_graded", created: ago(30), reply: "reject", choice: "approve_all", confidence: 0.934567, grades: fixtureGrades },
+        { sessionID, requestID: "grq_legacy", created: ago(29), reply: "reject", choice: "reject", confidence: 0.71 },
       ] : [],
     } } }
     if (operation === "session.form.list" && readingDecision && targetSessionID === sessionID) return { status: "ok", value: [readingForm] }
     if (operation === "session.form.list") return {
       status: "ok",
       value: targetSessionID !== sessionID || accountParams.get("team") === "two" ? [] : remoteScenarioData === undefined
-        ? formMode === "constraints" ? unreplied([constraintsForm]) : unreplied(formMode === "all" ? [form, allForm] : [form])
-        : unreplied(remoteScenarioData.forms),
+        ? (formMode === "constraints" ? unreplied([constraintsForm]) : unreplied(formMode === "all" ? [form, allForm] : [form])).map(value => withChain(value)).map(value => value.id === form.id && questionAssessment ? { ...value, assessment: questionAssessment } : value)
+        : unreplied(remoteScenarioData.forms).map(withChain),
     }
     if (
       operation === "session.permission.reply" ||
@@ -1030,7 +1221,7 @@ function createFixtureStore(): Fixture {
       if (formID !== undefined && formOutcome === "unknown") return { status: "unknown", error: { code: "outcome_unknown", message: "Synthetic unknown Form outcome" } }
       if (formID !== undefined) answered.add(formID)
       if (questionFlow && operation === "session.form.reply" && formID === form.id && typeof input?.answer === "object" && input.answer !== null && "q0" in input.answer && typeof input.answer.q0 === "string") {
-        const structured = { answers: [[input.answer.q0]] }
+        const structured = { answers: [[input.answer.q0]], ...(questionAssessment === undefined ? {} : { assessment: questionAssessment }) }
         emitEvent(sessionID, { type: "session.tool.success", durable: { aggregateID: sessionID, seq: nextSeq++, version: 1 }, data: { sessionID, assistantMessageID: "msg_question_flow", callID: "call_question_flow", structured, content: [] } })
         messages = messages.map((message) => typeof message === "object" && message !== null && Reflect.get(message, "id") === "msg_question_flow" ? { ...message, content: [{ type: "tool", id: "call_question_flow", name: "question", state: { status: "completed", input: { questions: [{ header: "Scope", question: form.fields[0]!.description, options: [] }] }, structured, content: [] } }] } : message)
         snapshotWatermark = nextSeq - 1
@@ -1051,10 +1242,7 @@ function createFixtureStore(): Fixture {
       : { status: "ok", value: { data: { ...input, admittedSeq: 43 } } }
     if (operation === "session.shell.output") return shellOutputPage(input)
     if (operation === "session.autonomy.set") {
-      if (typeof input?.yolo === "boolean") currentYolo = input.yolo
-      if (typeof input?.autoPermission === "boolean") currentAutoPermission = input.autoPermission
-      if (typeof input?.autoGuardrail === "boolean") currentAutoGuardrail = input.autoGuardrail
-      if (typeof input?.autoAnswer === "boolean") currentAutoAnswer = input.autoAnswer
+      currentModes = { permissions: readMode(input?.permissions, currentModes.permissions), guardrails: readMode(input?.guardrails, currentModes.guardrails), answers: readMode(input?.answers, currentModes.answers) }
       if (input?.sleep === true) sleep = {}
       if (input?.sleep === false) sleep = undefined
       return autonomyResponse({ mode: "normal", ...autonomyExtras() })
@@ -1100,6 +1288,7 @@ function createFixtureStore(): Fixture {
   Object.assign(window, { remoteMachineStatuses: machineStatuses })
   const laptopOutcome = (operation: RemoteOperation | RemoteNoticeOperation, input: Readonly<Record<string, unknown>> | undefined, targetSessionID: string | undefined,
     own: RemoteTransportHandlers): RemoteRequestOutcome | Promise<RemoteRequestOutcome> => {
+    if (operation === "dots.get" || operation === "dots.set" || operation === "dots.attach") return dotsOutcome(operation, input, "dev_laptop")
     if (operation === "notice.subscribe" || operation === "notice.list")
       return { status: "ok", value: noticePageValue({ notices: operation === "notice.list" ? [] : [...laptopNotices], total: laptopNotices.length, unavailable: false }) }
     if (operation === "notice.read" || operation === "notice.readAll") {
@@ -1118,7 +1307,7 @@ function createFixtureStore(): Fixture {
       { id: "msg_laptop_assistant", type: "assistant", agent: "god", model, content: [{ type: "text", text: "The laptop release build passed." }], time: { created: ago(18), completed: ago(17) } },
     ], watermark: { type: "log.synced", aggregateID: laptopSession.id, seq: 0 } } }
     if (operation === "session.subagent.list") return { status: "ok", value: { data: [], summary: { total: 0 }, cursor: {} } }
-    if (operation === "session.autonomy.get") return autonomyResponse({ mode: "normal" }, { yolo: false, autoPermission: false, autoGuardrail: false, autoAnswer: false })
+    if (operation === "session.autonomy.get") return autonomyResponse({ mode: "normal" }, { permissions: "manual", guardrails: "manual", answers: "manual" })
     if (targetSessionID !== undefined && operation.endsWith(".list")) return { status: "ok", value: { data: [], cursor: {} } }
     return outcome(operation, input, targetSessionID)
   }
@@ -1350,6 +1539,10 @@ function createFixtureStore(): Fixture {
       await store.reloadMessages()
     },
     operationReport: () => ({ transports: transportsCreated, operations: Object.fromEntries(operationCounts) }),
+    assessQuestion: (assessment) => {
+      questionAssessment = assessment
+      emitEvent(sessionID, { type: "form.assessed", data: { id: form.id, sessionID, assessment } })
+    },
   }
 }
 
@@ -1365,6 +1558,7 @@ if (accountParams.get("grades") === "1") messages = [...messages, {
 const fixture = createFixtureStore()
 Object.assign(window, { transcriptDelta: fixture.transcriptDelta, transcriptRefresh: fixture.transcriptRefresh, responseSnapshot: fixture.responseSnapshot, responseStatus: () => fixture.store.state().view?.status })
 Object.assign(window, { remoteReadingTail: fixture.readingTail })
+Object.assign(window, { remoteQuestionAssessment: fixture.assessQuestion })
 Object.assign(window, { providerAuthState: () => fixture.store.state() })
 Object.assign(window, { remoteQuotaNotice: (frame: RemoteNoticeFrame) => fixture.noticeFrame(frame) })
 Object.assign(window, { remoteReloadMessages: fixture.store.reloadMessages })

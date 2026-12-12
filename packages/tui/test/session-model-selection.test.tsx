@@ -787,6 +787,39 @@ test("selecting a model restores its valid stored variant without another varian
   }
 }, 30_000)
 
+test("selecting an Antigravity model offers its effort variants in the variant dialog", async () => {
+  switches.length = 0
+  const screen = await renderPicker({
+    stateDir: "antigravity-effort-variants",
+    catalog: [
+      model({
+        id: "gemini-3.8-flash",
+        providerID: "antigravity",
+        name: "Gemini 3.8 Flash",
+        context: 1_048_576,
+        variants: ["low", "medium", "high"],
+      }),
+    ],
+  })
+  try {
+    const frame = screen.app.captureCharFrame()
+    expect(frame.split("\n").filter((row) => row.includes("Gemini 3.8 Flash"))).toHaveLength(1)
+    expect(frame).not.toContain("Gemini 3.8 Flash (Low)")
+    expect(frame).not.toContain("Gemini 3.8 Flash (Medium)")
+    expect(frame).not.toContain("Gemini 3.8 Flash (High)")
+    screen.app.mockInput.pressEnter()
+    await screen.app.waitForFrame((next) => next.includes("Select variant"))
+    await screen.app.mockInput.typeText("high")
+    screen.app.mockInput.pressEnter()
+    await waitFor(() => screen.pendingTarget()?.variant === "high", "the high effort variant")
+    expect(screen.pendingTarget()).toEqual({ providerID: "antigravity", modelID: "gemini-3.8-flash", variant: "high" })
+    expect(screen.variant()).toBe("high")
+    expect(switches).toEqual([])
+  } finally {
+    await screen.dispose()
+  }
+}, 30_000)
+
 test("rapid variant cycling advances from the newest pending variant", async () => {
   switches.length = 0
   const screen = await renderPicker({

@@ -1,6 +1,7 @@
 import { describe, expect } from "bun:test"
 import { Context, Deferred, Effect, Exit, Fiber, Layer, Schema, Scope } from "effect"
 import { TestClock } from "effect/testing"
+import type { Form } from "@ycoding-ai/schema/form"
 import { Config } from "@ycoding-ai/core/config"
 import { LayerNode } from "@ycoding-ai/core/effect/layer-node"
 import { AppNodeBuilder } from "@ycoding-ai/core/effect/app-node-builder"
@@ -44,9 +45,10 @@ const decisionChoice = (value: string, confidence: number) => (input: Decision.I
           name: item.name,
           type: "choice",
           answer: null,
-          choice: value,
+          choice: item.type === "choice" && item.grade === true ? null : value,
           score: null,
-          confidence,
+          confidence: item.type === "choice" && item.grade === true ? 0 : confidence,
+          ...(item.type === "choice" && item.grade === true ? { grades: item.choices.map((choice) => ({ choice: choice.value, confidence: choice.value === value ? confidence : 0.1, evidence: `Fixture support for ${choice.value}.` })) } : {}),
         })),
       },
     }),
@@ -60,6 +62,9 @@ const question: Question.Info = {
   options: [{ label: "One", description: "First option" }],
 }
 const recommended: Question.Info = { ...question, options: [{ label: "One (Recommended)", description: "First option" }] }
+const assessment = (selected: string, choices: string[]): Form.Assessment => ({ mode: "yolo", sourceSessionID: sessionID, fields: [{ key: "question_0", status: "assessed", reason: "Unique best-supported option.", recommendation: [selected], confidence: 0.9,
+  grades: choices.map((choice) => ({ choice, confidence: choice === selected ? 0.9 : 0.1, evidence: `Fixture support for ${choice}.` })),
+}] })
 
 const setupAutonomy = Effect.fn("QuestionTest.setupAutonomy")(function* (mode: "normal" | "goal") {
   const { db } = yield* Database.Service
@@ -84,7 +89,7 @@ const setupAutonomy = Effect.fn("QuestionTest.setupAutonomy")(function* (mode: "
   const autonomy = yield* SessionAutonomy.Service
   yield* mode === "goal"
     ? autonomy.setGoal({ sessionID, text: "Finish safely" })
-    : autonomy.setMode({ sessionID, mode })
+    : autonomy.set({ sessionID, answers: "manual" })
 })
 
 const waitForAsk = Effect.fn("QuestionTest.waitForAsk")(function* (
@@ -105,16 +110,16 @@ const waitForAsk = Effect.fn("QuestionTest.waitForAsk")(function* (
 
 describe("Question", () => {
   for (const yolo of [false] as const) {
-    it.effect(`questions use explicit recommendations automatically only with the Session autoAnswer toggle: yolo ${yolo}`, () => Effect.gen(function* () {
+    it.effect(`questions use explicit recommendations automatically only with Auto answers: yolo ${yolo}`, () => Effect.gen(function* () {
       yield* setupAutonomy("normal")
       const autonomy = yield* SessionAutonomy.Service
-      yield* autonomy.setYolo({ sessionID, yolo })
+      yield* autonomy.set({ sessionID, answers: yolo ? "yolo" : "manual" })
       const service = yield* Question.Service
       const pending = yield* waitForAsk(service, { sessionID, questions: [question] })
       expect(yield* service.list()).toEqual([pending.request])
       yield* service.reply({ requestID: pending.request.id, answers: [["Manual"]] })
       expect(yield* Fiber.join(pending.fiber)).toEqual({ status: "answered", answers: [["Manual"]] })
-      yield* autonomy.set({ sessionID, autoAnswer: true })
+      yield* autonomy.set({ sessionID, answers: "auto" })
       expect(yield* service.ask({ sessionID, questions: [recommended] })).toEqual({
         status: "answered",
         answers: [["One (Recommended)"]],
@@ -132,8 +137,8 @@ describe("Question", () => {
 
       for (const mode of ["normal", "goal"] as const) {
         yield* setupAutonomy(mode)
-        yield* autonomy.set({ sessionID, autoAnswer: true })
-        decisionBehavior = () => Effect.die("autoAnswer alone must not request judgments")
+        yield* autonomy.set({ sessionID, answers: "auto" })
+        decisionBehavior = () => Effect.die("Auto answers must not request judgments")
         const pending = yield* waitForAsk(service, { sessionID, questions: [question, fallback] })
         yield* service.reply({ requestID: pending.request.id, answers: [["One"], ["Manual text"]] })
         expect(yield* Fiber.join(pending.fiber)).toEqual({
@@ -214,6 +219,69 @@ describe("Question", () => {
     }),
   )
 
+  it.effect("an interrupted ask publishes exactly one rejection for its request and records no answer", () =>
+    Effect.gen(function* () {
+      const service = yield* Question.Service
+      const events = yield* EventRuntime.Service
+      const terminal: EventRuntime.Payload[] = []
+      const unsubscribe = yield* events.listen((event) =>
+        Effect.sync(() => {
+          if (event.type === Question.Event.Rejected.type || event.type === Question.Event.Replied.type) terminal.push(event)
+        }),
+      )
+      yield* Effect.addFinalizer(() => unsubscribe)
+      const { fiber, request } = yield* waitForAsk(service, { sessionID, questions: [question] })
+      yield* Fiber.interrupt(fiber)
+      expect(terminal.map((event) => [event.type, event.data])).toEqual([[Question.Event.Rejected.type, { sessionID, requestID: request.id }]])
+      expect(yield* service.list()).toEqual([])
+      expect(yield* service.reply({ requestID: request.id, answers: [["Late"]] }).pipe(Effect.flip)).toEqual(
+        new Question.NotFoundError({ requestID: request.id }),
+      )
+      expect(terminal).toHaveLength(1)
+    }),
+  )
+
+  it.effect("finalizing the service scope publishes exactly one rejection per pending request", () =>
+    Effect.gen(function* () {
+      yield* setupAutonomy("normal")
+      const database = yield* Database.Service
+      const eventRuntime = yield* EventRuntime.Service
+      const layer = AppNodeBuilder.build(LayerNode.group([Database.node, Question.node]), [
+        [Config.node, Layer.succeed(Config.Service, yield* Config.Service)],
+        [Database.node, Layer.succeed(Database.Service, database)],
+        [EventRuntime.node, Layer.succeed(EventRuntime.Service, eventRuntime)],
+        [SessionAutonomy.node, Layer.succeed(SessionAutonomy.Service, yield* SessionAutonomy.Service)],
+        [Decision.node, Layer.succeed(Decision.Service, yield* Decision.Service)],
+      ])
+      const terminal: EventRuntime.Payload[] = []
+      const unsubscribe = yield* eventRuntime.listen((event) =>
+        Effect.sync(() => {
+          if (event.type === Question.Event.Rejected.type || event.type === Question.Event.Replied.type) terminal.push(event)
+        }),
+      )
+      yield* Effect.addFinalizer(() => unsubscribe)
+      const scope = yield* Scope.make()
+      yield* Effect.addFinalizer(() => Scope.close(scope, Exit.void))
+      const service = Context.get(yield* Layer.buildWithScope(Layer.fresh(layer), scope), Question.Service)
+      const first = yield* waitForAsk(service, { sessionID, questions: [question] })
+      const second = yield* waitForAsk(service, { sessionID, questions: [question] })
+      expect(first.request.id).not.toBe(second.request.id)
+      yield* Fiber.interrupt(second.fiber)
+      expect(terminal.map((event) => event.data)).toEqual([{ sessionID, requestID: second.request.id }])
+
+      yield* Scope.close(scope, Exit.void)
+      const exit = yield* Fiber.await(first.fiber)
+      expect(Exit.isFailure(exit)).toBe(true)
+      if (Exit.isFailure(exit)) expect(exit.cause.toString()).toContain("Question.RejectedError")
+      expect(terminal.map((event) => [event.type, event.data])).toEqual([
+        [Question.Event.Rejected.type, { sessionID, requestID: second.request.id }],
+        [Question.Event.Rejected.type, { sessionID, requestID: first.request.id }],
+      ])
+      yield* Scope.close(scope, Exit.void)
+      expect(terminal).toHaveLength(2)
+    }),
+  )
+
   it.effect("fresh service scopes on the same database do not restore ordinary pending questions", () =>
     Effect.gen(function* () {
       yield* setupAutonomy("normal")
@@ -259,7 +327,7 @@ describe("Question", () => {
     Effect.gen(function* () {
       yield* setupAutonomy("normal")
       const autonomy = yield* SessionAutonomy.Service
-      yield* autonomy.setYolo({ sessionID, yolo: true })
+      yield* autonomy.set({ sessionID, answers: "yolo" })
       yield* autonomy.set({ sessionID, sleep: true })
       decisionBehavior = decisionChoice("Two", 0.9)
       const service = yield* Question.Service
@@ -276,7 +344,7 @@ describe("Question", () => {
           },
         ],
       })
-      expect(answers).toEqual({ status: "answered", answers: [["Two"]], automatic: true, via: "yolo", confidence: 0.9 })
+      expect(answers).toEqual({ status: "answered", answers: [["Two"]], automatic: true, via: "yolo", confidence: 0.9, assessment: assessment("Two", ["One", "Two"]) })
       expect(yield* service.list()).toEqual([])
     }),
   )
@@ -285,7 +353,7 @@ describe("Question", () => {
     Effect.gen(function* () {
       yield* setupAutonomy("normal")
       const autonomy = yield* SessionAutonomy.Service
-      yield* autonomy.setYolo({ sessionID, yolo: true })
+      yield* autonomy.set({ sessionID, answers: "yolo" })
       yield* autonomy.set({ sessionID, sleep: true })
       decisionBehavior = () => Effect.fail(new Decision.Error({ reason: "timeout" }))
       const service = yield* Question.Service
@@ -307,11 +375,41 @@ describe("Question", () => {
     }),
   )
 
+  it.effect("public question multiselect uses one coherent set rather than combining independent high grades", () => Effect.gen(function* () {
+    yield* setupAutonomy("normal")
+    const autonomy = yield* SessionAutonomy.Service
+    yield* autonomy.set({ sessionID, answers: "yolo" })
+    decisionBehavior = input => Effect.succeed(Schema.decodeUnknownSync(Decision.Output)({ provider: "agent", response: {
+      model: { providerID: "test", id: "decision-model" }, semantics: "model-estimate", version: 1,
+      answers: input.request.questions.map(item => item.type === "choice" ? { name: item.name, type: "choice", answer: null, choice: null, score: null, confidence: 0,
+        grades: [{ choice: "One", confidence: 0.95, evidence: "One engine is supported." }, { choice: "Two", confidence: 0.94, evidence: "The alternative engine is supported." }],
+      } : { name: item.name, type: "text", answer: null, choice: null, score: null, confidence: 0.92, text: JSON.stringify({ recommendation: ["One"], compatible: true, reason: "The engines are mutually exclusive." }) }),
+    } }))
+    const service = yield* Question.Service
+    expect(yield* service.ask({ sessionID, questions: [{ ...question, question: "Choose one of two mutually exclusive engines.", multiple: true, options: [{ label: "One", description: "First engine" }, { label: "Two", description: "Second engine" }] }] })).toMatchObject({
+      status: "answered", answers: [["One"]], automatic: true, via: "yolo", confidence: 0.92,
+      assessment: { mode: "yolo", fields: [{ status: "assessed", recommendation: ["One"], grades: [{ choice: "One" }, { choice: "Two" }] }] },
+    })
+  }))
+
+  it.effect("duplicate actual option IDs produce an unavailable assessment without consulting the evaluator", () => Effect.gen(function* () {
+    yield* setupAutonomy("normal")
+    const autonomy = yield* SessionAutonomy.Service
+    yield* autonomy.set({ sessionID, answers: "yolo" })
+    decisionBehavior = () => Effect.die("Duplicate IDs must not reach the evaluator")
+    const service = yield* Question.Service
+    const pending = yield* waitForAsk(service, { sessionID, questions: [{ ...question, options: [question.options[0], question.options[0]] }] })
+    expect(pending.request.assessment?.fields[0]?.status).toBe("unavailable")
+    expect(pending.request.assessment?.fields[0]?.reason).toContain("duplicated")
+    yield* service.reject(pending.request.id)
+    expect(Exit.isFailure(yield* Fiber.await(pending.fiber))).toBe(true)
+  }))
+
   it.effect("turning YOLO off while a sleeping answer is pending defers instead of applying it", () =>
     Effect.gen(function* () {
       yield* setupAutonomy("normal")
       const autonomy = yield* SessionAutonomy.Service
-      yield* autonomy.setYolo({ sessionID, yolo: true })
+      yield* autonomy.set({ sessionID, answers: "yolo" })
       yield* autonomy.set({ sessionID, sleep: true })
       const entered = yield* Deferred.make<void>()
       const release = yield* Deferred.make<void>()
@@ -322,7 +420,7 @@ describe("Question", () => {
       const service = yield* Question.Service
       const fiber = yield* service.ask({ sessionID, questions: [question] }).pipe(Effect.forkScoped)
       yield* Deferred.await(entered)
-      yield* autonomy.setYolo({ sessionID, yolo: false })
+      yield* autonomy.set({ sessionID, answers: "manual" })
       yield* Deferred.succeed(release, undefined)
       expect((yield* Fiber.join(fiber)).status).toBe("deferred")
       expect(yield* service.list()).toEqual([])
@@ -411,14 +509,14 @@ describe("Question", () => {
       }),
     )
 
-    it.effect("interrupting the ask removes the pending question without a later settlement", () =>
+    it.effect("interrupting the ask rejects the pending question once and records no answer", () =>
       Effect.gen(function* () {
         const service = yield* Question.Service
         const published = yield* observe()
         const { fiber } = yield* waitForAsk(service, { sessionID, questions: [question] })
         yield* Fiber.interrupt(fiber)
         yield* TestClock.adjust("10 minutes")
-        expect(published.map((event) => event.type)).toEqual([Question.Event.Asked.type])
+        expect(published.map((event) => event.type)).toEqual([Question.Event.Asked.type, Question.Event.Rejected.type])
         expect(yield* service.list()).toEqual([])
       }),
     )
@@ -427,9 +525,9 @@ describe("Question", () => {
       Effect.gen(function* () {
         yield* setupAutonomy("normal")
         const autonomy = yield* SessionAutonomy.Service
-        yield* autonomy.set({ sessionID, autoAnswer: true })
+        yield* autonomy.set({ sessionID, answers: "auto" })
         const service = yield* Question.Service
-        decisionBehavior = () => Effect.die("autoAnswer alone must not request judgments")
+        decisionBehavior = () => Effect.die("Auto answers must not request judgments")
         const answered = { status: "answered", answers: [["One (Recommended)"]], automatic: true, via: "auto-answer" } as const
         expect(yield* service.ask({ sessionID, questions: [recommended] })).toEqual(answered)
         yield* autonomy.set({ sessionID, sleep: true })
@@ -442,7 +540,7 @@ describe("Question", () => {
       Effect.gen(function* () {
         yield* setupAutonomy("normal")
         const autonomy = yield* SessionAutonomy.Service
-        yield* autonomy.setYolo({ sessionID, yolo: true })
+        yield* autonomy.set({ sessionID, answers: "yolo" })
         const service = yield* Question.Service
         decisionBehavior = decisionChoice("One", 0.9)
         expect(yield* service.ask({ sessionID, questions: [question] })).toEqual({
@@ -451,8 +549,32 @@ describe("Question", () => {
           automatic: true,
           via: "yolo",
           confidence: 0.9,
+          assessment: assessment("One", ["One"]),
         })
       }),
     )
   })
+})
+
+describe("Question delegated settlement", () => {
+  const delegatedSource = { kind: "dots-delegation", anchorSessionID: Session.ID.make("ses_anchor"), delegationID: "proposal_1", revision: 1, exchangeID: "exchange_1" } as const
+  it.effect("propagates delegated source to the outcome only on exact fingerprint", () =>
+    Effect.gen(function* () {
+      yield* setupAutonomy("normal")
+      const service = yield* Question.Service
+      const fiber = yield* service.ask({ sessionID, questions: [{ ...question, custom: false }] }).pipe(Effect.forkScoped)
+      let request = (yield* service.list())[0]
+      for (let attempt = 0; request === undefined && attempt < 100; attempt++) {
+        yield* Effect.yieldNow
+        request = (yield* service.list())[0]
+      }
+      expect(request).toBeDefined()
+      const fingerprint = Question.fingerprint(request!)
+      expect((yield* service.replyDelegated({ requestID: request!.id, answers: [["One"]], fingerprint: "0".repeat(64), source: delegatedSource, validate: () => Effect.succeed(true) }).pipe(Effect.exit))._tag).toBe("Failure")
+      expect(yield* service.list()).toHaveLength(1)
+      yield* service.replyDelegated({ requestID: request!.id, answers: [["One"]], fingerprint, source: delegatedSource, validate: () => Effect.succeed(true) })
+      const outcome = yield* Fiber.join(fiber)
+      expect(outcome.status).toBe("answered")
+      if (outcome.status === "answered") expect(outcome.source).toEqual(delegatedSource)
+    }))
 })

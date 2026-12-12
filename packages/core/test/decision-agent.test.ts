@@ -346,7 +346,7 @@ it.effect("the explicit decision tool sends recorded task context to the selecte
   const sessionID = yield* seed("ses_agent_tool_context")
   const database = yield* Database.Service
   yield* database.db.update(SessionTable).set({
-    autonomy: { mode: "normal", yolo: false, goal: {
+    autonomy: { mode: "normal", permissions: "manual", guardrails: "manual", answers: "manual", goal: {
       text: "Validate the local candidate", status: "active", iteration: 0, noProgress: 0, maxNoProgress: 3,
     } },
     permission: [{ action: "shell", resource: "publish *", effect: "deny" }],
@@ -568,6 +568,32 @@ it.effect("a YOLO answer invocation runs the evaluator agent and audits canonica
   expect(JSON.stringify(audits)).not.toContain("read")
 }))
 
+it.effect("a YOLO free-text answer invocation sends the goal and recorded human instruction to the evaluator and keeps an abstention unanswered", () => Effect.gen(function* () {
+  const sessionID = yield* seed("ses_agent_yolo_text_context")
+  const database = yield* Database.Service
+  yield* database.db.update(SessionTable).set({
+    autonomy: { mode: "normal", permissions: "manual", guardrails: "manual", answers: "yolo", goal: {
+      text: "Ship the synthetic feature", status: "active", iteration: 0, noProgress: 0, maxNoProgress: 3,
+    } },
+  }).where(eq(SessionTable.id, sessionID)).run().pipe(Effect.orDie)
+  const data = { text: "Name feature branches with the feature/ prefix.", metadata: { inputOrigin: "human" }, files: [], agents: [], time: { created: 1 } }
+  yield* database.db.insert(SessionMessageTable).values({
+    id: SessionMessage.ID.make("msg_yolo_text_context"), session_id: sessionID, type: "user", seq: 1, data,
+  }).run().pipe(Effect.orDie)
+  state.refusal = true
+  const decisions = yield* Decision.Service
+  const output = yield* decisions.evaluate({ provider: "agent", request: { state: { question: "Which branch name should the feature use?" }, questions: [{
+    type: "text", name: "decision", instructions: "Give the bounded free-text answer", maxLength: 200,
+  }] } }, { sessionID, purpose: "answer", authority: "yolo", invocationKey: "que_text:0" })
+  const wire = JSON.stringify(requests[0].messages)
+  expect(JSON.stringify(requests[0].system)).toContain("YOLO answer evaluator")
+  expect(wire).toContain("Ship the synthetic feature")
+  expect(wire).toContain("Name feature branches with the feature/ prefix.")
+  expect(wire).toContain("Which branch name should the feature use?")
+  expect(requests[0].tools).toEqual([])
+  expect(output.response.answers).toEqual([expect.objectContaining({ type: "refusal", confidence: 0 })])
+}))
+
 it.effect("a baseline invocation runs the decision agent and audits an unavailable helper as failed", () => Effect.gen(function* () {
   const sessionID = yield* seed("ses_agent_baseline_audit")
   state.unavailable = true
@@ -631,4 +657,46 @@ it.effect("audit hashes short names, URLs, and credentials without changing retu
       choice: expect.stringMatching(/^sha256:[0-9a-f]{16}$/), confidence: 0.8,
     }])
   }
+}))
+
+const providerOutcomes = <A, E, R>(effect: Effect.Effect<A, E, R>) => Effect.gen(function* () {
+  const events = yield* EventRuntime.Service
+  const outcomes: Array<string | undefined> = []
+  const stop = yield* events.listen((event) => Effect.sync(() => {
+    if (event.type === "session.provider.request.recorded") outcomes.push((event.data as { readonly outcome?: string }).outcome)
+  }))
+  yield* effect
+  yield* stop
+  return outcomes
+})
+
+it.effect("records each decision provider request outcome from its attempt exit", () => Effect.gen(function* () {
+  const decisions = yield* Decision.Service
+  const completed = yield* seed("ses_agent_outcome_completed")
+  expect(yield* providerOutcomes(evaluateChoice(decisions, choice(completed)))).toEqual(["completed"])
+  const recovered = yield* seed("ses_agent_outcome_recovered")
+  plan = ["transport"]
+  expect(yield* providerOutcomes(evaluateChoice(decisions, choice(recovered)))).toEqual(["failed", "completed"])
+  const unsettled = yield* seed("ses_agent_outcome_unsettled")
+  state.unsettled = true
+  expect(yield* providerOutcomes(evaluateChoice(decisions, choice(unsettled)).pipe(Effect.exit))).toEqual(["failed", "failed"])
+}))
+
+it.effect("records timed-out decision attempts as failed and interrupted ones as cancelled", () => Effect.gen(function* () {
+  const decisions = yield* Decision.Service
+  const timedOut = yield* seed("ses_agent_outcome_timeout")
+  hold = true
+  expect(yield* providerOutcomes(Effect.gen(function* () {
+    const fiber = yield* evaluateChoice(decisions, choice(timedOut)).pipe(Effect.forkChild)
+    yield* Deferred.await(entered)
+    yield* adjustUntilDone(fiber)
+    yield* Fiber.await(fiber)
+  }))).toEqual(["failed", "failed"])
+  const cancelled = yield* seed("ses_agent_outcome_cancelled")
+  hold = true
+  expect(yield* providerOutcomes(Effect.gen(function* () {
+    const fiber = yield* evaluateChoice(decisions, choice(cancelled)).pipe(Effect.forkChild)
+    yield* Deferred.await(entered)
+    yield* Fiber.interrupt(fiber)
+  }))).toEqual(["cancelled"])
 }))

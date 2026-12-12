@@ -1,10 +1,13 @@
 export * as Form from "./form.js"
 
 import { Schema } from "effect"
+import { Coordination } from "./coordination.js"
+import { McpEvents } from "./mcp-events.js"
 import { ephemeral, inventory } from "./event.js"
 import { ascending } from "./identifier.js"
 import { NonNegativeInt, optional, PositiveInt, statics } from "./schema.js"
 import { SessionReviewID } from "./session-review-id.js"
+import { SessionID } from "./session-id.js"
 
 const IDSchema = Schema.String.check(Schema.isStartsWith("frm_")).pipe(Schema.brand("Form.ID"))
 
@@ -22,6 +25,30 @@ export const Option = Schema.Struct({
   description: Schema.String.pipe(optional),
 }).annotate({ identifier: "Form.Option" })
 export interface Option extends Schema.Schema.Type<typeof Option> {}
+
+export const OptionGrade = Schema.Struct({
+  choice: Schema.String,
+  confidence: Schema.Finite.check(Schema.isBetween({ minimum: 0, maximum: 1 })),
+  evidence: Schema.String.check(Schema.isPattern(/\S/), Schema.isMaxLength(500)),
+}).annotate({ identifier: "Form.OptionGrade" })
+export interface OptionGrade extends Schema.Schema.Type<typeof OptionGrade> {}
+
+export const FieldAssessment = Schema.Struct({
+  key: Schema.String,
+  status: Schema.Literals(["pending", "assessed", "unavailable", "not_assessed"]),
+  reason: Schema.String.check(Schema.isPattern(/\S/), Schema.isMaxLength(500)),
+  grades: Schema.Array(OptionGrade).pipe(optional),
+  recommendation: Schema.Array(Schema.String).pipe(optional),
+  confidence: Schema.Finite.check(Schema.isBetween({ minimum: 0, maximum: 1 })).pipe(optional),
+}).annotate({ identifier: "Form.FieldAssessment" })
+export interface FieldAssessment extends Schema.Schema.Type<typeof FieldAssessment> {}
+
+export const Assessment = Schema.Struct({
+  mode: Schema.Literals(["manual", "auto", "yolo"]),
+  sourceSessionID: Schema.String,
+  fields: Schema.Array(FieldAssessment),
+}).annotate({ identifier: "Form.Assessment" })
+export interface Assessment extends Schema.Schema.Type<typeof Assessment> {}
 
 // One visibility condition on a field. A field's `when` is a list of conditions that must all
 // hold (AND) against the current answers for the field to be active. Semantics:
@@ -131,6 +158,8 @@ const InfoBase = {
 export const Info = Schema.Struct({
   ...InfoBase,
   fields: Fields,
+  coordinationEscalation: Coordination.Escalation.pipe(optional),
+  assessment: Assessment.pipe(optional),
 }).annotate({ identifier: "Form.Info" })
 export interface Info extends Schema.Schema.Type<typeof Info> {}
 
@@ -160,13 +189,75 @@ export const Reply = Schema.Struct({
 }).annotate({ identifier: "Form.Reply" })
 export interface Reply extends Schema.Schema.Type<typeof Reply> {}
 
+export const DelegatedReplySource = Schema.Struct({
+  kind: Schema.Literal("dots-delegation"),
+  anchorSessionID: SessionID,
+  delegationID: Schema.String.check(Schema.isNonEmpty(), Schema.isMaxLength(256)),
+  revision: PositiveInt,
+  exchangeID: Schema.String.check(Schema.isNonEmpty(), Schema.isMaxLength(256)),
+}).annotate({ identifier: "Form.DelegatedReplySource" })
+export interface DelegatedReplySource extends Schema.Schema.Type<typeof DelegatedReplySource> {}
+
+export const DotsClientReplySource = Schema.Struct({
+  kind: Schema.Literal("dots-client"),
+  anchorSessionID: SessionID,
+  bindingID: Schema.String.check(Schema.isNonEmpty(), Schema.isMaxLength(256)),
+  delegationID: Schema.String.check(Schema.isNonEmpty(), Schema.isMaxLength(256)),
+  revision: PositiveInt,
+  exchangeID: Schema.String.check(Schema.isNonEmpty(), Schema.isMaxLength(256)),
+  principal: McpEvents.Principal,
+}).annotate({ identifier: "Form.DotsClientReplySource" })
+export interface DotsClientReplySource extends Schema.Schema.Type<typeof DotsClientReplySource> {}
+
+export const NativeReplySource = Schema.Struct({
+  kind: Schema.Literal("dots-native"),
+  profile: Schema.String.check(Schema.isNonEmpty()),
+  credentialID: Schema.String.check(Schema.isNonEmpty()),
+  accountID: Schema.String.check(Schema.isNonEmpty()),
+  accountGeneration: NonNegativeInt,
+  environmentID: Schema.String.check(Schema.isNonEmpty()),
+  connectionID: Schema.String.check(Schema.isNonEmpty()),
+  clientID: Schema.String.check(Schema.isNonEmpty()),
+  streamID: Schema.String.check(Schema.isNonEmpty()),
+  rootSessionID: SessionID,
+  accessRevision: NonNegativeInt,
+  requestID: Schema.String.check(Schema.isNonEmpty()),
+}).annotate({ identifier: "Form.NativeReplySource" })
+export interface NativeReplySource extends Schema.Schema.Type<typeof NativeReplySource> {}
+
+export const ClientReplySource = Schema.Union([DotsClientReplySource, NativeReplySource]).annotate({ identifier: "Form.ClientReplySource" })
+export type ClientReplySource = typeof ClientReplySource.Type
+
+export const ExternalReplySource = Schema.Union([DelegatedReplySource, ClientReplySource]).annotate({ identifier: "Form.ExternalReplySource" })
+export type ExternalReplySource = typeof ExternalReplySource.Type
+
+export const ReplySource = Schema.Union([
+  Schema.Struct({
+    kind: Schema.Literal("coordinator"),
+    coordinatorSessionID: Schema.String,
+    groupID: Schema.String.pipe(optional),
+    via: Schema.Literals(["auto-answer", "yolo", "goal", "coordination"]).pipe(optional),
+    confidence: Schema.Finite.check(Schema.isBetween({ minimum: 0, maximum: 1 })).pipe(optional),
+    rationale: Schema.String.check(Schema.isMaxLength(500), Schema.isPattern(/\S/)).pipe(optional),
+  }),
+  ExternalReplySource,
+]).annotate({ identifier: "Form.ReplySource" })
+export type ReplySource = typeof ReplySource.Type
+
 const Created = ephemeral({ type: "form.created", schema: { form: Info } })
-const Replied = ephemeral({ type: "form.replied", schema: { id: ID, sessionID: Schema.String, answer: Answer } })
+const Replied = ephemeral({
+  type: "form.replied",
+  schema: { id: ID, sessionID: Schema.String, answer: Answer, source: ReplySource.pipe(optional) },
+})
 const Cancelled = ephemeral({ type: "form.cancelled", schema: { id: ID, sessionID: Schema.String } })
 const TimedOut = ephemeral({ type: "form.timed_out", schema: { id: ID, sessionID: Schema.String } })
 const Deferred = ephemeral({
   type: "form.deferred",
   schema: { id: ID, sessionID: Schema.String, itemID: SessionReviewID },
+})
+const Assessed = ephemeral({
+  type: "form.assessed",
+  schema: { id: ID, sessionID: Schema.String, assessment: Assessment },
 })
 
 export const Event = {
@@ -175,5 +266,6 @@ export const Event = {
   Cancelled,
   TimedOut,
   Deferred,
-  Definitions: inventory(Created, Replied, Cancelled, TimedOut, Deferred),
+  Assessed,
+  Definitions: inventory(Created, Replied, Cancelled, TimedOut, Deferred, Assessed),
 }

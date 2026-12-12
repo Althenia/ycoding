@@ -7,6 +7,7 @@ import { Form } from "@ycoding-ai/core/form"
 import { LocationServiceMap } from "@ycoding-ai/core/location-service-map"
 import { Agent } from "@ycoding-ai/core/agent"
 import { Permission } from "@ycoding-ai/core/permission"
+import { PermissionTable } from "@ycoding-ai/core/permission/sql"
 import { SessionGuardrail } from "@ycoding-ai/core/session/guardrail"
 import { Session } from "@ycoding-ai/core/session"
 import { SessionEvent } from "@ycoding-ai/core/session/event"
@@ -100,12 +101,41 @@ it.effect("once grants are exact, Session-bound, single-use durable consumptions
   const child = yield* session.create({ parentID: root.id })
   const fingerprint = SessionReview.fingerprint({ action: "edit", resources: ["file"], workdir: root.location.directory })
   const item = yield* reviews.open({ sessionID: root.id, kind: "permission", reason: "sleep_entry", limit: 16,
-    origin: { requestID: "per_exact" }, payload: { type: "permission", action: "edit", resources: ["file"], fingerprint, requestID: Permission.ID.make("per_exact") } })
+    origin: { requestID: "per_exact" }, payload: { type: "permission", fingerprintVersion: 2, action: "edit", resources: ["file"], fingerprint, requestID: Permission.ID.make("per_exact") } })
   yield* reviews.decide({ sessionID: root.id, itemID: item.itemID, decision: { kind: "permission", reply: "once" } })
   expect(yield* reviews.consume(child.id, "permission", fingerprint)).toBe(false)
   expect(yield* reviews.consume(root.id, "permission", "b".repeat(64))).toBe(false)
   expect(yield* reviews.consume(root.id, "permission", fingerprint)).toBe(true)
   expect(yield* reviews.consume(root.id, "permission", fingerprint)).toBe(false)
+}))
+
+it.effect("deferred remembered permission stays with the same Session and resource patterns", () => Effect.gen(function* () {
+  const sessions = yield* Session.Service
+  const reviews = yield* SessionReview.Service
+  const root = yield* sessions.create({ location: yield* reviewLocation })
+  const other = yield* sessions.create({ location: root.location })
+  const locations = yield* LocationServiceMap.Service
+  const agents = yield* Agent.Service.pipe(Effect.provide(locations.get(root.location, [LocationServiceMap.full])))
+  const permissions = yield* Permission.Service.pipe(Effect.provide(locations.get(root.location, [LocationServiceMap.full])))
+  yield* agents.transform((draft) => draft.update(Agent.ID.make("grant-test"), (agent) => {
+    agent.permissions = [{ action: "read", resource: "*", effect: "ask" }]
+  }))
+  const request = { action: "read", resources: ["src/first.ts"], workdir: root.location.directory }
+  const item = yield* reviews.open({
+    sessionID: root.id, kind: "permission", reason: "sleep_entry", limit: 16,
+    origin: { requestID: "per_session_scope" },
+    payload: { type: "permission", fingerprintVersion: 2, ...request, save: ["src/*"], fingerprint: SessionReview.fingerprint(request), requestID: Permission.ID.make("per_session_scope") },
+  })
+  yield* reviews.decide({ sessionID: root.id, itemID: item.itemID, decision: { kind: "permission", reply: "always" } })
+  const database = yield* Database.Service
+  expect(yield* database.db.select().from(PermissionTable).all().pipe(Effect.orDie)).toEqual([])
+  const check = (sessionID: Session.ID, resource: string) => permissions.ask({ sessionID, action: "read", resources: [resource], agent: Agent.ID.make("grant-test") })
+  expect((yield* check(root.id, "src/next.ts")).effect).toBe("allow")
+  expect((yield* check(other.id, "src/next.ts")).effect).toBe("ask")
+  expect((yield* check(root.id, "private/next.ts")).effect).toBe("ask")
+  yield* sessions.remove(root.id)
+  yield* sessions.create({ id: root.id, location: other.location })
+  expect((yield* check(root.id, "src/next.ts")).effect).toBe("ask")
 }))
 
 it.effect("startup reconciliation delivers a decided item whose prompt was not admitted", () => Effect.gen(function* () {
@@ -125,7 +155,7 @@ it.effect("sleep conversion settles waiting forms but does not consume create-on
   const reviews = yield* SessionReview.Service
   const root = yield* session.create({ location: yield* reviewLocation })
   const locations = yield* LocationServiceMap.Service
-  const forms = yield* Form.Service.pipe(Effect.provide(locations.get(root.location)))
+  const forms = yield* Form.Service.pipe(Effect.provide(locations.get(root.location, [LocationServiceMap.full])))
   const created = yield* forms.create({ sessionID: root.id, title: "External creator", fields: payload.fields })
   const waiting = yield* forms.ask({ sessionID: root.id, title: "Waiting caller", fields: payload.fields }).pipe(Effect.forkScoped)
   yield* Effect.yieldNow
@@ -148,7 +178,7 @@ it.effect("revert withdraws both open items and unconsumed grants beyond their o
   const item = yield* reviews.open({ sessionID: root.id, kind: "question", reason: "free_text", limit: 16, origin: { messageID: after, callID: "call_after" }, payload })
   const fingerprint = SessionReview.fingerprint({ action: "edit", resources: ["file"], workdir: root.location.directory })
   const grant = yield* reviews.open({ sessionID: root.id, kind: "permission", reason: "sleep_entry", limit: 16,
-    origin: { messageID: after, callID: "call_grant" }, payload: { type: "permission", action: "edit", resources: ["file"], fingerprint, requestID: Permission.ID.make("per_reverted") } })
+    origin: { messageID: after, callID: "call_grant" }, payload: { type: "permission", fingerprintVersion: 2, action: "edit", resources: ["file"], fingerprint, requestID: Permission.ID.make("per_reverted") } })
   yield* reviews.decide({ sessionID: root.id, itemID: grant.itemID, decision: { kind: "permission", reply: "once" } })
   yield* reviews.withdrawAfter(root.id, before)
   expect(yield* reviews.list(root.id)).toEqual([])
@@ -161,7 +191,7 @@ it.effect("a later guardrail deny blocks an identical granted request without co
   const reviews = yield* SessionReview.Service
   const root = yield* sessions.create({ location: yield* reviewLocation })
   const locations = yield* LocationServiceMap.Service
-  const guardrail = yield* SessionGuardrail.Service.pipe(Effect.provide(locations.get(root.location)))
+  const guardrail = yield* SessionGuardrail.Service.pipe(Effect.provide(locations.get(root.location, [LocationServiceMap.full])))
   const input = { sessionID: root.id, action: "shell", resources: ["rm -rf /"] }
   const result = yield* guardrail.evaluate(input)
   const fingerprint = SessionReview.fingerprint({ ...input, workdir: root.location.directory, ruleIDs: result.ruleIDs, hardReview: result.hardReview })
@@ -215,7 +245,7 @@ it.effect("a deferred guardrail action runs once after approval and is reviewed 
   const root = yield* session.create({ location: yield* reviewLocation })
   yield* session.autonomy.set({ sessionID: root.id, sleep: true })
   const locations = yield* LocationServiceMap.Service
-  const guardrail = yield* SessionGuardrail.Service.pipe(Effect.provide(locations.get(root.location)))
+  const guardrail = yield* SessionGuardrail.Service.pipe(Effect.provide(locations.get(root.location, [LocationServiceMap.full])))
   const messageID = SessionMessage.ID.make("msg_review_guardrail_call")
   const input = { sessionID: root.id, action: "shell", resources: ["TOKEN=synthetic-secret git reset --hard"], source: { messageID, callID: "call_guardrail" } }
   const deferred = yield* guardrail.assert(input).pipe(Effect.flip)
@@ -243,13 +273,13 @@ it.effect("a deferred permission ask runs once after approval and defers again o
   const root = yield* session.create({ location: yield* reviewLocation })
   yield* session.autonomy.set({ sessionID: root.id, sleep: true })
   const locations = yield* LocationServiceMap.Service
-  const agents = yield* Agent.Service.pipe(Effect.provide(locations.get(root.location)))
+  const agents = yield* Agent.Service.pipe(Effect.provide(locations.get(root.location, [LocationServiceMap.full])))
   yield* agents.transform((editor) =>
     editor.update(Agent.ID.make("test"), (agent) => {
       agent.permissions = []
     }),
   )
-  const permission = yield* Permission.Service.pipe(Effect.provide(locations.get(root.location)))
+  const permission = yield* Permission.Service.pipe(Effect.provide(locations.get(root.location, [LocationServiceMap.full])))
   const input = {
     sessionID: root.id, agent: Agent.ID.make("test"), action: "edit", resources: ["outside.txt"], save: ["outside.txt"],
     source: { type: "tool" as const, messageID: "msg_review_permission_call", callID: "call_permission" },

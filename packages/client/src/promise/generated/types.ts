@@ -8,20 +8,19 @@ export type TelemetryRequestSample = {
   kind: "request"
   at: string
   operation:
-    | "artifact.demo.preview"
-    | "local.app.register"
-    | "local.app.list"
-    | "local.app.revoke"
-    | "local.app.open"
-    | "local.app.status"
-    | "local.app.http"
-    | "artifact.demo.export"
     | "provider.auth.list"
     | "provider.auth.key"
     | "provider.auth.begin"
     | "provider.auth.status"
     | "provider.auth.complete"
     | "provider.auth.cancel"
+    | "provider.auth.refresh"
+    | "coordination.settings"
+    | "coordination.list"
+    | "coordination.create"
+    | "coordination.get"
+    | "coordination.update"
+    | "coordination.delete"
     | "workspace.list"
     | "session.list"
     | "session.active"
@@ -70,6 +69,7 @@ export type TelemetryRequestSample = {
     | "session.goal.set"
     | "session.goal.stop"
     | "session.create"
+    | "session.delete"
     | "session.status"
     | "session.catalog"
     | "workspace.catalog"
@@ -78,6 +78,11 @@ export type TelemetryRequestSample = {
     | "session.switchModel"
     | "session.switchAgent"
     | "session.command"
+    | "dots.get"
+    | "dots.set"
+    | "dots.attach"
+    | "dots.detach"
+    | "dots.remove"
     | "session.skill"
     | "usage.providers"
     | "usage.summary"
@@ -86,6 +91,7 @@ export type TelemetryRequestSample = {
     | "session.promptCosts"
     | "session.taskCosts"
     | "usage.forecast"
+    | "usage.dashboard"
     | "incident.report"
     | "incident.recent"
     | "incident.guidance"
@@ -143,6 +149,8 @@ export type FileDiffInfo = {
   status: "added" | "deleted" | "modified"
 }
 
+export type SessionOrigin = "dots-executor"
+
 export type SessionActive = { type: "running" }
 
 export type SessionWorkCompletionReceipt = {
@@ -199,7 +207,7 @@ export type SessionMessageShell = {
   output?: { output: string; cursor: number; size: number; truncated: boolean }
 }
 
-export type SessionMessageAssistantText = { type: "text"; text: string; phase?: "commentary" | "final_answer" }
+export type SessionMessageAssistantTextBreak = { offset: number; after: string }
 
 export type SessionMessageProviderState = { [x: string]: JsonValue }
 
@@ -254,6 +262,8 @@ export type SessionCompactionMetrics = {
 
 export type EventLogSynced = { type: "log.synced"; aggregateID: string; seq?: number }
 
+export type ProviderRequestID = string
+
 export type PromptBase64 = string
 
 export type ProviderRequestTiming = {
@@ -266,12 +276,13 @@ export type ProviderRequestTiming = {
   generatedTokens?: number
   estimatedTokens?: number
   estimatedGenerationDurationNs?: number
+  receivedOutput?: { estimatedTokens: number; durationNs: number }
   loadDurationNs?: number
 }
 
 export type SessionAutonomyMode = "normal"
 
-export type SessionAutonomyYolo = boolean
+export type SessionAutonomyDecisionMode = "manual" | "yolo" | "auto"
 
 export type SessionAutonomyGoalStatus = "active" | "completed" | "stopped" | "exhausted"
 
@@ -299,16 +310,22 @@ export type UsageAnchorRef = { sessionID: string; inputID: string }
 
 export type ProviderRequestCostCoverage = { pricedRequests: number; unpricedRequests: number }
 
+export type ProviderRequestOutcomes = { completed: number; failed: number; cancelled: number }
+
 export type ProviderRequestSpeed = {
   generationSamples: number
   generationP50TokensPerSecond?: number
   generationP90TokensPerSecond?: number
+  generationP95TokensPerSecond?: number
+  meanTokensPerSecond?: number
   providerTimedSamples: number
   observedSamples: number
   firstOutputP50Ms?: number
   firstOutputP95Ms?: number
+  firstOutputP99Ms?: number
   totalP50Ms?: number
   totalP95Ms?: number
+  totalP99Ms?: number
   outputTokensPerSecond?: number
   samples: number
 }
@@ -358,13 +375,18 @@ export type SessionReviewKind = "question" | "subagent_question" | "guardrail" |
 
 export type GuardrailConfidence = number
 
-export type SessionReviewOrigin = { messageID: string; callID: string } | { questionID: string } | { requestID: string }
+export type SessionReviewOrigin =
+  | { messageID: string; callID: string }
+  | { questionID: string }
+  | { requestID: string; executor?: true }
 
 export type FormWhen = { key: string; op: "eq" | "neq"; value: string | number | boolean }
 
 export type FormOption = { value: string; label: string; description?: string }
 
 export type FormExternalField = { key: string; type: "external"; url: string; title?: string; description?: string }
+
+export type CoordinationEscalationReason = { sessionID: string; reason: string }
 
 export type QuestionOption = { label: string; description: string }
 
@@ -378,7 +400,73 @@ export type FormValue = string | number | boolean | Array<string>
 
 export type QuestionAnswer = Array<string>
 
+export type McpEventsPrincipal = { ownerID: string; deviceID: string; clientID: string; grantID: string; epoch: string }
+
+export type FormNativeReplySource = {
+  kind: "dots-native"
+  profile: string
+  credentialID: string
+  accountID: string
+  accountGeneration: number
+  environmentID: string
+  connectionID: string
+  clientID: string
+  streamID: string
+  rootSessionID: string
+  accessRevision: number
+  requestID: string
+}
+
 export type SessionPendingSyntheticData1 = { text: string; description?: string; metadata?: { [x: string]: any } }
+
+export type DotsTarget = { profile: string; dotID: string; threadID: string; generation: string; label: string }
+
+export type McpEventsRequestContext = {
+  requestID: string
+  principal: { ownerID: string; deviceID: string; clientID: string }
+  epoch: string
+}
+
+export type DotsRoutineInstruction =
+  | { operation: "continue" }
+  | {
+      operation: "presentation"
+      preferences: { format?: "prose" | "bullets"; detail?: "concise" | "standard" | "detailed" }
+    }
+
+export type DotsDeviceDelegationScope = {
+  target: "device"
+  operations: ["task" | "decision", ...Array<"task" | "decision">]
+}
+
+export type FormDelegatedReplySource = {
+  kind: "dots-delegation"
+  anchorSessionID: string
+  delegationID: string
+  revision: number
+  exchangeID: string
+}
+
+export type DotsReportEnvelope = {
+  coordinator: { ownerID: string; deviceID: string; clientID: string }
+  scope: { epoch: string; grantID: string }
+  exchangeID: string
+  messageID: string
+  kind: "progress" | "blocker" | "decision_request" | "completion"
+  origin: "agent"
+  sourceSessionID: string
+  replyToMessageID: string
+}
+
+export type DotsTaskEnvelope = {
+  coordinator: { ownerID: string; deviceID: string; clientID: string }
+  scope: { epoch: string; grantID: string }
+  exchangeID: string
+  messageID: string
+  kind: "task"
+  origin: "plugin"
+  targetSessionID: string
+}
 
 export type SessionOrchestrationQuestion1 = {
   id: string
@@ -387,8 +475,6 @@ export type SessionOrchestrationQuestion1 = {
   time: number
   deferred?: boolean
 }
-
-export type SessionOrchestrationAnswer = { questionID: string; text?: string; data?: JsonValue }
 
 export type ShellInfo = {
   id: string
@@ -409,6 +495,16 @@ export type SessionMessageProviderState3 = { [x: string]: any }
 export type SessionMessageProviderState4 = { [x: string]: any }
 
 export type SessionMessageProviderState5 = { [x: string]: any }
+
+export type ToolInvocationSettled = {
+  id: string
+  index: number
+  name: string
+  tool: string
+  status: "completed" | "error"
+  input?: any
+  structured?: any
+}
 
 export type SessionMessageProviderState6 = { [x: string]: any }
 
@@ -493,7 +589,15 @@ export type IntegrationKeyMethod = { type: "key"; label?: string }
 
 export type IntegrationEnvMethod = { type: "env"; names: Array<string> }
 
-export type ConnectionCredentialInfo = { type: "credential"; id: string; label: string; active: boolean }
+export type ConnectionCredentialInfo = {
+  type: "credential"
+  id: string
+  label: string
+  active: boolean
+  kind?: "oauth" | "key"
+  status?: "connected" | "expired" | "refresh_failed"
+  message?: string
+}
 
 export type ConnectionEnvInfo = { type: "env"; name: string }
 
@@ -541,6 +645,15 @@ export type IntegrationCommandAttemptStatus =
       time: { created: number | "Infinity" | "-Infinity" | "NaN"; expires: number | "Infinity" | "-Infinity" | "NaN" }
     }
 
+export type IntegrationAccountSkillsProof = {
+  status: number
+  keys: Array<string>
+  count?: number | null
+  hasNext?: boolean | null
+  paginationKeys?: Array<string> | null
+  detail?: { status: number; keys: Array<string> } | null
+}
+
 export type McpStatusConnected = { status: "connected" }
 
 export type McpStatusPending = { status: "pending" }
@@ -562,6 +675,8 @@ export type McpResourceTemplate = {
   description?: string
   mimeType?: string
 }
+
+export type IntegrationRefreshResult = { status: "refreshed"; expires: number } | { status: "failed"; message: string }
 
 export type ProjectVcs = "git" | "hg"
 
@@ -588,11 +703,19 @@ export type ProjectDirectory = { directory: string; strategy?: string }
 
 export type FormMetadata = { [x: string]: JsonValue }
 
+export type FormOptionGrade = { choice: string; confidence: number; evidence: string }
+
 export type PermissionSource = { type: "tool"; messageID: string; callID: string }
 
 export type PermissionSavedInfo = { id: string; projectID: string; action: string; resource: string }
 
 export type FileSystemEntry = { path: string; type: "file" | "directory" }
+
+export type CoordinationGroupID = string
+
+export type CoordinationRevision = number
+
+export type CoordinationRequestKind = "question" | "permission" | "review"
 
 export type GuardrailDecision = "allow" | "ask" | "deny" | "cap_exceeded"
 
@@ -716,6 +839,36 @@ export type BrowserPairing = { secret: string; expiresAt: number }
 
 export type BrowserCaptureOutput = { mediaType: "image/png"; data: string; bytes: number }
 
+export type BrowserDownloadInfo = {
+  filename: string
+  state: string
+  bytesReceived?: number
+  totalBytes?: number
+  mime?: string
+}
+
+export type BrowserSavedFile = { path: string; bytes: number }
+
+export type BrowserWebMcpTool = { name: string; description?: string }
+
+export type BrowserDialogInfo = {
+  kind: "alert" | "confirm" | "prompt" | "beforeunload"
+  message: string
+  defaultPrompt?: string
+}
+
+export type BrowserSelectedOption = { value?: string; label: string; index: number }
+
+export type UsageDashboardPreparing = { status: "preparing" }
+
+export type UsageDashboardError = { status: "error"; message: string }
+
+export type UsageDashboardQuotaPreparing = { status: "preparing" }
+
+export type UsageDashboardQuotaFailed = { status: "error"; message: string }
+
+export type UsageDashboardLivePoint = { at: number; active: number; outputTokensPerSecond?: number }
+
 export type ModelIncidentReportRow = {
   providerID: string
   modelID: string
@@ -730,7 +883,7 @@ export type ModelIncidentID = string
 
 export type ModelIncidentKind = "fallback" | "guardrail-escalated" | "guardrail-rejected"
 
-export type ModelIncidentDecidedBy = "decision-model" | "human"
+export type ModelIncidentDecidedBy = "decision-model" | "client"
 
 export type ModelIncidentGuidance = { text?: string; clearedAt?: number; enabled: boolean }
 
@@ -740,23 +893,69 @@ export type ConfigDiagnosticReason = "invalid-json" | "invalid-values" | "remove
 
 export type SessionReviewSubagentQuestionPayload1 = { type: "subagent_question"; text: string; data?: JsonValue }
 
-export type McpEventsName =
-  | "session.guardrail.changed"
-  | "session.permission.changed"
-  | "session.question.changed"
-  | "session.form.changed"
-  | "session.progress"
-  | "session.completed"
-  | "session.error"
+export type CoordinationPausedReason = "interrupted" | "restart"
 
-export type McpEventsJsonSchemaObject = { [x: string]: any }
+export type CoordinationMemberState = "idle" | "running" | "waiting" | "failed"
 
-export type McpEventsSubscription = {
-  id: string
-  refreshBefore: string | null
-  cursor: string | null
-  truncated: boolean
+export type DotsAccess = { enabled: boolean; revision: number }
+
+export type DotsComputerTarget = { dotID: string; threadID: string; environmentID: string; revision: string }
+
+export type DotsDotEnvironment = { status: string; capabilities: Array<{ type: string; status: string }> }
+
+export type DotsConversationStatus = "idle" | "active" | "waiting-approval" | "waiting-input" | "not-loaded" | "error"
+
+export type DotsTask = {
+  taskID: string
+  title: string
+  description?: string
+  status: string
+  latestUpdate?: string
+  emoji?: string
+  createdAt: string
+  updatedAt: string
 }
+
+export type DotsTaskUpdates = {
+  taskID: string
+  updates: Array<{ updateID: string; text: string; createdAt: string }>
+  nextCursor?: string
+}
+
+export type DotsTranscriptItem =
+  | { type: "userMessage"; itemID: string; text: string; truncated?: true }
+  | { type: "agentMessage"; itemID: string; text: string; truncated?: true }
+  | { type: "commandExecution"; itemID: string; command: string; exitCode?: number }
+  | { type: "fileChange"; itemID: string; paths: Array<string> }
+  | { type: "other"; itemID: string; itemType: string }
+
+export type DotsSendResult = { admission: "started" | "steered" | "duplicate" | "unknown"; turnID?: string }
+
+export type DotsInterruptResult = { outcome: "interrupted" | "unknown" }
+
+export type DotsResumeResult = {
+  outcome: "resumed" | "unconfirmed" | "unknown"
+  threadID?: string
+  rootChanged?: boolean
+}
+
+export type DotsPendingRequest = {
+  requestID: string
+  threadID: string
+  turnID?: string
+  kind: "command-approval" | "file-change-approval" | "permissions-approval" | "user-input"
+  reason?: string
+  command?: string
+  cwd?: string
+  questions?: Array<{
+    questionID: string
+    header?: string
+    question: string
+    options?: Array<{ label: string; description?: string }>
+  }>
+}
+
+export type DotsRespondResult = { outcome: "sent" | "unknown" }
 
 export type TelemetrySample = TelemetryRequestSample | TelemetryLongTaskSample | TelemetryClientSample
 
@@ -865,6 +1064,17 @@ export type AgentUpdated = {
   type: "agent.updated"
   location?: LocationRef
   data: {}
+}
+
+export type SessionDotsAccessChanged = {
+  id: string
+  created: number
+  metadata?: { [x: string]: any }
+  sourceEpoch?: string
+  type: "session.dots.access.changed"
+  durable: { aggregateID: string; seq: number; version: 1 }
+  location?: LocationRef
+  data: { sessionID: string; enabled: boolean; revision: number }
 }
 
 export type SessionDaybreakSet = {
@@ -1019,6 +1229,35 @@ export type SessionInputConsumed = {
   data: { sessionID: string; inputIDs: [string, ...Array<string>] }
 }
 
+export type SessionDotsBindingUnbound = {
+  id: string
+  created: number
+  metadata?: { [x: string]: any }
+  sourceEpoch?: string
+  type: "session.dots.binding.unbound"
+  durable: { aggregateID: string; seq: number; version: 1 }
+  location?: LocationRef
+  data: { sessionID: string; bindingID: string }
+}
+
+export type SessionDotsInstructionRejected = {
+  id: string
+  created: number
+  metadata?: { [x: string]: any }
+  sourceEpoch?: string
+  type: "session.dots.instruction.rejected"
+  durable: { aggregateID: string; seq: number; version: 1 }
+  location?: LocationRef
+  data: {
+    sessionID: string
+    inputID: string
+    anchorSessionID: string
+    exchangeID: string
+    delegationID: string
+    reason: "delegation_invalid"
+  }
+}
+
 export type SessionExecutionStarted = {
   id: string
   created: number
@@ -1074,17 +1313,6 @@ export type SessionInstructionsUpdated = {
   data: { sessionID: string; delta: { [x: string]: string | "removed" } }
 }
 
-export type SessionContextObserved = {
-  id: string
-  created: number
-  metadata?: { [x: string]: any }
-  sourceEpoch?: string
-  type: "session.context.observed"
-  durable: { aggregateID: string; seq: number; version: 1 }
-  location?: LocationRef
-  data: { sessionID: string; source: "session-state" | "team-view" | "step-limit"; text: string }
-}
-
 export type SessionSynthetic = {
   id: string
   created: number
@@ -1126,23 +1354,6 @@ export type SessionTextDelta = {
   type: "session.text.delta"
   location?: LocationRef
   data: { sessionID: string; assistantMessageID: string; ordinal: number; delta: string }
-}
-
-export type SessionTextEnded = {
-  id: string
-  created: number
-  metadata?: { [x: string]: any }
-  sourceEpoch?: string
-  type: "session.text.ended"
-  durable: { aggregateID: string; seq: number; version: 1 }
-  location?: LocationRef
-  data: {
-    sessionID: string
-    assistantMessageID: string
-    ordinal: number
-    text: string
-    phase?: "commentary" | "final_answer"
-  }
 }
 
 export type SessionReasoningDelta = {
@@ -1248,6 +1459,26 @@ export type ReferenceUpdated = {
   type: "reference.updated"
   location?: LocationRef
   data: {}
+}
+
+export type PermissionCancelled = {
+  id: string
+  created: number
+  metadata?: { [x: string]: any }
+  sourceEpoch?: string
+  type: "permission.cancelled"
+  location?: LocationRef
+  data: { sessionID: string; requestID: string }
+}
+
+export type GuardrailCancelled = {
+  id: string
+  created: number
+  metadata?: { [x: string]: any }
+  sourceEpoch?: string
+  type: "guardrail.cancelled"
+  location?: LocationRef
+  data: { rootSessionID: string; sessionID: string; requestID: string }
 }
 
 export type PluginAdded = {
@@ -1565,9 +1796,36 @@ export type SessionMessageSkill = {
   skill: string
   name: string
   text: string
+  directory?: string
   conflicts?: SkillConflicts
   skillDeactivations?: Array<SessionMessageSkillDeactivation>
   artifact?: SessionMessageArtifactProvenance
+}
+
+export type SessionMessageAssistantText = {
+  type: "text"
+  text: string
+  phase?: "commentary" | "final_answer"
+  breaks?: Array<SessionMessageAssistantTextBreak>
+  time?: { created: number; completed?: number }
+}
+
+export type SessionTextEnded = {
+  id: string
+  created: number
+  metadata?: { [x: string]: any }
+  sourceEpoch?: string
+  type: "session.text.ended"
+  durable: { aggregateID: string; seq: number; version: 1 }
+  location?: LocationRef
+  data: {
+    sessionID: string
+    assistantMessageID: string
+    ordinal: number
+    text: string
+    breaks?: Array<SessionMessageAssistantTextBreak>
+    phase?: "commentary" | "final_answer"
+  }
 }
 
 export type SessionMessageAssistantReasoning = {
@@ -1757,14 +2015,12 @@ export type SessionCompactionEnded = {
 }
 
 export type SessionAutonomyEffective = {
-  yolo: SessionAutonomyYolo
-  permissionsAuto: boolean
-  permissionModelReviews: boolean
+  permissions: SessionAutonomyDecisionMode
+  guardrails: SessionAutonomyDecisionMode
+  answers: SessionAutonomyDecisionMode
+  inherited: { permissions?: string | null; guardrails?: string | null; answers?: string | null }
   asleep: boolean
   guardrailsEnabled: boolean
-  ordinaryReviewsAuto: boolean
-  modelReviews: boolean
-  hardModelReviews: boolean
 }
 
 export type SessionAutonomyGoal = {
@@ -1775,6 +2031,14 @@ export type SessionAutonomyGoal = {
   maxNoProgress: number
   lastProgressDigest?: string | null
 }
+
+export type DotsDecisionTarget =
+  | { kind: "permission"; requestID: string; fingerprint: string }
+  | { kind: "guardrail"; requestID: string; fingerprint: string }
+  | { kind: "form"; formID: string; fingerprint: string }
+  | { kind: "question"; requestID: string; fingerprint: string }
+  | { kind: "subagent_question"; questionID: string; fingerprint: string }
+  | { kind: "review"; itemID: SessionReviewID; fingerprint: string }
 
 export type SessionReviewWithdrawn = {
   id: string
@@ -1934,6 +2198,7 @@ export type SessionSkillActivated = {
     id: string
     name: string
     text: string
+    directory?: string
     conflicts?: SkillConflicts
     artifact?: SessionEventArtifactProvenance
   }
@@ -2040,33 +2305,14 @@ export type FormMultiselectField = {
   default?: Array<string>
 }
 
+export type CoordinationEscalation = { reasons: Array<CoordinationEscalationReason> }
+
 export type QuestionInfo = {
   question: string
   header: string
   options: Array<QuestionOption>
   multiple?: boolean
   custom?: boolean
-}
-
-export type SessionReviewGuardrailPayload = {
-  type: "guardrail"
-  action: string
-  resources: Array<string>
-  ruleIDs: Array<string>
-  reason: string
-  hardReview: boolean
-  directories: Array<string>
-  fingerprint: SessionReviewFingerprint
-  requestID: string
-}
-
-export type SessionReviewPermissionPayload = {
-  type: "permission"
-  action: string
-  resources: Array<string>
-  save?: Array<string>
-  fingerprint: SessionReviewFingerprint
-  requestID: string
 }
 
 export type SessionReviewRecoveryPayload = { type: "recovery"; tools: Array<SessionReviewRecoveryTool> }
@@ -2083,10 +2329,79 @@ export type QuestionReplied = {
   data: { sessionID: string; requestID: string; answers: Array<QuestionAnswer> }
 }
 
+export type FormDotsClientReplySource = {
+  kind: "dots-client"
+  anchorSessionID: string
+  bindingID: string
+  delegationID: string
+  revision: number
+  exchangeID: string
+  principal: McpEventsPrincipal
+}
+
+export type SessionDotsDeviceDelegationRevoked = {
+  id: string
+  created: number
+  metadata?: { [x: string]: any }
+  sourceEpoch?: string
+  type: "session.dots.device-delegation.revoked"
+  durable: { aggregateID: string; seq: number; version: 1 }
+  location?: LocationRef
+  data: {
+    sessionID: string
+    exchangeID: string
+    fingerprint: string
+    delegationID: string
+    revision: number
+    principal: McpEventsPrincipal
+  }
+}
+
 export type SessionPendingSyntheticMessage = {
   type: "synthetic"
   data: SessionPendingSyntheticData1
   delivery: "steer" | "queue"
+}
+
+export type SessionDotsBindingBound = {
+  id: string
+  created: number
+  metadata?: { [x: string]: any }
+  sourceEpoch?: string
+  type: "session.dots.binding.bound"
+  durable: { aggregateID: string; seq: number; version: 1 }
+  location?: LocationRef
+  data: { sessionID: string; binding: { id: string; target: DotsTarget; accountDigest: string } }
+}
+
+export type DotsDeviceDelegationInfo = {
+  id: string
+  revision: number
+  basis: "device"
+  anchorSessionID: string
+  bindingID: string
+  principal: McpEventsPrincipal
+  scope: DotsDeviceDelegationScope
+  expiresAt: number
+  active: boolean
+}
+
+export type SessionDotsReportRecorded = {
+  id: string
+  created: number
+  metadata?: { [x: string]: any }
+  sourceEpoch?: string
+  type: "session.dots.report.recorded"
+  durable: { aggregateID: string; seq: number; version: 1 }
+  location?: LocationRef
+  data: {
+    sessionID: string
+    deliveryID: string
+    messageID: string
+    text: string
+    envelope: DotsReportEnvelope
+    callID: string
+  }
 }
 
 export type SessionShellStarted = {
@@ -2169,6 +2484,17 @@ export type SessionToolCalled = {
     executed: boolean
     state?: SessionMessageProviderState5
   }
+}
+
+export type SessionToolInvocationSettled = {
+  id: string
+  created: number
+  metadata?: { [x: string]: any }
+  sourceEpoch?: string
+  type: "session.tool.invocation-settled"
+  durable: { aggregateID: string; seq: number; version: 1 }
+  location?: LocationRef
+  data: { sessionID: string; assistantMessageID: string; callID: string; invocation: ToolInvocationSettled }
 }
 
 export type SessionToolFailed = {
@@ -2265,6 +2591,75 @@ export type Project = {
 export type ProjectInventoryResponse = { data: Array<ProjectInventoryEntry>; cursor: { next?: string | null } }
 
 export type ProjectDirectories = Array<ProjectDirectory>
+
+export type FormFieldAssessment = {
+  key: string
+  status: "pending" | "assessed" | "unavailable" | "not_assessed"
+  reason: string
+  grades?: Array<FormOptionGrade>
+  recommendation?: Array<string>
+  confidence?: number
+}
+
+export type CoordinationEventDeleted = {
+  id: string
+  created: number
+  metadata?: { [x: string]: any }
+  sourceEpoch?: string
+  type: "coordination.group.deleted"
+  durable: { aggregateID: string; seq: number; version: 1 }
+  location?: LocationRef
+  data: { groupID: CoordinationGroupID; revision: CoordinationRevision }
+}
+
+export type CoordinationEventOwnerChanged = {
+  id: string
+  created: number
+  metadata?: { [x: string]: any }
+  sourceEpoch?: string
+  type: "coordination.member.owner.changed"
+  durable: { aggregateID: string; seq: number; version: 1 }
+  location?: LocationRef
+  data: {
+    groupID: CoordinationGroupID
+    revision: CoordinationRevision
+    sessionID: string
+    ownerSessionID?: string
+    reason?: "completed" | "released"
+  }
+}
+
+export type CoordinationEventUpdated = {
+  id: string
+  created: number
+  metadata?: { [x: string]: any }
+  sourceEpoch?: string
+  type: "coordination.updated"
+  location?: LocationRef
+  data: { groupID: CoordinationGroupID; revision: CoordinationRevision }
+}
+
+export type CoordinationDelegatedDecisions = {
+  categories: Array<CoordinationRequestKind>
+  actions?: Array<string>
+  resources?: Array<string>
+  expiresAt?: number
+}
+
+export type CoordinationSettings = {
+  enabled: boolean
+  categories: Array<CoordinationRequestKind>
+  actions?: Array<string>
+  resources?: Array<string>
+  expiresAt?: number
+}
+
+export type CoordinationPendingRequest = {
+  kind: CoordinationRequestKind
+  requestID: string
+  fingerprint: string
+  summary: string
+}
 
 export type GuardrailDecided = {
   id: string
@@ -2422,6 +2817,7 @@ export type BrowserTab = {
   uncertainCallID?: string
   mode?: "owned" | "profile"
   lease?: "self" | "other"
+  deliverable?: boolean
 }
 
 export type BrowserElement = {
@@ -2430,13 +2826,36 @@ export type BrowserElement = {
   name: string
   description?: string
   disabled?: boolean
+  checked?: boolean | "mixed"
+  pressed?: boolean | "mixed"
+  expanded?: boolean
+  selected?: boolean
+  value?: string
+  sensitive?: true
+  locator?: string
   destination?: BrowserPage
+  frame?: BrowserPage
+}
+
+export type BrowserText = { role: string; name: string; frame?: BrowserPage }
+
+export type BrowserFrame = { page: BrowserPage; observed: boolean }
+
+export type BrowserLogEntry = { level: string; text: string; frame?: BrowserPage }
+
+export type BrowserControlState = {
+  checked?: boolean | "mixed"
+  value?: string
+  selected?: Array<BrowserSelectedOption>
+  sensitive?: true
 }
 
 export type ModelIncidentReport = { rows: Array<ModelIncidentReportRow>; groups: number }
 
 export type KeepAwakeStatus = {
   state: KeepAwakeState
+  display?: KeepAwakeState
+  activity?: KeepAwakeState
   manual?: boolean
   lid?: "off" | "on" | "held" | "unsupported" | "error"
   system?: "off" | "on" | "held" | "setup" | "unsupported" | "error"
@@ -2452,13 +2871,42 @@ export type ConfigDiagnostic = {
   message: string
 }
 
-export type McpEventsEventDefinition = {
-  name: McpEventsName
-  description: string
-  delivery: Array<"webhook">
-  inputSchema: McpEventsJsonSchemaObject
-  payloadSchema: McpEventsJsonSchemaObject
+export type DotsNativeStatus = {
+  access: DotsAccess
+  configuration: { ready: boolean; profile?: string; message?: string }
+  connection: {
+    state: "unavailable" | "off" | "connecting" | "connected" | "error"
+    hostname?: string
+    name?: string
+    message?: string
+  }
+  computer?: {
+    state: "attached" | "detached" | "unavailable" | "removed"
+    name?: string
+    target?: DotsComputerTarget
+    readiness?: "connected" | "offline" | "unknown"
+    usableForTasks?: boolean
+    dotEnvironment?: DotsDotEnvironment
+    message?: string
+  }
 }
+
+export type DotsConversationThread = {
+  threadID: string
+  kind: "root" | "task"
+  name?: string
+  preview?: string
+  status?: DotsConversationStatus
+  updatedAt?: number
+}
+
+export type DotsTranscriptTurn = {
+  turnID: string
+  status?: "inProgress" | "completed" | "interrupted" | "failed"
+  items: Array<DotsTranscriptItem>
+}
+
+export type DotsPendingRequests = { threadID: string; requests: Array<DotsPendingRequest> }
 
 export type TelemetryPage = { data: Array<{ receivedAt: number; sample: TelemetrySample }>; cursor: { next?: string } }
 
@@ -2522,7 +2970,16 @@ export type SessionOrchestrationTask = {
   agent: string
   model: ModelRef
   background: boolean
-  state: "starting" | "running" | "waiting" | "cancelling" | "cancelled" | "completed" | "failed" | "lost"
+  state:
+    | "starting"
+    | "running"
+    | "waiting"
+    | "supervising"
+    | "cancelling"
+    | "cancelled"
+    | "completed"
+    | "failed"
+    | "lost"
   progress?: SessionOrchestrationProgress
   question?: SessionOrchestrationQuestion
   revision: number
@@ -2584,46 +3041,6 @@ export type SessionDecisionAudited = {
   }
 }
 
-export type SessionTaskUpdated = {
-  id: string
-  created: number
-  metadata?: { [x: string]: any }
-  sourceEpoch?: string
-  type: "session.task.updated"
-  durable: { aggregateID: string; seq: number; version: 1 }
-  location?: LocationRef
-  data: {
-    sessionID: string
-    change:
-      | {
-          type: "launched"
-          parentID: string
-          parentAssistantMessageID: string
-          toolCallID: string
-          inputID: string
-          description: string
-          agent: string
-          model: ModelRef
-          promptDigest: string
-          background: boolean
-          delivery: "steer" | "queue"
-          usageAnchor?: UsageAnchorRef
-        }
-      | { type: "started" }
-      | { type: "backgrounded" }
-      | { type: "progressed"; progress: SessionOrchestrationProgress }
-      | { type: "question_asked"; question: SessionOrchestrationQuestion1 }
-      | { type: "question_answered"; answer: SessionOrchestrationAnswer }
-      | { type: "question_timed_out"; questionID: string }
-      | { type: "cancel_requested" }
-      | { type: "cancelled" }
-      | { type: "completed"; excerpt?: string }
-      | { type: "failed"; error: string; excerpt?: string }
-      | { type: "lost"; excerpt?: string }
-      | { type: "resumed" }
-  }
-}
-
 export type SessionStepStarted = {
   id: string
   created: number
@@ -2644,6 +3061,13 @@ export type SessionStepRerouted = {
   durable: { aggregateID: string; seq: number; version: 1 }
   location?: LocationRef
   data: { sessionID: string; assistantMessageID: string; model: ModelRef; error: SessionStructuredError }
+}
+
+export type UsageDashboardLiveModel = {
+  model: ModelRef
+  active: number
+  streaming: number
+  outputTokensPerSecond?: number
 }
 
 export type ModelIncidentItem = {
@@ -2826,10 +3250,9 @@ export type SessionCompactionHistory = {
 
 export type SessionAutonomyView = {
   mode: SessionAutonomyMode
-  yolo: SessionAutonomyYolo
-  autoPermission?: boolean | null
-  autoGuardrail?: boolean | null
-  autoAnswer?: boolean | null
+  permissions: SessionAutonomyDecisionMode
+  guardrails: SessionAutonomyDecisionMode
+  answers: SessionAutonomyDecisionMode
   goal?: SessionAutonomyGoal | null
   sleep?: {} | null
   effective: SessionAutonomyEffective
@@ -2883,6 +3306,10 @@ export type SessionGuardrailDecided = {
     confidence?: number
     ruleIDs?: Array<string>
     source?: GuardrailSource
+    actor?: "coordinator"
+    coordinatorSessionID?: string
+    groupID?: string
+    rationale?: string
   }
 }
 
@@ -2898,7 +3325,7 @@ export type SessionPermissionAssessed = {
     sessionID: string
     requestID: string
     outcome: "allow" | "deny" | "escalate"
-    via: "auto-permission" | "baseline" | "yolo"
+    via: "auto-permission" | "baseline" | "yolo" | "coordination"
     reply?: PermissionReply
     authority?: GuardrailAuthority
     reason?: GuardrailEscalationReason
@@ -2906,6 +3333,10 @@ export type SessionPermissionAssessed = {
     confidence?: number
     grades?: Array<GuardrailGrade>
     source?: GuardrailSource
+    actor?: "coordinator"
+    coordinatorSessionID?: string
+    groupID?: string
+    rationale?: string
   }
 }
 
@@ -2937,25 +3368,61 @@ export type FormField =
   | FormMultiselectField
   | FormExternalField
 
-export type SessionReviewQuestionPayload = { type: "question"; questions: Array<QuestionInfo> }
+export type SessionReviewGuardrailPayload = {
+  type: "guardrail"
+  action: string
+  resources: Array<string>
+  ruleIDs: Array<string>
+  reason: string
+  hardReview: boolean
+  directories: Array<string>
+  fingerprint: SessionReviewFingerprint
+  requestID: string
+  coordinationEscalation?: CoordinationEscalation
+}
 
-export type QuestionAsked = {
+export type SessionReviewPermissionPayload = {
+  type: "permission"
+  action: string
+  resources: Array<string>
+  save?: Array<string>
+  fingerprint: SessionReviewFingerprint
+  fingerprintVersion: 1 | 2
+  requestID: string
+  coordinationEscalation?: CoordinationEscalation
+}
+
+export type CoordinationEventRequestEscalated = {
   id: string
   created: number
   metadata?: { [x: string]: any }
   sourceEpoch?: string
-  type: "question.asked"
+  type: "coordination.request.escalated"
   location?: LocationRef
-  data: { id: string; sessionID: string; questions: Array<QuestionInfo>; tool?: QuestionTool }
+  data: {
+    sessionID: string
+    rootSessionID?: string
+    kind: CoordinationRequestKind
+    requestID: string
+    coordinationEscalation: CoordinationEscalation
+  }
 }
 
-export type QuestionRequest = { id: string; sessionID: string; questions: Array<QuestionInfo>; tool?: QuestionTool }
+export type SessionReviewQuestionPayload = { type: "question"; questions: Array<QuestionInfo> }
 
 export type SessionReviewDecision =
   | { kind: "question"; answers: FormAnswer | Array<QuestionAnswer> }
   | { kind: "subagent_question"; text: string; data?: JsonValue }
   | { kind: "guardrail"; reply: GuardrailReply }
   | { kind: "permission"; reply: PermissionReply }
+  | { kind: "recovery"; choice: "continue" | "stop" }
+  | { kind: "question" | "subagent_question"; dismissed: true }
+
+export type DotsReviewDecision =
+  | { kind: "question"; answers: FormAnswer | Array<QuestionAnswer> }
+  | { kind: "subagent_question"; text: string; data?: JsonValue }
+  | { kind: "guardrail"; reply: "once" | "reject" }
+  | { kind: "permission"; reply: "once" | "reject" }
   | { kind: "recovery"; choice: "continue" | "stop" }
   | { kind: "question" | "subagent_question"; dismissed: true }
 
@@ -2966,14 +3433,17 @@ export type FormState =
   | { status: "timed_out"; seconds: number }
   | { status: "deferred"; itemID: SessionReviewID }
 
-export type FormReplied = {
+export type FormClientReplySource = FormDotsClientReplySource | FormNativeReplySource
+
+export type SessionDotsDeviceDelegationCreated = {
   id: string
   created: number
   metadata?: { [x: string]: any }
   sourceEpoch?: string
-  type: "form.replied"
+  type: "session.dots.device-delegation.created"
+  durable: { aggregateID: string; seq: number; version: 1 }
   location?: LocationRef
-  data: { id: string; sessionID: string; answer: FormAnswer }
+  data: { sessionID: string; exchangeID: string; fingerprint: string; grant: DotsDeviceDelegationInfo }
 }
 
 export type ModelInfo = {
@@ -3034,6 +3504,28 @@ export type IntegrationOAuthMethod = {
   label: string
   prompts?: Array<IntegrationTextPrompt | IntegrationSelectPrompt>
   remote?: boolean
+}
+
+export type FormAssessment = {
+  mode: "manual" | "auto" | "yolo"
+  sourceSessionID: string
+  fields: Array<FormFieldAssessment>
+}
+
+export type CoordinationGroupSettings = {
+  concurrency: number | null
+  delegatedDecisions?: CoordinationDelegatedDecisions
+}
+
+export type CoordinationParticipant = {
+  sessionID: string
+  title: string
+  location: LocationRef
+  state: CoordinationMemberState
+  lastActivity: number
+  pending: Array<CoordinationPendingRequest>
+  drivenBy?: { sessionID: string; title: string }
+  owner?: { sessionID: string; title: string }
 }
 
 export type PtyCreated = {
@@ -3114,31 +3606,12 @@ export type ProjectArtifactVersion = {
   timeStateChanged: ProjectArtifactTimestampMillis
 }
 
-export type BrowserActionResult = {
-  callID: string
-  tab: BrowserTab
-  status: "completed" | "paused" | "rejected" | "uncertain"
-  message?: string
-  capture?: BrowserCaptureOutput
-  groupID?: number
-}
-
 export type IsolatedBrowserStatus = {
   mode: "isolated"
   state: "unavailable" | "starting" | "ready" | "paused" | "stopped"
   reason?: string
   instanceID?: string
   tab?: BrowserTab
-}
-
-export type IsolatedBrowserActionResult = {
-  mode: "isolated"
-  instanceID: string
-  callID: string
-  tab: BrowserTab
-  status: "completed" | "rejected" | "uncertain"
-  message?: string
-  capture?: BrowserCaptureOutput
 }
 
 export type BrowserObservation = {
@@ -3149,6 +3622,9 @@ export type BrowserObservation = {
   title: string
   page: BrowserPage
   elements: Array<BrowserElement>
+  texts?: Array<BrowserText>
+  frames?: Array<BrowserFrame>
+  delta?: { baseRevision: number; removed: Array<string> }
   truncated: boolean
 }
 
@@ -3160,24 +3636,85 @@ export type IsolatedBrowserObservation = {
   title: string
   page: BrowserPage
   elements: Array<BrowserElement>
+  texts?: Array<BrowserText>
+  frames?: Array<BrowserFrame>
+  delta?: { baseRevision: number; removed: Array<string> }
   truncated: boolean
   mode: "isolated"
   instanceID: string
 }
 
-export type McpEventsListResult = { events: Array<McpEventsEventDefinition> }
+export type BrowserActionResult = {
+  callID: string
+  tab: BrowserTab
+  status: "completed" | "paused" | "rejected" | "uncertain"
+  message?: string
+  capture?: BrowserCaptureOutput
+  groupID?: number
+  text?: string
+  download?: BrowserDownloadInfo
+  logs?: Array<BrowserLogEntry>
+  savedFile?: BrowserSavedFile
+  webmcpTools?: Array<BrowserWebMcpTool>
+  dialog?: BrowserDialogInfo
+  control?: BrowserControlState
+  frame?: BrowserPage
+}
+
+export type IsolatedBrowserActionResult = {
+  mode: "isolated"
+  instanceID: string
+  callID: string
+  tab: BrowserTab
+  status: "completed" | "rejected" | "uncertain"
+  message?: string
+  capture?: BrowserCaptureOutput
+  text?: string
+  logs?: Array<BrowserLogEntry>
+  savedFile?: BrowserSavedFile
+  webmcpTools?: Array<BrowserWebMcpTool>
+  dialog?: BrowserDialogInfo
+  control?: BrowserControlState
+  frame?: BrowserPage
+}
+
+export type DotsThreadList = {
+  dotID: string
+  rootThreadID?: string
+  threads: Array<DotsConversationThread>
+  tasks: Array<DotsTask>
+}
+
+export type DotsTranscript = { thread: DotsConversationThread; turns: Array<DotsTranscriptTurn>; nextCursor?: string }
 
 export type SessionGenerationSpeedHistory = {
   model?: ModelRef
   unreportedReason?: string
   latest?: SessionGenerationSpeed
   recent: Array<SessionGenerationSpeed>
+  live?: {
+    requestID: ProviderRequestID
+    attempt: number
+    phase: "preparing" | "waiting" | "reasoning" | "streaming" | "tool" | "completed" | "failed" | "cancelled"
+    firstOutputMs?: number
+    sample?: SessionGenerationSpeed
+    final?: SessionGenerationSpeed
+  }
 }
 
 export type SessionOrchestrationPage = {
   data: Array<SessionOrchestrationTask>
   summary: SessionOrchestrationSummary
   cursor: { previous?: string; next?: string }
+}
+
+export type UsageDashboardLive = {
+  asOf: number
+  active: number
+  streaming: number
+  outputTokensPerSecond?: number
+  models: Array<UsageDashboardLiveModel>
+  history: Array<UsageDashboardLivePoint>
 }
 
 export type ModelIncidentRecent = { items: Array<ModelIncidentItem> }
@@ -3213,6 +3750,7 @@ export type SessionInfo = {
   location: LocationRef
   subpath?: string
   revert?: SessionRevert
+  origin?: SessionOrigin
 }
 
 export type SessionCreated = {
@@ -3233,6 +3771,7 @@ export type SessionCreated = {
     permissionCeiling?: PermissionRuleset
     title: string
     subpath?: string
+    origin?: SessionOrigin
     created: number
   }
 }
@@ -3306,6 +3845,7 @@ export type PermissionRequest = {
   metadata?: { [x: string]: JsonValue }
   source?: PermissionSource
   escalation?: GuardrailEscalation
+  coordinationEscalation?: CoordinationEscalation
 }
 
 export type PermissionAsked = {
@@ -3324,6 +3864,7 @@ export type PermissionAsked = {
     metadata?: { [x: string]: any }
     source?: PermissionSource
     escalation?: GuardrailEscalation
+    coordinationEscalation?: CoordinationEscalation
   }
 }
 
@@ -3346,11 +3887,59 @@ export type GuardrailAsked = {
     hardReview?: boolean
     risk?: GuardrailRisk
     escalation?: GuardrailEscalation
+    coordinationEscalation?: CoordinationEscalation
     metadata?: { [x: string]: JsonValue }
+    source?: GuardrailSource
   }
 }
 
 export type FormFields = [FormField, ...Array<FormField>]
+
+export type DotsDelegatedInstruction =
+  | { operation: "task"; text: string }
+  | {
+      operation: "decision"
+      target: { kind: "permission"; requestID: string; fingerprint: string }
+      reply: "once" | "reject"
+    }
+  | {
+      operation: "decision"
+      target: { kind: "guardrail"; requestID: string; fingerprint: string }
+      reply: "once" | "reject"
+    }
+  | { operation: "decision"; target: { kind: "form"; formID: string; fingerprint: string }; answers: FormAnswer }
+  | {
+      operation: "decision"
+      target: { kind: "question"; requestID: string; fingerprint: string }
+      answers: Array<QuestionAnswer>
+    }
+  | { operation: "decision"; target: { kind: "form"; formID: string; fingerprint: string }; cancelled: true }
+  | { operation: "decision"; target: { kind: "question"; requestID: string; fingerprint: string }; cancelled: true }
+  | {
+      operation: "decision"
+      target: { kind: "subagent_question"; questionID: string; fingerprint: string }
+      text?: string
+      data?: JsonValue
+    }
+  | {
+      operation: "decision"
+      target: { kind: "subagent_question"; questionID: string; fingerprint: string }
+      dismissed: true
+    }
+  | {
+      operation: "decision"
+      target: { kind: "review"; itemID: SessionReviewID; fingerprint: string }
+      decision: DotsReviewDecision
+    }
+
+export type FormExternalReplySource = FormDelegatedReplySource | FormClientReplySource
+
+export type SessionOrchestrationAnswer = {
+  questionID: string
+  text?: string
+  data?: JsonValue
+  source?: FormClientReplySource
+}
 
 export type SessionReviewDecided = {
   id: string
@@ -3360,7 +3949,34 @@ export type SessionReviewDecided = {
   type: "session.review.decided"
   durable: { aggregateID: string; seq: number; version: 1 }
   location?: LocationRef
-  data: { sessionID: string; itemID: SessionReviewID; decision: SessionReviewDecision }
+  data: { sessionID: string; itemID: SessionReviewID; decision: SessionReviewDecision; source?: FormClientReplySource }
+}
+
+export type UsageDashboardQuotaReady = {
+  status: "ready"
+  providers: Array<{
+    providerID: string
+    label: string
+    profile?: string
+    status: ProviderUsageStatus
+    source: ProviderUsageSource
+    stability: ProviderUsageStability
+    updatedAt: number
+    windows: Array<{
+      id: string
+      label: string
+      group?: string
+      unit: ProviderUsageUnit
+      used?: number
+      limit?: number
+      remaining?: number
+      unlimited?: boolean
+      resetAt?: number
+      periodSeconds?: number
+    }>
+    message?: string
+  }>
+  forecast: UsageForecastInfo
 }
 
 export type IntegrationMethod =
@@ -3368,6 +3984,100 @@ export type IntegrationMethod =
   | IntegrationCommandMethod
   | IntegrationKeyMethod
   | IntegrationEnvMethod
+
+export type QuestionAsked = {
+  id: string
+  created: number
+  metadata?: { [x: string]: any }
+  sourceEpoch?: string
+  type: "question.asked"
+  location?: LocationRef
+  data: {
+    id: string
+    sessionID: string
+    questions: Array<QuestionInfo>
+    tool?: QuestionTool
+    assessment?: FormAssessment
+  }
+}
+
+export type FormAssessed = {
+  id: string
+  created: number
+  metadata?: { [x: string]: any }
+  sourceEpoch?: string
+  type: "form.assessed"
+  location?: LocationRef
+  data: { id: string; sessionID: string; assessment: FormAssessment }
+}
+
+export type QuestionRequest = {
+  id: string
+  sessionID: string
+  questions: Array<QuestionInfo>
+  tool?: QuestionTool
+  assessment?: FormAssessment
+}
+
+export type CoordinationEventCreated = {
+  id: string
+  created: number
+  metadata?: { [x: string]: any }
+  sourceEpoch?: string
+  type: "coordination.group.created"
+  durable: { aggregateID: string; seq: number; version: 2 }
+  location?: LocationRef
+  data: {
+    groupID: CoordinationGroupID
+    revision: CoordinationRevision
+    name: string
+    masterSessionID: string
+    memberSessionIDs: Array<string>
+    settings: CoordinationGroupSettings
+  }
+}
+
+export type CoordinationEventChanged = {
+  id: string
+  created: number
+  metadata?: { [x: string]: any }
+  sourceEpoch?: string
+  type: "coordination.group.changed"
+  durable: { aggregateID: string; seq: number; version: 1 }
+  location?: LocationRef
+  data: {
+    groupID: CoordinationGroupID
+    revision: CoordinationRevision
+    name: string
+    masterSessionID: string
+    memberSessionIDs: Array<string>
+    settings: CoordinationGroupSettings
+  }
+}
+
+export type CoordinationGroupSummary = {
+  id: CoordinationGroupID
+  name: string
+  revision: CoordinationRevision
+  active: boolean
+  pausedReason?: CoordinationPausedReason
+  masterSessionID: string
+  memberCount: number
+  settings: CoordinationGroupSettings
+  time: { created: number; updated: number }
+}
+
+export type CoordinationInfo = {
+  id: CoordinationGroupID
+  name: string
+  revision: CoordinationRevision
+  active: boolean
+  pausedReason?: CoordinationPausedReason
+  master: CoordinationParticipant
+  members: Array<CoordinationParticipant>
+  settings: CoordinationGroupSettings
+  time: { created: number; updated: number }
+}
 
 export type ProjectArtifactPromotionPreview = {
   artifact: ProjectArtifactArtifactSummary
@@ -3442,11 +4152,103 @@ export type SessionMessageAssistant = {
   reroutes?: Array<SessionMessageAssistantReroute>
 }
 
-export type SessionReviewFormPayload = { type: "form"; title: string; fields: FormFields; questionTool?: true }
+export type SessionReviewFormPayload = {
+  type: "form"
+  title: string
+  fields: FormFields
+  questionTool?: true
+  coordinationEscalation?: CoordinationEscalation
+}
 
-export type FormInfo = { id: string; sessionID: string; title: string; metadata?: FormMetadata; fields: FormFields }
+export type FormInfo = {
+  id: string
+  sessionID: string
+  title: string
+  metadata?: FormMetadata
+  fields: FormFields
+  coordinationEscalation?: CoordinationEscalation
+  assessment?: FormAssessment
+}
 
-export type FormInfo1 = { id: string; sessionID: string; title: string; metadata?: FormMetadata1; fields: FormFields }
+export type FormInfo1 = {
+  id: string
+  sessionID: string
+  title: string
+  metadata?: FormMetadata1
+  fields: FormFields
+  coordinationEscalation?: CoordinationEscalation
+  assessment?: FormAssessment
+}
+
+export type DotsDelegatedReceipt = {
+  delegation: { id: string; revision: number }
+  instruction: DotsDelegatedInstruction
+}
+
+export type SessionDotsDecisionSettled = {
+  id: string
+  created: number
+  metadata?: { [x: string]: any }
+  sourceEpoch?: string
+  type: "session.dots.decision.settled"
+  durable: { aggregateID: string; seq: number; version: 1 }
+  location?: LocationRef
+  data: { sessionID: string; source: FormExternalReplySource; target: DotsDecisionTarget; reply?: "once" | "reject" }
+}
+
+export type FormReplySource =
+  | {
+      kind: "coordinator"
+      coordinatorSessionID: string
+      groupID?: string
+      via?: "auto-answer" | "yolo" | "goal" | "coordination"
+      confidence?: number
+      rationale?: string
+    }
+  | FormExternalReplySource
+
+export type SessionTaskUpdated = {
+  id: string
+  created: number
+  metadata?: { [x: string]: any }
+  sourceEpoch?: string
+  type: "session.task.updated"
+  durable: { aggregateID: string; seq: number; version: 1 }
+  location?: LocationRef
+  data: {
+    sessionID: string
+    change:
+      | {
+          type: "launched"
+          parentID: string
+          parentAssistantMessageID: string
+          toolCallID: string
+          inputID: string
+          description: string
+          agent: string
+          model: ModelRef
+          promptDigest: string
+          background: boolean
+          delivery: "steer" | "queue"
+          usageAnchor?: UsageAnchorRef
+        }
+      | { type: "started"; source?: FormClientReplySource }
+      | { type: "backgrounded" }
+      | { type: "supervising" }
+      | { type: "progressed"; progress: SessionOrchestrationProgress }
+      | { type: "question_asked"; question: SessionOrchestrationQuestion1 }
+      | { type: "question_answered"; answer: SessionOrchestrationAnswer }
+      | { type: "question_timed_out"; questionID: string }
+      | { type: "cancel_requested" }
+      | { type: "cancelled" }
+      | { type: "completed"; excerpt?: string }
+      | { type: "failed"; error: string; excerpt?: string }
+      | { type: "lost"; excerpt?: string; source?: FormClientReplySource }
+      | { type: "resumed" }
+  }
+}
+
+export type UsageDashboardQuota = UsageDashboardQuotaPreparing | UsageDashboardQuotaReady | UsageDashboardQuotaFailed
 
 export type IntegrationInfo = {
   id: string
@@ -3587,6 +4389,14 @@ export type SessionReviewItem =
       child?: { agent: string; description: string }
     }
 
+export type SessionReviewPayload1 =
+  | SessionReviewFormPayload
+  | SessionReviewQuestionPayload
+  | SessionReviewSubagentQuestionPayload1
+  | SessionReviewGuardrailPayload
+  | SessionReviewPermissionPayload
+  | SessionReviewRecoveryPayload
+
 export type FormCreated = {
   id: string
   created: number
@@ -3595,6 +4405,230 @@ export type FormCreated = {
   type: "form.created"
   location?: LocationRef
   data: { form: FormInfo1 }
+}
+
+export type DotsCoordinationContext =
+  | {
+      state: "enabled"
+      generation: number
+      tool: "dots_report"
+      envelope: DotsTaskEnvelope
+      routine?: {
+        delegation: { id: string; revision: number }
+        taskInputID: string
+        instruction: DotsRoutineInstruction
+      }
+      delegated?: DotsDelegatedReceipt
+    }
+  | {
+      state: "disabled"
+      generation: number
+      reason: "capability_disabled" | "no_task" | "task_settled" | "unavailable" | "tool_unavailable"
+      routine?: {
+        delegation: { id: string; revision: number }
+        taskInputID: string
+        instruction: DotsRoutineInstruction
+      }
+      delegated?: DotsDelegatedReceipt
+    }
+
+export type SessionDotsExchangeCreated = {
+  id: string
+  created: number
+  metadata?: { [x: string]: any }
+  sourceEpoch?: string
+  type: "session.dots.exchange.created"
+  durable: { aggregateID: string; seq: number; version: 1 }
+  location?: LocationRef
+  data: {
+    exchangeID: string
+    sessionID: string
+    targetSessionID: string
+    inputID: string
+    expectedAttachment: DotsTarget
+    accountDigest: string
+    fingerprint: string
+    source: McpEventsRequestContext
+    grantID: string
+    routine?: { delegation: { id: string; revision: number }; taskInputID: string; instruction: DotsRoutineInstruction }
+    delegated?: DotsDelegatedReceipt
+    scope: { rootSessionID: string; groupID?: string; ownerSessionID?: string }
+  }
+}
+
+export type FormReplied = {
+  id: string
+  created: number
+  metadata?: { [x: string]: any }
+  sourceEpoch?: string
+  type: "form.replied"
+  location?: LocationRef
+  data: { id: string; sessionID: string; answer: FormAnswer; source?: FormReplySource }
+}
+
+export type UsageDashboardReady = {
+  status: "ready"
+  asOf: number
+  revision: string
+  summary: ProviderRequestSummary
+  quota: UsageDashboardQuota
+  live: UsageDashboardLive
+  daily?: {
+    group:
+      | "model"
+      | "hour"
+      | "day"
+      | "month"
+      | "session"
+      | "project"
+      | "agent"
+      | "provider"
+      | "provider-profile-model"
+      | "provider-model"
+      | "model-id"
+      | "profile"
+      | "prompt"
+      | "task"
+    rows: Array<{
+      key: string
+      label: string
+      model?: ModelRef
+      dimensions?: ProviderRequestReportDimensions
+      logical: number
+      physical: number
+      helpers: number
+      continued: number
+      fallback: number
+      costCoverage?: ProviderRequestCostCoverage
+      tokens: TokenUsageInfo
+      cost?: MoneyUSD
+      costProvenance?: "recorded" | "current_catalog"
+      cacheReadReported?: boolean
+      outcomes?: ProviderRequestOutcomes
+      speed?: ProviderRequestSpeed
+      concurrency?: number
+    }>
+    total: {
+      logical: number
+      physical: number
+      helpers: number
+      continued: number
+      fallback: number
+      costCoverage?: ProviderRequestCostCoverage
+      tokens: TokenUsageInfo
+      cost?: MoneyUSD
+      costProvenance?: "recorded" | "current_catalog"
+      cacheReadReported?: boolean
+      outcomes?: ProviderRequestOutcomes
+    }
+    rowCount: number
+    nextOffset?: number
+    speed?: ProviderRequestSpeed
+  }
+  monthly?: {
+    group:
+      | "model"
+      | "hour"
+      | "day"
+      | "month"
+      | "session"
+      | "project"
+      | "agent"
+      | "provider"
+      | "provider-profile-model"
+      | "provider-model"
+      | "model-id"
+      | "profile"
+      | "prompt"
+      | "task"
+    rows: Array<{
+      key: string
+      label: string
+      model?: ModelRef
+      dimensions?: ProviderRequestReportDimensions
+      logical: number
+      physical: number
+      helpers: number
+      continued: number
+      fallback: number
+      costCoverage?: ProviderRequestCostCoverage
+      tokens: TokenUsageInfo
+      cost?: MoneyUSD
+      costProvenance?: "recorded" | "current_catalog"
+      cacheReadReported?: boolean
+      outcomes?: ProviderRequestOutcomes
+      speed?: ProviderRequestSpeed
+      concurrency?: number
+    }>
+    total: {
+      logical: number
+      physical: number
+      helpers: number
+      continued: number
+      fallback: number
+      costCoverage?: ProviderRequestCostCoverage
+      tokens: TokenUsageInfo
+      cost?: MoneyUSD
+      costProvenance?: "recorded" | "current_catalog"
+      cacheReadReported?: boolean
+      outcomes?: ProviderRequestOutcomes
+    }
+    rowCount: number
+    nextOffset?: number
+    speed?: ProviderRequestSpeed
+  }
+  breakdown?: {
+    group:
+      | "model"
+      | "hour"
+      | "day"
+      | "month"
+      | "session"
+      | "project"
+      | "agent"
+      | "provider"
+      | "provider-profile-model"
+      | "provider-model"
+      | "model-id"
+      | "profile"
+      | "prompt"
+      | "task"
+    rows: Array<{
+      key: string
+      label: string
+      model?: ModelRef
+      dimensions?: ProviderRequestReportDimensions
+      logical: number
+      physical: number
+      helpers: number
+      continued: number
+      fallback: number
+      costCoverage?: ProviderRequestCostCoverage
+      tokens: TokenUsageInfo
+      cost?: MoneyUSD
+      costProvenance?: "recorded" | "current_catalog"
+      cacheReadReported?: boolean
+      outcomes?: ProviderRequestOutcomes
+      speed?: ProviderRequestSpeed
+      concurrency?: number
+    }>
+    total: {
+      logical: number
+      physical: number
+      helpers: number
+      continued: number
+      fallback: number
+      costCoverage?: ProviderRequestCostCoverage
+      tokens: TokenUsageInfo
+      cost?: MoneyUSD
+      costProvenance?: "recorded" | "current_catalog"
+      cacheReadReported?: boolean
+      outcomes?: ProviderRequestOutcomes
+    }
+    rowCount: number
+    nextOffset?: number
+    speed?: ProviderRequestSpeed
+  }
 }
 
 export type ProjectArtifactApiListItem = ProjectArtifactArtifactSummary | ProjectArtifactApiTrashSummary
@@ -3621,6 +4655,38 @@ export type SessionProjection = {
 
 export type SessionMessagesResponse = { data: Array<SessionMessageInfo> }
 
+export type SessionReviewDeferred = {
+  id: string
+  created: number
+  metadata?: { [x: string]: any }
+  sourceEpoch?: string
+  type: "session.review.deferred"
+  durable: { aggregateID: string; seq: number; version: 1 }
+  location?: LocationRef
+  data: {
+    sessionID: string
+    itemID: SessionReviewID
+    kind: SessionReviewKind
+    reason: SessionReviewReason
+    choice?: string
+    confidence?: GuardrailConfidence
+    grades?: Array<GuardrailGrade>
+    origin: SessionReviewOrigin
+    payload: SessionReviewPayload
+  }
+}
+
+export type DecisionItem = {
+  kind: "permission" | "guardrail" | "question" | "form" | "review"
+  sessionID: string
+  sessionTitle: string
+  directory: string
+  id: string
+  summary: string
+  options?: Array<QuestionInfo> | FormFields | SessionReviewPayload1
+  decide: Array<{ label: string; argv: Array<string>; template?: true; hint?: string }>
+}
+
 export type SessionLogItem =
   | {
       id: string
@@ -3640,8 +4706,19 @@ export type SessionLogItem =
         permissionCeiling?: PermissionRuleset
         title: string
         subpath?: string
+        origin?: SessionOrigin
         created: number
       }
+    }
+  | {
+      id: string
+      created: number
+      metadata?: { [x: string]: any }
+      sourceEpoch: string
+      type: "session.dots.access.changed"
+      durable: { aggregateID: string; seq: number; version: 1 }
+      location?: LocationRef
+      data: { sessionID: string; enabled: boolean; revision: number }
     }
   | {
       id: string
@@ -3732,6 +4809,10 @@ export type SessionLogItem =
         confidence?: number
         ruleIDs?: Array<string>
         source?: GuardrailSource
+        actor?: "coordinator"
+        coordinatorSessionID?: string
+        groupID?: string
+        rationale?: string
       }
     }
   | {
@@ -3777,7 +4858,7 @@ export type SessionLogItem =
         sessionID: string
         requestID: string
         outcome: "allow" | "deny" | "escalate"
-        via: "auto-permission" | "baseline" | "yolo"
+        via: "auto-permission" | "baseline" | "yolo" | "coordination"
         reply?: PermissionReply
         authority?: GuardrailAuthority
         reason?: GuardrailEscalationReason
@@ -3785,6 +4866,10 @@ export type SessionLogItem =
         confidence?: number
         grades?: Array<GuardrailGrade>
         source?: GuardrailSource
+        actor?: "coordinator"
+        coordinatorSessionID?: string
+        groupID?: string
+        rationale?: string
       }
     }
   | {
@@ -3815,7 +4900,12 @@ export type SessionLogItem =
       type: "session.review.decided"
       durable: { aggregateID: string; seq: number; version: 1 }
       location?: LocationRef
-      data: { sessionID: string; itemID: SessionReviewID; decision: SessionReviewDecision }
+      data: {
+        sessionID: string
+        itemID: SessionReviewID
+        decision: SessionReviewDecision
+        source?: FormClientReplySource
+      }
     }
   | {
       id: string
@@ -3952,6 +5042,129 @@ export type SessionLogItem =
       created: number
       metadata?: { [x: string]: any }
       sourceEpoch: string
+      type: "session.dots.exchange.created"
+      durable: { aggregateID: string; seq: number; version: 1 }
+      location?: LocationRef
+      data: {
+        exchangeID: string
+        sessionID: string
+        targetSessionID: string
+        inputID: string
+        expectedAttachment: DotsTarget
+        accountDigest: string
+        fingerprint: string
+        source: McpEventsRequestContext
+        grantID: string
+        routine?: {
+          delegation: { id: string; revision: number }
+          taskInputID: string
+          instruction: DotsRoutineInstruction
+        }
+        delegated?: DotsDelegatedReceipt
+        scope: { rootSessionID: string; groupID?: string; ownerSessionID?: string }
+      }
+    }
+  | {
+      id: string
+      created: number
+      metadata?: { [x: string]: any }
+      sourceEpoch: string
+      type: "session.dots.binding.bound"
+      durable: { aggregateID: string; seq: number; version: 1 }
+      location?: LocationRef
+      data: { sessionID: string; binding: { id: string; target: DotsTarget; accountDigest: string } }
+    }
+  | {
+      id: string
+      created: number
+      metadata?: { [x: string]: any }
+      sourceEpoch: string
+      type: "session.dots.binding.unbound"
+      durable: { aggregateID: string; seq: number; version: 1 }
+      location?: LocationRef
+      data: { sessionID: string; bindingID: string }
+    }
+  | {
+      id: string
+      created: number
+      metadata?: { [x: string]: any }
+      sourceEpoch: string
+      type: "session.dots.device-delegation.created"
+      durable: { aggregateID: string; seq: number; version: 1 }
+      location?: LocationRef
+      data: { sessionID: string; exchangeID: string; fingerprint: string; grant: DotsDeviceDelegationInfo }
+    }
+  | {
+      id: string
+      created: number
+      metadata?: { [x: string]: any }
+      sourceEpoch: string
+      type: "session.dots.device-delegation.revoked"
+      durable: { aggregateID: string; seq: number; version: 1 }
+      location?: LocationRef
+      data: {
+        sessionID: string
+        exchangeID: string
+        fingerprint: string
+        delegationID: string
+        revision: number
+        principal: McpEventsPrincipal
+      }
+    }
+  | {
+      id: string
+      created: number
+      metadata?: { [x: string]: any }
+      sourceEpoch: string
+      type: "session.dots.decision.settled"
+      durable: { aggregateID: string; seq: number; version: 1 }
+      location?: LocationRef
+      data: {
+        sessionID: string
+        source: FormExternalReplySource
+        target: DotsDecisionTarget
+        reply?: "once" | "reject"
+      }
+    }
+  | {
+      id: string
+      created: number
+      metadata?: { [x: string]: any }
+      sourceEpoch: string
+      type: "session.dots.instruction.rejected"
+      durable: { aggregateID: string; seq: number; version: 1 }
+      location?: LocationRef
+      data: {
+        sessionID: string
+        inputID: string
+        anchorSessionID: string
+        exchangeID: string
+        delegationID: string
+        reason: "delegation_invalid"
+      }
+    }
+  | {
+      id: string
+      created: number
+      metadata?: { [x: string]: any }
+      sourceEpoch: string
+      type: "session.dots.report.recorded"
+      durable: { aggregateID: string; seq: number; version: 1 }
+      location?: LocationRef
+      data: {
+        sessionID: string
+        deliveryID: string
+        messageID: string
+        text: string
+        envelope: DotsReportEnvelope
+        callID: string
+      }
+    }
+  | {
+      id: string
+      created: number
+      metadata?: { [x: string]: any }
+      sourceEpoch: string
       type: "session.execution.started"
       durable: { aggregateID: string; seq: number; version: 1 }
       location?: LocationRef
@@ -4015,7 +5228,12 @@ export type SessionLogItem =
       type: "session.context.observed"
       durable: { aggregateID: string; seq: number; version: 1 }
       location?: LocationRef
-      data: { sessionID: string; source: "session-state" | "team-view" | "step-limit"; text: string }
+      data: {
+        sessionID: string
+        source: "session-state" | "team-view" | "step-limit" | "dots"
+        text: string
+        dots?: DotsCoordinationContext
+      }
     }
   | {
       id: string
@@ -4042,8 +5260,9 @@ export type SessionLogItem =
               delivery: "steer" | "queue"
               usageAnchor?: UsageAnchorRef
             }
-          | { type: "started" }
+          | { type: "started"; source?: FormClientReplySource }
           | { type: "backgrounded" }
+          | { type: "supervising" }
           | { type: "progressed"; progress: SessionOrchestrationProgress }
           | { type: "question_asked"; question: SessionOrchestrationQuestion1 }
           | { type: "question_answered"; answer: SessionOrchestrationAnswer }
@@ -4052,7 +5271,7 @@ export type SessionLogItem =
           | { type: "cancelled" }
           | { type: "completed"; excerpt?: string }
           | { type: "failed"; error: string; excerpt?: string }
-          | { type: "lost"; excerpt?: string }
+          | { type: "lost"; excerpt?: string; source?: FormClientReplySource }
           | { type: "resumed" }
       }
     }
@@ -4079,6 +5298,7 @@ export type SessionLogItem =
         id: string
         name: string
         text: string
+        directory?: string
         conflicts?: SkillConflicts
         artifact?: SessionEventArtifactProvenance
       }
@@ -4202,6 +5422,7 @@ export type SessionLogItem =
         assistantMessageID: string
         ordinal: number
         text: string
+        breaks?: Array<SessionMessageAssistantTextBreak>
         phase?: "commentary" | "final_answer"
       }
     }
@@ -4267,6 +5488,16 @@ export type SessionLogItem =
         executed: boolean
         state?: SessionMessageProviderState5
       }
+    }
+  | {
+      id: string
+      created: number
+      metadata?: { [x: string]: any }
+      sourceEpoch: string
+      type: "session.tool.invocation-settled"
+      durable: { aggregateID: string; seq: number; version: 1 }
+      location?: LocationRef
+      data: { sessionID: string; assistantMessageID: string; callID: string; invocation: ToolInvocationSettled }
     }
   | {
       id: string
@@ -4421,26 +5652,23 @@ export type SessionLogItem =
     }
   | { type: "log.synced"; aggregateID: string; seq?: number; sourceEpoch: string }
 
-export type SessionReviewDeferred = {
+export type SessionContextObserved = {
   id: string
   created: number
   metadata?: { [x: string]: any }
   sourceEpoch?: string
-  type: "session.review.deferred"
+  type: "session.context.observed"
   durable: { aggregateID: string; seq: number; version: 1 }
   location?: LocationRef
   data: {
     sessionID: string
-    itemID: SessionReviewID
-    kind: SessionReviewKind
-    reason: SessionReviewReason
-    choice?: string
-    confidence?: GuardrailConfidence
-    grades?: Array<GuardrailGrade>
-    origin: SessionReviewOrigin
-    payload: SessionReviewPayload
+    source: "session-state" | "team-view" | "step-limit" | "dots"
+    text: string
+    dots?: DotsCoordinationContext
   }
 }
+
+export type UsageDashboardInfo = UsageDashboardPreparing | UsageDashboardError | UsageDashboardReady
 
 export type ServerEvent =
   | ModelsDevRefreshed
@@ -4449,6 +5677,7 @@ export type ServerEvent =
   | CatalogUpdated
   | AgentUpdated
   | SessionCreated
+  | SessionDotsAccessChanged
   | SessionAgentSelected
   | SessionModelSelected
   | SessionDaybreakSet
@@ -4476,6 +5705,14 @@ export type ServerEvent =
   | SessionInputPromoted
   | SessionInputAdmitted
   | SessionInputConsumed
+  | SessionDotsExchangeCreated
+  | SessionDotsBindingBound
+  | SessionDotsBindingUnbound
+  | SessionDotsDeviceDelegationCreated
+  | SessionDotsDeviceDelegationRevoked
+  | SessionDotsDecisionSettled
+  | SessionDotsInstructionRejected
+  | SessionDotsReportRecorded
   | SessionExecutionStarted
   | SessionExecutionSucceeded
   | SessionExecutionFailed
@@ -4504,6 +5741,7 @@ export type ServerEvent =
   | SessionToolInputEnded
   | SessionToolCalled
   | SessionToolProgress
+  | SessionToolInvocationSettled
   | SessionToolSuccess
   | SessionToolFailed
   | SessionFileChangeRecorded
@@ -4516,15 +5754,23 @@ export type ServerEvent =
   | SessionRevertStaged
   | SessionRevertCleared
   | SessionRevertCommitted
+  | CoordinationEventCreated
+  | CoordinationEventChanged
+  | CoordinationEventDeleted
+  | CoordinationEventOwnerChanged
+  | CoordinationEventUpdated
+  | CoordinationEventRequestEscalated
   | FilesystemChanged
   | ReferenceUpdated
   | PermissionAsked
   | PermissionReplied
   | PermissionDeferred
+  | PermissionCancelled
   | GuardrailAsked
   | GuardrailReplied
   | GuardrailDecided
   | GuardrailDeferred
+  | GuardrailCancelled
   | PluginAdded
   | PluginUpdated
   | ProjectDirectoriesUpdated
@@ -4548,6 +5794,7 @@ export type ServerEvent =
   | FormCancelled
   | FormTimedOut
   | FormDeferred
+  | FormAssessed
   | TodoUpdated
   | ProviderQuotaPace
   | SessionStatus2
@@ -4636,24 +5883,6 @@ export type QuestionNotFoundError = {
 export const isQuestionNotFoundError = (value: unknown): value is QuestionNotFoundError =>
   typeof value === "object" && value !== null && "_tag" in value && value["_tag"] === "QuestionNotFoundError"
 
-export type MessageNotFoundError = {
-  readonly _tag: "MessageNotFoundError"
-  readonly sessionID: string
-  readonly messageID: string
-  readonly message: string
-}
-export const isMessageNotFoundError = (value: unknown): value is MessageNotFoundError =>
-  typeof value === "object" && value !== null && "_tag" in value && value["_tag"] === "MessageNotFoundError"
-
-export type HistoryPrunedError = {
-  readonly _tag: "HistoryPrunedError"
-  readonly sessionID: string
-  readonly messageID: string
-  readonly message: string
-}
-export const isHistoryPrunedError = (value: unknown): value is HistoryPrunedError =>
-  typeof value === "object" && value !== null && "_tag" in value && value["_tag"] === "HistoryPrunedError"
-
 export type ModelSwitchBlockedError = {
   readonly _tag: "ModelSwitchBlockedError"
   readonly status: "blocked"
@@ -4677,6 +5906,24 @@ export type ModelSwitchBlockedError = {
 }
 export const isModelSwitchBlockedError = (value: unknown): value is ModelSwitchBlockedError =>
   typeof value === "object" && value !== null && "_tag" in value && value["_tag"] === "ModelSwitchBlockedError"
+
+export type MessageNotFoundError = {
+  readonly _tag: "MessageNotFoundError"
+  readonly sessionID: string
+  readonly messageID: string
+  readonly message: string
+}
+export const isMessageNotFoundError = (value: unknown): value is MessageNotFoundError =>
+  typeof value === "object" && value !== null && "_tag" in value && value["_tag"] === "MessageNotFoundError"
+
+export type HistoryPrunedError = {
+  readonly _tag: "HistoryPrunedError"
+  readonly sessionID: string
+  readonly messageID: string
+  readonly message: string
+}
+export const isHistoryPrunedError = (value: unknown): value is HistoryPrunedError =>
+  typeof value === "object" && value !== null && "_tag" in value && value["_tag"] === "HistoryPrunedError"
 
 export type CommandNotFoundError = {
   readonly _tag: "CommandNotFoundError"
@@ -4865,32 +6112,13 @@ export type ReviewItemNotFoundError = {
 export const isReviewItemNotFoundError = (value: unknown): value is ReviewItemNotFoundError =>
   typeof value === "object" && value !== null && "_tag" in value && value["_tag"] === "ReviewItemNotFoundError"
 
-export type McpEventsFailure = {
-  readonly _tag: "McpEvents.Failure"
-  readonly category: "invalid_params" | "callback_endpoint" | "unauthorized" | "unavailable"
-  readonly reason:
-    | "invalid_name"
-    | "invalid_arguments"
-    | "invalid_delivery"
-    | "invalid_secret"
-    | "invalid_ttl"
-    | "invalid_cursor"
-    | "session_not_found"
-    | "challenge_failed"
-    | "timeout"
-    | "endpoint_unreachable"
-    | "endpoint_rejected"
-    | "payload_too_large"
-    | "unauthorized_principal"
-    | "grant_expired"
-    | "grant_revoked"
-    | "principal_scope_mismatch"
-    | "authorization_unavailable"
-    | "secure_storage_unavailable"
-    | "service_unavailable"
+export type CoordinationError = {
+  readonly _tag: "CoordinationError"
+  readonly reason: string
+  readonly message: string
 }
-export const isMcpEventsFailure = (value: unknown): value is McpEventsFailure =>
-  typeof value === "object" && value !== null && "_tag" in value && value["_tag"] === "McpEvents.Failure"
+export const isCoordinationError = (value: unknown): value is CoordinationError =>
+  typeof value === "object" && value !== null && "_tag" in value && value["_tag"] === "CoordinationError"
 
 export type HealthGetOutput = ServiceHealth
 
@@ -4907,20 +6135,19 @@ export type ServerTelemetryAppendInput = {
           readonly kind: "request"
           readonly at: string
           readonly operation:
-            | "artifact.demo.preview"
-            | "local.app.register"
-            | "local.app.list"
-            | "local.app.revoke"
-            | "local.app.open"
-            | "local.app.status"
-            | "local.app.http"
-            | "artifact.demo.export"
             | "provider.auth.list"
             | "provider.auth.key"
             | "provider.auth.begin"
             | "provider.auth.status"
             | "provider.auth.complete"
             | "provider.auth.cancel"
+            | "provider.auth.refresh"
+            | "coordination.settings"
+            | "coordination.list"
+            | "coordination.create"
+            | "coordination.get"
+            | "coordination.update"
+            | "coordination.delete"
             | "workspace.list"
             | "session.list"
             | "session.active"
@@ -4969,6 +6196,7 @@ export type ServerTelemetryAppendInput = {
             | "session.goal.set"
             | "session.goal.stop"
             | "session.create"
+            | "session.delete"
             | "session.status"
             | "session.catalog"
             | "workspace.catalog"
@@ -4977,6 +6205,11 @@ export type ServerTelemetryAppendInput = {
             | "session.switchModel"
             | "session.switchAgent"
             | "session.command"
+            | "dots.get"
+            | "dots.set"
+            | "dots.attach"
+            | "dots.detach"
+            | "dots.remove"
             | "session.skill"
             | "usage.providers"
             | "usage.summary"
@@ -4985,6 +6218,7 @@ export type ServerTelemetryAppendInput = {
             | "session.promptCosts"
             | "session.taskCosts"
             | "usage.forecast"
+            | "usage.dashboard"
             | "incident.report"
             | "incident.recent"
             | "incident.guidance"
@@ -5065,6 +6299,7 @@ export type SessionListInput = {
     readonly order?: "asc" | "desc" | undefined
     readonly search?: string | undefined
     readonly parentID?: string | null | undefined
+    readonly background?: "include" | "exclude" | undefined
     readonly directory?: string | undefined
     readonly project?: string | undefined
     readonly subpath?: string | undefined
@@ -5076,6 +6311,7 @@ export type SessionListInput = {
     readonly order?: "asc" | "desc" | undefined
     readonly search?: string | undefined
     readonly parentID?: string | null | undefined
+    readonly background?: "include" | "exclude" | undefined
     readonly directory?: string | undefined
     readonly project?: string | undefined
     readonly subpath?: string | undefined
@@ -5087,6 +6323,7 @@ export type SessionListInput = {
     readonly order?: "asc" | "desc" | undefined
     readonly search?: string | undefined
     readonly parentID?: string | null | undefined
+    readonly background?: "include" | "exclude" | undefined
     readonly directory?: string | undefined
     readonly project?: string | undefined
     readonly subpath?: string | undefined
@@ -5098,6 +6335,7 @@ export type SessionListInput = {
     readonly order?: "asc" | "desc" | undefined
     readonly search?: string | undefined
     readonly parentID?: string | null | undefined
+    readonly background?: "include" | "exclude" | undefined
     readonly directory?: string | undefined
     readonly project?: string | undefined
     readonly subpath?: string | undefined
@@ -5109,17 +6347,31 @@ export type SessionListInput = {
     readonly order?: "asc" | "desc" | undefined
     readonly search?: string | undefined
     readonly parentID?: string | null | undefined
+    readonly background?: "include" | "exclude" | undefined
     readonly directory?: string | undefined
     readonly project?: string | undefined
     readonly subpath?: string | undefined
     readonly cursor?: string | undefined
   }["parentID"]
+  readonly background?: {
+    readonly workspace?: string | undefined
+    readonly limit?: number | undefined
+    readonly order?: "asc" | "desc" | undefined
+    readonly search?: string | undefined
+    readonly parentID?: string | null | undefined
+    readonly background?: "include" | "exclude" | undefined
+    readonly directory?: string | undefined
+    readonly project?: string | undefined
+    readonly subpath?: string | undefined
+    readonly cursor?: string | undefined
+  }["background"]
   readonly directory?: {
     readonly workspace?: string | undefined
     readonly limit?: number | undefined
     readonly order?: "asc" | "desc" | undefined
     readonly search?: string | undefined
     readonly parentID?: string | null | undefined
+    readonly background?: "include" | "exclude" | undefined
     readonly directory?: string | undefined
     readonly project?: string | undefined
     readonly subpath?: string | undefined
@@ -5131,6 +6383,7 @@ export type SessionListInput = {
     readonly order?: "asc" | "desc" | undefined
     readonly search?: string | undefined
     readonly parentID?: string | null | undefined
+    readonly background?: "include" | "exclude" | undefined
     readonly directory?: string | undefined
     readonly project?: string | undefined
     readonly subpath?: string | undefined
@@ -5142,6 +6395,7 @@ export type SessionListInput = {
     readonly order?: "asc" | "desc" | undefined
     readonly search?: string | undefined
     readonly parentID?: string | null | undefined
+    readonly background?: "include" | "exclude" | undefined
     readonly directory?: string | undefined
     readonly project?: string | undefined
     readonly subpath?: string | undefined
@@ -5153,6 +6407,7 @@ export type SessionListInput = {
     readonly order?: "asc" | "desc" | undefined
     readonly search?: string | undefined
     readonly parentID?: string | null | undefined
+    readonly background?: "include" | "exclude" | undefined
     readonly directory?: string | undefined
     readonly project?: string | undefined
     readonly subpath?: string | undefined
@@ -5166,6 +6421,7 @@ export type SessionCreateInput = {
   readonly id?: {
     readonly id?: string | null
     readonly parentID?: string | null
+    readonly title?: string | null
     readonly agent?: string | null
     readonly model?: {
       readonly id: string
@@ -5178,6 +6434,7 @@ export type SessionCreateInput = {
   readonly parentID?: {
     readonly id?: string | null
     readonly parentID?: string | null
+    readonly title?: string | null
     readonly agent?: string | null
     readonly model?: {
       readonly id: string
@@ -5187,9 +6444,23 @@ export type SessionCreateInput = {
     } | null
     readonly location?: { readonly directory: string; readonly workspaceID?: string } | null
   }["parentID"]
+  readonly title?: {
+    readonly id?: string | null
+    readonly parentID?: string | null
+    readonly title?: string | null
+    readonly agent?: string | null
+    readonly model?: {
+      readonly id: string
+      readonly providerID: string
+      readonly variant?: string
+      readonly profile?: string
+    } | null
+    readonly location?: { readonly directory: string; readonly workspaceID?: string } | null
+  }["title"]
   readonly agent?: {
     readonly id?: string | null
     readonly parentID?: string | null
+    readonly title?: string | null
     readonly agent?: string | null
     readonly model?: {
       readonly id: string
@@ -5202,6 +6473,7 @@ export type SessionCreateInput = {
   readonly model?: {
     readonly id?: string | null
     readonly parentID?: string | null
+    readonly title?: string | null
     readonly agent?: string | null
     readonly model?: {
       readonly id: string
@@ -5214,6 +6486,7 @@ export type SessionCreateInput = {
   readonly location?: {
     readonly id?: string | null
     readonly parentID?: string | null
+    readonly title?: string | null
     readonly agent?: string | null
     readonly model?: {
       readonly id: string
@@ -5276,19 +6549,25 @@ export type SessionAutonomySetInput = {
   readonly sessionID: { readonly sessionID: string }["sessionID"]
   readonly payload:
     | {
-        readonly yolo?: boolean | null
+        readonly yolo?: never | null
         readonly autoPermission?: never | null
         readonly autoGuardrail?: never | null
         readonly autoAnswer?: never | null
+        readonly permissions?: never | null
+        readonly guardrails?: never | null
+        readonly answers?: never | null
         readonly sleep?: never | null
         readonly goal: string | true | null
         readonly maxNoProgress?: number | null
       }
     | {
-        readonly yolo: boolean
+        readonly yolo?: never | null
         readonly autoPermission?: never | null
         readonly autoGuardrail?: never | null
         readonly autoAnswer?: never | null
+        readonly permissions: "manual" | "yolo" | "auto"
+        readonly guardrails?: ("manual" | "yolo" | "auto") | null
+        readonly answers?: ("manual" | "yolo" | "auto") | null
         readonly sleep?: never | null
         readonly goal?: never | null
         readonly maxNoProgress?: never | null
@@ -5298,6 +6577,9 @@ export type SessionAutonomySetInput = {
         readonly autoPermission?: never | null
         readonly autoGuardrail?: never | null
         readonly autoAnswer?: never | null
+        readonly permissions?: never | null
+        readonly guardrails?: never | null
+        readonly answers?: never | null
         readonly sleep: boolean
         readonly goal?: never | null
         readonly maxNoProgress?: never | null
@@ -5306,16 +6588,10 @@ export type SessionAutonomySetInput = {
         readonly yolo?: never | null
         readonly autoPermission?: never | null
         readonly autoGuardrail?: never | null
-        readonly autoAnswer: boolean
-        readonly sleep?: never | null
-        readonly goal?: never | null
-        readonly maxNoProgress?: never | null
-      }
-    | {
-        readonly yolo?: never | null
-        readonly autoPermission: boolean
-        readonly autoGuardrail?: never | null
         readonly autoAnswer?: never | null
+        readonly permissions?: ("manual" | "yolo" | "auto") | null
+        readonly guardrails: "manual" | "yolo" | "auto"
+        readonly answers?: ("manual" | "yolo" | "auto") | null
         readonly sleep?: never | null
         readonly goal?: never | null
         readonly maxNoProgress?: never | null
@@ -5323,8 +6599,11 @@ export type SessionAutonomySetInput = {
     | {
         readonly yolo?: never | null
         readonly autoPermission?: never | null
-        readonly autoGuardrail: boolean
+        readonly autoGuardrail?: never | null
         readonly autoAnswer?: never | null
+        readonly permissions?: ("manual" | "yolo" | "auto") | null
+        readonly guardrails?: ("manual" | "yolo" | "auto") | null
+        readonly answers: "manual" | "yolo" | "auto"
         readonly sleep?: never | null
         readonly goal?: never | null
         readonly maxNoProgress?: never | null
@@ -5503,6 +6782,41 @@ export type SessionSubagentCancelInput = {
 }
 
 export type SessionSubagentCancelOutput = { data: SessionOrchestrationTask }["data"]
+
+export type SessionSubagentSwitchModelInput = {
+  readonly parentID: { readonly parentID: string; readonly childID: string }["parentID"]
+  readonly childID: { readonly parentID: string; readonly childID: string }["childID"]
+  readonly expectedModel: {
+    readonly expectedModel: {
+      readonly id: string
+      readonly providerID: string
+      readonly variant?: string
+      readonly profile?: string
+    }
+    readonly model: {
+      readonly id: string
+      readonly providerID: string
+      readonly variant?: string
+      readonly profile?: string
+    }
+  }["expectedModel"]
+  readonly model: {
+    readonly expectedModel: {
+      readonly id: string
+      readonly providerID: string
+      readonly variant?: string
+      readonly profile?: string
+    }
+    readonly model: {
+      readonly id: string
+      readonly providerID: string
+      readonly variant?: string
+      readonly profile?: string
+    }
+  }["model"]
+}
+
+export type SessionSubagentSwitchModelOutput = { data: SessionOrchestrationTask }["data"]
 
 export type SessionSubagentResumeInput = {
   readonly parentID: { readonly parentID: string; readonly childID: string }["parentID"]
@@ -6442,7 +7756,9 @@ export type SessionUsageReportOutput = {
       cost?: MoneyUSD
       costProvenance?: "recorded" | "current_catalog"
       cacheReadReported?: boolean
+      outcomes?: ProviderRequestOutcomes
       speed?: ProviderRequestSpeed
+      concurrency?: number
     }>
     total: {
       logical: number
@@ -6455,9 +7771,11 @@ export type SessionUsageReportOutput = {
       cost?: MoneyUSD
       costProvenance?: "recorded" | "current_catalog"
       cacheReadReported?: boolean
+      outcomes?: ProviderRequestOutcomes
     }
     rowCount: number
     nextOffset?: number
+    speed?: ProviderRequestSpeed
   }
 }["data"]
 
@@ -6750,7 +8068,9 @@ export type GuardrailRequestListOutput = {
     hardReview?: boolean
     risk?: GuardrailRisk
     escalation?: GuardrailEscalation
+    coordinationEscalation?: CoordinationEscalation
     metadata?: { [x: string]: JsonValue }
+    source?: GuardrailSource
   }>
 }["data"]
 
@@ -6904,6 +8224,7 @@ export type ProviderUsageListOutput = {
     windows: Array<{
       id: string
       label: string
+      group?: string
       unit: ProviderUsageUnit
       used?: number
       limit?: number
@@ -6941,6 +8262,7 @@ export type ProviderUsageGetOutput = {
     windows: Array<{
       id: string
       label: string
+      group?: string
       unit: ProviderUsageUnit
       used?: number
       limit?: number
@@ -6990,8 +8312,21 @@ export type IntegrationConnectKeyInput = {
   readonly location?: {
     readonly location?: { readonly directory?: string | undefined; readonly workspace?: string | undefined } | undefined
   }["location"]
-  readonly key: { readonly key: string; readonly label?: string | undefined }["key"]
-  readonly label?: { readonly key: string; readonly label?: string | undefined }["label"]
+  readonly key: {
+    readonly key: string
+    readonly label?: string | undefined
+    readonly credentialID?: string | undefined
+  }["key"]
+  readonly label?: {
+    readonly key: string
+    readonly label?: string | undefined
+    readonly credentialID?: string | undefined
+  }["label"]
+  readonly credentialID?: {
+    readonly key: string
+    readonly label?: string | undefined
+    readonly credentialID?: string | undefined
+  }["credentialID"]
 }
 
 export type IntegrationConnectKeyOutput = void
@@ -7005,17 +8340,26 @@ export type IntegrationOauthConnectInput = {
     readonly methodID: string
     readonly inputs: { readonly [x: string]: string }
     readonly label?: string | undefined
+    readonly credentialID?: string | undefined
   }["methodID"]
   readonly inputs: {
     readonly methodID: string
     readonly inputs: { readonly [x: string]: string }
     readonly label?: string | undefined
+    readonly credentialID?: string | undefined
   }["inputs"]
   readonly label?: {
     readonly methodID: string
     readonly inputs: { readonly [x: string]: string }
     readonly label?: string | undefined
+    readonly credentialID?: string | undefined
   }["label"]
+  readonly credentialID?: {
+    readonly methodID: string
+    readonly inputs: { readonly [x: string]: string }
+    readonly label?: string | undefined
+    readonly credentialID?: string | undefined
+  }["credentialID"]
 }
 
 export type IntegrationOauthConnectOutput = {
@@ -7100,6 +8444,50 @@ export type IntegrationCommandCancelInput = {
 }
 
 export type IntegrationCommandCancelOutput = void
+
+export type IntegrationAccountSkillsReadInput = {
+  readonly integrationID: { readonly integrationID: string }["integrationID"]
+  readonly location?: {
+    readonly location?: { readonly directory?: string | undefined; readonly workspace?: string | undefined } | undefined
+    readonly sessionID?: string | undefined
+    readonly agent?: string | undefined
+    readonly profile?: string | undefined
+    readonly id?: string | undefined
+  }["location"]
+  readonly sessionID?: {
+    readonly location?: { readonly directory?: string | undefined; readonly workspace?: string | undefined } | undefined
+    readonly sessionID?: string | undefined
+    readonly agent?: string | undefined
+    readonly profile?: string | undefined
+    readonly id?: string | undefined
+  }["sessionID"]
+  readonly agent?: {
+    readonly location?: { readonly directory?: string | undefined; readonly workspace?: string | undefined } | undefined
+    readonly sessionID?: string | undefined
+    readonly agent?: string | undefined
+    readonly profile?: string | undefined
+    readonly id?: string | undefined
+  }["agent"]
+  readonly profile?: {
+    readonly location?: { readonly directory?: string | undefined; readonly workspace?: string | undefined } | undefined
+    readonly sessionID?: string | undefined
+    readonly agent?: string | undefined
+    readonly profile?: string | undefined
+    readonly id?: string | undefined
+  }["profile"]
+  readonly id?: {
+    readonly location?: { readonly directory?: string | undefined; readonly workspace?: string | undefined } | undefined
+    readonly sessionID?: string | undefined
+    readonly agent?: string | undefined
+    readonly profile?: string | undefined
+    readonly id?: string | undefined
+  }["id"]
+}
+
+export type IntegrationAccountSkillsReadOutput = {
+  location: { directory: string; workspaceID?: string; project: { id: string; directory: string } }
+  data: IntegrationAccountSkillsProof
+}
 
 export type McpListInput = {
   readonly location?: {
@@ -7219,6 +8607,18 @@ export type CredentialActivateInput = {
 }
 
 export type CredentialActivateOutput = void
+
+export type CredentialRefreshInput = {
+  readonly credentialID: { readonly credentialID: string }["credentialID"]
+  readonly location?: {
+    readonly location?: { readonly directory?: string | undefined; readonly workspace?: string | undefined } | undefined
+  }["location"]
+}
+
+export type CredentialRefreshOutput = {
+  location: { directory: string; workspaceID?: string; project: { id: string; directory: string } }
+  data: IntegrationRefreshResult
+}
 
 export type CredentialRemoveInput = {
   readonly credentialID: { readonly credentialID: string }["credentialID"]
@@ -9502,9 +10902,30 @@ export type BrowserStartOutput = { data: BrowserPairing }["data"]
 
 export type BrowserObserveInput = {
   readonly sessionID: { readonly sessionID: string }["sessionID"]
-  readonly tabID: { readonly tabID: string; readonly generation: number; readonly callID: string }["tabID"]
-  readonly generation: { readonly tabID: string; readonly generation: number; readonly callID: string }["generation"]
-  readonly callID: { readonly tabID: string; readonly generation: number; readonly callID: string }["callID"]
+  readonly tabID: {
+    readonly tabID: string
+    readonly generation: number
+    readonly callID: string
+    readonly diff?: boolean
+  }["tabID"]
+  readonly generation: {
+    readonly tabID: string
+    readonly generation: number
+    readonly callID: string
+    readonly diff?: boolean
+  }["generation"]
+  readonly callID: {
+    readonly tabID: string
+    readonly generation: number
+    readonly callID: string
+    readonly diff?: boolean
+  }["callID"]
+  readonly diff?: {
+    readonly tabID: string
+    readonly generation: number
+    readonly callID: string
+    readonly diff?: boolean
+  }["diff"]
 }
 
 export type BrowserObserveOutput = { data: BrowserObservation }["data"]
@@ -9546,12 +10967,60 @@ export type BrowserActionInput = {
     readonly callID: string
     readonly action:
       | { readonly type: "navigate"; readonly url: string }
-      | { readonly type: "click"; readonly ref: string }
-      | { readonly type: "type"; readonly ref: string; readonly text: string }
+      | { readonly type: "click"; readonly ref?: string; readonly locator?: string }
+      | { readonly type: "type"; readonly ref?: string; readonly locator?: string; readonly text: string }
+      | { readonly type: "fill"; readonly ref?: string; readonly locator?: string; readonly text: string }
+      | {
+          readonly type: "select"
+          readonly ref?: string
+          readonly locator?: string
+          readonly values?: ReadonlyArray<string>
+          readonly labels?: ReadonlyArray<string>
+          readonly indexes?: ReadonlyArray<number>
+        }
+      | { readonly type: "check"; readonly ref?: string; readonly locator?: string; readonly checked: boolean }
+      | { readonly type: "hover"; readonly ref?: string; readonly locator?: string }
       | { readonly type: "scroll"; readonly deltaY: number }
-      | { readonly type: "capture" }
+      | {
+          readonly type: "capture"
+          readonly ref?: string
+          readonly clip?: { readonly x: number; readonly y: number; readonly width: number; readonly height: number }
+          readonly fullPage?: boolean
+        }
       | { readonly type: "group"; readonly tabIDs: ReadonlyArray<string>; readonly title: string }
       | { readonly type: "ungroup"; readonly tabIDs: ReadonlyArray<string>; readonly groupID: number }
+      | { readonly type: "back" }
+      | { readonly type: "forward" }
+      | { readonly type: "reload" }
+      | {
+          readonly type: "key"
+          readonly key: string
+          readonly modifiers?: ReadonlyArray<"Alt" | "Control" | "Meta" | "Shift">
+        }
+      | {
+          readonly type: "wait"
+          readonly ref?: string
+          readonly locator?: string
+          readonly state?: "attached" | "visible" | "hidden" | "detached"
+          readonly url?: string
+          readonly load?: "domcontentloaded" | "load" | "networkidle"
+          readonly text?: string
+          readonly timeoutMs?: number
+        }
+      | { readonly type: "clipboard_read" }
+      | { readonly type: "clipboard_write"; readonly text: string }
+      | {
+          readonly type: "upload"
+          readonly ref?: string
+          readonly locator?: string
+          readonly paths: ReadonlyArray<string>
+        }
+      | { readonly type: "download"; readonly timeoutMs?: number }
+      | { readonly type: "logs"; readonly limit?: number }
+      | { readonly type: "export" }
+      | { readonly type: "webmcp_list" }
+      | { readonly type: "webmcp_invoke"; readonly name: string; readonly arguments?: JsonValue }
+      | { readonly type: "dialog"; readonly accept?: boolean; readonly text?: string }
   }["tabID"]
   readonly generation: {
     readonly tabID: string
@@ -9561,12 +11030,60 @@ export type BrowserActionInput = {
     readonly callID: string
     readonly action:
       | { readonly type: "navigate"; readonly url: string }
-      | { readonly type: "click"; readonly ref: string }
-      | { readonly type: "type"; readonly ref: string; readonly text: string }
+      | { readonly type: "click"; readonly ref?: string; readonly locator?: string }
+      | { readonly type: "type"; readonly ref?: string; readonly locator?: string; readonly text: string }
+      | { readonly type: "fill"; readonly ref?: string; readonly locator?: string; readonly text: string }
+      | {
+          readonly type: "select"
+          readonly ref?: string
+          readonly locator?: string
+          readonly values?: ReadonlyArray<string>
+          readonly labels?: ReadonlyArray<string>
+          readonly indexes?: ReadonlyArray<number>
+        }
+      | { readonly type: "check"; readonly ref?: string; readonly locator?: string; readonly checked: boolean }
+      | { readonly type: "hover"; readonly ref?: string; readonly locator?: string }
       | { readonly type: "scroll"; readonly deltaY: number }
-      | { readonly type: "capture" }
+      | {
+          readonly type: "capture"
+          readonly ref?: string
+          readonly clip?: { readonly x: number; readonly y: number; readonly width: number; readonly height: number }
+          readonly fullPage?: boolean
+        }
       | { readonly type: "group"; readonly tabIDs: ReadonlyArray<string>; readonly title: string }
       | { readonly type: "ungroup"; readonly tabIDs: ReadonlyArray<string>; readonly groupID: number }
+      | { readonly type: "back" }
+      | { readonly type: "forward" }
+      | { readonly type: "reload" }
+      | {
+          readonly type: "key"
+          readonly key: string
+          readonly modifiers?: ReadonlyArray<"Alt" | "Control" | "Meta" | "Shift">
+        }
+      | {
+          readonly type: "wait"
+          readonly ref?: string
+          readonly locator?: string
+          readonly state?: "attached" | "visible" | "hidden" | "detached"
+          readonly url?: string
+          readonly load?: "domcontentloaded" | "load" | "networkidle"
+          readonly text?: string
+          readonly timeoutMs?: number
+        }
+      | { readonly type: "clipboard_read" }
+      | { readonly type: "clipboard_write"; readonly text: string }
+      | {
+          readonly type: "upload"
+          readonly ref?: string
+          readonly locator?: string
+          readonly paths: ReadonlyArray<string>
+        }
+      | { readonly type: "download"; readonly timeoutMs?: number }
+      | { readonly type: "logs"; readonly limit?: number }
+      | { readonly type: "export" }
+      | { readonly type: "webmcp_list" }
+      | { readonly type: "webmcp_invoke"; readonly name: string; readonly arguments?: JsonValue }
+      | { readonly type: "dialog"; readonly accept?: boolean; readonly text?: string }
   }["generation"]
   readonly documentGeneration: {
     readonly tabID: string
@@ -9576,12 +11093,60 @@ export type BrowserActionInput = {
     readonly callID: string
     readonly action:
       | { readonly type: "navigate"; readonly url: string }
-      | { readonly type: "click"; readonly ref: string }
-      | { readonly type: "type"; readonly ref: string; readonly text: string }
+      | { readonly type: "click"; readonly ref?: string; readonly locator?: string }
+      | { readonly type: "type"; readonly ref?: string; readonly locator?: string; readonly text: string }
+      | { readonly type: "fill"; readonly ref?: string; readonly locator?: string; readonly text: string }
+      | {
+          readonly type: "select"
+          readonly ref?: string
+          readonly locator?: string
+          readonly values?: ReadonlyArray<string>
+          readonly labels?: ReadonlyArray<string>
+          readonly indexes?: ReadonlyArray<number>
+        }
+      | { readonly type: "check"; readonly ref?: string; readonly locator?: string; readonly checked: boolean }
+      | { readonly type: "hover"; readonly ref?: string; readonly locator?: string }
       | { readonly type: "scroll"; readonly deltaY: number }
-      | { readonly type: "capture" }
+      | {
+          readonly type: "capture"
+          readonly ref?: string
+          readonly clip?: { readonly x: number; readonly y: number; readonly width: number; readonly height: number }
+          readonly fullPage?: boolean
+        }
       | { readonly type: "group"; readonly tabIDs: ReadonlyArray<string>; readonly title: string }
       | { readonly type: "ungroup"; readonly tabIDs: ReadonlyArray<string>; readonly groupID: number }
+      | { readonly type: "back" }
+      | { readonly type: "forward" }
+      | { readonly type: "reload" }
+      | {
+          readonly type: "key"
+          readonly key: string
+          readonly modifiers?: ReadonlyArray<"Alt" | "Control" | "Meta" | "Shift">
+        }
+      | {
+          readonly type: "wait"
+          readonly ref?: string
+          readonly locator?: string
+          readonly state?: "attached" | "visible" | "hidden" | "detached"
+          readonly url?: string
+          readonly load?: "domcontentloaded" | "load" | "networkidle"
+          readonly text?: string
+          readonly timeoutMs?: number
+        }
+      | { readonly type: "clipboard_read" }
+      | { readonly type: "clipboard_write"; readonly text: string }
+      | {
+          readonly type: "upload"
+          readonly ref?: string
+          readonly locator?: string
+          readonly paths: ReadonlyArray<string>
+        }
+      | { readonly type: "download"; readonly timeoutMs?: number }
+      | { readonly type: "logs"; readonly limit?: number }
+      | { readonly type: "export" }
+      | { readonly type: "webmcp_list" }
+      | { readonly type: "webmcp_invoke"; readonly name: string; readonly arguments?: JsonValue }
+      | { readonly type: "dialog"; readonly accept?: boolean; readonly text?: string }
   }["documentGeneration"]
   readonly observationRevision: {
     readonly tabID: string
@@ -9591,12 +11156,60 @@ export type BrowserActionInput = {
     readonly callID: string
     readonly action:
       | { readonly type: "navigate"; readonly url: string }
-      | { readonly type: "click"; readonly ref: string }
-      | { readonly type: "type"; readonly ref: string; readonly text: string }
+      | { readonly type: "click"; readonly ref?: string; readonly locator?: string }
+      | { readonly type: "type"; readonly ref?: string; readonly locator?: string; readonly text: string }
+      | { readonly type: "fill"; readonly ref?: string; readonly locator?: string; readonly text: string }
+      | {
+          readonly type: "select"
+          readonly ref?: string
+          readonly locator?: string
+          readonly values?: ReadonlyArray<string>
+          readonly labels?: ReadonlyArray<string>
+          readonly indexes?: ReadonlyArray<number>
+        }
+      | { readonly type: "check"; readonly ref?: string; readonly locator?: string; readonly checked: boolean }
+      | { readonly type: "hover"; readonly ref?: string; readonly locator?: string }
       | { readonly type: "scroll"; readonly deltaY: number }
-      | { readonly type: "capture" }
+      | {
+          readonly type: "capture"
+          readonly ref?: string
+          readonly clip?: { readonly x: number; readonly y: number; readonly width: number; readonly height: number }
+          readonly fullPage?: boolean
+        }
       | { readonly type: "group"; readonly tabIDs: ReadonlyArray<string>; readonly title: string }
       | { readonly type: "ungroup"; readonly tabIDs: ReadonlyArray<string>; readonly groupID: number }
+      | { readonly type: "back" }
+      | { readonly type: "forward" }
+      | { readonly type: "reload" }
+      | {
+          readonly type: "key"
+          readonly key: string
+          readonly modifiers?: ReadonlyArray<"Alt" | "Control" | "Meta" | "Shift">
+        }
+      | {
+          readonly type: "wait"
+          readonly ref?: string
+          readonly locator?: string
+          readonly state?: "attached" | "visible" | "hidden" | "detached"
+          readonly url?: string
+          readonly load?: "domcontentloaded" | "load" | "networkidle"
+          readonly text?: string
+          readonly timeoutMs?: number
+        }
+      | { readonly type: "clipboard_read" }
+      | { readonly type: "clipboard_write"; readonly text: string }
+      | {
+          readonly type: "upload"
+          readonly ref?: string
+          readonly locator?: string
+          readonly paths: ReadonlyArray<string>
+        }
+      | { readonly type: "download"; readonly timeoutMs?: number }
+      | { readonly type: "logs"; readonly limit?: number }
+      | { readonly type: "export" }
+      | { readonly type: "webmcp_list" }
+      | { readonly type: "webmcp_invoke"; readonly name: string; readonly arguments?: JsonValue }
+      | { readonly type: "dialog"; readonly accept?: boolean; readonly text?: string }
   }["observationRevision"]
   readonly callID: {
     readonly tabID: string
@@ -9606,12 +11219,60 @@ export type BrowserActionInput = {
     readonly callID: string
     readonly action:
       | { readonly type: "navigate"; readonly url: string }
-      | { readonly type: "click"; readonly ref: string }
-      | { readonly type: "type"; readonly ref: string; readonly text: string }
+      | { readonly type: "click"; readonly ref?: string; readonly locator?: string }
+      | { readonly type: "type"; readonly ref?: string; readonly locator?: string; readonly text: string }
+      | { readonly type: "fill"; readonly ref?: string; readonly locator?: string; readonly text: string }
+      | {
+          readonly type: "select"
+          readonly ref?: string
+          readonly locator?: string
+          readonly values?: ReadonlyArray<string>
+          readonly labels?: ReadonlyArray<string>
+          readonly indexes?: ReadonlyArray<number>
+        }
+      | { readonly type: "check"; readonly ref?: string; readonly locator?: string; readonly checked: boolean }
+      | { readonly type: "hover"; readonly ref?: string; readonly locator?: string }
       | { readonly type: "scroll"; readonly deltaY: number }
-      | { readonly type: "capture" }
+      | {
+          readonly type: "capture"
+          readonly ref?: string
+          readonly clip?: { readonly x: number; readonly y: number; readonly width: number; readonly height: number }
+          readonly fullPage?: boolean
+        }
       | { readonly type: "group"; readonly tabIDs: ReadonlyArray<string>; readonly title: string }
       | { readonly type: "ungroup"; readonly tabIDs: ReadonlyArray<string>; readonly groupID: number }
+      | { readonly type: "back" }
+      | { readonly type: "forward" }
+      | { readonly type: "reload" }
+      | {
+          readonly type: "key"
+          readonly key: string
+          readonly modifiers?: ReadonlyArray<"Alt" | "Control" | "Meta" | "Shift">
+        }
+      | {
+          readonly type: "wait"
+          readonly ref?: string
+          readonly locator?: string
+          readonly state?: "attached" | "visible" | "hidden" | "detached"
+          readonly url?: string
+          readonly load?: "domcontentloaded" | "load" | "networkidle"
+          readonly text?: string
+          readonly timeoutMs?: number
+        }
+      | { readonly type: "clipboard_read" }
+      | { readonly type: "clipboard_write"; readonly text: string }
+      | {
+          readonly type: "upload"
+          readonly ref?: string
+          readonly locator?: string
+          readonly paths: ReadonlyArray<string>
+        }
+      | { readonly type: "download"; readonly timeoutMs?: number }
+      | { readonly type: "logs"; readonly limit?: number }
+      | { readonly type: "export" }
+      | { readonly type: "webmcp_list" }
+      | { readonly type: "webmcp_invoke"; readonly name: string; readonly arguments?: JsonValue }
+      | { readonly type: "dialog"; readonly accept?: boolean; readonly text?: string }
   }["callID"]
   readonly action: {
     readonly tabID: string
@@ -9621,12 +11282,60 @@ export type BrowserActionInput = {
     readonly callID: string
     readonly action:
       | { readonly type: "navigate"; readonly url: string }
-      | { readonly type: "click"; readonly ref: string }
-      | { readonly type: "type"; readonly ref: string; readonly text: string }
+      | { readonly type: "click"; readonly ref?: string; readonly locator?: string }
+      | { readonly type: "type"; readonly ref?: string; readonly locator?: string; readonly text: string }
+      | { readonly type: "fill"; readonly ref?: string; readonly locator?: string; readonly text: string }
+      | {
+          readonly type: "select"
+          readonly ref?: string
+          readonly locator?: string
+          readonly values?: ReadonlyArray<string>
+          readonly labels?: ReadonlyArray<string>
+          readonly indexes?: ReadonlyArray<number>
+        }
+      | { readonly type: "check"; readonly ref?: string; readonly locator?: string; readonly checked: boolean }
+      | { readonly type: "hover"; readonly ref?: string; readonly locator?: string }
       | { readonly type: "scroll"; readonly deltaY: number }
-      | { readonly type: "capture" }
+      | {
+          readonly type: "capture"
+          readonly ref?: string
+          readonly clip?: { readonly x: number; readonly y: number; readonly width: number; readonly height: number }
+          readonly fullPage?: boolean
+        }
       | { readonly type: "group"; readonly tabIDs: ReadonlyArray<string>; readonly title: string }
       | { readonly type: "ungroup"; readonly tabIDs: ReadonlyArray<string>; readonly groupID: number }
+      | { readonly type: "back" }
+      | { readonly type: "forward" }
+      | { readonly type: "reload" }
+      | {
+          readonly type: "key"
+          readonly key: string
+          readonly modifiers?: ReadonlyArray<"Alt" | "Control" | "Meta" | "Shift">
+        }
+      | {
+          readonly type: "wait"
+          readonly ref?: string
+          readonly locator?: string
+          readonly state?: "attached" | "visible" | "hidden" | "detached"
+          readonly url?: string
+          readonly load?: "domcontentloaded" | "load" | "networkidle"
+          readonly text?: string
+          readonly timeoutMs?: number
+        }
+      | { readonly type: "clipboard_read" }
+      | { readonly type: "clipboard_write"; readonly text: string }
+      | {
+          readonly type: "upload"
+          readonly ref?: string
+          readonly locator?: string
+          readonly paths: ReadonlyArray<string>
+        }
+      | { readonly type: "download"; readonly timeoutMs?: number }
+      | { readonly type: "logs"; readonly limit?: number }
+      | { readonly type: "export" }
+      | { readonly type: "webmcp_list" }
+      | { readonly type: "webmcp_invoke"; readonly name: string; readonly arguments?: JsonValue }
+      | { readonly type: "dialog"; readonly accept?: boolean; readonly text?: string }
   }["action"]
 }
 
@@ -9668,24 +11377,35 @@ export type IsolatedBrowserObserveInput = {
     readonly tabID: string
     readonly generation: number
     readonly callID: string
+    readonly diff?: boolean
     readonly instanceID: string
   }["tabID"]
   readonly generation: {
     readonly tabID: string
     readonly generation: number
     readonly callID: string
+    readonly diff?: boolean
     readonly instanceID: string
   }["generation"]
   readonly callID: {
     readonly tabID: string
     readonly generation: number
     readonly callID: string
+    readonly diff?: boolean
     readonly instanceID: string
   }["callID"]
+  readonly diff?: {
+    readonly tabID: string
+    readonly generation: number
+    readonly callID: string
+    readonly diff?: boolean
+    readonly instanceID: string
+  }["diff"]
   readonly instanceID: {
     readonly tabID: string
     readonly generation: number
     readonly callID: string
+    readonly diff?: boolean
     readonly instanceID: string
   }["instanceID"]
 }
@@ -9702,12 +11422,60 @@ export type IsolatedBrowserActionInput = {
     readonly callID: string
     readonly action:
       | { readonly type: "navigate"; readonly url: string }
-      | { readonly type: "click"; readonly ref: string }
-      | { readonly type: "type"; readonly ref: string; readonly text: string }
+      | { readonly type: "click"; readonly ref?: string; readonly locator?: string }
+      | { readonly type: "type"; readonly ref?: string; readonly locator?: string; readonly text: string }
+      | { readonly type: "fill"; readonly ref?: string; readonly locator?: string; readonly text: string }
+      | {
+          readonly type: "select"
+          readonly ref?: string
+          readonly locator?: string
+          readonly values?: ReadonlyArray<string>
+          readonly labels?: ReadonlyArray<string>
+          readonly indexes?: ReadonlyArray<number>
+        }
+      | { readonly type: "check"; readonly ref?: string; readonly locator?: string; readonly checked: boolean }
+      | { readonly type: "hover"; readonly ref?: string; readonly locator?: string }
       | { readonly type: "scroll"; readonly deltaY: number }
-      | { readonly type: "capture" }
+      | {
+          readonly type: "capture"
+          readonly ref?: string
+          readonly clip?: { readonly x: number; readonly y: number; readonly width: number; readonly height: number }
+          readonly fullPage?: boolean
+        }
       | { readonly type: "group"; readonly tabIDs: ReadonlyArray<string>; readonly title: string }
       | { readonly type: "ungroup"; readonly tabIDs: ReadonlyArray<string>; readonly groupID: number }
+      | { readonly type: "back" }
+      | { readonly type: "forward" }
+      | { readonly type: "reload" }
+      | {
+          readonly type: "key"
+          readonly key: string
+          readonly modifiers?: ReadonlyArray<"Alt" | "Control" | "Meta" | "Shift">
+        }
+      | {
+          readonly type: "wait"
+          readonly ref?: string
+          readonly locator?: string
+          readonly state?: "attached" | "visible" | "hidden" | "detached"
+          readonly url?: string
+          readonly load?: "domcontentloaded" | "load" | "networkidle"
+          readonly text?: string
+          readonly timeoutMs?: number
+        }
+      | { readonly type: "clipboard_read" }
+      | { readonly type: "clipboard_write"; readonly text: string }
+      | {
+          readonly type: "upload"
+          readonly ref?: string
+          readonly locator?: string
+          readonly paths: ReadonlyArray<string>
+        }
+      | { readonly type: "download"; readonly timeoutMs?: number }
+      | { readonly type: "logs"; readonly limit?: number }
+      | { readonly type: "export" }
+      | { readonly type: "webmcp_list" }
+      | { readonly type: "webmcp_invoke"; readonly name: string; readonly arguments?: JsonValue }
+      | { readonly type: "dialog"; readonly accept?: boolean; readonly text?: string }
     readonly instanceID: string
   }["tabID"]
   readonly generation: {
@@ -9718,12 +11486,60 @@ export type IsolatedBrowserActionInput = {
     readonly callID: string
     readonly action:
       | { readonly type: "navigate"; readonly url: string }
-      | { readonly type: "click"; readonly ref: string }
-      | { readonly type: "type"; readonly ref: string; readonly text: string }
+      | { readonly type: "click"; readonly ref?: string; readonly locator?: string }
+      | { readonly type: "type"; readonly ref?: string; readonly locator?: string; readonly text: string }
+      | { readonly type: "fill"; readonly ref?: string; readonly locator?: string; readonly text: string }
+      | {
+          readonly type: "select"
+          readonly ref?: string
+          readonly locator?: string
+          readonly values?: ReadonlyArray<string>
+          readonly labels?: ReadonlyArray<string>
+          readonly indexes?: ReadonlyArray<number>
+        }
+      | { readonly type: "check"; readonly ref?: string; readonly locator?: string; readonly checked: boolean }
+      | { readonly type: "hover"; readonly ref?: string; readonly locator?: string }
       | { readonly type: "scroll"; readonly deltaY: number }
-      | { readonly type: "capture" }
+      | {
+          readonly type: "capture"
+          readonly ref?: string
+          readonly clip?: { readonly x: number; readonly y: number; readonly width: number; readonly height: number }
+          readonly fullPage?: boolean
+        }
       | { readonly type: "group"; readonly tabIDs: ReadonlyArray<string>; readonly title: string }
       | { readonly type: "ungroup"; readonly tabIDs: ReadonlyArray<string>; readonly groupID: number }
+      | { readonly type: "back" }
+      | { readonly type: "forward" }
+      | { readonly type: "reload" }
+      | {
+          readonly type: "key"
+          readonly key: string
+          readonly modifiers?: ReadonlyArray<"Alt" | "Control" | "Meta" | "Shift">
+        }
+      | {
+          readonly type: "wait"
+          readonly ref?: string
+          readonly locator?: string
+          readonly state?: "attached" | "visible" | "hidden" | "detached"
+          readonly url?: string
+          readonly load?: "domcontentloaded" | "load" | "networkidle"
+          readonly text?: string
+          readonly timeoutMs?: number
+        }
+      | { readonly type: "clipboard_read" }
+      | { readonly type: "clipboard_write"; readonly text: string }
+      | {
+          readonly type: "upload"
+          readonly ref?: string
+          readonly locator?: string
+          readonly paths: ReadonlyArray<string>
+        }
+      | { readonly type: "download"; readonly timeoutMs?: number }
+      | { readonly type: "logs"; readonly limit?: number }
+      | { readonly type: "export" }
+      | { readonly type: "webmcp_list" }
+      | { readonly type: "webmcp_invoke"; readonly name: string; readonly arguments?: JsonValue }
+      | { readonly type: "dialog"; readonly accept?: boolean; readonly text?: string }
     readonly instanceID: string
   }["generation"]
   readonly documentGeneration: {
@@ -9734,12 +11550,60 @@ export type IsolatedBrowserActionInput = {
     readonly callID: string
     readonly action:
       | { readonly type: "navigate"; readonly url: string }
-      | { readonly type: "click"; readonly ref: string }
-      | { readonly type: "type"; readonly ref: string; readonly text: string }
+      | { readonly type: "click"; readonly ref?: string; readonly locator?: string }
+      | { readonly type: "type"; readonly ref?: string; readonly locator?: string; readonly text: string }
+      | { readonly type: "fill"; readonly ref?: string; readonly locator?: string; readonly text: string }
+      | {
+          readonly type: "select"
+          readonly ref?: string
+          readonly locator?: string
+          readonly values?: ReadonlyArray<string>
+          readonly labels?: ReadonlyArray<string>
+          readonly indexes?: ReadonlyArray<number>
+        }
+      | { readonly type: "check"; readonly ref?: string; readonly locator?: string; readonly checked: boolean }
+      | { readonly type: "hover"; readonly ref?: string; readonly locator?: string }
       | { readonly type: "scroll"; readonly deltaY: number }
-      | { readonly type: "capture" }
+      | {
+          readonly type: "capture"
+          readonly ref?: string
+          readonly clip?: { readonly x: number; readonly y: number; readonly width: number; readonly height: number }
+          readonly fullPage?: boolean
+        }
       | { readonly type: "group"; readonly tabIDs: ReadonlyArray<string>; readonly title: string }
       | { readonly type: "ungroup"; readonly tabIDs: ReadonlyArray<string>; readonly groupID: number }
+      | { readonly type: "back" }
+      | { readonly type: "forward" }
+      | { readonly type: "reload" }
+      | {
+          readonly type: "key"
+          readonly key: string
+          readonly modifiers?: ReadonlyArray<"Alt" | "Control" | "Meta" | "Shift">
+        }
+      | {
+          readonly type: "wait"
+          readonly ref?: string
+          readonly locator?: string
+          readonly state?: "attached" | "visible" | "hidden" | "detached"
+          readonly url?: string
+          readonly load?: "domcontentloaded" | "load" | "networkidle"
+          readonly text?: string
+          readonly timeoutMs?: number
+        }
+      | { readonly type: "clipboard_read" }
+      | { readonly type: "clipboard_write"; readonly text: string }
+      | {
+          readonly type: "upload"
+          readonly ref?: string
+          readonly locator?: string
+          readonly paths: ReadonlyArray<string>
+        }
+      | { readonly type: "download"; readonly timeoutMs?: number }
+      | { readonly type: "logs"; readonly limit?: number }
+      | { readonly type: "export" }
+      | { readonly type: "webmcp_list" }
+      | { readonly type: "webmcp_invoke"; readonly name: string; readonly arguments?: JsonValue }
+      | { readonly type: "dialog"; readonly accept?: boolean; readonly text?: string }
     readonly instanceID: string
   }["documentGeneration"]
   readonly observationRevision: {
@@ -9750,12 +11614,60 @@ export type IsolatedBrowserActionInput = {
     readonly callID: string
     readonly action:
       | { readonly type: "navigate"; readonly url: string }
-      | { readonly type: "click"; readonly ref: string }
-      | { readonly type: "type"; readonly ref: string; readonly text: string }
+      | { readonly type: "click"; readonly ref?: string; readonly locator?: string }
+      | { readonly type: "type"; readonly ref?: string; readonly locator?: string; readonly text: string }
+      | { readonly type: "fill"; readonly ref?: string; readonly locator?: string; readonly text: string }
+      | {
+          readonly type: "select"
+          readonly ref?: string
+          readonly locator?: string
+          readonly values?: ReadonlyArray<string>
+          readonly labels?: ReadonlyArray<string>
+          readonly indexes?: ReadonlyArray<number>
+        }
+      | { readonly type: "check"; readonly ref?: string; readonly locator?: string; readonly checked: boolean }
+      | { readonly type: "hover"; readonly ref?: string; readonly locator?: string }
       | { readonly type: "scroll"; readonly deltaY: number }
-      | { readonly type: "capture" }
+      | {
+          readonly type: "capture"
+          readonly ref?: string
+          readonly clip?: { readonly x: number; readonly y: number; readonly width: number; readonly height: number }
+          readonly fullPage?: boolean
+        }
       | { readonly type: "group"; readonly tabIDs: ReadonlyArray<string>; readonly title: string }
       | { readonly type: "ungroup"; readonly tabIDs: ReadonlyArray<string>; readonly groupID: number }
+      | { readonly type: "back" }
+      | { readonly type: "forward" }
+      | { readonly type: "reload" }
+      | {
+          readonly type: "key"
+          readonly key: string
+          readonly modifiers?: ReadonlyArray<"Alt" | "Control" | "Meta" | "Shift">
+        }
+      | {
+          readonly type: "wait"
+          readonly ref?: string
+          readonly locator?: string
+          readonly state?: "attached" | "visible" | "hidden" | "detached"
+          readonly url?: string
+          readonly load?: "domcontentloaded" | "load" | "networkidle"
+          readonly text?: string
+          readonly timeoutMs?: number
+        }
+      | { readonly type: "clipboard_read" }
+      | { readonly type: "clipboard_write"; readonly text: string }
+      | {
+          readonly type: "upload"
+          readonly ref?: string
+          readonly locator?: string
+          readonly paths: ReadonlyArray<string>
+        }
+      | { readonly type: "download"; readonly timeoutMs?: number }
+      | { readonly type: "logs"; readonly limit?: number }
+      | { readonly type: "export" }
+      | { readonly type: "webmcp_list" }
+      | { readonly type: "webmcp_invoke"; readonly name: string; readonly arguments?: JsonValue }
+      | { readonly type: "dialog"; readonly accept?: boolean; readonly text?: string }
     readonly instanceID: string
   }["observationRevision"]
   readonly callID: {
@@ -9766,12 +11678,60 @@ export type IsolatedBrowserActionInput = {
     readonly callID: string
     readonly action:
       | { readonly type: "navigate"; readonly url: string }
-      | { readonly type: "click"; readonly ref: string }
-      | { readonly type: "type"; readonly ref: string; readonly text: string }
+      | { readonly type: "click"; readonly ref?: string; readonly locator?: string }
+      | { readonly type: "type"; readonly ref?: string; readonly locator?: string; readonly text: string }
+      | { readonly type: "fill"; readonly ref?: string; readonly locator?: string; readonly text: string }
+      | {
+          readonly type: "select"
+          readonly ref?: string
+          readonly locator?: string
+          readonly values?: ReadonlyArray<string>
+          readonly labels?: ReadonlyArray<string>
+          readonly indexes?: ReadonlyArray<number>
+        }
+      | { readonly type: "check"; readonly ref?: string; readonly locator?: string; readonly checked: boolean }
+      | { readonly type: "hover"; readonly ref?: string; readonly locator?: string }
       | { readonly type: "scroll"; readonly deltaY: number }
-      | { readonly type: "capture" }
+      | {
+          readonly type: "capture"
+          readonly ref?: string
+          readonly clip?: { readonly x: number; readonly y: number; readonly width: number; readonly height: number }
+          readonly fullPage?: boolean
+        }
       | { readonly type: "group"; readonly tabIDs: ReadonlyArray<string>; readonly title: string }
       | { readonly type: "ungroup"; readonly tabIDs: ReadonlyArray<string>; readonly groupID: number }
+      | { readonly type: "back" }
+      | { readonly type: "forward" }
+      | { readonly type: "reload" }
+      | {
+          readonly type: "key"
+          readonly key: string
+          readonly modifiers?: ReadonlyArray<"Alt" | "Control" | "Meta" | "Shift">
+        }
+      | {
+          readonly type: "wait"
+          readonly ref?: string
+          readonly locator?: string
+          readonly state?: "attached" | "visible" | "hidden" | "detached"
+          readonly url?: string
+          readonly load?: "domcontentloaded" | "load" | "networkidle"
+          readonly text?: string
+          readonly timeoutMs?: number
+        }
+      | { readonly type: "clipboard_read" }
+      | { readonly type: "clipboard_write"; readonly text: string }
+      | {
+          readonly type: "upload"
+          readonly ref?: string
+          readonly locator?: string
+          readonly paths: ReadonlyArray<string>
+        }
+      | { readonly type: "download"; readonly timeoutMs?: number }
+      | { readonly type: "logs"; readonly limit?: number }
+      | { readonly type: "export" }
+      | { readonly type: "webmcp_list" }
+      | { readonly type: "webmcp_invoke"; readonly name: string; readonly arguments?: JsonValue }
+      | { readonly type: "dialog"; readonly accept?: boolean; readonly text?: string }
     readonly instanceID: string
   }["callID"]
   readonly action: {
@@ -9782,12 +11742,60 @@ export type IsolatedBrowserActionInput = {
     readonly callID: string
     readonly action:
       | { readonly type: "navigate"; readonly url: string }
-      | { readonly type: "click"; readonly ref: string }
-      | { readonly type: "type"; readonly ref: string; readonly text: string }
+      | { readonly type: "click"; readonly ref?: string; readonly locator?: string }
+      | { readonly type: "type"; readonly ref?: string; readonly locator?: string; readonly text: string }
+      | { readonly type: "fill"; readonly ref?: string; readonly locator?: string; readonly text: string }
+      | {
+          readonly type: "select"
+          readonly ref?: string
+          readonly locator?: string
+          readonly values?: ReadonlyArray<string>
+          readonly labels?: ReadonlyArray<string>
+          readonly indexes?: ReadonlyArray<number>
+        }
+      | { readonly type: "check"; readonly ref?: string; readonly locator?: string; readonly checked: boolean }
+      | { readonly type: "hover"; readonly ref?: string; readonly locator?: string }
       | { readonly type: "scroll"; readonly deltaY: number }
-      | { readonly type: "capture" }
+      | {
+          readonly type: "capture"
+          readonly ref?: string
+          readonly clip?: { readonly x: number; readonly y: number; readonly width: number; readonly height: number }
+          readonly fullPage?: boolean
+        }
       | { readonly type: "group"; readonly tabIDs: ReadonlyArray<string>; readonly title: string }
       | { readonly type: "ungroup"; readonly tabIDs: ReadonlyArray<string>; readonly groupID: number }
+      | { readonly type: "back" }
+      | { readonly type: "forward" }
+      | { readonly type: "reload" }
+      | {
+          readonly type: "key"
+          readonly key: string
+          readonly modifiers?: ReadonlyArray<"Alt" | "Control" | "Meta" | "Shift">
+        }
+      | {
+          readonly type: "wait"
+          readonly ref?: string
+          readonly locator?: string
+          readonly state?: "attached" | "visible" | "hidden" | "detached"
+          readonly url?: string
+          readonly load?: "domcontentloaded" | "load" | "networkidle"
+          readonly text?: string
+          readonly timeoutMs?: number
+        }
+      | { readonly type: "clipboard_read" }
+      | { readonly type: "clipboard_write"; readonly text: string }
+      | {
+          readonly type: "upload"
+          readonly ref?: string
+          readonly locator?: string
+          readonly paths: ReadonlyArray<string>
+        }
+      | { readonly type: "download"; readonly timeoutMs?: number }
+      | { readonly type: "logs"; readonly limit?: number }
+      | { readonly type: "export" }
+      | { readonly type: "webmcp_list" }
+      | { readonly type: "webmcp_invoke"; readonly name: string; readonly arguments?: JsonValue }
+      | { readonly type: "dialog"; readonly accept?: boolean; readonly text?: string }
     readonly instanceID: string
   }["action"]
   readonly instanceID: {
@@ -9798,12 +11806,60 @@ export type IsolatedBrowserActionInput = {
     readonly callID: string
     readonly action:
       | { readonly type: "navigate"; readonly url: string }
-      | { readonly type: "click"; readonly ref: string }
-      | { readonly type: "type"; readonly ref: string; readonly text: string }
+      | { readonly type: "click"; readonly ref?: string; readonly locator?: string }
+      | { readonly type: "type"; readonly ref?: string; readonly locator?: string; readonly text: string }
+      | { readonly type: "fill"; readonly ref?: string; readonly locator?: string; readonly text: string }
+      | {
+          readonly type: "select"
+          readonly ref?: string
+          readonly locator?: string
+          readonly values?: ReadonlyArray<string>
+          readonly labels?: ReadonlyArray<string>
+          readonly indexes?: ReadonlyArray<number>
+        }
+      | { readonly type: "check"; readonly ref?: string; readonly locator?: string; readonly checked: boolean }
+      | { readonly type: "hover"; readonly ref?: string; readonly locator?: string }
       | { readonly type: "scroll"; readonly deltaY: number }
-      | { readonly type: "capture" }
+      | {
+          readonly type: "capture"
+          readonly ref?: string
+          readonly clip?: { readonly x: number; readonly y: number; readonly width: number; readonly height: number }
+          readonly fullPage?: boolean
+        }
       | { readonly type: "group"; readonly tabIDs: ReadonlyArray<string>; readonly title: string }
       | { readonly type: "ungroup"; readonly tabIDs: ReadonlyArray<string>; readonly groupID: number }
+      | { readonly type: "back" }
+      | { readonly type: "forward" }
+      | { readonly type: "reload" }
+      | {
+          readonly type: "key"
+          readonly key: string
+          readonly modifiers?: ReadonlyArray<"Alt" | "Control" | "Meta" | "Shift">
+        }
+      | {
+          readonly type: "wait"
+          readonly ref?: string
+          readonly locator?: string
+          readonly state?: "attached" | "visible" | "hidden" | "detached"
+          readonly url?: string
+          readonly load?: "domcontentloaded" | "load" | "networkidle"
+          readonly text?: string
+          readonly timeoutMs?: number
+        }
+      | { readonly type: "clipboard_read" }
+      | { readonly type: "clipboard_write"; readonly text: string }
+      | {
+          readonly type: "upload"
+          readonly ref?: string
+          readonly locator?: string
+          readonly paths: ReadonlyArray<string>
+        }
+      | { readonly type: "download"; readonly timeoutMs?: number }
+      | { readonly type: "logs"; readonly limit?: number }
+      | { readonly type: "export" }
+      | { readonly type: "webmcp_list" }
+      | { readonly type: "webmcp_invoke"; readonly name: string; readonly arguments?: JsonValue }
+      | { readonly type: "dialog"; readonly accept?: boolean; readonly text?: string }
     readonly instanceID: string
   }["instanceID"]
 }
@@ -10314,7 +12370,9 @@ export type UsageReportOutput = {
       cost?: MoneyUSD
       costProvenance?: "recorded" | "current_catalog"
       cacheReadReported?: boolean
+      outcomes?: ProviderRequestOutcomes
       speed?: ProviderRequestSpeed
+      concurrency?: number
     }>
     total: {
       logical: number
@@ -10327,11 +12385,474 @@ export type UsageReportOutput = {
       cost?: MoneyUSD
       costProvenance?: "recorded" | "current_catalog"
       cacheReadReported?: boolean
+      outcomes?: ProviderRequestOutcomes
     }
     rowCount: number
     nextOffset?: number
+    speed?: ProviderRequestSpeed
   }
 }["data"]
+
+export type UsageDashboardInput = {
+  readonly daily?: {
+    readonly daily?: {
+      readonly group:
+        | "model"
+        | "hour"
+        | "day"
+        | "month"
+        | "session"
+        | "project"
+        | "agent"
+        | "provider"
+        | "provider-profile-model"
+        | "provider-model"
+        | "model-id"
+        | "profile"
+        | "prompt"
+        | "task"
+      readonly providerID?: string
+      readonly profile?: string
+      readonly modelID?: string
+      readonly selectedEffort?: string
+      readonly timeZone?: string
+      readonly from?: number
+      readonly to?: number
+      readonly offset?: number
+      readonly limit?: number
+      readonly sort?:
+        | "key"
+        | "tokens"
+        | "cost"
+        | "steps"
+        | "input"
+        | "output"
+        | "reasoning"
+        | "cacheRead"
+        | "cacheWrite"
+      readonly order?: "asc" | "desc"
+    }
+    readonly monthly?: {
+      readonly group:
+        | "model"
+        | "hour"
+        | "day"
+        | "month"
+        | "session"
+        | "project"
+        | "agent"
+        | "provider"
+        | "provider-profile-model"
+        | "provider-model"
+        | "model-id"
+        | "profile"
+        | "prompt"
+        | "task"
+      readonly providerID?: string
+      readonly profile?: string
+      readonly modelID?: string
+      readonly selectedEffort?: string
+      readonly timeZone?: string
+      readonly from?: number
+      readonly to?: number
+      readonly offset?: number
+      readonly limit?: number
+      readonly sort?:
+        | "key"
+        | "tokens"
+        | "cost"
+        | "steps"
+        | "input"
+        | "output"
+        | "reasoning"
+        | "cacheRead"
+        | "cacheWrite"
+      readonly order?: "asc" | "desc"
+    }
+    readonly breakdown?: {
+      readonly group:
+        | "model"
+        | "hour"
+        | "day"
+        | "month"
+        | "session"
+        | "project"
+        | "agent"
+        | "provider"
+        | "provider-profile-model"
+        | "provider-model"
+        | "model-id"
+        | "profile"
+        | "prompt"
+        | "task"
+      readonly providerID?: string
+      readonly profile?: string
+      readonly modelID?: string
+      readonly selectedEffort?: string
+      readonly timeZone?: string
+      readonly from?: number
+      readonly to?: number
+      readonly offset?: number
+      readonly limit?: number
+      readonly sort?:
+        | "key"
+        | "tokens"
+        | "cost"
+        | "steps"
+        | "input"
+        | "output"
+        | "reasoning"
+        | "cacheRead"
+        | "cacheWrite"
+      readonly order?: "asc" | "desc"
+    }
+    readonly refresh?: boolean
+  }["daily"]
+  readonly monthly?: {
+    readonly daily?: {
+      readonly group:
+        | "model"
+        | "hour"
+        | "day"
+        | "month"
+        | "session"
+        | "project"
+        | "agent"
+        | "provider"
+        | "provider-profile-model"
+        | "provider-model"
+        | "model-id"
+        | "profile"
+        | "prompt"
+        | "task"
+      readonly providerID?: string
+      readonly profile?: string
+      readonly modelID?: string
+      readonly selectedEffort?: string
+      readonly timeZone?: string
+      readonly from?: number
+      readonly to?: number
+      readonly offset?: number
+      readonly limit?: number
+      readonly sort?:
+        | "key"
+        | "tokens"
+        | "cost"
+        | "steps"
+        | "input"
+        | "output"
+        | "reasoning"
+        | "cacheRead"
+        | "cacheWrite"
+      readonly order?: "asc" | "desc"
+    }
+    readonly monthly?: {
+      readonly group:
+        | "model"
+        | "hour"
+        | "day"
+        | "month"
+        | "session"
+        | "project"
+        | "agent"
+        | "provider"
+        | "provider-profile-model"
+        | "provider-model"
+        | "model-id"
+        | "profile"
+        | "prompt"
+        | "task"
+      readonly providerID?: string
+      readonly profile?: string
+      readonly modelID?: string
+      readonly selectedEffort?: string
+      readonly timeZone?: string
+      readonly from?: number
+      readonly to?: number
+      readonly offset?: number
+      readonly limit?: number
+      readonly sort?:
+        | "key"
+        | "tokens"
+        | "cost"
+        | "steps"
+        | "input"
+        | "output"
+        | "reasoning"
+        | "cacheRead"
+        | "cacheWrite"
+      readonly order?: "asc" | "desc"
+    }
+    readonly breakdown?: {
+      readonly group:
+        | "model"
+        | "hour"
+        | "day"
+        | "month"
+        | "session"
+        | "project"
+        | "agent"
+        | "provider"
+        | "provider-profile-model"
+        | "provider-model"
+        | "model-id"
+        | "profile"
+        | "prompt"
+        | "task"
+      readonly providerID?: string
+      readonly profile?: string
+      readonly modelID?: string
+      readonly selectedEffort?: string
+      readonly timeZone?: string
+      readonly from?: number
+      readonly to?: number
+      readonly offset?: number
+      readonly limit?: number
+      readonly sort?:
+        | "key"
+        | "tokens"
+        | "cost"
+        | "steps"
+        | "input"
+        | "output"
+        | "reasoning"
+        | "cacheRead"
+        | "cacheWrite"
+      readonly order?: "asc" | "desc"
+    }
+    readonly refresh?: boolean
+  }["monthly"]
+  readonly breakdown?: {
+    readonly daily?: {
+      readonly group:
+        | "model"
+        | "hour"
+        | "day"
+        | "month"
+        | "session"
+        | "project"
+        | "agent"
+        | "provider"
+        | "provider-profile-model"
+        | "provider-model"
+        | "model-id"
+        | "profile"
+        | "prompt"
+        | "task"
+      readonly providerID?: string
+      readonly profile?: string
+      readonly modelID?: string
+      readonly selectedEffort?: string
+      readonly timeZone?: string
+      readonly from?: number
+      readonly to?: number
+      readonly offset?: number
+      readonly limit?: number
+      readonly sort?:
+        | "key"
+        | "tokens"
+        | "cost"
+        | "steps"
+        | "input"
+        | "output"
+        | "reasoning"
+        | "cacheRead"
+        | "cacheWrite"
+      readonly order?: "asc" | "desc"
+    }
+    readonly monthly?: {
+      readonly group:
+        | "model"
+        | "hour"
+        | "day"
+        | "month"
+        | "session"
+        | "project"
+        | "agent"
+        | "provider"
+        | "provider-profile-model"
+        | "provider-model"
+        | "model-id"
+        | "profile"
+        | "prompt"
+        | "task"
+      readonly providerID?: string
+      readonly profile?: string
+      readonly modelID?: string
+      readonly selectedEffort?: string
+      readonly timeZone?: string
+      readonly from?: number
+      readonly to?: number
+      readonly offset?: number
+      readonly limit?: number
+      readonly sort?:
+        | "key"
+        | "tokens"
+        | "cost"
+        | "steps"
+        | "input"
+        | "output"
+        | "reasoning"
+        | "cacheRead"
+        | "cacheWrite"
+      readonly order?: "asc" | "desc"
+    }
+    readonly breakdown?: {
+      readonly group:
+        | "model"
+        | "hour"
+        | "day"
+        | "month"
+        | "session"
+        | "project"
+        | "agent"
+        | "provider"
+        | "provider-profile-model"
+        | "provider-model"
+        | "model-id"
+        | "profile"
+        | "prompt"
+        | "task"
+      readonly providerID?: string
+      readonly profile?: string
+      readonly modelID?: string
+      readonly selectedEffort?: string
+      readonly timeZone?: string
+      readonly from?: number
+      readonly to?: number
+      readonly offset?: number
+      readonly limit?: number
+      readonly sort?:
+        | "key"
+        | "tokens"
+        | "cost"
+        | "steps"
+        | "input"
+        | "output"
+        | "reasoning"
+        | "cacheRead"
+        | "cacheWrite"
+      readonly order?: "asc" | "desc"
+    }
+    readonly refresh?: boolean
+  }["breakdown"]
+  readonly refresh?: {
+    readonly daily?: {
+      readonly group:
+        | "model"
+        | "hour"
+        | "day"
+        | "month"
+        | "session"
+        | "project"
+        | "agent"
+        | "provider"
+        | "provider-profile-model"
+        | "provider-model"
+        | "model-id"
+        | "profile"
+        | "prompt"
+        | "task"
+      readonly providerID?: string
+      readonly profile?: string
+      readonly modelID?: string
+      readonly selectedEffort?: string
+      readonly timeZone?: string
+      readonly from?: number
+      readonly to?: number
+      readonly offset?: number
+      readonly limit?: number
+      readonly sort?:
+        | "key"
+        | "tokens"
+        | "cost"
+        | "steps"
+        | "input"
+        | "output"
+        | "reasoning"
+        | "cacheRead"
+        | "cacheWrite"
+      readonly order?: "asc" | "desc"
+    }
+    readonly monthly?: {
+      readonly group:
+        | "model"
+        | "hour"
+        | "day"
+        | "month"
+        | "session"
+        | "project"
+        | "agent"
+        | "provider"
+        | "provider-profile-model"
+        | "provider-model"
+        | "model-id"
+        | "profile"
+        | "prompt"
+        | "task"
+      readonly providerID?: string
+      readonly profile?: string
+      readonly modelID?: string
+      readonly selectedEffort?: string
+      readonly timeZone?: string
+      readonly from?: number
+      readonly to?: number
+      readonly offset?: number
+      readonly limit?: number
+      readonly sort?:
+        | "key"
+        | "tokens"
+        | "cost"
+        | "steps"
+        | "input"
+        | "output"
+        | "reasoning"
+        | "cacheRead"
+        | "cacheWrite"
+      readonly order?: "asc" | "desc"
+    }
+    readonly breakdown?: {
+      readonly group:
+        | "model"
+        | "hour"
+        | "day"
+        | "month"
+        | "session"
+        | "project"
+        | "agent"
+        | "provider"
+        | "provider-profile-model"
+        | "provider-model"
+        | "model-id"
+        | "profile"
+        | "prompt"
+        | "task"
+      readonly providerID?: string
+      readonly profile?: string
+      readonly modelID?: string
+      readonly selectedEffort?: string
+      readonly timeZone?: string
+      readonly from?: number
+      readonly to?: number
+      readonly offset?: number
+      readonly limit?: number
+      readonly sort?:
+        | "key"
+        | "tokens"
+        | "cost"
+        | "steps"
+        | "input"
+        | "output"
+        | "reasoning"
+        | "cacheRead"
+        | "cacheWrite"
+      readonly order?: "asc" | "desc"
+    }
+    readonly refresh?: boolean
+  }["refresh"]
+}
+
+export type UsageDashboardOutput = { data: UsageDashboardInfo }["data"]
 
 export type IncidentReportInput = {
   readonly group: {
@@ -10452,16 +12973,6 @@ export type RemoteSetOutput = {
   data: { state: "off" | "connecting" | "on" | "error"; message?: string | undefined }
 }["data"]
 
-export type RemoteMcpGetOutput = {
-  data: { state: "off" | "connecting" | "on" | "error"; message?: string | undefined; url?: string | undefined }
-}["data"]
-
-export type RemoteMcpSetInput = { readonly enabled: { readonly enabled: boolean }["enabled"] }
-
-export type RemoteMcpSetOutput = {
-  data: { state: "off" | "connecting" | "on" | "error"; message?: string | undefined; url?: string | undefined }
-}["data"]
-
 export type KeepAwakeGetOutput = { data: KeepAwakeStatus }["data"]
 
 export type KeepAwakeSetInput = { readonly enabled: { readonly enabled: boolean }["enabled"] }
@@ -10513,98 +13024,234 @@ export type ReviewDecideInput = {
 
 export type ReviewDecideOutput = void
 
-export type McpEventsStatusOutput = { data: { available: boolean } }["data"]
+export type CoordinationSettingsOutput = { data: CoordinationSettings }["data"]
 
-export type McpEventsListInput = { readonly cursor?: { readonly cursor?: string | undefined }["cursor"] }
+export type CoordinationListOutput = { data: Array<CoordinationGroupSummary> }["data"]
 
-export type McpEventsListOutput = { data: McpEventsListResult }["data"]
-
-export type McpEventsSubscribeInput = {
-  readonly context: {
-    readonly context: {
-      readonly requestID: string
-      readonly principal: { readonly ownerID: string; readonly deviceID: string; readonly clientID: string }
-      readonly epoch: string
-    }
-    readonly subscription: {
-      readonly name:
-        | "session.guardrail.changed"
-        | "session.permission.changed"
-        | "session.question.changed"
-        | "session.form.changed"
-        | "session.progress"
-        | "session.completed"
-        | "session.error"
-      readonly arguments: { readonly session_id: string; readonly include_descendants?: boolean | null }
-      readonly delivery: { readonly mode: "webhook"; readonly url: string; readonly secret: string }
-      readonly cursor?: string | null
-      readonly ttlMs?: number | null
-    }
-  }["context"]
-  readonly subscription: {
-    readonly context: {
-      readonly requestID: string
-      readonly principal: { readonly ownerID: string; readonly deviceID: string; readonly clientID: string }
-      readonly epoch: string
-    }
-    readonly subscription: {
-      readonly name:
-        | "session.guardrail.changed"
-        | "session.permission.changed"
-        | "session.question.changed"
-        | "session.form.changed"
-        | "session.progress"
-        | "session.completed"
-        | "session.error"
-      readonly arguments: { readonly session_id: string; readonly include_descendants?: boolean | null }
-      readonly delivery: { readonly mode: "webhook"; readonly url: string; readonly secret: string }
-      readonly cursor?: string | null
-      readonly ttlMs?: number | null
-    }
-  }["subscription"]
+export type CoordinationCreateInput = {
+  readonly name: {
+    readonly name: string
+    readonly masterSessionID: string
+    readonly memberSessionIDs: ReadonlyArray<string>
+  }["name"]
+  readonly masterSessionID: {
+    readonly name: string
+    readonly masterSessionID: string
+    readonly memberSessionIDs: ReadonlyArray<string>
+  }["masterSessionID"]
+  readonly memberSessionIDs: {
+    readonly name: string
+    readonly masterSessionID: string
+    readonly memberSessionIDs: ReadonlyArray<string>
+  }["memberSessionIDs"]
 }
 
-export type McpEventsSubscribeOutput = { data: McpEventsSubscription }["data"]
+export type CoordinationCreateOutput = { data: CoordinationInfo }["data"]
 
-export type McpEventsUnsubscribeInput = {
-  readonly context: {
-    readonly context: {
-      readonly requestID: string
-      readonly principal: { readonly ownerID: string; readonly deviceID: string; readonly clientID: string }
-      readonly epoch: string
+export type CoordinationGetInput = { readonly groupID: { readonly groupID: string }["groupID"] }
+
+export type CoordinationGetOutput = { data: CoordinationInfo }["data"]
+
+export type CoordinationUpdateInput = {
+  readonly groupID: { readonly groupID: string }["groupID"]
+  readonly revision: {
+    readonly revision: number
+    readonly name?: string
+    readonly masterSessionID?: string
+    readonly memberSessionIDs?: ReadonlyArray<string>
+    readonly settings?: {
+      readonly concurrency: number | null
+      readonly delegatedDecisions?: {
+        readonly categories: ReadonlyArray<"question" | "permission" | "review">
+        readonly actions?: ReadonlyArray<string>
+        readonly resources?: ReadonlyArray<string>
+        readonly expiresAt?: number
+      }
     }
-    readonly subscription: {
-      readonly name:
-        | "session.guardrail.changed"
-        | "session.permission.changed"
-        | "session.question.changed"
-        | "session.form.changed"
-        | "session.progress"
-        | "session.completed"
-        | "session.error"
-      readonly arguments: { readonly session_id: string; readonly include_descendants?: boolean | null }
-      readonly delivery: { readonly mode: "webhook"; readonly url: string }
+  }["revision"]
+  readonly name?: {
+    readonly revision: number
+    readonly name?: string
+    readonly masterSessionID?: string
+    readonly memberSessionIDs?: ReadonlyArray<string>
+    readonly settings?: {
+      readonly concurrency: number | null
+      readonly delegatedDecisions?: {
+        readonly categories: ReadonlyArray<"question" | "permission" | "review">
+        readonly actions?: ReadonlyArray<string>
+        readonly resources?: ReadonlyArray<string>
+        readonly expiresAt?: number
+      }
     }
-  }["context"]
-  readonly subscription: {
-    readonly context: {
-      readonly requestID: string
-      readonly principal: { readonly ownerID: string; readonly deviceID: string; readonly clientID: string }
-      readonly epoch: string
+  }["name"]
+  readonly masterSessionID?: {
+    readonly revision: number
+    readonly name?: string
+    readonly masterSessionID?: string
+    readonly memberSessionIDs?: ReadonlyArray<string>
+    readonly settings?: {
+      readonly concurrency: number | null
+      readonly delegatedDecisions?: {
+        readonly categories: ReadonlyArray<"question" | "permission" | "review">
+        readonly actions?: ReadonlyArray<string>
+        readonly resources?: ReadonlyArray<string>
+        readonly expiresAt?: number
+      }
     }
-    readonly subscription: {
-      readonly name:
-        | "session.guardrail.changed"
-        | "session.permission.changed"
-        | "session.question.changed"
-        | "session.form.changed"
-        | "session.progress"
-        | "session.completed"
-        | "session.error"
-      readonly arguments: { readonly session_id: string; readonly include_descendants?: boolean | null }
-      readonly delivery: { readonly mode: "webhook"; readonly url: string }
+  }["masterSessionID"]
+  readonly memberSessionIDs?: {
+    readonly revision: number
+    readonly name?: string
+    readonly masterSessionID?: string
+    readonly memberSessionIDs?: ReadonlyArray<string>
+    readonly settings?: {
+      readonly concurrency: number | null
+      readonly delegatedDecisions?: {
+        readonly categories: ReadonlyArray<"question" | "permission" | "review">
+        readonly actions?: ReadonlyArray<string>
+        readonly resources?: ReadonlyArray<string>
+        readonly expiresAt?: number
+      }
     }
-  }["subscription"]
+  }["memberSessionIDs"]
+  readonly settings?: {
+    readonly revision: number
+    readonly name?: string
+    readonly masterSessionID?: string
+    readonly memberSessionIDs?: ReadonlyArray<string>
+    readonly settings?: {
+      readonly concurrency: number | null
+      readonly delegatedDecisions?: {
+        readonly categories: ReadonlyArray<"question" | "permission" | "review">
+        readonly actions?: ReadonlyArray<string>
+        readonly resources?: ReadonlyArray<string>
+        readonly expiresAt?: number
+      }
+    }
+  }["settings"]
 }
 
-export type McpEventsUnsubscribeOutput = { data: {} }["data"]
+export type CoordinationUpdateOutput = { data: CoordinationInfo }["data"]
+
+export type CoordinationDeleteInput = { readonly groupID: { readonly groupID: string }["groupID"] }
+
+export type CoordinationDeleteOutput = void
+
+export type DotsGetOutput = { data: DotsNativeStatus }["data"]
+
+export type DotsSetInput = {
+  readonly enabled: { readonly enabled: boolean; readonly expectedRevision: number }["enabled"]
+  readonly expectedRevision: { readonly enabled: boolean; readonly expectedRevision: number }["expectedRevision"]
+}
+
+export type DotsSetOutput = { data: DotsNativeStatus }["data"]
+
+export type DotsAttachInput = {
+  readonly replaceOthers: {
+    readonly replaceOthers: boolean
+    readonly expectedTarget?: {
+      readonly dotID: string
+      readonly threadID: string
+      readonly environmentID: string
+      readonly revision: string
+    }
+  }["replaceOthers"]
+  readonly expectedTarget?: {
+    readonly replaceOthers: boolean
+    readonly expectedTarget?: {
+      readonly dotID: string
+      readonly threadID: string
+      readonly environmentID: string
+      readonly revision: string
+    }
+  }["expectedTarget"]
+}
+
+export type DotsAttachOutput = { data: DotsNativeStatus }["data"]
+
+export type DotsDetachInput = {
+  readonly expectedTarget?: {
+    readonly expectedTarget?: {
+      readonly dotID: string
+      readonly threadID: string
+      readonly environmentID: string
+      readonly revision: string
+    }
+  }["expectedTarget"]
+}
+
+export type DotsDetachOutput = { data: DotsNativeStatus }["data"]
+
+export type DotsRemoveInput = {
+  readonly expectedTarget?: {
+    readonly expectedTarget?: {
+      readonly dotID: string
+      readonly threadID: string
+      readonly environmentID: string
+      readonly revision: string
+    }
+  }["expectedTarget"]
+}
+
+export type DotsRemoveOutput = { data: DotsNativeStatus }["data"]
+
+export type DotsThreadsOutput = { data: DotsThreadList }["data"]
+
+export type DotsTaskUpdatesInput = {
+  readonly taskID: { readonly taskID: string }["taskID"]
+  readonly cursor?: { readonly cursor?: string | undefined; readonly limit?: number | undefined }["cursor"]
+  readonly limit?: { readonly cursor?: string | undefined; readonly limit?: number | undefined }["limit"]
+}
+
+export type DotsTaskUpdatesOutput = { data: DotsTaskUpdates }["data"]
+
+export type DotsThreadReadInput = {
+  readonly threadID: { readonly threadID: string }["threadID"]
+  readonly cursor?: { readonly cursor?: string | undefined; readonly limit?: number | undefined }["cursor"]
+  readonly limit?: { readonly cursor?: string | undefined; readonly limit?: number | undefined }["limit"]
+}
+
+export type DotsThreadReadOutput = { data: DotsTranscript }["data"]
+
+export type DotsThreadSendInput = {
+  readonly threadID: { readonly threadID: string }["threadID"]
+  readonly text: { readonly text: string; readonly clientMessageID: string; readonly mode: "send" | "queue" }["text"]
+  readonly clientMessageID: {
+    readonly text: string
+    readonly clientMessageID: string
+    readonly mode: "send" | "queue"
+  }["clientMessageID"]
+  readonly mode: { readonly text: string; readonly clientMessageID: string; readonly mode: "send" | "queue" }["mode"]
+}
+
+export type DotsThreadSendOutput = { data: DotsSendResult }["data"]
+
+export type DotsThreadInterruptInput = {
+  readonly threadID: { readonly threadID: string }["threadID"]
+  readonly turnID: { readonly turnID: string }["turnID"]
+}
+
+export type DotsThreadInterruptOutput = { data: DotsInterruptResult }["data"]
+
+export type DotsResumeOutput = { data: DotsResumeResult }["data"]
+
+export type DotsThreadRequestsInput = { readonly threadID: { readonly threadID: string }["threadID"] }
+
+export type DotsThreadRequestsOutput = { data: DotsPendingRequests }["data"]
+
+export type DotsThreadRespondInput = {
+  readonly threadID: { readonly threadID: string; readonly requestID: string }["threadID"]
+  readonly requestID: { readonly threadID: string; readonly requestID: string }["requestID"]
+  readonly decision?: {
+    readonly decision?: "accept" | "acceptForSession" | "decline" | "cancel"
+    readonly answers?: { readonly [x: string]: ReadonlyArray<string> }
+  }["decision"]
+  readonly answers?: {
+    readonly decision?: "accept" | "acceptForSession" | "decline" | "cancel"
+    readonly answers?: { readonly [x: string]: ReadonlyArray<string> }
+  }["answers"]
+}
+
+export type DotsThreadRespondOutput = { data: DotsRespondResult }["data"]
+
+export type DecisionListOutput = { data: Array<DecisionItem> }["data"]

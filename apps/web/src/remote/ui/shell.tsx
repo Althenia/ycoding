@@ -45,7 +45,9 @@ import { Composer } from "./composer"
 import { CommandPalette, focusComposerField, type PaletteHandlers } from "./command-palette"
 import { NewSessionButton, NewSessionComposer } from "./new-session"
 import { ProviderConnect } from "./provider-connect"
+import { DotsConnection } from "./dots-connection"
 import type { CatalogTarget } from "../catalog"
+import { ProjectsPage, ProjectsRail, ProjectPanel, ProjectsDialogs, ProjectStatus, ProjectFreshness, createProjectsData } from "./projects"
 import { UsagePage } from "./usage"
 import {
   AccountSettings,
@@ -53,6 +55,7 @@ import {
   LatencySettings,
   AppearanceSettings,
   DeviceSettings,
+  ExternalNotificationSettings,
   MachineSettings,
   NotificationSettings,
   OfficeSettings,
@@ -97,6 +100,7 @@ export function RemoteShell(props: { readonly path: () => string }): JSX.Element
   const [navGeneration, setNavGeneration] = createSignal(1)
   const [newSessionWorkspaceID, setNewSessionWorkspaceID] = createSignal<string>()
   const [providerConnect, setProviderConnect] = createSignal<{ readonly target: CatalogTarget; readonly returnFocus: HTMLElement; readonly deviceID: string | undefined; readonly generation: number }>()
+  const [dotsConnection, setDotsConnection] = createSignal<HTMLElement>()
   let closeSessionsSheet: (() => void) | undefined
   let navTrigger: HTMLButtonElement | undefined
   const closeNav = () => {
@@ -166,6 +170,7 @@ export function RemoteShell(props: { readonly path: () => string }): JSX.Element
   }
   const view = (): RemoteView => views.find((entry) => entry === props.path()) ?? "/remote"
   let scrollHost: HTMLDivElement | undefined
+  const [composerMetadataMount, setComposerMetadataMount] = createSignal<HTMLDivElement>()
   let jumpSlot: HTMLDivElement | undefined
   const anchors = new Map<string, TranscriptPosition>()
   const [pendingAnchor, setPendingAnchor] = createSignal<{ readonly sessionID: string; readonly position: TranscriptPosition }>()
@@ -252,7 +257,6 @@ export function RemoteShell(props: { readonly path: () => string }): JSX.Element
     }
     focusAfterSelection = view() !== "/remote/session" ? sessionID : undefined
     closeNav()
-    if (current !== sessionID) void remote.store.selectSession(sessionID)
     navigate({ to: "/remote/session", search: sessionSearch(sessionID, state().activeDeviceID), replace: newSessionOpen() })
   }
   createEffect(() => {
@@ -272,6 +276,11 @@ export function RemoteShell(props: { readonly path: () => string }): JSX.Element
   })
   const openFromTeam = (sessionID: string) => { closeTeam(); openSession(sessionID) }
   const openCreatedSession = (sessionID: string) => { setNewSessionVisited(false); openSession(sessionID) }
+  const projects = createProjectsData(() => view() === "/remote/projects" || view() === "/remote/session", openSession)
+  const projectContext = () => view() === "/remote/session" ? projects.membership() : undefined
+  const [projectSheet, setProjectSheet] = createSignal(false)
+  let projectTrigger: HTMLButtonElement | undefined
+  const newProject = () => { projects.setCreating(true); navigate({ to: "/remote/projects" }) }
   const requested = () => view() === "/remote/session" ? readSessionSearch(search()) : undefined
   const ownsSessionRoute = () => {
     const target = requested()
@@ -424,6 +433,7 @@ export function RemoteShell(props: { readonly path: () => string }): JSX.Element
       trigger?.click()
     },
     connectProvider: (target, returnFocus) => setProviderConnect({ target, returnFocus, deviceID: state().activeDeviceID, generation: state().generation }),
+    dotsConnection: setDotsConnection,
   }
   createEffect(() => {
     const current = providerConnect()
@@ -453,7 +463,10 @@ export function RemoteShell(props: { readonly path: () => string }): JSX.Element
             <ResumeSession view={view()} />
           </div>
           <div ref={rail} class="workspace__rail-body" inert={railCollapsed()}>
-            <Show when={composition().showSessionRail}>
+            <Show when={view() === "/remote/projects" || projectContext()}>
+              <ProjectsRail data={projects} onNew={newProject} />
+            </Show>
+            <Show when={composition().showSessionRail && !projectContext()}>
               <SessionPanel canCreateSession={canCreateSession()} onNewSession={() => openNewSession("sidebar")} onSelectSession={openSession} />
             </Show>
             <Show when={view() === "/remote/sessions"}><WorkspaceNav /></Show>
@@ -479,11 +492,11 @@ export function RemoteShell(props: { readonly path: () => string }): JSX.Element
 
         <ConnectionStrip />
 
-        <div class="workspace">
+        <div class="workspace" classList={{ "workspace--project": !!projectContext() }}>
           <main id="remote-main" tabindex="-1" class="workspace__main">
             <Show when={view() === "/remote/session" && selected() && ownsSessionDevice()}>
-              <div class="workspace__topbar" data-toast-clearance aria-hidden={selectedLoading() ? "true" : undefined} inert={selectedLoading()}>
-                <div class="workspace__heading">
+              <div class="workspace__topbar" classList={{ "project-topbar": !!projectContext() }} data-toast-clearance aria-hidden={selectedLoading() ? "true" : undefined} inert={selectedLoading()}>
+                <Show when={projectContext()} fallback={<div class="workspace__heading">
                   <div class="conversation-breadcrumb" tabindex="-1" aria-label="Selected workspace and session">
                     <Link to="/remote/sessions" class="conversation-back button button--ghost button--icon" ariaLabel="Back to Sessions" title="Back to Sessions"><Icon name="arrow-left" /></Link>
                     <div class="conversation-breadcrumb__identity"><span class="conversation-breadcrumb__project" title={activeSession()?.directory}>{sessionProjectLabel(activeSession() ?? {})}</span><h1><strong title={activeSession()?.title}>{activeSession()?.title ?? noSessionTitle}</strong></h1></div>
@@ -494,7 +507,10 @@ export function RemoteShell(props: { readonly path: () => string }): JSX.Element
                     onChange={office.present}
                   /></Show>
                   <KeepAwakeIndicator />
-                </div>
+                </div>}>{(context) => <>
+                  <div class="project-heading"><div><Link to="/remote/projects" class="text-link">Projects</Link><h1>{context().role === "master" ? context().detail.name : activeSession()?.title}</h1><div class="project-actions"><ProjectStatus project={context().detail} /><span class="project-meta">Master: {context().detail.master.title}</span></div></div><div class="project-actions"><ProjectFreshness data={projects} /><button class="button button--ghost button--small" disabled={projects.query().isFetching} onClick={projects.refresh}>Refresh</button><button ref={projectTrigger} class="button button--secondary button--small project-phone" aria-haspopup="dialog" onClick={() => setProjectSheet(true)}>Sessions {context().detail.members.length + 1}</button></div></div>
+                  <div class="project-context"><span class={`project-badge${context().role === "master" ? " project-badge--master" : ""}`}>{context().role === "master" ? "Master" : "Member"}</span><strong>{context().role === "master" ? "Master" : "Member"} of {context().detail.name}</strong><Show when={context().role === "member"}><span>· master {context().detail.master.title}</span><button class="text-link" onClick={() => openSession(context().detail.master.sessionID)}>Back to project chat</button></Show><Show when={!context().detail.active}><span class="project-meta">Send a message in the Master chat to resume.</span></Show></div>
+                </>}</Show>
               </div>
             </Show>
             <div class="workspace__scroll" ref={scrollHost} onScroll={() => {
@@ -521,6 +537,7 @@ export function RemoteShell(props: { readonly path: () => string }): JSX.Element
                       onSelectSession={openSession}
                     />
                   </RoutePanel>
+                  <RoutePanel active={view() === "/remote/projects"}><ProjectsPage data={projects} /></RoutePanel>
                   <RoutePanel active={view() === "/remote/usage" && routeError() !== undefined}><p class="notice-strip" role="alert">{routeError()}</p></RoutePanel>
                   <RoutePanel active={view() === "/remote/usage" && routeError() === undefined && ownsUsageRoute()}><UsagePage /></RoutePanel>
                   <RoutePanel active={view() === "/remote/settings"}><SettingsPage office={office} phoneLayout={phoneLayout()} /></RoutePanel>
@@ -530,6 +547,7 @@ export function RemoteShell(props: { readonly path: () => string }): JSX.Element
                   <div class="pane settings"><AccountSettings /></div>
                 </Show>
               </Show>
+              <div class="conversation-metadata" ref={setComposerMetadataMount} />
             </div>
             <div class="conversation-jump-slot" ref={jumpSlot} />
             <Show when={view() === "/remote/sessions" && jumpSlot}>{(slot) => <SessionsTopAnchor slot={slot()} scroll={() => scrollHost} />}</Show>
@@ -539,6 +557,7 @@ export function RemoteShell(props: { readonly path: () => string }): JSX.Element
             <Show when={selected()}>
                 <RoutePanel active={!managedChild() && (view() !== "/remote/session" || ownsSessionRoute())} preserve class="composer-resident"><Composer
                   sessionID={composerSessionID()}
+                  metadataMount={!conversationHidden() && !managedChild() && !selectedLoading() ? composerMetadataMount() : undefined}
                   running={state().view?.status === "running"}
                   canSend={
                     !managedChild() && state().transport.kind === "open" &&
@@ -563,10 +582,16 @@ export function RemoteShell(props: { readonly path: () => string }): JSX.Element
                 </RoutePanel>
             </Show>
           </main>
-
+          <Show when={projectContext()}>{(context) => <aside class="project-desktop"><ProjectPanel data={projects} project={context().detail} /></aside>}</Show>
         </div>
+        <Show when={projectSheet() && projectContext()}>{(context) => <Modal class="overlay--sheet project-sheet" label={context().detail.name} returnFocus={projectTrigger!} onClose={() => setProjectSheet(false)}><ProjectPanel data={projects} project={context().detail} onManage={() => {
+          setProjectSheet(false)
+          return projectTrigger
+        }} /></Modal>}</Show>
+        <ProjectsDialogs data={projects} />
 
         <Show when={providerConnect()}>{(connection) => <ProviderConnect target={connection().target} returnFocus={connection().returnFocus} onClose={() => setProviderConnect(undefined)} onConnected={() => { void remote.store.loadCatalog(connection().target, { refresh: true }) }} />}</Show>
+        <Show when={dotsConnection()}>{(returnFocus) => <DotsConnection returnFocus={returnFocus()} onClose={() => setDotsConnection(undefined)} />}</Show>
         <Show when={(phoneLayout() ? teamOpen() : teamVisible()) && view() === "/remote/session" && state().team !== undefined && selected()}>
           <aside ref={teamLayer} class={`${phoneLayout() ? "team-control__phone" : "team-control__panel"}${teamEntering() ? " team-control--entering" : ""}${!teamOpen() ? " team-control--exiting" : ""}`} aria-label="Team controls" aria-hidden={!teamOpen() || teamClosing() ? "true" : undefined} inert={!teamOpen() || teamClosing()}
             onClick={(event) => { if (phoneLayout() && event.target === teamLayer?.querySelector("dialog.team-view__sheet")) closeTeam() }}>
@@ -666,13 +691,13 @@ function SignInScreen(): JSX.Element {
   }
   return (
     <main id="remote-main" class="sign-in">
+      <header class="sign-in__bar">
+        <Link to="/" class="brand" title="YCoding home">
+          <BrandMark compact />
+        </Link>
+        <ThemeToggle />
+      </header>
       <div class="sign-in__panel">
-        <div class="sign-in__top">
-          <Link to="/" class="brand" title="YCoding home">
-            <BrandMark compact />
-          </Link>
-          <ThemeToggle />
-        </div>
         <div class="sign-in__head">
           <h1 class="sign-in__title">Sign in to your workspace</h1>
           <p class="sign-in__lede">
@@ -701,11 +726,12 @@ function SignInScreen(): JSX.Element {
             )}
           </For>
         </div>
+        <div class="sign-in__or" aria-hidden="true"><span>or</span></div>
         <form class="field" onSubmit={(event) => void signInWithKey(event)}>
           <label class="field__label" for="remote-access-key">Access key</label>
           <input id="remote-access-key" class="input" value={accessKey()} onInput={(event) => setAccessKey(event.currentTarget.value)}
             autocomplete="off" spellcheck={false} autocapitalize="characters" aria-invalid={keyError() ? "true" : undefined} />
-          <Show when={keyError()}><p class="field__error" role="alert">{keyError()}</p></Show>
+          <Show when={keyError()}><p class="sign-in__error" role="alert"><Icon name="alert" size={16} /><span>{keyError()}</span></p></Show>
           <button type="submit" class="button button--secondary sign-in__provider" disabled={keyBusy()}>{keyBusy() ? "Signing in…" : "Sign in"}</button>
         </form>
         <p class="sign-in__note">
@@ -831,7 +857,8 @@ function Notices(): JSX.Element {
     <>
       <Show when={telemetryConsentNoticeView(state().telemetryConsent, state().transport.kind === "open" && state().connection.kind === "connected")}>
         <section class="telemetry-consent" aria-labelledby="telemetry-consent-title">
-          <div><h2 id="telemetry-consent-title">Help improve YCoding</h2>
+          <Icon name="usage" size={18} />
+          <div class="telemetry-consent__body"><h2 id="telemetry-consent-title">Help improve YCoding</h2>
             <p>Save usage, speed, and latency for each provider, model, and profile on this machine only. Nothing leaves your machine. You can change this anytime in Settings → Diagnostics.</p></div>
           <div class="telemetry-consent__actions">
             <button type="button" class="button button--primary button--small" onClick={() => void remote.store.setTelemetryConsent(true)}>Agree</button>
@@ -840,7 +867,7 @@ function Notices(): JSX.Element {
         </section>
       </Show>
       <Show when={state().telemetryConsent.error}>
-        {(error) => <p class="notice-strip notice-strip--warning" role="alert">{error()}</p>}
+        {(error) => <p class="notice-strip notice-strip--warning" role="alert"><Icon name="alert" size={16} /><span class="notice-strip__body">{error()}</span></p>}
       </Show>
       <Show when={state().notice}>
         {(notice) => (
@@ -1298,7 +1325,7 @@ function ConversationView(props: {
     >
       <div class="pane conversation-pane">
         <Show
-          when={messages().length > 0 || (view()?.guardrailDecisions?.length ?? 0) > 0}
+          when={messages().length > 0}
           fallback={
             <div class="empty">
               <p class="empty__title">No messages yet</p>
@@ -1768,6 +1795,7 @@ function SettingsPage(props: { readonly office: OfficeSettingsStore; readonly ph
           <AppearanceSettings />
           <Show when={!props.phoneLayout}><OfficeSettings office={props.office} /></Show>
           <NotificationSettings />
+          <ExternalNotificationSettings />
         </div>
       </div>
     </>
@@ -1805,6 +1833,7 @@ function BottomNav(props: { readonly view: RemoteView }): JSX.Element {
   const flagged = (view: RemoteView) => view === "/remote/sessions" && attention().sessions
   return (
     <nav class="bottom-nav" aria-label="Workspace">
+      <Link to="/remote" class="bottom-nav__new" ariaLabel="New session" title="New session"><Icon name="plus" /></Link>
       <For each={primaryDestinations}>
         {(item) => (
           <Link

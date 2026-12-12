@@ -6,7 +6,7 @@ import { ConfigProvider } from "../src/config"
 import { Keymap } from "../src/context/keymap"
 import { ThemeProvider } from "../src/context/theme"
 import { ProviderUsageScreenContent } from "../src/routes/session/provider-usage"
-import type { ProviderUsageView } from "../src/routes/session/provider-usage-reports"
+import type { ProviderUsageView, UsageReportRead, UsageStatsRead } from "../src/routes/session/provider-usage-reports"
 import { DialogProvider } from "../src/ui/dialog"
 import { ToastProvider } from "../src/ui/toast"
 import { TestTuiContexts } from "./fixture/tui-environment"
@@ -23,6 +23,7 @@ type ReportInput = {
 }
 
 const now = Date.UTC(2026, 8, 22, 12)
+const placeholders = /unreported|Unknown|Known|\+ \?|N\/A/
 const metrics = (logical: number, input = logical * 1_000) => ({
   logical,
   physical: logical + 1,
@@ -56,8 +57,11 @@ function report(
     totalP50Ms: 1_200,
     totalP95Ms: 2_500,
     outputTokensPerSecond: 42.5,
+    meanTokensPerSecond: 37.4,
+    generationP95TokensPerSecond: 55,
     samples: 4,
   }
+  if (values[0]) values[0].outcomes = { completed: 8, failed: 1, cancelled: 1 }
   return {
     group,
     rows: values,
@@ -80,7 +84,8 @@ function deferred<T>() {
 async function renderReports(input: {
   width?: number
   height?: number
-  load: (query: ReportInput) => Promise<UsageReportOutput>
+  load: (query: ReportInput) => Promise<UsageReportRead>
+  loadStats?: (query: ReportInput) => Promise<UsageStatsRead>
   onRefresh?: () => void
   tab?: ProviderUsageView
 }) {
@@ -98,6 +103,8 @@ async function renderReports(input: {
                     now={() => now}
                     initialTab={input.tab ?? "models"}
                     loadReport={input.load}
+                    loadStats={input.loadStats}
+                    pollDelay={() => 5}
                     onRefresh={input.onRefresh}
                   />
                 </DialogProvider>
@@ -144,12 +151,14 @@ test("defaults tables to all retained history and exposes normalized metrics plu
   try {
     let frame = await waitFor(app, (value) => value.includes("All retained history") && value.includes("Alpha"), "the initial table")
     expect(calls[0]).toEqual({ group: "model", offset: 0, limit: 100, sort: "tokens", order: "desc" })
-    for (const column of ["STEPS", "INPUT", "OUTPUT", "REASON", "CACHE READ", "CACHE WRITE", "TOTAL", "COST", "FIRST P50", "FIRST P95", "TOTAL P50", "TOTAL P95", "TOK/S"]) expect(frame).toContain(column)
+    for (const column of ["STEPS", "INPUT", "OUTPUT", "REASON", "CACHE READ", "CACHE WRITE", "TOTAL", "COST", "FIRST P50", "FIRST P95", "TOTAL P50", "TOTAL P95", "MEAN TOK/S", "AGG TOK/S", "ERR RATE"]) expect(frame).toContain(column)
     expect(frame).toContain("125ms")
-    expect(frame).toContain("42.5")
-    expect(frame).toContain("unreported")
+    expect(frame.split("\n").find((line) => line.includes("Alpha"))).toMatch(/\s37\.4\s+42\.5\s+10\.0%/)
+    expect(frame.split("\n").find((line) => line.includes("Beta"))).toMatch(/\$0\.30\s*$/)
+    expect(frame).not.toMatch(placeholders)
     expect(frame).toContain("STEPS model calls")
-    expect(frame.split("\n").find((line) => line.includes("Alpha"))).toMatch(/\sUnknown\s.*\s≥5,540\s/)
+    expect(frame.split("\n").find((line) => line.includes("Alpha"))).toMatch(/4,000\s+1,200\s+300\s+40\s+≥5,540\s/)
+    expect(frame).toContain("≥ lower bound where not every cache read was reported")
     expect(frame.split("\n").find((line) => line.includes("Beta"))).toContain("$0.30")
     expect(frame).not.toContain("est.")
     expect(frame).not.toContain("output subset")
@@ -158,12 +167,19 @@ test("defaults tables to all retained history and exposes normalized metrics plu
     frame = await waitFor(app, (value) => value.includes("Usage details") && value.includes("Alpha"), "usage details")
     expect(frame).toContain("Visible output 1,200")
     expect(frame).toContain("Reasoning 300")
-    expect(frame).toContain("Cache read Unknown")
-    expect(frame).toContain("Total tokens ≥5,540 · Cost unreported")
+    expect(frame).toContain("Cache write 40")
+    expect(frame).not.toContain("Cache read")
+    expect(frame).toContain("Total tokens ≥5,540")
+    expect(frame).not.toContain("Cost")
+    expect(frame).toContain("0 priced · 5 unpriced")
+    expect(frame).not.toMatch(placeholders)
     expect(frame).not.toContain("Cost $0.00")
     expect(frame).toContain("≥ marks a lower bound")
     expect(frame).toContain("First output p50 125ms · p95 250ms")
-    expect(frame).toContain("Total p50 1,200ms · p95 2,500ms · Output 42.5 tok/s")
+    expect(frame).toContain("Total p50 1,200ms · p95 2,500ms · Aggregate 42.5 tok/s")
+    expect(frame).toContain("Outcomes 8 completed · 1 failed · 1 cancelled · error rate 10.0%")
+    expect(frame).toContain("Aggregate throughput 42.5 tok/s · mean per request 37.4 tok/s")
+    expect(frame).toContain("p95 55.0 tok/s")
     app.mockInput.pressKey("ESCAPE")
     await waitFor(app, (value) => !value.includes("Usage details"), "details dismissal")
 
@@ -182,6 +198,45 @@ test("defaults tables to all retained history and exposes normalized metrics plu
         value.includes("2026-09-01 → 2026-10-01"),
       "custom retained range",
     )
+  } finally {
+    app.renderer.destroy()
+  }
+}, 30_000)
+
+test("renders partial costs as the priced subtotal and omits missing values from totals", async () => {
+  const partial = { ...metrics(4), cost: 5, costCoverage: { pricedRequests: 2, unpricedRequests: 3 } }
+  const missing = { ...metrics(3), cost: undefined, costProvenance: undefined, cacheReadReported: undefined, costCoverage: undefined, tokens: { ...metrics(3).tokens, cache: { read: 0, write: 30 } } }
+  const app = await renderReports({
+    width: 240,
+    load: async (query) => ({
+      group: query.group,
+      rows: [{ key: "gamma", label: "Gamma", ...partial }, { key: "delta", label: "Delta", ...missing }],
+      total: { ...metrics(7), cost: 5, costCoverage: { pricedRequests: 2, unpricedRequests: 3 } },
+      rowCount: 2,
+    }),
+  })
+  try {
+    let frame = await waitFor(app, (value) => value.includes("Gamma") && value.includes("Delta"), "partial rows")
+    const gamma = frame.split("\n").find((line) => line.includes("Gamma"))!
+    const delta = frame.split("\n").find((line) => line.includes("Delta"))!
+    expect(gamma).toMatch(/\$5\.00(\s|$)/)
+    expect(delta).toMatch(/3,000\s+300\s+75\s+30\s+≥3,405\s*$/)
+    expect(frame).toContain("Total · 7 steps · 8,505 tokens · $5.00")
+    expect(frame).not.toMatch(placeholders)
+    app.mockInput.pressKey("RETURN")
+    frame = await waitFor(app, (value) => value.includes("Usage details"), "partial details")
+    expect(frame).toContain("Cost $5.00")
+    expect(frame).toContain("2 priced · 3 unpriced")
+    expect(frame).not.toMatch(placeholders)
+    app.mockInput.pressKey("ESCAPE")
+    await waitFor(app, (value) => !value.includes("Usage details"), "partial details dismissal")
+    app.mockInput.pressKey("ARROW_DOWN")
+    app.mockInput.pressKey("RETURN")
+    frame = await waitFor(app, (value) => value.includes("Usage details") && value.includes("Total tokens ≥3,405"), "missing details")
+    expect(frame).toContain("Total tokens ≥3,405")
+    expect(frame).not.toContain("Cost $")
+    expect(frame).not.toContain("priced")
+    expect(frame).not.toMatch(placeholders)
   } finally {
     app.renderer.destroy()
   }
@@ -271,7 +326,11 @@ test("sorts every report metric from its column header and keyboard bindings", a
 }, 30_000)
 
 test("removes the retention remark while preserving the empty-window message", async () => {
-  const empty = await renderReports({ tab: "stats", load: async (query) => report(query.group, []) })
+  const empty = await renderReports({
+    tab: "stats",
+    load: async (query) => report(query.group, []),
+    loadStats: async () => ({ report: report("day", []), stats: { sessions: 0 } }),
+  })
   try {
     const frame = await waitFor(empty, (value) => value.includes("No usage recorded in the last 52 weeks."), "empty stats")
     expect(frame).not.toContain("Usage before")
@@ -282,15 +341,17 @@ test("removes the retention remark while preserving the empty-window message", a
 
   const populated = await renderReports({
     tab: "stats",
-    load: async (query) => {
-      const result = report(query.group, [{ key: "2026-09-20", label: "2026-09-20", logical: 1 }])
+    load: async (query) => report(query.group, []),
+    loadStats: async () => {
+      const result = report("day", [{ key: "2026-09-20", label: "2026-09-20", logical: 1 }])
       result.total = { ...result.total, cost: undefined, costProvenance: undefined }
       result.rows = result.rows.map((row) => ({ ...row, cost: undefined, costProvenance: undefined }))
-      return result
+      return { report: result, stats: { sessions: 1 } }
     },
   })
   try {
-    const frame = await waitFor(populated, (value) => value.includes("Total cost: unreported"), "populated stats")
+    const frame = await waitFor(populated, (value) => value.includes("Total cost:"), "populated stats")
+    expect(frame).not.toMatch(placeholders)
     expect(frame).not.toContain("Usage before")
   } finally {
     populated.renderer.destroy()
@@ -391,6 +452,117 @@ test("keeps large-value rows on one line with compact token columns", async () =
     expect(lines.every((line) => line.length <= 189)).toBe(true)
     for (const value of ["295", "2,773", "271.4K", "103.6M", "553.3K", "104.4M", "$1711.29"]) expect(row).toContain(value)
     expect(lines[lines.indexOf(row) + 1].trim()).not.toMatch(/^\d/)
+  } finally {
+    app.renderer.destroy()
+  }
+}, 30_000)
+
+test("labels Preparing, polls the same recipe without a force flag, and replaces it with the ready report", async () => {
+  const calls: ReportInput[] = []
+  const gate = deferred<UsageReportRead>()
+  const app = await renderReports({
+    load: async (query) => {
+      calls.push(query)
+      if (calls.length === 1) return { status: "preparing" }
+      if (calls.length === 2) return gate.promise
+      return report(query.group, [{ key: "ready", label: "Ready row", logical: 2 }])
+    },
+  })
+  try {
+    await waitFor(app, (value) => value.includes("Preparing usage..."), "Preparing label")
+    await waitFor(app, () => calls.length === 2, "poll of the same recipe")
+    expect(app.captureCharFrame()).not.toContain("Ready row")
+    gate.resolve({ status: "preparing" })
+    await waitFor(app, () => calls.length === 3, "second poll")
+    const frame = await waitFor(app, (value) => value.includes("Ready row") && !value.includes("Preparing usage"), "ready report")
+    expect(frame).not.toContain("Refresh failed")
+    expect(new Set(calls.map((query) => JSON.stringify(query))).size).toBe(1)
+    await Bun.sleep(40)
+    expect(calls).toHaveLength(3)
+  } finally {
+    app.renderer.destroy()
+  }
+}, 30_000)
+
+test("drops ready rows as soon as the same recipe goes Preparing, and shows nothing for another recipe", async () => {
+  let phase = 0
+  const calls: ReportInput[] = []
+  const app = await renderReports({
+    load: async (query) => {
+      calls.push(query)
+      if (query.group === "model" && phase === 0) return report("model", [{ key: "old", label: "Old model row", logical: 2 }])
+      return { status: "preparing" }
+    },
+  })
+  try {
+    await waitFor(app, (value) => value.includes("Old model row"), "initial rows")
+    phase = 1
+    app.mockInput.pressKey("r")
+    const invalidated = await waitFor(app, (value) => value.includes("Preparing usage..."), "invalidated label")
+    expect(invalidated).not.toContain("Old model row")
+    expect(invalidated).not.toContain("showing previous data")
+    app.mockInput.pressKey("ARROW_RIGHT")
+    await waitFor(app, () => calls.at(-1)?.group === "day", "other recipe")
+    const other = await waitFor(app, (value) => value.includes("Preparing usage..."), "other recipe label")
+    expect(other).not.toContain("Old model row")
+  } finally {
+    app.renderer.destroy()
+  }
+}, 30_000)
+
+test("a failed read after Preparing is a distinct failure, and late work after unmount is ignored", async () => {
+  let reads = 0
+  const failing = await renderReports({
+    load: async () => {
+      reads += 1
+      if (reads === 1) return { status: "preparing" }
+      throw new Error("Prepared read failed")
+    },
+  })
+  try {
+    const frame = await waitFor(failing, (value) => value.includes("Usage report could not be loaded."), "failure")
+    expect(frame).not.toContain("Preparing usage")
+  } finally {
+    failing.renderer.destroy()
+  }
+
+  const pending: Array<ReturnType<typeof deferred<UsageReportRead>>> = []
+  const unmounted = await renderReports({
+    load: () => {
+      const result = deferred<UsageReportRead>()
+      pending.push(result)
+      return result.promise
+    },
+  })
+  await waitFor(unmounted, () => pending.length === 1, "pending read")
+  unmounted.renderer.destroy()
+  pending[0].resolve({ status: "preparing" })
+  await Bun.sleep(40)
+  expect(pending).toHaveLength(1)
+}, 30_000)
+
+test("Stats uses one composed read per page and keeps its Preparing state separate from the ready graph", async () => {
+  const queries: ReportInput[] = []
+  const gate = deferred<UsageStatsRead>()
+  const app = await renderReports({
+    tab: "stats",
+    load: async () => ({ status: "preparing" }),
+    loadStats: async (query) => {
+      queries.push(query)
+      if (queries.length === 1) return { status: "preparing" }
+      if (queries.length === 2) return gate.promise
+      return { report: report("day", [{ key: "2026-09-20", label: "2026-09-20", logical: 1 }]), stats: { favoriteModel: "Prepared model", sessions: 9 } }
+    },
+  })
+  try {
+    await waitFor(app, (value) => value.includes("Preparing usage..."), "stats preparing")
+    await waitFor(app, () => queries.length === 2, "stats poll")
+    expect(app.captureCharFrame()).not.toContain("Prepared model")
+    gate.resolve({ status: "preparing" })
+    const frame = await waitFor(app, (value) => value.includes("Prepared model") && !value.includes("Preparing usage"), "stats ready")
+    expect(frame).toContain("Sessions")
+    expect(queries.length).toBe(3)
+    expect(queries.every((query) => query.group === "day" && query.limit === 200)).toBe(true)
   } finally {
     app.renderer.destroy()
   }

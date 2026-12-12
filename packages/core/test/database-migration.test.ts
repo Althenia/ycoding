@@ -42,6 +42,11 @@ const previousMigrations = [
   { id: "20260803004514_session-file-change-ledger" },
   { id: "20260803011247_session-usage" },
 ]
+const ownerMigration = () => {
+  const migration = migrations.find((item) => item.id.endsWith("_coordination-member-owner"))
+  if (!migration) throw new Error("Ownership migration is missing")
+  return migration
+}
 const currentMigrations = [
   ...previousMigrations,
   { id: "20260804120956_selective-compaction-harness" },
@@ -73,6 +78,15 @@ const currentMigrations = [
   { id: "20261018113719_mcp-events" },
   { id: "20261018121535_mcp-events-retention" },
   { id: "20261020120000_session-yolo-toggle" },
+  { id: "20261023093249_coordination-groups" },
+  { id: "20261023160000_projects-redesign" },
+  { id: "20261024120000_session-decision-modes" },
+  { id: ownerMigration().id },
+  { id: "20261025113826_mcp-event-attention" },
+  { id: "20261026223924_client-decision-provenance" },
+  { id: "20261028041559_prepared-usage" },
+  { id: "20261028131454_usage-telemetry" },
+  { id: "20261030011808_session-origin" },
 ]
 const selectiveCompactionTables = [
   "compaction_manifest_blob",
@@ -306,6 +320,95 @@ function normalizeSqlWhitespace(value: string) {
 }
 
 describe("DatabaseMigration", () => {
+  test("resets unreleased Projects without changing Sessions, messages, or Session events", async () => {
+    await run(Effect.gen(function* () {
+      const db = yield* makeDb
+      yield* seedPreviousDatabase(db)
+      const migration = migrations.find((item) => item.id === "20261023160000_projects-redesign")!
+      yield* DatabaseMigration.applyOnly(db, migrations.filter((item) => item.id < migration.id))
+      yield* seedSession(db, "ses_project_master")
+      yield* seedSession(db, "ses_project_member")
+      yield* seedMessage(db, { id: "msg_project_history", sessionID: "ses_project_member", type: "user", seq: 1, data: { text: "Retained history" } })
+      yield* seedEvent(db, { id: "evt_project_history", sessionID: "ses_project_member", seq: 1, type: "session.execution.succeeded.1", data: { sessionID: "ses_project_member" } })
+      yield* db.run(sql`INSERT INTO coordination_group (id, name, status, revision, concurrency, queue_capacity, time_created, time_updated) VALUES ('cgrp_before', 'Old', 'armed', 1, 2, 10, 1, 1)`)
+      yield* db.run(sql`INSERT INTO coordination_member (group_id, session_id, role) VALUES ('cgrp_before', 'ses_project_master', 'coordinator'), ('cgrp_before', 'ses_project_member', 'worker')`)
+      const sessions = yield* db.all(sql`SELECT * FROM session ORDER BY id`)
+      const messages = yield* db.all(sql`SELECT * FROM session_message`)
+      const events = yield* db.all(sql`SELECT * FROM event`)
+      yield* DatabaseMigration.applyOnly(db, [migration])
+      expect(yield* db.all(sql`SELECT * FROM session ORDER BY id`)).toEqual(sessions)
+      expect(yield* db.all(sql`SELECT * FROM session_message`)).toEqual(messages)
+      expect(yield* db.all(sql`SELECT * FROM event`)).toEqual(events)
+      expect(yield* db.all(sql`SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('coordination_claim','coordination_dispatch','coordination_wait','coordination_receipt')`)).toEqual([])
+      expect(yield* db.all(sql`SELECT * FROM coordination_group`)).toEqual([])
+      expect(yield* db.all(sql`SELECT * FROM coordination_member`)).toEqual([])
+      yield* db.run(sql`INSERT INTO coordination_group (id, name, revision, master_session_id, concurrency, time_created, time_updated) VALUES ('cgrp_after', 'New', 0, 'ses_project_master', 2, 1, 1)`)
+      yield* db.run(sql`INSERT INTO coordination_member (group_id, session_id) VALUES ('cgrp_after', 'ses_project_member')`)
+      expect(yield* db.get(sql`SELECT master_session_id, concurrency FROM coordination_group WHERE id = 'cgrp_after'`)).toEqual({ master_session_id: "ses_project_master", concurrency: 2 })
+      expect(yield* db.get(sql`SELECT session_id FROM coordination_member`)).toEqual({ session_id: "ses_project_member" })
+    }))
+  })
+
+  test("adds member ownership with existing members unowned, and clears it when the owning Session is deleted", async () => {
+    await run(Effect.gen(function* () {
+      const db = yield* makeDb
+      yield* seedPreviousDatabase(db)
+      const migration = ownerMigration()
+      yield* DatabaseMigration.applyOnly(db, migrations.filter((item) => item.id < migration.id))
+      yield* seedSession(db, "ses_owner_master")
+      yield* seedSession(db, "ses_owner_member")
+      yield* seedSession(db, "ses_owner_supervisor")
+      yield* db.run(sql`INSERT INTO coordination_group (id, name, revision, master_session_id, concurrency, time_created, time_updated) VALUES ('cgrp_owner', 'Docs', 0, 'ses_owner_master', 2, 1, 1)`)
+      yield* db.run(sql`INSERT INTO coordination_member (group_id, session_id) VALUES ('cgrp_owner', 'ses_owner_member')`)
+      yield* DatabaseMigration.applyOnly(db, [migration])
+      expect(yield* db.all(sql`SELECT session_id, owner_session_id FROM coordination_member`)).toEqual([
+        { session_id: "ses_owner_member", owner_session_id: null },
+      ])
+      expect(yield* db.get(sql`PRAGMA foreign_keys`)).toEqual({ foreign_keys: 1 })
+      expect(yield* db.all(sql`PRAGMA foreign_key_check`)).toEqual([])
+      yield* db.run(sql`UPDATE coordination_member SET owner_session_id = 'ses_owner_supervisor' WHERE session_id = 'ses_owner_member'`)
+      yield* db.run(sql`DELETE FROM session WHERE id = 'ses_owner_supervisor'`)
+      expect(yield* db.all(sql`SELECT session_id, owner_session_id FROM coordination_member`)).toEqual([
+        { session_id: "ses_owner_member", owner_session_id: null },
+      ])
+    }))
+  })
+
+  test("upgrading populated Projects keeps every group and member value, adds no owner, and keeps foreign keys enforced", async () => {
+    await run(Effect.gen(function* () {
+      const db = yield* makeDb
+      yield* seedPreviousDatabase(db)
+      const migration = ownerMigration()
+      yield* DatabaseMigration.applyOnly(db, migrations.filter((item) => item.id < migration.id))
+      yield* Effect.forEach(
+        ["ses_up_master_a", "ses_up_master_b", "ses_up_member_1", "ses_up_member_2", "ses_up_member_3", "ses_up_supervisor"],
+        (id) => seedSession(db, id),
+      )
+      yield* db.run(sql`INSERT INTO coordination_group (id, name, revision, master_session_id, concurrency, time_created, time_updated) VALUES ('cgrp_up_a', 'Docs', 3, 'ses_up_master_a', 2, 10, 20)`)
+      yield* db.run(sql`INSERT INTO coordination_group (id, name, revision, master_session_id, concurrency, time_created, time_updated) VALUES ('cgrp_up_b', 'Release', 7, 'ses_up_master_b', 1, 30, 40)`)
+      yield* db.run(sql`INSERT INTO coordination_member (group_id, session_id) VALUES ('cgrp_up_a', 'ses_up_member_1'), ('cgrp_up_a', 'ses_up_member_2'), ('cgrp_up_b', 'ses_up_member_3')`)
+      const referencing = sql`SELECT m.name FROM sqlite_master m, pragma_foreign_key_list(m.name) f WHERE m.type = 'table' AND f."table" = 'coordination_member'`
+      const groups = yield* db.all(sql`SELECT * FROM coordination_group ORDER BY id`)
+      const members = yield* db.all<Record<string, unknown>>(sql`SELECT * FROM coordination_member ORDER BY session_id`)
+      expect(yield* db.all(referencing)).toEqual([])
+
+      yield* DatabaseMigration.applyOnly(db, [migration])
+
+      const unowned = members.map((row) => ({ ...row, owner_session_id: null }))
+      expect(yield* db.all(sql`SELECT * FROM coordination_group ORDER BY id`)).toEqual(groups)
+      expect(yield* db.all(sql`SELECT * FROM coordination_member ORDER BY session_id`)).toEqual(unowned)
+      expect(yield* db.all(referencing)).toEqual([])
+      expect(yield* db.get(sql`PRAGMA foreign_keys`)).toEqual({ foreign_keys: 1 })
+      expect(yield* db.all(sql`PRAGMA foreign_key_check`)).toEqual([])
+
+      yield* db.run(sql`UPDATE coordination_member SET owner_session_id = 'ses_up_supervisor' WHERE session_id = 'ses_up_member_2'`)
+      yield* db.run(sql`DELETE FROM session WHERE id = 'ses_up_supervisor'`)
+      expect(yield* db.all(sql`SELECT * FROM coordination_member ORDER BY session_id`)).toEqual(unowned)
+      expect(yield* db.all(sql`SELECT * FROM coordination_group ORDER BY id`)).toEqual(groups)
+      expect(yield* db.all(sql`PRAGMA foreign_key_check`)).toEqual([])
+    }))
+  })
+
   test("adds private provider profile storage without attributing historical rows", async () => {
     await run(
       Effect.gen(function* () {

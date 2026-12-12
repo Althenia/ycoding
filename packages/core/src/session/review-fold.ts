@@ -2,6 +2,7 @@ export * as SessionReviewFold from "./review-fold"
 
 import { Session } from "@ycoding-ai/schema/session"
 import { Guardrail } from "@ycoding-ai/schema/guardrail"
+import { Form } from "@ycoding-ai/schema/form"
 import { SessionReview } from "@ycoding-ai/schema/session-review"
 import { and, asc, eq, inArray } from "drizzle-orm"
 import { Clock, Effect, Option, Schema } from "effect"
@@ -65,6 +66,8 @@ export interface Folded {
   readonly decision?: SessionReview.Decision
   readonly withdrawn?: "reverted" | "task_closed"
   readonly consumed: boolean
+  readonly revision: number
+  readonly source?: Form.ClientReplySource
 }
 
 type DatabaseClient = Database.Interface["db"]
@@ -101,8 +104,31 @@ export function fingerprint(input: {
   }) as SessionReview.Fingerprint
 }
 
+export const deferredMetadataKeys = ["cwd", "workdir", "argv", "requireExplicitDecision"] as const
+
+export function deferredFingerprint(input: Parameters<typeof fingerprint>[0]): SessionReview.Fingerprint {
+  const metadata = input.metadata ?? {}
+  return fingerprint({
+    ...input,
+    metadata: Object.fromEntries(deferredMetadataKeys.flatMap((key) => (key in metadata ? [[key, metadata[key]]] : []))),
+  })
+}
+
+export const isExecutor = (item: Pick<Folded, "origin">) => "requestID" in item.origin && item.origin.executor === true
+
 export function promptID(itemID: ID): SessionMessage.ID {
   return SessionMessage.ID.make(`msg_review_${Hash.sha256(itemID).slice(0, 24)}`)
+}
+
+export function pendingFingerprint(item: Folded) {
+  return Hash.json(item.payload.type === "permission" ? { ...item,
+    payload: Object.fromEntries(Object.entries(item.payload).filter(([key]) => key !== "fingerprintVersion")),
+  } : item)
+}
+
+export function matchesFingerprint(payload: SessionReview.Payload, expected: string, historical?: string) {
+  return "fingerprint" in payload && (payload.fingerprint === expected ||
+    (payload.type === "permission" && payload.fingerprintVersion === 1 && historical !== undefined && payload.fingerprint === historical))
 }
 
 export const rootOf = Effect.fnUntraced(function* (db: DatabaseClient, sessionID: Session.ID) {
@@ -157,7 +183,7 @@ export const familySessions = Effect.fnUntraced(function* (db: DatabaseClient, r
 export const fold = Effect.fnUntraced(function* (db: DatabaseClient, sessionIDs: ReadonlyArray<Session.ID>) {
   if (sessionIDs.length === 0) return [] as Folded[]
   const rows = yield* db
-    .select({ aggregate: EventTable.aggregate_id, type: EventTable.type, data: EventTable.data, created: EventTable.created })
+    .select({ aggregate: EventTable.aggregate_id, type: EventTable.type, data: EventTable.data, created: EventTable.created, revision: EventTable.seq })
     .from(EventTable)
     .where(and(inArray(EventTable.aggregate_id, [...sessionIDs]), inArray(EventTable.type, reviewTypes)))
     .orderBy(asc(EventTable.seq))
@@ -180,6 +206,7 @@ export const fold = Effect.fnUntraced(function* (db: DatabaseClient, sessionIDs:
         payload: data.value.payload,
         created: row.created,
         consumed: false,
+        revision: row.revision,
       })
       continue
     }
@@ -187,20 +214,20 @@ export const fold = Effect.fnUntraced(function* (db: DatabaseClient, sessionIDs:
       const data = decodeDecided(row.data)
       if (Option.isNone(data)) continue
       const current = items.get(data.value.itemID)
-      if (current) items.set(current.itemID, { ...current, decision: data.value.decision })
+      if (current) items.set(current.itemID, { ...current, decision: data.value.decision, revision: row.revision, ...(data.value.source === undefined ? {} : { source: data.value.source }) })
       continue
     }
     if (row.type === withdrawnType) {
       const data = decodeWithdrawn(row.data)
       if (Option.isNone(data)) continue
       const current = items.get(data.value.itemID)
-      if (current) items.set(current.itemID, { ...current, withdrawn: data.value.reason })
+      if (current) items.set(current.itemID, { ...current, withdrawn: data.value.reason, revision: row.revision })
       continue
     }
     const data = decodeConsumed(row.data)
     if (Option.isNone(data)) continue
     const current = items.get(data.value.itemID)
-    if (current) items.set(current.itemID, { ...current, consumed: true })
+    if (current) items.set(current.itemID, { ...current, consumed: true, revision: row.revision })
   }
   return Array.from(items.values()).toSorted((left, right) => (left.itemID < right.itemID ? -1 : 1))
 })
@@ -259,47 +286,84 @@ export const open = Effect.fn("SessionReviewFold.open")(function* (
 ) {
   const rootID = input.rootID ?? (yield* rootOf(db, input.sessionID))
   if (!rootID) return yield* Effect.die(new Error(`Session not found: ${input.sessionID}`))
+  return yield* withFamilyLock(rootID)(openUnlocked(db, events, rootID, input))
+})
+
+export type DeferOutcome =
+  | { readonly state: "open"; readonly itemID: ID; readonly opened: boolean }
+  | { readonly state: "rejected"; readonly itemID: ID }
+  | { readonly state: "full" }
+
+export const deferOpen = Effect.fn("SessionReviewFold.deferOpen")(function* (
+  db: DatabaseClient,
+  events: EventRuntime.Interface,
+  input: OpenInput,
+) {
+  const rootID = input.rootID ?? (yield* rootOf(db, input.sessionID))
+  if (!rootID) return yield* Effect.die(new Error(`Session not found: ${input.sessionID}`))
+  if (!("fingerprint" in input.payload)) return yield* Effect.die(new Error("Deferred review items need a fingerprint"))
+  const expected = input.payload.fingerprint
   return yield* withFamilyLock(rootID)(
     Effect.gen(function* () {
-      const sessions = yield* familySessions(db, rootID)
-      const folded = yield* fold(db, sessions.map((session) => session.id))
-      if (!input.conversion && folded.filter(isOpen).length >= input.limit)
-        return yield* new FullError({ sessionID: input.sessionID, limit: input.limit })
-      const itemID = ID.create()
-      const time = yield* Clock.currentTimeMillis
-      const payload = input.payload
-      yield* events.publish(
-        SessionEvent.Review.Deferred,
-        {
-          sessionID: input.sessionID,
-          itemID,
-          kind: input.kind,
-          reason: input.reason,
-          ...(input.choice === undefined ? {} : { choice: input.choice }),
-          ...(input.confidence === undefined ? {} : { confidence: input.confidence }),
-          ...(input.grades === undefined ? {} : { grades: input.grades }),
-          origin: input.origin,
-          payload,
-        } as SessionEvent.Review.Deferred["data"],
-        payload.type === "guardrail" && input.reason !== "sleep_entry" && input.reason !== "disabled"
-          ? {
-              commit: () =>
-                ModelIncident.recordEscalation(db, {
-                  sessionID: input.sessionID,
-                  requestID: payload.requestID,
-                  ...("messageID" in input.origin ? { messageID: input.origin.messageID } : {}),
-                  ruleIDs: payload.ruleIDs,
-                  hardReview: payload.hardReview,
-                  time,
-                }),
-            }
-          : undefined,
+      const matching = (yield* fold(db, [input.sessionID]))
+        .filter((item) => item.kind === input.kind && item.withdrawn === undefined && matchesFingerprint(item.payload, expected))
+        .toSorted((left, right) => left.created - right.created || (left.itemID < right.itemID ? -1 : 1))
+      const current = matching.find(isOpen)
+      if (current) return { state: "open", itemID: current.itemID, opened: false } satisfies DeferOutcome
+      const newest = matching.at(-1)
+      if (newest?.decision !== undefined && "reply" in newest.decision && newest.decision.reply === "reject")
+        return { state: "rejected", itemID: newest.itemID } satisfies DeferOutcome
+      return yield* openUnlocked(db, events, rootID, input).pipe(
+        Effect.map((item): DeferOutcome => ({ state: "open", itemID: item.itemID, opened: true })),
+        Effect.catchTag("SessionReview.FullError", () => Effect.succeed<DeferOutcome>({ state: "full" })),
       )
-      const created = (yield* fold(db, [input.sessionID])).find((item) => item.itemID === itemID)
-      if (!created) return yield* Effect.die(new Error(`Review item was not recorded: ${itemID}`))
-      return yield* toItem(db, rootID, sessions, created)
     }),
   )
+})
+
+const openUnlocked = Effect.fnUntraced(function* (
+  db: DatabaseClient,
+  events: EventRuntime.Interface,
+  rootID: Session.ID,
+  input: OpenInput,
+) {
+  const sessions = yield* familySessions(db, rootID)
+  const folded = yield* fold(db, sessions.map((session) => session.id))
+  if (!input.conversion && folded.filter(isOpen).length >= input.limit)
+    return yield* new FullError({ sessionID: input.sessionID, limit: input.limit })
+  const itemID = ID.create()
+  const time = yield* Clock.currentTimeMillis
+  const payload = input.payload
+  yield* events.publish(
+    SessionEvent.Review.Deferred,
+    {
+      sessionID: input.sessionID,
+      itemID,
+      kind: input.kind,
+      reason: input.reason,
+      ...(input.choice === undefined ? {} : { choice: input.choice }),
+      ...(input.confidence === undefined ? {} : { confidence: input.confidence }),
+      ...(input.grades === undefined ? {} : { grades: input.grades }),
+      origin: input.origin,
+      payload,
+    } as SessionEvent.Review.Deferred["data"],
+    payload.type === "guardrail" && input.reason !== "sleep_entry" && input.reason !== "disabled"
+      ? {
+          commit: () =>
+            ModelIncident.recordEscalation(db, {
+              sessionID: input.sessionID,
+              requestID: payload.requestID,
+              ...("messageID" in input.origin ? { messageID: input.origin.messageID } : {}),
+              ruleIDs: payload.ruleIDs,
+              hardReview: payload.hardReview,
+              time,
+            }),
+        }
+      : undefined,
+  )
+  const created = (yield* fold(db, [input.sessionID])).find((item) => item.itemID === itemID)
+  if (!created) return yield* Effect.die(new Error(`Review item was not recorded: ${itemID}`))
+  return yield* toItem(db, rootID, sessions, created)
 })
 
 export const withdrawItem = Effect.fnUntraced(function* (
@@ -382,6 +446,7 @@ export const consume = Effect.fn("SessionReviewFold.consume")(function* (
   sessionID: Session.ID,
   kind: "guardrail" | "permission",
   expected: string,
+  historical?: string,
 ) {
   const rootID = yield* rootOf(db, sessionID)
   if (!rootID) return false
@@ -396,8 +461,7 @@ export const consume = Effect.fn("SessionReviewFold.consume")(function* (
           item.decision !== undefined &&
           "reply" in item.decision &&
           item.decision.reply !== "reject" &&
-          "fingerprint" in item.payload &&
-          item.payload.fingerprint === expected,
+          matchesFingerprint(item.payload, expected, historical),
       )
       if (!grant) return false
       yield* events.publish(SessionEvent.Review.Consumed, { sessionID, itemID: grant.itemID })

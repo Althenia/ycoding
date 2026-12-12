@@ -6,9 +6,13 @@
  * guessed. Nothing here invents content the agent did not send.
  */
 
+import { ToolInvocation } from "../../../../packages/schema/src/tool-invocation"
 import type { Form } from "../../../../packages/schema/src/form"
+import { escapeDisplayText, toolDisplayName } from "../../../../packages/client/src/tool-display"
 import { RemoteLimits, isWellFormedBase64, type RemoteCapturedChangesPage, type RemoteCompactionHistory } from "@ycoding-ai/remote"
+import { autonomyCategories, autonomyLabels, readAutonomyMode, type AutonomyCategory, type AutonomyModes, type EffectiveAutonomyView } from "./autonomy"
 import { parseUnifiedPatch } from "./file-change-diff"
+import { readProjectEscalation, readProjectEscalationEvent, type ProjectEscalationView } from "./project-escalation"
 import { escalationText, readGuardrailProvenance, readGuardrailDecisions, mergeGuardrailDecisions, type DecisionProvenanceView, type GradeView, type GuardrailDecisionView } from "./decision-grades"
 
 /** `packages/schema` `Model.Ref`: an object, never a plain string. */
@@ -49,6 +53,7 @@ type GenerationSpeedHistoryView = {
   readonly model?: ModelRefView
   readonly unreportedReason?: string
   readonly latest?: GenerationSpeedSampleView
+  readonly live?: { readonly requestID: string; readonly attempt: number; readonly sample?: GenerationSpeedSampleView; readonly final?: GenerationSpeedSampleView }
   readonly recent: readonly GenerationSpeedSampleView[]
 }
 
@@ -73,9 +78,16 @@ function readGenerationSpeed(value: unknown): GenerationSpeedHistoryView | undef
   if (!recent.every((sample): sample is GenerationSpeedSampleView => sample !== undefined)) return undefined
   const latest = value.latest === undefined ? undefined : readGenerationSpeedSample(value.latest)
   if (value.latest !== undefined && latest === undefined) return undefined
+  const rawLive = value.live
+  if (rawLive !== undefined && (!isRecord(rawLive) || typeof rawLive.requestID !== "string" || !rawLive.requestID.startsWith("prq_") || positiveInteger(rawLive.attempt) === undefined)) return undefined
+  const sample = isRecord(rawLive) && rawLive.sample !== undefined ? readGenerationSpeedSample(rawLive.sample) : undefined
+  if (isRecord(rawLive) && rawLive.sample !== undefined && (!sample || sample.estimated !== true)) return undefined
+  const final = isRecord(rawLive) && rawLive.final !== undefined ? readGenerationSpeedSample(rawLive.final) : undefined
+  if (isRecord(rawLive) && rawLive.final !== undefined && (!final || final.estimated !== true)) return undefined
+  const live = isRecord(rawLive) ? { requestID: rawLive.requestID as string, attempt: rawLive.attempt as number, ...(sample ? { sample } : {}), ...(final ? { final } : {}) } : undefined
   const model = readModelRef(value.model)
   const unreportedReason = stringField(value.unreportedReason)
-  return { recent, ...(latest === undefined ? {} : { latest }), ...(model ? { model } : {}),
+  return { recent, ...(latest === undefined ? {} : { latest }), ...(live === undefined ? {} : { live }), ...(model ? { model } : {}),
     ...(unreportedReason ? { unreportedReason } : {}) }
 }
 
@@ -102,8 +114,9 @@ const sameModel = (left: ModelRefView | undefined, right: ModelRefView | undefin
 
 export function generationSpeedDisplay(view: SessionView | undefined, selected: ModelRefView | undefined) {
   const history = view?.generationSpeed
-  const latest = history?.latest
-  const model = latest?.model ?? history?.model
+  if (!history) return undefined
+  const latest = history.live === undefined ? history.latest : (history.live.sample ?? history.live.final)
+  const model = latest?.model ?? history.model
   if (!latest || !model || !selected || model.providerID !== selected.providerID || model.id !== selected.id) return undefined
   const rate = latest.tokensPerSecond
   const label = `${latest.estimated ? "≈ " : ""}${rate >= 1 ? Math.round(rate).toLocaleString("en-US") : rate.toPrecision(2)} tok/s`
@@ -112,7 +125,7 @@ export function generationSpeedDisplay(view: SessionView | undefined, selected: 
   const levels = "▁▂▃▄▅▆▇█"
   const trend = latest.estimated || recent.length < 2 ? undefined
     : recent.map((sample) => levels[Math.floor(sample.tokensPerSecond / peak * 7)]).join("")
-  const description = latest.estimated ? "Estimated generation speed across recent output samples" : "Generation speed across recent provider-counted output samples"
+  const description = history.live ? "Estimated live generation speed" : latest.estimated ? "Estimated generation speed across recent output samples" : "Generation speed across recent provider-counted output samples"
   return { label, description, ...(trend === undefined ? {} : { trend }) }
 }
 
@@ -287,7 +300,10 @@ export type PendingRequestView =
       readonly id: string
       readonly action: string
       readonly resources: readonly string[]
+      readonly save?: readonly string[]
+      readonly metadata?: Readonly<Record<string, unknown>>
       readonly escalation?: DecisionProvenanceView
+      readonly projectEscalation?: ProjectEscalationView
       readonly askedAt: number
     }
   | {
@@ -300,6 +316,7 @@ export type PendingRequestView =
       readonly reason: string
       readonly hardReview: boolean
       readonly escalation?: DecisionProvenanceView
+      readonly projectEscalation?: ProjectEscalationView
       readonly metadata?: Readonly<Record<string, unknown>>
       readonly askedAt: number
     }
@@ -307,6 +324,7 @@ export type PendingRequestView =
       readonly kind: "form"
       readonly id: string
       readonly form: FormView
+      readonly projectEscalation?: ProjectEscalationView
       readonly askedAt: number
     }
 
@@ -320,12 +338,13 @@ export type ReviewItemView = {
   readonly choice?: string
   readonly confidence?: number
   readonly grades?: readonly GradeView[]
+  readonly projectEscalation?: ProjectEscalationView
   readonly child?: { readonly agent: string; readonly description: string }
 } & (
   | { readonly kind: "question"; readonly form: FormView; readonly answers: "form" | "questions" }
   | { readonly kind: "subagent_question"; readonly text: string }
   | { readonly kind: "guardrail"; readonly action: string; readonly resources: readonly string[]; readonly ruleIDs: readonly string[]; readonly detail: string; readonly hardReview: boolean; readonly directories: readonly string[] }
-  | { readonly kind: "permission"; readonly action: string; readonly resources: readonly string[] }
+  | { readonly kind: "permission"; readonly action: string; readonly resources: readonly string[]; readonly save?: readonly string[] }
   | { readonly kind: "recovery"; readonly tools: readonly RecoveryToolView[] }
 )
 
@@ -337,23 +356,10 @@ const reviewReasons = [
 ] as const
 export type ReviewReason = (typeof reviewReasons)[number]
 
-export type EffectiveAutonomyView = {
-  readonly yolo: boolean
-  readonly permissionsAuto: boolean
-  readonly permissionModelReviews: boolean
-  readonly asleep: boolean
-  readonly guardrailsEnabled: boolean
-  readonly ordinaryReviewsAuto: boolean
-  readonly modelReviews: boolean
-  readonly hardModelReviews: boolean
-}
+export type { EffectiveAutonomyView } from "./autonomy"
 
-export type SessionAutonomyView = {
+export type SessionAutonomyView = AutonomyModes & {
   readonly mode: "normal"
-  readonly yolo: boolean
-  readonly autoPermission?: boolean
-  readonly autoGuardrail?: boolean
-  readonly autoAnswer?: boolean
   readonly goal?: {
     readonly text: string
     readonly status: "active" | "completed" | "stopped" | "exhausted"
@@ -365,43 +371,12 @@ export type SessionAutonomyView = {
   readonly effective?: EffectiveAutonomyView
 }
 
-export function yoloLabel(yolo: boolean): string {
-  return yolo ? "YOLO on" : "YOLO off"
-}
-
-export function autonomyModeParts(autonomy: Pick<SessionAutonomyView, "yolo" | "goal" | "sleep" | "autoPermission" | "autoGuardrail" | "autoAnswer" | "effective">): readonly string[] {
+export function autonomyModeParts(autonomy: Pick<SessionAutonomyView, "permissions" | "guardrails" | "answers" | "goal" | "sleep" | "effective">): readonly string[] {
   const asleep = autonomy.effective?.asleep ?? autonomy.sleep !== undefined
   return [
-    yoloLabel(autonomy.effective?.yolo ?? autonomy.yolo),
+    ...autonomyLabels(autonomy.effective ?? autonomy),
     ...(autonomy.goal?.status === "active" ? ["goal"] : []),
     ...(asleep ? ["asleep"] : []),
-    ...(autonomy.autoPermission === true ? ["auto-permission"] : []),
-    ...(autonomy.autoGuardrail === true ? ["auto-guardrail"] : []),
-    ...(autonomy.autoAnswer === true ? ["auto-answer"] : []),
-  ]
-}
-
-export type AutonomyDecider = { readonly label: "YOLO" | "Auto-permission" | "Auto-guardrail" | "Tools" | "Routine reviews" | "Hard reviews" | "Auto-answer"; readonly value: string }
-
-export function autonomyDeciders(autonomy: { readonly yolo?: boolean; readonly autoPermission?: boolean; readonly autoGuardrail?: boolean; readonly autoAnswer?: boolean; readonly effective?: EffectiveAutonomyView } | undefined): readonly AutonomyDecider[] {
-  const autoAnswer: AutonomyDecider = { label: "Auto-answer", value: autonomy === undefined ? "unreported" : autonomy.autoAnswer === true ? "On · this Session" : "Off" }
-  const effective = autonomy?.effective
-  const flags: readonly AutonomyDecider[] = autonomy === undefined
-    ? [{ label: "YOLO", value: "unreported" }, { label: "Auto-permission", value: "unreported" }, { label: "Auto-guardrail", value: "unreported" }]
-    : [
-        { label: "YOLO", value: (effective?.yolo ?? autonomy.yolo) === true ? "On · evaluates" : "Off" },
-        { label: "Auto-permission", value: autonomy.autoPermission === true ? "On" : "Off" },
-        { label: "Auto-guardrail", value: autonomy.autoGuardrail === true ? "On" : "Off" },
-      ]
-  if (effective === undefined) return [...flags, { label: "Tools", value: "unreported" }, { label: "Routine reviews", value: "unreported" }, { label: "Hard reviews", value: "unreported" }, autoAnswer]
-  const human = effective.asleep ? "Review box" : "Ask you"
-  const modeled = effective.asleep ? "Model assesses, then Review box" : "Model assesses, then you"
-  return [
-    ...flags,
-    { label: "Tools", value: effective.permissionsAuto ? "Auto-approved" : effective.yolo ? "YOLO evaluates" : effective.permissionModelReviews ? modeled : human },
-    { label: "Routine reviews", value: !effective.guardrailsEnabled ? "Off" : effective.ordinaryReviewsAuto ? "Auto-approved" : effective.yolo ? "YOLO evaluates" : effective.modelReviews ? modeled : human },
-    { label: "Hard reviews", value: effective.hardModelReviews ? effective.asleep ? "Model assesses · Review box approves" : "Model assesses · you approve" : human },
-    autoAnswer,
   ]
 }
 
@@ -421,6 +396,7 @@ export type SessionView = {
   readonly messages: readonly RemoteMessageView[]
   readonly compactionHistory?: RemoteCompactionHistory
   readonly requests: readonly PendingRequestView[]
+  readonly projectEscalations?: Readonly<Record<string, ProjectEscalationView>>
   readonly capturedChanges?: RemoteCapturedChangesPage["data"]
   readonly review?: { readonly status: "ready" | "unsupported" | "error"; readonly items: readonly ReviewItemView[] }
   readonly guardrailDecisions?: readonly GuardrailDecisionView[]
@@ -471,7 +447,7 @@ export function isGoalSteerAdmission(payload: unknown): boolean {
 
 export function changesReviewItems(payload: unknown): boolean {
   if (!isRecord(payload) || typeof payload.type !== "string") return false
-  return payload.type.startsWith("session.review.") || payload.type === "session.task.updated" || isSessionStateNotice(payload) ||
+  return payload.type.startsWith("session.review.") || payload.type === "coordination.request.escalated" || payload.type === "session.task.updated" || isSessionStateNotice(payload) ||
     ["form.deferred", "question.deferred", "guardrail.deferred", "permission.deferred"].includes(payload.type)
 }
 
@@ -643,13 +619,27 @@ export function reconcilePendingInputs(view: SessionView, pending: readonly Remo
   return { ...view, messages: visibleTranscript([...retained.filter((message) => !admitted.some((item) => item.id === message.id)), ...admitted]) }
 }
 
+const memberEventKinds = ["started", "progress", "completed", "failed", "interrupted", "question", "permission", "review", "escalated"] as const
+export type MemberEventKind = (typeof memberEventKinds)[number]
+
 export function classifySyntheticNotice(message: RemoteMessageView):
   | { readonly kind: "subagent"; readonly label: string; readonly status: "completed" | "failed" | "waiting" | "updated"; readonly excerpt?: string }
   | { readonly kind: "completion"; readonly label: string; readonly status: string; readonly description: string }
   | { readonly kind: "goal"; readonly text: string }
+  | { readonly kind: "member"; readonly label: string; readonly event: MemberEventKind; readonly memberSessionID: string; readonly requestID?: string; readonly excerpt?: string; readonly escalatedBy?: string }
   | undefined {
   if (message.kind !== "synthetic") return undefined
   const metadata = message.metadata
+  if (metadata?.source === "project_notification") {
+    const event = memberEventKinds.find((kind) => kind === metadata.event)
+    if (event === undefined || typeof metadata.memberSessionID !== "string" || metadata.memberSessionID.length === 0) return undefined
+    const label = typeof metadata.title === "string" && metadata.title.length > 0 ? metadata.title : metadata.memberSessionID
+    return { kind: "member", label, event, memberSessionID: metadata.memberSessionID,
+      ...(typeof metadata.requestID === "string" && metadata.requestID.length > 0 ? { requestID: metadata.requestID } : {}),
+      ...(typeof metadata.excerpt === "string" && metadata.excerpt.trim() ? { excerpt: metadata.excerpt } : {}),
+      ...(event === "escalated" && isRecord(metadata.escalatedBy) && typeof metadata.escalatedBy.sessionID === "string" && metadata.escalatedBy.sessionID.length > 0
+        ? { escalatedBy: typeof metadata.escalatedBy.title === "string" && metadata.escalatedBy.title.length > 0 ? metadata.escalatedBy.title : metadata.escalatedBy.sessionID } : {}) }
+  }
   if (metadata?.source === "subagent_notification") {
     const type = metadata.type
     const status = type === "completed" || type === "failed" || type === "waiting" ? type : "updated"
@@ -917,20 +907,13 @@ export function readMessageList(payload: unknown): readonly RemoteMessageView[] 
 
 export function readAutonomyState(payload: unknown): SessionAutonomyView | undefined {
   const data = dataOf(payload)
-  if (!isRecord(data)) return undefined
-  const yolo = readYolo(data.yolo)
-  if (yolo === undefined) return undefined
-  if (data.mode !== undefined && data.mode !== "normal") return undefined
-  if (data.autoPermission !== undefined && typeof data.autoPermission !== "boolean") return undefined
-  if (data.autoGuardrail !== undefined && typeof data.autoGuardrail !== "boolean") return undefined
-  if (data.autoAnswer !== undefined && typeof data.autoAnswer !== "boolean") return undefined
+  if (!isRecord(data) || (data.mode !== undefined && data.mode !== "normal")) return undefined
+  const modes = readModes(data)
+  if (modes === undefined) return undefined
   const goal = isRecord(data.goal) ? readGoal(data.goal) : undefined
   return {
     mode: "normal",
-    yolo,
-    autoPermission: data.autoPermission === true,
-    autoGuardrail: data.autoGuardrail === true,
-    autoAnswer: data.autoAnswer === true,
+    ...modes,
     ...(goal === undefined ? {} : { goal }),
     ...(isRecord(data.sleep) ? { sleep: {} } : {}),
   }
@@ -945,11 +928,25 @@ export function readAutonomy(payload: unknown): SessionAutonomyView | undefined 
   return { ...state, effective }
 }
 
+function readModes(value: Record<string, unknown>): AutonomyModes | undefined {
+  const permissions = readAutonomyMode(value.permissions)
+  const guardrails = readAutonomyMode(value.guardrails)
+  const answers = readAutonomyMode(value.answers)
+  return permissions === undefined || guardrails === undefined || answers === undefined ? undefined : { permissions, guardrails, answers }
+}
+
 function readEffective(value: unknown): EffectiveAutonomyView | undefined {
-  if (!isRecord(value)) return undefined
-  const yolo = readYolo(value.yolo)
-  if (yolo === undefined || typeof value.permissionsAuto !== "boolean" || typeof value.permissionModelReviews !== "boolean" || typeof value.asleep !== "boolean" || typeof value.guardrailsEnabled !== "boolean" || typeof value.ordinaryReviewsAuto !== "boolean" || typeof value.modelReviews !== "boolean" || typeof value.hardModelReviews !== "boolean") return undefined
-  return { yolo, permissionsAuto: value.permissionsAuto, permissionModelReviews: value.permissionModelReviews, asleep: value.asleep, guardrailsEnabled: value.guardrailsEnabled, ordinaryReviewsAuto: value.ordinaryReviewsAuto, modelReviews: value.modelReviews, hardModelReviews: value.hardModelReviews }
+  if (!isRecord(value) || !isRecord(value.inherited) || typeof value.asleep !== "boolean" || typeof value.guardrailsEnabled !== "boolean") return undefined
+  const modes = readModes(value)
+  if (modes === undefined) return undefined
+  const inherited: { -readonly [Category in AutonomyCategory]?: string } = {}
+  for (const category of autonomyCategories) {
+    const source = value.inherited[category]
+    if (source === undefined) continue
+    if (typeof source !== "string") return undefined
+    inherited[category] = source
+  }
+  return { ...modes, inherited, asleep: value.asleep, guardrailsEnabled: value.guardrailsEnabled }
 }
 
 export function applySessionEvent(view: SessionView, payload: unknown, now: number): SessionView {
@@ -1096,12 +1093,18 @@ export function applySessionEvent(view: SessionView, payload: unknown, now: numb
         ran: part.ran ?? now,
         input: recordField(data.input) ?? part.input,
       }))
+    case "session.tool.invocation-settled": {
+      const message = view.messages.find((item) => item.id === data.assistantMessageID)
+      const invocation = data.invocation
+      if (message?.kind !== "assistant" || !message.parts.some((part) => part.kind === "tool" && part.callID === data.callID && part.name === "execute") || !ToolInvocation.isSettled(invocation)) return view
+      return withToolPart(view, data, now, (part) => ({ ...part, structured: ToolInvocation.settle(part.structured, invocation) }))
+    }
     case "session.tool.progress":
       return withToolPart(view, data, now, (part) => ({
         ...part,
         status: "running",
         content: readToolContent(data.content),
-        structured: recordField(data.structured) ?? part.structured,
+        structured: part.name === "execute" ? ToolInvocation.mergeStructured(part.structured, data.structured) : recordField(data.structured) ?? part.structured,
       }))
     case "session.tool.success":
       return withToolPart(view, data, now, (part) => ({
@@ -1110,7 +1113,7 @@ export function applySessionEvent(view: SessionView, payload: unknown, now: numb
         completed: now,
         content: readToolContent(data.content),
         input: recordField(data.input) ?? part.input,
-        structured: recordField(data.structured) ?? part.structured,
+        structured: part.name === "execute" ? ToolInvocation.mergeStructured(part.structured, data.structured) : recordField(data.structured) ?? part.structured,
       }))
     case "session.tool.failed":
       return withToolPart(view, data, now, (part) => ({
@@ -1194,9 +1197,14 @@ export function applySessionEvent(view: SessionView, payload: unknown, now: numb
         id: stringField(data.id) ?? "permission",
         action: stringField(data.action) ?? "unknown action",
         resources: stringList(data.resources),
+        ...permissionSave(data.save),
+        ...permissionMetadata(data.metadata),
         ...(readGuardrailProvenance(data.escalation) === undefined ? {} : { escalation: readGuardrailProvenance(data.escalation) }),
+        ...projectEscalationOf(data),
         askedAt: now,
       })
+    case "coordination.request.escalated":
+      return attachProjectEscalation(view, data)
     case "permission.replied":
     case "permission.deferred":
     case "guardrail.deferred":
@@ -1213,6 +1221,7 @@ export function applySessionEvent(view: SessionView, payload: unknown, now: numb
         hardReview: data.hardReview === true,
         ...(readGuardrailProvenance(data.escalation) === undefined ? {} : { escalation: readGuardrailProvenance(data.escalation) }),
         ...(isRecord(data.metadata) ? { metadata: data.metadata } : {}),
+        ...projectEscalationOf(data),
         askedAt: now,
       })
     case "guardrail.replied":
@@ -1222,7 +1231,13 @@ export function applySessionEvent(view: SessionView, payload: unknown, now: numb
     case "form.created": {
       const form = readForms([data.form])[0]
       if (form === undefined || form.sessionID !== view.id) return view
-      return pushRequest(view, { kind: "form", id: form.id, form, askedAt: now })
+      return pushRequest(view, { kind: "form", id: form.id, form, ...(isRecord(data.form) ? projectEscalationOf(data.form) : {}), askedAt: now })
+    }
+    case "form.assessed": {
+      const assessment = readFormAssessment(data.assessment)
+      if (data.sessionID !== view.id || assessment === undefined) return view
+      return { ...view, requests: view.requests.map((request) => request.kind === "form" && request.id === data.id
+        ? { ...request, form: { ...request.form, assessment } } : request) }
     }
     case "form.replied":
     case "form.cancelled":
@@ -1323,6 +1338,7 @@ export function readReviewItems(payload: unknown): readonly ReviewItemView[] | u
       ...(typeof value.choice === "string" ? { choice: value.choice } : {}),
       ...(typeof value.confidence === "number" && Number.isFinite(value.confidence) ? { confidence: value.confidence } : {}),
       ...(value.kind === "guardrail" ? readGuardrailProvenance(value) : {}),
+      ...(value.payload.type === "question" ? {} : projectEscalationOf(value.payload)),
       ...(child === undefined ? {} : { child }) }
     const payload = value.payload
     const strings = (list: unknown) => Array.isArray(list) && list.every((item) => typeof item === "string") ? list as readonly string[] : undefined
@@ -1352,7 +1368,7 @@ export function readReviewItems(payload: unknown): readonly ReviewItemView[] | u
     }
     const resources = strings(payload.resources)
     if (value.kind === "permission" && payload.type === "permission" && typeof payload.action === "string" && resources !== undefined)
-      return [{ ...base, kind: "permission", action: payload.action, resources }]
+      return [{ ...base, kind: "permission", action: payload.action, resources, ...permissionSave(payload.save) }]
     const ruleIDs = strings(payload.ruleIDs)
     const directories = strings(payload.directories)
     if (value.kind === "guardrail" && payload.type === "guardrail" && typeof payload.action === "string" && resources !== undefined && ruleIDs !== undefined &&
@@ -1376,8 +1392,89 @@ export function readForms(value: unknown): readonly FormView[] {
     const title = stringField(item.title)
     if (id === undefined || sessionID === undefined || title === undefined || !Array.isArray(item.fields)) return []
     const fields = item.fields.flatMap(readFormField)
-    return fields.length === 0 || fields.length !== item.fields.length ? [] : [{ id, sessionID, title, ...(recordField(item.metadata) === undefined ? {} : { metadata: recordField(item.metadata) }), fields }]
+    const assessment = readFormAssessment(item.assessment)
+    return fields.length === 0 || fields.length !== item.fields.length ? [] : [{ id, sessionID, title, ...(recordField(item.metadata) === undefined ? {} : { metadata: recordField(item.metadata) }), fields, ...(assessment === undefined ? {} : { assessment }) }]
   })
+}
+
+export function readFormAssessment(value: unknown): Form.Assessment | undefined {
+  const record = recordField(value)
+  if (!record || (record.mode !== "manual" && record.mode !== "auto" && record.mode !== "yolo") ||
+    typeof record.sourceSessionID !== "string" || !Array.isArray(record.fields)) return undefined
+  const fields = record.fields.flatMap((value: unknown): Form.FieldAssessment[] => {
+    const field = recordField(value)
+    if (!field || typeof field.key !== "string" ||
+      (field.status !== "pending" && field.status !== "assessed" && field.status !== "unavailable" && field.status !== "not_assessed") ||
+      typeof field.reason !== "string" || !field.reason.trim() || field.reason.length > 500) return []
+    const grades = Array.isArray(field.grades) ? field.grades.flatMap((value: unknown): Form.OptionGrade[] => {
+      const grade = recordField(value)
+      if (!grade || typeof grade.choice !== "string" || typeof grade.confidence !== "number" || !Number.isFinite(grade.confidence) ||
+        grade.confidence < 0 || grade.confidence > 1 || typeof grade.evidence !== "string" || !grade.evidence.trim() || grade.evidence.length > 500) return []
+      return [{ choice: grade.choice, confidence: grade.confidence, evidence: grade.evidence }]
+    }) : undefined
+    if (field.grades !== undefined && (!Array.isArray(field.grades) || grades?.length !== field.grades.length)) return []
+    const recommendation = field.recommendation === undefined ? undefined : stringList(field.recommendation)
+    if (field.recommendation !== undefined && (!Array.isArray(field.recommendation) || recommendation?.length !== field.recommendation.length)) return []
+    if (field.confidence !== undefined && (typeof field.confidence !== "number" || !Number.isFinite(field.confidence) || field.confidence < 0 || field.confidence > 1)) return []
+    return [{ key: field.key, status: field.status, reason: field.reason,
+      ...(grades === undefined ? {} : { grades }),
+      ...(recommendation === undefined ? {} : { recommendation }),
+      ...(field.confidence === undefined ? {} : { confidence: field.confidence }),
+    }]
+  })
+  return fields.length === record.fields.length ? { mode: record.mode, sourceSessionID: record.sourceSessionID, fields } : undefined
+}
+
+type FormReplySource = (typeof Form.ReplySource)["Encoded"]
+type DotsClientReplySource = Extract<FormReplySource, { kind: "dots-client" }>
+type DotsNativeReplySource = Extract<FormReplySource, { kind: "dots-native" }>
+export type FormReplySourceView = Exclude<FormReplySource, DotsClientReplySource | DotsNativeReplySource>
+  | Omit<DotsClientReplySource, "bindingID" | "principal">
+  | Pick<DotsNativeReplySource, "kind" | "rootSessionID" | "accessRevision">
+
+export function readFormReplySource(value: unknown): FormReplySourceView | undefined {
+  const source = recordField(value)
+  if (!source) return undefined
+  if (source.kind === "dots-native") {
+    if (["profile", "credentialID", "accountID", "environmentID", "connectionID", "clientID", "streamID", "requestID"].some((key) => {
+      const value = source[key]
+      return typeof value !== "string" || value.length === 0
+    }) || typeof source.rootSessionID !== "string" || !source.rootSessionID.startsWith("ses") ||
+      typeof source.accountGeneration !== "number" || !Number.isSafeInteger(source.accountGeneration) || source.accountGeneration < 0 ||
+      typeof source.accessRevision !== "number" || !Number.isSafeInteger(source.accessRevision) || source.accessRevision < 0) return undefined
+    return { kind: source.kind, rootSessionID: source.rootSessionID, accessRevision: source.accessRevision }
+  }
+  if (source.kind === "dots-delegation") {
+    if (typeof source.anchorSessionID !== "string" || !source.anchorSessionID.startsWith("ses") ||
+      typeof source.delegationID !== "string" || source.delegationID.length === 0 || source.delegationID.length > 256 ||
+      typeof source.exchangeID !== "string" || source.exchangeID.length === 0 || source.exchangeID.length > 256 ||
+      typeof source.revision !== "number" || !Number.isSafeInteger(source.revision) || source.revision < 1) return undefined
+    return { kind: source.kind, anchorSessionID: source.anchorSessionID, delegationID: source.delegationID, revision: source.revision, exchangeID: source.exchangeID }
+  }
+  if (source.kind === "dots-client") {
+    const principal = recordField(source.principal)
+    if (typeof source.anchorSessionID !== "string" || !source.anchorSessionID.startsWith("ses") ||
+      typeof source.bindingID !== "string" || source.bindingID.length === 0 || source.bindingID.length > 256 ||
+      typeof source.delegationID !== "string" || source.delegationID.length === 0 || source.delegationID.length > 256 ||
+      typeof source.exchangeID !== "string" || source.exchangeID.length === 0 || source.exchangeID.length > 256 ||
+      typeof source.revision !== "number" || !Number.isSafeInteger(source.revision) || source.revision < 1 ||
+      !principal || ["ownerID", "deviceID", "clientID", "grantID", "epoch"].some((key) => {
+        const field = principal[key]
+        return typeof field !== "string" || field.length === 0 || field.length > 256
+      })) return undefined
+    return { kind: source.kind, anchorSessionID: source.anchorSessionID, delegationID: source.delegationID, revision: source.revision, exchangeID: source.exchangeID }
+  }
+  if (source.kind !== "coordinator" || typeof source.coordinatorSessionID !== "string" ||
+    (source.groupID !== undefined && typeof source.groupID !== "string") ||
+    (source.via !== undefined && source.via !== "coordination" && source.via !== "yolo" && source.via !== "goal" && source.via !== "auto-answer") ||
+    (source.confidence !== undefined && (typeof source.confidence !== "number" || !Number.isFinite(source.confidence) || source.confidence < 0 || source.confidence > 1)) ||
+    (source.rationale !== undefined && (typeof source.rationale !== "string" || !source.rationale.trim() || source.rationale.length > 500))) return undefined
+  return { kind: source.kind, coordinatorSessionID: source.coordinatorSessionID,
+    ...(source.groupID === undefined ? {} : { groupID: source.groupID }),
+    ...(source.via === undefined ? {} : { via: source.via }),
+    ...(source.confidence === undefined ? {} : { confidence: source.confidence }),
+    ...(source.rationale === undefined ? {} : { rationale: source.rationale }),
+  }
 }
 
 function readFormField(value: unknown): readonly FormFieldView[] {
@@ -1444,7 +1541,7 @@ function readAssistantRetry(value: unknown): Extract<RemoteMessageView, { kind: 
 function applyStatus(view: SessionView, data: Record<string, unknown>, now: number): SessionView {
   const status = isRecord(data.status) ? data.status : {}
   if (status.type === "busy") return { ...view, status: "running", updatedAt: now }
-  if (status.type === "idle") return { ...clearAssistantRetry(view), status: "idle", executionStarted: undefined, updatedAt: now }
+  if (status.type === "idle") return { ...clearAssistantRetry(view), status: view.status === "failed" || view.status === "interrupted" ? view.status : "idle", executionStarted: undefined, updatedAt: now }
   if (status.type === "retry") {
     const assistant = view.messages.findLast((message) => message.kind === "assistant")
     return { ...(assistant?.kind !== "assistant" ? view : withAssistant(view, { assistantMessageID: assistant.id }, now, (message) => ({ ...message,
@@ -1755,12 +1852,32 @@ function replaceMessage(view: SessionView, message: RemoteMessageView): SessionV
 }
 
 function pushRequest(view: SessionView, request: PendingRequestView): SessionView {
-  return { ...view, requests: [...view.requests.filter((existing) => existing.id !== request.id), request] }
+  const projectEscalation = request.projectEscalation ?? view.projectEscalations?.[request.id]
+  const next = projectEscalation === undefined ? request : { ...request, projectEscalation }
+  return { ...view, requests: [...view.requests.filter((existing) => existing.id !== request.id), next] }
 }
 
 function removeRequest(view: SessionView, requestID: string | undefined): SessionView {
   if (requestID === undefined) return bump(view)
-  return { ...view, requests: view.requests.filter((request) => request.id !== requestID) }
+  const { [requestID]: _settled, ...escalations } = view.projectEscalations ?? {}
+  return { ...view, requests: view.requests.filter((request) => request.id !== requestID), projectEscalations: escalations }
+}
+
+const escalatedRequestKind = { question: "form", permission: "permission", review: "guardrail" } as const
+
+function attachProjectEscalation(view: SessionView, data: Record<string, unknown>): SessionView {
+  const escalated = readProjectEscalationEvent(data)
+  if (escalated === undefined) return view
+  return {
+    ...view,
+    projectEscalations: { ...view.projectEscalations, [escalated.requestID]: escalated.projectEscalation },
+    requests: view.requests.map((request) => request.id === escalated.requestID && request.kind === escalatedRequestKind[escalated.kind] ? { ...request, projectEscalation: escalated.projectEscalation } : request),
+  }
+}
+
+const projectEscalationOf = (value: Record<string, unknown>) => {
+  const projectEscalation = readProjectEscalation(value.coordinationEscalation)
+  return projectEscalation === undefined ? {} : { projectEscalation }
 }
 
 export function readProjectedMessage(value: unknown): RemoteMessageView | undefined {
@@ -1867,10 +1984,6 @@ function readGoal(value: Record<string, unknown>): NonNullable<SessionAutonomyVi
     noProgress: numberField(value.noProgress) ?? 0,
     maxNoProgress: numberField(value.maxNoProgress) ?? 0,
   }
-}
-
-function readYolo(value: unknown): boolean | undefined {
-  return typeof value === "boolean" ? value : undefined
 }
 
 function deliveryField(value: unknown): "steer" | "queue" {
@@ -2075,11 +2188,43 @@ export function readPermissionRequests(payload: unknown, now: number): readonly 
         id,
         action: stringField(item.action) ?? "unknown action",
         resources: stringList(item.resources),
+        ...permissionSave(item.save),
+        ...permissionMetadata(item.metadata),
         ...(readGuardrailProvenance(item.escalation) === undefined ? {} : { escalation: readGuardrailProvenance(item.escalation) }),
+        ...projectEscalationOf(item),
         askedAt: now,
       },
     ]
   })
+}
+
+function permissionSave(value: unknown): { readonly save?: readonly string[] } {
+  return Array.isArray(value) && value.length > 0 && value.every((item): item is string => typeof item === "string")
+    ? { save: value } : {}
+}
+
+function permissionMetadata(value: unknown): { readonly metadata?: Readonly<Record<string, unknown>> } {
+  if (!isRecord(value)) return {}
+  const metadata = Object.fromEntries(Object.entries(value).filter(([key, entry]) =>
+    ["connector", "connectorLabel", "tool"].includes(key) ? typeof entry === "string" : key === "requireHuman" && typeof entry === "boolean"))
+  return Object.keys(metadata).length ? { metadata } : {}
+}
+
+export function permissionDisplay(request: {
+  readonly action: string
+  readonly resources: readonly string[]
+  readonly save?: readonly string[]
+  readonly metadata?: Readonly<Record<string, unknown>>
+}) {
+  const action = toolDisplayName(request.action, { connector: request.resources[0], ...request.metadata })
+  const save = request.metadata?.requireHuman === true ? [] : request.save ?? []
+  return {
+    action,
+    resources: request.resources.map(escapeDisplayText),
+    always: save.length === 0 ? undefined : save.length === 1 && save[0] === "*"
+      ? `Allow ${action} for all resources in this Session.`
+      : `Allow ${action} for these resource patterns in this Session: ${save.map(escapeDisplayText).join(", ")}`,
+  }
 }
 
 export function readGuardrailRequests(payload: unknown, now: number): readonly PendingRequestView[] {
@@ -2100,6 +2245,7 @@ export function readGuardrailRequests(payload: unknown, now: number): readonly P
         hardReview: item.hardReview === true,
         ...(readGuardrailProvenance(item.escalation) === undefined ? {} : { escalation: readGuardrailProvenance(item.escalation) }),
         ...(isRecord(item.metadata) ? { metadata: item.metadata } : {}),
+        ...projectEscalationOf(item),
         askedAt: now,
       },
     ]
@@ -2107,7 +2253,11 @@ export function readGuardrailRequests(payload: unknown, now: number): readonly P
 }
 
 export function readFormRequests(payload: unknown, now: number): readonly Extract<PendingRequestView, { kind: "form" }>[] {
-  return readForms(payload).map((form) => ({ kind: "form", id: form.id, form, askedAt: now }))
+  const raw = Array.isArray(payload) ? payload : []
+  return readForms(payload).map((form) => {
+    const source = raw.find((item) => isRecord(item) && item.id === form.id)
+    return { kind: "form", id: form.id, form, ...(isRecord(source) ? projectEscalationOf(source) : {}), askedAt: now }
+  })
 }
 
 export function readCapturedChangesPage(value: unknown): RemoteCapturedChangesPage | undefined {

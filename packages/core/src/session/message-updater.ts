@@ -1,6 +1,7 @@
 import { castDraft, produce, type WritableDraft } from "immer"
 import { DateTime, Effect } from "effect"
 import { Guardrail } from "@ycoding-ai/schema/guardrail"
+import { ToolInvocation } from "@ycoding-ai/schema/tool-invocation"
 import { SessionEvent } from "./event"
 import { SessionMessage } from "./message"
 
@@ -273,6 +274,15 @@ export function update(adapter: Adapter, event: UpdaterEvent) {
     yield* SessionEvent.match(event, {
       "session.created": () => Effect.void,
       "session.profile.bound": () => Effect.void,
+      "session.dots.access.changed": () => Effect.void,
+      "session.dots.binding.bound": () => Effect.void,
+      "session.dots.binding.unbound": () => Effect.void,
+      "session.dots.device-delegation.created": () => Effect.void,
+      "session.dots.device-delegation.revoked": () => Effect.void,
+      "session.dots.exchange.created": () => Effect.void,
+      "session.dots.instruction.rejected": () => Effect.void,
+      "session.dots.decision.settled": () => Effect.void,
+      "session.dots.report.recorded": () => Effect.void,
       "session.guardrail.approved": () => Effect.void,
       "session.guardrail.decided": () => Effect.void,
       "session.decision.audited": () => Effect.void,
@@ -364,7 +374,7 @@ export function update(adapter: Adapter, event: UpdaterEvent) {
       "session.execution.interrupted": () => clearCurrentRetry,
       "session.instructions.updated": () => Effect.void,
       "session.context.observed": (event) => {
-        const metadata = { contextSource: event.data.source }
+        const metadata = { contextSource: event.data.source, ...(event.data.dots === undefined ? {} : { dotsCoordination: event.data.dots }) }
         if (event.data.source === "team-view")
           return adapter.appendMessage(
             SessionMessage.Synthetic.make({
@@ -407,6 +417,7 @@ export function update(adapter: Adapter, event: UpdaterEvent) {
             skill: event.data.id,
             name: event.data.name,
             text: event.data.text,
+            directory: event.data.directory,
             conflicts: event.data.conflicts ?? { skills: [], instructions: [] },
             artifact: event.data.artifact,
             metadata: event.metadata,
@@ -558,7 +569,7 @@ export function update(adapter: Adapter, event: UpdaterEvent) {
       "session.text.started": (event) => {
         return updateOwnedAssistant(event.data.assistantMessageID, (draft) => {
           draft.content.push(
-            castDraft(SessionMessage.AssistantText.make({ type: "text", text: "", phase: event.data.phase })),
+            castDraft(SessionMessage.AssistantText.make({ type: "text", text: "", phase: event.data.phase, time: { created: event.created } })),
           )
         })
       },
@@ -574,6 +585,8 @@ export function update(adapter: Adapter, event: UpdaterEvent) {
           if (match) {
             match.text = event.data.text
             match.phase = event.data.phase
+            match.breaks = event.data.breaks?.map((boundary) => ({ ...boundary }))
+            if (match.time) match.time.completed = event.created
           }
         })
       },
@@ -621,8 +634,18 @@ export function update(adapter: Adapter, event: UpdaterEvent) {
         return updateOwnedAssistant(event.data.assistantMessageID, (draft) => {
           const match = latestTool(draft, event.data.callID)
           if (match && match.state.status === "running") {
-            match.state.structured = event.data.structured
+            match.state.structured = match.name === "execute"
+              ? ToolInvocation.mergeStructured(match.state.structured, event.data.structured)
+              : event.data.structured
             match.state.content = [...event.data.content]
+          }
+        })
+      },
+      "session.tool.invocation-settled": (event) => {
+        return updateOwnedAssistant(event.data.assistantMessageID, (draft) => {
+          const match = latestTool(draft, event.data.callID)
+          if (match?.name === "execute" && match.state.status === "running") {
+            match.state.structured = ToolInvocation.settle(match.state.structured, event.data.invocation)
           }
         })
       },
@@ -637,7 +660,9 @@ export function update(adapter: Adapter, event: UpdaterEvent) {
               SessionMessage.ToolStateCompleted.make({
                 status: "completed",
                 input: match.state.input,
-                structured: event.data.structured,
+                structured: match.name === "execute"
+                  ? ToolInvocation.mergeStructured(match.state.structured, event.data.structured)
+                  : event.data.structured,
                 content: [...event.data.content],
                 result: event.data.result,
               }),

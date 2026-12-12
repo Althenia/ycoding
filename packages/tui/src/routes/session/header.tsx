@@ -8,6 +8,7 @@ import { LocalContext } from "../../context/local"
 import { useRoute } from "../../context/route"
 import { useTheme } from "../../context/theme"
 import { getGlyph } from "../../ui/glyph"
+import { truncateFilePath } from "../../ui/file-path"
 import { Locale } from "../../util/locale"
 import { formatDuration } from "../../util/format"
 import { stringWidth } from "../../util/string-width"
@@ -17,6 +18,9 @@ import { DOT_TRAIL_FRAMES, Spinner } from "../../component/spinner"
 export type SessionHeaderOperationalState =
   // Penpot's resting frame displays the existing working state with its elapsed value.
   | { type: "ready" }
+  | { type: "pending" }
+  | { type: "family-running" }
+  | { type: "supervising" }
   | { type: "working"; elapsed?: number; startedAt?: number }
   | { type: "thinking"; elapsed?: number; startedAt?: number }
   | { type: "tool-running"; elapsed?: number; startedAt?: number }
@@ -69,10 +73,11 @@ const SEGMENT_HINT: Partial<Record<SessionHeaderSegmentKey, { command: string; v
   variant: { command: "variant.cycle", verb: "cycle" },
 }
 
-export function headerModelLabel(input: { providerID?: string; modelID?: string; name?: string }) {
+export function headerModelLabel(input: { providerID?: string; providerName?: string; modelID?: string; name?: string }) {
   const id = input.modelID ?? input.name ?? ""
   const resolvedName = input.name ?? Locale.titlecase(id.replaceAll("-", " "))
-  return input.providerID ? `${input.providerID}/${resolvedName}` : resolvedName
+  const providerDisplay = input.providerName ?? input.providerID
+  return providerDisplay ? `${providerDisplay}/${resolvedName}` : resolvedName
 }
 
 /**
@@ -114,13 +119,31 @@ export function headerSegments(input: SessionHeaderIdentity & { width: number; a
     ],
     ["variant", input.variant],
   ]
+  const segments = ordered.flatMap(([key, label]) => (label ? [{ key, label }] : []))
+  const pathWidth = Math.min(
+    Math.floor(input.width / 3),
+    (input.availableWidth ?? input.width) -
+      stringWidth(
+        segments
+          .filter((segment) => segment.key !== "path")
+          .map((segment) => segment.label)
+          .join(" · "),
+      ) -
+      (segments.length > 1 ? 3 : 0),
+  )
   return (["path", "branch", "agent", "variant"] as const).reduce(
     (segments, key) =>
       input.availableWidth !== undefined &&
       stringWidth(segments.map((segment) => segment.label).join(" · ")) > input.availableWidth
         ? segments.filter((segment) => segment.key !== key)
         : segments,
-    ordered.flatMap(([key, label]) => (label ? [{ key, label }] : [])),
+    segments.flatMap((segment) =>
+      segment.key !== "path"
+        ? [segment]
+        : pathWidth < 4
+          ? []
+          : [{ ...segment, label: truncateFilePath(segment.label, pathWidth) }],
+    ),
   )
 }
 
@@ -159,6 +182,9 @@ export function headerStatusLabel(
   if (state.type === "retry-scheduled")
     return `${state.attempt - 1} failed · retry ${state.attempt} · in ${Math.max(0, Math.ceil((state.at - now) / 1_000))}s`
   if (state.type === "retrying") return `retrying · attempt ${state.attempt}`
+  if (state.type === "pending") return "pending"
+  if (state.type === "family-running") return "running background work"
+  if (state.type === "supervising") return "supervising"
   if (
     state.type === "working" ||
     state.type === "thinking" ||
@@ -275,7 +301,7 @@ export function Header(
     props.connection ?? headerStatusLabel(state(), dimensions().width, identity().runningShells, now())
   const spinning = () =>
     !props.connection &&
-    ((effectiveOperational().type === "working" && !props.subagent) || effectiveOperational().type === "retrying")
+    ((effectiveOperational().type === "working" && !props.subagent) || effectiveOperational().type === "family-running" || effectiveOperational().type === "retrying")
   const brandWidth = () =>
     stringWidth(
       props.sideChat ? "BTW" : props.subagent ? `${getGlyph("subagent").glyph} subagent` : `v${InstallationVersion}`,
@@ -295,7 +321,7 @@ export function Header(
       ),
       path: identity().path,
       branch: identity().branch,
-      agent: identity().agent,
+      agent: props.sideChat ? undefined : identity().agent,
       profile: identity().profile,
       model: identity().model,
       daybreak: identity().daybreak,
@@ -429,8 +455,12 @@ function resolveIdentity(props: SessionHeaderIdentity): ResolvedSessionHeaderIde
   const model = data.location.model
     .list(session.location)
     ?.find((item) => item.providerID === sessionModel.providerID && item.id === sessionModel.id)
+  const provider = data.location.provider
+    .list(session.location)
+    ?.find((item) => item.id === sessionModel.providerID)
   const modelLabel = headerModelLabel({
     providerID: model?.providerID ?? sessionModel.providerID,
+    providerName: provider?.name,
     modelID: sessionModel.id,
     name: model?.name,
   })
@@ -440,7 +470,8 @@ function resolveIdentity(props: SessionHeaderIdentity): ResolvedSessionHeaderIde
     profile: props.profile ?? sessionModel.profile,
     model: props.model ?? modelLabel,
     variant: props.variant ?? sessionModel.variant,
-    runningShells: data.shell.list(session.location).filter((shell) => shell.status === "running").length,
+    runningShells: data.shell.listFamily(session.id).filter((shell) => shell.status === "running" && typeof shell.metadata.sessionID === "string" &&
+      [session.id, ...data.session.family(session.id)].includes(shell.metadata.sessionID)).length,
   }
 }
 

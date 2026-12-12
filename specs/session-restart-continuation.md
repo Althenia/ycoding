@@ -67,7 +67,10 @@ Teardown ordering makes suspension observe exactly the work a restart interrupts
 
 1. The HTTP server closes all connections; no new work can arrive.
 2. `suspendActiveSessions` snapshots `SessionExecution.active` and sets `time_suspended` for each.
-3. Session execution teardown interrupts the still-running drains.
+3. `SessionExecution.shutdown` interrupts the still-running drains with reason `shutdown`, waits for each to settle, and starts no drain afterwards.
+4. Layer teardown releases Locations and their plugins, agents, tools, and shells.
+
+Every server mode runs step 3 before layer teardown. Layer teardown does not order Location release after the execution layer, so a drain still running then could start a step after its Location's plugin agents were removed and fail with `Agent not found` instead of being interrupted.
 
 A SIGKILL runs none of this: nothing is suspended. The next managed startup closes the open step and execution as interrupted and recovers managed child tasks by the same rules as after a graceful shutdown.
 
@@ -107,14 +110,17 @@ A child was interrupted by a restart when its latest execution lifecycle event i
 
 | Task at startup                                                          | Result                                                                                                                                                                                                                                               |
 | ------------------------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `supervising` with attached ownership | Unchanged; no wake, replay or loss |
 | `waiting` with a complete durable question                               | Unchanged                                                                                                                                                                                                                                            |
 | `waiting` without a complete question, or `cancelling`                   | `lost`; the notification waits until the parent next starts                                                                                                                                                                                         |
 | `starting` with admitted input                                           | `started`, claimed by this server, and woken                                                                                                                                                                                                         |
 | Interrupted, with unsettled tool calls                                   | Still-`running` calls fail with an unknown-effect error and are never retried; the task waits on a recovery question owned by a durable `recovery` review item; the parent is notified and woken                                                     |
 | Interrupted or with admitted input, after an automatic recovery whose step never completed | `lost`; no second automatic recovery until a step completes after the previous one                                                                                                               |
-| Interrupted, last step ended with non-whitespace text and no local tool continuation, no admitted input | `completed` with that text as the excerpt; no new step                                                                                                     |
+| Interrupted, last step ended with non-whitespace text and no local tool continuation, no admitted input | `supervising` while attached ownership remains, otherwise `completed`, with that text as the excerpt; no new step                                                                                                     |
 | Interrupted, or with admitted input, otherwise                           | `resumed`: claimed by this server, the parent is notified and woken, and one forced drain runs a new step from projected history with no synthetic prompt                                                                                            |
 | Anything else, including a user interruption                             | `lost`                                                                                                                                                                                                                                               |
+
+A step that runs from projected history without newly promoted input, including the recovered step, omits from its provider request each trailing assistant message that has no tool part and either failed or holds no non-whitespace text. Projected history keeps these messages. The request therefore ends on the preceding user or tool turn, plus any chronological system update, and no provider receives the interrupted output as an assistant prefill.
 
 Every recovery transition commits in one transaction guarded by the task revision and owner claim, so repeated or concurrent startup passes record it once. Restart-loss events keep the fixed ID `evt_task_restart_lost_<child>_<revision>`, and automatic recoveries use `evt_task_restart_resumed_<child>_<revision>`.
 
@@ -122,7 +128,7 @@ A drain runs a managed child only while this process holds its claim. A claim le
 
 ### Human-only recovery decision
 
-The `recovery` review item lists the interrupted calls by message ID, call ID, and tool name; it carries no tool input. Recovery records the failed calls, the question, and the item in one transaction while it holds the family review lock. Like sleep-entry conversions, recovery holds may exceed `max_pending_reviews`; every new deferral is still rejected while the family is at or above the cap. Only `session.review.decide` with `{ kind: "recovery", choice: "continue" | "stop" }` settles it. YOLO levels, goals, sleep, the decision model, question timeouts, and the parent's `subagent_control answer` cannot answer the question it owns, and the open item pauses goal continuation and blocks completion receipts like any open review item.
+The `recovery` review item lists the interrupted calls by message ID, call ID, and tool name; it carries no tool input. Recovery records the failed calls, the question, and the item in one transaction while it holds the family review lock. Like sleep-entry conversions, recovery holds may exceed `max_pending_reviews`; every new deferral is still rejected while the family is at or above the cap. Only `session.review.decide` with `{ kind: "recovery", choice: "continue" | "stop" }` settles it. Autonomy modes, goals, sleep, the decision model, question timeouts, and the parent's `subagent_control answer` cannot answer the question it owns, and the open item pauses goal continuation and blocks completion receipts like any open review item.
 
 - Continue admits a steer from the user stating that the interrupted calls' effects are unknown, answers the question, claims the task, records the decision, and wakes the child. The interrupted calls are excluded from later recovery questions.
 - Stop records the task as `lost`, notifies and wakes the parent, and records the decision. A stopped child exposes `stoppedRecovery.itemID` on task reads. While stopped, `subagent_control send`, plugin recovery, admitted inputs, and later startups cannot run it. The same item accepts exactly one later human `continue`, which admits the user's steer, restarts the task, and wakes it; every other repeated decision is a conflict.

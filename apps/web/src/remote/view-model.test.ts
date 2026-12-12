@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test"
 import type { ShellOutputFetch, ShellOutputView } from "./projection"
 import {
+  familyTaskActivity,
   latestPromptProcessing,
   promptReceipt,
   telemetryConsentNoticeView,
@@ -23,6 +24,13 @@ import {
   sessionListRefreshNotice,
   sessionStateChips,
   keepAwakeIndicator,
+  modelEffortNotice,
+  providerProfileMethod,
+  providerProfileRefreshVisible,
+  providerProfileView,
+  attachConfirmationValid,
+  detachConfirmationValid,
+  dotsConnectionView,
   shellOutputPaging,
   sessionProjectLabel,
   connectionLabel,
@@ -34,7 +42,131 @@ import {
   type RemoteSessionSummary,
 } from "./view-model"
 
+test("family task activity separates running, waiting and supervising ownership", () => {
+  for (const state of ["starting", "running", "cancelling"]) expect(familyTaskActivity([{ state }])).toEqual({ running: true, waiting: 0, supervising: false })
+  expect(familyTaskActivity([{ state: "waiting" }])).toEqual({ running: false, waiting: 1, supervising: false })
+  expect(familyTaskActivity([{ state: "supervising" }])).toEqual({ running: false, waiting: 0, supervising: true })
+  expect(familyTaskActivity([{ state: "supervising" }, { state: "running" }])).toEqual({ running: true, waiting: 0, supervising: false })
+  expect(familyTaskActivity([{ state: "completed" }])).toEqual({ running: false, waiting: 0, supervising: false })
+})
+
+test("only known available models without offered effort explain their settings", () => {
+  expect(modelEffortNotice({ known: true, blocked: false, variants: 0 })).toBe("This model has no adjustable effort; it uses its own settings.")
+  expect(modelEffortNotice({ known: true, blocked: false, variants: 1 })).toBeUndefined()
+  expect(modelEffortNotice({ known: false, blocked: false, variants: 0 })).toBeUndefined()
+  expect(modelEffortNotice({ known: true, blocked: true, variants: 0 })).toBeUndefined()
+  expect(modelEffortNotice({ known: true, blocked: true, variants: 2 })).toBeUndefined()
+})
+
+test("provider profile refresh is offered only after failure without an active attempt", () => {
+  expect(providerProfileRefreshVisible({ phase: "unknown", hasAttempt: true })).toBe(false)
+  expect(providerProfileRefreshVisible({ phase: "failed", hasAttempt: true })).toBe(false)
+  expect(providerProfileRefreshVisible({ phase: "unknown", hasAttempt: false })).toBe(true)
+  expect(providerProfileRefreshVisible({ phase: "failed", hasAttempt: false })).toBe(true)
+  expect(providerProfileRefreshVisible({ phase: "unsupported", hasAttempt: false })).toBe(true)
+  expect(providerProfileRefreshVisible({ phase: "pending", hasAttempt: true })).toBe(false)
+  expect(providerProfileRefreshVisible({ phase: "ready", hasAttempt: false })).toBe(false)
+})
+
+test("provider profiles show kind and connection state", () => {
+  const profile = (kind: "oauth" | "key", status: "connected" | "expired" | "refresh_failed", message?: string) => ({ name: "work", active: true, kind, status, ...(message ? { message } : {}) })
+  expect(providerProfileView(profile("oauth", "connected"))).toEqual({ kind: "OAuth", state: "Connected", tone: "ok", canRefresh: true })
+  expect(providerProfileView(profile("oauth", "expired"))).toEqual({ kind: "OAuth", state: "Expired", tone: "warning", canRefresh: true })
+  expect(providerProfileView(profile("oauth", "refresh_failed", "invalid_grant"))).toEqual({ kind: "OAuth", state: "Refresh failed: invalid_grant", tone: "danger", canRefresh: true })
+  expect(providerProfileView(profile("oauth", "refresh_failed"))).toMatchObject({ state: "Refresh failed" })
+  expect(providerProfileView(profile("key", "connected"))).toEqual({ kind: "API key", state: "Connected", tone: "ok", canRefresh: false })
+})
+
+test("reconnect and key replacement pick the matching available method", () => {
+  const methods = [{ type: "oauth" as const, id: "off", label: "Off", available: false }, { type: "key" as const, label: "API key", available: true }, { type: "oauth" as const, id: "browser", label: "Browser", available: true }, { type: "command" as const, id: "cmd", label: "Command", available: true }]
+  expect(providerProfileMethod({ kind: "oauth" }, methods)?.id).toBe("browser")
+  expect(providerProfileMethod({ kind: "key" }, methods)?.type).toBe("key")
+  expect(providerProfileMethod({ kind: "oauth" }, [methods[0]!, methods[1]!])).toBeUndefined()
+  expect(providerProfileMethod({ kind: "key" }, [methods[0]!, { ...methods[1]!, available: false }])).toBeUndefined()
+})
+
+describe("Dots connection display", () => {
+  const status = { access: { enabled: true, revision: 3 }, configuration: { ready: true, profile: "native-test" }, connection: { state: "connecting" as const, hostname: "test-computer" } }
+  const input = { status, online: true, loading: false, refreshing: false, pending: false }
+  test("separates access, configured profile and actual transport", () => {
+    for (const state of ["unavailable", "off", "connecting", "connected", "error"] as const) {
+      expect(dotsConnectionView({ ...input, status: { ...status, connection: { ...status.connection, state } } })).toMatchObject({
+        computer: "test-computer", profile: "native-test", configuration: "Ready", access: "On", transport: { unavailable: "Unavailable", off: "Off", connecting: "Connecting", connected: "Connected", error: "Error" }[state], action: "Disconnect", canChange: true,
+      })
+    }
+    expect(dotsConnectionView({ ...input, status: { ...status, access: { enabled: false, revision: 3 }, connection: { state: "connected" } } })).toMatchObject({ access: "Off", transport: "Connected", action: "Connect" })
+  })
+  test("keeps configuration and connection errors separate and permits disconnect when configuration breaks", () => {
+    expect(dotsConnectionView({ ...input, status: { ...status, configuration: { ready: false, message: "Select an OAuth profile" }, connection: { state: "error", message: "Native transport stopped" } } })).toMatchObject({
+      profile: "Unreported", configuration: "Not ready", configurationMessage: "Select an OAuth profile", transport: "Error", connectionMessage: "Native transport stopped", action: "Disconnect", canChange: true,
+    })
+    expect(dotsConnectionView({ ...input, status: { ...status, access: { enabled: false, revision: 3 }, configuration: { ready: false } } })).toMatchObject({ action: "Connect", canChange: false })
+  })
+  test("missing, pending, offline and failed reads never invent current access or permit changes", () => {
+    expect(dotsConnectionView({ ...input, status: undefined })).toMatchObject({ access: "Unreported", transport: "Unreported", profile: "Unreported", canChange: false })
+    for (const override of [{ online: false }, { loading: true }, { pending: true }, { error: "Read failed" }] as const) expect(dotsConnectionView({ ...input, ...override }).canChange).toBe(false)
+    expect(dotsConnectionView({ ...input, pending: true }).notice).toBe("Changing Dots access…")
+    expect(dotsConnectionView({ ...input, online: false }).notice).toContain("Reconnect")
+    expect(dotsConnectionView({ ...input, error: "Read failed" }).notice).toContain("Refresh")
+  })
+  test("a background refresh keeps retained status actionable and is reported separately", () => {
+    const attachable = { ...status, computer: { state: "detached" as const } }
+    const refreshed = dotsConnectionView({ ...input, status: attachable, refreshing: true })
+    expect(refreshed).toMatchObject({ refreshing: true, canChange: true, canAttach: true, notice: undefined })
+    expect(dotsConnectionView({ ...input, status: attachable })).toMatchObject({ refreshing: false, canChange: true, canAttach: true })
+    const initial = dotsConnectionView({ ...input, status: undefined, loading: true })
+    expect(initial).toMatchObject({ refreshing: false, canChange: false, canAttach: false, notice: "Loading Dots connection…" })
+    const blocked = (override: Partial<typeof input> & { error?: string }) => dotsConnectionView({ ...input, status: attachable, refreshing: true, ...override })
+    expect(blocked({ pending: true })).toMatchObject({ canChange: false, canAttach: false, notice: "Changing Dots access…" })
+    expect(blocked({ error: "Read failed" })).toMatchObject({ canChange: false, canAttach: false })
+    expect(blocked({ online: false })).toMatchObject({ canChange: false, canAttach: false })
+  })
+  test("an attach confirmation survives refreshes and is invalidated only by a settled change of target, access, connectivity or read", () => {
+    const target = { dotID: "dot-a", threadID: "thread-a", environmentID: "env-a", revision: "a".repeat(64) }
+    const detached = { ...status, computer: { state: "detached" as const, target } }
+    const valid = (override: Partial<Parameters<typeof attachConfirmationValid>[0]> = {}) => attachConfirmationValid({ status: detached, online: true, target, ...override })
+    expect(valid()).toBe(true)
+    expect(valid({ status: { ...detached, computer: { state: "detached", target: { ...target } } } })).toBe(true)
+    expect(valid({ status: { ...detached, computer: { state: "detached", target: { ...target, revision: "b".repeat(64) } } } })).toBe(false)
+    expect(valid({ status: { ...detached, computer: { state: "detached" } } })).toBe(false)
+    expect(valid({ status: { ...detached, computer: { state: "attached", target } } })).toBe(false)
+    expect(valid({ status: { ...detached, access: { enabled: false, revision: 4 } } })).toBe(false)
+    expect(valid({ status: undefined })).toBe(false)
+    expect(valid({ online: false })).toBe(false)
+    expect(valid({ error: "Read failed" })).toBe(false)
+    expect(attachConfirmationValid({ status: { ...status, computer: { state: "detached" } }, online: true })).toBe(true)
+  })
+  test("shows this computer's executor only while access is on", () => {
+    const view = (computer: { state: "attached" | "detached" | "unavailable"; message?: string } | undefined, enabled = true) =>
+      dotsConnectionView({ ...input, status: { ...status, access: { enabled, revision: 3 }, ...(computer ? { computer } : {}) } })
+    expect(view({ state: "attached" }).executor).toEqual({ label: "Attached" })
+    expect(view({ state: "detached" }).executor).toEqual({ label: "Not attached" })
+    expect(view({ state: "unavailable", message: "Executor is starting" }).executor).toEqual({ label: "Unavailable", message: "Executor is starting" })
+    expect(view({ state: "attached", message: "Ignored when healthy" }).executor).toEqual({ label: "Attached", message: "Ignored when healthy" })
+    expect(view({ state: "attached" }, false).executor).toBeUndefined()
+    expect(view({ state: "detached" }, false).executor).toBeUndefined()
+    expect(view(undefined).executor).toBeUndefined()
+    expect(dotsConnectionView({ ...input, status: undefined }).executor).toBeUndefined()
+  })
+  test("offers attach only when detached, idle and online, and states the consequence", () => {
+    const view = (state: "attached" | "detached" | "unavailable", override: { readonly online?: boolean; readonly loading?: boolean; readonly pending?: boolean; readonly error?: string } = {}, enabled = true) =>
+      dotsConnectionView({ ...input, ...override, status: { ...status, access: { enabled, revision: 3 }, computer: { state } } })
+    expect(view("detached")).toMatchObject({ canAttach: true, attachAction: "Use this computer for Dots tasks" })
+    expect(view("detached").attachConfirmation).toContain("stay connected")
+    expect(view("detached").attachConfirmation).toContain("Other computers")
+    expect(view("detached").attachConfirmation).toContain("ChatGPT")
+    expect(view("attached").canAttach).toBe(false)
+    expect(view("unavailable").canAttach).toBe(false)
+    expect(view("detached", {}, false).canAttach).toBe(false)
+    for (const override of [{ online: false }, { loading: true }, { pending: true }, { error: "Read failed" }] as const) expect(view("detached", override).canAttach).toBe(false)
+    expect(dotsConnectionView({ ...input, status: { ...status } }).canAttach).toBe(false)
+    expect(dotsConnectionView({ ...input, status: undefined }).canAttach).toBe(false)
+  })
+})
+
 test("keep-awake chrome is absent until settled or off and distinguishes active, held, unsupported, and failed states", () => {
+  expect(keepAwakeIndicator({ read: "ready", status: { state: "on", lid: "on", display: "on", activity: "error" } })).toMatchObject({ label: "keep-awake on · lid held · display on · activity error", tone: "danger" })
+  expect(keepAwakeIndicator({ read: "ready", status: { state: "on", lid: "on", activity: "unsupported" } })).toMatchObject({ tone: "attention" })
   for (const read of ["idle", "loading"] as const) expect(keepAwakeIndicator({ read })).toBeUndefined()
   expect(keepAwakeIndicator({ read: "ready", status: { state: "off" } })).toBeUndefined()
   expect(keepAwakeIndicator({ read: "ready", status: { state: "on", manual: true, lid: "on" } })).toMatchObject({ label: "keep-awake on · lid held", tone: "success" })
@@ -248,25 +380,31 @@ describe("sessionStateChips", () => {
     ...overrides,
   })
 
-  test("always reports YOLO on or off when autonomy is known and never invents a guardrail chip", () => {
-    const labels = sessionStateChips(session({})).map((chip) => chip.label)
-    expect(labels).toContain("YOLO off")
+  const manualAll = { permissions: "manual", guardrails: "manual", answers: "manual" } as const
+
+  test("always reports the Autonomous state when autonomy is known and never invents a guardrail chip", () => {
+    const labels = sessionStateChips(session(manualAll)).map((chip) => chip.label)
+    expect(labels).toContain("Autonomous Manual")
     expect(labels).not.toContain("goal")
     expect(labels.some((label) => label.startsWith("Guardrails"))).toBe(false)
   })
 
-  test("uses the TUI autonomy vocabulary in heading order", () => {
-    expect(sessionStateChips(session({ yolo: true, goalActive: true, asleep: true, autoPermission: true, autoGuardrail: true, autoAnswer: true })))
-      .toEqual([{ label: "YOLO on", tone: "attention" }, { label: "goal", tone: "neutral" }, { label: "asleep", tone: "success" }, { label: "auto-permission", tone: "neutral" }, { label: "auto-guardrail", tone: "neutral" }, { label: "auto-answer", tone: "neutral" }])
-    expect(sessionStateChips(session({ asleep: true })).map((chip) => chip.label)).toEqual(["YOLO off", "asleep"])
+  test("reports effective category modes in heading order before goal and sleep", () => {
+    expect(sessionStateChips(session({ permissions: "yolo", guardrails: "yolo", answers: "yolo", goalActive: true, asleep: true })))
+      .toEqual([{ label: "Autonomous YOLO", tone: "attention" }, { label: "goal", tone: "neutral" }, { label: "asleep", tone: "success" }])
+    expect(sessionStateChips(session({ permissions: "auto", guardrails: "auto", answers: "auto" }))).toEqual([{ label: "Autonomous Auto", tone: "neutral" }])
+    expect(sessionStateChips(session({ permissions: "auto", guardrails: "yolo", answers: "manual", asleep: true })))
+      .toEqual([{ label: "Permissions Auto", tone: "neutral" }, { label: "Guardrails YOLO", tone: "attention" }, { label: "Answers Manual", tone: "neutral" }, { label: "asleep", tone: "success" }])
+    expect(sessionStateChips(session({ ...manualAll, asleep: true })).map((chip) => chip.label)).toEqual(["Autonomous Manual", "asleep"])
     expect(sessionStateChips(session({ autonomy: undefined }))).toEqual([])
+    expect(sessionStateChips(session({}))).toEqual([])
   })
 
   test("keeps session state chips separate from agent and model metadata", () => {
     const labels = sessionStateChips(
-      session({ yolo: true, agent: "god", model: "openai/gpt-5", status: "running" }),
+      session({ permissions: "yolo", guardrails: "yolo", answers: "yolo", agent: "god", model: "openai/gpt-5", status: "running" }),
     ).map((chip) => chip.label)
-    expect(labels).toContain("YOLO on")
+    expect(labels).toContain("Autonomous YOLO")
     expect(labels).not.toContain("god")
     expect(labels).not.toContain("openai/gpt-5")
     expect(labels).toContain("Running")
@@ -280,9 +418,9 @@ describe("sessionStateChips", () => {
   })
 
   test("leads a failed Session with a neutral Failed chip", () => {
-    const chips = sessionStateChips(session({ status: "failed", goalActive: true }))
+    const chips = sessionStateChips(session({ ...manualAll, status: "failed", goalActive: true }))
     expect(chips[0]).toEqual({ label: "Failed", tone: "neutral" })
-    expect(chips.map((chip) => chip.label)).toEqual(["Failed", "YOLO off", "goal"])
+    expect(chips.map((chip) => chip.label)).toEqual(["Failed", "Autonomous Manual", "goal"])
   })
 
   test("only attention roots outside the failed set make the Sessions navigation wait", () => {
@@ -324,7 +462,7 @@ describe("workspaceLabels", () => {
   test("adds the parent folder only where two workspaces would share a label", () => {
     const labels = workspaceLabels([
       { id: "w1", projectID: "p1", directory: "/Users/me/Project/ycoding" },
-      { id: "w2", projectID: "p1", directory: "/Users/me/Project/ycoding.worktrees/office" },
+      { id: "w2", projectID: "p1", directory: "/Users/me/.local/share/ycoding/worktrees/repo_abc/office" },
       { id: "w3", projectID: "p2", directory: "/Users/me/Archive/ycoding" },
       { id: "w4", projectID: "p1", directory: "/Users/me/Project/ycoding/packages/schema" },
     ])
@@ -745,5 +883,37 @@ describe("shell output paging", () => {
     expect(paging.canRequest).toBe(true)
     expect(paging.status.kind).toBe("stalled")
     expect(paging.status.kind === "stalled" ? paging.status.label : "").toContain("incomplete character")
+  })
+})
+
+describe("Dots computer detachment view", () => {
+  const input = { status: undefined, online: true, loading: false, refreshing: false, pending: false } as const
+  const status = (state: "attached" | "detached" | "unavailable" | "removed", enabled = true) =>
+    ({ access: { enabled, revision: 1 }, configuration: { ready: true }, connection: { state: "connected" }, computer: { state } }) as const
+  test("offers detach only when attached, idle and online, and states the consequence", () => {
+    const view = (state: "attached" | "detached" | "unavailable" | "removed", override: { readonly online?: boolean; readonly loading?: boolean; readonly pending?: boolean; readonly error?: string } = {}, enabled = true) =>
+      dotsConnectionView({ ...input, status: status(state, enabled), ...override })
+    expect(view("attached")).toMatchObject({ canDetach: true, detachAction: "Detach this computer from Dots tasks" })
+    expect(view("attached").detachConfirmation).toContain("stop running Dots tasks")
+    for (const state of ["detached", "unavailable", "removed"] as const) expect(view(state).canDetach).toBe(false)
+    expect(view("attached", {}, false).canDetach).toBe(false)
+    for (const override of [{ online: false }, { loading: true }, { pending: true }, { error: "Read failed" }] as const) expect(view("attached", override).canDetach).toBe(false)
+    expect(dotsConnectionView({ ...input, status: undefined }).canDetach).toBe(false)
+  })
+  test("a detach confirmation is valid only for the exact attached target", () => {
+    const target = { dotID: "dot-a", threadID: "thread-a", environmentID: "env-a", revision: "a".repeat(64) }
+    const attached = { ...status("attached"), computer: { state: "attached", target } } as const
+    expect(detachConfirmationValid({ status: attached, online: true, target })).toBe(true)
+    expect(detachConfirmationValid({ status: attached, online: true, target: { ...target, revision: "b".repeat(64) } })).toBe(false)
+    expect(detachConfirmationValid({ status: status("detached"), online: true })).toBe(false)
+    expect(detachConfirmationValid({ status: attached, online: false, target })).toBe(false)
+    expect(detachConfirmationValid({ status: attached, online: true, error: "Read failed", target })).toBe(false)
+  })
+  test("labels the removed state and shows readiness, task usability and the Dot environment only when reported", () => {
+    const view = (computer: NonNullable<Parameters<typeof dotsConnectionView>[0]["status"]>["computer"]) => dotsConnectionView({ ...input, status: { ...status("attached"), computer } })
+    expect(view({ state: "removed" }).executor).toEqual({ label: "Removed" })
+    expect(view({ state: "attached" }).executor).toEqual({ label: "Attached" })
+    expect(view({ state: "attached", readiness: "offline", usableForTasks: false, dotEnvironment: { status: "offline", capabilities: [{ type: "remote_desktop", status: "starting" }] } }).executor)
+      .toEqual({ label: "Attached", readiness: "Offline", usableForTasks: "Not usable", dotEnvironment: "offline · remote_desktop starting" })
   })
 })

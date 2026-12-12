@@ -5,6 +5,9 @@ import { Hash } from "./util/hash"
 import { Browser } from "@ycoding-ai/schema/browser"
 import { IsolatedBrowser } from "@ycoding-ai/schema/isolated-browser"
 import { Context, Deferred, Duration, Effect, Exit, Fiber, Layer, Schema, Stream, Types } from "effect"
+import { mkdir, writeFile } from "node:fs/promises"
+import { join } from "node:path"
+import { Global } from "./global"
 import { BrowserAdmission } from "./browser/admission"
 import { IsolatedBrowserExecutor } from "./browser/isolated-executor"
 import { makeLocationNode } from "./effect/app-node"
@@ -299,7 +302,42 @@ export const layer = (options: Options = {}) =>
           }),
           Effect.mapError((error) => new UnavailableError({ message: error.message })),
         )
+        const previous = input.diff
+          ? {
+              revision: instance.tab.observationRevision,
+              documentGeneration: instance.tab.documentGeneration,
+              elements: new Map(instance.tab.elements),
+            }
+          : undefined
         applyObservation(instance, observed)
+        const allElements = [...instance.tab.elements.values()].map((element) =>
+          Schema.decodeUnknownSync(Browser.Element)(element),
+        )
+        let elements = allElements
+        let delta: Browser.Observation["delta"]
+        if (
+          previous &&
+          previous.elements.size > 0 &&
+          previous.documentGeneration === instance.tab.documentGeneration &&
+          allElements.every((element) => element.locator)
+        ) {
+          const previousByLocator = new Map(
+            Array.from(previous.elements.values()).flatMap((element) =>
+              element.locator ? [[element.locator, element] as const] : [],
+            ),
+          )
+          const currentLocators = new Set(allElements.map((element) => element.locator!))
+          elements = allElements.filter((element) => {
+            const before = previousByLocator.get(element.locator!)
+            if (!before) return true
+            const now = instance.tab.elements.get(element.ref)
+            return !now || now.identity !== before.identity || !BrowserOperation.sameElementState(now, before)
+          })
+          delta = {
+            baseRevision: previous.revision,
+            removed: Array.from(previousByLocator.keys()).filter((locator) => !currentLocators.has(locator)),
+          }
+        }
         return {
           mode: "isolated" as const,
           instanceID: instance.instanceID,
@@ -309,7 +347,10 @@ export const layer = (options: Options = {}) =>
           revision: instance.tab.observationRevision,
           title: instance.tab.title,
           page: instance.tab.page,
-          elements: [...instance.tab.elements.values()].map((element) => Schema.decodeUnknownSync(Browser.Element)(element)),
+          elements,
+          ...(delta ? { delta } : {}),
+          ...(observed.texts?.length ? { texts: [...observed.texts] } : {}),
+          ...(observed.frames?.length ? { frames: [...observed.frames] } : {}),
           truncated: observed.truncated,
         }
       })
@@ -323,6 +364,26 @@ export const layer = (options: Options = {}) =>
         const identity = BrowserOperation.actionIdentity({ ...instance.tab, mode: "isolated" }, input.action, instance.tab.elements)
         if (identity === undefined) return yield* new FenceError({ message: "Semantic target is stale or disabled; observe again" })
         return identity
+      })
+
+      const writeExport = Effect.fn("IsolatedBrowser.writeExport")(function* (instance: Instance, data: string | undefined) {
+        return yield* Effect.tryPromise({
+          try: async () => {
+            if (!data) throw new Error("Isolated Chrome returned no MHTML data for export")
+            const bytes = Buffer.byteLength(data, "utf8")
+            if (bytes > Browser.MAX_EXPORT_BYTES) throw new Error("Export exceeds the 8 MiB limit")
+            const directory = join(Global.Path.data, "browser-exports")
+            await mkdir(directory, { recursive: true, mode: 0o700 })
+            const name = `${(instance.tab.title || "page").replace(/[^a-zA-Z0-9._-]+/g, "-").slice(0, 64) || "page"}-${Date.now()}.mhtml`
+            const path = join(directory, name)
+            await writeFile(path, data, { encoding: "utf8", mode: 0o600 })
+            return { path, bytes }
+          },
+          catch: (cause) =>
+            new UnavailableError({
+              message: bounded(cause instanceof Error ? cause.message : "Browser export could not be saved", 1024),
+            }),
+        })
       })
 
       const action = Effect.fn("IsolatedBrowser.action")(function* (input: ActionInput) {
@@ -347,16 +408,20 @@ export const layer = (options: Options = {}) =>
           instance.tab.observationRevision !== input.observationRevision
         )
           return yield* new FenceError({ message: "Isolated browser observation is stale; observe again" })
-        const element =
-          input.action.type === "click" || input.action.type === "type"
-            ? instance.tab.elements.get(input.action.ref)
-            : undefined
-        if ((input.action.type === "click" || input.action.type === "type") && !element)
+        const classification = BrowserOperation.classify(input.action)
+        const action = input.action
+        if ((action.type === "wait" || BrowserOperation.isElementAction(action)) && action.locator !== undefined &&
+          !BrowserOperation.parseLocator(action.locator))
+          return yield* new FenceError({ message: "Locator is malformed" })
+        const element = BrowserOperation.isElementAction(action) ? BrowserOperation.resolveElement(instance.tab.elements, action) : undefined
+        if (BrowserOperation.isElementAction(action) && !element)
           return yield* new FenceError({ message: "Semantic element reference is stale" })
         if (element?.disabled) return yield* new FenceError({ message: "Semantic element is disabled" })
+        const resolvedAction: Browser.Action = element && BrowserOperation.isElementAction(action) ? { ...action, ref: element.ref } : action
         const destination = yield* destinationPage(input.action, element)
-        const allowedOrigins = [...new Set([instance.tab.page.origin, ...(destination ? [destination.origin] : [])])]
-        const mutation = ["navigate", "click", "type"].includes(input.action.type)
+        const allowedOrigins = [...new Set([instance.tab.page.origin, ...(destination ? [destination.origin] : []),
+          ...(element?.frame ? [element.frame.origin] : [])])]
+        const mutation = classification.mutation
         const deferred = yield* Deferred.make<ActionResult>()
         const pending: PendingAction = { callID: input.callID, fingerprint, mutation, deferred }
         instance.pending = pending
@@ -368,10 +433,13 @@ export const layer = (options: Options = {}) =>
             Deferred.doneUnsafe(deferred, Effect.succeed(instance.settlements.get(input.callID)?.result ?? result))
           })
         pending.fiber = Effect.runFork(runtime
-          .action(input.action, allowedOrigins)
+          .action(resolvedAction, allowedOrigins)
           .pipe(
             Effect.timeoutOrElse({
-              duration: operationTimeout,
+              duration: Duration.sum(
+                Duration.fromInputUnsafe(operationTimeout),
+                Duration.millis(BrowserOperation.waitBudgetMs(input.action)),
+              ),
               orElse: () =>
                 Effect.fail(
                   new IsolatedBrowserExecutor.Error({
@@ -381,20 +449,35 @@ export const layer = (options: Options = {}) =>
                 ),
             }),
             Effect.matchEffect({
-              onSuccess: (output) => {
-                if (instance.pending !== pending || instance.settlements.has(input.callID)) return Effect.void
-                applySnapshot(instance, output.snapshot)
-                const result: ActionResult = {
-                  mode: "isolated",
-                  instanceID: instance.instanceID,
-                  callID: input.callID,
-                  tab: publicTab(instance.tab),
-                  status: output.rejected ? "rejected" : "completed",
-                  message: output.rejected,
-                  capture: output.capture,
-                }
-                return settle(result)
-              },
+              onSuccess: (output) =>
+                Effect.gen(function* () {
+                  if (instance.pending !== pending || instance.settlements.has(input.callID)) return
+                  applySnapshot(instance, output.snapshot)
+                  const savedFile =
+                    input.action.type === "export" && !output.rejected
+                      ? yield* writeExport(instance, output.data).pipe(Effect.catch(() => Effect.succeed(undefined)))
+                      : undefined
+                  const exportFailed = input.action.type === "export" && !output.rejected && savedFile === undefined
+                  const result: ActionResult = {
+                    mode: "isolated",
+                    instanceID: instance.instanceID,
+                    callID: input.callID,
+                    tab: publicTab(instance.tab),
+                    status: output.rejected || exportFailed ? "rejected" : "completed",
+                    message: exportFailed
+                      ? "Browser export could not be saved"
+                      : output.rejected ?? (output.control?.sensitive || output.message === undefined ? undefined : bounded(output.message, 1024)),
+                    capture: output.capture,
+                    text: output.text,
+                    logs: output.logs ? [...output.logs] : undefined,
+                    savedFile,
+                    webmcpTools: output.webmcpTools ? [...output.webmcpTools] : undefined,
+                    dialog: output.dialog,
+                    control: BrowserOperation.sanitizeControl(output.control),
+                    frame: output.frame && safeFrame(output.frame),
+                  }
+                  yield* settle(result)
+                }),
               onFailure: (error) => {
                 const uncertain = error.phase === "postdispatch" && mutation
                 if (uncertain) {
@@ -535,7 +618,10 @@ export const node = makeLocationNode({
 function applyObservation(instance: Instance, observed: IsolatedBrowserExecutor.Snapshot) {
   applySnapshot(instance, observed)
   instance.tab.observationRevision = observed.revision
-  instance.tab.elements = new Map(observed.elements.map((element) => [element.ref, element]))
+  instance.tab.elements = new Map(observed.elements.map((element) => {
+    const { value, ...rest } = element
+    return [element.ref, element.sensitive || value === undefined ? rest : { ...rest, value: bounded(value, Browser.MAX_NAME_LENGTH) }]
+  }))
 }
 
 function settlePending(instance: Instance, pending: PendingAction, result: ActionResult) {
@@ -570,6 +656,15 @@ function parsePage(input: string) {
   })
 }
 
+function safeFrame(frame: Browser.Page) {
+  try {
+    const page = parsePageSync(`${frame.origin}${frame.path}`)
+    return page.origin === frame.origin ? page : undefined
+  } catch {
+    return undefined
+  }
+}
+
 function parsePageSync(input: string): Browser.Page {
   const url = new URL(input)
   if (!["http:", "https:"].includes(url.protocol) || url.username || url.password)
@@ -590,7 +685,7 @@ function actionFingerprint(input: ActionInput) {
   if (input.action.type === "click") return JSON.stringify([...fence, "click", input.action.ref])
   if (input.action.type === "type") return JSON.stringify([...fence, "type", input.action.ref, input.action.text])
   if (input.action.type === "scroll") return JSON.stringify([...fence, "scroll", input.action.deltaY])
-  return JSON.stringify([...fence, "capture"])
+  return JSON.stringify([...fence, input.action])
 }
 
 function bounded(input: string, length: number) {

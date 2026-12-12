@@ -64,6 +64,7 @@
   padding: var(--yc-space-3) var(--yc-space-4) var(--yc-space-1);
   font-size: var(--yc-size-2xs);
   font-weight: var(--yc-weight-semibold);
+  font-family: var(--yc-font-mono);
   letter-spacing: var(--yc-tracking-wide);
   text-transform: uppercase;
   color: var(--yc-text-muted);
@@ -77,6 +78,7 @@
   min-inline-size: 0;
   padding: var(--yc-space-3) var(--yc-space-4);
   border-inline-start: 3px solid transparent;
+  border-radius: var(--yc-radius-lg);
   font-size: var(--yc-size-sm);
 }
 
@@ -112,6 +114,7 @@
 .command-palette__group-tag {
   flex: none;
   margin-inline-start: auto;
+  font-family: var(--yc-font-mono);
   font-size: var(--yc-size-2xs);
   color: var(--yc-text-muted);
 }

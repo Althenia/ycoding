@@ -2,6 +2,7 @@
 // Transcript request identities prevent an evicted session load from becoming reachable after
 // navigation. Reconnect invalidates cached reads; active UI owners decide what to sync again.
 
+import { ToolInvocation } from "@ycoding-ai/schema/tool-invocation"
 import { GuardrailEscalation } from "../guardrail-escalation"
 import type {
   AgentInfo,
@@ -187,8 +188,6 @@ export type GuardrailDecisionMade = NonNullable<GuardrailStatusOutput["decisions
   action?: string
 }
 
-type GuardrailDismissal = NonNullable<GuardrailStatusOutput["dismissals"]>[number]
-
 type Store = {
   session: {
     info: Record<string, SessionInfo>
@@ -214,7 +213,6 @@ type Store = {
     permission: Record<string, PermissionRequest[]>
     guardrail: Record<string, GuardrailRequestListOutput>
     guardrailDecided: Record<string, GuardrailDecisionMade[]>
-    guardrailDismissed: Record<string, GuardrailDismissal[]>
     review: Record<string, SessionReviewItem[]>
     // Pending forms keyed by owner: a session ID or the temporary "global" elicitation sentinel.
     form: Record<string, FormWithLocation[]>
@@ -702,7 +700,6 @@ export const { use: useData, provider: DataProvider } = createSimpleContext({
         permission: {},
         guardrail: {},
         guardrailDecided: {},
-        guardrailDismissed: {},
         review: {},
         form: {},
       },
@@ -731,6 +728,19 @@ export const { use: useData, provider: DataProvider } = createSimpleContext({
     const [defaultLocation, setDefaultLocation] = createSignal<LocationRef>({
       directory: process.cwd(),
     })
+    let viewedLocation: string | undefined
+    function refreshLocation(
+      location: LocationRef | undefined,
+      invalidate: (ref: LocationRef) => void,
+      load: (ref: LocationRef) => Promise<unknown>,
+    ) {
+      const ref = location ?? defaultLocation()
+      const key = locationKey(ref)
+      const displayed = key === locationKey(defaultLocation()) || key === viewedLocation
+      if (!displayed && !store.location[key]) return
+      invalidate(ref)
+      if (displayed) void load(ref)
+    }
     const messageIndex = new Map<string, Map<string, number>>()
     const messageSyncLoad = new Map<string, object>()
     const messageVersion = new Map<string, number>()
@@ -746,6 +756,7 @@ export const { use: useData, provider: DataProvider } = createSimpleContext({
     const subagentGeneration = new Map<string, number>()
     const metadataRecency = new Set<string>()
     const metadataReads = new Map<object, string>()
+    const retainedSessionSets = new Set<ReadonlySet<string>>()
     const sync = createSync(pruneMetadata)
     onCleanup(sync.dispose)
 
@@ -893,6 +904,24 @@ export const { use: useData, provider: DataProvider } = createSimpleContext({
     }
 
     let activeSnapshot: Map<string, DataSessionStatus> | undefined
+    const [familyRunning, setFamilyRunning] = createSignal<readonly string[]>([])
+    let activityRevision = 0
+    let activityRead: Promise<void> | undefined
+    let activityDirty = false
+    function syncActivity(): Promise<void> {
+      activityDirty = true
+      activityRevision++
+      if (activityRead) return activityRead
+      activityRead = (async () => {
+        while (activityDirty) {
+          activityDirty = false
+          const revision = activityRevision
+          const work = await client.api.session.outstanding()
+          if (revision === activityRevision) setFamilyRunning(work.running ?? [])
+        }
+      })().catch((error) => console.error("Failed to refresh Session activity", error)).finally(() => { activityRead = undefined })
+      return activityRead
+    }
 
     function setSessionActive(sessionID: string, status: DataSessionStatus) {
       activeSnapshot?.set(sessionID, status)
@@ -1046,6 +1075,12 @@ export const { use: useData, provider: DataProvider } = createSimpleContext({
           (item): item is SessionMessageAssistantTool =>
             item.type === "tool" && (callID === undefined || item.id === callID),
         )
+      },
+      breakOpenText(messages: SessionMessageInfo[], noticeID: string) {
+        const open = message.activeAssistant(messages)?.content.findLast((part) => part.type === "text" && part.time?.completed === undefined)
+        if (open?.type !== "text" || open.time?.completed !== undefined) return
+        if (open.breaks?.some((boundary) => boundary.after === noticeID)) return
+        open.breaks = [...(open.breaks ?? []), { offset: open.text.length, after: noticeID }]
       },
       latestText(assistant: SessionMessageAssistant | undefined) {
         return assistant?.content.findLast((item): item is SessionMessageAssistantText => item.type === "text")
@@ -1221,7 +1256,6 @@ export const { use: useData, provider: DataProvider } = createSimpleContext({
           delete draft.permission[sessionID]
           delete draft.guardrail[sessionID]
           delete draft.guardrailDecided[sessionID]
-          delete draft.guardrailDismissed[sessionID]
           for (const [rootID, requests] of Object.entries(draft.guardrail)) {
             const next = requests.filter((request) => request.sessionID !== sessionID)
             if (next.length === 0) delete draft.guardrail[rootID]
@@ -1251,6 +1285,11 @@ export const { use: useData, provider: DataProvider } = createSimpleContext({
         ...Object.keys(store.session.input).filter((id) => store.session.input[id]?.length),
         ...Object.keys(store.session.permission).filter((id) => store.session.permission[id]?.length),
         ...Object.keys(store.session.form).filter((id) => store.session.form[id]?.length),
+        ...Object.values(store.session.info)
+          .filter((session) => session.time.pinned !== undefined)
+          .map((session) => session.id),
+        ...(familyRunning() ?? []),
+        ...Object.keys(store.session.review).filter((id) => store.session.review[id]?.length),
         ...Object.entries(store.session.guardrail).flatMap(([id, requests]) =>
           requests.length ? [id, ...requests.map((request) => request.sessionID)] : [],
         ),
@@ -1275,6 +1314,7 @@ export const { use: useData, provider: DataProvider } = createSimpleContext({
           .filter((id): id is string => id !== undefined),
         ...sync.pendingSessions(),
         ...metadataReads.values(),
+        ...[...retainedSessionSets].flatMap((ids) => [...ids]),
         ...(props.selectedSessionID?.() ? [props.selectedSessionID()!] : []),
       ])
       const protectedRoots = new Set([...protectedIDs].map(resolveRoot))
@@ -1350,6 +1390,7 @@ export const { use: useData, provider: DataProvider } = createSimpleContext({
     }
 
     function handleEvent(event: YCodingEvent) {
+      if (/^(session\.(execution\.|task\.updated|status|shell\.)|shell\.(created|exited|deleted))/.test(event.type)) void syncActivity()
       if (event.type === "shell.exited" || event.type === "shell.deleted") {
         const keys = event.location ? [locationKey(event.location)] : Object.keys(store.location)
         keys.forEach((key) => sync.invalidate(`location.shell:${key}`))
@@ -1378,6 +1419,7 @@ export const { use: useData, provider: DataProvider } = createSimpleContext({
             title: event.data.title,
             location: event.data.location,
             subpath: event.data.subpath,
+            origin: event.data.origin,
           })
           registerSession(sessionID)
           result.session.invalidate(sessionID)
@@ -1419,6 +1461,7 @@ export const { use: useData, provider: DataProvider } = createSimpleContext({
             void result.session.usage.sync(event.data.sessionID).catch(() => undefined)
           break
         case "session.diagnostics.updated":
+          result.session.diagnostics.invalidate(event.data.sessionID)
           setStore("session", "diagnostics", event.data.sessionID, event.data.diagnostics)
           break
         case "session.prediction.updated": {
@@ -1431,25 +1474,30 @@ export const { use: useData, provider: DataProvider } = createSimpleContext({
           break
         }
         case "catalog.updated":
-          result.location.model.invalidate(event.location)
-          result.location.provider.invalidate(event.location)
-          void Promise.all([result.location.model.sync(event.location), result.location.provider.sync(event.location)])
+          refreshLocation(
+            event.location,
+            (ref) => {
+              result.location.model.invalidate(ref)
+              result.location.provider.invalidate(ref)
+            },
+            (ref) => Promise.all([result.location.model.sync(ref), result.location.provider.sync(ref)]),
+          )
           break
         case "agent.updated":
-          result.location.agent.invalidate(event.location)
-          void result.location.agent.sync(event.location)
+          refreshLocation(event.location, result.location.agent.invalidate, result.location.agent.sync)
           break
         case "command.updated":
-          result.location.command.invalidate(event.location)
-          void result.location.command.sync(event.location)
+          refreshLocation(event.location, result.location.command.invalidate, result.location.command.sync)
           break
         case "config.updated":
-          result.location.config.diagnostics.invalidate(event.location)
-          void result.location.config.diagnostics.sync(event.location)
+          refreshLocation(
+            event.location,
+            result.location.config.diagnostics.invalidate,
+            result.location.config.diagnostics.sync,
+          )
           break
         case "skill.updated":
-          result.location.skill.invalidate(event.location)
-          void result.location.skill.sync(event.location)
+          refreshLocation(event.location, result.location.skill.invalidate, result.location.skill.sync)
           break
         case "session.agent.selected":
           if (store.session.info[event.data.sessionID])
@@ -1471,6 +1519,11 @@ export const { use: useData, provider: DataProvider } = createSimpleContext({
           setStore("session", "todo", event.data.sessionID, reconcile(event.data.todos))
           break
         case "session.model.selected":
+          for (const [parentID, page] of Object.entries(store.session.subagent)) {
+            if (!page.data.some(task => task.sessionID === event.data.sessionID)) continue
+            result.session.subagent.invalidate(parentID)
+            setStore("session", "subagent", parentID, "data", task => task.sessionID === event.data.sessionID, "model", reconcile(event.data.model))
+          }
           if (store.session.info[event.data.sessionID])
             setStore("session", "info", event.data.sessionID, "model", reconcile(event.data.model))
           if (!store.session.message[event.data.sessionID]) break
@@ -1523,6 +1576,10 @@ export const { use: useData, provider: DataProvider } = createSimpleContext({
               "pinned",
               event.type === "session.pinned" ? event.created : undefined,
             )
+          if (!store.session.info[event.data.sessionID] && event.type === "session.pinned") {
+            result.session.invalidate(event.data.sessionID)
+            void result.session.sync(event.data.sessionID).catch(() => undefined)
+          }
           break
         case "session.moved":
           if (store.session.info[event.data.sessionID]) {
@@ -1610,7 +1667,7 @@ export const { use: useData, provider: DataProvider } = createSimpleContext({
                 ? { type: "synthetic" as const, description: "TeamView update" }
                 : { type: "system" as const }),
               text: event.data.text,
-              metadata: { contextSource: event.data.source },
+              metadata: { contextSource: event.data.source, ...(event.data.dots === undefined ? {} : { dotsCoordination: event.data.dots }) },
               time: { created: event.created },
             })
           })
@@ -1757,9 +1814,20 @@ export const { use: useData, provider: DataProvider } = createSimpleContext({
           break
         case "session.text.started":
           message.update(event.data.sessionID, (draft, index) => {
-            message.assistant(draft, index, event.data.assistantMessageID)?.content.push({
+            const assistant = message.assistant(draft, index, event.data.assistantMessageID)
+            if (!assistant) return
+            const position = index.get(assistant.id)!
+            const preceding = draft.slice(position + 1).findLast((item) =>
+              (item.type === "system" && item.metadata?.contextSource !== "session-state" && item.metadata?.contextSource !== "team-view") ||
+              item.type === "skill" || item.type === "shell" || item.type === "model-switched" || item.type === "agent-switched" ||
+              (item.type === "synthetic" && item.metadata?.contextSource !== "session-state" &&
+                item.metadata?.contextSource !== "team-view" && !!item.description?.trim()),
+            )
+            assistant.content.push({
               type: "text",
               text: "",
+              time: { created: event.created },
+              ...(preceding === undefined ? {} : { breaks: [{ offset: 0, after: preceding.id }] }),
             })
           })
           break
@@ -1772,7 +1840,11 @@ export const { use: useData, provider: DataProvider } = createSimpleContext({
         case "session.text.ended":
           message.update(event.data.sessionID, (draft, index) => {
             const match = message.latestText(message.assistant(draft, index, event.data.assistantMessageID))
-            if (match) match.text = event.data.text
+            if (match) {
+              match.text = event.data.text
+              if (match.time) match.time.completed = event.created
+              match.breaks = event.data.breaks
+            }
           })
           break
         case "session.tool.input.started":
@@ -1822,6 +1894,13 @@ export const { use: useData, provider: DataProvider } = createSimpleContext({
             }
           })
           break
+        case "session.tool.invocation-settled":
+          message.update(event.data.sessionID, (draft, index) => {
+            const match = message.latestTool(message.assistant(draft, index, event.data.assistantMessageID), event.data.callID)
+            if (match?.name !== "execute" || match.state.status !== "running") return
+            match.state.structured = ToolInvocation.settle(match.state.structured, event.data.invocation) as typeof match.state.structured
+          })
+          break
         case "session.tool.progress":
           message.update(event.data.sessionID, (draft, index) => {
             const match = message.latestTool(
@@ -1829,7 +1908,7 @@ export const { use: useData, provider: DataProvider } = createSimpleContext({
               event.data.callID,
             )
             if (match?.state.status !== "running") return
-            match.state.structured = event.data.structured
+            match.state.structured = match.name === "execute" ? ToolInvocation.mergeStructured(match.state.structured, event.data.structured) : event.data.structured
             match.state.content = [...event.data.content]
           })
           break
@@ -1843,7 +1922,7 @@ export const { use: useData, provider: DataProvider } = createSimpleContext({
             match.state = {
               status: "completed",
               input: match.state.input,
-              structured: event.data.structured,
+              structured: match.name === "execute" ? ToolInvocation.mergeStructured(match.state.structured, event.data.structured) : event.data.structured,
               content: [...event.data.content],
               result: event.data.result,
             }
@@ -2010,6 +2089,29 @@ export const { use: useData, provider: DataProvider } = createSimpleContext({
             time: { created: event.created },
           })
           break
+        case "coordination.request.escalated": {
+          const change = event.data
+          if (change.kind === "permission") {
+            const requests = store.session.permission[change.sessionID]
+            if (requests) setStore("session", "permission", change.sessionID, requests.map((request) =>
+              request.id === change.requestID ? { ...request, coordinationEscalation: change.coordinationEscalation } : request,
+            ))
+          }
+          if (change.kind === "review") {
+            const rootID = change.rootSessionID ?? change.sessionID
+            const requests = store.session.guardrail[rootID]
+            if (requests) setStore("session", "guardrail", rootID, requests.map((request) =>
+              request.id === change.requestID ? { ...request, coordinationEscalation: change.coordinationEscalation } : request,
+            ))
+          }
+          if (change.kind === "question") {
+            const forms = store.session.form[change.sessionID]
+            if (forms) setStore("session", "form", change.sessionID, forms.map((form) =>
+              form.id === change.requestID ? { ...form, coordinationEscalation: change.coordinationEscalation } : form,
+            ))
+          }
+          break
+        }
         case "permission.asked":
           if (store.session.permission[event.data.sessionID]?.some((request) => request.id === event.data.id)) break
           setStore("session", "permission", event.data.sessionID, [
@@ -2027,20 +2129,6 @@ export const { use: useData, provider: DataProvider } = createSimpleContext({
             ),
           )
           break
-        case "session.guardrail.dismissed": {
-          const dismissed = store.session.guardrailDismissed[event.data.sessionID] ?? []
-          const source = event.data.source
-          const existing = dismissed.find((item) => item.eventID === event.id)
-          if (!existing) setStore("session", "guardrailDismissed", event.data.sessionID,
-            [...dismissed, { sessionID: event.data.reviewSessionID, created: event.created, eventID: event.id, ruleID: event.data.ruleID, confidence: event.data.confidence, ...(source ? { source } : {}) }].slice(-100),
-          )
-          else if (source && !existing.source)
-            setStore("session", "guardrailDismissed", event.data.sessionID,
-              dismissed.map((item) => item.eventID === event.id ? { ...item, source } : item),
-            )
-          break
-        }
-
         case "guardrail.asked":
           if (store.session.guardrail[event.data.rootSessionID]?.some((request) => request.id === event.data.id)) break
           setStore("session", "guardrail", event.data.rootSessionID, [
@@ -2124,6 +2212,11 @@ export const { use: useData, provider: DataProvider } = createSimpleContext({
             event.data.form.sessionID === "global" ? { ...event.data.form, location: event.location } : event.data.form,
           ])
           break
+        case "form.assessed":
+          setStore("session", "form", event.data.sessionID,
+            (store.session.form[event.data.sessionID] ?? []).map((form) => form.id === event.data.id ? { ...form, assessment: event.data.assessment } : form),
+          )
+          break
         case "form.replied":
         case "form.cancelled":
         case "form.timed_out":
@@ -2200,6 +2293,12 @@ export const { use: useData, provider: DataProvider } = createSimpleContext({
           void result.location.mcp.resource.sync(event.location)
           break
       }
+      const materializedNotice = (event.type === "session.context.observed" && event.data.source === "step-limit") || event.type === "session.guardrail.escalated" ||
+        event.type === "session.review.withdrawn" || event.type === "session.skill.activated" ||
+        event.type === "session.shell.started" || event.type === "session.agent.selected" || event.type === "session.model.selected" ||
+        (event.type === "session.synthetic" && !!event.data.description?.trim())
+      if (materializedNotice && "sessionID" in event.data && typeof event.data.sessionID === "string")
+        message.update(event.data.sessionID, (draft) => message.breakOpenText(draft, messageIDFromEvent(event.id)))
     }
 
     const result = {
@@ -2230,6 +2329,17 @@ export const { use: useData, provider: DataProvider } = createSimpleContext({
         },
         status(sessionID: string) {
           return store.session.active[sessionID] ?? "idle"
+        },
+        activity(sessionID: string): "running" | "waiting" | "supervising" | "idle" {
+          const family = new Set([sessionID, ...(store.session.family[sessionID] ?? [])])
+          const tasks = Object.values(store.session.subagent).flatMap((page) => page.data).filter((task) => family.has(task.sessionID) || family.has(task.parentID))
+          if (tasks.some((task) => task.state === "waiting") || [...family].some((id) =>
+            (store.session.permission[id]?.length ?? 0) > 0 || (store.session.form[id]?.length ?? 0) > 0 ||
+            (store.session.guardrail[id]?.length ?? 0) > 0 || (store.session.review[id]?.length ?? 0) > 0)) return "waiting"
+          if (familyRunning().includes(sessionID) || [...family].some((id) => store.session.active[id] === "running") ||
+            tasks.some((task) => ["starting", "running", "cancelling"].includes(task.state)) ||
+            result.shell.listFamily(sessionID).some((shell) => shell.status === "running" && typeof shell.metadata.sessionID === "string" && family.has(shell.metadata.sessionID))) return "running"
+          return tasks.some((task) => task.state === "supervising") ? "supervising" : "idle"
         },
         prediction: {
           get(sessionID: string) { return store.session.prediction[sessionID] },
@@ -2345,6 +2455,59 @@ export const { use: useData, provider: DataProvider } = createSimpleContext({
             setStore("session", "info", sessionID, info)
             registerSession(sessionID)
           })
+        },
+        retain(sessionIDs: ReadonlySet<string>) {
+          retainedSessionSets.add(sessionIDs)
+          return () => {
+            retainedSessionSets.delete(sessionIDs)
+          }
+        },
+        syncRoots(projectID?: string) {
+          return sync.run(
+            "session.roots",
+            async (current) => {
+              const targetProjectID = projectID ?? store.location[locationKey(defaultLocation())]?.info?.project.id
+              const found: SessionInfo[] = []
+              let cursor: string | undefined
+              do {
+                const page = await client.api.session.list({
+                  parentID: null,
+                  background: "exclude",
+                  limit: 200,
+                  order: "desc",
+                  ...(cursor === undefined ? {} : { cursor }),
+                })
+                if (!current()) return
+                found.push(...page.data.filter((session) => !session.parentID))
+                cursor = page.cursor.next ?? undefined
+              } while (cursor !== undefined)
+              const projectRoots = new Set(
+                found
+                  .filter((session) => session.time.pinned === undefined && session.projectID === targetProjectID)
+                  .slice(0, 50)
+                  .map((session) => session.id),
+              )
+              const kept = found.filter(
+                (session) =>
+                  session.time.pinned !== undefined ||
+                  projectRoots.has(session.id) ||
+                  store.session.info[session.id] !== undefined,
+              )
+              setStore(
+                "session",
+                "info",
+                produce((draft) => {
+                  for (const session of kept) draft[session.id] = session
+                }),
+              )
+              for (const session of kept.toReversed()) {
+                sync.complete(`session:${session.id}`)
+                registerSession(session.id)
+              }
+              pruneMetadata()
+            },
+            true,
+          )
         },
         invalidate(sessionID: string) {
           sync.invalidate(`session:${sessionID}`)
@@ -2535,24 +2698,15 @@ export const { use: useData, provider: DataProvider } = createSimpleContext({
           decided(sessionID: string) {
             return store.session.guardrailDecided[resolveRoot(sessionID)] ?? []
           },
-          dismissed(sessionID: string) {
-            return store.session.guardrailDismissed[resolveRoot(sessionID)] ?? []
-          },
           sync(sessionID: string) {
             return sync.run(`session.guardrail:${sessionID}`, async (current) => {
               const before = untrack(() => new Set((store.session.guardrailDecided[resolveRoot(sessionID)] ?? []).map((item) => item.requestID)))
-              const beforeDismissals = untrack(() => new Set((store.session.guardrailDismissed[resolveRoot(sessionID)] ?? []).map((item) => item.eventID)))
               const [requests, status] = await Promise.all([
                 client.api.guardrail.request.list({ sessionID }),
                 client.api.guardrail.status({ sessionID }),
               ])
               if (!current()) return
               const rootID = status.rootSessionID
-              const liveDismissals = (store.session.guardrailDismissed[rootID] ?? []).filter((item) => !beforeDismissals.has(item.eventID))
-              setStore("session", "guardrailDismissed", rootID, [
-                ...(status.dismissals ?? []).filter((item) => !liveDismissals.some((current) => current.eventID === item.eventID)),
-                ...liveDismissals,
-              ].slice(-100))
               setStore("session", "guardrail", rootID, reconcile(requests))
               const decisions = (store.session.guardrailDecided[rootID] ?? []).filter(
                 (item) => !before.has(item.requestID),
@@ -2738,6 +2892,7 @@ export const { use: useData, provider: DataProvider } = createSimpleContext({
         },
         async sync(ref?: LocationRef) {
           const current = ref ?? defaultLocation()
+          viewedLocation = ref ? locationKey(ref) : undefined
           await sync.run(`location:${locationKey(current)}`, async (isCurrent) => {
             const location = await client.api.location.get({
               location: locationQuery(current),
@@ -3058,6 +3213,7 @@ export const { use: useData, provider: DataProvider } = createSimpleContext({
           props.recordTelemetry?.("stream.delay", Date.now() - details.created, Date.now())
         submissions.observe(details)
         if (details.type === "server.connected") {
+          void syncActivity()
           sourceEpoch = details.sourceEpoch
           const mutations = new Map<string, DataSessionStatus>()
           activeSnapshot = mutations
@@ -3113,6 +3269,7 @@ export const { use: useData, provider: DataProvider } = createSimpleContext({
                 limit: 50,
                 order: "desc",
                 parentID: null,
+                background: "exclude",
               })
             })
             .then((response) => {
@@ -3123,13 +3280,14 @@ export const { use: useData, provider: DataProvider } = createSimpleContext({
                   for (const session of response.data) draft[session.id] = session
                 }),
               )
-              for (const session of response.data) {
+              for (const session of response.data.toReversed()) {
                 sync.complete(`session:${session.id}`)
                 registerSession(session.id)
               }
               pruneMetadata()
             })
             .catch((error) => console.error("Failed to preload sessions", error))
+          void result.session.syncRoots().catch((error) => console.error("Failed to preload session roots", error))
           return
         }
         applyingSequence = "durable" in details ? details.durable.seq : undefined

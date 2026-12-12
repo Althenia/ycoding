@@ -35,8 +35,8 @@ export function JumpControls(props: { readonly onTop?: () => void; readonly onBo
 export function estimateRowHeight(message: RemoteMessageView | undefined): number {
   if (message === undefined) return 120
   if (message.kind === "compaction") return 196
-  if (message.kind === "user") return 88
-  return 160
+  if (message.kind === "user") return 64
+  return 176
 }
 
 export function promptPreview(text: string): string {
@@ -344,6 +344,7 @@ export function TranscriptNavigation(props: { readonly messages: () => readonly 
         const message = () => { const current = item(); return current.kind === "message" ? current.message : undefined }
         const decision = () => { const current = item(); return current.kind === "decision" ? current.decision : undefined }
         const continued = () => { const current = item(); return current.kind === "message" && current.continued }
+        const first = () => { const current = message(); return current !== undefined && current.id === id }
         return <li class="transcript-navigation__item" data-message-id={id} data-index={row.index()} data-settled={settled ? "" : undefined} data-prompt-id={message()?.kind === "user" ? id : undefined} tabindex={message()?.kind === "user" ? -1 : undefined} style={{ "inset-block-start": `${row.top()}px` }}
           onFocusOut={(event) => { if (!event.currentTarget.contains(event.relatedTarget as Node | null)) virtual.release(id) }}
           ref={(element) => {
@@ -353,7 +354,7 @@ export function TranscriptNavigation(props: { readonly messages: () => readonly 
               pendingFocus = undefined
               element.focus({ preventScroll: true })
             })
-          }}><Show when={decision()}>{(value) => <GuardrailDecisionRows decisions={[value()]} />}</Show><Show when={message()}><MessageRow message={() => message()!} continued={continued()} /></Show></li>
+          }}><Show when={decision()}>{(value) => <GuardrailDecisionRows decisions={[value()]} />}</Show><Show when={message()}><MessageRow message={() => message()!} continued={continued()} head={first()} /></Show></li>
       }}</For>
     </ol>
     <Show when={jumpSlot()}>{(slot) => <Portal mount={slot()}><JumpControls hidden={!active()} clearance={clearance()} onTop={targets().top ? jumpToTop : undefined} onBottom={targets().bottom ? jumpToBottom : undefined} /></Portal>}</Show>

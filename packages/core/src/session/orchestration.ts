@@ -2,7 +2,9 @@ export * as SessionOrchestration from "./orchestration"
 import { SessionUsageAttribution } from "./usage-attribution"
 
 import type { Model } from "@ycoding-ai/schema/model"
+import { ModelSwitchBlocked } from "@ycoding-ai/schema/session"
 import { SessionReview } from "@ycoding-ai/schema/session-review"
+import { Form } from "@ycoding-ai/schema/form"
 import {
   Question,
   QuestionID,
@@ -29,6 +31,10 @@ import { SqlError } from "effect/unstable/sql/SqlError"
 import { and, asc, count, desc, eq, gt, inArray, lt, or, sql } from "drizzle-orm"
 import { Session } from "../session"
 import { SessionExecution } from "./execution"
+import { SessionStepBoundary } from "./step-boundary"
+import { CoordinationModel } from "./coordination-model"
+import { AppProcess } from "../process"
+import { ShellLedger } from "../shell/ledger"
 import { SessionAutonomy } from "./autonomy"
 import { SessionEvent } from "./event"
 import { SessionMessage } from "./message"
@@ -48,6 +54,23 @@ type DatabaseService = Database.Interface["db"]
 export { truncateUtf8 }
 export const failureText = (input: string) => truncateUtf8(input, 16 * 1024)
 
+export interface DotsSettlement {
+  readonly explicitDecision?: true
+  readonly source: Form.ClientReplySource
+  readonly fingerprint: string
+  readonly validate: () => Effect.Effect<boolean>
+  readonly target?: { readonly kind: "review"; readonly itemID: SessionReview.ID; readonly fingerprint: string }
+}
+
+export function questionFingerprint(task: Task) {
+  return Hash.json({
+    sessionID: task.sessionID, parentID: task.parentID, description: task.description, agent: task.agent,
+    model: task.model, background: task.background, state: task.state, revision: task.revision,
+    progress: task.progress, time: task.time,
+    question: task.question === undefined ? undefined : { id: task.question.id, text: task.question.text, data: task.question.data, time: task.question.time },
+  })
+}
+
 export const selectModel = (
   spawn: Model.Ref | undefined,
   agent: Model.Ref | undefined,
@@ -58,7 +81,7 @@ const taskRank = (state: State): ListAnchor["rank"] => {
   if (state === "waiting") return 0
   if (state === "starting") return 1
   if (state === "running") return 2
-  if (state === "cancelling") return 3
+  if (state === "cancelling" || state === "supervising") return 3
   return 4
 }
 
@@ -67,6 +90,7 @@ const taskPriority = sql<number>`case ${SessionTaskTable.state}
   when 'starting' then 1
   when 'running' then 2
   when 'cancelling' then 3
+  when 'supervising' then 3
   else 4
 end`
 const pinPriority = sql<number>`case when ${SessionTable.time_pinned} is null then 1 else 0 end`
@@ -106,7 +130,7 @@ export const page = Effect.fn("SessionOrchestration.page")(function* (
         const summary = yield* db
           .select({
             total: count(),
-            active: sql<number>`coalesce(sum(case when ${SessionTaskTable.state} in ('starting', 'running', 'waiting', 'cancelling') then 1 else 0 end), 0)`,
+            active: sql<number>`coalesce(sum(case when ${SessionTaskTable.state} in ('starting', 'running', 'waiting', 'supervising', 'cancelling') then 1 else 0 end), 0)`,
             running: sql<number>`coalesce(sum(case when ${SessionTaskTable.state} = 'running' then 1 else 0 end), 0)`,
             waiting: sql<number>`coalesce(sum(case when ${SessionTaskTable.state} = 'waiting' then 1 else 0 end), 0)`,
           })
@@ -212,21 +236,41 @@ export const snapshot = Effect.fn("SessionOrchestration.snapshot")(function* (
 export class NotFoundError extends Schema.TaggedErrorClass<NotFoundError>()("SessionOrchestration.NotFoundError", {
   parentID: SessionSchema.ID,
   childID: SessionSchema.ID,
-}) {}
+}) {
+  override get message() {
+    return `Child task not found for parent ${this.parentID}: ${this.childID}`
+  }
+}
 
 export class ForbiddenError extends Schema.TaggedErrorClass<ForbiddenError>()("SessionOrchestration.ForbiddenError", {
   parentID: SessionSchema.ID,
   childID: SessionSchema.ID,
-}) {}
+}) {
+  override get message() {
+    return `Control of child ${this.childID} by session ${this.parentID} is not permitted`
+  }
+}
 
 export class TaskNotFoundError extends Schema.TaggedErrorClass<TaskNotFoundError>()(
   "SessionOrchestration.TaskNotFoundError",
   { childID: SessionSchema.ID },
-) {}
+) {
+  override get message() {
+    return `Child task not found: ${this.childID}`
+  }
+}
 
 export class ConflictError extends Schema.TaggedErrorClass<ConflictError>()("SessionOrchestration.ConflictError", {
   message: Schema.String,
 }) {}
+
+export class ModelBlockedError extends Schema.TaggedErrorClass<ModelBlockedError>()("SessionOrchestration.ModelBlockedError", {
+  blocked: ModelSwitchBlocked,
+}) {
+  override get message() {
+    return `Model switch blocked: current context (${this.blocked.currentContextTokens} tokens) exceeds the target model's safe input (${this.blocked.targetSafeInputTokens} tokens); reduce context by ${this.blocked.requiredReductionTokens} tokens and retry`
+  }
+}
 
 export class InvalidRequestError extends Schema.TaggedErrorClass<InvalidRequestError>()(
   "SessionOrchestration.InvalidRequestError",
@@ -241,7 +285,11 @@ export class ServiceUnavailableError extends Schema.TaggedErrorClass<ServiceUnav
 export class QuestionNotFoundError extends Schema.TaggedErrorClass<QuestionNotFoundError>()(
   "SessionOrchestration.QuestionNotFoundError",
   { childID: SessionSchema.ID, questionID: QuestionID },
-) {}
+) {
+  override get message() {
+    return `Open question ${this.questionID} not found for child ${this.childID}`
+  }
+}
 
 export interface ModelSource {
   readonly agent: Agent.ID
@@ -307,6 +355,16 @@ export const authorize = Effect.fn("SessionOrchestration.authorize")(function* (
   })
 })
 
+export interface QuestionReconsiderResult {
+  readonly outcome: "allowed" | "escalated" | "stale"
+  readonly requestID: QuestionID
+  readonly fingerprint: string
+  readonly settled: boolean
+  readonly via?: "auto-answer" | "yolo" | "goal"
+  readonly confidence?: number
+  readonly reason?: string
+}
+
 export interface Interface {
   readonly managed: (childID: SessionSchema.ID) => Effect.Effect<boolean>
   readonly get: (
@@ -314,7 +372,15 @@ export interface Interface {
     childID: SessionSchema.ID,
   ) => Effect.Effect<Task, Session.NotFoundError | NotFoundError | ForbiddenError>
   readonly launch: (input: LaunchInput) => Effect.Effect<Task, LaunchError>
+  readonly switchModel: (input: {
+    readonly parentID: SessionSchema.ID
+    readonly childID: SessionSchema.ID
+    readonly expectedModel: Model.Ref
+    readonly model: Model.Ref
+    readonly source: { readonly type: "native" } | ({ readonly type: "tool" } & ModelSource)
+  }) => Effect.Effect<Task, ControlError | InvalidRequestError | ModelBlockedError | SessionRunnerModel.Error | Session.MessageDecodeError | Session.CompactionConflictError | Permission.Error>
   readonly list: (parentID: SessionSchema.ID) => Effect.Effect<ReadonlyArray<Task>, Session.NotFoundError>
+  readonly questionSnapshots: (parentID: SessionSchema.ID) => Effect.Effect<ReadonlyArray<{ readonly task: Task; readonly fingerprint: string }>, Session.NotFoundError>
   readonly page: (input: {
     readonly parentID: SessionSchema.ID
     readonly limit?: number
@@ -333,7 +399,8 @@ export interface Interface {
     readonly questionID: QuestionID
     readonly text?: string
     readonly data?: Schema.Json
-    readonly origin?: "human-review"
+    readonly origin?: "review" | "dots-review"
+    readonly dots?: DotsSettlement
     readonly reviewDecision?: { readonly itemID: SessionReview.ID; readonly decision: SessionReview.Decision }
   }) => Effect.Effect<Task, AnswerError>
   readonly cancel: (input: {
@@ -341,8 +408,8 @@ export interface Interface {
     readonly childID: SessionSchema.ID
   }) => Effect.Effect<Task, ControlError>
   readonly notice: (input: {
+    readonly id: SessionMessage.ID
     readonly sessionID: SessionSchema.ID
-    readonly shellID: string
     readonly text: string
     readonly description?: string
     readonly metadata?: Record<string, unknown>
@@ -358,6 +425,18 @@ export interface Interface {
     text: string,
     data?: Schema.Json,
   ) => Effect.Effect<{ readonly question: Question; readonly autoAnswered: boolean }, TaskNotFoundError | ConflictError>
+  readonly reconsiderQuestion: (input: {
+    readonly parentID: SessionSchema.ID
+    readonly childID: SessionSchema.ID
+    readonly questionID: QuestionID
+    readonly fingerprint: string
+    readonly actor: "coordinator"
+    readonly source: { readonly coordinatorSessionID: SessionSchema.ID; readonly groupID?: string; readonly rationale: string }
+    readonly goal?: { readonly owner: SessionSchema.ID }
+    readonly answer?: { readonly text?: string; readonly data?: Schema.Json }
+    readonly confidence?: number
+    readonly validate: (task: Task) => Effect.Effect<boolean>
+  }) => Effect.Effect<QuestionReconsiderResult>
   readonly settle: (
     childID: SessionSchema.ID,
     result:
@@ -374,6 +453,7 @@ export interface Interface {
     readonly childID: SessionSchema.ID
     readonly itemID: SessionReview.ID
     readonly choice: "continue" | "stop"
+    readonly dots?: DotsSettlement
   }) => Effect.Effect<Task, TaskNotFoundError | ConflictError>
 }
 
@@ -401,10 +481,14 @@ const layer = Layer.effect(
     const db = (yield* Database.Service).db
     const events = yield* EventRuntime.Service
     const execution = yield* SessionExecution.Service
+    const stepBoundary = yield* SessionStepBoundary.Service
+    const processService = yield* AppProcess.Service
+    const owner = yield* ShellLedger.identify(processService, process.pid)
     const sessions = yield* Session.Service
     const autonomy = yield* SessionAutonomy.Service
     const locations = yield* LocationServiceMap.Service
     const locks = KeyedMutex.makeUnsafe<SessionSchema.ID>()
+    const reconsideringQuestions = new Set<SessionSchema.ID>()
 
     type SleepAnswerOutcome =
       | { readonly type: "answer"; readonly text: string; readonly confidence?: number }
@@ -431,7 +515,7 @@ const layer = Layer.effect(
         .get(input.childID)
         .pipe(Effect.catchTag("Session.NotFoundError", () => Effect.succeed(undefined)))
       if (!child) return { type: "defer", reason: "error" }
-      const decision = yield* Decision.Service.pipe(Effect.provide(locations.get(child.location)), Effect.exit)
+      const decision = yield* Decision.Service.pipe(Effect.provide(locations.get(child.location, [LocationServiceMap.full])), Effect.exit)
       if (decision._tag === "Failure") return { type: "defer", reason: "error" }
       const call = {
         sessionID: input.childID,
@@ -509,7 +593,60 @@ const layer = Layer.effect(
       return (yield* withReviewState(db, [taskFromRow(row)]))[0]!
     })
 
+    const switchable = Effect.fn("SessionOrchestration.switchable")(function* (input: Parameters<Interface["switchModel"]>[0]) {
+      const row = yield* owned(input.parentID, input.childID)
+      if (row.state === "starting" || row.state === "cancelling")
+        return yield* new ConflictError({ message: "Wait for the child's lifecycle transition before selecting a model" })
+      if (row.owner_pid !== null && (row.owner_pid !== process.pid || owner === undefined || row.owner_started !== owner.started))
+        return yield* new ConflictError({ message: "The child is owned by another runtime process" })
+      const parent = yield* sessions.get(input.parentID)
+      const child = yield* sessions.get(input.childID)
+      if (parent.time.archived !== undefined || child.time.archived !== undefined)
+        return yield* new ConflictError({ message: "Archived Sessions cannot change a child model" })
+      if (yield* CoordinationModel.override(db, input.childID))
+        return yield* new ConflictError({ message: "The child has an active coordination model override" })
+      return row
+    })
+
     const result: Interface = {
+      questionSnapshots: Effect.fn("SessionOrchestration.questionSnapshots")(function* (parentID) {
+        return (yield* result.list(parentID)).filter((task) => task.state === "waiting" && task.question !== undefined && !task.question.deferred)
+          .map((task) => ({ task, fingerprint: questionFingerprint(task) }))
+      }),
+      switchModel: Effect.fn("SessionOrchestration.switchModel")((input) =>
+        stepBoundary.withSelection(input.childID, execution.withTransition(input.childID, Effect.gen(function* () {
+          yield* switchable(input)
+          const child = yield* sessions.get(input.childID)
+          const binding = (yield* db.select({ value: SessionTable.profile_binding }).from(SessionTable)
+            .where(eq(SessionTable.id, child.id)).get().pipe(Effect.orDie))?.value
+          const models = yield* SessionRunnerModel.Service.pipe(Effect.provide(locations.get(child.location, [LocationServiceMap.full])))
+          const resolved = yield* models.resolve({ ...child, model: input.model }, { rebind: true, refresh: false })
+          return yield* stepBoundary.atBoundary(input.childID, locks.withLock(input.childID)(Effect.gen(function* () {
+            const row = yield* switchable(input)
+            if (input.source.type === "tool") {
+              const parent = yield* sessions.get(input.parentID)
+              yield* authorize(input.parentID, Agent.ID.make(row.agent), input.source, Hash.json({
+                action: "switch_model", sessionID: input.childID, expectedModel: input.expectedModel, model: input.model,
+              })).pipe(Effect.provide(locations.get(parent.location, [LocationServiceMap.full])))
+            }
+            const selected = yield* sessions.selectModelAtBoundary({
+              sessionID: input.childID, expectedModel: input.expectedModel, model: input.model,
+              connectionIdentityDigest: resolved.connectionIdentityDigest,
+              targetBinding: resolved.profileBinding, expectedBinding: binding,
+              guard: Effect.gen(function* () {
+                yield* switchable(input)
+                if (input.source.type !== "tool") return true
+                const parent = yield* sessions.get(input.parentID)
+                const permission = yield* Permission.Service.pipe(Effect.provide(locations.get(parent.location, [LocationServiceMap.full])))
+                return (yield* permission.evaluateEffective({ sessionID: input.parentID, agent: input.source.agent, action: "subagent", resource: row.agent })) !== "deny"
+              }).pipe(Effect.catch(() => Effect.succeed(false))),
+            })
+            if (selected.status === "conflict") return yield* new ConflictError({ message: "The child or expected model changed before selection; read the child and retry" })
+            if (selected.status === "blocked") return yield* new ModelBlockedError({ blocked: selected })
+            return yield* current(input.childID)
+          })))
+        }))),
+      ),
       managed: Effect.fn("SessionOrchestration.managed")(function* (childID) {
         return (yield* task(childID)) !== undefined
       }),
@@ -641,7 +778,7 @@ const layer = Layer.effect(
         locks.withLock(input.childID)(
           Effect.gen(function* () {
             const row = yield* owned(input.parentID, input.childID)
-            if (row.state !== "running" && !isTerminal(row.state))
+            if (row.state !== "running" && row.state !== "supervising" && !isTerminal(row.state))
               return yield* new ConflictError({ message: `Cannot send to task in ${row.state}` })
             if ((yield* SessionReviewFold.stoppedRecovery(db, input.childID)) !== undefined)
               return yield* new ConflictError({
@@ -678,7 +815,7 @@ const layer = Layer.effect(
               )
               .get()
               .pipe(Effect.orDie)
-            if (!isTerminal(row.state)) {
+            if (!isTerminal(row.state) && row.state !== "supervising") {
               yield* execution.wake(input.childID)
               const latest = yield* task(input.childID)
               if (!latest || !isTerminal(latest.state)) return yield* current(input.childID)
@@ -698,10 +835,27 @@ const layer = Layer.effect(
               return yield* new QuestionNotFoundError({ childID: input.childID, questionID: input.questionID })
             if (row.state !== "waiting")
               return yield* new ConflictError({ message: `Question ${input.questionID} is not open` })
-            if (input.origin === "human-review" && input.reviewDecision === undefined)
-              return yield* new InvalidRequestError({ message: "A human-review delivery requires a review decision" })
+            const dots = input.dots
+            const exact = Effect.gen(function* () {
+              const latest = yield* task(input.childID)
+              if (!latest || latest.revision !== row.revision || latest.question_id !== input.questionID || latest.state !== "waiting") return false
+              const owner = yield* db.select({ archived: SessionTable.time_archived }).from(SessionTable).where(eq(SessionTable.id, input.childID)).get().pipe(Effect.orDie)
+              if (!owner || owner.archived !== null) return false
+              if (!dots) return true
+              if (!dots.explicitDecision) return false
+              if (dots.target) {
+                if (dots.target.fingerprint !== dots.fingerprint || dots.target.itemID !== input.reviewDecision?.itemID) return false
+                const review = (yield* SessionReviewFold.fold(db, [input.childID])).find((item) => item.itemID === dots.target?.itemID)
+                if (!review || SessionReviewFold.pendingFingerprint(review) !== dots.fingerprint) return false
+              } else if (questionFingerprint(yield* current(input.childID)) !== dots.fingerprint || (yield* SessionReviewFold.ownsQuestion(db, input.childID, input.questionID))) return false
+              return yield* dots.validate()
+            })
+            if (dots && !(yield* exact)) return yield* new ConflictError({ message: "Dots child question authorization changed" })
+            if (input.origin === "dots-review" && (!dots || !input.reviewDecision)) return yield* new InvalidRequestError({ message: "Dots review delivery requires validated provenance and decision" })
+            if (input.origin === "review" && input.reviewDecision === undefined)
+              return yield* new InvalidRequestError({ message: "Review delivery requires a review decision" })
             if (
-              input.origin !== "human-review" &&
+              input.origin !== "review" && input.origin !== "dots-review" &&
               (yield* SessionReviewFold.ownsQuestion(db, input.childID, input.questionID))
             )
               return yield* new ConflictError({ message: `question ${input.questionID} awaits the user's review` })
@@ -714,20 +868,21 @@ const layer = Layer.effect(
             ).answer(input.questionID)
             const causedBy = yield* SessionUsageAttribution.dispatch(db, input.parentID)
             const data = {
-              text: `Parent answer:\n${JSON.stringify({ questionID: input.questionID, text: input.text, data: input.data })}`,
-              description: "Parent subagent answer",
+              text: `${dots ? "Authenticated Dots client" : "Parent"} answer:\n${JSON.stringify({ questionID: input.questionID, text: input.text, data: input.data })}`,
+              description: dots ? "Dots subagent answer" : "Parent subagent answer",
               metadata: {
                 source: "subagent_parent",
                 parentID: input.parentID,
                 childID: input.childID,
                 kind: "answer",
                 questionID: input.questionID,
+                ...(dots === undefined ? {} : { dotsSource: dots.source }),
               },
             }
-            const change = { type: "question_answered" as const, answer: { questionID: input.questionID, text: input.text, data: input.data } }
+            const change = { type: "question_answered" as const, answer: { questionID: input.questionID, text: input.text, data: input.data, ...(dots === undefined ? {} : { source: dots.source }) } }
             const review = input.reviewDecision
             if (review) {
-              if (input.origin !== "human-review") return yield* new InvalidRequestError({ message: "A review decision requires human-review delivery" })
+              if (input.origin !== "review" && input.origin !== "dots-review") return yield* new InvalidRequestError({ message: "A review decision requires review delivery" })
               const item = (yield* SessionReviewFold.fold(db, [input.childID])).find((item) => item.itemID === review.itemID)
               const matches = (item: SessionReviewFold.Folded | undefined) => item?.kind === "subagent_question" && item.withdrawn === undefined &&
                 "questionID" in item.origin && item.origin.questionID === input.questionID &&
@@ -744,8 +899,11 @@ const layer = Layer.effect(
                   input: SessionPending.Message.make({ type: "synthetic", data, delivery: "steer" }) } }] : []),
                 { definition: SessionEvent.Task.Updated, data: { sessionID: input.childID, change } },
                 ...(item?.decision === undefined ? [{ definition: SessionEvent.Review.Decided,
-                  data: { sessionID: input.childID, itemID: review.itemID, decision: review.decision } }] : []),
+                  data: { sessionID: input.childID, itemID: review.itemID, decision: review.decision, ...(dots === undefined ? {} : { source: dots.source }) } }] : []),
+                ...(dots === undefined ? [] : [{ definition: SessionEvent.DotsDecisionSettled, data: { sessionID: input.childID, source: dots.source,
+                  target: dots.target ?? { kind: "subagent_question" as const, questionID: input.questionID, fingerprint: dots.fingerprint } } }]),
               ], { when: Effect.gen(function* () {
+                if (!(yield* exact)) return false
                 const latest = yield* task(input.childID)
                 if (latest?.state !== "waiting" || latest.question_id !== input.questionID) return false
                 const owner = yield* db.select({ archived: SessionTable.time_archived }).from(SessionTable).where(eq(SessionTable.id, input.childID)).get().pipe(Effect.orDie)
@@ -758,6 +916,18 @@ const layer = Layer.effect(
                 return admitted === undefined || (admitted.type === "synthetic" && Hash.json({ data: admitted.data, delivery: admitted.delivery }) === Hash.json({ data, delivery: "steer" }))
               }) })
               if (committed.length === 0) return yield* new ConflictError({ message: `Question ${input.questionID} changed before answer delivery` })
+              yield* execution.wake(input.childID)
+              return yield* current(input.childID)
+            }
+            if (dots) {
+              const committed = yield* events.publishBatch([
+                { definition: SessionEvent.InputAdmitted, data: { sessionID: input.childID, inputID: id, causedBy,
+                  input: SessionPending.Message.make({ type: "synthetic", data, delivery: "steer" }) } },
+                { definition: SessionEvent.Task.Updated, data: { sessionID: input.childID, change } },
+                { definition: SessionEvent.DotsDecisionSettled, data: { sessionID: input.childID, source: dots.source,
+                  target: { kind: "subagent_question", questionID: input.questionID, fingerprint: dots.fingerprint } } },
+              ], { when: exact })
+              if (committed.length === 0) return yield* new ConflictError({ message: "Dots child answer changed before delivery" })
               yield* execution.wake(input.childID)
               return yield* current(input.childID)
             }
@@ -781,7 +951,7 @@ const layer = Layer.effect(
           Effect.gen(function* () {
             const row = yield* owned(input.parentID, input.childID)
             if (row.state === "cancelled") return (yield* withReviewState(db, [taskFromRow(row)]))[0]!
-            if (row.state !== "starting" && row.state !== "running" && row.state !== "waiting")
+            if (row.state !== "starting" && row.state !== "running" && row.state !== "waiting" && row.state !== "supervising")
               return yield* new ConflictError({ message: `Cannot cancel task in ${row.state}` })
             if (row.question_id) {
               const folded = yield* SessionReviewFold.fold(db, [input.childID])
@@ -804,9 +974,7 @@ const layer = Layer.effect(
         locks.withLock(input.sessionID)(
           Effect.gen(function* () {
             const message = {
-              id: SessionMessage.ID.make(
-                `msg_shell_notice_${Hash.sha256(`${input.sessionID}\0${input.shellID}`).slice(0, 24)}`,
-              ),
+              id: input.id,
               sessionID: input.sessionID,
               text: input.text,
               description: input.description,
@@ -814,7 +982,7 @@ const layer = Layer.effect(
             }
             const row = yield* task(input.sessionID)
             const admitted = yield* sessions.synthetic({ ...message, resume: false })
-            if (!input.resume || (row && row.state !== "running" && row.state !== "completed")) return admitted
+            if (!input.resume || (row && row.state !== "running" && row.state !== "supervising" && row.state !== "completed")) return admitted
             const pending = db
               .select({ id: SessionPendingTable.id })
               .from(SessionPendingTable)
@@ -822,10 +990,11 @@ const layer = Layer.effect(
               .get()
               .pipe(Effect.orDie)
             if (!(yield* pending) || (yield* sessions.get(input.sessionID)).revert) return admitted
-            if (row?.state !== "completed") {
+            if (row?.state !== "completed" && row?.state !== "supervising") {
               yield* execution.wake(input.sessionID)
               if (!row) return admitted
-              if ((yield* task(input.sessionID))?.state !== "completed" || !(yield* pending)) return admitted
+              const state = (yield* task(input.sessionID))?.state
+              if ((state !== "completed" && state !== "supervising") || !(yield* pending)) return admitted
             }
             if ((yield* SessionReviewFold.fold(db, [input.sessionID])).some(SessionReviewFold.isOpen)) return admitted
             yield* publish(input.sessionID, { type: "started" })
@@ -884,7 +1053,9 @@ const layer = Layer.effect(
             const snapshot = yield* autonomy
               .snapshot(childID, { inherited: true })
               .pipe(Effect.mapError(() => new TaskNotFoundError({ childID })))
-            const autoAnswer = SessionAutonomy.canAutoAnswer(snapshot.state)
+            const mode = yield* DecisionChoice.decisionMode(autonomy, childID, "answers")
+            const autoAnswer = mode === "auto"
+            const yolo = mode === "yolo"
             const asleep = yield* autonomy
               .isAsleep(childID)
               .pipe(Effect.mapError(() => new TaskNotFoundError({ childID })))
@@ -892,10 +1063,9 @@ const layer = Layer.effect(
               Effect.mapError(() => new TaskNotFoundError({ childID })),
             )
             const entries = yield* Config.Service.pipe(
-              Effect.provide(locations.get(child.location)),
+              Effect.provide(locations.get(child.location, [LocationServiceMap.full])),
               Effect.flatMap((config) => config.entries()),
             )
-            const yolo = yield* DecisionChoice.yoloEnabled(autonomy, childID)
             const settled: SleepAnswerOutcome | undefined = autoAnswer || yolo
               ? yield* sleepAnswer({ childID, text, data, autoAnswer, yolo, questionID: question.id })
               : asleep
@@ -971,6 +1141,129 @@ const layer = Layer.effect(
           }),
         ),
       ),
+      reconsiderQuestion: (input) => {
+        const base = { requestID: input.questionID, fingerprint: input.fingerprint }
+        const stale: QuestionReconsiderResult = { ...base, outcome: "stale", settled: false }
+        const escalated = (reason: string): QuestionReconsiderResult => ({ ...base, outcome: "escalated", settled: false, reason })
+        const open = Effect.gen(function* () {
+          const row = yield* task(input.childID)
+          if (!row || row.parent_id !== input.parentID || row.state !== "waiting" || row.question_id !== input.questionID) return undefined
+          const view = (yield* withReviewState(db, [taskFromRow(row)]))[0]
+          if (view.question === undefined || view.question.deferred === true || questionFingerprint(view) !== input.fingerprint) return undefined
+          if (yield* SessionReviewFold.ownsQuestion(db, input.childID, input.questionID)) return undefined
+          const owner = yield* db.select({ archived: SessionTable.time_archived }).from(SessionTable).where(eq(SessionTable.id, input.childID)).get().pipe(Effect.orDie)
+          if (!owner || owner.archived !== null) return undefined
+          return { row, view, question: view.question }
+        })
+        const answerID = (row: { readonly parent_id: SessionSchema.ID; readonly parent_assistant_message_id: SessionMessage.ID; readonly tool_call_id: string }) =>
+          SessionOrchestrationIdentity.launch(row.parent_id, row.parent_assistant_message_id, row.tool_call_id).answer(input.questionID)
+        const admitted = (id: SessionMessage.ID) =>
+          SessionPending.lookup(db, input.childID, id).pipe(
+            Effect.catchDefect((defect) => (defect instanceof SessionPending.LifecycleConflict ? Effect.succeed(false as const) : Effect.die(defect))),
+          )
+        return Effect.acquireUseRelease(
+          Effect.sync(() => {
+            if (reconsideringQuestions.has(input.childID)) return false
+            reconsideringQuestions.add(input.childID)
+            return true
+          }),
+          (acquired) =>
+            !acquired
+              ? Effect.succeed(escalated("native-assessment-in-progress"))
+              : Effect.gen(function* () {
+                  const held = yield* locks.withLock(input.childID)(
+                    Effect.gen(function* () {
+                      const found = yield* open
+                      if (found === undefined) return stale
+                      if (!(yield* input.validate(found.view))) return escalated("delegation-invalid")
+                      const snapshot = yield* autonomy
+                        .snapshot(input.childID, { inherited: true })
+                        .pipe(Effect.catchTag("SessionAutonomy.NotFound", () => Effect.succeed(undefined)))
+                      if (snapshot === undefined) return stale
+                      const mode = yield* DecisionChoice.decisionMode(autonomy, input.childID, "answers")
+                      const fromGoal = input.goal !== undefined
+                      if (mode === "manual" && !fromGoal) return escalated("explicit-decision:manual-answers")
+                      if (fromGoal && input.confidence !== undefined && (!Number.isFinite(input.confidence) || input.confidence < 0.8))
+                        return escalated("low_confidence")
+                      return { found, snapshot, mode, fromGoal }
+                    }),
+                  )
+                  if ("outcome" in held) return held
+                  const outcome = held.fromGoal
+                    ? goalChildAnswer(held.found.question.text, held.found.question.data, input.answer)
+                    : yield* sleepAnswer({
+                        childID: input.childID,
+                        text: held.found.question.text,
+                        data: held.found.question.data,
+                        autoAnswer: held.mode === "auto",
+                        yolo: held.mode === "yolo",
+                        questionID: input.questionID,
+                      })
+                  if (outcome.type === "defer") return escalated(outcome.reason)
+                  return yield* locks.withLock(input.childID)(
+                    Effect.gen(function* () {
+                      const latest = yield* open
+                      if (latest === undefined || latest.row.revision !== held.found.row.revision) return stale
+                      const id = answerID(latest.row)
+                      if ((yield* admitted(id)) !== undefined) return stale
+                      const fromGoalAnswer = held.fromGoal && input.answer !== undefined
+                      const via = fromGoalAnswer ? ("goal" as const) : outcome.confidence === undefined ? ("auto-answer" as const) : ("yolo" as const)
+                      const goalAnswer = fromGoalAnswer ? { text: input.answer!.text, data: input.answer!.data } : undefined
+                      const data = {
+                        text: `Parent answer:\n${JSON.stringify({ questionID: input.questionID, text: outcome.text })}`,
+                        description: "Autonomous subagent answer",
+                        metadata: {
+                          source: "subagent_parent",
+                          parentID: input.parentID,
+                          childID: input.childID,
+                          kind: "answer",
+                          questionID: input.questionID,
+                          automatic: true,
+                          via,
+                          ...(fromGoalAnswer && input.confidence !== undefined ? { confidence: input.confidence } : outcome.confidence === undefined ? {} : { confidence: outcome.confidence }),
+                        },
+                      }
+                      const committed = yield* events.publishBatch(
+                        [
+                          {
+                            definition: SessionEvent.InputAdmitted,
+                            data: {
+                              sessionID: input.childID,
+                              inputID: id,
+                              causedBy: yield* SessionUsageAttribution.dispatch(db, input.childID),
+                              input: SessionPending.Message.make({ type: "synthetic", data, delivery: "steer" }),
+                            },
+                          },
+                          {
+                            definition: SessionEvent.Task.Updated,
+                            data: { sessionID: input.childID, change: { type: "question_answered" as const, answer: { questionID: input.questionID, text: outcome.text } } },
+                          },
+                        ],
+                        {
+                          when: Effect.gen(function* () {
+                            const again = yield* open
+                            if (again === undefined || again.row.revision !== held.found.row.revision) return false
+                            if (!(yield* DecisionChoice.autonomyUnchanged(autonomy, input.childID, held.snapshot))) return false
+                            if ((yield* admitted(id)) !== undefined) return false
+                            return yield* input.validate(again.view)
+                          }),
+                        },
+                      )
+                      if (committed.length === 0) return (yield* open) === undefined ? stale : escalated("stale-assessment")
+                      yield* execution.wake(input.childID)
+                      return {
+                        ...base,
+                        outcome: "allowed",
+                        settled: true,
+                        via,
+                        ...(outcome.confidence === undefined ? {} : { confidence: outcome.confidence }),
+                      } satisfies QuestionReconsiderResult
+                    }),
+                  )
+                }),
+          (acquired) => Effect.sync(() => void (acquired ? reconsideringQuestions.delete(input.childID) : undefined)),
+        )
+      },
       settle: Effect.fn("SessionOrchestration.settle")((childID, settlement) =>
         locks.withLock(childID)(
           Effect.gen(function* () {
@@ -1093,14 +1386,22 @@ const layer = Layer.effect(
             if (!item || item.kind !== "recovery" || item.payload.type !== "recovery" || item.withdrawn !== undefined || !("questionID" in item.origin))
               return yield* new ConflictError({ message: `Review item ${input.itemID} is not an open restart recovery` })
             const questionID = item.origin.questionID
+            const dots = input.dots
+            if (dots?.target && (dots.target.itemID !== input.itemID || dots.target.fingerprint !== dots.fingerprint))
+              return yield* new ConflictError({ message: "Dots recovery target does not match its review" })
+            if (dots && (!dots.explicitDecision || SessionReviewFold.pendingFingerprint(item) !== dots.fingerprint || !(yield* dots.validate())))
+              return yield* new ConflictError({ message: "Dots recovery authorization changed" })
             const stopped = SessionReviewFold.isStoppedRecovery(item)
             if (stopped ? input.choice !== "continue" || row.state !== "lost" : item.decision !== undefined || row.state !== "waiting" || row.question_id !== questionID)
               return yield* new ConflictError({ message: `Restart recovery ${input.itemID} cannot be decided in ${row.state}` })
             const tools = item.payload.tools.map((tool) => tool.name).join(", ")
             const decided = {
               definition: SessionEvent.Review.Decided,
-              data: { sessionID: input.childID, itemID: input.itemID, decision: { kind: "recovery" as const, choice: input.choice } },
+              data: { sessionID: input.childID, itemID: input.itemID, decision: { kind: "recovery" as const, choice: input.choice }, ...(dots === undefined ? {} : { source: dots.source }) },
             }
+            const receipt = dots === undefined ? [] : [{ definition: SessionEvent.DotsDecisionSettled, data: { sessionID: input.childID, source: dots.source,
+              target: { kind: "review" as const, itemID: item.itemID, fingerprint: dots.fingerprint } } }]
+            const actor = dots ? "The authenticated Dots client" : "The user"
             const inputID = SessionReviewFold.promptID(input.itemID)
             const unchanged = Effect.gen(function* () {
               const latest = yield* task(input.childID)
@@ -1109,6 +1410,7 @@ const layer = Layer.effect(
               if (!owner || owner.archived !== null) return false
               const current = (yield* SessionReviewFold.fold(db, [input.childID])).find((candidate) => candidate.itemID === input.itemID)
               if (!current || current.withdrawn !== undefined || Hash.json(current.decision ?? null) !== Hash.json(item.decision ?? null)) return false
+              if (dots && (!dots.explicitDecision || SessionReviewFold.pendingFingerprint(current) !== dots.fingerprint || !(yield* dots.validate()))) return false
               const admitted = yield* SessionPending.lookup(db, input.childID, inputID).pipe(
                 Effect.catchDefect((defect) => defect instanceof SessionPending.LifecycleConflict ? Effect.succeed(false as const) : Effect.die(defect)),
               )
@@ -1118,9 +1420,11 @@ const layer = Layer.effect(
               ? yield* events.publishBatch([
                   { definition: SessionEvent.Task.Updated, data: { sessionID: input.childID, change: {
                     type: "lost",
-                    excerpt: `The user stopped this subagent after a service restart interrupted ${tools}; their effects are unknown. Only the user can continue it.`,
+                    excerpt: `${actor} stopped this subagent after a service restart interrupted ${tools}; their effects are unknown. ${dots ? "Explicit recovery authorization is required to continue it." : "Only the user can continue it."}`,
+                    ...(dots === undefined ? {} : { source: dots.source }),
                   } } },
                   decided,
+                  ...receipt,
                 ], { when: unchanged })
               : yield* events.publishBatch([
                   { definition: SessionEvent.InputAdmitted, data: {
@@ -1130,17 +1434,18 @@ const layer = Layer.effect(
                     input: SessionPending.Message.make({
                       type: "synthetic",
                       data: {
-                        text: `The user chose Continue after a service restart interrupted ${tools}. Their effects are unknown and they were not retried; check their results before repeating any of them.`,
+                        text: `${actor} chose Continue after a service restart interrupted ${tools}. Their effects are unknown and they were not retried; check their results before repeating any of them.`,
                         description: "Restart recovery · continue",
-                        metadata: { review: { itemID: input.itemID, kind: "recovery" } },
+                        metadata: { review: { itemID: input.itemID, kind: "recovery" }, ...(dots === undefined ? {} : { dotsSource: dots.source }) },
                       },
                       delivery: "steer",
                     }),
                   } },
                   { definition: SessionEvent.Task.Updated, data: { sessionID: input.childID, change: stopped
-                    ? { type: "started" as const }
-                    : { type: "question_answered" as const, answer: { questionID, text: "Continue" } } } },
+                    ? { type: "started" as const, ...(dots === undefined ? {} : { source: dots.source }) }
+                    : { type: "question_answered" as const, answer: { questionID, text: "Continue", ...(dots === undefined ? {} : { source: dots.source }) } } } },
                   decided,
+                  ...receipt,
                 ], { when: unchanged })
             if (committed.length === 0)
               return yield* new ConflictError({ message: `Restart recovery ${input.itemID} changed before its decision` })
@@ -1162,12 +1467,27 @@ export const node = makeGlobalNode({
     EventRuntime.node,
     SessionAutonomy.node,
     SessionExecution.node,
+    SessionStepBoundary.node,
+    AppProcess.node,
     Session.node,
     LocationServiceMap.node,
   ],
 })
 
-function questionOptions(data: Schema.Json | undefined): string[] {
+export function goalChildAnswer(
+  text: string,
+  data: Schema.Json | undefined,
+  answer: { readonly text?: string; readonly data?: Schema.Json } | undefined,
+): { readonly type: "answer"; readonly text: string; readonly confidence?: number } | { readonly type: "defer"; readonly reason: "disabled" | "free_text" | "error" | "refused" } {
+  if (answer?.text !== undefined && answer.text.trim().length > 0) return { type: "answer", text: answer.text }
+  const options = questionOptions(data)
+  const marked = options.filter((option) => /\s\(Recommended\)$/.test(option))
+  if (marked.length === 1 && marked[0] !== undefined) return { type: "answer", text: marked[0] }
+  if (answer?.data !== undefined) return { type: "answer", text: typeof answer.data === "string" ? answer.data : JSON.stringify(answer.data) }
+  return { type: "defer", reason: options.length === 0 ? "free_text" : "disabled" }
+}
+
+export function questionOptions(data: Schema.Json | undefined): string[] {
   if (!data || typeof data !== "object" || Array.isArray(data)) return []
   const options = (data as Record<string, unknown>).options
   if (!Array.isArray(options)) return []

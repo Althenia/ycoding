@@ -26,6 +26,12 @@ test("request-only permission rejection preserves ownership, feedback, and missi
     ask: () => Effect.die("unused"),
     assert: () => Effect.die("unused"),
     deferPending: () => Effect.die("unused"),
+    snapshot: () => Effect.die("unused"),
+    snapshots: () => Effect.die("unused"),
+    reconsider: () => Effect.die("unused"),
+    escalate: () => Effect.die("unused"),
+    replyDelegated: () => Effect.die("unused"),
+    delegatedEligible: () => Effect.die("unused"),
     get: (id) => Effect.succeed(id === request.id ? request : undefined),
     list: () => Effect.succeed([request]),
     forSession: (id) => Effect.succeed(id === request.sessionID ? [request] : []),
@@ -89,8 +95,8 @@ test("request-only permission rejection preserves ownership, feedback, and missi
     expect(settled.status).toBe(404)
     expect(await settled.json()).toMatchObject({ _tag: "PermissionNotFoundError", requestID: request.id })
     expect(calls).toEqual([
-      { requestID: request.id, reply: "reject", rejectScope: "request", message: undefined },
-      { requestID: request.id, reply: "reject", rejectScope: "request", message: "Use a read-only alternative" },
+      { requestID: request.id, reply: "reject", message: undefined },
+      { requestID: request.id, reply: "reject", message: "Use a read-only alternative" },
       { requestID: request.id, reply: "reject", message: undefined },
     ])
   } finally {

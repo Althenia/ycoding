@@ -1,11 +1,13 @@
 export * as Catalog from "./catalog"
 
 import { makeLocationNode } from "./effect/app-node"
+import { isDeepStrictEqual } from "node:util"
 import { Array, Context, Effect, Layer, Option, Order, pipe } from "effect"
 import { Catalog } from "@ycoding-ai/schema/catalog"
 import { CatalogModel } from "./model"
 import { Provider } from "./provider"
 import { EventRuntime } from "./event"
+import { LocationAnnouncements } from "./location-announcements"
 import { Policy } from "./policy"
 import { State } from "./state"
 import { Integration } from "./integration"
@@ -92,6 +94,7 @@ const layer = Layer.effect(
   Service,
   Effect.gen(function* () {
     const events = yield* EventRuntime.Service
+    const announcements = yield* LocationAnnouncements.Current
     const integrations = yield* Integration.Service
     const policy = yield* Policy.Service
     const credentials = yield* Credential.Service
@@ -130,7 +133,7 @@ const layer = Layer.effect(
                 }
                 draft.providers.set(providerID, current)
               }
-              fn(current.provider)
+              fn(thawing(current.provider))
             },
             remove: (providerID) => {
               draft.providers.delete(providerID)
@@ -177,7 +180,7 @@ const layer = Layer.effect(
               const model =
                 record.models.get(modelID) ?? (CatalogModel.Info.empty(providerID, modelID) as CatalogModel.MutableInfo)
               if (!record.models.has(modelID)) record.models.set(modelID, model)
-              fn(model)
+              fn(thawing(model))
               model.id = modelID
               model.providerID = providerID
             },
@@ -194,9 +197,12 @@ const layer = Layer.effect(
         }
         return result
       },
-      finalize: Effect.fn("Catalog.finalize")(function* (catalog) {
-        yield* events.publish(Event.Updated, {})
-      }),
+      announce: {
+        gate: announcements,
+        kind: "catalog",
+        publish: events.publish(Event.Updated, {}),
+        changed: (previous, next) => !isDeepStrictEqual(previous, next),
+      },
     })
     const accountModels = (credential: Credential.Info, providerID: Provider.ID) => {
       const account = state.get().accounts.get(credential.id)
@@ -437,6 +443,18 @@ const layer = Layer.effect(
 )
 
 const SMALL_MODEL_RE = /\b(nano|flash|lite|mini|haiku|small|fast)\b/
+
+function thawing<T extends object>(target: T): T {
+  return new Proxy(target, {
+    get: (source, key) => {
+      const value: unknown = Reflect.get(source, key)
+      if (value === null || typeof value !== "object" || !Object.isFrozen(value)) return value
+      const copy = structuredClone(value)
+      Reflect.set(source, key, copy)
+      return copy
+    },
+  })
+}
 
 export const node = makeLocationNode({
   service: Service,

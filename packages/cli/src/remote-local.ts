@@ -17,6 +17,8 @@ import {
   type ProviderUsageListOutput,
   type UsageGetOutput,
   type UsageReportOutput,
+  type UsageDashboardInput,
+  type UsageDashboardOutput,
   type KeepAwakeStatus,
   type Project,
   type ProjectDirectory,
@@ -36,7 +38,7 @@ import { createHash } from "node:crypto"
 import { stat } from "node:fs/promises"
 import { Service, type Endpoint } from "@ycoding-ai/client/effect/service"
 import { Telemetry } from "@ycoding-ai/schema/telemetry"
-import type { McpEvents } from "@ycoding-ai/schema/mcp-events"
+import { Dots } from "@ycoding-ai/schema/dots"
 import { RemoteLimits, type RemoteCompactionHistory, type RemoteLatencySample, type RemoteTelemetryConsent, type RemoteTelemetryConsentState, type RemoteUsageReportInput, type RemoteIncidentGuidance, type RemoteIncidentGuidanceInput, type RemoteIncidentRecent, type RemoteIncidentRecentInput, type RemoteIncidentReport, type RemoteIncidentReportInput } from "@ycoding-ai/remote"
 
 // The bridge's only view of the local YCoding server: the same Protocol routes
@@ -55,13 +57,20 @@ export type LocalPrompt = {
   readonly resume?: boolean
 }
 
+export type LocalAutonomyMode = "manual" | "yolo" | "auto"
+
+export type LocalAutonomyModes = AtLeastOne<{
+  readonly permissions: LocalAutonomyMode
+  readonly guardrails: LocalAutonomyMode
+  readonly answers: LocalAutonomyMode
+}>
+
+type AtLeastOne<T> = { [K in keyof T]: Pick<T, K> & Partial<Omit<T, K>> }[keyof T]
+
 export type LocalAutonomy =
-  | { readonly yolo: boolean }
-  | { readonly goal: string | null; readonly yolo?: boolean; readonly maxNoProgress?: number | null }
+  | LocalAutonomyModes
+  | { readonly goal: string | null; readonly maxNoProgress?: number | null }
   | { readonly sleep: boolean }
-  | { readonly autoPermission: boolean }
-  | { readonly autoGuardrail: boolean }
-  | { readonly autoAnswer: boolean }
 
 export type LocalFailureKind = "not_found" | "location_unavailable" | "invalid" | "conflict" | "transport" | "too_large" | "telemetry_disabled" | "server"
 
@@ -85,14 +94,11 @@ export type LocalEventStream = {
 }
 
 export type LocalServer = {
-  readonly mcpEventsStatus: (signal?: AbortSignal) => Promise<{ available: boolean }>
-  readonly mcpEventsList: (input: { cursor?: string }, signal?: AbortSignal) => Promise<McpEvents.ListResult>
-  readonly mcpEventsSubscribe: (input: { context: McpEvents.RequestContext; subscription: McpEvents.Subscribe }, signal?: AbortSignal) => Promise<McpEvents.Subscription>
-  readonly mcpEventsUnsubscribe: (input: { context: McpEvents.RequestContext; subscription: McpEvents.Unsubscribe }, signal?: AbortSignal) => Promise<{}>
   readonly integrationList: (location: LocalLocation) => Promise<readonly IntegrationInfo[]>
   readonly providerIntegrations: (location: LocalLocation) => Promise<readonly ProviderIntegrationRef[]>
-  readonly integrationKey: (location: LocalLocation, integrationID: string, key: string, label: string) => Promise<void>
-  readonly integrationOAuthBegin: (location: LocalLocation, integrationID: string, methodID: string, inputs: Readonly<Record<string, string>>, label: string) => Promise<Awaited<ReturnType<YCodingClient["integration"]["oauth"]["connect"]>>["data"]>
+  readonly integrationKey: (location: LocalLocation, integrationID: string, key: string, label: string, credentialID?: string) => Promise<void>
+  readonly credentialRefresh: (location: LocalLocation, credentialID: string) => Promise<Awaited<ReturnType<YCodingClient["credential"]["refresh"]>>["data"]>
+  readonly integrationOAuthBegin: (location: LocalLocation, integrationID: string, methodID: string, inputs: Readonly<Record<string, string>>, label: string, credentialID?: string) => Promise<Awaited<ReturnType<YCodingClient["integration"]["oauth"]["connect"]>>["data"]>
   readonly integrationOAuthStatus: (location: LocalLocation, integrationID: string, attemptID: string) => Promise<IntegrationAttemptStatus>
   readonly integrationOAuthComplete: (location: LocalLocation, integrationID: string, attemptID: string, code: string) => Promise<void>
   readonly integrationOAuthCancel: (location: LocalLocation, integrationID: string, attemptID: string) => Promise<void>
@@ -112,7 +118,7 @@ export type LocalServer = {
   readonly projectList: () => Promise<readonly Project[]>
   readonly projectDirectories: (projectID: string) => Promise<readonly ProjectDirectory[]>
   readonly projectCurrent: (location: LocalLocation) => Promise<{ readonly id: string; readonly directory: string }>
-  readonly createSession: (id: string, location: LocalLocation, agent?: string, model?: { readonly providerID: string; readonly id: string; readonly variant?: string; readonly profile?: string }) => Promise<SessionInfo>
+  readonly createSession: (id: string, location: LocalLocation, agent?: string, model?: { readonly providerID: string; readonly id: string; readonly variant?: string; readonly profile?: string }, title?: string) => Promise<SessionInfo>
   readonly getSession: (sessionID: string, location: LocalLocation, signal?: AbortSignal) => Promise<SessionInfo>
   /** Process-wide running status; the caller filters it to the current inventory. */
   readonly activeSessions: () => Promise<unknown>
@@ -121,6 +127,7 @@ export type LocalServer = {
   readonly providerUsageList: (refresh?: boolean) => Promise<ProviderUsageListOutput>
   readonly usageSummary: () => Promise<UsageGetOutput>
   readonly usageReport: (input: RemoteUsageReportInput) => Promise<UsageReportOutput>
+  readonly usageDashboard: (input: UsageDashboardInput) => Promise<UsageDashboardOutput>
   readonly sessionUsageReport: (sessionID: string, location: LocalLocation, input: RemoteUsageReportInput) => ReturnType<YCodingClient["session"]["usageReport"]>
   readonly promptCosts: (sessionID: string, location: LocalLocation, inputIDs: readonly [string, ...string[]]) => ReturnType<YCodingClient["session"]["promptCosts"]>
   readonly taskCosts: (sessionID: string, location: LocalLocation, sessionIDs: readonly [string, ...string[]]) => ReturnType<YCodingClient["session"]["taskCosts"]>
@@ -129,6 +136,12 @@ export type LocalServer = {
   readonly incidentRecent: (input: RemoteIncidentRecentInput) => Promise<RemoteIncidentRecent["data"]>
   readonly incidentGuidance: (input: RemoteIncidentGuidanceInput, location?: LocalLocation) => Promise<RemoteIncidentGuidance["data"]>
   readonly incidentGuidanceClear: (input: RemoteIncidentGuidanceInput, location?: LocalLocation) => Promise<RemoteIncidentGuidance["data"]>
+  readonly coordinationSettings: () => ReturnType<YCodingClient["coordination"]["settings"]>
+  readonly coordinationList: () => ReturnType<YCodingClient["coordination"]["list"]>
+  readonly coordinationCreate: (input: Parameters<YCodingClient["coordination"]["create"]>[0]) => ReturnType<YCodingClient["coordination"]["create"]>
+  readonly coordinationGet: (input: Parameters<YCodingClient["coordination"]["get"]>[0]) => ReturnType<YCodingClient["coordination"]["get"]>
+  readonly coordinationUpdate: (input: Parameters<YCodingClient["coordination"]["update"]>[0]) => ReturnType<YCodingClient["coordination"]["update"]>
+  readonly coordinationDelete: (input: Parameters<YCodingClient["coordination"]["delete"]>[0]) => ReturnType<YCodingClient["coordination"]["delete"]>
   readonly agentList: (location: LocalLocation) => Promise<readonly AgentInfo[]>
   readonly modelList: (location: LocalLocation) => Promise<readonly ModelInfo[]>
   readonly modelDefault: (location: LocalLocation) => Promise<ModelDefault | null>
@@ -178,8 +191,14 @@ export type LocalServer = {
   readonly switchModel: (sessionID: string, location: LocalLocation, model: { readonly providerID: string; readonly id: string; readonly variant?: string; readonly profile?: string }) => Promise<void>
   readonly switchAgent: (sessionID: string, location: LocalLocation, agent: string) => Promise<void>
   readonly command: (sessionID: string, location: LocalLocation, input: { readonly id?: string; readonly command: string; readonly arguments?: string; readonly files?: LocalPrompt["files"]; readonly agents?: LocalPrompt["agents"]; readonly delivery?: LocalPrompt["delivery"] }) => Promise<unknown>
+  readonly dotsGet: () => Promise<Dots.NativeStatus>
+  readonly dotsSet: (input: Dots.AccessSet) => Promise<Dots.NativeStatus>
+  readonly dotsAttach: (input: Dots.ComputerAttach) => Promise<Dots.NativeStatus>
+  readonly dotsDetach: (input: Dots.ComputerDetach) => Promise<Dots.NativeStatus>
+  readonly dotsRemove: (input: Dots.ComputerRemove) => Promise<Dots.NativeStatus>
   readonly skill: (sessionID: string, location: LocalLocation, input: { readonly id?: string; readonly skill: string; readonly resume?: boolean }) => Promise<void>
   readonly interrupt: (sessionID: string, location: LocalLocation) => Promise<void>
+  readonly deleteSession: (sessionID: string, location: LocalLocation) => Promise<void>
   readonly prediction: (
     sessionID: string,
     location: LocalLocation,
@@ -238,10 +257,6 @@ export function createLocalServer(endpoint: Endpoint, options: LocalServerOption
   }
 
   return {
-    mcpEventsStatus: (signal) => client.mcpEvents.status({ signal: signal ?? AbortSignal.timeout(timeoutMs) }),
-    mcpEventsList: (input, signal) => client.mcpEvents.list(input, { signal: signal ?? AbortSignal.timeout(timeoutMs) }),
-    mcpEventsSubscribe: (input, signal) => client.mcpEvents.subscribe(input, { signal: signal ?? AbortSignal.timeout(timeoutMs) }),
-    mcpEventsUnsubscribe: (input, signal) => client.mcpEvents.unsubscribe(input, { signal: signal ?? AbortSignal.timeout(timeoutMs) }),
     latencyAppend: (samples) => call(() => client.server.telemetry.append({ samples }, { signal: AbortSignal.timeout(timeoutMs) })),
     latencyList: (input) => call(() => client.server.telemetry.list(input, { signal: AbortSignal.timeout(timeoutMs) })),
     telemetryConsentGet: () => call(() => client.server.telemetry.consent.get({ signal: AbortSignal.timeout(timeoutMs) })),
@@ -262,10 +277,10 @@ export function createLocalServer(endpoint: Endpoint, options: LocalServerOption
         await requireDirectory(location)
         return client.project.current({}, request(location, timeoutMs))
       }),
-    createSession: (id, location, agent, model) =>
+    createSession: (id, location, agent, model, title) =>
       call(() =>
         client.session.create(
-          { id, location, ...(agent === undefined ? {} : { agent }), ...(model === undefined ? {} : { model }) } as Parameters<YCodingClient["session"]["create"]>[0],
+          { id, location, ...(agent === undefined ? {} : { agent }), ...(model === undefined ? {} : { model }), ...(title === undefined ? {} : { title }) } as Parameters<YCodingClient["session"]["create"]>[0],
           request(location, timeoutMs),
         ),
       ),
@@ -300,6 +315,7 @@ export function createLocalServer(endpoint: Endpoint, options: LocalServerOption
     providerUsageList: (refresh) => call(() => client.providerUsage.list({ ...(refresh === undefined ? {} : { refresh }) }, { signal: AbortSignal.timeout(timeoutMs) })),
     usageSummary: () => call(() => client.usage.get({ signal: AbortSignal.timeout(timeoutMs) })),
     usageReport: (input) => call(() => client.usage.report(input, { signal: AbortSignal.timeout(timeoutMs) })),
+    usageDashboard: (input) => call(() => client.usage.dashboard(input, { signal: AbortSignal.timeout(timeoutMs) })),
     sessionUsageReport: (sessionID, location, input) => call(() => client.session.usageReport({ sessionID, ...input }, request(location, timeoutMs))),
     promptCosts: (sessionID, location, inputIDs) => call(() => client.session.promptCosts({ sessionID, inputIDs }, request(location, timeoutMs))),
     taskCosts: (sessionID, location, sessionIDs) => call(() => client.session.taskCosts({ sessionID, sessionIDs }, request(location, timeoutMs))),
@@ -308,6 +324,12 @@ export function createLocalServer(endpoint: Endpoint, options: LocalServerOption
     incidentRecent: (input) => call(() => client.incident.recent(input, { signal: AbortSignal.timeout(timeoutMs) })),
     incidentGuidance: (input, location) => call(() => client.incident.guidance.get(input, location ? request(location, timeoutMs) : { signal: AbortSignal.timeout(timeoutMs) })),
     incidentGuidanceClear: (input, location) => call(() => client.incident.guidance.clear(input, location ? request(location, timeoutMs) : { signal: AbortSignal.timeout(timeoutMs) })),
+    coordinationSettings: () => call(() => client.coordination.settings({ signal: AbortSignal.timeout(timeoutMs) })),
+    coordinationList: () => call(() => client.coordination.list({ signal: AbortSignal.timeout(timeoutMs) })),
+    coordinationCreate: (input) => call(() => client.coordination.create(input, { signal: AbortSignal.timeout(timeoutMs) })),
+    coordinationGet: (input) => call(() => client.coordination.get(input, { signal: AbortSignal.timeout(timeoutMs) })),
+    coordinationUpdate: (input) => call(() => client.coordination.update(input, { signal: AbortSignal.timeout(timeoutMs) })),
+    coordinationDelete: (input) => call(() => client.coordination.delete(input, { signal: AbortSignal.timeout(timeoutMs) })),
     agentList: (location) => call(async () => (await client.agent.list({}, request(location, timeoutMs))).data),
     modelList: (location) => call(async () => (await client.model.list({}, request(location, timeoutMs))).data),
     modelDefault: (location) => call(async () => (await client.model.default({}, request(location, timeoutMs))).data),
@@ -419,9 +441,15 @@ export function createLocalServer(endpoint: Endpoint, options: LocalServerOption
       await client.session.switchAgent({ sessionID, agent }, request(location, timeoutMs))
     }),
     command: (sessionID, location, input) => call(() => client.session.command({ sessionID, ...input } as Parameters<YCodingClient["session"]["command"]>[0], request(location, timeoutMs))),
+    dotsGet: () => call(() => client.dots.get({ signal: AbortSignal.timeout(timeoutMs) })),
+    dotsSet: (input) => call(() => client.dots.set(input, { signal: AbortSignal.timeout(timeoutMs) })),
+    dotsAttach: (input) => call(() => client.dots.attach({ replaceOthers: input.replaceOthers, ...(input.expectedTarget === undefined ? {} : { expectedTarget: input.expectedTarget }) }, { signal: AbortSignal.timeout(timeoutMs) })),
+    dotsDetach: (input) => call(() => client.dots.detach(input.expectedTarget === undefined ? {} : { expectedTarget: input.expectedTarget }, { signal: AbortSignal.timeout(timeoutMs) })),
+    dotsRemove: (input) => call(() => client.dots.remove(input.expectedTarget === undefined ? {} : { expectedTarget: input.expectedTarget }, { signal: AbortSignal.timeout(timeoutMs) })),
     skill: (sessionID, location, input) => call(async () => {
       await client.session.skill({ sessionID, ...input }, request(location, timeoutMs))
     }),
+    deleteSession: (sessionID, location) => call(() => client.session.remove({ sessionID }, request(location, timeoutMs))),
     interrupt: (sessionID, location) =>
       call(async () => {
         await client.session.interrupt({ sessionID }, request(location, timeoutMs))
@@ -470,8 +498,9 @@ export function createLocalServer(endpoint: Endpoint, options: LocalServerOption
       }),
     integrationList: (location) => call(async () => (await client.integration.list({}, request(location, timeoutMs))).data),
     providerIntegrations: (location) => call(async () => (await client.provider.integrations({}, request(location, timeoutMs))).data),
-    integrationKey: (location, integrationID, key, label) => call(async () => { await client.integration.connect.key({ integrationID, key, label }, request(location, timeoutMs)) }),
-    integrationOAuthBegin: (location, integrationID, methodID, inputs, label) => call(async () => (await client.integration.oauth.connect({ integrationID, methodID, inputs: { ...inputs }, label }, request(location, timeoutMs))).data),
+    integrationKey: (location, integrationID, key, label, credentialID) => call(async () => { await client.integration.connect.key({ integrationID, key, label, ...(credentialID ? { credentialID } : {}) }, request(location, timeoutMs)) }),
+    credentialRefresh: (location, credentialID) => call(async () => (await client.credential.refresh({ credentialID }, request(location, timeoutMs))).data),
+    integrationOAuthBegin: (location, integrationID, methodID, inputs, label, credentialID) => call(async () => (await client.integration.oauth.connect({ integrationID, methodID, inputs: { ...inputs }, label, ...(credentialID ? { credentialID } : {}) }, request(location, timeoutMs))).data),
     integrationOAuthStatus: (location, integrationID, attemptID) => call(async () => (await client.integration.oauth.status({ integrationID, attemptID }, request(location, timeoutMs))).data),
     integrationOAuthComplete: (location, integrationID, attemptID, code) => call(async () => { await client.integration.oauth.complete({ integrationID, attemptID, code }, request(location, timeoutMs)) }),
     integrationOAuthCancel: (location, integrationID, attemptID) => call(async () => { await client.integration.oauth.cancel({ integrationID, attemptID }, request(location, timeoutMs)) }),
@@ -558,7 +587,7 @@ function classify(cause: unknown, timeoutMs: number): LocalFailure {
     return new LocalFailure("not_found", "Session is not available on this device", { cause })
   if (tag === "CommandEvaluationError") return new LocalFailure("invalid", "Local server rejected the command", { cause })
   if (tag === "AttachmentTooLargeError") return new LocalFailure("too_large", "Attachment exceeds the read size limit", { cause })
-  if (tag === "ConflictError" || tag === "SessionBusyError" || tag === "ModelSwitchBlockedError")
+  if (tag === "ConflictError" || tag === "SessionBusyError" || tag === "ModelSwitchBlockedError" || tag === "CoordinationError")
     return new LocalFailure("conflict", "Local server rejected the request", { cause })
   return new LocalFailure("server", `Local server failed the request after ${timeoutMs}ms timeout policy`, { cause })
 }

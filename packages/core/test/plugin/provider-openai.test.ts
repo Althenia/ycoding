@@ -2,7 +2,9 @@ import { AISDK } from "@ycoding-ai/core/aisdk"
 import { Money } from "@ycoding-ai/schema/money"
 import { describe, expect } from "bun:test"
 import type { LanguageModelV3 } from "@ai-sdk/provider"
-import { Deferred, Effect } from "effect"
+import { LLM, LLMError } from "@ycoding-ai/ai"
+import { LLMClient, RequestExecutor } from "@ycoding-ai/ai/route"
+import { Deferred, Effect, Layer } from "effect"
 import { TestClock } from "effect/testing"
 import { HttpClient, HttpClientResponse, UrlParams } from "effect/unstable/http"
 import { Catalog } from "@ycoding-ai/core/catalog"
@@ -11,7 +13,9 @@ import { Integration } from "@ycoding-ai/core/integration"
 import { CatalogModel } from "@ycoding-ai/core/model"
 import { PluginRegistry } from "@ycoding-ai/core/plugin"
 import { PluginHost } from "@ycoding-ai/core/plugin/host"
-import { OpenAIPlugin } from "@ycoding-ai/core/plugin/provider/openai"
+import { SessionRunnerModel } from "@ycoding-ai/core/session/runner/model"
+import { OpenAIPlugin, authorizeURL } from "@ycoding-ai/core/plugin/provider/openai"
+import { OpenAICodex } from "@ycoding-ai/core/plugin/provider/openai-codex"
 import { Provider } from "@ycoding-ai/core/provider"
 import { testEffect } from "../lib/effect"
 import { PluginTestLayer } from "./fixture"
@@ -50,6 +54,26 @@ function fakeSelectorSdk(calls: string[]) {
 }
 
 describe("OpenAIPlugin", () => {
+  it.effect("uses the installed Codex Desktop identity for authorization and native transports", () => Effect.sync(() => {
+    const url = new URL(authorizeURL("http://localhost:1455/auth/callback", {
+      verifier: "fixture-verifier", challenge: "fixture-challenge",
+    }, "fixture-state"))
+    expect(url.origin).toBe("https://auth.openai.com")
+    expect(url.searchParams.get("originator")).toBe("Codex Desktop")
+    expect(url.searchParams.get("state")).toBe("fixture-state")
+    expect(url.searchParams.get("code_challenge")).toBe("fixture-challenge")
+    expect(url.searchParams.get("code_challenge_method")).toBe("S256")
+    expect(url.searchParams.get("redirect_uri")).toBe("http://localhost:1455/auth/callback")
+    expect(OpenAICodex.clientInfo).toEqual({
+      name: "Codex Desktop", title: "Codex Desktop", version: "26.1013.31256",
+    })
+    const platform = process.platform === "darwin" ? "Mac OS" : process.platform === "win32" ? "Windows NT 10.0" : process.platform === "linux" ? "X11; Linux" : process.platform
+    expect(OpenAICodex.headers()).toEqual({
+      originator: "Codex Desktop",
+      "User-Agent": `Codex Desktop/26.1013.31256 (${platform}; ${process.arch})`,
+    })
+  }))
+
   it.effect("advertises per-model Daybreak fields without adding catalog entries despite malformed sibling metadata", () =>
     Effect.gen(function* () {
       const catalog = yield* Catalog.Service
@@ -72,9 +96,9 @@ describe("OpenAIPlugin", () => {
           metadata: { accountID: "fixture-account" },
         }),
       })
-      const requests: Array<{ url: string; params: string; agent: string | undefined }> = []
+      const requests: Array<{ url: string; params: string; agent: string | undefined; originator: string | undefined }> = []
       const http = HttpClient.make((request) => Effect.sync(() => {
-        requests.push({ url: request.url, params: UrlParams.toString(request.urlParams), agent: request.headers["user-agent"] })
+        requests.push({ url: request.url, params: UrlParams.toString(request.urlParams), agent: request.headers["user-agent"], originator: request.headers.originator })
         expect(request.headers.authorization).toBe("Bearer fixture-access")
         expect(request.headers["chatgpt-account-id"]).toBe("fixture-account")
         return HttpClientResponse.fromWeb(request, Response.json({ models: [
@@ -89,8 +113,9 @@ describe("OpenAIPlugin", () => {
       yield* TestClock.adjust("500 millis")
       expect(requests).toHaveLength(1)
       expect(requests[0]?.url).toBe("https://chatgpt.com/backend-api/codex/models")
-      expect(requests[0]?.params).toBe("client_version=0.157.1")
-      expect(requests[0]?.agent).toStartWith("ycoding/")
+      expect(requests[0]?.params).toBe("client_version=0.163.0-alpha.10.2")
+      expect(requests[0]?.agent).toStartWith("Codex Desktop/26.1013.31256 (")
+      expect(requests[0]?.originator).toBe("Codex Desktop")
       expect(required(yield* catalog.model.get(Provider.ID.openai, CatalogModel.ID.make("gpt-5.6-luna")))).toMatchObject({
         name: "gpt-5.6-luna", enabled: true, daybreak: ["daybreak_blue"],
       })
@@ -210,6 +235,47 @@ describe("OpenAIPlugin", () => {
         options: { name: "custom-openai", apiKey: "test" },
       })
       expect(result.sdk?.responses("gpt-5").provider).toBe("custom-openai.responses")
+    }),
+  )
+
+  it.effect("surfaces a ChatGPT OAuth 401 as the invalid-authentication failure the runner refreshes on", () =>
+    Effect.gen(function* () {
+      const authorizations: Array<string | undefined> = []
+      const standIn = HttpClient.make((request) =>
+        Effect.sync(() => {
+          authorizations.push(request.headers.authorization)
+          return HttpClientResponse.fromWeb(request, Response.json({ error: { message: "rejected" } }, { status: 401 }))
+        }),
+      )
+      const resolved = yield* SessionRunnerModel.fromCatalogModel(
+        CatalogModel.Info.make({
+          ...CatalogModel.Info.empty(Provider.ID.openai, CatalogModel.ID.make("gpt-5.5")),
+          package: Provider.aisdk("@ai-sdk/openai"),
+        }),
+        Credential.OAuth.make({
+          type: "oauth",
+          methodID: Integration.MethodID.make("chatgpt-browser"),
+          access: "at-synthetic-1",
+          refresh: "rt-synthetic-1",
+          expires: Date.now() + 60_000,
+          metadata: { accountID: "acct-synthetic" },
+        }),
+      )
+      const failure = yield* LLMClient.generate(LLM.request({ model: resolved, prompt: "Hello" })).pipe(
+        Effect.provide(
+          LLMClient.layer.pipe(
+            Layer.provide(RequestExecutor.layer),
+            Layer.provide(Layer.succeed(HttpClient.HttpClient, standIn)),
+          ),
+        ),
+        Effect.flip,
+      )
+      expect(resolved.route.id).toBe("openai-codex-responses")
+      expect(authorizations).toEqual(["Bearer at-synthetic-1"])
+      expect(failure).toBeInstanceOf(LLMError)
+      expect(failure.reason).toMatchObject({ _tag: "Authentication", kind: "invalid" })
+      expect(failure.message).not.toContain("at-synthetic-1")
+      expect(failure.reason.message).not.toContain("at-synthetic-1")
     }),
   )
 

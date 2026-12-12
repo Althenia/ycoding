@@ -1,8 +1,8 @@
 import { describe, expect } from "bun:test"
-import { Context, DateTime, Deferred, Effect, Fiber, Layer, LayerMap, Schema, Stream } from "effect"
+import { Context, DateTime, Deferred, Effect, Fiber, Layer, Schema, Stream } from "effect"
 import * as TestClock from "effect/testing/TestClock"
 import path from "path"
-import { Message, SystemPart } from "@ycoding-ai/ai"
+import { LLMEvent, Message, SystemPart } from "@ycoding-ai/ai"
 import type { SessionHooks } from "@ycoding-ai/plugin/effect/session"
 import { Money } from "@ycoding-ai/schema/money"
 import { AppNodeBuilder } from "@ycoding-ai/core/effect/app-node-builder"
@@ -37,6 +37,8 @@ import { SessionStore } from "@ycoding-ai/core/session/store"
 import { SessionTask } from "@ycoding-ai/core/session/task"
 import { SessionProjector } from "@ycoding-ai/core/session/projector"
 import { SessionRunner } from "@ycoding-ai/core/session/runner"
+import { createLLMEventPublisher } from "@ycoding-ai/core/session/runner/publish-llm-event"
+import { SessionCapturedChanges } from "@ycoding-ai/core/session/captured-changes"
 import { SessionCompactionExecution } from "@ycoding-ai/core/session/compaction-execution"
 import { SessionGoal } from "@ycoding-ai/core/session/goal"
 import { Shell } from "@ycoding-ai/core/shell"
@@ -65,8 +67,10 @@ import { testEffect } from "./lib/effect"
 import { executeTool, settleTool, toolIdentity, waitForTool } from "./lib/tool"
 import { fixtureModels } from "./lib/models"
 import { eq, sql } from "drizzle-orm"
+import { fixedLocations } from "./fixture/location-map"
 
 const childText = "child final response"
+const partialChildText = "child partial response"
 const childModel = CatalogModel.Ref.make({ id: CatalogModel.ID.make("child"), providerID: Provider.ID.make("test") })
 const parentModel = CatalogModel.Ref.make({ id: CatalogModel.ID.make("parent"), providerID: Provider.ID.make("test") })
 const tokens = { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } }
@@ -110,8 +114,16 @@ const executionNode = makeGlobalNode({
           sessionID,
           assistantMessageID,
           ordinal: 0,
-          text: childText,
+          text: session?.title.includes("incomplete") ? partialChildText : childText,
         })
+        if (session?.title.includes("incomplete")) {
+          yield* events.publish(SessionEvent.Step.Failed, {
+            sessionID,
+            assistantMessageID,
+            error: { type: "provider.invalid-output", message: "Provider did not settle the step" },
+          })
+          return
+        }
         yield* events.publish(SessionEvent.Step.Ended, {
           sessionID,
           assistantMessageID,
@@ -136,6 +148,7 @@ const executionNode = makeGlobalNode({
           }),
         interrupt: (sessionID) => Effect.sync(() => void executionInterrupts.push(sessionID)),
         awaitIdle: (sessionID) => complete(sessionID).pipe(Effect.exit, Effect.asVoid),
+        shutdown: Effect.void,
         withTransition: (_sessionID, effect) => effect,
       })
     }),
@@ -168,7 +181,7 @@ const subagentLayer = (database = Database.node) => AppNodeBuilder.build(
     [Database.node, database],
     [SessionExecution.node, executionNode],
     [KeepAwake.node, Layer.effect(KeepAwake.Service, Effect.gen(function* () {
-      return yield* KeepAwake.make({ spawner: yield* AppProcess.Service, platform: "linux", pid: process.pid, clamshell: { set: () => "unsupported" }, systemSleep: { permitted: Effect.succeed(false), set: () => Effect.succeed("off") } })
+      return yield* KeepAwake.make({ spawner: yield* AppProcess.Service, platform: "linux", pid: process.pid, userActivity: { set: () => "unsupported" }, clamshell: { set: () => "unsupported" }, systemSleep: { permitted: Effect.succeed(false), set: () => Effect.succeed("off") } })
     })).pipe(Layer.provide(LayerNode.compile(AppProcess.node)))],
     fixtureModels,
   ],
@@ -195,7 +208,7 @@ it.live("agent delegation while asleep preserves family sleep and its hold", () 
         const prepared = yield* SessionOrchestration.preflight(parent, {
           agent: Agent.ID.make("reviewer"),
           caller: toolIdentity.agent,
-        }).pipe(Effect.provide(locations.get(parent.location)))
+        }).pipe(Effect.provide(locations.get(parent.location, [LocationServiceMap.full])))
         const runtime = yield* PluginRuntime.Service
         const child = yield* runtime.orchestration.launch({
           parentID: parent.id,
@@ -241,7 +254,7 @@ it.live("rejects missing, foreign, and oversized shared-context sources before c
         const prepared = yield* SessionOrchestration.preflight(parent, {
           agent: Agent.ID.make("reviewer"),
           caller: toolIdentity.agent,
-        }).pipe(Effect.provide((yield* LocationServiceMap.Service).get(parent.location)))
+        }).pipe(Effect.provide((yield* LocationServiceMap.Service).get(parent.location, [LocationServiceMap.full])))
         const orchestration = (yield* PluginRuntime.Service).orchestration
         for (const [messageID, suffix] of [
           [SessionMessage.ID.make("msg_missing_shared_source"), "missing"],
@@ -291,7 +304,7 @@ it.live("reuses admitted shared context after its parent source is unavailable a
         const prepared = yield* SessionOrchestration.preflight(parent, {
           agent: Agent.ID.make("reviewer"),
           caller: toolIdentity.agent,
-        }).pipe(Effect.provide((yield* LocationServiceMap.Service).get(parent.location)))
+        }).pipe(Effect.provide((yield* LocationServiceMap.Service).get(parent.location, [LocationServiceMap.full])))
         const orchestration = (yield* PluginRuntime.Service).orchestration
         const launch = {
           parentID: parent.id,
@@ -371,7 +384,7 @@ const startupFailureIt = testEffect(
 const withSubagent = (location: Location.Ref) =>
   Effect.gen(function* () {
     const locations = yield* LocationServiceMap.Service
-    yield* PluginSupervisor.Service.use((supervisor) => supervisor.flush).pipe(Effect.provide(locations.get(location)))
+    yield* PluginSupervisor.Service.use((supervisor) => supervisor.flush).pipe(Effect.provide(locations.get(location, [LocationServiceMap.full])))
     yield* Agent.Service.use((agents) =>
       agents.transform((draft) => {
         // The caller identity used by executeTool; subagent permission asserts against it.
@@ -390,7 +403,7 @@ const withSubagent = (location: Location.Ref) =>
           agent.mode = "primary"
         })
       }),
-    ).pipe(Effect.provide(locations.get(location)))
+    ).pipe(Effect.provide(locations.get(location, [LocationServiceMap.full])))
     yield* Catalog.Service.use((catalog) =>
       catalog.transform((draft) => {
         draft.provider.update(Provider.ID.make("test"), (provider) => {
@@ -401,10 +414,62 @@ const withSubagent = (location: Location.Ref) =>
         })
         draft.model.update(Provider.ID.make("test"), parentModel.id, () => {})
       }),
-    ).pipe(Effect.provide(locations.get(location)))
+    ).pipe(Effect.provide(locations.get(location, [LocationServiceMap.full])))
   })
 
 describe("SubagentTool", () => {
+  it.live("nested launches and sends retain distinct durable identities and outer attribution", () => Effect.acquireRelease(
+    Effect.promise(() => tmpdir()), (directory) => Effect.promise(() => directory[Symbol.asyncDispose]()),
+  ).pipe(Effect.flatMap((directory) => Effect.gen(function* () {
+    const sessions = yield* Session.Service
+    const parent = yield* sessions.create({ location: Location.Ref.make({ directory: AbsolutePath.make(directory.path) }), model: parentModel })
+    yield* withSubagent(parent.location)
+    const locations = yield* LocationServiceMap.Service
+    const registry = yield* ToolRegistry.Service.pipe(Effect.provide(locations.get(parent.location, [LocationServiceMap.full])))
+    const events = yield* EventRuntime.Service
+    const publisher = createLLMEventPublisher(events, { sessionID: parent.id, agent: toolIdentity.agent, model: parentModel, providerMetadataKey: "fixture" })
+    yield* publisher.publish(LLMEvent.toolCall({ id: "outer", name: "execute", input: {} }))
+    const messageID = yield* publisher.assistantMessageID("outer")
+    const code = `const a = await tools.subagent({agent:"reviewer",description:"hold first",prompt:"first",model:${JSON.stringify(childModel)}}); const b = await tools.subagent({agent:"reviewer",description:"hold second",prompt:"second",model:${JSON.stringify(childModel)}}); await tools.subagent_control({action:"send",sessionID:a.sessionID,text:"first send",delivery:"queue"}); await tools.subagent_control({action:"send",sessionID:a.sessionID,text:"second send",delivery:"queue"}); return [a.sessionID,b.sessionID]`
+    const settled = yield* settleTool(registry, { sessionID: parent.id, agent: toolIdentity.agent, messageID,
+      call: { type: "tool-call", id: "outer", name: "execute", input: { code } },
+      progress: ({ structured, content }) => publisher.progress({ assistantMessageID: messageID, callID: "outer", structured: { ...structured }, content }),
+    })
+    expect(settled.error).toBeUndefined()
+    expect(settled.output?.structured).not.toHaveProperty("error")
+    const children = yield* (yield* SessionOrchestration.Service).list(parent.id)
+    expect(children).toHaveLength(2)
+    expect(new Set(children.map((child) => child.sessionID)).size).toBe(2)
+    const first = children.find((child) => child.description === "hold first")!
+    const pending = yield* sessions.pending(first.sessionID)
+    const sent = pending.filter((entry) => entry.type === "synthetic" && entry.data.metadata?.source === "subagent_parent")
+    expect(sent.map((entry) => entry.type === "synthetic" ? JSON.parse(entry.data.text.slice("Parent message:\n".length)).text : "")).toEqual(["first send", "second send"])
+    expect(new Set(sent.map((entry) => entry.id)).size).toBe(2)
+    const db = (yield* Database.Service).db
+    const facts = yield* db.select().from(EventTable).where(eq(EventTable.aggregate_id, parent.id)).orderBy(EventTable.seq).all().pipe(Effect.orDie)
+    const leaves = facts.filter((row) => row.type === "session.tool.invocation-settled.1").map((row) => Schema.decodeUnknownSync(SessionEvent.Tool.InvocationSettled.data)(row.data))
+    expect(leaves).toHaveLength(4)
+    expect(new Set(leaves.map((leaf) => leaf.invocation.id)).size).toBe(4)
+    expect(leaves.map((leaf) => leaf.callID)).toEqual(["outer", "outer", "outer", "outer"])
+    const captured = yield* SessionCapturedChanges.page(db, { sessionID: parent.id, limit: 10 })
+    expect(captured.data.flatMap((message) => message.content ?? []).map((part) => part.name)).toEqual(["subagent", "subagent", "subagent_control", "subagent_control"])
+    expect(captured.data.flatMap((message) => message.content ?? []).slice(2)).toMatchObject([
+      { state: { structured: { action: "send", task: { sessionID: first.sessionID } } } }, { state: { structured: { action: "send", task: { sessionID: first.sessionID } } } },
+    ])
+    yield* publisher.failUnsettledTools({ type: "aborted", message: "Interrupted after nested work" })
+    expect((yield* SessionCapturedChanges.page(db, { sessionID: parent.id, limit: 10 })).data).toEqual(captured.data)
+    const history = yield* db.select().from(EventTable).orderBy(sql`rowid`).all().pipe(Effect.orDie)
+    const projects = yield* db.select().from(ProjectTable).all().pipe(Effect.orDie)
+    const rebuilt = yield* Effect.gen(function* () {
+      const db = (yield* Database.Service).db
+      const events = yield* EventRuntime.Service
+      yield* db.insert(ProjectTable).values(projects).run().pipe(Effect.orDie)
+      for (const row of history) yield* events.replay({ id: row.id, aggregateID: row.aggregate_id, seq: row.seq, type: row.type, created: DateTime.makeUnsafe(row.created), data: row.data })
+      return yield* SessionCapturedChanges.page(db, { sessionID: parent.id, limit: 10 })
+    }).pipe(Effect.provide(AppNodeBuilder.build(LayerNode.group([Database.node, EventRuntime.node, SessionProjector.node])).pipe(Layer.fresh)), Effect.scoped)
+    expect(rebuilt.data).toEqual(captured.data)
+  }))))
+
   for (const timeout of [undefined, 1000]) it.live(`binds a launch approval to its prompt, model, and effective timeout ${timeout}`, () =>
     Effect.acquireRelease(Effect.promise(() => tmpdir()), (directory) => Effect.promise(() => directory[Symbol.asyncDispose]())).pipe(
       Effect.flatMap((directory) => Effect.gen(function* () {
@@ -412,7 +477,7 @@ describe("SubagentTool", () => {
         const parent = yield* sessions.create({ location: Location.Ref.make({ directory: AbsolutePath.make(directory.path) }), model: parentModel })
         yield* withSubagent(parent.location)
         const locations = yield* LocationServiceMap.Service
-        const located = locations.get(parent.location)
+        const located = locations.get(parent.location, [LocationServiceMap.full])
         const agents = yield* Agent.Service.pipe(Effect.provide(located))
         yield* agents.transform((draft) => draft.update(toolIdentity.agent, (agent) => { agent.permissions = [
           { action: "*", resource: "*", effect: "allow" }, { action: "subagent", resource: "*", effect: "ask" },
@@ -445,7 +510,7 @@ describe("SubagentTool", () => {
           const parent = yield* sessions.create({ location: { directory: AbsolutePath.make(dir.path) }, model: parentModel })
           yield* withSubagent(parent.location)
           const prepared = yield* SessionOrchestration.preflight(parent, { agent: Agent.ID.make("reviewer"), caller: toolIdentity.agent })
-            .pipe(Effect.provide((yield* LocationServiceMap.Service).get(parent.location)))
+            .pipe(Effect.provide((yield* LocationServiceMap.Service).get(parent.location, [LocationServiceMap.full])))
           const orchestration = (yield* PluginRuntime.Service).orchestration
           const launched = yield* orchestration.launch({ parentID: parent.id, parentAssistantMessageID: SessionMessage.ID.make("msg_restart_parent"),
             toolCallID: "restart", agent: Agent.ID.make("reviewer"), description: "restart child", prompt: "initial", background: true, prepared })
@@ -486,7 +551,7 @@ describe("SubagentTool", () => {
           yield* withSubagent(parent.location)
           expect((yield* orchestration.get(parent.id, child.sessionID)).state).toBe("running")
           const prepared = yield* SessionOrchestration.preflight(parent, { agent: Agent.ID.make("reviewer"), caller: toolIdentity.agent })
-            .pipe(Effect.provide(locations.get(parent.location)))
+            .pipe(Effect.provide(locations.get(parent.location, [LocationServiceMap.full])))
           const fresh = yield* orchestration.launch({ parentID: parent.id, parentAssistantMessageID: SessionMessage.ID.make("msg_restart_fresh"),
             toolCallID: "fresh", agent: Agent.ID.make("reviewer"), description: "fresh child", prompt: "new", background: true, prepared })
           yield* SessionTask.reconcileStaleTasks(db, yield* AppProcess.Service)
@@ -499,7 +564,7 @@ describe("SubagentTool", () => {
             yield* events.publish(SessionEvent.Step.Started, { sessionID, assistantMessageID: declarationID, agent: Agent.ID.make("reviewer"), model: childModel })
             yield* events.publish(SessionEvent.Tool.Input.Started, { sessionID, assistantMessageID: declarationID, callID: "complete", name: "task_complete" })
             yield* events.publish(SessionEvent.Tool.Called, { sessionID, assistantMessageID: declarationID, callID: "complete", input: {}, executed: false })
-            const registry = yield* ToolRegistry.Service.pipe(Effect.provide(locations.get(parent.location)))
+            const registry = yield* ToolRegistry.Service.pipe(Effect.provide(locations.get(parent.location, [LocationServiceMap.full])))
             const result = yield* settleTool(registry, { sessionID, ...toolIdentity,
               call: { type: "tool-call", id: "complete", name: "task_complete", input: {} } })
             expect(result.output?.structured).toEqual({ recorded: true })
@@ -511,7 +576,7 @@ describe("SubagentTool", () => {
             yield* events.publish(SessionEvent.Text.Ended, { sessionID, assistantMessageID, ordinal: 0, text: childText })
             yield* events.publish(SessionEvent.Step.Ended, { sessionID, assistantMessageID, finish: "stop", tokens, cost: Money.USD.zero })
           }) }))
-          const local = Layer.effect(LocationServiceMap.Service, LayerMap.make((ref: Location.Ref) => Layer.mergeAll(locations.get(ref), runner,
+          const local = Layer.effect(LocationServiceMap.Service, fixedLocations((ref: Location.Ref) => Layer.mergeAll(locations.get(ref, [LocationServiceMap.full]), runner,
             Layer.mock(Shell.Service, { list: () => Effect.succeed([]) }),
             Layer.mock(SessionGoal.Service, { continuation: () => Effect.die("no goal") }))))
           const context = yield* Layer.build(SessionExecution.layer.pipe(
@@ -640,7 +705,7 @@ describe("SubagentTool", () => {
           yield* withSubagent(parent.location)
 
           const locations = yield* LocationServiceMap.Service
-          const registry = yield* ToolRegistry.Service.pipe(Effect.provide(locations.get(parent.location)))
+          const registry = yield* ToolRegistry.Service.pipe(Effect.provide(locations.get(parent.location, [LocationServiceMap.full])))
           yield* waitForTool(registry, SubagentTool.name)
           yield* waitForTool(registry, SubagentControlTool.name)
           yield* waitForTool(registry, SubagentReportTool.name)
@@ -689,7 +754,7 @@ describe("SubagentTool", () => {
               agent: toolIdentity.agent,
               candidates: yield* agents.list(),
             })
-          }).pipe(Effect.provide(locations.get(parent.location)))
+          }).pipe(Effect.provide(locations.get(parent.location, [LocationServiceMap.full])))
 
           expect(available.map((agent) => agent.id)).toContain(Agent.ID.make("fallback"))
           expect(available.map((agent) => agent.id)).not.toContain(Agent.ID.make("reviewer"))
@@ -732,7 +797,7 @@ describe("SubagentTool", () => {
           const parent = yield* sessions.create({ parentID: root.id, title: "parent" })
           yield* withSubagent(parent.location)
           const locations = yield* LocationServiceMap.Service
-          const registry = yield* ToolRegistry.Service.pipe(Effect.provide(locations.get(parent.location)))
+          const registry = yield* ToolRegistry.Service.pipe(Effect.provide(locations.get(parent.location, [LocationServiceMap.full])))
           yield* waitForTool(registry, SubagentTool.name)
 
           expect(
@@ -769,7 +834,7 @@ describe("SubagentTool", () => {
           const parent = yield* sessions.create({ parentID: root.id, title: "parent", model: parentModel })
           yield* withSubagent(parent.location)
           const locations = yield* LocationServiceMap.Service
-          const registry = yield* ToolRegistry.Service.pipe(Effect.provide(locations.get(parent.location)))
+          const registry = yield* ToolRegistry.Service.pipe(Effect.provide(locations.get(parent.location, [LocationServiceMap.full])))
           yield* waitForTool(registry, SubagentTool.name)
 
           const settled = yield* settleTool(registry, {
@@ -802,7 +867,7 @@ describe("SubagentTool", () => {
           const parent = yield* sessions.create({ location, model: parentModel })
           yield* withSubagent(parent.location)
           const locations = yield* LocationServiceMap.Service
-          const registry = yield* ToolRegistry.Service.pipe(Effect.provide(locations.get(parent.location)))
+          const registry = yield* ToolRegistry.Service.pipe(Effect.provide(locations.get(parent.location, [LocationServiceMap.full])))
           yield* waitForTool(registry, SubagentTool.name)
           const progress: ToolRegistry.Progress[] = []
 
@@ -863,7 +928,7 @@ describe("SubagentTool", () => {
           const parent = yield* sessions.create({ location, model: parentModel })
           yield* withSubagent(parent.location)
           const locations = yield* LocationServiceMap.Service
-          const registry = yield* ToolRegistry.Service.pipe(Effect.provide(locations.get(parent.location)))
+          const registry = yield* ToolRegistry.Service.pipe(Effect.provide(locations.get(parent.location, [LocationServiceMap.full])))
           yield* waitForTool(registry, SubagentTool.name)
 
           const settled = yield* settleTool(registry, {
@@ -913,7 +978,7 @@ describe("SubagentTool", () => {
           const parent = yield* sessions.create({ location, model: parentModel })
           yield* withSubagent(parent.location)
           const locations = yield* LocationServiceMap.Service
-          const registry = yield* ToolRegistry.Service.pipe(Effect.provide(locations.get(parent.location)))
+          const registry = yield* ToolRegistry.Service.pipe(Effect.provide(locations.get(parent.location, [LocationServiceMap.full])))
           yield* waitForTool(registry, SubagentTool.name)
           const events = yield* EventRuntime.Service
           const admitted = yield* events.subscribe(SessionEvent.InputAdmitted).pipe(
@@ -963,7 +1028,7 @@ describe("SubagentTool", () => {
           const parent = yield* sessions.create({ location, model: parentModel })
           yield* withSubagent(parent.location)
           const locations = yield* LocationServiceMap.Service
-          const registry = yield* ToolRegistry.Service.pipe(Effect.provide(locations.get(parent.location)))
+          const registry = yield* ToolRegistry.Service.pipe(Effect.provide(locations.get(parent.location, [LocationServiceMap.full])))
           yield* waitForTool(registry, SubagentTool.name)
 
           expect(
@@ -1016,7 +1081,7 @@ describe("SubagentTool", () => {
             agent: Agent.ID.make("reviewer"),
             model: { ...childModel, variant: CatalogModel.VariantID.make("high") },
             caller: source.agent,
-          }).pipe(Effect.provide((yield* LocationServiceMap.Service).get(parent.location)))
+          }).pipe(Effect.provide((yield* LocationServiceMap.Service).get(parent.location, [LocationServiceMap.full])))
           expect(valid.resolved.ref.variant).toBe(CatalogModel.VariantID.make("high"))
 
           const invalid = yield* Effect.exit(
@@ -1024,7 +1089,7 @@ describe("SubagentTool", () => {
               agent: Agent.ID.make("reviewer"),
               model: { ...childModel, variant: CatalogModel.VariantID.make("unknown") },
               caller: source.agent,
-            }).pipe(Effect.provide((yield* LocationServiceMap.Service).get(parent.location))),
+            }).pipe(Effect.provide((yield* LocationServiceMap.Service).get(parent.location, [LocationServiceMap.full]))),
           )
           expect(invalid).toMatchObject({ _tag: "Failure" })
           expect((yield* sessions.list({ parentID: parent.id })).data).toEqual([])
@@ -1053,7 +1118,7 @@ describe("SubagentTool", () => {
           const prepared = yield* SessionOrchestration.preflight(parent, {
             agent: Agent.ID.make("reviewer"),
             caller: source.agent,
-          }).pipe(Effect.provide((yield* LocationServiceMap.Service).get(parent.location)))
+          }).pipe(Effect.provide((yield* LocationServiceMap.Service).get(parent.location, [LocationServiceMap.full])))
           const orchestration = (yield* PluginRuntime.Service).orchestration
           const input = {
             parentID: parent.id,
@@ -1153,7 +1218,7 @@ describe("SubagentTool", () => {
           const prepared = yield* SessionOrchestration.preflight(parent, {
             agent: Agent.ID.make("reviewer"),
             caller: toolIdentity.agent,
-          }).pipe(Effect.provide((yield* LocationServiceMap.Service).get(parent.location)))
+          }).pipe(Effect.provide((yield* LocationServiceMap.Service).get(parent.location, [LocationServiceMap.full])))
           const ids = SessionOrchestrationIdentity.launch(parent.id, source.messageID, source.callID)
           yield* sessions.create({
             id: ids.childID,
@@ -1222,7 +1287,7 @@ describe("SubagentTool", () => {
           const prepared = yield* SessionOrchestration.preflight(parent, {
             agent: Agent.ID.make("reviewer"),
             caller: source.agent,
-          }).pipe(Effect.provide((yield* LocationServiceMap.Service).get(parent.location)))
+          }).pipe(Effect.provide((yield* LocationServiceMap.Service).get(parent.location, [LocationServiceMap.full])))
           const orchestration = (yield* PluginRuntime.Service).orchestration
           const child = yield* orchestration.launch({
             parentID: parent.id,
@@ -1412,7 +1477,7 @@ describe("SubagentTool", () => {
           const prepared = yield* SessionOrchestration.preflight(parent, {
             agent: Agent.ID.make("reviewer"),
             caller: source.agent,
-          }).pipe(Effect.provide((yield* LocationServiceMap.Service).get(parent.location)))
+          }).pipe(Effect.provide((yield* LocationServiceMap.Service).get(parent.location, [LocationServiceMap.full])))
           const orchestration = (yield* PluginRuntime.Service).orchestration
           const child = yield* orchestration.launch({
             parentID: parent.id,
@@ -1469,7 +1534,7 @@ describe("SubagentTool", () => {
           const prepared = yield* SessionOrchestration.preflight(parent, {
             agent: Agent.ID.make("reviewer"),
             caller: toolIdentity.agent,
-          }).pipe(Effect.provide(locations.get(parent.location)))
+          }).pipe(Effect.provide(locations.get(parent.location, [LocationServiceMap.full])))
           const child = yield* orchestration.launch({
             parentID: parent.id,
             parentAssistantMessageID: SessionMessage.ID.make("msg_retry_parent"),
@@ -1528,7 +1593,7 @@ describe("SubagentTool", () => {
             SessionOrchestration.preflight(parent, {
               agent: Agent.ID.make("reviewer"),
               caller: toolIdentity.agent,
-            }).pipe(Effect.provide(locations.get(parent.location)))
+            }).pipe(Effect.provide(locations.get(parent.location, [LocationServiceMap.full])))
           const launch = Effect.fnUntraced(function* (callID: string) {
             return yield* orchestration.launch({
               parentID: parent.id,
@@ -1654,8 +1719,8 @@ describe("SubagentTool", () => {
                 agent.permissions = [{ action: "*", resource: "*", effect: "allow" }]
               })
             }),
-          ).pipe(Effect.provide(locations.get(parent.location)))
-          const registry = yield* ToolRegistry.Service.pipe(Effect.provide(locations.get(parent.location)))
+          ).pipe(Effect.provide(locations.get(parent.location, [LocationServiceMap.full])))
+          const registry = yield* ToolRegistry.Service.pipe(Effect.provide(locations.get(parent.location, [LocationServiceMap.full])))
           yield* waitForTool(registry, SubagentTool.name)
 
           const settled = yield* settleTool(registry, {
@@ -1674,7 +1739,7 @@ describe("SubagentTool", () => {
             { action: "shell", resource: "*", effect: "deny" },
           ])
 
-          const permission = yield* Permission.Service.pipe(Effect.provide(locations.get(child.location)))
+          const permission = yield* Permission.Service.pipe(Effect.provide(locations.get(child.location, [LocationServiceMap.full])))
           expect(
             yield* permission.ask({
               sessionID: child.id,
@@ -1727,12 +1792,12 @@ describe("SubagentTool", () => {
                 agent.permissions = [{ action: "*", resource: "*", effect: "ask" }]
               }),
             ),
-          ).pipe(Effect.provide(locations.get(parent.location)))
+          ).pipe(Effect.provide(locations.get(parent.location, [LocationServiceMap.full])))
           const orchestration = (yield* PluginRuntime.Service).orchestration
           const prepared = yield* SessionOrchestration.preflight(parent, {
             agent: Agent.ID.make("reviewer"),
             caller: toolIdentity.agent,
-          }).pipe(Effect.provide(locations.get(parent.location)))
+          }).pipe(Effect.provide(locations.get(parent.location, [LocationServiceMap.full])))
           const child = yield* orchestration.launch({
             parentID: parent.id,
             parentAssistantMessageID: SessionMessage.ID.make("msg_autonomous_parent"),
@@ -1743,26 +1808,26 @@ describe("SubagentTool", () => {
             background: true,
             prepared,
           })
-          const permission = yield* Permission.Service.pipe(Effect.provide(locations.get(parent.location)))
-          const questions = yield* Question.Service.pipe(Effect.provide(locations.get(parent.location)))
-          const forms = yield* Form.Service.pipe(Effect.provide(locations.get(parent.location)))
-          const registry = yield* ToolRegistry.Service.pipe(Effect.provide(locations.get(parent.location)))
+          const permission = yield* Permission.Service.pipe(Effect.provide(locations.get(parent.location, [LocationServiceMap.full])))
+          const questions = yield* Question.Service.pipe(Effect.provide(locations.get(parent.location, [LocationServiceMap.full])))
+          const forms = yield* Form.Service.pipe(Effect.provide(locations.get(parent.location, [LocationServiceMap.full])))
+          const registry = yield* ToolRegistry.Service.pipe(Effect.provide(locations.get(parent.location, [LocationServiceMap.full])))
           const db = (yield* Database.Service).db
 
-          const autonomy = yield* SessionAutonomy.Service.pipe(Effect.provide(locations.get(parent.location)))
-          for (const yolo of [false, true]) {
-            yield* autonomy.setYolo({ sessionID: parent.id, yolo })
-            expect(yield* autonomy.canAutoPermission(child.sessionID)).toBe(false)
-            expect(yield* autonomy.canAutoGuardrail(child.sessionID)).toBe(false)
-            expect(yield* autonomy.canAutoAnswer(child.sessionID)).toBe(false)
-            const question = yield* orchestration.question(child.sessionID, `Manual question at YOLO ${yolo}`)
+          const autonomy = yield* SessionAutonomy.Service.pipe(Effect.provide(locations.get(parent.location, [LocationServiceMap.full])))
+          for (const mode of ["manual", "yolo"] as const) {
+            yield* autonomy.set({ sessionID: parent.id, permissions: mode, guardrails: mode, answers: mode })
+            expect(yield* autonomy.decisionMode(child.sessionID, "permissions")).toBe(mode)
+            expect(yield* autonomy.decisionMode(child.sessionID, "guardrails")).toBe(mode)
+            expect(yield* autonomy.decisionMode(child.sessionID, "answers")).toBe(mode)
+            const question = yield* orchestration.question(child.sessionID, `Manual question at ${mode}`)
             expect(question.autoAnswered).toBe(false)
             expect(yield* orchestration.get(parent.id, child.sessionID)).toMatchObject({ state: "waiting", question: { id: question.question.id } })
             yield* orchestration.answer({ parentID: parent.id, childID: child.sessionID, questionID: question.question.id, text: "Human answer" })
           }
-          yield* autonomy.setYolo({ sessionID: parent.id, yolo: false })
+          yield* autonomy.set({ sessionID: parent.id, permissions: "manual", guardrails: "manual", answers: "manual" })
 
-          yield* autonomy.set({ sessionID: child.sessionID, autoAnswer: true })
+          yield* autonomy.set({ sessionID: child.sessionID, answers: "auto" })
           for (const mode of ["permission", "goal"] as const) {
             yield* db
               .update(SessionTable)
@@ -1771,7 +1836,9 @@ describe("SubagentTool", () => {
                   mode === "goal"
                     ? {
                         mode: "normal",
-                        yolo: false,
+                        permissions: "manual",
+                        guardrails: "manual",
+                        answers: "manual",
                         goal: {
                           text: "Finish the parent goal",
                           status: "active",
@@ -1780,7 +1847,7 @@ describe("SubagentTool", () => {
                           maxNoProgress: 3,
                         },
                       }
-                    : { mode: "normal", yolo: false, autoPermission: true },
+                    : { mode: "normal", permissions: "auto", guardrails: "manual", answers: "manual" },
               })
               .where(eq(SessionTable.id, parent.id))
               .run()
@@ -1904,7 +1971,7 @@ describe("SubagentTool", () => {
           const parent = yield* sessions.create({ location, model: parentModel })
           yield* withSubagent(parent.location)
           const locations = yield* LocationServiceMap.Service
-          const registry = yield* ToolRegistry.Service.pipe(Effect.provide(locations.get(parent.location)))
+          const registry = yield* ToolRegistry.Service.pipe(Effect.provide(locations.get(parent.location, [LocationServiceMap.full])))
           yield* waitForTool(registry, SubagentTool.name)
           yield* waitForTool(registry, SubagentControlTool.name)
           yield* waitForTool(registry, SubagentReportTool.name)
@@ -1937,7 +2004,7 @@ describe("SubagentTool", () => {
                 agent.permissions = [{ action: "subagent", resource: "reviewer", effect: "deny" }]
               }),
             ),
-          ).pipe(Effect.provide(locations.get(parent.location)))
+          ).pipe(Effect.provide(locations.get(parent.location, [LocationServiceMap.full])))
 
           expect(
             yield* executeTool(registry, {
@@ -1956,6 +2023,79 @@ describe("SubagentTool", () => {
     ),
   )
 
+  it.live("selects an owned child model and reports actual ownership failures", () =>
+    Effect.acquireRelease(
+      Effect.promise(() => tmpdir()),
+      (dir) => Effect.promise(() => dir[Symbol.asyncDispose]()),
+    ).pipe(
+      Effect.flatMap((dir) =>
+        Effect.gen(function* () {
+          const location = Location.Ref.make({ directory: AbsolutePath.make(dir.path) })
+          const sessions = yield* Session.Service
+          const parent = yield* sessions.create({ location, model: parentModel })
+          yield* withSubagent(parent.location)
+          const locations = yield* LocationServiceMap.Service
+          yield* Catalog.Service.use(catalog => catalog.transform(draft => draft.model.update(parentModel.providerID, parentModel.id, model => {
+            model.limit = { context: 128_000, output: 4096 }
+          }))).pipe(Effect.provide(locations.get(parent.location, [LocationServiceMap.full])))
+          const registry = yield* ToolRegistry.Service.pipe(Effect.provide(locations.get(parent.location, [LocationServiceMap.full])))
+          yield* waitForTool(registry, SubagentTool.name)
+          yield* waitForTool(registry, SubagentControlTool.name)
+          const launched = yield* settleTool(registry, {
+            sessionID: parent.id,
+            ...toolIdentity,
+            call: {
+              type: "tool-call",
+              id: "call-switch-diagnostic-launch",
+              name: SubagentTool.name,
+              input: { agent: "reviewer", description: "controlled", prompt: "wait", background: true },
+            },
+          })
+          const childID = outputSessionID(launched.output?.structured)
+          const before = (yield* sessions.get(childID)).model
+          expect(
+            yield* executeTool(registry, {
+              sessionID: parent.id,
+              ...toolIdentity,
+              call: {
+                type: "tool-call",
+                id: "call-switch-diagnostic",
+                name: SubagentControlTool.name,
+                input: { action: "switch_model", sessionID: childID, expectedModel: before, model: parentModel },
+              },
+            }),
+          ).toMatchObject({ type: "text" })
+          expect((yield* sessions.get(childID)).model).toEqual(parentModel)
+          const foreign = yield* sessions.create({ location, model: parentModel })
+          expect(
+            yield* executeTool(registry, {
+              sessionID: parent.id,
+              ...toolIdentity,
+              call: {
+                type: "tool-call",
+                id: "call-switch-diagnostic-foreign",
+                name: SubagentControlTool.name,
+                input: { action: "switch_model", sessionID: foreign.id, expectedModel: parentModel, model: parentModel },
+              },
+            }),
+          ).toEqual({ type: "error", value: `Model selection for child ${foreign.id} was rejected: the child is not a direct managed child of this Session.` })
+          expect(
+            yield* executeTool(registry, {
+              sessionID: parent.id,
+              ...toolIdentity,
+              call: {
+                type: "tool-call",
+                id: "call-switch-diagnostic-missing",
+                name: SubagentControlTool.name,
+                input: { action: "switch_model", sessionID: "ses_missing_child", expectedModel: before, model: parentModel },
+              },
+            }),
+          ).toEqual({ type: "error", value: expect.stringContaining("ses_missing_child") })
+        }),
+      ),
+    ),
+  )
+
   it.live("backgrounds a held child immediately", () =>
     Effect.acquireRelease(
       Effect.promise(() => tmpdir()),
@@ -1968,7 +2108,7 @@ describe("SubagentTool", () => {
           const parent = yield* sessions.create({ location, model: parentModel })
           yield* withSubagent(parent.location)
           const locations = yield* LocationServiceMap.Service
-          const registry = yield* ToolRegistry.Service.pipe(Effect.provide(locations.get(parent.location)))
+          const registry = yield* ToolRegistry.Service.pipe(Effect.provide(locations.get(parent.location, [LocationServiceMap.full])))
           yield* waitForTool(registry, SubagentTool.name)
           const settled = yield* settleTool(registry, {
             sessionID: parent.id,
@@ -2000,7 +2140,7 @@ describe("SubagentTool", () => {
           const parent = yield* sessions.create({ location, model: parentModel })
           yield* withSubagent(parent.location)
           const locations = yield* LocationServiceMap.Service
-          const registry = yield* ToolRegistry.Service.pipe(Effect.provide(locations.get(parent.location)))
+          const registry = yield* ToolRegistry.Service.pipe(Effect.provide(locations.get(parent.location, [LocationServiceMap.full])))
           yield* waitForTool(registry, SubagentTool.name)
           yield* waitForTool(registry, SubagentControlTool.name)
           const launched = yield* settleTool(registry, {
@@ -2051,7 +2191,7 @@ describe("SubagentTool", () => {
           const parent = yield* sessions.create({ location })
           yield* withSubagent(parent.location)
           const locations = yield* LocationServiceMap.Service
-          const registry = yield* ToolRegistry.Service.pipe(Effect.provide(locations.get(parent.location)))
+          const registry = yield* ToolRegistry.Service.pipe(Effect.provide(locations.get(parent.location, [LocationServiceMap.full])))
           yield* waitForTool(registry, SubagentTool.name)
 
           const launch = yield* executeTool(registry, {
@@ -2085,14 +2225,14 @@ describe("SubagentTool", () => {
           const locations = yield* LocationServiceMap.Service
           // PluginHooks is not part of LocationServices, so the plugin is hosted against the
           // ambient hooks instance the test can trigger directly.
-          const plugins = yield* PluginRegistry.Service.pipe(Effect.provide(locations.get(parent.location)))
-          const host = yield* PluginHost.make(plugins).pipe(Effect.provide(locations.get(parent.location)))
-          yield* SubagentTool.Plugin.effect(host).pipe(Effect.provide(locations.get(parent.location)))
+          const plugins = yield* PluginRegistry.Service.pipe(Effect.provide(locations.get(parent.location, [LocationServiceMap.full])))
+          const host = yield* PluginHost.make(plugins).pipe(Effect.provide(locations.get(parent.location, [LocationServiceMap.full])))
+          yield* SubagentTool.Plugin.effect(host).pipe(Effect.provide(locations.get(parent.location, [LocationServiceMap.full])))
           const orchestration = (yield* PluginRuntime.Service).orchestration
           const prepared = yield* SessionOrchestration.preflight(parent, {
             agent: Agent.ID.make("reviewer"),
             caller: toolIdentity.agent,
-          }).pipe(Effect.provide(locations.get(parent.location)))
+          }).pipe(Effect.provide(locations.get(parent.location, [LocationServiceMap.full])))
           const child = yield* orchestration.launch({
             parentID: parent.id,
             parentAssistantMessageID: SessionMessage.ID.make("msg_team_view"),
@@ -2163,7 +2303,7 @@ describe("SubagentTool", () => {
           const parent = yield* sessions.create({ location })
           yield* withSubagent(parent.location)
           const locations = yield* LocationServiceMap.Service
-          const registry = yield* ToolRegistry.Service.pipe(Effect.provide(locations.get(parent.location)))
+          const registry = yield* ToolRegistry.Service.pipe(Effect.provide(locations.get(parent.location, [LocationServiceMap.full])))
           yield* waitForTool(registry, SubagentTool.name)
           const events = yield* EventRuntime.Service
           const admitted = yield* events.subscribe(SessionEvent.InputAdmitted).pipe(
@@ -2212,6 +2352,51 @@ describe("SubagentTool", () => {
     ),
   )
 
+  it.live("a background child whose last step ended unsettled notifies the error message without partial text", () =>
+    Effect.acquireRelease(
+      Effect.promise(() => tmpdir()),
+      (dir) => Effect.promise(() => dir[Symbol.asyncDispose]()),
+    ).pipe(
+      Effect.flatMap((dir) =>
+        Effect.gen(function* () {
+          const location = Location.Ref.make({ directory: AbsolutePath.make(dir.path) })
+          const sessions = yield* Session.Service
+          const parent = yield* sessions.create({ location })
+          yield* withSubagent(parent.location)
+          const locations = yield* LocationServiceMap.Service
+          const registry = yield* ToolRegistry.Service.pipe(Effect.provide(locations.get(parent.location, [LocationServiceMap.full])))
+          yield* waitForTool(registry, SubagentTool.name)
+          const events = yield* EventRuntime.Service
+          const admitted = yield* events.subscribe(SessionEvent.InputAdmitted).pipe(
+            Stream.filter((event) => event.data.sessionID === parent.id && event.data.input.type === "synthetic"),
+            Stream.take(1),
+            Stream.runCollect,
+            Effect.forkScoped({ startImmediately: true }),
+          )
+
+          yield* settleTool(registry, {
+            sessionID: parent.id,
+            ...toolIdentity,
+            call: {
+              type: "tool-call",
+              id: "call-incomplete-subagent",
+              name: SubagentTool.name,
+              input: { agent: "reviewer", description: "incomplete background review", prompt: "review", background: true },
+            },
+          })
+
+          Array.from(yield* Fiber.join(admitted))
+          const database = yield* Database.Service
+          yield* SessionPending.promoteSteers(database.db, events, parent.id)
+          const synthetic = (yield* sessions.context(parent.id)).filter((message) => message.type === "synthetic")
+          expect(synthetic).toHaveLength(1)
+          expect(synthetic[0]?.text).toContain("Provider did not settle the step")
+          expect(synthetic[0]?.text).not.toContain(partialChildText)
+        }),
+      ),
+    ),
+  )
+
   describe("parent question lifetime", () => {
     const waitingChild = Effect.fn("SubagentTest.waitingChild")(function* () {
       const dir = yield* Effect.acquireRelease(
@@ -2229,7 +2414,7 @@ describe("SubagentTool", () => {
       const prepared = yield* SessionOrchestration.preflight(parent, {
         agent: Agent.ID.make("reviewer"),
         caller: toolIdentity.agent,
-      }).pipe(Effect.provide(locations.get(parent.location)))
+      }).pipe(Effect.provide(locations.get(parent.location, [LocationServiceMap.full])))
       const child = yield* orchestration.launch({
         parentID: parent.id,
         parentAssistantMessageID: SessionMessage.ID.make("msg_question_timeout_parent"),
@@ -2326,7 +2511,7 @@ describe("SubagentTool", () => {
           const prepared = yield* SessionOrchestration.preflight(parent, {
             agent: Agent.ID.make("reviewer"),
             caller: toolIdentity.agent,
-          }).pipe(Effect.provide(locations.get(parent.location)))
+          }).pipe(Effect.provide(locations.get(parent.location, [LocationServiceMap.full])))
           const orchestration = (yield* PluginRuntime.Service).orchestration
           const child = yield* orchestration.launch({
             parentID: parent.id,
@@ -2387,7 +2572,7 @@ describe("SubagentTool", () => {
 
 const noticeDrains: Session.ID[] = []
 const noticeRuns: Session.ID[] = []
-const noticeHolds = new Map<Session.ID, Deferred.Deferred<void>>()
+const noticeHolds = new Map<Session.ID, { entered: Deferred.Deferred<void>; release: Deferred.Deferred<void> }>()
 let wakeGate: { sessionID: Session.ID; entered: Deferred.Deferred<void>; release: Deferred.Deferred<void> } | undefined
 let settleBarrier: { sessionID: Session.ID; entered: Deferred.Deferred<void>; release: Deferred.Deferred<void> } | undefined
 
@@ -2405,7 +2590,7 @@ const noticeExecutionNode = makeGlobalNode({
               noticeDrains.push(sessionID)
               const promoted = yield* SessionPending.promoteSteers(db, events, sessionID)
               const hold = noticeHolds.get(sessionID)
-              if (hold) yield* Deferred.await(hold)
+              if (hold) yield* Deferred.succeed(hold.entered, undefined).pipe(Effect.andThen(Deferred.await(hold.release)))
               if (promoted === 0 && !force) return
               noticeRuns.push(sessionID)
               const assistantMessageID = SessionMessage.ID.create()
@@ -2444,7 +2629,7 @@ const noticeExecutionNode = makeGlobalNode({
       const locations = Layer.effect(
         LocationServiceMap.Service,
         // oxlint-disable-next-line typescript-eslint/no-unsafe-type-assertion
-        LayerMap.make(() => Layer.mergeAll(runner, shell, goals) as unknown as Layer.Layer<LocationServices>),
+        fixedLocations(() => Layer.mergeAll(runner, shell, goals) as unknown as Layer.Layer<LocationServices>),
       )
       const barriered = EventRuntime.Service.of({
         ...events,
@@ -2533,6 +2718,7 @@ const noticeIt = testEffect(
               spawner: yield* AppProcess.Service,
               platform: "linux",
               pid: process.pid,
+              userActivity: { set: () => "unsupported" },
               clamshell: { set: () => "unsupported" },
               systemSleep: { permitted: Effect.succeed(false), set: () => Effect.succeed("off") },
             })
@@ -2563,14 +2749,15 @@ const noticeSetup = (options: { hold?: boolean; barrier?: boolean } = {}) =>
     const prepared = yield* SessionOrchestration.preflight(parent, {
       agent: Agent.ID.make("reviewer"),
       caller: toolIdentity.agent,
-    }).pipe(Effect.provide(locations.get(parent.location)))
+    }).pipe(Effect.provide(locations.get(parent.location, [LocationServiceMap.full])))
     const runtime = yield* PluginRuntime.Service
     const sequence = noticeSequence++
     const assistantID = SessionMessage.ID.make(`msg_notice_launch_${sequence}`)
     const callID = `call_notice_launch_${sequence}`
     const childID = SessionOrchestrationIdentity.launch(parent.id, assistantID, callID).childID
     const release = yield* Deferred.make<void>()
-    if (options.hold) noticeHolds.set(childID, release)
+    const held = yield* Deferred.make<void>()
+    if (options.hold) noticeHolds.set(childID, { entered: held, release })
     const barrier = { sessionID: childID, entered: yield* Deferred.make<void>(), release: yield* Deferred.make<void>() }
     if (options.barrier) settleBarrier = barrier
     const gate = { sessionID: childID, entered: yield* Deferred.make<void>(), release: yield* Deferred.make<void>() }
@@ -2596,6 +2783,7 @@ const noticeSetup = (options: { hold?: boolean; barrier?: boolean } = {}) =>
     const notifier = yield* SessionOrchestrationNotifier.Service
     const db = (yield* Database.Service).db
     const events = yield* EventRuntime.Service
+    if (options.hold) yield* Deferred.await(held)
     if (!options.hold && !options.barrier) yield* execution.awaitIdle(child.sessionID)
     const observe = Effect.gen(function* () {
       const notices = yield* db
@@ -2631,8 +2819,8 @@ const noticeSetup = (options: { hold?: boolean; barrier?: boolean } = {}) =>
     })
     const notice = (shellID: string, resume = true, sessionID: Session.ID = child.sessionID) =>
       runtime.orchestration.notice({
+        id: SessionMessage.ID.make(`msg_shell_notice_${Hash.sha256(`${sessionID}\0${shellID}`).slice(0, 24)}`),
         sessionID,
-        shellID,
         text: noticeText,
         description: "true",
         metadata: { source: "shell", state: "completed" },

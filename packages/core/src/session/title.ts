@@ -15,6 +15,7 @@ import { SessionHelperPolicy } from "./helper-policy"
 import { SessionHistory } from "./history"
 import { SessionModelHeaders } from "./model-headers"
 import { SessionProviderRequest } from "./provider-request"
+import type { ProviderRequest } from "@ycoding-ai/schema/provider-request"
 import { SessionUsageAttribution } from "./usage-attribution"
 import { SessionRunnerCache } from "./runner/cache"
 import { SessionSchema } from "./schema"
@@ -43,6 +44,8 @@ export interface Interface {
 
 export class Service extends Context.Service<Service, Interface>()("@ycoding/SessionTitle") {}
 
+const UNTITLED = /^New session - \d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/
+
 const truncate = (value: string) => (value.length <= MAX_LENGTH ? value : `${value.slice(0, MAX_LENGTH - 3)}...`)
 
 const make = (dependencies: Dependencies) => {
@@ -50,7 +53,7 @@ const make = (dependencies: Dependencies) => {
     db: Database.Interface["db"],
     session: SessionSchema.Info,
   ) {
-    if (session.parentID) return
+    if (session.parentID || !UNTITLED.test(session.title)) return
     const firstUser = yield* SessionHistory.firstUserMessageIfOnly(db, session.id)
     if (!firstUser) return
     const anchor = yield* SessionUsageAttribution.resolve(db, { sessionID: session.id, inputID: firstUser.id })
@@ -144,8 +147,9 @@ const make = (dependencies: Dependencies) => {
           providerOptions: cache.providerOptions,
           cache: cache.cache,
         })
-        const chunks: string[] = []
+        const blocks = new Map<string, { readonly chunks: string[]; commentary: boolean }>()
         let failed = false
+        let providerFailed = false
         let usage: SessionUsage.Recorded | undefined
         let recordedCost: Money.USD | undefined
         let timing: ReturnType<typeof SessionUsage.timing>
@@ -158,7 +162,7 @@ const make = (dependencies: Dependencies) => {
               })
             : Effect.void,
         )
-        const completeRequest = Effect.suspend(() => {
+        const completeRequest = (outcome: ProviderRequest.Outcome) => Effect.suspend(() => {
           const recorded = usage ?? {
             cost: Money.USD.zero,
             tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
@@ -169,6 +173,7 @@ const make = (dependencies: Dependencies) => {
             continuation: "full",
             ...(timing === undefined ? {} : { timing }),
             ...(usage && usage.tokens.cache.read > 0 ? { invalidation: "stable-hit" as const } : {}),
+            outcome,
           })
         })
         const streamed = yield* dependencies.llm.stream(request).pipe(
@@ -177,6 +182,7 @@ const make = (dependencies: Dependencies) => {
           Stream.runForEach((event) => {
             if (LLMEvent.is.providerError(event)) {
               failed = true
+              providerFailed = true
               return Effect.logWarning("Session title provider request failed", {
                 sessionID: session.id,
                 message: event.message,
@@ -184,7 +190,12 @@ const make = (dependencies: Dependencies) => {
             }
             if ((LLMEvent.is.stepFinish(event) || LLMEvent.is.finish(event)) && event.reason === "content-filter")
               failed = true
-            if (LLMEvent.is.textDelta(event)) chunks.push(event.text)
+            if (LLMEvent.is.textDelta(event) || LLMEvent.is.textEnd(event)) {
+              const block = blocks.get(event.id) ?? { chunks: [], commentary: false }
+              blocks.set(event.id, block)
+              if (event.providerMetadata?.openai?.phase === "commentary") block.commentary = true
+              if (LLMEvent.is.textDelta(event)) block.chunks.push(event.text)
+            }
             if (LLMEvent.is.stepFinish(event)) {
               timing = SessionUsage.timing(event.usage)
               const step = SessionUsage.record(event.usage, resolved.cost)
@@ -205,10 +216,10 @@ const make = (dependencies: Dependencies) => {
               message: error.reason.message,
             }).pipe(Effect.as(false)),
           ),
-          Effect.onInterrupt(() => recordUsage.pipe(Effect.andThen(completeRequest), Effect.asVoid)),
+          Effect.onInterrupt(() => recordUsage.pipe(Effect.andThen(completeRequest("cancelled")), Effect.asVoid)),
         )
         yield* recordUsage
-        yield* completeRequest
+        yield* completeRequest(!streamed || providerFailed ? "failed" : "completed")
         if (!streamed || failed) {
           yield* dependencies.events.publish(SessionEvent.Renamed, {
             sessionID: session.id,
@@ -216,7 +227,9 @@ const make = (dependencies: Dependencies) => {
           })
           return
         }
-        const title = chunks
+        const title = [...blocks.values()]
+          .filter((block) => !block.commentary)
+          .flatMap((block) => block.chunks)
           .join("")
           .split("\n")
           .map((line) => line.trim())

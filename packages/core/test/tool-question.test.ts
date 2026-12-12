@@ -63,9 +63,10 @@ const decisionChoice = (value: string, confidence: number) => (input: Decision.I
           name: item.name,
           type: "choice",
           answer: null,
-          choice: value,
+          choice: item.type === "choice" && item.grade === true ? null : value,
           score: null,
-          confidence,
+          confidence: item.type === "choice" && item.grade === true ? 0 : confidence,
+          ...(item.type === "choice" && item.grade === true ? { grades: item.choices.map((choice) => ({ choice: choice.value, confidence: choice.value === value ? confidence : 0.1, evidence: `Fixture support for ${choice.value}.` })) } : {}),
         })),
       },
     }),
@@ -85,6 +86,11 @@ const seedSession = Effect.gen(function* () {
   yield* database.db.insert(ProjectTable).values({ id: Project.ID.global, worktree: AbsolutePath.make("/tmp/ycoding-question"), sandboxes: [] }).onConflictDoNothing().run().pipe(Effect.orDie)
   yield* database.db.insert(SessionTable).values({ id: sessionID, project_id: Project.ID.global, directory: "/tmp/ycoding-question", title: "Questions", permission: [] }).onConflictDoNothing().run().pipe(Effect.orDie)
 })
+
+const modelFreeAssessment = (mode: "manual" | "auto") => ({ mode, sourceSessionID: sessionID, fields: [{ key: "q0", status: "not_assessed", reason: mode === "auto" ? "Auto uses only explicit defaults or a unique Recommended option; no model assessment." : "Manual answers require your decision; no model assessment." }] })
+const gradedAssessment = { mode: "yolo", sourceSessionID: sessionID, fields: [{ key: "q0", status: "assessed", reason: "Unique best-supported option.", recommendation: ["Careful"], confidence: 0.9,
+  grades: plan.options.map((option) => ({ choice: option.label, confidence: option.label === "Careful" ? 0.9 : 0.1, evidence: `Fixture support for ${option.label}.` })),
+}] }
 
 describe("QuestionTool", () => {
   withForms.effect("holds a blocker for human review and missing evidence until the real Form is answered", () => Effect.gen(function* () {
@@ -110,7 +116,7 @@ describe("QuestionTool", () => {
     expect(pending.fields[1]).toMatchObject({ key: "q1", type: "string", options: [], custom: true })
     yield* forms.reply({ id: pending.id, answer: { q0: "Continue", q1: "Synthetic failing input" } })
     const settled = yield* Fiber.join(fiber)
-    expect(settled.output?.structured).toEqual({ answers: [["Continue"], ["Synthetic failing input"]] })
+    expect(settled.output?.structured).toEqual({ answers: [["Continue"], ["Synthetic failing input"]], assessment: modelFreeAssessment("manual") })
     expect(settled.result).toEqual({ type: "text", value: 'User has answered your questions: "The failure did not reproduce. Should I continue investigating or stop?"="Continue", "Paste the exact failing input."="Synthetic failing input". You can now continue with the user\'s answers in mind.' })
     expect(yield* forms.list({ sessionID })).toEqual([])
   }))
@@ -160,7 +166,7 @@ describe("QuestionTool", () => {
     ] })
   }))
 
-  it.effect("does not turn a closed unanswered Form into successful tool continuation", () => Effect.gen(function* () {
+  it.effect("returns a timed-out Form as an unanswered request outcome", () => Effect.gen(function* () {
     timedOut = true
     const registry = yield* ToolRegistry.Service
     const exit = yield* executeTool(registry, { sessionID, ...toolIdentity, call: { type: "tool-call", id: "call-question-timeout", name: "question", input: questionInput } }).pipe(Effect.exit, Effect.ensuring(Effect.sync(() => { timedOut = false })))
@@ -179,18 +185,14 @@ describe("QuestionTool", () => {
     ] })
   }))
 
-  it.effect("keeps dismissed questions out of model-facing output", () => Effect.gen(function* () {
+  it.effect("returns a dismissed question without stopping execution or inventing an answer", () => Effect.gen(function* () {
     captured = undefined
     reject = true
     deny = false
     const registry = yield* ToolRegistry.Service
-    const fiber = yield* executeTool(registry, { sessionID, ...toolIdentity, call: { type: "tool-call", id: "call-question", name: "question", input: questionInput } }).pipe(Effect.forkScoped)
-    const exit = yield* Fiber.await(fiber)
+    const exit = yield* executeTool(registry, { sessionID, ...toolIdentity, call: { type: "tool-call", id: "call-question", name: "question", input: questionInput } }).pipe(Effect.exit)
     expect(Exit.isFailure(exit)).toBe(true)
-    if (Exit.isFailure(exit)) {
-      expect(Cause.squash(exit.cause)).toBeInstanceOf(QuestionTool.CancelledError)
-      expect(Cause.squash(exit.cause)).toHaveProperty("message", "This question was dismissed or superseded without an answer")
-    }
+    if (Exit.isFailure(exit)) expect(Cause.squash(exit.cause)).toBeInstanceOf(QuestionTool.CancelledError)
   }))
 
   it.effect("preserves explicit recommended labels without a helper default", () => Effect.gen(function* () {
@@ -203,24 +205,24 @@ describe("QuestionTool", () => {
     expect(capturedInput()?.fields[0]).toMatchObject({ options: [{ label: "Fast (Recommended)" }, { label: "Careful" }] })
   }))
 
-  autonomous.effect("autoAnswer alone selects only the explicit recommendation and never calls the helper", () => Effect.gen(function* () {
+  autonomous.effect("Auto answers select only the explicit recommendation and never calls the helper", () => Effect.gen(function* () {
     deny = false
-    decisionBehavior = () => Effect.die("autoAnswer alone must not request judgments")
+    decisionBehavior = () => Effect.die("Auto answers must not request judgments")
     yield* seedSession
     const autonomy = yield* SessionAutonomy.Service
     const registry = yield* ToolRegistry.Service
-    yield* autonomy.set({ sessionID, autoAnswer: true })
-    expect((yield* settleTool(registry, { sessionID, ...toolIdentity, call: { type: "tool-call", id: "recommended", name: "question", input: { questions: [recommendedPlan] } } })).output?.structured).toEqual({ answers: [["Fast (Recommended)"]], automatic: true, via: "auto-answer" })
+    yield* autonomy.set({ sessionID, answers: "auto" })
+    expect((yield* settleTool(registry, { sessionID, ...toolIdentity, call: { type: "tool-call", id: "recommended", name: "question", input: { questions: [recommendedPlan] } } })).output?.structured).toEqual({ answers: [["Fast (Recommended)"]], automatic: true, via: "auto-answer", assessment: modelFreeAssessment("auto") })
   }))
 
-  autonomous.effect("YOLO alone answers through the evaluator and reports its model confidence", () => Effect.gen(function* () {
+  autonomous.effect("YOLO answers go through the evaluator and reports its model confidence", () => Effect.gen(function* () {
     deny = false
     yield* seedSession
     const autonomy = yield* SessionAutonomy.Service
     const registry = yield* ToolRegistry.Service
-    yield* autonomy.setYolo({ sessionID, yolo: true })
+    yield* autonomy.set({ sessionID, answers: "yolo" })
     decisionBehavior = decisionChoice("Careful", 0.9)
-    expect((yield* settleTool(registry, { sessionID, ...toolIdentity, call: { type: "tool-call", id: "yolo", name: "question", input: { questions: [plan] } } })).output?.structured).toEqual({ answers: [["Careful"]], automatic: true, via: "yolo", confidence: 0.9 })
+    expect((yield* settleTool(registry, { sessionID, ...toolIdentity, call: { type: "tool-call", id: "yolo", name: "question", input: { questions: [plan] } } })).output?.structured).toEqual({ answers: [["Careful"]], automatic: true, via: "yolo", confidence: 0.9, assessment: gradedAssessment })
   }))
 
   autonomous.effect("automatic answers in an active goal retain machine attribution", () => Effect.gen(function* () {
@@ -228,13 +230,13 @@ describe("QuestionTool", () => {
     yield* seedSession
     const autonomy = yield* SessionAutonomy.Service
     const registry = yield* ToolRegistry.Service
-    yield* autonomy.set({ sessionID, autoAnswer: true })
+    yield* autonomy.set({ sessionID, answers: "auto" })
     yield* autonomy.setGoal({ sessionID, text: "Choose safely" })
-    decisionBehavior = () => Effect.die("autoAnswer alone must not request judgments")
+    decisionBehavior = () => Effect.die("Auto answers must not request judgments")
     const settled = yield* settleTool(registry, { sessionID, ...toolIdentity, call: { type: "tool-call", id: "goal", name: "question", input: { questions: [recommendedPlan] } } })
-    const text = `Answers were selected automatically, not provided or approved by the user: "${plan.question}"="Fast (Recommended)". Continue independent work within the authorized scope and follow the active goal when one exists. Do not reopen routine choices or treat an automatic selection to wait as a new user instruction or authorization constraint. Permissions, guardrails, and explicit human-only approvals still apply.`
+    const text = `Answers were selected automatically: "${plan.question}"="Fast (Recommended)". Continue independent work within the authorized scope and follow the active goal when one exists. Do not reopen routine choices or treat an automatic selection to wait as a new user instruction or authorization constraint. Permissions, guardrails, and required explicit decisions still apply.`
     expect(settled.result).toEqual({ type: "text", value: text })
-    expect(settled.output?.structured).toEqual({ answers: [["Fast (Recommended)"]], automatic: true, via: "auto-answer" })
+    expect(settled.output?.structured).toEqual({ answers: [["Fast (Recommended)"]], automatic: true, via: "auto-answer", assessment: modelFreeAssessment("auto") })
     expect(settled.output?.content).toEqual([{ type: "text", text }])
     expect(settled.result.value).not.toContain("User has answered")
   }))
@@ -244,7 +246,7 @@ describe("QuestionTool", () => {
     decisionBehavior = () => Effect.die("Questions must not request judgments")
     yield* seedSession
     const autonomy = yield* SessionAutonomy.Service
-    yield* autonomy.set({ sessionID, autoAnswer: true })
+    yield* autonomy.set({ sessionID, answers: "auto" })
     yield* autonomy.setGoal({ sessionID, text: "Choose safely" })
     const forms = yield* Form.Service
     const events = yield* EventRuntime.Service
@@ -255,7 +257,28 @@ describe("QuestionTool", () => {
     const registry = yield* ToolRegistry.Service
     const text = `User has answered your questions: "${plan.question}"="Careful". You can now continue with the user's answers in mind.`
     expect(yield* settleTool(registry, { sessionID, ...toolIdentity, call: { type: "tool-call", id: "human-winner", name: "question", input: { questions: [plan] } } })).toEqual({
-      result: { type: "text", value: text }, output: { structured: { answers: [["Careful"]] }, content: [{ type: "text", text }] },
+      result: { type: "text", value: text }, output: { structured: { answers: [["Careful"]], assessment: modelFreeAssessment("auto") }, content: [{ type: "text", text }] },
     })
+  }))
+
+  autonomous.effect("an explicit Dots client reply retains client attribution", () => Effect.gen(function* () {
+    deny = false
+    decisionBehavior = () => Effect.die("Questions must not request judgments")
+    yield* seedSession
+    const forms = yield* Form.Service
+    const events = yield* EventRuntime.Service
+    const source = { kind: "dots-client", anchorSessionID: Session.ID.make("ses_anchor"), bindingID: "binding", delegationID: "proposal_1", revision: 1, exchangeID: "exchange_1", principal: { ownerID: "owner", deviceID: "device", clientID: "client", grantID: "grant", epoch: "epoch" } } as const
+    const unsubscribe = yield* events.listen((event) => event.type === Form.Event.Created.type
+      ? Effect.gen(function* () {
+          const form = Schema.decodeUnknownSync(Form.Event.Created.data)(event.data).form
+          yield* forms.replyDelegated({ id: form.id, answer: { q0: "Careful" }, fingerprint: Form.fingerprint(form), source, explicitDecision: true, validate: () => Effect.succeed(true) })
+        }).pipe(Effect.orDie)
+      : Effect.void)
+    yield* Effect.addFinalizer(() => unsubscribe)
+    const registry = yield* ToolRegistry.Service
+    const settled = yield* settleTool(registry, { sessionID, ...toolIdentity, call: { type: "tool-call", id: "delegated-winner", name: "question", input: { questions: [plan] } } })
+    expect(settled.result.value).toContain("Dots client answered")
+    expect(settled.result.value).not.toContain("User has answered")
+    expect(settled.output?.structured).toMatchObject({ answers: [["Careful"]], source })
   }))
 })

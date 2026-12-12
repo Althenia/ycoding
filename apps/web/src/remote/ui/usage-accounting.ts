@@ -34,6 +34,14 @@ export type SpeedPresentation = {
   readonly generationSamples: number
   readonly generationP50TokensPerSecond?: number
   readonly generationP90TokensPerSecond?: number
+  readonly generationP95TokensPerSecond?: number
+  readonly meanTokensPerSecond?: number
+  readonly firstOutputP50Ms?: number
+  readonly firstOutputP95Ms?: number
+  readonly firstOutputP99Ms?: number
+  readonly totalP50Ms?: number
+  readonly totalP95Ms?: number
+  readonly totalP99Ms?: number
   readonly providerTimedSamples: number
   readonly observedSamples: number
   readonly outputTokensPerSecond?: number
@@ -65,9 +73,14 @@ const currency = (value: number) => new Intl.NumberFormat("en-US", { style: "cur
 const count = (value: number) => new Intl.NumberFormat("en-US", { maximumFractionDigits: 1 }).format(value)
 
 export function costText(cost: CostPresentation | undefined) {
-  if (cost === undefined) return "unreported"
-  if (cost.total !== undefined && cost.unpricedRequests === 0) return currency(cost.total)
-  return cost.known === undefined ? "unreported" : `Known ${currency(cost.known)} + unreported`
+  const amount = cost === undefined ? undefined : cost.total !== undefined && cost.unpricedRequests === 0 ? cost.total : cost.known
+  return amount === undefined ? "" : currency(amount)
+}
+
+export const joinParts = (parts: readonly (string | undefined)[], separator = " · ") => parts.filter((part) => part !== undefined && part !== "").join(separator)
+
+export function inclusiveCostText(task: RemoteUsageTaskCost, unavailable = false) {
+  return joinParts([costText(task.total.cost) || currency(0), task.status === "so-far" ? "so far" : undefined, accountingPresentation(task, unavailable).complete ? undefined : "incomplete"])
 }
 
 export function costCoverage(cost: CostPresentation) {
@@ -75,10 +88,12 @@ export function costCoverage(cost: CostPresentation) {
 }
 
 export function unitCostLines(unit: Omit<UnitCostPresentation, "inputID">, label = "Prompt cost") {
+  const named = (name: string, cost: CostPresentation) => costText(cost) === "" ? undefined : `${name} ${costText(cost)}`
+  const split = joinParts([named("Main", unit.main), named("Children", unit.children)])
   return [
-    `${label} ${costText(unit.cost)}${unit.settled ? "" : " · so far"}${unit.complete ? "" : " · incomplete"}`,
-    `Main ${costText(unit.main)} · Children ${costText(unit.children)}`,
-    ...unit.helpers.map((helper) => `${helper.label} ${costText(helper.cost)}`),
+    joinParts([named(label, unit.cost) ?? label, unit.settled ? undefined : "so far", unit.complete ? undefined : "incomplete"]),
+    ...(split === "" ? [] : [split]),
+    ...unit.helpers.flatMap((helper) => named(helper.label, helper.cost) ?? []),
     costCoverage(unit.cost),
     ...(unit.reason ? [unit.reason] : []),
   ]
@@ -90,11 +105,21 @@ export function residentUnitCosts(units: readonly UnitCostPresentation[], messag
 }
 
 export function measuredSpeedLines(speed: SpeedPresentation | undefined) {
-  const rate = (value: number | undefined) => value === undefined ? "unreported" : `${count(value)} tok/s`
+  if (speed === undefined) return []
+  const rate = (value: number | undefined) => value === undefined ? undefined : `${count(value)} tok/s`
+  const duration = (value: number | undefined) => value === undefined ? undefined : value < 1000 ? `${count(value)} ms` : `${count(value / 1000)} s`
+  const labelled = (label: string, value: string | undefined) => value === undefined ? undefined : `${label} ${value}`
+  const line = (label: string, parts: readonly (string | undefined)[]) => {
+    const text = joinParts(parts)
+    return text === "" ? [] : [`${label} ${text}`]
+  }
   return [
-    `Measured generation median ${rate(speed?.generationP50TokensPerSecond)} · p90 ${rate(speed?.generationP90TokensPerSecond)}`,
-    speed === undefined ? "Generation sample coverage unreported" : `${count(speed.generationSamples)} measured requests · ${count(speed.providerTimedSamples)} provider-timed · ${count(speed.observedSamples)} observed`,
-    `Weighted throughput ${rate(speed?.outputTokensPerSecond)} · ${speed === undefined ? "unreported" : count(speed.samples)} first-output latency samples`,
+    ...line("Measured generation", [labelled("median", rate(speed.generationP50TokensPerSecond)), labelled("p90", rate(speed.generationP90TokensPerSecond))]),
+    `${count(speed.generationSamples)} measured requests · ${count(speed.providerTimedSamples)} provider-timed · ${count(speed.observedSamples)} observed`,
+    joinParts([labelled("Weighted throughput", rate(speed.outputTokensPerSecond)), `${count(speed.samples)} first-output latency samples`]),
+    ...line("Mean of per-request rates", [rate(speed.meanTokensPerSecond), labelled("p95", rate(speed.generationP95TokensPerSecond))]),
+    ...line("First output", [labelled("p50", duration(speed.firstOutputP50Ms)), labelled("p95", duration(speed.firstOutputP95Ms)), labelled("p99", duration(speed.firstOutputP99Ms))]),
+    ...line("Total request", [labelled("p50", duration(speed.totalP50Ms)), labelled("p95", duration(speed.totalP95Ms)), labelled("p99", duration(speed.totalP99Ms))]),
   ]
 }
 
@@ -159,17 +184,23 @@ export type ConsumptionRate = {
   readonly coverage: { readonly pricedRequests: number; readonly unpricedRequests: number }
 }
 
+export const consumptionNeedsProfile = (rates: readonly ConsumptionRate[], rate: ConsumptionRate) =>
+  rates.some((other) => other !== rate && other.providerID === rate.providerID && other.modelID === rate.modelID)
+
 export function consumptionRow(rate: ConsumptionRate) {
-  const perMinute = (value: number | undefined) => value === undefined ? "unreported" : `${exactNumber.format(value)} tokens/min`
+  const perMinute = (value: number) => `${exactNumber.format(value)} tokens/min`
+  const windows = joinParts([rate.tokensPerMinute5 === undefined ? undefined : `5m ${perMinute(rate.tokensPerMinute5)}`, rate.tokensPerMinute60 === undefined ? undefined : `60m ${perMinute(rate.tokensPerMinute60)}`])
   const estimate = rate.estimatedUSDPerHour === undefined ? undefined : `${currency(rate.estimatedUSDPerHour)}/hour est.`
+  const parts = { provider: rate.providerID, model: rate.modelID, profile: rate.profile ? `profile ${rate.profile}` : "default profile" }
   return {
-    identity: [rate.providerID, rate.modelID, rate.profile ? `profile ${rate.profile}` : "default profile"].filter(Boolean).join(" · "),
+    parts,
+    identity: [parts.provider, parts.model, parts.profile].filter(Boolean).join(" · "),
     tokens: `${tokenRate(rate.tokensPerMinute)} tokens/min`,
-    cost: estimate === undefined ? "cost rate unreported" : rate.coverage.unpricedRequests > 0 ? `Known ${estimate} + unreported` : estimate,
+    cost: estimate ?? "",
     details: [
       `Rate ${perMinute(rate.tokensPerMinute)}`,
-      `5m ${perMinute(rate.tokensPerMinute5)} · 60m ${perMinute(rate.tokensPerMinute60)}`,
-      `Estimated cost rate ${rate.estimatedUSDPerHour === undefined ? "unreported" : `${exactCurrency.format(rate.estimatedUSDPerHour)}/hour`}`,
+      ...(windows === "" ? [] : [windows]),
+      ...(rate.estimatedUSDPerHour === undefined ? [] : [`Estimated cost rate ${exactCurrency.format(rate.estimatedUSDPerHour)}/hour`]),
       costCoverage(rate.coverage),
       `Observed ${new Date(rate.observedFrom).toISOString()} – ${new Date(rate.observedTo).toISOString()}`,
       ...(rate.profile === undefined ? ["Profile provider default at request time"] : []),

@@ -18,7 +18,7 @@ const APPROVED_DOC_ROUTES = [
   "/docs/configuration/plugins",
   "/docs/configuration/mcp",
   "/docs/configuration/goal",
-  "/docs/configuration/yolo",
+  "/docs/configuration/autonomous",
   "/docs/configuration/guardrails",
   "/docs/configuration/notifications",
   "/docs/configuration/permissions",
@@ -63,7 +63,7 @@ describe("public docs allowlist", () => {
   test("documents Muse account and key setup with current authentication limits", () => {
     const section = findDocPage("configuration/providers")?.sections.find((section) => section.heading === "Muse (Meta)")
     const text = section?.blocks.flatMap((block) => block.kind === "paragraph" ? [block.text] : []).join(" ") ?? ""
-    for (const required of ["muse", "Meta Muse Code account", "Meta Model API key", "META_API_KEY", "minimal", "max", "metadata", "catalog", "hidden", "non-tool", "re-login", "unknown", "response stream observations", "Weekly", "Quota reads do not mint keys"])
+    for (const required of ["muse", "Meta Muse Code account", "Meta Model API key", "META_API_KEY", "YCODING_MUSE_CLIENT_ID", "YCODING_MUSE_CLIENT_SECRET", "public client", "minimal", "max", "ultra", "metadata", "catalog", "hidden", "non-tool", "re-login", "unknown", "x-client-id", "x-tbh-contributor-mode", "tool_choice", "subs_usage", "subs_tier_name", "response stream observations", "Weekly", "above 100%", "Quota reads do not mint keys", "60 seconds"])
       expect(text).toContain(required)
   })
 
@@ -118,6 +118,30 @@ describe("documentation index", () => {
 })
 
 describe("remote workspace documentation", () => {
+  test("documents native Dots profile setup and backend access without promising external compatibility", () => {
+    const section = findDocPage("usage/remote")?.sections.find((section) => section.heading === "Native Dots access")
+    expect(section).toBeDefined()
+    const setup = section?.blocks.find((block) => block.kind === "code")
+    expect(setup?.kind === "code" ? JSON.parse(setup.code) : undefined).toEqual({ dots: { enabled: true, profile: "<OpenAI OAuth profile>" } })
+    const text = JSON.stringify(section?.blocks)
+    for (const required of ["global", "OpenAI OAuth", "project configuration", "every existing and future eligible Session", "off", "Dots connection", "Connect", "Disconnect", "Computer", "Profile", "Configuration", "Access", "Transport", "revision", "unknown", "not replayed", "admitted work"]) expect(text).toContain(required)
+    for (const retired of ["Choose family access", "Enable Dots access", "Disable Dots access", "Children inherit", "native-created roots"]) expect(text).not.toContain(retired)
+    expect(text).toContain("YCoding keeps execution and authorization")
+    for (const limitation of ["not promise strict Codex policy equivalence", "no Codex-enforced OS sandbox", "sole authority", "overrides unset", "recorded working directory", "stored summary projection is complete", "not that the original execution succeeded", "live execution status uses canonical events"]) expect(text).toContain(limitation)
+    for (const projection of ["actual user and assistant messages", "omit internal system/synthetic/compaction records", "without relabeling", "stored Session history unchanged"]) expect(text).toContain(projection)
+    for (const unsupported of ["Codex-compatible", "full compatibility", "bypass", "sandbox override"]) expect(text).not.toContain(unsupported)
+  })
+
+  test("published usage pages retire incoming MCP commands and retain browser Remote and outbound MCP", () => {
+    const retired = ["Connect an MCP client", "Relay MCP", "ycoding remote mcp", "/api/mcp/", "local_app_", "local.app.", "artifact_demo", "artifact.demo", "/dots", "dots_send", "dots_pause", "dots_resume"]
+    expect(DOC_PAGES.filter((page) => retired.some((token) => JSON.stringify(page).includes(token))).map((page) => page.slug)).toEqual([])
+    const remote = JSON.stringify(findDocPage("usage/remote"))
+    for (const command of ["ycoding remote enroll", "ycoding remote connect", "ycoding remote disconnect", "ycoding remote status"]) expect(remote).toContain(command)
+    const mcp = JSON.stringify(findDocPage("configuration/mcp"))
+    expect(mcp).toContain("MCP servers add external tools")
+    expect(mcp).toContain("mcp.servers")
+  })
+
   test("documents Focus navigation, distinguishes creation from detail, and keeps Session links device-scoped", () => {
     const remote = findDocPage("usage/remote")
     const text = JSON.stringify(remote?.sections)
@@ -169,7 +193,8 @@ describe("structured decision documentation", () => {
     expect(text).toContain("during /sleep")
     expect(text).not.toContain("/guardrail-decision")
     expect(text).toContain("confidence 0.8 or higher")
-    expect(text).toContain("auto-answer on (default off)")
+    expect(text).toContain("Answers set to Auto (Manual by default)")
+    expect(text).toContain("An active goal may resolve pending routine questions using the Goal agent in any Answers mode.")
     expect(text).not.toContain("auto_answer")
     expect(text).toContain("guardrails.decide_reviews on (the default when omitted)")
     expect(text).not.toContain("decide_reviews: true (default false)")
@@ -212,7 +237,7 @@ describe("structured decision documentation", () => {
     expect(guardrails).toContain("While awake")
     expect(guardrails).not.toContain("guardrail-decision")
     expect(guardrails).toContain("case-sensitive")
-    expect(guardrails).toContain("autoGuardrail")
+    expect(guardrails).toContain("Guardrails Auto")
     expect(guardrails).not.toMatch(/YOLO [0-9]/)
     expect(guardrails).not.toContain("0.95")
     expect(guardrails).toContain("human handoff")
@@ -243,11 +268,24 @@ describe("structured decision documentation", () => {
     expect(answer).toBeUndefined()
   })
 
-  test("current usage docs name the independent autonomy flags and keep hard-review approval human-only", () => {
+  test("the Autonomous page documents the three categories, the single control, and no removed commands", () => {
+    const page = findDocPage("configuration/autonomous")
+    expect(page?.title).toBe("Autonomous mode")
+    expect(findDocPage("configuration/yolo")).toBeUndefined()
+    const text = JSON.stringify(page?.sections)
+    for (const required of ["`permissions`", "`guardrails`", "`answers`", "Manual", "YOLO", "Auto", "`/autonomous`", "`1`, `2`, `3`", "--permissions", "--guardrails", "--answers", "hard or custom-rule review is always yours", "local Manual never cancels inherited authority"]) expect(text).toContain(required)
+    for (const removed of ["/yolo", "/auto-permission", "/auto-guardrail", "/auto-answer", "--yolo", "--auto-", "autoPermission", "autoAnswer"]) expect(text).not.toContain(removed)
+    for (const slug of ["usage/tui", "usage/cli", "usage/remote", "usage/sessions", "configuration", "configuration/guardrails", "configuration/permissions", "configuration/tools", "getting-started"]) {
+      const body = JSON.stringify(findDocPage(slug)?.sections)
+      for (const removed of ["/yolo", "/auto-permission", "/auto-guardrail", "/auto-answer", "--yolo", "--auto-permission", "autoPermission", "autoGuardrail", "autoAnswer"]) expect(body).not.toContain(removed)
+    }
+  })
+
+  test("current usage docs name the Autonomous modes and keep hard-review approval human-only", () => {
     const remote = findDocPage("usage/remote")
     const control = remote?.sections.flatMap((section) => section.blocks).find((block) => block.kind === "table" && block.head[0] === "Autonomy control")
-    expect(control?.kind === "table" ? control.rows.map((row) => row[0]) : undefined).toEqual(["All flags off", "Auto-permission", "Auto-guardrail", "YOLO", "Auto-answer", "Goal"])
-    for (const slug of ["usage/tui", "usage/cli", "usage/remote", "configuration/yolo", "configuration/guardrails", "configuration/tools"]) {
+    expect(control?.kind === "table" ? control.rows.map((row) => row[0]) : undefined).toEqual(["All Manual", "Auto", "YOLO", "Goal"])
+    for (const slug of ["usage/tui", "usage/cli", "usage/remote", "configuration/autonomous", "configuration/guardrails", "configuration/tools"]) {
       const text = JSON.stringify(findDocPage(slug)?.sections)
       expect(text).not.toContain("unless /sleep delegates")
       expect(text).not.toContain("when /sleep is on")
@@ -357,6 +395,6 @@ describe("slugifyHeading", () => {
   test("produces stable anchors from headings", () => {
     expect(slugifyHeading("What it controls")).toBe("what-it-controls")
     expect(slugifyHeading("Permissions, guardrails & approval")).toBe("permissions-guardrails-approval")
-    expect(slugifyHeading("  YOLO mode  ")).toBe("yolo-mode")
+    expect(slugifyHeading("  Autonomous mode  ")).toBe("autonomous-mode")
   })
 })

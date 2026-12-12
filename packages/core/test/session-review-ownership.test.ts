@@ -20,6 +20,8 @@ import { Hash } from "@ycoding-ai/core/util/hash"
 import { SessionPendingTable, SessionTaskTable } from "@ycoding-ai/core/session/sql"
 import { EventTable } from "@ycoding-ai/core/event/sql"
 import { Question, QuestionID } from "@ycoding-ai/schema/session-orchestration"
+import { CatalogModel } from "@ycoding-ai/core/model"
+import { Provider } from "@ycoding-ai/core/provider"
 import { SessionReview as SessionReviewSchema } from "@ycoding-ai/schema/session-review"
 import { eq } from "drizzle-orm"
 import { AppNodeBuilder } from "@ycoding-ai/core/effect/app-node-builder"
@@ -29,19 +31,21 @@ import { PluginRuntime } from "@ycoding-ai/core/plugin/runtime"
 import { SubagentControlTool } from "@ycoding-ai/core/tool/subagent-control"
 import { ToolRegistry } from "@ycoding-ai/core/tool/registry"
 import { Tools } from "@ycoding-ai/core/tool/tools"
-import { executeTool, registerToolPlugin, toolIdentity } from "./lib/tool"
+import { Integration } from "@ycoding-ai/core/integration"
+import { executeTool, registerToolPlugin, settleTool, toolIdentity } from "./lib/tool"
 import { testEffect } from "./lib/effect"
 import { reviewLayer, reviewLocation } from "./fixture/review"
 import { tmpdir } from "./fixture/tmpdir"
 
 const it = testEffect(reviewLayer())
+const childModel = CatalogModel.Ref.make({ providerID: Provider.ID.make("test"), id: CatalogModel.ID.make("model") })
 
 for (const change of ["action", "child", "payload", "launch-prompt", "launch-model"] as const) it.effect(`subagent permission grants bind ${change} and permit an identical re-issue`, () => Effect.gen(function* () {
   const sessions = yield* Session.Service
   const root = yield* sessions.create({ location: yield* reviewLocation })
   yield* sessions.autonomy.set({ sessionID: root.id, sleep: true })
   const locations = yield* LocationServiceMap.Service
-  const located = locations.get(root.location)
+  const located = locations.get(root.location, [LocationServiceMap.full])
   const agents = yield* Agent.Service.pipe(Effect.provide(located))
   const caller = Agent.ID.make("review-subagent")
   yield* agents.transform((draft) => draft.update(caller, (agent) => { agent.permissions = [] }))
@@ -71,7 +75,7 @@ for (const change of ["operation", "content", "arguments"] as const) it.effect(`
   const root = yield* sessions.create({ location: yield* reviewLocation })
   yield* sessions.autonomy.set({ sessionID: root.id, sleep: true })
   const locations = yield* LocationServiceMap.Service
-  const guardrail = yield* SessionGuardrail.Service.pipe(Effect.provide(locations.get(root.location)))
+  const guardrail = yield* SessionGuardrail.Service.pipe(Effect.provide(locations.get(root.location, [LocationServiceMap.full])))
   const input = { sessionID: root.id, action: "file_mutation", resources: ["/outside/review-operation"],
     metadata: { operation: "write", memoryAction: "write", operationDigest: "a".repeat(64) } }
   expect(yield* guardrail.assert(input).pipe(Effect.flip)).toBeInstanceOf(SessionGuardrail.DeferredError)
@@ -91,7 +95,7 @@ for (const change of ["operation", "content", "arguments"] as const) it.effect(`
 const childQuestion = Effect.gen(function* () {
   const sessions = yield* Session.Service
   const root = yield* sessions.create({ location: yield* reviewLocation })
-  const child = yield* sessions.create({ parentID: root.id })
+  const child = yield* sessions.create({ parentID: root.id, model: childModel })
   const events = yield* EventRuntime.Service
   yield* events.publish(SessionEvent.Task.Updated, Schema.decodeUnknownSync(SessionEvent.Task.Updated.data)({ sessionID: child.id, change: {
     type: "launched", parentID: root.id, parentAssistantMessageID: "msg_owned_parent", toolCallID: "call_owned", inputID: "msg_owned_child",
@@ -104,7 +108,7 @@ const childQuestion = Effect.gen(function* () {
 for (const change of ["cancel", "child", "text"] as const) it.effect(`the subagent control tool cannot spend a send approval on changed ${change}`, () => Effect.gen(function* () {
   const fixture = yield* childQuestion
   const sessions = yield* Session.Service
-  const child = yield* sessions.create({ parentID: fixture.root.id })
+  const child = yield* sessions.create({ parentID: fixture.root.id, model: childModel })
   const events = yield* EventRuntime.Service
   yield* events.publish(SessionEvent.Task.Updated, Schema.decodeUnknownSync(SessionEvent.Task.Updated.data)({ sessionID: child.id, change: {
     type: "launched", parentID: fixture.root.id, parentAssistantMessageID: "msg_second_parent", toolCallID: "call_second", inputID: "msg_second_child",
@@ -112,7 +116,7 @@ for (const change of ["cancel", "child", "text"] as const) it.effect(`the subage
   } }))
   yield* events.publish(SessionEvent.Task.Updated, { sessionID: child.id, change: { type: "started" } })
   const locations = yield* LocationServiceMap.Service
-  const located = locations.get(fixture.root.location)
+  const located = locations.get(fixture.root.location, [LocationServiceMap.full])
   const agents = yield* Agent.Service.pipe(Effect.provide(located))
   yield* agents.transform((draft) => draft.update(toolIdentity.agent, (agent) => { agent.permissions = [
     { action: "*", resource: "*", effect: "allow" }, { action: "subagent", resource: "*", effect: "ask" },
@@ -144,12 +148,65 @@ for (const change of ["cancel", "child", "text"] as const) it.effect(`the subage
   expect(Exit.isSuccess(yield* call("identical", original))).toBe(true)
 }))
 
+it.effect("the subagent control tool never exposes an authorization cause through switch_model diagnostics", () => Effect.gen(function* () {
+  const fixture = yield* childQuestion
+  const sessions = yield* Session.Service
+  const locations = yield* LocationServiceMap.Service
+  const located = locations.get(fixture.root.location, [LocationServiceMap.full])
+  const permission = yield* Permission.Service.pipe(Effect.provide(located))
+  const orchestration = yield* SessionOrchestration.Service
+  const sentinel = "SYNTHETIC_SECRET_SENTINEL"
+  const authorization = new Integration.AuthorizationError({ cause: new Error(sentinel) })
+  authorization.message = `authorization failed: ${sentinel}`
+  const tools = yield* Tools.Service.pipe(Effect.provide(located))
+  const registry = yield* ToolRegistry.Service.pipe(Effect.provide(located))
+  const unavailable = () => Effect.die(new Error("unused PluginRuntime operation"))
+  yield* registerToolPlugin(SubagentControlTool.Plugin, "auth_control").pipe(Effect.provideService(Tools.Service, tools),
+    Effect.provideService(Permission.Service, permission), Effect.provide(Layer.succeed(PluginRuntime.Service, PluginRuntime.Service.of({
+      orchestration: { ...orchestration, switchModel: () => Effect.fail(authorization) }, session: sessions,
+      job: { start: unavailable, wait: unavailable, block: unavailable, background: unavailable, cancel: unavailable, noticeAdmitted: unavailable },
+      location: { agent: { list: unavailable } },
+    }))))
+  const settlement = yield* settleTool(registry, { sessionID: fixture.root.id, ...toolIdentity,
+    call: { type: "tool-call", id: "call_auth_switch", name: "auth_control",
+      input: { action: "switch_model", sessionID: fixture.child.id, expectedModel: { providerID: "test", id: "model" }, model: { providerID: "test", id: "model" } } } })
+  const sanitized = "Provider authorization failed for the selected model; reconnect the provider profile and retry"
+  expect(settlement.result).toEqual({ type: "error", value: sanitized })
+  expect(settlement.error).toEqual({ type: "tool.execution", message: sanitized })
+  expect(JSON.stringify(settlement)).not.toContain(sentinel)
+}))
+
+it.effect("the subagent control tool reports bounded corrected permission feedback for switch_model", () => Effect.gen(function* () {
+  const fixture = yield* childQuestion
+  const sessions = yield* Session.Service
+  const locations = yield* LocationServiceMap.Service
+  const located = locations.get(fixture.root.location, [LocationServiceMap.full])
+  const permission = yield* Permission.Service.pipe(Effect.provide(located))
+  const orchestration = yield* SessionOrchestration.Service
+  const corrected = new Permission.CorrectedError({ feedback: "x".repeat(600) })
+  const tools = yield* Tools.Service.pipe(Effect.provide(located))
+  const registry = yield* ToolRegistry.Service.pipe(Effect.provide(located))
+  const unavailable = () => Effect.die(new Error("unused PluginRuntime operation"))
+  yield* registerToolPlugin(SubagentControlTool.Plugin, "corrected_control").pipe(Effect.provideService(Tools.Service, tools),
+    Effect.provideService(Permission.Service, permission), Effect.provide(Layer.succeed(PluginRuntime.Service, PluginRuntime.Service.of({
+      orchestration: { ...orchestration, switchModel: () => Effect.fail(corrected) }, session: sessions,
+      job: { start: unavailable, wait: unavailable, block: unavailable, background: unavailable, cancel: unavailable, noticeAdmitted: unavailable },
+      location: { agent: { list: unavailable } },
+    }))))
+  const settlement = yield* settleTool(registry, { sessionID: fixture.root.id, ...toolIdentity,
+    call: { type: "tool-call", id: "call_corrected_switch", name: "corrected_control",
+      input: { action: "switch_model", sessionID: fixture.child.id, expectedModel: { providerID: "test", id: "model" }, model: { providerID: "test", id: "model" } } } })
+  const expected = `Permission request corrected: ${"x".repeat(500)}`
+  expect(settlement.result).toEqual({ type: "error", value: expected })
+  expect(settlement.error).toEqual({ type: "tool.execution", message: expected })
+}))
+
 it.effect("permission grants normalize omitted metadata fields without changing operation identity", () => Effect.gen(function* () {
   const sessions = yield* Session.Service
   const root = yield* sessions.create({ location: yield* reviewLocation })
   yield* sessions.autonomy.set({ sessionID: root.id, sleep: true })
   const locations = yield* LocationServiceMap.Service
-  const located = locations.get(root.location)
+  const located = locations.get(root.location, [LocationServiceMap.full])
   const agents = yield* Agent.Service.pipe(Effect.provide(located))
   yield* agents.transform((draft) => draft.update(Agent.ID.make("review-metadata"), (agent) => { agent.permissions = [] }))
   const permission = yield* Permission.Service.pipe(Effect.provide(located))
@@ -233,7 +290,7 @@ it.effect("permission shutdown and a concurrent reply settle the waiting caller 
   const sessions = yield* Session.Service
   const root = yield* sessions.create({ location: yield* reviewLocation })
   const locations = yield* LocationServiceMap.Service
-  const located = locations.get(root.location)
+  const located = locations.get(root.location, [LocationServiceMap.full])
   const agents = yield* Agent.Service.pipe(Effect.provide(located))
   const agent = Agent.ID.make("review-shutdown")
   yield* agents.transform((draft) => draft.update(agent, (entry) => { entry.permissions = [] }))
@@ -279,7 +336,7 @@ for (const winner of ["reply", "conversion"] as const) it.effect(`permission ${w
   const sessions = yield* Session.Service
   const root = yield* sessions.create({ location: yield* reviewLocation })
   const locations = yield* LocationServiceMap.Service
-  const located = locations.get(root.location)
+  const located = locations.get(root.location, [LocationServiceMap.full])
   const agents = yield* Agent.Service.pipe(Effect.provide(located))
   yield* agents.transform((draft) => draft.update(Agent.ID.make("review-permission"), (agent) => { agent.permissions = [] }))
   const permission = yield* Permission.Service.pipe(Effect.provide(located))
@@ -328,7 +385,7 @@ test("a persisted child decision retains ownership across restart before reconci
   const state = await Effect.runPromise(Effect.gen(function* () {
     const sessions = yield* Session.Service
     const root = yield* sessions.create({ location: Location.Ref.make({ directory: AbsolutePath.make(directory.path) }) })
-    const child = yield* sessions.create({ parentID: root.id })
+    const child = yield* sessions.create({ parentID: root.id, model: childModel })
     const events = yield* EventRuntime.Service
     yield* events.publish(SessionEvent.Task.Updated, Schema.decodeUnknownSync(SessionEvent.Task.Updated.data)({ sessionID: child.id, change: {
       type: "launched", parentID: root.id, parentAssistantMessageID: "msg_restart_parent", toolCallID: "call_restart", inputID: "msg_restart_child",
@@ -355,7 +412,7 @@ test("a persisted child decision retains ownership across restart before reconci
   }).pipe(Effect.scoped, Effect.provide(reviewLayer(database()))))
 })
 
-it.effect("a human-review delivery without a review decision cannot answer a recovery question", () => Effect.gen(function* () {
+it.effect("a review delivery without a review decision cannot answer a recovery question", () => Effect.gen(function* () {
   const fixture = yield* childQuestion
   const events = yield* EventRuntime.Service
   const question = Question.make({ id: QuestionID.make("qst_recovery_bypass"), text: "Choose Continue or Stop.", time: 1 })
@@ -367,12 +424,12 @@ it.effect("a human-review delivery without a review decision cannot answer a rec
   }))
   const orchestration = yield* SessionOrchestration.Service
   const { db } = yield* Database.Service
-  const answer = (origin?: "human-review") => orchestration.answer({
+  const answer = (origin?: "review") => orchestration.answer({
     parentID: fixture.root.id, childID: fixture.child.id, questionID: question.id, text: "Continue", ...(origin === undefined ? {} : { origin }),
   }).pipe(Effect.flip)
 
   expect(yield* answer()).toBeInstanceOf(SessionOrchestration.ConflictError)
-  expect(yield* answer("human-review")).toBeInstanceOf(SessionOrchestration.InvalidRequestError)
+  expect(yield* answer("review")).toBeInstanceOf(SessionOrchestration.InvalidRequestError)
   expect((yield* db.select({ state: SessionTaskTable.state }).from(SessionTaskTable).where(eq(SessionTaskTable.session_id, fixture.child.id)).get().pipe(Effect.orDie))?.state).toBe("waiting")
   expect(yield* db.select({ id: SessionPendingTable.id }).from(SessionPendingTable).where(eq(SessionPendingTable.session_id, fixture.child.id)).all().pipe(Effect.orDie)).toEqual([])
   const answered = (yield* db.select({ data: EventTable.data }).from(EventTable).where(eq(EventTable.aggregate_id, fixture.child.id)).all().pipe(Effect.orDie))

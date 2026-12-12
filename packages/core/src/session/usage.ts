@@ -57,7 +57,7 @@ export const timing = (usage: Usage | undefined): ProviderRequest.Timing | undef
 
 export const generationTiming = (
   usage: Usage | undefined,
-  times: { readonly started?: bigint; readonly text?: bigint; readonly reasoning?: bigint; readonly toolInput?: bigint; readonly ended: bigint; readonly streamedOutput?: string },
+  times: { readonly started?: bigint; readonly text?: bigint; readonly reasoning?: bigint; readonly toolInput?: bigint; readonly ended: bigint; readonly streamedCharacters?: number },
 ): Pick<ProviderRequest.Timing, "generatedTokens" | "observedGenerationDurationNs" | "estimatedTokens" | "estimatedGenerationDurationNs"> | undefined => {
   const normalized = tokens(usage)
   const generatedTokens = normalized.output + normalized.reasoning
@@ -68,8 +68,8 @@ export const generationTiming = (
   if (duration < 0n || duration > BigInt(Number.MAX_SAFE_INTEGER)) return measured
   const durationNs = Number(duration === 0n ? 1n : duration)
   if (measured) return { ...measured, observedGenerationDurationNs: durationNs }
-  if (!times.streamedOutput?.length) return undefined
-  return { estimatedTokens: Math.max(1, Token.estimate(times.streamedOutput)), estimatedGenerationDurationNs: durationNs }
+  if (!times.streamedCharacters) return undefined
+  return { estimatedTokens: Math.max(1, Token.estimateLength(times.streamedCharacters)), estimatedGenerationDurationNs: durationNs }
 }
 
 function earliest(values: ReadonlyArray<bigint | undefined>) {
@@ -84,8 +84,8 @@ export function estimatedCost(
   costs: CatalogModel.Info["cost"],
   usage: TokenUsage.Info,
   oneHourWrites?: number,
+  context = usage.input + usage.cache.read + usage.cache.write,
 ): Money.USD | undefined {
-  const context = usage.input + usage.cache.read + usage.cache.write
   const tier = costs
     .filter((cost) => cost.tier?.type === "context" && context > cost.tier.size)
     .toSorted((a, b) => (b.tier?.size ?? 0) - (a.tier?.size ?? 0))[0]
@@ -111,10 +111,11 @@ export function estimatedCatalogCost(
   costs: CatalogModel.Info["cost"],
   openRouterCosts: CatalogModel.Info["cost"],
   usage: TokenUsage.Info,
+  context?: number,
 ) {
-  const provider = estimatedCost(costs, usage)
+  const provider = estimatedCost(costs, usage, undefined, context)
   if (provider !== undefined) return { cost: provider, source: "provider" as const }
-  const openrouter = estimatedCost(openRouterCosts, usage)
+  const openrouter = estimatedCost(openRouterCosts, usage, undefined, context)
   if (openrouter !== undefined) return { cost: openrouter, source: "openrouter" as const }
 }
 

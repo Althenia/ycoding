@@ -72,7 +72,7 @@ describe("remote responsive state behavior", () => {
     }
   }, 20_000)
 
-  test("keeps YOLO and goal controls out of Settings at desktop and phone widths", async () => {
+  test("keeps Autonomous and goal controls out of Settings at desktop and phone widths", async () => {
     for (const width of [1440, 390] as const) {
       const page = await fixture(`scenario=autonomy-goal-notification-settings-${width}`, width, "Appearance")
       try {
@@ -450,10 +450,10 @@ describe("remote responsive state behavior", () => {
     for (const theme of ["light", "dark"] as const) {
       const page = await scenario("conversation-workspace", 390, "Token expiry refactor", theme)
       const status = await page.evaluate<{ readonly label: string; readonly visible: boolean }>(`(() => {
-        const control = document.querySelector('.composer .session-status__yolo-trigger');
-        return { label: control?.textContent?.trim().startsWith('YOLO off') ? 'YOLO off' : (control?.textContent?.trim() ?? ''), visible: control instanceof HTMLElement && control.getBoundingClientRect().height > 0 && getComputedStyle(control).display !== 'none' };
+        const control = document.querySelector('.composer .session-status__autonomous-trigger');
+        return { label: control?.textContent?.trim().startsWith('Autonomous Manual') ? 'Autonomous Manual' : (control?.textContent?.trim() ?? ''), visible: control instanceof HTMLElement && control.getBoundingClientRect().height > 0 && getComputedStyle(control).display !== 'none' };
       })()`)
-      expect(status).toEqual({ label: "YOLO off", visible: true })
+      expect(status).toEqual({ label: "Autonomous Manual", visible: true })
       expect(await page.evaluate<boolean>(`document.querySelector('.conversation-breadcrumb') !== null && document.querySelector('.conversation-breadcrumb').textContent.includes('Running') === false`)).toBe(true)
       expect(await page.evaluate<boolean>(`document.documentElement.scrollWidth <= innerWidth`)).toBe(true)
       await page.close()
@@ -479,7 +479,7 @@ describe("remote responsive state behavior", () => {
     await page.close()
   }, 30_000)
 
-  test("frames permission and guardrail reviews choice rows without changing native answers or touch targets", async () => {
+  test("marks permission and guardrail review choices as ruled rows without changing native answers or touch targets", async () => {
     for (const [width, marker, optionCount, actionCount] of [
       [390, "Select Target Cluster", 2, 6],
       [768, "syslog daemon bridge", 3, 4],
@@ -492,8 +492,11 @@ describe("remote responsive state behavior", () => {
           readonly minHeight: number
           readonly selectedBorder: string
           readonly otherBorder: string
+          readonly selectedWeight: number
+          readonly otherWeight: number
           readonly selectedFill: string
           readonly otherFill: string
+          readonly selectedFrame: string
           readonly checked: number
           readonly actions: number
           readonly overflowing: boolean
@@ -505,10 +508,13 @@ describe("remote responsive state behavior", () => {
           return {
             options: options.length,
             minHeight: Math.min(...options.map(option => option.getBoundingClientRect().height)),
-            selectedBorder: getComputedStyle(selected).borderColor,
-            otherBorder: getComputedStyle(other).borderColor,
+            selectedBorder: getComputedStyle(selected).borderInlineStartColor,
+            otherBorder: getComputedStyle(other).borderInlineStartColor,
+            selectedWeight: Number(getComputedStyle(selected).fontWeight),
+            otherWeight: Number(getComputedStyle(other).fontWeight),
             selectedFill: getComputedStyle(selected).backgroundColor,
             otherFill: getComputedStyle(other).backgroundColor,
+            selectedFrame: getComputedStyle(selected).borderTopLeftRadius + getComputedStyle(selected).borderInlineStartWidth,
             checked: document.querySelectorAll('.request .question__option input:checked').length,
             actions: document.querySelectorAll('.request button').length,
             overflowing: document.documentElement.scrollWidth > innerWidth,
@@ -517,7 +523,10 @@ describe("remote responsive state behavior", () => {
         expect(state.options).toBe(optionCount)
         expect(state.minHeight).toBeGreaterThanOrEqual(44)
         expect(state.selectedBorder).not.toBe(state.otherBorder)
-        expect(state.selectedFill).not.toBe(state.otherFill)
+        expect(state.selectedWeight).toBeGreaterThan(state.otherWeight)
+        expect(state.selectedFill).toBe("rgba(0, 0, 0, 0)")
+        expect(state.otherFill).toBe("rgba(0, 0, 0, 0)")
+        expect(state.selectedFrame).toBe("0px2px")
         expect(state.checked).toBeGreaterThan(0)
         expect(state.actions).toBeGreaterThanOrEqual(actionCount)
         expect(state.overflowing).toBe(false)
@@ -806,12 +815,12 @@ describe("remote responsive state behavior", () => {
   test("supports keyboard and coarse-pointer operation for device, delivery, appearance, and overlays", async () => {
     const workspace = await scenario("conversation-workspace", 768, "Run test suite against auth services.")
     await workspace.evaluate(`document.querySelector('a[href="/remote/settings"]')?.click()`)
-    for (let attempt = 0; attempt < 40 && !await workspace.evaluate<boolean>(`document.querySelector('[aria-labelledby="machine-settings"] [aria-label="Machine"]') !== null`); attempt += 1) await Bun.sleep(50)
-    await workspace.evaluate(`document.querySelector('[aria-label="Machine"]')?.focus()`)
-    await workspace.pressKey("Enter", "Enter", 13)
-    expect(await workspace.evaluate<boolean>(`document.querySelector('[aria-label="Machine"]')?.getAttribute('aria-expanded') === 'true' && document.querySelector('[role="listbox"]') !== null`)).toBe(true)
+    for (let attempt = 0; attempt < 40 && !await workspace.evaluate<boolean>(`document.querySelector('[aria-labelledby="machine-settings"] .machine-row__edit') !== null`); attempt += 1) await Bun.sleep(50)
+    await workspace.evaluate(`document.querySelector('[aria-labelledby="machine-settings"] .machine-row__edit')?.focus()`)
+    await workspace.pressKey("Enter", "Enter", 13, "\r")
+    expect(await workspace.evaluate<boolean>(`document.activeElement === document.querySelector('[aria-labelledby="machine-settings"] .machine-row__input') && document.activeElement !== null`)).toBe(true)
     await workspace.pressEscape()
-    expect(await workspace.evaluate<boolean>(`document.querySelector('[aria-label="Machine"]')?.getAttribute('aria-expanded') === 'false' && document.activeElement?.getAttribute('aria-label') === 'Machine'`)).toBe(true)
+    expect(await workspace.evaluate<boolean>(`document.querySelector('[aria-labelledby="machine-settings"] .machine-row__input') === null && document.activeElement?.classList.contains('machine-row__edit') === true`)).toBe(true)
 
     await workspace.evaluate(`document.querySelector('a[href^="/remote/session?"]')?.click()`)
     for (let attempt = 0; attempt < 40 && !await workspace.evaluate<boolean>(`document.querySelector('.composer__delivery-toggle') !== null`); attempt += 1) await Bun.sleep(50)
