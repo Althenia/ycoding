@@ -50,6 +50,11 @@ pub fn run(name: &str, args: &str, scope: &Scope<'_>) -> Option<Effect> {
             | "next-child"
             | "previous-child"
             | "find"
+            | "canvas"
+            | "focus-sheet"
+            | "timeline"
+            | "previous-view"
+            | "next-view"
             | "terminals"
             | "session-actions"
             | "btw"
@@ -98,6 +103,10 @@ pub fn run(name: &str, args: &str, scope: &Scope<'_>) -> Option<Effect> {
             forward: name == "next-child",
         }),
         "find" => Effect::Find(args.trim().to_owned()),
+        "canvas" => Effect::AtelierView(crate::atelier::View::Canvas),
+        "focus-sheet" => Effect::AtelierView(crate::atelier::View::Focus),
+        "timeline" => Effect::AtelierView(crate::atelier::View::Timeline),
+        "previous-view" | "next-view" => Effect::AtelierCycle(name == "next-view"),
         "copy" => Effect::CopyTranscript,
         "terminals" => Effect::SessionTool(SessionTool::Terminals),
         "session-actions" => Effect::SessionTool(SessionTool::Assist),
@@ -193,7 +202,7 @@ fn common(name: &str, args: &str) -> Option<Effect> {
             Ok(Some(theme)) => Effect::Theme(theme),
             Err(problem) => Effect::Note(problem.into()),
         },
-        "sidebar" => Effect::ToggleRail,
+        "sidebar" => Effect::ToggleSwitcher,
         "companion" => Effect::ToggleCompanion,
         "toggle-thinking" => Effect::ToggleThinking,
         "share" | "unshare" => Effect::Note(SHARING_UNAVAILABLE.into()),
@@ -262,7 +271,7 @@ mod tests {
     fn common_commands_resolve_without_a_session() {
         let scope = Scope::default();
         let note = |text: &str| Some(Effect::Note(text.into()));
-        assert_eq!(run("sidebar", "", &scope), Some(Effect::ToggleRail));
+        assert_eq!(run("sidebar", "", &scope), Some(Effect::ToggleSwitcher));
         assert_eq!(run("companion", "", &scope), Some(Effect::ToggleCompanion));
         assert_eq!(
             run("toggle-thinking", "", &scope),
@@ -317,7 +326,7 @@ mod tests {
         };
         assert_eq!(
             composer("/sidebar", false, &state),
-            Some(Effect::ToggleRail)
+            Some(Effect::ToggleSwitcher)
         );
         assert_eq!(composer("/sidebar", true, &state), None);
         assert_eq!(

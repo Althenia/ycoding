@@ -305,6 +305,8 @@ describe("message bubble overlay", () => {
       for (const [width, height] of [[390, 700], [1440, 900]] as const) {
         await open(page, width, height)
         await inject(page, rows, `document.querySelector('[data-message-id="msg_sent"]') !== null`)
+        await page.evaluate(`document.querySelector(${JSON.stringify(bubble("msg_sent"))}).scrollIntoView({ block: "center" })`)
+        await frames(page, 4)
         const box = decodeRecord(await page.evaluate(`(() => { const r = document.querySelector(${JSON.stringify(bubble("msg_sent"))}).getBoundingClientRect(); return { right: r.right - 2, top: r.top + 2, bottom: r.bottom - 2 } })()`))
         await clickAt(page, decodeNumber(box["right"]), decodeNumber(box["top"]))
         await wait(page, `document.querySelector('${overlay}') !== null`)
@@ -389,7 +391,6 @@ describe("transcript links and tool display", () => {
 
   test("web links open safely in a new tab and never open the overlay", async () => {
     const page = await browser!.openPage()
-    let restoreRail = false
     try {
       await open(page)
       await inject(page, richRows, richReady)
@@ -400,9 +401,6 @@ describe("transcript links and tool display", () => {
         expect(decodeString(link["rel"])).toContain("noopener")
       }
       await page.evaluate(`window.activated = []; window.addEventListener('click', (event) => { const link = event.target.closest('a'); if (link) { window.activated.push(link.href); event.preventDefault() } }, true)`)
-      restoreRail = decodeBoolean(await page.evaluate(`document.querySelector('[aria-label="Hide session list"]') !== null`))
-      if (restoreRail) await click(page, `[aria-label="Hide session list"]`)
-      await wait(page, `document.querySelector('[aria-label="Show session list"]') !== null`)
       await wait(page, `(() => { const link = document.querySelector('${reply} .transcript-md a'); const box = link.getBoundingClientRect(); return document.elementFromPoint(box.left + box.width / 2, box.top + box.height / 2)?.closest('a') === link })()`)
       await click(page, `${reply} .transcript-md a`)
       await frames(page, 4)
@@ -410,10 +408,7 @@ describe("transcript links and tool display", () => {
       expect(decodeBoolean(await page.evaluate(`document.querySelector('${overlay}') === null`))).toBe(true)
       expect(decodeString(await page.evaluate(`document.querySelector('${reply} .transcript-md p').textContent`))).toContain("Slash command /help and ratio 1/2.5 stay text.")
       expect(decodeBoolean(await page.evaluate(`[...document.querySelectorAll('${reply} [data-file-ref]')].every((node) => !/help|1\\/2\\.5/.test(node.textContent))`))).toBe(true)
-    } finally {
-      if (restoreRail) await page.evaluate(`document.querySelector('[aria-label="Show session list"]')?.click()`)
-      await page.close()
-    }
+    } finally { await page.close() }
   }, 60_000)
 
   test("a file reference previews the Session file or opens captured Changes without the overlay", async () => {

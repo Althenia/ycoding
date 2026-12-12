@@ -145,8 +145,20 @@ impl CopyMeta {
     }
 }
 
+/// What a transcript row stands for on the Focus Sheet's spine.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Node {
+    Prompt,
+    Reply,
+    Tool,
+    Subagent(u8),
+    Gate,
+    Error,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct Line {
+    pub node: Option<Node>,
     pub text: String,
     pub ink: Ink,
     pub hit: Option<Hit>,
@@ -161,6 +173,7 @@ pub(crate) struct Line {
 impl Line {
     pub fn new(text: impl Into<String>, ink: Ink) -> Self {
         Self {
+            node: None,
             text: text.into(),
             ink,
             hit: None,
@@ -172,6 +185,14 @@ impl Line {
             images: Vec::new(),
         }
     }
+    pub(crate) fn blank(&self) -> bool {
+        if self.spans.is_empty() {
+            self.text.trim().is_empty()
+        } else {
+            self.spans.iter().all(|(_, text)| text.trim().is_empty())
+        }
+    }
+
     pub fn action(mut self, hit: Hit) -> Self {
         self.hit = Some(hit);
         self
@@ -1499,20 +1520,27 @@ pub(crate) fn base64(bytes: &[u8]) -> String {
 fn colors(ink: Ink) -> (crate::style::Color, crate::style::Color) {
     use crate::style::Color;
     let rgb = |r, g, b| Color::Rgb { r, g, b };
-    let text = rgb(242, 244, 247);
-    let background = rgb(21, 24, 29);
-    let chrome = rgb(15, 17, 21);
-    let primary = rgb(121, 184, 255);
+    let text = rgb(242, 239, 233);
+    let background = rgb(17, 22, 34);
+    let chrome = rgb(13, 19, 32);
+    let primary = rgb(130, 180, 255);
     match ink {
         Ink::Normal => (text, background),
         Ink::Chrome => (text, chrome),
-        Ink::Mint => (rgb(103, 215, 164), background),
+        Ink::Mint => (rgb(110, 224, 168), background),
         Ink::Primary => (primary, background),
-        Ink::Subdued => (rgb(152, 162, 179), background),
-        Ink::ElevatedSubdued => (rgb(152, 162, 179), rgb(29, 33, 40)),
-        Ink::Warning => (rgb(240, 190, 98), background),
-        Ink::Composer => (text, rgb(29, 33, 40)),
+        Ink::Subdued => (rgb(182, 192, 212), background),
+        Ink::ElevatedSubdued => (rgb(182, 192, 212), rgb(24, 32, 50)),
+        Ink::Warning => (rgb(246, 195, 107), background),
+        Ink::Composer => (text, rgb(24, 32, 50)),
         Ink::Selected => (chrome, primary),
+    }
+}
+
+/// Marks the first row at or after `from` that shows something as the spine node `node`.
+pub(crate) fn mark(lines: &mut [Line], from: usize, node: Node) {
+    if let Some(line) = lines.iter_mut().skip(from).find(|line| !line.blank()) {
+        line.node = Some(node);
     }
 }
 

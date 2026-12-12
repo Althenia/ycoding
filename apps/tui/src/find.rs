@@ -11,23 +11,23 @@ use unicode_segmentation::UnicodeSegmentation;
 
 const HINT: &str = "enter/↓ next · shift+enter/↑ previous · esc close";
 const LABEL: Color = Color::Rgb {
-    r: 111,
-    g: 120,
-    b: 133,
+    r: 154,
+    g: 166,
+    b: 190,
 };
 const SUBDUED: Color = Color::Rgb {
-    r: 152,
-    g: 162,
-    b: 179,
+    r: 182,
+    g: 192,
+    b: 212,
 };
 const BACKGROUND: Color = Color::Rgb {
-    r: 21,
-    g: 24,
-    b: 29,
+    r: 17,
+    g: 22,
+    b: 34,
 };
 pub(crate) const ACTIVE: Color = Color::Rgb {
-    r: 121,
-    g: 184,
+    r: 130,
+    g: 180,
     b: 255,
 };
 

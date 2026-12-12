@@ -85,7 +85,7 @@ fn embedded_skill_is_a_compact_native_mcp_workflow() {
     assert!(SKILL.ends_with('\n'));
     assert!(SKILL.contains("ycoding_app"));
     assert!(SKILL.contains("mcp__ycoding_app__session_create"));
-    assert!(SKILL.contains("https://ycoding.invalid/mcp"));
+    assert!(!SKILL.contains("ycoding.invalid"));
     assert!(SKILL.contains("session_tools_list"));
     assert!(SKILL.contains("session_tool_call"));
     assert!(SKILL.contains("events/subscribe"));

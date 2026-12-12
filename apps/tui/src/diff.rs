@@ -1,6 +1,6 @@
 use crate::style::{Attribute, Color, ContentStyle};
 use crate::{
-    dialog::{self, FOCUSED, FOCUSED_TEXT, PANEL, Panel, style},
+    dialog::{self, PANEL, Panel, SELECTED, style},
     highlight::Run,
     terminal::{self, Frame, Ink, Key, Line},
 };
@@ -72,20 +72,20 @@ const HELP: [(&str, &str, &str); 12] = [
 ];
 
 const TREE: usize = 32;
-const BACKGROUND: Color = rgb(21, 24, 29);
-const TEXT: Color = rgb(242, 244, 247);
-const SUBDUED: Color = rgb(152, 162, 179);
-const BORDER: Color = rgb(59, 66, 77);
+const BACKGROUND: Color = rgb(17, 22, 34);
+const TEXT: Color = rgb(242, 239, 233);
+const SUBDUED: Color = rgb(182, 192, 212);
+const BORDER: Color = rgb(44, 58, 84);
 const GUIDE: Color = rgb(76, 79, 84);
-const NUMBER: Color = rgb(93, 102, 115);
-const ADDED: Color = rgb(103, 215, 164);
-const REMOVED: Color = rgb(239, 125, 132);
+const NUMBER: Color = rgb(143, 155, 180);
+const ADDED: Color = rgb(110, 224, 168);
+const REMOVED: Color = rgb(255, 135, 107);
 const ADDED_SIGN: Color = rgb(184, 219, 135);
 const REMOVED_SIGN: Color = rgb(226, 106, 117);
 const ADDED_ROW: Color = rgb(29, 43, 43);
 const REMOVED_ROW: Color = rgb(43, 34, 40);
-const ADDED_GUTTER: Color = rgb(27, 43, 52);
-const REMOVED_GUTTER: Color = rgb(45, 31, 38);
+const ADDED_GUTTER: Color = rgb(23, 51, 39);
+const REMOVED_GUTTER: Color = rgb(61, 32, 26);
 
 const fn rgb(r: u8, g: u8, b: u8) -> Color {
     Color::Rgb { r, g, b }
@@ -274,10 +274,8 @@ impl Diff {
     fn source_panel(&self, size: (usize, usize), selected: usize) -> Panel {
         let (x, y, width, header, stride) = Self::picker_geometry(size);
         let row = |text: String, active: bool, heading: bool| {
-            let background = if active { FOCUSED } else { PANEL };
-            let foreground = if active {
-                FOCUSED_TEXT
-            } else if heading {
+            let background = if active { SELECTED } else { PANEL };
+            let foreground = if heading {
                 dialog::TEXT
             } else {
                 dialog::SUBDUED

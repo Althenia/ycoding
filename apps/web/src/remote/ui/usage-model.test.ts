@@ -191,7 +191,7 @@ test("donut total stays exact below the compact threshold and rounds compact val
 test("pace pills warn only when a window is consumed faster than its period elapses", async () => {
   const css = await Bun.file(new URL("./usage.css", import.meta.url)).text()
   const rule = (selector: string) => css.match(new RegExp(`\\${selector} \\{([^}]*)\\}`))?.[1] ?? ""
-  expect(rule(".usage-pace--ahead")).toContain("var(--yc-amber-ink)")
+  expect(rule(".usage-pace--ahead")).toContain("var(--yc-warning-ink)")
   expect(rule(".usage-pace--below")).not.toMatch(/danger|yellow/)
   expect(rule(".usage-pace--below")).toContain("var(--yc-ink-secondary)")
 })

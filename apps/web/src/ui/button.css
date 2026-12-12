@@ -1,5 +1,5 @@
 .button {
-  --button-bg: var(--yc-plane-raised);
+  --button-bg: var(--yc-plane-recess);
   --button-fg: var(--yc-ink);
   --button-border: var(--yc-line-field);
   display: inline-flex;
@@ -35,19 +35,19 @@
 }
 
 .button--primary {
-  --button-bg: var(--yc-green-solid);
-  --button-fg: var(--yc-on-green);
-  --button-border: var(--yc-green-solid);
+  --button-bg: var(--yc-accent-solid);
+  --button-fg: var(--yc-on-accent);
+  --button-border: var(--yc-accent-solid);
   /* Declared directly as well as through the variant variables: the pinned
      contrast checks read the resolved pair from this rule. */
-  background: var(--yc-green-solid);
-  color: var(--yc-on-green);
+  background: var(--yc-accent-solid);
+  color: var(--yc-on-accent);
 }
 
-@media (hover: hover) { .button--primary:hover:not(:disabled) { background: var(--yc-green-solid-hover); color: var(--yc-on-green); } }
+@media (hover: hover) { .button--primary:hover:not(:disabled) { background: var(--yc-accent-solid-hover); color: var(--yc-on-accent); } }
 
 .button--secondary {
-  --button-bg: var(--yc-plane-raised);
+  --button-bg: var(--yc-plane-recess);
   --button-fg: var(--yc-ink);
   --button-border: var(--yc-line-field);
 }
@@ -61,9 +61,9 @@
 @media (hover: hover) { .button--ghost:hover { --button-fg: var(--yc-ink); background: var(--yc-plane-hover); } }
 
 .button--danger {
-  --button-bg: var(--yc-plane-raised);
-  --button-fg: var(--yc-coral-ink);
-  --button-border: color-mix(in srgb, var(--yc-coral-ink) 45%, var(--yc-line-subtle));
+  --button-bg: var(--yc-plane-recess);
+  --button-fg: var(--yc-danger-ink);
+  --button-border: color-mix(in srgb, var(--yc-danger-ink) 45%, var(--yc-line-subtle));
 }
 
 .button--large {

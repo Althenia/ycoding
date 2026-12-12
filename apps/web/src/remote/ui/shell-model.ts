@@ -30,7 +30,7 @@ export type RemoteActivityDestination = {
   readonly current: boolean
   readonly ariaLabel: string
   readonly placement?: "end"
-  readonly badge?: { readonly count: number; readonly hue: "amber"; readonly label: string }
+  readonly badge?: { readonly count: number; readonly tone: "warning"; readonly label: string }
 }
 
 export function remoteActivityDestinations(input: { readonly view: RemoteView; readonly sessionID?: string; readonly requests: number; readonly waiting: number }): readonly RemoteActivityDestination[] {
@@ -42,7 +42,7 @@ export function remoteActivityDestinations(input: { readonly view: RemoteView; r
     route: input.sessionID === undefined ? "/remote" : "/remote/session",
     current: input.view === "/remote" || input.view === "/remote/session",
     ariaLabel: input.requests > 0 ? "Chat, waiting for your decision" : "Chat",
-    ...(input.requests > 0 ? { badge: { count: input.requests, hue: "amber" as const, label: input.requests === 1 ? "1 request waiting" : `${input.requests} requests waiting` } } : {}),
+    ...(input.requests > 0 ? { badge: { count: input.requests, tone: "warning" as const, label: input.requests === 1 ? "1 request waiting" : `${input.requests} requests waiting` } } : {}),
   }
   const destinations = [...WORKSPACE_DESTINATIONS.filter((item) => item.id === "sessions"), ...WORKSPACE_DESTINATIONS.filter((item) => item.id !== "sessions")].map((item): RemoteActivityDestination => {
     const flagged = item.id === "sessions" && waiting > 0
@@ -54,7 +54,7 @@ export function remoteActivityDestinations(input: { readonly view: RemoteView; r
       current: input.view === item.route,
       ariaLabel: flagged ? `${item.label}, waiting for your decision` : item.label,
       ...(item.id === "settings" ? { placement: "end" as const } : {}),
-      ...(flagged ? { badge: { count: waiting, hue: "amber" as const, label: waiting === 1 ? "1 Session waiting" : `${waiting} Sessions waiting` } } : {}),
+      ...(flagged ? { badge: { count: waiting, tone: "warning" as const, label: waiting === 1 ? "1 Session waiting" : `${waiting} Sessions waiting` } } : {}),
     }
   })
   return [chat, ...destinations]

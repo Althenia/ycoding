@@ -1,4 +1,5 @@
 use super::*;
+use crate::palette::Answer;
 use crate::ui::{Allow, AnswerValue, Decision, FieldKind, RequestKind, ReviewDecision, ReviewKind};
 
 pub(super) struct RequestEditor {
@@ -59,6 +60,47 @@ fn direct_chat_question(state: &State, item: &ui::PendingRequest) -> bool {
 }
 
 impl Desktop {
+    pub(super) fn palette_gates(&self) -> Vec<crate::palette::Gate> {
+        let Some(revision) = self.state.connection.revision() else {
+            return Vec::new();
+        };
+        view::dockable_requests(&self.state)
+            .into_iter()
+            .filter(|item| item.kind.is_gate())
+            .map(|item| (RequestKey::new(revision, item), item))
+            .filter(|(key, _)| !self.sent_requests.contains(key))
+            .map(|(key, item)| crate::palette::Gate {
+                key,
+                kind: view::request_kind_label(&item.kind),
+                title: view::safe_text(&item.title),
+                answers: allow_decisions(&item.kind)
+                    .into_iter()
+                    .filter_map(|(label, _)| Answer::from_label(label))
+                    .collect(),
+            })
+            .collect()
+    }
+
+    pub(super) fn decide_gate(
+        &mut self,
+        key: RequestKey,
+        answer: Answer,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let decision = key.current(&self.state).and_then(|item| {
+            allow_decisions(&item.kind)
+                .into_iter()
+                .find(|(label, _)| Answer::from_label(label) == Some(answer))
+        });
+        let Some((_, decision)) = decision else {
+            self.notice = Some("The request changed. Open it again before answering.".into());
+            return;
+        };
+        self.open_request(key.clone(), window, cx);
+        self.answer(key, decision, window, cx);
+    }
+
     pub(super) fn decision_dock_open(&self) -> bool {
         self.pane == Pane::Transcript && self.request.as_ref().is_some_and(|editor| editor.docked)
     }
@@ -474,13 +516,13 @@ impl Desktop {
                     .scene_probe("decision-dock")
                     .role(Role::Group)
                     .aria_label("Pending decision")
-                    .max_h(px(280.))
+                    .max_h(px(420.))
                     .overflow_y_scroll()
-                    .p_3()
-                    .bg(rgb(palette.raised))
-                    .border_1()
-                    .border_color(rgb(palette.subtle))
+                    .px(px(20.))
+                    .py_4()
+                    .bg(rgb(palette.sheet))
                     .rounded(px(8.))
+                    .shadow(super::shell::lifted(palette))
                     .child(self.request_panel(window, cx)),
             );
         }
@@ -492,6 +534,32 @@ impl Desktop {
             palette,
             self.sender.clone(),
         ))
+    }
+
+    pub(super) fn canvas_decision(
+        &mut self,
+        palette: presentation::ShellPalette,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Option<gpui::AnyElement> {
+        if self.decision_dock_open() {
+            return Some(
+                div()
+                    .id("decision-dock")
+                    .scene_probe("decision-dock")
+                    .role(Role::Group)
+                    .aria_label("Pending decision")
+                    .max_h(px(420.))
+                    .overflow_y_scroll()
+                    .p_3()
+                    .bg(rgb(palette.sheet))
+                    .child(self.request_panel_in(window, cx, true))
+                    .into_any_element(),
+            );
+        }
+        let key = self.collapsed_decision.clone()?;
+        let item = key.current(&self.state)?.clone();
+        Some(collapsed_dock_card(key, &item, palette, self.sender.clone()).into_any_element())
     }
 
     pub(super) fn inline_child_answer_open(&self) -> bool {
@@ -789,7 +857,7 @@ impl Desktop {
             WindowAppearance::Dark | WindowAppearance::VibrantDark
         );
         let palette = presentation::shell_palette(self.appearance.theme, dark);
-        let mut panel = column().gap_1();
+        let mut panel = column().border_b_1().border_color(rgb(palette.divider));
         let (multiple, custom) = modes;
         let selected = self
             .request
@@ -806,39 +874,59 @@ impl Desktop {
             let accessible = format!("{label}: {choice_label}");
             let action = Action::RequestChoice(index, choice.value.clone(), multiple);
             let sender = self.sender.clone();
-            let button = gpui_view::action_button_with_body(
+            panel = panel.child(choice_row(
                 id,
                 choice_label,
                 accessible,
-                Some(pressed),
+                pressed,
+                palette,
                 Rc::new(move || {
                     let _ = sender.try_send(action.clone());
                 }),
-            )
-            .when(pressed, |button| {
-                button
-                    .bg(rgb(palette.current))
-                    .text_color(rgb(palette.current_ink))
-            })
-            .when(!pressed, |button| {
-                button.hover(move |style| style.bg(rgb(palette.hover)))
-            });
-            panel = panel.child(button);
+            ));
         }
         if custom {
-            panel = panel.child(self.field(
+            let field = self.field(
                 &format!("request-field-{index}"),
                 "Type answer…",
                 "",
                 None,
                 window,
                 cx,
-            ));
+            );
+            panel = panel.child(
+                column()
+                    .gap_2()
+                    .pt_4()
+                    .child(
+                        div()
+                            .flex()
+                            .items_baseline()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .text_size(px(13.))
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .child("Your own answer"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .text_color(rgb(palette.tertiary_ink))
+                                    .child("(optional)"),
+                            ),
+                    )
+                    .child(answer_box(field, palette)),
+            );
         }
         panel
     }
 
     pub(super) fn request_panel(&mut self, window: &mut Window, cx: &mut App) -> Div {
+        self.request_panel_in(window, cx, false)
+    }
+
+    fn request_panel_in(&mut self, window: &mut Window, cx: &mut App, canvas: bool) -> Div {
         use RequestKind as K;
         use ReviewKind as R;
         let Some(editor) = &self.request else {
@@ -857,24 +945,128 @@ impl Desktop {
         let palette = presentation::shell_palette(self.appearance.theme, dark);
         let position = self.decision_position(&key);
         let header_text = view::request_header(&item, Some(field_index), position);
+        let eyebrow = if canvas {
+            div()
+                .font_family("Menlo")
+                .text_size(px(11.))
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .text_color(rgb(palette.danger_graphic))
+                .child(
+                    if matches!(
+                        item.kind,
+                        K::Permission { .. }
+                            | K::Guardrail
+                            | K::Review(R::Permission { .. } | R::Guardrail)
+                    ) {
+                        match position {
+                            Some((index, total)) if total > 1 => {
+                                format!("APPROVAL GATE · {index} OF {total}")
+                            }
+                            _ => "APPROVAL GATE".into(),
+                        }
+                    } else {
+                        header_text.to_uppercase()
+                    },
+                )
+        } else {
+            let (kind, rest) = header_text
+                .split_once(" · ")
+                .unwrap_or((header_text.as_str(), ""));
+            let dot = if matches!(
+                item.kind,
+                K::Permission { .. }
+                    | K::Guardrail
+                    | K::Review(R::Permission { .. } | R::Guardrail)
+            ) {
+                palette.danger_graphic
+            } else {
+                palette.accent_graphic
+            };
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .min_w_0()
+                .font_family("Menlo")
+                .text_size(px(12.))
+                .child(div().flex_none().size(px(6.)).rounded_full().bg(rgb(dot)))
+                .child(
+                    div()
+                        .flex_none()
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(rgb(palette.ink))
+                        .child(kind.to_lowercase()),
+                )
+                .when(!rest.is_empty(), |line| {
+                    line.child(div().text_color(rgb(palette.tertiary_ink)).child("·"))
+                        .child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .text_color(rgb(palette.secondary_ink))
+                                .child(rest.to_owned()),
+                        )
+                })
+        };
         let header = div()
             .flex()
             .items_center()
             .justify_between()
             .gap_2()
-            .child(title(&header_text))
-            .child(self.button(
-                "close-request",
-                if docked {
-                    "Esc"
-                } else {
-                    "Back to pending requests"
-                },
-                None,
-                Action::CloseRequest,
-            ));
+            .child(eyebrow)
+            .child(if docked {
+                let sender = self.sender.clone();
+                gpui_view::action_button_with_body(
+                    "close-request".into(),
+                    div()
+                        .font_family("Menlo")
+                        .text_size(px(12.))
+                        .text_color(rgb(palette.tertiary_ink))
+                        .child("esc"),
+                    "Collapse decision (Esc)".into(),
+                    None,
+                    Rc::new(move || {
+                        let _ = sender.try_send(Action::CloseRequest);
+                    }),
+                )
+                .px_1()
+                .py_0()
+                .rounded(px(4.))
+                .hover(move |style| style.bg(rgb(palette.hover)))
+            } else {
+                self.button(
+                    "close-request",
+                    "Back to pending requests",
+                    None,
+                    Action::CloseRequest,
+                )
+            });
+        let header = if canvas {
+            header
+        } else {
+            header
+                .pb_3()
+                .border_b_1()
+                .border_color(rgb(palette.divider))
+        };
         let mut panel = column().gap_3().child(header);
-        if let Some(facts) = decision_fact_rows(&item, palette.secondary_ink) {
+        if canvas
+            && !item.title.is_empty()
+            && !matches!(item.kind, K::Form(_) | K::Review(R::Form(_)))
+        {
+            panel = panel.child(
+                div()
+                    .px_3()
+                    .py_2()
+                    .rounded(px(6.))
+                    .bg(rgb(palette.recess))
+                    .border_l_2()
+                    .border_color(rgb(palette.warning_graphic))
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .child(view::safe_text(&item.title)),
+            );
+        }
+        if let Some(facts) = decision_fact_rows(&item, palette.secondary_ink, canvas) {
             panel = panel.child(facts);
         }
         if let Some(status) = &editor.review_status {
@@ -919,27 +1111,39 @@ impl Desktop {
             K::Form(fields) | K::Review(R::Form(fields)) => {
                 let mut body = column().gap_2();
                 if !item.title.is_empty() {
-                    body = body.child(title(&view::safe_text(&item.title)));
+                    body = body.child(headline(&view::safe_text(&item.title), palette));
                 }
                 for (index, field) in fields.iter().enumerate() {
                     let label = view::safe_text(&field.title);
-                    body = body.child(title(&label));
+                    body = body.child(
+                        div()
+                            .pt_2()
+                            .text_size(px(13.))
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .child(label.clone()),
+                    );
                     if let Some(description) = &field.description {
-                        body = body.child(view::safe_text(description));
+                        body = body.child(
+                            div()
+                                .text_size(px(12.))
+                                .text_color(rgb(palette.secondary_ink))
+                                .child(view::safe_text(description)),
+                        );
                     }
                     if !field.when.is_empty() {
                         body = body.child("This field applies only when the preceding answers match its conditions.");
                     }
                     match &field.kind {
                         FieldKind::Text | FieldKind::Number { .. } => {
-                            body = body.child(self.field(
+                            let field = self.field(
                                 &format!("request-field-{index}"),
                                 &label,
                                 "",
                                 None,
                                 window,
                                 cx,
-                            ))
+                            );
+                            body = body.child(answer_box(field, palette))
                         }
                         FieldKind::Choice {
                             options,
@@ -970,36 +1174,27 @@ impl Desktop {
                                     == Some(&value);
                                 let sender = self.sender.clone();
                                 let action = Action::RequestValue(index, value);
-                                body = body.child(
-                                    gpui_view::action_button_with_body(
-                                        format!("request-value-{index}-{name}"),
-                                        (*name).to_owned(),
-                                        format!("{label}: {name}"),
-                                        Some(pressed),
-                                        Rc::new(move || {
-                                            let _ = sender.try_send(action.clone());
-                                        }),
-                                    )
-                                    .when(pressed, |button| {
-                                        button
-                                            .bg(rgb(palette.current))
-                                            .text_color(rgb(palette.current_ink))
-                                    })
-                                    .when(!pressed, |button| {
-                                        button.hover(move |style| style.bg(rgb(palette.hover)))
+                                body = body.child(choice_row(
+                                    format!("request-value-{index}-{name}"),
+                                    (*name).to_owned(),
+                                    format!("{label}: {name}"),
+                                    pressed,
+                                    palette,
+                                    Rc::new(move || {
+                                        let _ = sender.try_send(action.clone());
                                     }),
-                                );
+                                ));
                             }
                         }
                     }
                 }
                 panel = panel.child(body);
                 has_extra_actions = true;
-                extra_actions = extra_actions.child(self.button(
+                extra_actions = extra_actions.child(self.text_action(
                     "submit-form",
                     "Submit form",
-                    None,
                     Action::Form(key.clone()),
+                    palette,
                 ));
                 decisions.push(if review {
                     (
@@ -1014,26 +1209,45 @@ impl Desktop {
                 let mut body = column().gap_2();
                 for (index, q) in questions.iter().enumerate() {
                     let label = view::safe_text(&q.title);
-                    body = body.child(title(&label)).child(self.choice_fields(
-                        index,
-                        &label,
-                        &q.choices,
-                        (q.multiple, q.custom),
-                        window,
-                        cx,
-                    ));
+                    let mode = match (q.multiple, q.custom) {
+                        (false, false) => "single choice",
+                        (true, false) => "multiple choice",
+                        (false, true) => "single choice or your own answer",
+                        (true, true) => "multiple choice or your own answer",
+                    };
+                    body = body
+                        .child(headline(&label, palette))
+                        .child(
+                            div()
+                                .pb_3()
+                                .text_size(px(13.))
+                                .text_color(rgb(palette.secondary_ink))
+                                .child(mode),
+                        )
+                        .child(self.choice_fields(
+                            index,
+                            &label,
+                            &q.choices,
+                            (q.multiple, q.custom),
+                            window,
+                            cx,
+                        ));
                 }
                 panel = panel.child(body);
                 has_extra_actions = true;
                 if self.request_decision(&item.kind).is_ok() {
-                    extra_actions = extra_actions.child(self.button(
+                    extra_actions = extra_actions.child(self.text_action(
                         "submit-answers",
                         "Send answer",
-                        None,
                         Action::Form(key.clone()),
+                        palette,
                     ));
                 } else {
-                    extra_actions = extra_actions.child(disabled("Send answer"));
+                    extra_actions = extra_actions.child(
+                        div()
+                            .text_color(rgb(palette.tertiary_ink))
+                            .child(disabled("Send answer")),
+                    );
                 }
                 decisions.push(if review {
                     (
@@ -1062,7 +1276,7 @@ impl Desktop {
                 if let Some(input) = self.inputs.get("request-field-child") {
                     input.set_editable(!sent && !blocked);
                 }
-                panel = panel.child(field);
+                panel = panel.child(answer_box(field, palette));
                 if let Some(failure) = failure {
                     panel = panel.child(failure);
                 } else if sent {
@@ -1072,29 +1286,23 @@ impl Desktop {
                 }
                 if !sent && !blocked {
                     has_extra_actions = true;
-                    extra_actions = extra_actions.child(self.button(
+                    extra_actions = extra_actions.child(self.text_action(
                         "send-child-answer",
                         "Send answer",
-                        None,
                         Action::Form(key.clone()),
+                        palette,
                     ));
                 }
             }
             K::Review(R::SubagentQuestion) => {
-                panel = panel.child(self.field(
-                    "request-field-0",
-                    "Type answer…",
-                    "",
-                    None,
-                    window,
-                    cx,
-                ));
+                let field = self.field("request-field-0", "Type answer…", "", None, window, cx);
+                panel = panel.child(answer_box(field, palette));
                 has_extra_actions = true;
-                extra_actions = extra_actions.child(self.button(
+                extra_actions = extra_actions.child(self.text_action(
                     "submit-child-answer",
                     "Send answer",
-                    None,
                     Action::Form(key.clone()),
+                    palette,
                 ));
                 decisions.push((
                     "Dismiss review",
@@ -1109,15 +1317,128 @@ impl Desktop {
                 ("Stop", Decision::Review(ReviewDecision::StopRecovery)),
             ]),
         }
-        let mut actions = decision_action_buttons(&key, decisions, palette, self.sender.clone());
-        if has_extra_actions {
-            actions = actions.child(extra_actions);
+        if canvas {
+            let mut actions = canvas_decision_rows(&key, decisions, palette, self.sender.clone());
+            if has_extra_actions {
+                actions = actions.child(extra_actions);
+            }
+            return panel.child(actions);
         }
-        panel.child(actions)
+        let decisions = decision_action_buttons(&key, decisions, palette, self.sender.clone());
+        panel.child(
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap_4()
+                .pt_1()
+                .when(has_extra_actions, |row| row.child(extra_actions.gap_4()))
+                .child(decisions),
+        )
+    }
+
+    /// A text action: bold accent ink, no frame or fill.
+    fn text_action(
+        &self,
+        id: &str,
+        label: &str,
+        action: Action,
+        palette: presentation::ShellPalette,
+    ) -> gpui::Stateful<Div> {
+        self.button(id, label, None, action)
+            .px_1()
+            .rounded(px(4.))
+            .text_size(px(14.))
+            .font_weight(gpui::FontWeight::SEMIBOLD)
+            .text_color(rgb(palette.accent_graphic))
+            .hover(move |style| style.bg(rgb(palette.hover)))
     }
 }
 
-fn next_dockable_key(
+/// The serif question headline of a request editor.
+fn headline(text: &str, palette: presentation::ShellPalette) -> Div {
+    div()
+        .pt_2()
+        .font_family("Georgia")
+        .text_size(px(22.))
+        .line_height(px(30.))
+        .text_color(rgb(palette.ink))
+        .child(text.to_owned())
+}
+
+/// One answer option as a dividered row; the chosen one carries an accent leading bar,
+/// bold ink and a `selected` mark instead of a fill.
+fn choice_row(
+    id: String,
+    label: String,
+    accessible: String,
+    pressed: bool,
+    palette: presentation::ShellPalette,
+    activate: Rc<dyn Fn()>,
+) -> gpui::Stateful<Div> {
+    gpui_view::action_button_with_body(
+        id,
+        div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_3()
+            .w_full()
+            .child(div().min_w_0().child(label))
+            .when(pressed, |row| {
+                row.child(
+                    div()
+                        .flex_none()
+                        .font_family("Menlo")
+                        .text_size(px(12.))
+                        .text_color(rgb(palette.accent_graphic))
+                        .child("selected"),
+                )
+            }),
+        accessible,
+        Some(pressed),
+        activate,
+    )
+    .w_full()
+    .min_h(px(44.))
+    .flex()
+    .items_center()
+    .pl(px(if pressed { 15. } else { 18. }))
+    .pr_3()
+    .py_2()
+    .rounded_none()
+    .border_t_1()
+    .border_color(rgb(palette.divider))
+    .text_size(px(14.))
+    .text_color(rgb(if pressed {
+        palette.ink
+    } else {
+        palette.secondary_ink
+    }))
+    .when(pressed, |row| {
+        row.border_l(px(3.))
+            .border_color(rgb(palette.accent_graphic))
+            .bg(rgb(palette.hover))
+    })
+    .when(!pressed, |row| {
+        row.hover(move |style| style.bg(rgb(palette.hover)))
+    })
+}
+
+/// A recessed text box around a native answer field.
+fn answer_box(field: AnyElement, palette: presentation::ShellPalette) -> Div {
+    div()
+        .min_h(px(44.))
+        .px_3()
+        .py_2()
+        .rounded(px(6.))
+        .border_1()
+        .border_color(rgb(palette.divider))
+        .bg(rgb(palette.recess))
+        .child(field)
+}
+
+pub(super) fn next_dockable_key(
     state: &State,
     sent_requests: &[RequestKey],
     sent_child_answers: &[RequestKey],
@@ -1138,8 +1459,12 @@ fn next_dockable_key(
         })
 }
 
-fn decision_fact_rows(item: &ui::PendingRequest, secondary: u32) -> Option<Div> {
-    let fact_rows = view::request_fact_rows(item);
+fn decision_fact_rows(item: &ui::PendingRequest, secondary: u32, skip_title: bool) -> Option<Div> {
+    let title = view::safe_text(&item.title);
+    let mut fact_rows = view::request_fact_rows(item);
+    if skip_title {
+        fact_rows.retain(|(_, value)| !value.trim().eq_ignore_ascii_case(title.trim()));
+    }
     if fact_rows.is_empty() {
         return None;
     }
@@ -1173,11 +1498,63 @@ fn decision_action_buttons(
     palette: presentation::ShellPalette,
     sender: Sender<Action>,
 ) -> Div {
-    let mut actions = div().flex().flex_wrap().gap_2();
+    let shortcuts = decisions
+        .iter()
+        .filter_map(|(label, decision)| {
+            decision_key(label).map(|hint| (hint, Action::Answer(key.clone(), decision.clone())))
+        })
+        .collect::<Vec<_>>();
+    let keyboard = sender.clone();
+    let mut actions = div()
+        .flex()
+        .flex_wrap()
+        .gap_2()
+        .on_key_down(move |event, _, cx| {
+            let stroke = &event.keystroke;
+            if stroke.modifiers != Default::default() {
+                return;
+            }
+            if let Some((_, action)) = shortcuts.iter().find(|(hint, _)| *hint == stroke.key) {
+                let _ = keyboard.try_send(action.clone());
+                cx.stop_propagation();
+            }
+        });
     for (label, decision) in decisions {
         let sender = sender.clone();
         let action = Action::Answer(key.clone(), decision);
-        actions = actions.child(
+        actions = actions.child(gpui_view::gate_decision(
+            label.into(),
+            label,
+            decision_key(label),
+            palette,
+            Rc::new(move || {
+                let _ = sender.try_send(action.clone());
+            }),
+        ));
+    }
+    actions
+}
+
+fn canvas_decision_rows(
+    key: &RequestKey,
+    decisions: Vec<(&'static str, Decision)>,
+    palette: presentation::ShellPalette,
+    sender: Sender<Action>,
+) -> Div {
+    let mut rows = column().gap_1();
+    for (label, decision) in decisions {
+        let sender = sender.clone();
+        let action = Action::Answer(key.clone(), decision);
+        let negative = label.starts_with("Deny")
+            || label.starts_with("Reject")
+            || label.starts_with("Dismiss")
+            || label == "Stop";
+        let edge = if negative {
+            palette.danger_graphic
+        } else {
+            palette.subtle
+        };
+        rows = rows.child(
             gpui_view::action_button(
                 label.into(),
                 label.into(),
@@ -1187,10 +1564,21 @@ fn decision_action_buttons(
                     let _ = sender.try_send(action.clone());
                 }),
             )
+            .w_full()
+            .min_h(px(32.))
+            .flex()
+            .items_center()
+            .px_3()
+            .py_1()
+            .rounded(px(6.))
+            .border_1()
+            .border_color(rgb(edge))
+            .bg(rgb(palette.sheet))
+            .when(negative, |row| row.text_color(rgb(palette.danger_graphic)))
             .hover(move |style| style.bg(rgb(palette.hover))),
         );
     }
-    actions
+    rows
 }
 
 fn collapsed_dock_card(
@@ -1207,7 +1595,7 @@ fn collapsed_dock_card(
         .aria_label(label.clone())
         .px_3()
         .py_2()
-        .bg(rgb(palette.raised))
+        .bg(rgb(palette.sheet))
         .border_1()
         .border_color(rgb(palette.subtle))
         .rounded(px(8.))
@@ -1222,7 +1610,7 @@ fn collapsed_dock_card(
         ))
 }
 
-fn allow_decisions(kind: &RequestKind) -> Vec<(&'static str, Decision)> {
+pub(super) fn allow_decisions(kind: &RequestKind) -> Vec<(&'static str, Decision)> {
     use RequestKind as K;
     use ReviewKind as R;
     let session = match kind {
@@ -1230,13 +1618,14 @@ fn allow_decisions(kind: &RequestKind) -> Vec<(&'static str, Decision)> {
         _ => true,
     };
     [
-        ("Deny", Allow::Reject),
-        ("Allow once", Allow::Once),
-        ("Allow for this Session", Allow::Always),
+        (Answer::Deny, Allow::Reject),
+        (Answer::Once, Allow::Once),
+        (Answer::Always, Allow::Always),
     ]
     .into_iter()
     .filter(|(_, reply)| *reply != Allow::Always || session)
-    .map(|(label, reply)| {
+    .map(|(answer, reply)| {
+        let label = answer.label();
         let decision = match kind {
             K::Permission { .. } => Decision::Permission {
                 reply,
@@ -1249,6 +1638,10 @@ fn allow_decisions(kind: &RequestKind) -> Vec<(&'static str, Decision)> {
         (label, decision)
     })
     .collect()
+}
+
+pub(super) fn decision_key(label: &str) -> Option<&'static str> {
+    Answer::from_label(label).map(Answer::key)
 }
 
 #[cfg(test)]
@@ -1367,6 +1760,52 @@ mod tests {
     }
 
     #[gpui::test]
+    fn keyed_decisions_answer_from_their_key_only_while_the_row_has_focus(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        struct Row {
+            key: RequestKey,
+            sender: Sender<Action>,
+        }
+
+        impl Render for Row {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                decision_action_buttons(
+                    &self.key,
+                    allow_decisions(&RequestKind::Guardrail),
+                    presentation::shell_palette("dark", true),
+                    self.sender.clone(),
+                )
+            }
+        }
+
+        let key = RequestKey {
+            revision: 3,
+            owner_session_id: "ses_1".into(),
+            id: "grq_1".into(),
+        };
+        let (sender, receiver) = async_channel::unbounded();
+        let row = key.clone();
+        let (_, cx) = cx.add_window_view(move |_, _| Row { key: row, sender });
+        cx.simulate_keystrokes("y");
+        assert!(receiver.try_recv().is_err());
+        cx.update(|window, cx| window.focus_next(cx));
+        cx.simulate_keystrokes("y");
+        let Ok(Action::Answer(answered, Decision::Guardrail(Allow::Once))) = receiver.try_recv()
+        else {
+            panic!("expected y to answer Allow once");
+        };
+        assert_eq!(answered, key);
+        cx.simulate_keystrokes("n");
+        assert!(matches!(
+            receiver.try_recv(),
+            Ok(Action::Answer(_, Decision::Guardrail(Allow::Reject)))
+        ));
+        cx.simulate_keystrokes("cmd-a");
+        assert!(receiver.try_recv().is_err());
+    }
+
+    #[gpui::test]
     fn immediate_dock_surfaces_oldest_request_advances_on_settlement_and_collapses_on_escape_preserving_draft(
         cx: &mut gpui::TestAppContext,
     ) {
@@ -1402,7 +1841,7 @@ mod tests {
                     });
                     let header = view::request_header(item, None, pos);
                     let mut card = column().gap_3().child(title(&header));
-                    if let Some(facts) = decision_fact_rows(item, palette.secondary_ink) {
+                    if let Some(facts) = decision_fact_rows(item, palette.secondary_ink, false) {
                         card = card.child(facts);
                     }
                     let decisions = match &item.kind {

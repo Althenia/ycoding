@@ -38,12 +38,13 @@ afterAll(async () => {
 async function open() {
   const page = await browser!.openPage()
   await page.navigate(`${origin}/verify/remote.html?view=sessions&workspaces=overflow&theme=dark`)
-  for (let attempt = 0; attempt < 80 && !await page.evaluate(`!!document.querySelector('.sessions-page__workspace-select [aria-label="Workspace"]')`); attempt++) await Bun.sleep(25)
+  for (let attempt = 0; attempt < 400 && !await page.evaluate(`!!document.querySelector('.sessions-page__workspace-select [aria-label="Workspace"]')`); attempt++) await Bun.sleep(25)
+  if (!await page.evaluate(`!!document.querySelector('.sessions-page__workspace-select [aria-label="Workspace"]')`)) throw new Error("Workspace selector did not render on the Sessions page")
   return page
 }
 
 describe("route-owned repository filtering", () => {
-  test("keeps every repository reachable in a viewport-bounded selector without replacing the Session rail", async () => {
+  test("keeps every repository reachable in a viewport-bounded selector without leaving the Sessions page", async () => {
     const page = await open()
     try {
       await page.evaluate(`(()=>{const trigger=document.querySelector('.sessions-page__workspace-select [aria-label="Workspace"]');trigger.focus();trigger.click()})()`)
@@ -53,7 +54,7 @@ describe("route-owned repository filtering", () => {
       const label = await chooseWorkspace(page, 21)
       for (let attempt = 0; attempt < 80 && await page.evaluate(`document.querySelector('.sessions-page__title').textContent.trim()`) !== label; attempt++) await Bun.sleep(25)
       expect(await page.evaluate(`document.querySelector('.sessions-page__title').textContent.trim()`)).toBe(label)
-      expect(await page.evaluate(`!!document.querySelector('.workspace__rail [aria-label="Search sessions"]') && document.activeElement===document.querySelector('.sessions-page__workspace-select [aria-label="Workspace"]')`)).toBe(true)
+      expect(await page.evaluate(`!!document.querySelector('.sessions-page__content') && document.activeElement===document.querySelector('.sessions-page__workspace-select [aria-label="Workspace"]')`)).toBe(true)
     } finally { await page.close() }
   }, 30_000)
 

@@ -41,7 +41,7 @@
   overflow-wrap: anywhere;
   padding: var(--yc-space-4);
   border-radius: var(--yc-radius-card);
-  background: var(--yc-plane-raised);
+  background: var(--yc-plane-sheet);
 }
 
 .provider-profile__identity,
@@ -74,11 +74,11 @@
 }
 
 .provider-profile__state--warning {
-  color: var(--yc-amber-ink);
+  color: var(--yc-warning-ink);
 }
 
 .provider-profile__state--danger {
-  color: var(--yc-coral-ink);
+  color: var(--yc-danger-ink);
 }
 
 .provider-profile__actions {

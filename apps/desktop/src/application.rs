@@ -207,6 +207,8 @@ struct View {
     pending_stops: HashSet<(Revision, String)>,
     child_answer_attempt: u64,
     attachment_job: Option<AbortHandle>,
+    image_request: u64,
+    image_job: Option<AbortHandle>,
     managing: bool,
     session_tool: Option<ActiveTool>,
     inspector: Option<ActiveInspector>,
@@ -329,6 +331,13 @@ enum Job {
         revision: u64,
         session_id: String,
         path: PathBuf,
+        outcome: Result<crate::client::AttachmentAsset, WorkspaceError>,
+    },
+    Image {
+        token: u64,
+        revision: u64,
+        key: (String, String, String),
+        declared: (String, u64),
         outcome: Result<crate::client::AttachmentAsset, WorkspaceError>,
     },
     Refresh(u64),
@@ -492,6 +501,13 @@ enum Job {
 }
 
 impl View {
+    fn cancel_image(&mut self) {
+        if let Some(job) = self.image_job.take() {
+            job.abort();
+        }
+        self.image_request = self.image_request.wrapping_add(1);
+    }
+
     fn cancel_refresh(&mut self, pending: &mut Reads) {
         if let Some(refresh) = self.refresh.take() {
             refresh.abort();
@@ -840,6 +856,56 @@ async fn run(
                                 revision,
                                 session_id,
                                 path: PathBuf::from(path),
+                                outcome,
+                            }
+                        }));
+                    }
+                    Intent::PreviewImage {
+                        revision,
+                        session_id,
+                        message_id,
+                        digest,
+                    } => {
+                        let declared =
+                            preview_declaration(&lock(&snapshot), revision, &message_id, &digest);
+                        let current =
+                            lock(&snapshot)
+                                .chat
+                                .image_preview
+                                .as_ref()
+                                .is_some_and(|preview| {
+                                    preview.session_id == session_id
+                                        && preview.message_id == message_id
+                                        && preview.digest == digest
+                                        && !matches!(preview.status, ui::ImageStatus::Failed(_))
+                                });
+                        let Some(declared) = declared.filter(|_| {
+                            workspace.revision() == Some(revision)
+                                && view.selected.as_deref() == Some(session_id.as_str())
+                                && !current
+                        }) else {
+                            continue;
+                        };
+                        view.cancel_image();
+                        let token = view.image_request;
+                        update(&snapshot, |state| {
+                            state.chat.image_preview = Some(ui::ImagePreview {
+                                session_id: session_id.clone(),
+                                message_id: message_id.clone(),
+                                digest: digest.clone(),
+                                status: ui::ImageStatus::Loading,
+                            });
+                        });
+                        let workspace = workspace.clone();
+                        view.image_job = Some(jobs.spawn(async move {
+                            let outcome = workspace
+                                .attachment_at_revision(revision, &session_id, &digest)
+                                .await;
+                            Job::Image {
+                                token,
+                                revision,
+                                key: (session_id, message_id, digest),
+                                declared,
                                 outcome,
                             }
                         }));
@@ -1552,48 +1618,72 @@ async fn run(
                             });
                         }
                     }
-                    Intent::ChangeMember { revision, change } => {
+                    intent @ (Intent::ChangeMember { .. }
+                    | Intent::CreateProject { .. }
+                    | Intent::DeleteProject { .. }) => {
+                        let (revision, native) = match intent {
+                            Intent::CreateProject {
+                                revision,
+                                name,
+                                directory,
+                            } => (
+                                revision,
+                                ProjectChange::CreateInDirectory {
+                                    name,
+                                    directory,
+                                    master_title: None,
+                                    members: Vec::new(),
+                                },
+                            ),
+                            Intent::DeleteProject {
+                                revision, project, ..
+                            } => (revision, ProjectChange::Delete { id: project }),
+                            Intent::ChangeMember { revision, change } => (
+                                revision,
+                                match change {
+                                    ui::MemberChange::Attach {
+                                        project,
+                                        session_id,
+                                    } => ProjectChange::Attach {
+                                        id: project,
+                                        session_id,
+                                    },
+                                    ui::MemberChange::Detach {
+                                        project,
+                                        session_id,
+                                    } => ProjectChange::Detach {
+                                        id: project,
+                                        session_id,
+                                    },
+                                    ui::MemberChange::New {
+                                        project,
+                                        project_revision,
+                                        directory,
+                                        title,
+                                    } => ProjectChange::NewMember {
+                                        id: project,
+                                        revision: project_revision,
+                                        directory,
+                                        title,
+                                    },
+                                    ui::MemberChange::Delete {
+                                        project,
+                                        project_revision,
+                                        session_id,
+                                    } => ProjectChange::DeleteMember {
+                                        id: project,
+                                        revision: project_revision,
+                                        session_id,
+                                    },
+                                },
+                            ),
+                            _ => continue,
+                        };
                         if lock(&snapshot).project_busy || workspace.revision() != Some(revision) {
                             continue;
                         }
                         update(&snapshot, |state| state.project_busy = true);
                         let workspace = workspace.clone();
-                        let native = match change {
-                            ui::MemberChange::Attach {
-                                project,
-                                session_id,
-                            } => ProjectChange::Attach {
-                                id: project,
-                                session_id,
-                            },
-                            ui::MemberChange::Detach {
-                                project,
-                                session_id,
-                            } => ProjectChange::Detach {
-                                id: project,
-                                session_id,
-                            },
-                            ui::MemberChange::New {
-                                project,
-                                project_revision,
-                                directory,
-                                title,
-                            } => ProjectChange::NewMember {
-                                id: project,
-                                revision: project_revision,
-                                directory,
-                                title,
-                            },
-                            ui::MemberChange::Delete {
-                                project,
-                                project_revision,
-                                session_id,
-                            } => ProjectChange::DeleteMember {
-                                id: project,
-                                revision: project_revision,
-                                session_id,
-                            },
-                        };
                         jobs.spawn(async move {
                             Job::Project {
                                 revision,
@@ -1612,6 +1702,7 @@ async fn run(
                             job.abort();
                         }
                         view.attachment_request = view.attachment_request.wrapping_add(1);
+                        view.cancel_image();
                         view.cancel_refresh(&mut pending_reads);
                         view.model_request = view.model_request.wrapping_add(1);
                         if let Some(previous) = view.selected.take() {
@@ -1880,6 +1971,7 @@ async fn run(
                             job.abort();
                         }
                         view.attachment_request = view.attachment_request.wrapping_add(1);
+                        view.cancel_image();
                         view.cancel_refresh(&mut pending_reads);
                         view.model_request = view.model_request.wrapping_add(1);
                         if let Some(previous) = view.selected.take() {
@@ -2736,6 +2828,21 @@ async fn run(
                     &snapshot,
                     &mut view,
                     (token, revision, &session_id, &path),
+                    outcome,
+                ),
+                Some(Ok(Job::Image {
+                    token,
+                    revision,
+                    key,
+                    declared,
+                    outcome,
+                })) => finish_image(
+                    &workspace,
+                    &snapshot,
+                    &mut view,
+                    (token, revision),
+                    key,
+                    declared,
                     outcome,
                 ),
                 Some(Ok(Job::UsageClear(revision, outcome)))
@@ -4022,6 +4129,7 @@ fn connection_ready(
         job.abort();
     }
     view.attachment_request = view.attachment_request.wrapping_add(1);
+    view.cancel_image();
     view.model_request = view.model_request.wrapping_add(1);
     view.dot_thread_request = view.dot_thread_request.wrapping_add(1);
     update(snapshot, |state| {
@@ -4054,6 +4162,7 @@ fn connection_ready(
                 transcript: previous.transcript,
                 context: previous.context,
                 context_transcript: previous.context_transcript,
+                cost: previous.cost,
                 transcript_pages: previous.transcript_pages,
                 transcript_history: previous.transcript_history,
                 captured_origins: previous.captured_origins,
@@ -4100,6 +4209,7 @@ fn open_session(view: &mut View, snapshot: &Snapshot, pending: &mut Reads, sessi
         job.abort();
     }
     view.attachment_request = view.attachment_request.wrapping_add(1);
+    view.cancel_image();
     view.cancel_refresh(pending);
     view.model_request = view.model_request.wrapping_add(1);
     if view.selected.as_deref() != Some(session_id.as_str())
@@ -4174,6 +4284,81 @@ fn save_attachment(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> 
         .mode(0o600)
         .open(path)?;
     file.write_all(bytes)
+}
+
+fn preview_declaration(
+    state: &ui::State,
+    revision: u64,
+    message_id: &str,
+    digest: &str,
+) -> Option<(String, u64)> {
+    let ui::Read::Ready(messages) = &state.chat.transcript else {
+        return None;
+    };
+    (messages.revision == revision)
+        .then(|| {
+            messages
+                .value
+                .iter()
+                .find(|message| message.id == message_id && message.from_user)?
+                .parts
+                .iter()
+                .find_map(|part| match part {
+                    ui::MessagePart::Attachment {
+                        digest: value,
+                        mime,
+                        bytes,
+                        ..
+                    } if value == digest && ui::previewable_image(mime, *bytes) => {
+                        Some((mime.clone(), *bytes))
+                    }
+                    _ => None,
+                })
+        })
+        .flatten()
+}
+
+fn finish_image(
+    workspace: &Workspace,
+    snapshot: &Snapshot,
+    view: &mut View,
+    (token, revision): (u64, u64),
+    key: (String, String, String),
+    declared: (String, u64),
+    outcome: Result<crate::client::AttachmentAsset, WorkspaceError>,
+) {
+    if token != view.image_request
+        || workspace.revision() != Some(revision)
+        || view.selected.as_deref() != Some(key.0.as_str())
+    {
+        return;
+    }
+    view.image_job = None;
+    let status = match outcome {
+        Ok(asset)
+            if asset.mime == declared.0
+                && asset.bytes.len() as u64 == declared.1
+                && ui::previewable_image(&asset.mime, asset.bytes.len() as u64)
+                && ui::safe_static_raster(&asset.mime, &asset.bytes) =>
+        {
+            ui::ImageStatus::Ready {
+                mime: asset.mime,
+                bytes: asset.bytes.into(),
+            }
+        }
+        Ok(_) => {
+            ui::ImageStatus::Failed("The image did not match its recorded type and size.".into())
+        }
+        Err(error) => ui::ImageStatus::Failed(error.to_string()),
+    };
+    update(snapshot, |state| {
+        if let Some(preview) = &mut state.chat.image_preview
+            && (&preview.session_id, &preview.message_id, &preview.digest)
+                == (&key.0, &key.1, &key.2)
+        {
+            preview.status = status;
+        }
+    });
 }
 
 fn finish_attachment(
@@ -4916,6 +5101,7 @@ fn mark_connection(snapshot: &Snapshot, connection: connection::State) {
             state.chat.transcript = previous.transcript;
             state.chat.context = previous.context;
             state.chat.context_transcript = previous.context_transcript;
+            state.chat.cost = previous.cost;
             state.chat.files = previous.files;
             state.chat.pending_inputs = previous.pending_inputs;
             state.chat.transcript_pages = previous.transcript_pages;
@@ -5594,6 +5780,28 @@ async fn refresh_with_overlay(
             }
         });
     };
+    let cost = async {
+        let Some(id) = request
+            .selected
+            .as_deref()
+            .filter(|id| covered(id) && request.page == ui::Page::Chat && request.reads.chat)
+        else {
+            return;
+        };
+        let result = crate::usage::read_session_spend(&workspace, request.revision, id).await;
+        publish(&workspace, &snapshot, request.revision, |state| {
+            if state.chat.selected_session.as_deref() != Some(id) {
+                return;
+            }
+            state.chat.cost = match result {
+                Ok(value) => ui::Read::Ready(ui::AtRevision {
+                    revision: request.revision,
+                    value,
+                }),
+                Err(error) => ui::Read::Failed(error.to_string()),
+            };
+        });
+    };
     let transcript_history = async {
         let Some(id) = request.selected.as_deref().filter(|id| {
             request.reads.transcript_history && request.page == ui::Page::Chat && covered(id)
@@ -5787,7 +5995,8 @@ async fn refresh_with_overlay(
         directories,
         page,
         transcript_history,
-        captured_origins
+        captured_origins,
+        cost
     );
 }
 
@@ -6384,26 +6593,7 @@ async fn read_team(
         active: data.active_total,
         next: data.subagent_next,
         unattributed_shells: data.unattributed_shell_count,
-        children: data
-            .children
-            .into_iter()
-            .map(|child| ui::TeamChild {
-                session_id: child.session_id,
-                title: child.title,
-                status: child.status,
-                agent: child.agent,
-                model: child.model,
-                provider: child.provider,
-                variant: child.variant,
-                profile: child.profile,
-                created: child.created,
-                updated: child.updated,
-                progress: child.progress,
-                question: child.question,
-                tokens: None,
-                background: child.background,
-            })
-            .collect(),
+        children: data.children.into_iter().map(ui::TeamChild::from).collect(),
         shells: data
             .shells
             .into_iter()
@@ -9208,6 +9398,7 @@ mod workspace_page_tests {
                     | "session.active"
                     | "project.inventory"
                     | "session.capturedChanges.list"
+                    | "session.usage"
                     | "dots.threads"
             ));
         }
@@ -9286,6 +9477,188 @@ mod workspace_page_tests {
         assert_eq!(std::fs::read(&target).unwrap(), [1]);
         std::fs::remove_file(target).unwrap();
         std::fs::remove_dir(dir).unwrap();
+    }
+
+    fn preview_state(revision: u64, message: &str, from_user: bool) -> ui::State {
+        let mut state = ui::State::default();
+        state.chat.selected_session = Some("ses_a".into());
+        state.chat.transcript = ui::Read::Ready(ui::AtRevision {
+            revision,
+            value: vec![ui::Message {
+                id: message.into(),
+                created: 1,
+                streaming: false,
+                author: "You".into(),
+                text: String::new(),
+                from_user,
+                delivery: ui::DeliveryStatus::Read,
+                parts: [
+                    ("image/png", "a", 4),
+                    ("text/plain", "b", 4),
+                    ("image/svg+xml", "c", 4),
+                    ("image/png", "d", 8 * 1024 * 1024 + 1),
+                ]
+                .into_iter()
+                .map(|(mime, digest, bytes)| ui::MessagePart::Attachment {
+                    name: "file".into(),
+                    mime: mime.into(),
+                    digest: digest.repeat(64),
+                    bytes,
+                })
+                .collect(),
+            }],
+        });
+        state
+    }
+
+    #[test]
+    fn image_preview_is_declared_only_for_a_bounded_image_of_a_user_message_at_the_current_revision()
+     {
+        let state = preview_state(2, "msg_user", true);
+        assert_eq!(
+            preview_declaration(&state, 2, "msg_user", &"a".repeat(64)),
+            Some(("image/png".into(), 4))
+        );
+        for (revision, message, digest) in [
+            (1, "msg_user", "a"),
+            (2, "msg_other", "a"),
+            (2, "msg_user", "b"),
+            (2, "msg_user", "c"),
+            (2, "msg_user", "d"),
+            (2, "msg_user", "e"),
+        ] {
+            assert_eq!(
+                preview_declaration(&state, revision, message, &digest.repeat(64)),
+                None,
+                "{revision} {message} {digest}"
+            );
+        }
+        assert_eq!(
+            preview_declaration(
+                &preview_state(2, "msg_user", false),
+                2,
+                "msg_user",
+                &"a".repeat(64)
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn image_preview_discards_stale_results_and_checks_the_read_against_its_record() {
+        let snapshot = Snapshot::default();
+        let workspace = Workspace::default();
+        workspace
+            .connect(
+                1,
+                workspace_support::Script::new(|_| panic!("unexpected request")),
+            )
+            .unwrap();
+        let key = || ("ses_a".to_owned(), "msg_user".to_owned(), "a".repeat(64));
+        let png = ui::test_png(8, 8, false);
+        let declared = || ("image/png".to_owned(), png.len() as u64);
+        let asset = |mime: &str, bytes: Vec<u8>| crate::client::AttachmentAsset {
+            mime: mime.into(),
+            bytes,
+        };
+        let status = || {
+            lock(&snapshot)
+                .chat
+                .image_preview
+                .as_ref()
+                .map(|preview| preview.status.clone())
+        };
+        update(&snapshot, |state| {
+            state.chat.image_preview = Some(ui::ImagePreview {
+                session_id: "ses_a".into(),
+                message_id: "msg_user".into(),
+                digest: "a".repeat(64),
+                status: ui::ImageStatus::Loading,
+            });
+        });
+        let mut view = View {
+            selected: Some("ses_a".into()),
+            image_request: 2,
+            ..View::default()
+        };
+        let ok = || asset("image/png", png.clone());
+        finish_image(
+            &workspace,
+            &snapshot,
+            &mut view,
+            (1, 1),
+            key(),
+            declared(),
+            Ok(ok()),
+        );
+        finish_image(
+            &workspace,
+            &snapshot,
+            &mut view,
+            (2, 2),
+            key(),
+            declared(),
+            Ok(ok()),
+        );
+        view.selected = Some("ses_b".into());
+        finish_image(
+            &workspace,
+            &snapshot,
+            &mut view,
+            (2, 1),
+            key(),
+            declared(),
+            Ok(ok()),
+        );
+        assert_eq!(status(), Some(ui::ImageStatus::Loading));
+        view.selected = Some("ses_a".into());
+        for wrong in [
+            asset("image/gif", png.clone()),
+            asset("image/png", png[..png.len() - 1].to_vec()),
+            asset("image/png", ui::test_png(4001, 4000, false)),
+            asset("image/png", ui::test_png(8, 8, true)),
+        ] {
+            finish_image(
+                &workspace,
+                &snapshot,
+                &mut view,
+                (2, 1),
+                key(),
+                declared(),
+                Ok(wrong),
+            );
+            assert!(matches!(status(), Some(ui::ImageStatus::Failed(_))));
+            update(&snapshot, |state| {
+                state.chat.image_preview.as_mut().unwrap().status = ui::ImageStatus::Loading;
+            });
+        }
+        let other = ("ses_a".to_owned(), "msg_other".to_owned(), "a".repeat(64));
+        finish_image(
+            &workspace,
+            &snapshot,
+            &mut view,
+            (2, 1),
+            other,
+            declared(),
+            Ok(ok()),
+        );
+        assert_eq!(status(), Some(ui::ImageStatus::Loading));
+        finish_image(
+            &workspace,
+            &snapshot,
+            &mut view,
+            (2, 1),
+            key(),
+            declared(),
+            Ok(ok()),
+        );
+        assert_eq!(
+            status(),
+            Some(ui::ImageStatus::Ready {
+                mime: "image/png".into(),
+                bytes: png[..].into(),
+            })
+        );
     }
 
     #[test]
@@ -9490,6 +9863,11 @@ mod workspace_page_tests {
                     "telemetry.consent.get" => json!({"noticeVersion":1,
                         "consent":{"enabled":true,"noticeVersion":1,"decidedAt":1}}),
                     "permission.saved.list" => json!([]),
+                    "monitoring.get" => {
+                        assert_eq!(request.scope.target, Some(machine()));
+                        json!({"scope":"machine","live":{"state":"healthy","observedAtMs":1},
+                            "historical":{"availability":"unavailable"}})
+                    }
                     "telemetry.list" => {
                         assert_eq!(request.scope.target, Some(machine()));
                         assert_eq!(
@@ -9522,7 +9900,10 @@ mod workspace_page_tests {
         assert!(
             matches!(settings.samples, ui::Read::Failed(ref message) if message.contains("Telemetry samples could not be read."))
         );
-        assert_eq!(client.calls().len(), 4);
+        assert!(
+            matches!(settings.monitoring, ui::Read::Ready(ref lines) if lines.iter().any(|line| line.contains("state: healthy")))
+        );
+        assert_eq!(client.calls().len(), 5);
     }
 
     #[compio::test]
@@ -9569,6 +9950,11 @@ mod workspace_page_tests {
                             json!({"enabled":true,"noticeVersion":1,"decidedAt":2}),
                         )
                     }
+                    "monitoring.get" => (
+                        json!({}),
+                        json!({"scope":"machine","live":{"state":"healthy","observedAtMs":1},
+                            "historical":{"availability":"unavailable"}}),
+                    ),
                     "telemetry.list" => {
                         assert!(agreed.load(Ordering::Relaxed));
                         (
@@ -9608,7 +9994,8 @@ mod workspace_page_tests {
             .unwrap()
             .value;
         assert!(matches!(initial.samples, ui::Read::Unavailable));
-        assert_eq!(client.calls().len(), 3);
+        assert!(matches!(initial.monitoring, ui::Read::Ready(_)));
+        assert_eq!(client.calls().len(), 4);
         let awake = ui::BackendSettingsChange::KeepAwake(true);
         assert!(crate::settings::allows_backend_change(&initial, &awake));
         crate::settings::apply_backend_change(&workspace, 2, &source, awake)
@@ -9636,7 +10023,7 @@ mod workspace_page_tests {
         assert_eq!(updated.telemetry, ui::Read::Ready(Some(true)));
         assert_eq!(updated.samples, ui::Read::Ready(Vec::new()));
         assert_eq!(updated.saved_permissions, ui::Read::Ready(Vec::new()));
-        assert_eq!(client.calls().len(), 11);
+        assert_eq!(client.calls().len(), 13);
     }
 
     #[compio::test]
@@ -10268,8 +10655,11 @@ mod workspace_page_tests {
                 assert_eq!(operation(&request).diagnostic_name, "usage.dashboard");
                 let input = request_data(&request);
                 let payload = workspace_support::get(&input, "payload");
-                let refreshing =
-                    payload == &workspace_support::json_domain(json!({"refresh":true}));
+                let ycoding_protocol::domain_json::Domain::Object(fields) = payload else {
+                    panic!("expected a dashboard payload");
+                };
+                let refresh: Vec<u16> = "refresh".encode_utf16().collect();
+                let refreshing = fields.iter().any(|(name, _)| name == &refresh);
                 let value = if refreshing {
                     json!({"status":"preparing"})
                 } else {
@@ -10278,7 +10668,10 @@ mod workspace_page_tests {
                         "summary": {"logical":2,"physical":2,"helpers":0,"continued":0,
                             "fallback":0,"tokens":{"input":3,"output":4,"reasoning":0,"cache":{"read":0,"write":0}}},
                         "quota":{"status":"preparing"},
-                        "live":{"asOf":5,"active":0,"streaming":0,"models":[],"history":[]}
+                        "live":{"asOf":5,"active":0,"streaming":0,"models":[],"history":[]},
+                        "daily":{"group":"day","rows":[],"rowCount":0,"total":{"logical":2,"physical":2,
+                            "helpers":0,"continued":0,"fallback":0,
+                            "tokens":{"input":3,"output":4,"reasoning":0,"cache":{"read":0,"write":0}}}}
                     })
                 };
                 Ok(success(request, json!({"data":value})))
@@ -10318,7 +10711,7 @@ mod workspace_page_tests {
         assert_eq!(client.calls().len(), 2);
         let state = lock(&snapshot);
         assert!(matches!(&state.usage, ui::Read::Ready(report)
-            if report.value.rows.iter().any(|row| row.label == "Total" && row.lines.contains(&"Steps 2".into()))));
+            if report.value.ledger.as_ref().is_some_and(|ledger| ledger.steps == Some(2))));
     }
 
     #[compio::test]
@@ -11056,6 +11449,52 @@ mod workspace_page_tests {
             (4, 2)
         );
         assert!(capture.groups[1].files[0].patch.is_none());
+    }
+
+    #[compio::test]
+    async fn session_cost_reads_the_sessions_own_usage_summary_under_the_revision() {
+        use workspace_support::{operation, request_data, success};
+        let client = workspace_support::Script::new(|request| {
+            Box::pin(async move {
+                assert_eq!(operation(&request).diagnostic_name, "session.usage");
+                assert_eq!(
+                    request.scope.target,
+                    Some(workspace::session_scope("ses_cost"))
+                );
+                assert_eq!(
+                    request_data(&request),
+                    workspace_support::json_domain(
+                        json!({"params":{"sessionID":"ses_cost"},"query":{"scope":"session"}})
+                    )
+                );
+                let tokens =
+                    json!({"input":1,"output":1,"reasoning":0,"cache":{"read":0,"write":0}});
+                Ok(success(
+                    request,
+                    json!({"data":{"logical":2,"physical":2,"helpers":0,"continued":0,"fallback":0,
+                    "tokens":tokens,"cost":0.14,"scope":"session","models":[
+                        {"model":{"providerID":"openai","id":"a"},"requests":1,"tokens":tokens,"cost":0.14},
+                        {"model":{"providerID":"local","id":"b"},"requests":1,"tokens":tokens}
+                    ]}}),
+                ))
+            })
+        });
+        let workspace = Workspace::default();
+        workspace.connect(2, client.clone()).unwrap();
+        assert!(
+            crate::usage::read_session_spend(&workspace, 1, "ses_cost")
+                .await
+                .is_err(),
+            "a read from an earlier revision is refused before any request"
+        );
+        assert!(client.calls().is_empty());
+        assert_eq!(
+            crate::usage::read_session_spend(&workspace, 2, "ses_cost")
+                .await
+                .unwrap(),
+            crate::usage::Spend::Incomplete(0.14)
+        );
+        assert_eq!(client.calls().len(), 1);
     }
 
     #[compio::test]

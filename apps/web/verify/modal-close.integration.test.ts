@@ -60,7 +60,7 @@ async function closeReport(page: Awaited<ReturnType<NonNullable<typeof browser>[
 
 describe("one close control per modal", () => {
   for (const theme of ["light", "dark"] as const) {
-    test(`icon controls use the green focus ring without hue borders in ${theme}`, async () => {
+    test(`icon controls use the focus ring without tone borders in ${theme}`, async () => {
       const page = await browser!.openPage()
       try {
         await page.setMobileViewport(390, 844)

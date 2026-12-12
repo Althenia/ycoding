@@ -46,7 +46,7 @@ async function wait(page: Page, expression: string, attempts = 400) {
 async function open(query: string) {
   const page = await browser.openPage()
   await page.navigate(`${origin}/verify/remote.html?view=chat&questionFlow=1${query}`)
-  await wait(page, `!!document.querySelector('.conversation-breadcrumb, .composer__input')`)
+  await wait(page, `!!document.querySelector('.top-bar__switcher, .composer__input')`)
   return page
 }
 async function capture(page: Page, name: string) {

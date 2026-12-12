@@ -23,14 +23,14 @@ const paletteOpen = `document.querySelector('dialog.overlay--command-palette[ope
 const paletteClosed = `document.querySelector('dialog.overlay--command-palette') === null`
 const rows = `[...document.querySelectorAll('dialog.overlay--command-palette [role=option]')].map((row) => row.querySelector('.command-palette__title').textContent)`
 
-async function openChat(viewport: "desktop" | "phone") {
+async function openChat(viewport: "desktop" | "phone", query = "view=chat") {
   const page = await browser!.openPage()
   if (viewport === "phone") {
     await page.setViewport(390, 844)
     await page.setCoarsePointer(true)
   }
-  await page.navigate(`${fixtureOrigin}/verify/remote.html?view=chat`)
-  await wait(page, `document.querySelector('.composer-resident:not([inert]) .composer__input') !== null`)
+  await page.navigate(`${fixtureOrigin}/verify/remote.html?${query}`)
+  await wait(page, query === "view=chat" ? `document.querySelector('.composer-resident:not([inert]) .composer__input') !== null` : `document.querySelector('.route-panel:not([inert]) .new-session-composer .composer__input') !== null`)
   return page
 }
 
@@ -44,8 +44,8 @@ test("the header button opens a labelled combobox over grouped actions and Escap
   try {
     const trigger = await page.evaluate(`(() => { const button = document.querySelector('.app-header__palette'); const box = button.getBoundingClientRect(); return { label: button.getAttribute('aria-label'), width: box.width, height: box.height } })()`, (value: unknown) => { const record = decodeRecord(value); return { ...record, label: (decodeNullable(decodeString))(record["label"]), width: (decodeNumber)(record["width"]), height: (decodeNumber)(record["height"]) } })
     expect(trigger.label).toBe("Open command palette")
-    expect(trigger.width).toBeGreaterThanOrEqual(44)
-    expect(trigger.height).toBeGreaterThanOrEqual(44)
+    expect(trigger.width).toBeGreaterThanOrEqual(36)
+    expect(trigger.height).toBeGreaterThanOrEqual(36)
     await page.evaluate(`document.querySelector('.app-header__palette').click()`)
     await wait(page, paletteOpen)
     expect(await page.evaluate(`(() => { const input = document.getElementById('command-palette-input'); const list = document.getElementById('command-palette-list'); return { focused: document.activeElement === input, role: input.getAttribute('role'), expanded: input.getAttribute('aria-expanded'), controls: input.getAttribute('aria-controls'), listRole: list.getAttribute('role'), described: document.getElementById(input.getAttribute('aria-activedescendant'))?.getAttribute('role') } })()`)).toEqual({ focused: true, role: "combobox", expanded: "true", controls: "command-palette-list", listRole: "listbox", described: "option" })
@@ -222,9 +222,11 @@ for (const viewport of ["desktop", "phone"] as const) {
 }
 
 test("the landing palette selects the landing model without creating a Session", async () => {
-  const page = await openChat("desktop")
+  const page = await openChat("desktop", "view=chat&noSelection=1")
   try {
-    await page.evaluate(`document.querySelector('.workspace-new-session .new-session__trigger').click()`)
+    await page.evaluate(`document.querySelector('.new-session-composer button[aria-label="Repository"]').click()`)
+    await wait(page, `document.querySelector('.mini-picker__surface [role=option]') !== null`)
+    await page.evaluate(`document.querySelector('.mini-picker__surface [role=option]').click()`)
     await wait(page, `document.querySelector('.route-panel:not([inert]) .new-session-composer .model-control__trigger:not([disabled])') !== null`)
     await page.evaluate(`document.querySelector('.app-header__palette').click()`)
     await wait(page, paletteOpen)

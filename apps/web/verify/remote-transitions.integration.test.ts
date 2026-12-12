@@ -32,13 +32,13 @@ beforeAll(async () => {
   for (let attempt = 0; attempt < 80 && !(await ready()); attempt += 1) await Bun.sleep(100)
   if (!(await ready())) throw new Error("Vite did not start the remote fixture server")
   browser = await launchBrowser(browserPath, 1440, 900)
-})
+}, 60_000)
 
 afterAll(async () => {
   await browser?.close()
   server?.kill()
   if (server) await server.exited
-})
+}, 30_000)
 
 describe("remote route transitions with a slow relay", () => {
   test("returning from Settings retains the visible transcript row and its offset", async () => {
@@ -49,13 +49,13 @@ describe("remote route transitions with a slow relay", () => {
       await until(page, `document.querySelector('[data-message-id="probe_tail"]')`)
       await page.evaluate(`(() => { const root=document.querySelector('.workspace__scroll'); root.dispatchEvent(new WheelEvent('wheel',{deltaY:-500,bubbles:true})); root.scrollTop=400; root.dispatchEvent(new Event('scroll')); })()`)
       await until(page, `document.querySelector('[aria-label="Jump to latest"]')`)
-      await page.evaluate(`(() => { const root=document.querySelector('.workspace__scroll'),bounds=root.getBoundingClientRect();const row=[...root.querySelectorAll('.transcript [data-message-id]')].find(row=>row.getBoundingClientRect().top>=bounds.top&&row.getBoundingClientRect().top<bounds.bottom);window.readerAnchor={row,offset:row.getBoundingClientRect().top-bounds.top}; })()`)
-      await page.evaluate(`document.querySelector('.activity-bar a[href="/remote/settings"]').click()`)
-      await until(page, `document.querySelector('.remote-conversation-view.route-panel--idle') && document.querySelector('.workspace__scroll').scrollTop===0`)
-      expect(await page.evaluate(`window.readerAnchor.row.isConnected`)).toBe(true)
-      await page.evaluate(`document.querySelector('.workspace-resume').click()`)
+      await page.evaluate(`(() => { const root=document.querySelector('.workspace__scroll'),bounds=root.getBoundingClientRect();const row=[...root.querySelectorAll('.transcript [data-message-id]')].find(row=>row.getBoundingClientRect().top>=bounds.top&&row.getBoundingClientRect().top<bounds.bottom);window.readerAnchor={key:row.dataset.messageId,offset:row.getBoundingClientRect().top-bounds.top}; })()`)
+      await openDestination(page, "settings")
+      await until(page, `document.querySelector('.remote-conversation-view') === null && document.querySelector('.workspace__scroll').scrollTop===0`)
+      await openDestination(page, "chat")
       await until(page, `document.querySelector('.remote-conversation-view.route-panel--active')`)
-      const offset = await page.evaluate(`(() => { const root=document.querySelector('.workspace__scroll'),{row,offset}=window.readerAnchor;return row.isConnected ? Math.abs(row.getBoundingClientRect().top-root.getBoundingClientRect().top-offset) : null; })()`)
+      await until(page, `document.querySelector('[data-message-id="' + window.readerAnchor.key + '"]') !== null`)
+      const offset = await page.evaluate(`(() => { const root=document.querySelector('.workspace__scroll'),{key,offset}=window.readerAnchor,row=document.querySelector('[data-message-id="' + key + '"]');return row ? Math.abs(row.getBoundingClientRect().top-root.getBoundingClientRect().top-offset) : null; })()`)
       expect(typeof offset === "number" ? offset : Infinity).toBeLessThanOrEqual(1)
     } finally { await page.close() }
   }, 30_000)
@@ -91,12 +91,14 @@ describe("remote route transitions with a slow relay", () => {
     try {
       await openConversation(page, 400)
       await drain(page)
+      await page.evaluate(`document.querySelector('.top-bar:not([inert]) .top-bar__switcher').click()`)
+      await until(page, `document.querySelector('dialog.overlay--sessions-sheet[open] .destinations a[href="/remote/usage"]')`)
       const link = await page.evaluate(`(() => {
-        const box = document.querySelector('.activity-bar a[href="/remote/usage"]').getBoundingClientRect()
+        const box = document.querySelector('dialog.overlay--sessions-sheet[open] .destinations a[href="/remote/usage"]').getBoundingClientRect()
         return { x: box.left + box.width / 2, y: box.top + box.height / 2 }
       })()`, (value: unknown) => { const record = decodeRecord(value); return { x: decodeNumber(record["x"]), y: decodeNumber(record["y"]) } })
       await page.mouse("mouseMoved", link.x, link.y)
-      await until(page, `document.querySelector('.activity-bar a[href="/remote/usage"]:hover')`)
+      await until(page, `document.querySelector('dialog.overlay--sessions-sheet[open] .destinations a[href="/remote/usage"]:hover')`)
       await page.evaluate(`new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve(true))))`)
       expect((await drain(page)).filter((entry) => entry.operation.startsWith("usage."))).toEqual([])
       const frames = await follow(page, usage)
@@ -146,9 +148,12 @@ describe("remote route transitions with a slow relay", () => {
         "warmed workspace reads are not read again during the tour").toEqual([])
       expect(tour.map((entry) => entry.operation).filter((operation) => operation === "keepAwake.get"),
         "opening Settings re-reads keep-awake once because the machine can change it outside the browser").toEqual(["keepAwake.get"])
-      // 20 reads open the workspace and Session, 1 warms keep-awake and workspaces, and the tour adds one keep-awake re-read
-      // plus the two per-Session list reads Conversation refreshes: well inside the relay's 117-per-window budget.
-      expect(cold.length + tour.length, `requests: ${JSON.stringify([...cold, ...tour].map((entry) => entry.operation))}`).toBeLessThanOrEqual(30)
+      // Cold: workspace and Session open reads, the Running and recent carousel (waiting, running and idle lists), task costs,
+      // team shell, subagent and interaction status reads, plus the keep-awake and workspace warm-up. The tour adds two Usage
+      // reads, one keep-awake re-read and the four per-Session refreshes that re-selecting the Session runs
+      // (subagents, team shell, interaction status, shell output). Both bounds sit well inside the relay's per-window budget.
+      expect(cold.length, `cold requests: ${JSON.stringify(cold.map((entry) => entry.operation))}`).toBeLessThanOrEqual(35)
+      expect(tour.length, `tour requests: ${JSON.stringify(tour.map((entry) => entry.operation))}`).toBeLessThanOrEqual(7)
     } finally { await page.close() }
   }, 60_000)
 })
@@ -158,9 +163,17 @@ async function openConversation(page: Page, latency: number) {
   await until(page, `document.querySelector(".transcript-message")`)
 }
 
+async function openDestination(page: Page, destination: string) {
+  await page.evaluate(`document.querySelector('.top-bar:not([inert]) .top-bar__switcher').click()`)
+  await until(page, `document.querySelector('dialog.overlay--sessions-sheet[open] .destinations a[data-destination="${destination}"]')`)
+  await page.evaluate(`document.querySelector('dialog.overlay--sessions-sheet[open] .destinations a[data-destination="${destination}"]').click()`)
+}
+
 async function follow(page: Page, route: { readonly href: string; readonly frame: string; readonly content: string }) {
+  await page.evaluate(`document.querySelector('.top-bar:not([inert]) .top-bar__switcher').click()`)
+  await until(page, `document.querySelector('dialog.overlay--sessions-sheet[open] .destinations a[href=${JSON.stringify(route.href)}]')`)
   return page.evaluate(`(async () => {
-    const link = [...document.querySelectorAll(".activity-bar a, .workspace-resume")].find((anchor) => anchor.getAttribute("href") === ${JSON.stringify(route.href)})
+    const link = document.querySelector('dialog.overlay--sessions-sheet[open] .destinations a[href=${JSON.stringify(route.href)}]')
     const start = performance.now()
     const frames = []
     link.click()

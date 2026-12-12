@@ -22,13 +22,26 @@ export function promptPreview(text: string): string {
   return normalized.length > 90 ? `${normalized.slice(0, 89)}…` : normalized
 }
 
-export type PromptTick = { readonly id: string; readonly text: string }
+export type FolioDot = "done" | "running" | "failed"
 
-export function promptTicks<T>(items: readonly T[], prompt: (item: T) => PromptTick | undefined): readonly PromptTick[] {
-  return items.flatMap((item) => {
-    const tick = prompt(item)
-    return tick ? [tick] : []
+export type PromptTick = { readonly id: string; readonly text: string; readonly dots: readonly FolioDot[] }
+
+/** One tick per prompt with a dot for every event between it and the next prompt; events before the first prompt are dropped. */
+export function promptTicks<T>(items: readonly T[], prompt: (item: T) => { readonly id: string; readonly text: string } | undefined, events: (item: T) => readonly FolioDot[]): readonly PromptTick[] {
+  const heads = items.flatMap((item, index) => {
+    const head = prompt(item)
+    return head ? [{ ...head, index }] : []
   })
+  return heads.map((head, order) => ({ id: head.id, text: head.text, dots: items.slice(head.index + 1, heads[order + 1]?.index ?? items.length).flatMap(events) }))
+}
+
+export const FOLIO_DOTS = 5
+
+export function folioSummary(dots: readonly FolioDot[]): string {
+  return (["running", "failed", "done"] as const).flatMap((dot) => {
+    const count = dots.filter((entry) => entry === dot).length
+    return count === 0 ? [] : [`${count} ${dot}`]
+  }).join(" · ")
 }
 
 export type Span = { readonly top: number; readonly bottom: number }
@@ -55,8 +68,9 @@ export function PromptRail(props: { readonly prompts: readonly PromptTick[]; rea
   const [hovered, setHovered] = createSignal<string>()
   const [tooltipTop, setTooltipTop] = createSignal(0)
   const ids = createMemo(() => props.prompts.map((prompt) => prompt.id), [], { equals: (previous, next) => previous.length === next.length && previous.every((id, index) => id === next[index]) })
-  const previews = createMemo(() => new Map(props.prompts.map((prompt) => [prompt.id, promptPreview(prompt.text)])))
-  const preview = (id: string) => previews().get(id) ?? ""
+  const previews = createMemo(() => new Map(props.prompts.map((prompt) => [prompt.id, prompt] as const)))
+  const preview = (id: string) => promptPreview(previews().get(id)?.text ?? "")
+  const dots = (id: string) => previews().get(id)?.dots ?? []
   let railSlot: HTMLDivElement | undefined
   const revealPrompt = (id: string, button: HTMLButtonElement) => {
     setHovered(id)
@@ -65,9 +79,9 @@ export function PromptRail(props: { readonly prompts: readonly PromptTick[]; rea
   return <div class="transcript-navigation__rail-slot" ref={railSlot}>
     <Show when={ids().length > 0}>
       <nav class="transcript-navigation__rail" aria-label="Conversation prompts">
-        <div class="transcript-navigation__ticks"><For each={ids()}>{(id) => <button type="button" class="transcript-navigation__tick" classList={{ "transcript-navigation__tick--visible": props.visible.has(id) }} aria-label={`Go to prompt: ${preview(id)}`} onMouseEnter={(event) => revealPrompt(id, event.currentTarget)} onMouseLeave={(event) => { if (document.activeElement !== event.currentTarget) setHovered(undefined) }} onFocus={(event) => revealPrompt(id, event.currentTarget)} onBlur={() => setHovered(undefined)} onClick={() => props.onSelect(id)}><span class="transcript-navigation__tick-mark" /></button>}</For></div>
+        <ol class="transcript-navigation__ticks"><For each={ids()}>{(id, index) => <li><button type="button" class="transcript-navigation__tick" classList={{ "transcript-navigation__tick--visible": props.visible.has(id) }} aria-label={`Go to prompt: ${preview(id)}`} aria-current={props.visible.has(id) ? "location" : undefined} onMouseEnter={(event) => revealPrompt(id, event.currentTarget)} onMouseLeave={(event) => { if (document.activeElement !== event.currentTarget) setHovered(undefined) }} onFocus={(event) => revealPrompt(id, event.currentTarget)} onBlur={() => setHovered(undefined)} onClick={() => props.onSelect(id)}><span class="transcript-navigation__tick-mark" aria-hidden="true">{String(index() + 1).padStart(2, "0")}</span><span class="transcript-navigation__tick-title" aria-hidden="true">{preview(id)}</span><Show when={dots(id).length > 0}><span class="transcript-navigation__dots" aria-hidden="true"><For each={dots(id).slice(-FOLIO_DOTS)}>{(dot) => <span class="transcript-navigation__dot" data-dot={dot} />}</For></span></Show></button></li>}</For></ol>
       </nav>
-      <Show when={hovered()}>{(id) => <div class="transcript-navigation__tooltip" role="tooltip" style={{ top: `${tooltipTop()}px` }}>{preview(id())}</div>}</Show>
+      <Show when={hovered()}>{(id) => <div class="transcript-navigation__tooltip" role="tooltip" style={{ top: `${tooltipTop()}px` }}>{preview(id())}<Show when={folioSummary(dots(id()))}>{(summary) => <span class="transcript-navigation__tooltip-meta">{summary()}</span>}</Show></div>}</Show>
     </Show>
   </div>
 }

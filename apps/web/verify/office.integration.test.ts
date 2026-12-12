@@ -27,14 +27,14 @@ beforeAll(async () => {
   for (let attempt = 0; attempt < 60 && !(await ready()); attempt += 1) await Bun.sleep(100)
   if (!(await ready())) throw new Error("Vite did not start the remote fixture server")
   browser = await launchBrowser(browserPath, 1440, 900)
-})
+}, 60_000)
 
 afterAll(async () => {
   await browser?.close()
   server?.kill()
   if (server) await server.exited
   console.log(`Office workspace captures: ${captures}`)
-})
+}, 30_000)
 
 describe("remote Office presentation", () => {
   test("Fit keeps the whole floor inside the real shell with notices, short heights and resize", async () => {
@@ -103,8 +103,8 @@ describe("remote Office presentation", () => {
   test("switches Conversation and Office 50 times without reconnecting, resending, or losing the draft", async () => {
     const page = await openRemote("view=chat")
     try {
-      expect(await until(page, `document.querySelector('.conversation-breadcrumb strong') !== null && document.querySelector('.composer textarea') !== null`)).toBe(true)
-      expect(await page.evaluate(`(() => { const bar = document.querySelector('.workspace__topbar'); return bar?.parentElement === document.querySelector('.app') && bar?.querySelector('.presentation-switch') === null && bar?.querySelector('[aria-label="Open Team"]') !== null && !document.querySelector('.workspace__scroll')?.contains(bar) })()`)).toBe(true)
+      expect(await until(page, `document.querySelector('.top-bar__title') !== null && document.querySelector('.composer textarea') !== null`)).toBe(true)
+      expect(await page.evaluate(`(() => { const bar = document.querySelector('.top-bar'); return bar?.closest('.app__head')?.parentElement === document.querySelector('.app') && bar?.querySelector('.presentation-switch') === null && bar?.querySelector('[aria-label="Open Team"]') === null && document.querySelector('.composer-toolbar .app-header__team[aria-label="Open Team"]') !== null && !document.querySelector('.workspace__scroll')?.contains(bar) })()`)).toBe(true)
       await page.evaluate(`(() => {
         window.officeErrors = []
         addEventListener('error', (event) => window.officeErrors.push(String(event.message)))
@@ -114,7 +114,7 @@ describe("remote Office presentation", () => {
         field.dispatchEvent(new Event('input', { bubbles: true }))
       })()`)
       const before = await page.evaluate(`remoteOperationReport()`, (value: unknown) => { const record = decodeRecord(value); return { ...record, transports: (decodeNumber)(record["transports"]), operations: (decodeDictionary(decodeNumber))(record["operations"]) } })
-      const title = await page.evaluate(`document.querySelector('.conversation-breadcrumb strong').textContent`)
+      const title = await page.evaluate(`document.querySelector('.top-bar__title').textContent`)
 
       for (let index = 0; index < 50; index += 1) {
         await choosePresentation(page, "Office")
@@ -132,9 +132,10 @@ describe("remote Office presentation", () => {
       expect(after.operations["session.prompt"] ?? 0).toBe(0)
       expect(await page.evaluate(`document.querySelector('.composer textarea').value`)).toBe("Unsent office draft")
       expect(await page.evaluate(`document.querySelectorAll('.composer').length`)).toBe(1)
-      expect(await page.evaluate(`document.querySelectorAll('.workspace__topbar .presentation-switch').length`)).toBe(0)
-      expect(await page.evaluate(`document.querySelectorAll('.workspace__topbar [aria-label="Open Team"]').length`)).toBe(1)
-      expect(await page.evaluate(`document.querySelector('.conversation-breadcrumb strong').textContent`)).toBe(title)
+      expect(await page.evaluate(`document.querySelectorAll('.top-bar .presentation-switch').length`)).toBe(0)
+      expect(await page.evaluate(`document.querySelectorAll('.top-bar [aria-label="Open Team"]').length`)).toBe(0)
+      expect(await page.evaluate(`[...document.querySelectorAll('[aria-label="Open Team"]')].filter(control => control.getClientRects().length > 0 && control.closest('.status-footer, .composer-toolbar') !== null).length`)).toBe(1)
+      expect(await page.evaluate(`document.querySelector('.top-bar__title').textContent`)).toBe(title)
       expect(await page.evaluate(`window.officeErrors`)).toEqual([])
     } finally {
       await page.close()
@@ -449,7 +450,7 @@ describe("remote Office presentation", () => {
       expect(await officeHidesComposerAndInspector(page)).toBe(true)
 
       await page.evaluate(`[...document.querySelectorAll('.office-workspace [role="alert"] button')].find((button) => button.textContent.includes('normal view')).click()`)
-      expect(await until(page, `document.querySelector('.office-workspace') === null && document.querySelector('.conversation-breadcrumb') !== null`)).toBe(true)
+      expect(await until(page, `document.querySelector('.office-workspace') === null && document.querySelector('.conversation-pane') !== null`)).toBe(true)
       expect(await page.evaluate(`document.querySelector('.composer textarea')?.disabled === false`)).toBe(true)
       expect(await page.evaluate(`document.querySelector('.presentation-switch [aria-checked="true"]').textContent.trim()`)).toBe("Conversation")
     } finally {
@@ -522,7 +523,7 @@ describe("remote Office presentation", () => {
     try {
       await page.setCoarsePointer(true)
       await page.setViewport(390, 844)
-      expect(await until(page, `document.querySelector('.conversation-breadcrumb')!==null&&document.querySelector('.composer')!==null`)).toBe(true)
+      expect(await until(page, `document.querySelector('.conversation-pane')!==null&&document.querySelector('.composer')!==null`)).toBe(true)
       expect(await page.evaluate(`document.querySelectorAll('.office-workspace,.office-canvas-host canvas').length`)).toBe(0)
     } finally { await page.close() }
   }, 30_000)
@@ -531,7 +532,7 @@ describe("remote Office presentation", () => {
     const page = await openRemote("view=chat&presentation=office", 720)
     try {
       await page.setViewport(720, 450)
-      expect(await until(page, `document.querySelector('.conversation-breadcrumb')!==null&&document.querySelector('.composer')!==null`, 150)).toBe(true)
+      expect(await until(page, `document.querySelector('.conversation-pane')!==null&&document.querySelector('.composer')!==null`, 150)).toBe(true)
       const layout = await page.evaluate(`(() => {
         return {
           overflow: document.documentElement.scrollWidth > innerWidth,
@@ -555,9 +556,9 @@ describe("remote Office presentation", () => {
       await page.evaluate(`(() => {window.__entrances=[];const tick=()=>{for(const frame of window.__officeGame?.scene.getScene('office')?.latestFrames??[]){const y=Math.floor(frame.position.y/32);if(frame.moving||y>=37)window.__entrances.push({id:frame.actor.sessionID,moving:frame.moving,y})}requestAnimationFrame(tick)};tick()})()`)
       for (const [away, back] of [["/remote/settings", "/remote/session?session_id=ses_fixture&device_id=dev_studio"], ["/remote/usage", "/remote/session?session_id=ses_fixture&device_id=dev_studio"]] as const) {
         const mounts = await page.evaluate(`window.__officeMounts`, decodeNumber)
-        await page.evaluate(`document.querySelector('.activity-bar a[href=${JSON.stringify(away)}]').click()`)
+        await goTo(page, away === "/remote/settings" ? "settings" : "usage")
         expect(await until(page, `document.querySelectorAll('.office-canvas-host canvas').length===0`, 100)).toBe(true)
-        await page.evaluate(`document.querySelector('.workspace-resume[href=${JSON.stringify(back)}]').click()`)
+        await goTo(page, "chat", back)
         expect(await until(page, `window.__officeMounts===${mounts + 1}&&window.__officeGame.scene.getScene('office').latestFrames.length===3`, 150)).toBe(true)
         await Bun.sleep(700)
         expect(await page.evaluate(placements)).toEqual(before)
@@ -608,7 +609,7 @@ describe("remote Office presentation", () => {
       expect(await until(page, `document.querySelectorAll('.office-roster__row').length === 1 && document.querySelector('.office-workspace canvas') !== null`)).toBe(true)
       expect(await page.evaluate(`document.querySelector('.office-roster__row').dataset.sessionId`)).toBe("ses_fixture")
       await page.evaluate(`document.querySelector('button[aria-label="Back to conversation"]').click()`)
-      expect(await until(page, `document.querySelector('.office-workspace') === null && document.querySelector('.conversation-breadcrumb strong')?.textContent === 'Stream remote output safely'`)).toBe(true)
+      expect(await until(page, `document.querySelector('.office-workspace') === null && document.querySelector('.top-bar__title')?.textContent === 'Stream remote output safely'`)).toBe(true)
     } finally {
       await page.close()
     }
@@ -643,6 +644,14 @@ async function officeHidesComposerAndInspector(page: Page) {
   return page.evaluate(`(() => document.querySelector('.office-workspace__inspector') === null && [...document.querySelectorAll('.composer')].every((composer) => { const host = composer.closest('.composer-resident'); return host && (getComputedStyle(host).display === 'none' || getComputedStyle(host).contentVisibility === 'hidden' || host.inert && host.getAttribute('aria-hidden') === 'true') }))()`, decodeBoolean)
 }
 
+async function goTo(page: Page, destination: string, href?: string) {
+  expect(await until(page, `document.querySelector('.overlay--sessions-sheet') === null`)).toBe(true)
+  await page.evaluate(`document.querySelector('.top-bar:not([inert]) .top-bar__switcher').click()`)
+  const link = `.overlay--sessions-sheet[open] .destinations a[data-destination="${destination}"]${href === undefined ? "" : `[href=${JSON.stringify(href)}]`}`
+  expect(await until(page, `document.querySelector(${JSON.stringify(link)}) !== null`)).toBe(true)
+  await page.evaluate(`document.querySelector(${JSON.stringify(link)}).click()`)
+}
+
 async function chooseSetting(page: Page, id: string, label: string) {
   await page.evaluate(`[...document.querySelectorAll('[aria-labelledby="${id}-label"] [role="radio"]')].find((button) => button.textContent.trim() === ${JSON.stringify(label)}).click()`)
   expect(await until(page, `[...document.querySelectorAll('[aria-labelledby="${id}-label"] [role="radio"]')].find((button) => button.textContent.trim() === ${JSON.stringify(label)}).getAttribute('aria-checked') === 'true'`)).toBe(true)
@@ -654,10 +663,10 @@ async function choosePresentation(page: Page, label: "Conversation" | "Office") 
     return
   }
   expect(await page.evaluate(`document.querySelector('.presentation-switch') === null`)).toBe(true)
-  await page.evaluate(`document.querySelector('.activity-bar a[href="/remote/settings"]').click()`)
+  await goTo(page, "settings")
   expect(await until(page, `document.querySelector('[aria-labelledby="office-view-label"] [role="radio"]') !== null`)).toBe(true)
   await chooseSetting(page, "office-view", "Office")
-  await page.evaluate(`document.querySelector('.workspace__rail .workspace-resume').click()`)
+  await goTo(page, "chat")
 }
 
 async function until(page: Page, expression: string, attempts = 60): Promise<boolean> {

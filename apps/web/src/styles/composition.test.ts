@@ -50,7 +50,7 @@ describe("responsive contract", () => {
       [site, ".marketing .input", "control"],
       [site, ".marketing .card", "card"],
       [site, ".marketing .callout-bar", "card"],
-      [site, ".marketing .feature", "card"],
+      [site, ".marketing .feature", "sheet"],
       [site, ".marketing .trust__item", "composer"],
       [docs, ".docs-bar__nav-toggle", "pill"],
       [docs, ".docs-search-trigger", "pill"],
@@ -64,32 +64,27 @@ describe("responsive contract", () => {
     expect(base(docs, ".docs--index .doc-section")["border-radius"]).toBe("0")
   })
 
-  test("de-boxes public content: borderless tonal planes and open feature columns", async () => {
+  test("lays public content on the desk as paper sheets with open navigation", async () => {
     const base_ = await readStylesheet("base.css")
     const site = await readStylesheet("site.css")
     const docs = await readStylesheet("docs.css")
-    const frameless = (sheet: Stylesheet, selector: string) => {
-      const merged = declarationsWhere(sheet, (rule) => rule.header === selector && rule.conditions.length === 0)
-      expect({ selector, border: merged.border ?? "0" }).toEqual({ selector, border: "0" })
-      return merged
-    }
-    expect(base(base_, ".card").border).toBeUndefined()
-    expect(base(base_, ".card").background).toBe("var(--yc-plane-raised)")
+    const paper = { background: "var(--yc-plane-sheet)", border: "var(--yc-border-width) solid var(--yc-line-divider)", "box-shadow": "var(--yc-elevation-sheet)" }
+    expect(declarationsWhere(base_, (rule) => rule.header.split(",").map((part) => part.trim()).includes(".card") && rule.conditions.length === 0)).toMatchObject(paper)
+    expect(base(site, ".feature")).toMatchObject(paper)
+    expect(base(site, ".trust__item")).toMatchObject(paper)
+    expect(base(site, ".feature__icon")).toMatchObject({ border: "0", background: "var(--yc-accent-tonal)", color: "var(--yc-accent-ink)" })
+    expect(base(base_, ".recess").background).toBe("var(--yc-plane-recess)")
     expect(base(base_, ".app-header")["border-block-end"]).toBeUndefined()
-    expect(frameless(site, ".feature").background).toBe("transparent")
-    expect(frameless(site, ".feature__icon")).toMatchObject({ background: "var(--yc-green-tonal)", color: "var(--yc-green-ink)" })
-    expect(frameless(site, ".trust__item").background).toBe("var(--yc-plane-raised)")
     expect(base(site, ".callout-bar").border).toBeUndefined()
-    expect(frameless(docs, ".releases--timeline .release").background).toBe("transparent")
+    expect(base(docs, ".releases--timeline .release").background).toBe("transparent")
     expect(base(docs, ".releases--timeline .release")["border-block-end"]).toBe("1px solid var(--yc-line-subtle)")
     expect(docs.rules.some(rule => rule.header === ".docs-bar")).toBe(false)
     expect(base(site, ".marketing .app-header")["border-block-end"]).toBe("1px solid var(--yc-line-subtle)")
-    expect(base(docs, ".docs-shell__nav")["border-inline-end"]).toBeUndefined()
     expect(docs.rules.filter((rule) => rule.header === ".docs-shell__nav" && rule.declarations["border-inline-end"] !== undefined)).toEqual([])
     expect(base(docs, ".doc-section")["border-block-start"]).toBe("0")
     expect(base(docs, ".inline-code").border).toBeUndefined()
     expect(base(docs, ".docs-nav__link")["border-radius"]).toBe("var(--yc-radius-control)")
-    expect(base(docs, ".card-grid > .card").background).toBe("var(--yc-plane-raised)")
+    expect(base(docs, ".card-grid > .card").background).toBe("var(--yc-plane-recess)")
     expect(hover(docs, ".card-grid > .card:hover").background).toBe("var(--yc-plane-hover)")
   })
 
@@ -156,7 +151,7 @@ describe("responsive contract", () => {
   test("owns native primitive resets and an opaque header fallback", async () => {
     const sheet = await readStylesheet("base.css")
     expect(declarationsWhere(sheet, rule => rule.conditions.length === 0 && rule.header.split(",").some(selector => selector.trim() === "select")).appearance).toBe("base-select")
-    expect(base(sheet, "select::picker(select)")).toMatchObject({ background: "var(--yc-plane-raised)", color: "var(--yc-ink)", border: "1px solid var(--yc-line-field)" })
+    expect(base(sheet, "select::picker(select)")).toMatchObject({ background: "var(--yc-plane-recess)", color: "var(--yc-ink)", border: "1px solid var(--yc-line-field)" })
     expect(base(sheet, '.check input[type="radio"]').appearance).toBe("none")
     expect(base(sheet, "progress")).toMatchObject({ appearance: "none", border: "0" })
     for (const part of ["::-webkit-progress-bar", "::-webkit-progress-value", "::-moz-progress-bar"]) expect(base(sheet, `progress${part}`).background).toMatch(/^var\(--yc-/)
@@ -166,9 +161,10 @@ describe("responsive contract", () => {
   test("uses semantic frame planes, aligned headers and a coarse action floor", async () => {
     const remote = await readStylesheet("remote.css")
     const foundation = await readStylesheet("base.css")
-    expect(base(remote, ".workspace__rail").background).toBe("var(--yc-plane-chrome)")
-    expect(base(remote, ".workspace__rail-head")["block-size"]).toBe("var(--yc-header-public-h)")
-    expect(base(remote, ".workspace__topbar").background).toBe("var(--yc-plane-canvas)")
+    const topBar = await readStylesheet("../remote/ui/top-bar.css")
+    expect(base(topBar, ".app")["background-color"]).toBe("var(--yc-plane-canvas)")
+    expect(base(topBar, ".top-bar")).toMatchObject({ background: "color-mix(in srgb, var(--yc-plane-canvas) 92%, transparent)", "min-block-size": "var(--yc-control-h)", "border-block-end": "var(--yc-border-width) solid var(--yc-line-divider)", "padding-inline": "var(--yc-gutter)" })
+    expect(remote.rules.some((rule) => /workspace__(rail|topbar)/.test(rule.header))).toBe(false)
     expect(declarationsWhere(foundation, rule => rule.header.startsWith(":root :is(button,") && rule.conditions.includes("@media (pointer: coarse)"))).toMatchObject({ "min-inline-size": "var(--yc-hit-min)", "min-block-size": "var(--yc-hit-min)" })
   })
 
@@ -219,21 +215,16 @@ describe("responsive contract", () => {
     expect(docs.rules.some(rule => rule.header === ".docs-bar__crumbs" || rule.header === ".docs-bar__title")).toBe(false)
   })
 
-  test("adds the activity bar and one shared workspace rail at 768 and keeps each screen in the remaining column", async () => {
+  test("keeps one workspace column at every width with no rail or phone navigation row", async () => {
     const remote = await readStylesheet("remote.css")
     expect(columnSteps(remote, ".workspace")).toEqual([])
-    expect(columnSteps(remote, ".app")).toEqual([{ min: 768, tracks: 2 }])
-    const landscape = declarationsWhere(remote, (rule) => rule.header === ".app" && rule.conditions.includes(COARSE_LANDSCAPE_QUERY))
-    expect(landscape["grid-template-columns"]).toBe("var(--yc-activity-w) minmax(0, 1fr)")
-    expect(shownFrom(remote, ".workspace__rail", 768)).toBe(true)
-    expect(base(remote, ".workspace__rail-body")).toMatchObject({ "overflow-y": "auto", "overflow-anchor": "none", "min-block-size": "0" })
+    expect(columnSteps(remote, ".app")).toEqual([])
+    expect(remote.rules.some((rule) => /workspace__rail|activity-bar|bottom-nav/.test(rule.header))).toBe(false)
     for (const screen of ["sessions", "settings", "empty"]) {
       expect(declarationsWhere(remote, (rule) =>
         rule.header.split(",").map((selector) => selector.trim()).includes(`.app--${screen} .workspace__main`),
       )["grid-column"]).toBe("1 / -1")
     }
-    expect(shownFrom(remote, ".bottom-nav", 0)).toBe(true)
-    expect(hiddenAbove(remote, ".bottom-nav", 768)).toBe(true)
     expect(columnSteps(remote, ".defs__row")).toEqual([{ min: 1024, tracks: 2 }])
   })
 
@@ -293,39 +284,21 @@ describe("responsive contract", () => {
     const remote = await readStylesheet("remote.css")
     const projects = await readStylesheet("../remote/ui/projects.css")
     const only = (sheet: Stylesheet, header: string) => declarationsWhere(sheet, (rule) => rule.header === header && rule.conditions.length === 0)
-    expect(only(docs, ".filters__option--active")).toMatchObject({ background: "var(--yc-green-tonal)", color: "var(--yc-green-ink)", "font-weight": "var(--yc-weight-semibold)" })
+    expect(only(docs, ".filters__option--active")).toMatchObject({ background: "var(--yc-accent-tonal)", color: "var(--yc-accent-ink)", "font-weight": "var(--yc-weight-semibold)" })
     expect(only(docs, ".filters--inline .filters__option").background).toBeUndefined()
-    expect(only(docs, ".filters--inline .filters__option:not(.filters__option--active)").background).toBe("var(--yc-plane-raised)")
+    expect(only(docs, ".filters--inline .filters__option:not(.filters__option--active)").background).toBe("var(--yc-plane-recess)")
     expect(only(remote, ".appearance-segments .filters__option").background).toBeUndefined()
     expect(remote.rules.filter((rule) => rule.header.includes(".appearance-segments .filters__option--active"))).toEqual([])
     expect(only(projects, ".project-step h2 > span")["line-height"]).toBe("1")
     expect(only(projects, ".project-empty-note").color).toBe("var(--yc-ink-secondary)")
   })
 
-  test("reserves the workspace scrollbar gutter at the header's end edge", async () => {
+  test("lays the head row edge to edge so the top strip spans the window on every width", async () => {
     const remote = await readStylesheet("remote.css")
-    const header = declarationsWhere(remote, (rule) =>
-      rule.header.split(",").map((part) => part.trim()).includes(".app:not(.app--empty) > .app-header .app-header__inner") &&
-      rule.conditions.some((condition) => condition.startsWith("@supports (scrollbar-gutter: stable)")),
-    )
-    expect(header["padding-inline-end"]).toBe("calc(var(--yc-gutter) + var(--yc-scrollbar-size))")
-  })
-
-  test("keeps compact navigation to one row of five labeled targets above the bottom safe area", async () => {
-    const remote = await readStylesheet("remote.css")
-    const nav = base(remote, ".bottom-nav")
-    const item = base(remote, ".bottom-nav__item")
-    expect(nav).toMatchObject({
-      display: "grid",
-      "grid-template-columns": "repeat(5, minmax(0, 1fr))",
-      "padding-block-end": "env(safe-area-inset-bottom)",
-    })
-    expect(item).toMatchObject({
-      display: "grid",
-      "place-items": "center",
-      "min-height": "var(--yc-bottom-nav-h)",
-    })
-    expect(base(remote, ".bottom-nav__label").display).toBe("block")
+    expect(base(remote, ".app > .app__head").padding).toBe("0")
+    const phone = declarationsWhere(remote, (rule) => rule.header === ".app > .app__head" && rule.conditions.includes("@media (max-width: 767px), (max-height: 599px) and (pointer: coarse)"))
+    expect(phone.padding).toBe("env(safe-area-inset-top) 0 0")
+    expect(remote.rules.some((rule) => rule.header.includes("> .app__head") && rule.declarations["padding-inline-end"] !== undefined)).toBe(false)
   })
 
   test("keeps the header connection label readable to assistive technology when the row has no room for it", async () => {
@@ -389,20 +362,20 @@ describe("responsive contract", () => {
     expect(declarationsWhere(composer, (rule) => rule.header.includes(".mini-picker__surface--sheet:focus-visible"))).toMatchObject({ outline: "none" })
   })
 
-  test("keeps the header Team control visible in the compact header end group", async () => {
-    const remote = await readStylesheet("remote.css")
-    const hidden = remote.rules.filter((rule) => rule.header.includes(".app-header__end > :not("))
-    expect(hidden.length).toBeGreaterThan(0)
-    for (const rule of hidden) expect(rule.header).toContain(".app-header__team")
+  test("keeps the Team control visible in every top bar and status footer width", async () => {
+    for (const sheet of [await readStylesheet("remote.css"), await readStylesheet("../remote/ui/top-bar.css")]) {
+      expect(sheet.rules.filter((rule) => rule.header.includes("app-header__team") && rule.declarations.display === "none")).toEqual([])
+    }
+    const topBar = await readStylesheet("../remote/ui/top-bar.css")
+    const phone = topBar.rules.filter((rule) => rule.conditions.includes("@media (max-width: 767px)") && rule.declarations.display === "none")
+    expect(phone.flatMap((rule) => rule.header.split(",").map((part) => part.trim())).every((selector) => !selector.endsWith(".button--icon"))).toBe(true)
   })
 
-  test("collapses the phone navigation row while the keyboard is open without shrinking the shell", async () => {
+  test("keeps the shell at the viewport height while the phone keyboard is open", async () => {
     const remote = await readStylesheet("remote.css")
-    const phone = "@media (max-width: 767px)"
     expect(base(remote, ".app")["block-size"]).toBe("100dvh")
-    expect(declarationsWhere(remote, (rule) => rule.header === ".app[data-keyboard-open] > .bottom-nav" && rule.conditions.length === 0).display).toBe("none")
-    expect(declarationsWhere(remote, (rule) => rule.header === ".app[data-keyboard-open]" && rule.conditions.includes(phone))["grid-template-rows"]).toBe("auto minmax(0, 1fr) 0px")
-    expect(remote.rules.some((rule) => rule.header === ".app[data-keyboard-open]" && rule.declarations["block-size"] !== undefined)).toBe(false)
+    expect(remote.rules.some((rule) => rule.header === ".app[data-keyboard-open]")).toBe(false)
+    expect(remote.rules.some((rule) => rule.header.includes("[data-keyboard-open]") && rule.declarations["block-size"] !== undefined)).toBe(false)
   })
 
   test("bounds the application shell column to the viewport", async () => {
@@ -419,7 +392,7 @@ describe("responsive contract", () => {
     for (const selector of [".app .pane__title", ".app .chip", ".request__header"]) {
       expect({ selector, font: base(remote, selector)["font-family"] }).toEqual({ selector, font: "var(--yc-font-mono)" })
     }
-    expect(base(await readStylesheet("workspace-shell.css"), ".activity-bar__label").font).toBe("var(--yc-weight-medium) var(--yc-size-2xs)/var(--yc-leading-2xs) var(--yc-font-sans)")
+    expect(base(await readStylesheet("../remote/ui/top-bar.css"), ".destinations__item").font).toBe("var(--yc-weight-medium) var(--yc-size-sm)/var(--yc-leading-sm) var(--yc-font-sans)")
     expect(base(remote, ".app .pane__title")["text-transform"]).toBe("uppercase")
     expect(base(remote, ".session-row--active")).toMatchObject({ background: "var(--yc-plane-selected)", "border-radius": "var(--yc-radius-control)" })
   })
@@ -663,7 +636,7 @@ describe("modal primitive stylesheet ownership", () => {
     const solid = (selector: string) => declarationsWhere(button, (rule) => rule.header === selector && rule.conditions.length === 0)
     expect(solid(".button")).toMatchObject({ display: "inline-flex", "min-block-size": "var(--yc-control-h)", background: "var(--button-bg)" })
     expect(solid(".button--primary")).toBeDefined()
-    expect(solid(".button--secondary")["--button-bg"]).toBe("var(--yc-plane-raised)")
+    expect(solid(".button--secondary")["--button-bg"]).toBe("var(--yc-plane-recess)")
     expect(solid(".button--ghost")).toMatchObject({ "--button-bg": "transparent", "--button-border": "transparent" })
     expect(solid(".button--icon")).toMatchObject({ "inline-size": "var(--yc-control-h)", padding: "0" })
     expect(Number(solid(".button[disabled]").opacity)).toBeLessThan(1)
@@ -674,7 +647,7 @@ describe("modal primitive stylesheet ownership", () => {
     const base = (selector: string) => declarationsWhere(modal, (rule) => rule.header === selector && rule.conditions.length === 0)
     expect(base(".overlay")).toMatchObject({ border: "0", padding: "0", background: "transparent" })
     expect(base(".overlay::backdrop").background).toBe("var(--yc-scrim)")
-    expect(base(".overlay__surface")).toMatchObject({ position: "fixed", background: "var(--yc-plane-raised)" })
+    expect(base(".overlay__surface")).toMatchObject({ position: "fixed", background: "var(--yc-plane-sheet)", "box-shadow": "var(--yc-elevation-float)" })
     expect(base(".overlay--sheet .overlay__surface")).toMatchObject({ "inset-inline": "0", "inset-block-end": "calc(100dvh - (var(--overlay-viewport-top, 0px) + var(--overlay-viewport-height, 100dvh)))", "inline-size": "100%", "block-size":"auto" })
     for (const part of [".overlay__head", ".overlay__title", ".overlay__close", ".overlay__body"]) expect(Object.keys(base(part)).length).toBeGreaterThan(0)
     const keyframes = new Set(modal.rules.flatMap((rule) => rule.conditions.filter((condition) => condition.startsWith("@keyframes "))))

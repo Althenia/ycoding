@@ -49,7 +49,7 @@
   padding: var(--yc-space-3) var(--yc-space-4);
   border: 0 none transparent;
   border-radius: var(--yc-radius-card);
-  background: var(--yc-plane-raised);
+  background: var(--yc-plane-sheet);
   color: var(--yc-ink);
   text-align: start;
 }
@@ -61,7 +61,7 @@
   padding: var(--yc-space-3) var(--yc-space-4);
   border: 0 none transparent;
   border-radius: var(--yc-radius-card);
-  background: var(--yc-plane-raised);
+  background: var(--yc-plane-recess);
 }
 
 @media (hover: hover) {
@@ -131,11 +131,11 @@
   inline-size: 6px;
   block-size: 6px;
   border-radius: 50%;
-  background: var(--yc-sky-ink);
+  background: var(--yc-info-ink);
 }
 
-.running-sessions__status--waiting { color: var(--yc-amber-ink); }
-.running-sessions__status--waiting .running-sessions__dot { background: var(--yc-amber-ink); }
+.running-sessions__status--waiting { color: var(--yc-warning-ink); }
+.running-sessions__status--waiting .running-sessions__dot { background: var(--yc-warning-ink); }
 
 .running-sessions__pagination { display: flex; align-items: center; justify-content: center; gap: var(--yc-space-3); }
 .running-sessions__pagination--pending { block-size: var(--yc-control-h-dense); }

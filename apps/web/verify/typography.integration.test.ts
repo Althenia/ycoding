@@ -109,7 +109,7 @@ for (const width of [320, 1280]) for (const theme of ["light", "dark"]) test(`Ge
     await page.evaluate(`document.fonts.ready`)
     expect(await page.evaluate(`document.documentElement.scrollWidth <= innerWidth`)).toBe(true)
     expect(await page.evaluate(`getComputedStyle(document.querySelector('.composer__input')).fontFamily`)).toContain("Geist")
-    expect((await page.platformFonts(width < 768 ? ".composer__mobile-trigger" : ".conversation-breadcrumb__project")).some((font) => font.isCustomFont && font.familyName.includes("JetBrains Mono"))).toBe(true)
+    expect((await page.platformFonts(width < 768 ? ".composer__mobile-trigger" : ".top-bar__repository")).some((font) => font.isCustomFont && font.familyName.includes("JetBrains Mono"))).toBe(true)
   } finally { await page.close() }
 })
 

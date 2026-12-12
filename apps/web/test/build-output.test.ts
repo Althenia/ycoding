@@ -139,11 +139,9 @@ describe("built web output", () => {
     expect(css).toMatch(/\[data-theme=?["']?dark["']?\]/)
     // Mobile is the default composition: a single column until the tablet query.
     expect(css).toContain("grid-template-columns:minmax(0,1fr)")
-    expect(css).toContain(".workspace__rail{display:none")
-    // Tablet and desktop add the activity bar and Focus rail columns; a collapsed rail closes beside the activity bar.
-    expect(css).toContain(".app{grid-template-columns:var(--yc-activity-w)var(--yc-rail-w)minmax(0,1fr)")
-    expect(css).toContain(".app--rail-collapsed{--rail-collapsed:0px;grid-template-columns:var(--yc-activity-w)var(--rail-collapsed)minmax(0,1fr)")
-    expect(css).not.toContain(".workspace__activity")
+    // The workspace stays one column at every width: the floating top bar replaces the rail.
+    for (const removed of [".workspace__rail", ".activity-bar", ".bottom-nav", ".workspace__activity"]) expect(css).not.toContain(removed)
+    expect(css).toContain(".top-bar{")
   })
 
   test("caches only content-hashed files under /assets as immutable", async () => {

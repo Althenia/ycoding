@@ -98,8 +98,11 @@ describe("web design contract inventory", () => {
       if (!state.signIn) expect(state.path).toContain(`app--${scenario.view === "chat" ? scenario.noSelection ? "conversation" : "selected" : scenario.view}`)
       if (!state.signIn && scenario.view === "chat" && !scenario.noSelection) expect({ sessionID: state.sessionID, deviceID: state.deviceID }).toEqual({ sessionID: "ses_fixture", deviceID: "dev_studio" })
       if (!state.signIn) {
-        const current = scenario.view === "usage" ? "Usage" : scenario.view === "settings" ? "Settings" : scenario.view === "projects" ? "Projects" : scenario.view === "workspaces" ? "Workspaces" : scenario.view === "chat" && scenario.viewport >= 768 ? "Chat" : "Sessions"
-        expect(await page.evaluate(`[...document.querySelectorAll('.activity-bar a[aria-current="page"], .bottom-nav a[aria-current="page"]')].filter(link => getComputedStyle(link).display !== "none" && link.getBoundingClientRect().width > 0).map(link => (link.querySelector(".activity-bar__label, .bottom-nav__label") ?? link).textContent?.trim() ?? "")`)).toEqual([current])
+        const title = scenario.view === "usage" ? "Usage" : scenario.view === "settings" ? "Settings" : scenario.view === "projects" ? "Projects" : scenario.view === "workspaces" ? "Workspaces" : scenario.view === "sessions" ? "Sessions" : undefined
+        const switcher = await page.evaluate(`(() => { const trigger = document.querySelector('.top-bar__switcher'); const box = trigger?.getBoundingClientRect(); return { present: trigger !== null && box.width > 0, title: trigger?.querySelector('.top-bar__title')?.textContent?.trim() ?? '' } })()`, (value: unknown) => { const record = decodeRecord(value); return { present: decodeBoolean(record["present"]), title: decodeString(record["title"]) } })
+        expect({ id: scenario.id, present: switcher.present }).toEqual({ id: scenario.id, present: true })
+        if (title !== undefined) expect({ id: scenario.id, title: switcher.title }).toEqual({ id: scenario.id, title })
+        else expect(switcher.title).not.toBe("")
       }
       const settled = `${JSON.stringify(scenario.expectedText)}.every((text) => document.body.innerText.includes(text))`
       for (let attempt = 0; attempt < 50 && !(await page.evaluate(settled)); attempt += 1) await Bun.sleep(100)
@@ -192,7 +195,9 @@ describe("web design contract inventory", () => {
     expect(ownership.edges.every((edge) => Math.abs(edge.left - ownership.edges[0]!.left) <= 1 && Math.abs(edge.right - ownership.edges[0]!.right) <= 1)).toBe(true)
 
     await page.navigate(`${url("/verify/remote.html")}?scenario=conversation-workspace-390`)
-    for (let attempt = 0; attempt < 40 && !await page.evaluate(`document.querySelector('a[href="/remote/settings"]') !== null`); attempt += 1) await Bun.sleep(50)
+    for (let attempt = 0; attempt < 80 && !await page.evaluate(`document.querySelector('.top-bar__switcher') !== null`); attempt += 1) await Bun.sleep(50)
+    await page.evaluate(`document.querySelector('.top-bar__switcher')?.click()`)
+    for (let attempt = 0; attempt < 80 && !await page.evaluate(`document.querySelector('a[href="/remote/settings"]') !== null`); attempt += 1) await Bun.sleep(50)
     await page.evaluate(`document.querySelector('a[href="/remote/settings"]')?.click()`)
     for (let attempt = 0; attempt < 40 && !await page.evaluate(`document.querySelector('[aria-label="Color scheme"]') !== null`); attempt += 1) await Bun.sleep(50)
     await page.evaluate(`document.querySelector('[aria-label="Color scheme"]')?.click()`)
@@ -211,12 +216,11 @@ describe("web design contract inventory", () => {
     await page.close()
   }, 30_000)
 
-  test("start-aligns fluid route columns and caps selected Session detail at 1200px", async () => {
+  test("fills the desk between gutters for data screens and the Focus, and centers the Settings track at 64rem", async () => {
     const page = await requireBrowser().openPage()
-    const widths = { 1599: 1200, 1600: 1600, 1920: 1600, 2000: 1600, 2560: 1600 } as const
-    for (const [width, expected] of Object.entries(widths).map(([key, value]) => [Number(key), value] as const)) {
+    for (const width of [1599, 1600, 1920, 2000, 2560]) {
       await page.setViewport(width, 1000)
-      for (const [view, selector] of [["sessions", ".app--sessions .workspace__scroll > .route-panel--active"], ["usage", ".app--usage .workspace__scroll > .route-panel--active"], ["settings", ".app--settings .workspace__scroll > .route-panel--active > .pane"], ["chat", ".transcript"]] as const) {
+      for (const [view, selector] of [["sessions", ".app--sessions .workspace__scroll > .route-panel--active"], ["usage", ".app--usage .workspace__scroll > .route-panel--active"], ["settings", ".app--settings .workspace__scroll > .route-panel--active > .pane"], ["chat", ".conversation-pane"]] as const) {
         await page.navigate(url(`/verify/remote.html?view=${view}`))
         for (let attempt = 0; attempt < 100 && !await page.evaluate(`document.querySelector('.workspace__scroll') !== null`); attempt += 1) await Bun.sleep(50)
         for (let attempt = 0; attempt < 100 && !await page.evaluate(`document.querySelector(${JSON.stringify(selector)}) !== null`); attempt += 1) await Bun.sleep(50)
@@ -233,36 +237,33 @@ describe("web design contract inventory", () => {
             gutter: parseFloat(getComputedStyle(document.documentElement).getPropertyValue('--yc-gutter')),
             overflow: document.documentElement.scrollWidth > innerWidth,
             startAligned: Math.abs(box.left - host.left - parseFloat(styles.paddingLeft)) <= 1,
+            centered: Math.abs((box.left - host.left - parseFloat(styles.paddingLeft)) - (host.left + scroll.clientWidth - box.right - parseFloat(styles.paddingRight))) <= 1,
           }
-        })()`, (value: unknown) => { const record = decodeRecord(value); return { ...record, width: (decodeNumber)(record["width"]), available: (decodeNumber)(record["available"]), gutter: (decodeNumber)(record["gutter"]), overflow: (decodeBoolean)(record["overflow"]), startAligned: (decodeBoolean)(record["startAligned"]) } })
+        })()`, (value: unknown) => { const record = decodeRecord(value); return { ...record, width: (decodeNumber)(record["width"]), available: (decodeNumber)(record["available"]), gutter: (decodeNumber)(record["gutter"]), overflow: (decodeBoolean)(record["overflow"]), startAligned: (decodeBoolean)(record["startAligned"]), centered: (decodeBoolean)(record["centered"]) } })
         expect(geometry.overflow, `${view} ${width}`).toBe(false)
-        expect(geometry.startAligned, `${view} ${width}`).toBe(true)
+        if (view !== "settings" && view !== "chat") expect(geometry.startAligned, `${view} ${width}`).toBe(true)
         expect(geometry.gutter, `${view} ${width}`).toBe(width >= 1600 ? 48 : 40)
-        if (view === "chat") {
-          const column = Math.min(1200, geometry.available)
-          expect(geometry.width, `${view} ${width}`).toBeLessThanOrEqual(column + 1)
-          expect(geometry.width, `${view} ${width}`).toBeGreaterThanOrEqual(column - 1)
+        if (view === "settings") {
+          expect(geometry.width, `${view} ${width}`).toBeLessThanOrEqual(1024)
+          expect(geometry.centered, `${view} ${width}`).toBe(true)
           continue
         }
-        const cap = expected
-        expect(geometry.width, `${view} ${width}`).toBeLessThanOrEqual(cap)
-        expect(geometry.width, `${view} ${width}`).toBeGreaterThanOrEqual(Math.min(cap, geometry.available) - 1)
+        expect(geometry.width, `${view} ${width}`).toBeGreaterThanOrEqual(geometry.available - 1)
       }
     }
     await page.close()
   }, 60_000)
 
-  test("renders Instrument plane steps, 3:1 pane separators and a running trace that stops under reduced motion", async () => {
+  test("renders the desk and sheet plane steps, 3:1 pane separators and a running status mark that stops under reduced motion", async () => {
     const page = await requireBrowser().openPage()
     const measure = `(() => {
-      const lum = (value) => value.match(/[\\d.]+/g).slice(0, 3).map(Number).map((c) => c / 255).map((c) => c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4).reduce((sum, c, i) => sum + c * [0.2126, 0.7152, 0.0722][i], 0)
+      const lum = (value) => value.match(/[\\d.]+/g).slice(0, 3).map(Number).map((c) => value.startsWith('color(') ? c : c / 255).map((c) => c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4).reduce((sum, c, i) => sum + c * [0.2126, 0.7152, 0.0722][i], 0)
       const ratio = (a, b) => { const [hi, lo] = [lum(a), lum(b)].sort((x, y) => y - x); return (hi + 0.05) / (lo + 0.05) }
-      const rail = getComputedStyle(document.querySelector('.workspace__rail'))
-      const canvas = getComputedStyle(document.querySelector('.workspace__topbar')).backgroundColor
-      const raised = getComputedStyle(document.querySelector('.composer-resident .composer__row') ?? document.querySelector('.composer__row')).backgroundColor
-      const edge = rail.boxShadow.match(/rgba?\\([^)]*\\)/)[0]
-      const box = (selector) => document.querySelector(selector).getBoundingClientRect()
-      return { canvasToRaised: ratio(canvas, raised), chromeToRaised: ratio(rail.backgroundColor, raised), edgeOnChrome: ratio(edge, rail.backgroundColor), edgeOnCanvas: ratio(edge, canvas), edgeOnRaised: ratio(edge, raised), headerTraceOffset: box('.workspace__topbar .trace').bottom - box('.workspace__topbar').bottom }
+      const desk = getComputedStyle(document.querySelector('.app')).backgroundColor
+      const row = getComputedStyle(document.querySelector('.composer-resident .composer__body') ?? document.querySelector('.composer__body'))
+      // The Focus reads on the desk itself; the raised composer card is its sheet plane.
+      const sheet = row.backgroundColor
+      return { deskToSheet: ratio(desk, sheet), edgeOnDesk: ratio(row.borderTopColor, desk), edgeOnSheet: ratio(row.borderTopColor, sheet), edgeOnRaised: ratio(row.borderTopColor, row.backgroundColor) }
     })()`
     const animations = `document.getAnimations().filter((animation) => animation.playState === 'running').map((animation) => {
       const timing = animation.effect.getComputedTiming()
@@ -278,26 +279,25 @@ describe("web design contract inventory", () => {
           await page.setReducedMotion(reduced)
           await page.navigate(url(`/verify/remote.html?scenario=conversation-tool-terminal-output-1440&theme=${theme}`))
           for (let attempt = 0; attempt < 100 && !await page.evaluate(`document.body.innerText.includes('Test Suite Execution Output')`); attempt += 1) await Bun.sleep(50)
+          // The idle composer edge carries the 3:1 boundary; while running the processing glow replaces it (W39).
+          const planes = await page.evaluate(measure, (value: unknown) => { const record = decodeRecord(value); return { deskToSheet: decodeNumber(record["deskToSheet"]), edgeOnDesk: decodeNumber(record["edgeOnDesk"]), edgeOnSheet: decodeNumber(record["edgeOnSheet"]), edgeOnRaised: decodeNumber(record["edgeOnRaised"]) } })
           await page.evaluate(`[...document.querySelectorAll('.fixture__controls button')].find((button) => button.textContent.trim() === 'Simulate streaming step').click()`)
-          for (let attempt = 0; attempt < 100 && !await page.evaluate(`document.querySelector('.workspace__topbar .trace[data-run="true"]') !== null && document.querySelector('.status-bar') === null`); attempt += 1) await Bun.sleep(50)
+          for (let attempt = 0; attempt < 100 && !await page.evaluate(`document.querySelector('.transcript-activity__typing') !== null`); attempt += 1) await Bun.sleep(50)
           await Bun.sleep(400)
-          const planes = await page.evaluate(measure, (value: unknown) => { const record = decodeRecord(value); return { canvasToRaised: decodeNumber(record["canvasToRaised"]), chromeToRaised: decodeNumber(record["chromeToRaised"]), edgeOnChrome: decodeNumber(record["edgeOnChrome"]), edgeOnCanvas: decodeNumber(record["edgeOnCanvas"]), edgeOnRaised: decodeNumber(record["edgeOnRaised"]), headerTraceOffset: decodeNumber(record["headerTraceOffset"]) } })
-          if (theme === "light") {
-            expect(planes.canvasToRaised, theme).toBeGreaterThanOrEqual(1.15)
-            expect(planes.chromeToRaised, theme).toBeGreaterThanOrEqual(1.1)
-          }
-          for (const key of ["edgeOnChrome", "edgeOnCanvas", "edgeOnRaised"] as const) expect(planes[key], `${theme} ${key}`).toBeGreaterThanOrEqual(3)
-          expect(Math.abs(planes.headerTraceOffset), `${theme} header trace on the bottom boundary`).toBeLessThanOrEqual(2)
+          if (theme === "light") expect(planes.deskToSheet, theme).toBeGreaterThanOrEqual(1.04)
+          for (const key of ["edgeOnDesk", "edgeOnSheet", "edgeOnRaised"] as const) expect(planes[key], `${theme} ${key}`).toBeGreaterThanOrEqual(3)
           const running = await page.evaluate(animations, decodeAnimations)
           if (!reduced) {
-            expect(running.filter((animation) => animation.name === "trace-run" && animation.loop).length, theme).toBeGreaterThanOrEqual(1)
+            expect(running.filter((animation) => animation.loop).length, theme).toBeGreaterThanOrEqual(1)
             continue
           }
           expect(running.filter((animation) => animation.loop || animation.travel), `${theme} reduced`).toEqual([])
           expect(running.filter((animation) => animation.duration > 150), `${theme} reduced`).toEqual([])
+          await page.evaluate(`document.querySelector('.top-bar__switcher').click()`)
+          for (let attempt = 0; attempt < 80 && !await page.evaluate(`document.querySelector('.overlay--sessions-sheet a[href="/remote/sessions"]') !== null`); attempt += 1) await Bun.sleep(50)
           const exit = await page.evaluate(`new Promise((resolve) => {
             const start = performance.now()
-            document.querySelector('.activity-bar a[data-destination="sessions"]').click()
+            document.querySelector('.overlay--sessions-sheet a[href="/remote/sessions"]').click()
             const check = () => !document.querySelector('.route-panel--exiting') && location.pathname === '/remote/sessions' ? resolve(performance.now() - start) : performance.now() - start > 2000 ? resolve(-1) : requestAnimationFrame(check)
             check()
           })`, decodeNumber)

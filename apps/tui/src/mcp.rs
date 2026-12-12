@@ -2,8 +2,8 @@ use crate::style::{Color, ContentStyle};
 use crate::{
     chrome::{BAND, ERROR, INFO, SUBDUED, SUCCESS, TEXT, WARNING},
     dialog::{
-        self, FOCUSED, FOCUSED_TEXT, INSET_RIGHT, LIST_TOP, Layout, PANEL, Panel, Select,
-        SelectOption, View, row, style,
+        self, INSET_RIGHT, LIST_TOP, Layout, PANEL, Panel, SELECTED, Select, SelectOption, View,
+        row, style,
     },
     terminal::{self, Key, Line},
     wire,
@@ -82,7 +82,6 @@ fn options(servers: &[&Value]) -> Vec<SelectOption> {
             category: String::new(),
             keywords: String::new(),
             footer: String::new(),
-            status: false,
             current: false,
         })
         .collect()
@@ -117,7 +116,7 @@ pub(crate) fn key(
     }
     let servers = sorted(servers);
     let options = options(&servers);
-    let view = View::new(&options, &state.select.filter.text(), &[]);
+    let view = View::new(&options, &state.select.filter.text());
     let focused = view
         .order
         .get(state.select.selected)
@@ -142,7 +141,7 @@ pub(crate) fn key(
         }
         _ => {}
     }
-    let viewport = dialog::viewport(Layout::Dialog, size, &view);
+    let viewport = dialog::viewport(Layout::Page, size, &view);
     match state.select.bound_key(key, keymap, &view, viewport) {
         dialog::Outcome::Close => Next::Close,
         _ => Next::None,
@@ -169,17 +168,19 @@ pub(crate) fn panel(servers: &[Value], state: &Dialog, size: (usize, usize)) -> 
     }
     let servers = sorted(servers);
     let options = options(&servers);
-    let view = View::new(&options, &state.select.filter.text(), &[]);
+    let view = View::new(&options, &state.select.filter.text());
     let mut panel = dialog::select_panel(
         "MCP servers",
         &state.select,
         &options,
         &view,
         size,
-        Layout::Dialog,
+        Layout::Page,
     );
-    let viewport = dialog::viewport(Layout::Dialog, size, &view);
+    let viewport = dialog::viewport(Layout::Page, size, &view);
     let width = panel.width;
+    let pane = dialog::pane(width);
+    let list = pane.unwrap_or(width);
     for (at, &index) in view
         .order
         .iter()
@@ -190,41 +191,88 @@ pub(crate) fn panel(servers: &[Value], state: &Dialog, size: (usize, usize)) -> 
         let server = servers[index];
         let loading = state.loading.as_deref() == Some(name(server));
         if let Some(line) = panel.lines.get_mut(LIST_TOP + at - state.select.offset) {
-            *line = option_row(width, server, at == state.select.selected, loading);
+            *line = option_row(list, server, at == state.select.selected, loading);
         }
     }
     let focused = view
         .order
         .get(state.select.selected)
         .map(|&index| servers[index]);
-    let limit = dialog::bounded_height(size.1, size.1);
+    let limit = dialog::page_geometry(size).3;
     panel
         .lines
-        .resize_with(LIST_TOP + viewport, || row(width, Vec::new()));
-    panel.lines.push(row(width, hint(focused)));
+        .resize_with(LIST_TOP + viewport + 1, || row(width, Vec::new()));
+    if pane.is_none() {
+        panel.lines.push(row(width, hint(focused)));
+    }
     panel
         .lines
         .resize_with(LIST_TOP + viewport + 4, || row(width, Vec::new()));
     panel.lines.truncate(limit);
-    panel.centered(size)
+    let mut panel = panel.paged(size);
+    if let Some(left) = pane {
+        let loading = focused.is_some_and(|server| state.loading.as_deref() == Some(name(server)));
+        let rows = focused.map_or_else(Vec::new, |server| {
+            detail_rows(
+                server,
+                loading,
+                width.saturating_sub(left + 6 + INSET_RIGHT),
+            )
+        });
+        dialog::detail_pane(&mut panel, left, LIST_TOP, rows);
+    }
+    panel
+}
+
+/// The detail pane beside the server list: the focused server's name, status, failure and the
+/// keys that act on it.
+fn detail_rows(server: &Value, loading: bool, room: usize) -> Vec<dialog::PaneRow> {
+    let label = style(crate::chrome::LABEL, PANEL, false);
+    let (state, color) = if loading {
+        ("Connecting", SUBDUED)
+    } else {
+        presentation(status(server))
+    };
+    let mark = glyph(status(server)).map_or("●", |(mark, _)| mark);
+    let mut rows = vec![
+        vec![(0, terminal::safe(name(server)), style(TEXT, PANEL, true))],
+        Vec::new(),
+        vec![
+            (0, "Status".into(), label),
+            (10, format!("{mark} {state}"), style(color, PANEL, false)),
+        ],
+    ];
+    if let Some(failure) = error(server) {
+        rows.push(Vec::new());
+        rows.push(vec![(0, "Error".into(), label)]);
+        rows.extend(
+            crate::rail::words(failure, room.max(1))
+                .into_iter()
+                .map(|line| vec![(0, line, style(TEXT, PANEL, false))]),
+        );
+    }
+    rows.push(Vec::new());
+    rows.push(
+        hint(Some(server))
+            .into_iter()
+            .map(|(column, text, ink)| (column - 6, text, ink))
+            .collect(),
+    );
+    rows
 }
 
 fn option_row(width: usize, server: &Value, active: bool, loading: bool) -> Line {
-    let bg = if active { FOCUSED } else { PANEL };
+    let bg = if active { SELECTED } else { PANEL };
     let mut cells = Vec::new();
     match glyph(status(server)) {
-        Some((symbol, color)) => cells.push((
-            3,
-            symbol.to_owned(),
-            style(if active { FOCUSED_TEXT } else { color }, bg, false),
-        )),
-        None if active => cells.push((3, "●".into(), style(FOCUSED_TEXT, bg, false))),
+        Some((symbol, color)) => cells.push((3, symbol.to_owned(), style(color, bg, false))),
+        None if active => cells.push((3, "●".into(), style(INFO, bg, false))),
         None => {}
     }
     cells.push((
         6,
         dialog::truncate(name(server), 61),
-        style(if active { FOCUSED_TEXT } else { TEXT }, bg, active),
+        style(TEXT, bg, active),
     ));
     let (label, color) = if loading {
         ("Connecting", SUBDUED)
@@ -240,7 +288,7 @@ fn option_row(width: usize, server: &Value, active: bool, loading: bool) -> Line
     let mut line = row(width, cells);
     if active {
         for (span, _) in &mut line.spans {
-            span.background_color = Some(FOCUSED);
+            span.background_color = Some(SELECTED);
         }
     }
     line
@@ -270,16 +318,16 @@ fn scroll_height(size: (usize, usize)) -> usize {
     (size.1 / 2)
         .saturating_sub(5)
         .max(3)
-        .min(dialog::bounded_height(size.1, size.1).saturating_sub(10))
+        .min(dialog::page_geometry(size).3.saturating_sub(10))
 }
 
 fn detail_text(server: &Value, total: usize) -> Vec<String> {
-    let width = dialog::palette_geometry((total, 0)).2;
+    let width = dialog::page_geometry((total, 0)).2;
     crate::rail::words(failure(server), width.saturating_sub(12))
 }
 
 fn detail(server: &Value, state: &Dialog, size: (usize, usize)) -> Panel {
-    let (x, _, width, _) = dialog::palette_geometry(size);
+    let (x, _, width, _) = dialog::page_geometry(size);
     let y = 0;
     let height = scroll_height(size);
     let right = width.saturating_sub(4);
@@ -350,7 +398,7 @@ fn detail(server: &Value, state: &Dialog, size: (usize, usize)) -> Panel {
         ],
     ));
     lines.push(blank());
-    lines.truncate(dialog::bounded_height(size.1, size.1));
+    lines.truncate(dialog::page_geometry(size).3);
     Panel {
         x,
         y,
@@ -358,7 +406,7 @@ fn detail(server: &Value, state: &Dialog, size: (usize, usize)) -> Panel {
         lines,
         cursor: None,
     }
-    .centered(size)
+    .paged(size)
 }
 
 pub(crate) async fn list(client: &Client, location: &Location) -> Result<Vec<Value>, String> {
@@ -403,7 +451,7 @@ mod tests {
     use crate::{
         launch::Selection,
         session::{App, Modal},
-        testing::{compare_relocated_dialog, encode, fixture},
+        testing::{compare, encode, fixture},
         view,
     };
 
@@ -456,7 +504,6 @@ mod tests {
 
     #[test]
     fn mcp_dialog_cells_match_the_bun_oracle() {
-        let hints = [("⌃x ⇧u", "usage"), ("⌃p", "commands")];
         let open = [&[Key::Ctrl('p')][..], &typed("MCP servers"), &[Key::Enter]].concat();
         let then = |keys: &[Key]| [&open[..], keys].concat();
         type Case<'a> = (&'a str, (usize, usize), Vec<Key>, Vec<Value>);
@@ -519,18 +566,14 @@ mod tests {
             for key in keys {
                 app.press(key, size);
             }
-            let mut frame = view::session_frame(&app, size, "local", None, &hints, 0);
+            let mut frame = view::session_frame(&app, size, "local", None, 0);
             let Modal::Mcp(state) = &app.modal else {
                 failures.push(format!("{name}: the MCP dialog is not open"));
                 continue;
             };
             dialog::overlay(&mut frame, panel(&app.mcp, state, size));
             let actual = encode(&frame, (0, 0, size.0, size.1));
-            failures.extend(compare_relocated_dialog(
-                name,
-                &fixture(&format!("{name}.panel")),
-                &actual,
-            ));
+            failures.extend(compare(name, &fixture(&format!("{name}.panel")), &actual));
         }
         assert!(failures.is_empty(), "{}", failures.join("\n"));
     }

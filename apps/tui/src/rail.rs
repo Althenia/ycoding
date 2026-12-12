@@ -14,8 +14,8 @@ const fn rgb(r: u8, g: u8, b: u8) -> Color {
     Color::Rgb { r, g, b }
 }
 
-const BORDER: Color = rgb(59, 66, 77);
-const PANEL: Color = rgb(29, 33, 40);
+const BORDER: Color = rgb(44, 58, 84);
+const PANEL: Color = rgb(24, 32, 50);
 pub(crate) const OVERLAY_ALPHA: u16 = 70;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -66,26 +66,26 @@ pub(crate) fn width(total: usize) -> f64 {
     (32.0 + (total as f64 - 120.0) * 18.0 / 40.0).clamp(32.0, 50.0)
 }
 
-pub(crate) fn visible(app: &App, total: usize) -> bool {
+pub(crate) fn visible(app: &App) -> bool {
     if app.id.is_none() || !app.transcript.info.is_object() {
         return false;
     }
     if field(&app.transcript.info, "parentID").is_some() {
         return false;
     }
-    app.rail.open || (!app.rail.hidden && total >= 120)
+    app.rail.open && !app.rail.hidden
 }
 
 pub(crate) fn placement(app: &App, total: usize) -> Option<Placement> {
-    visible(app, total).then_some(if total >= 120 {
+    visible(app).then_some(if total >= 120 {
         Placement::Docked
     } else {
         Placement::Overlay
     })
 }
 
-pub(crate) fn toggle(app: &mut App, total: usize) {
-    let shown = visible(app, total);
+pub(crate) fn toggle(app: &mut App) {
+    let shown = visible(app);
     app.rail.hidden = shown;
     app.rail.open = !shown;
     let sidebar = if shown { "hide" } else { "auto" };
@@ -707,27 +707,51 @@ fn goal(builder: &mut Builder, autonomy: &Value, expanded: bool, zone: Option<i6
     builder.blank();
 }
 
+/// The diagnostics whose context window belongs to the selected model, if any were reported.
+fn context_window(app: &App) -> Option<&Value> {
+    let selected = crate::target::model(app);
+    app.diagnostics
+        .as_ref()
+        .filter(|value| value.is_object())
+        .filter(|value| {
+            selected
+                .as_ref()
+                .is_none_or(|selected| !antigravity_context_conflicts(value, selected))
+        })
+}
+
+/// The context window's used percent the runtime reported for the selected model, with its
+/// estimate prefix; `None` when unreported.
+pub(crate) fn context_percent(app: &App) -> Option<(f64, &'static str)> {
+    let window = context_window(app)?;
+    let percent = window["context"]["percent"].as_f64()?;
+    percent
+        .is_finite()
+        .then(|| (percent, context_estimate_prefix(window)))
+}
+
+/// The latest Step's cache hit percent, only when the provider reported cache reads.
+pub(crate) fn cache_hit(app: &App) -> Option<f64> {
+    app.diagnostics
+        .as_ref()
+        .filter(|value| value["cache"]["readReported"] == true)
+        .and_then(|value| value["cache"]["hitRatio"].as_f64())
+        .filter(|value| value.is_finite())
+        .map(|value| (value * 100.0).round())
+}
+
 fn context(builder: &mut Builder, app: &App, expanded: bool) {
     let diagnostics = app.diagnostics.as_ref().filter(|value| value.is_object());
     let selected = crate::target::model(app);
     let antigravity =
         diagnostics.is_some_and(|value| value["model"]["providerID"] == "antigravity");
-    let window = diagnostics.filter(|value| {
-        selected
-            .as_ref()
-            .is_none_or(|selected| !antigravity_context_conflicts(value, selected))
-    });
-    let hit = diagnostics
-        .filter(|value| value["cache"]["readReported"] == true)
-        .and_then(|value| value["cache"]["hitRatio"].as_f64())
-        .filter(|value| value.is_finite())
-        .map(|value| (value * 100.0).round());
-    let summary = diagnostics.map(|value| {
+    let window = context_window(app);
+    let hit = cache_hit(app);
+    let summary = diagnostics.map(|_| {
         let mut parts = Vec::new();
-        if let Some(percent) = window.and_then(|value| value["context"]["percent"].as_f64()) {
+        if let Some((percent, prefix)) = context_percent(app) {
             parts.push(format!(
-                "{}{}%{}",
-                context_estimate_prefix(value),
+                "{prefix}{}%{}",
                 number(percent),
                 if antigravity { " last" } else { "" },
             ));
@@ -1612,7 +1636,7 @@ mod tests {
         );
         assert_eq!(app.subagents, 1);
         let frame = crate::view::frame(&app, (160, 40));
-        let footer = frame.lines[frame.lines.len() - 3..]
+        let footer = frame.lines[frame.lines.len() - 5..]
             .iter()
             .map(|line| line.text.clone())
             .collect::<String>();

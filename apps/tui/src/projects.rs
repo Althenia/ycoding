@@ -13,24 +13,27 @@ const fn rgb(r: u8, g: u8, b: u8) -> Color {
     Color::Rgb { r, g, b }
 }
 
-pub(crate) const BACKGROUND: Color = rgb(21, 24, 29);
-pub(crate) const TEXT: Color = rgb(242, 244, 247);
+/// The leading rows the Projects page hides under the top bar: the blank row and the title row.
+pub(crate) const PAGE_SKIP: usize = 2;
+pub(crate) const BACKGROUND: Color = rgb(17, 22, 34);
+pub(crate) const TEXT: Color = rgb(242, 239, 233);
 pub(crate) const PLAIN: Color = rgb(255, 255, 255);
-pub(crate) const QUIET: Color = rgb(152, 162, 179);
-pub(crate) const INFO: Color = rgb(121, 184, 255);
-pub(crate) const BORDER: Color = rgb(59, 66, 77);
-pub(crate) const FOCUSED: Color = rgb(121, 184, 255);
-pub(crate) const FOCUSED_TEXT: Color = rgb(15, 17, 21);
-pub(crate) const SUCCESS: Color = rgb(103, 215, 164);
-pub(crate) const WARNING: Color = rgb(240, 190, 98);
-pub(crate) const ERROR: Color = rgb(239, 125, 132);
-const MINT: Color = rgb(103, 215, 164);
+pub(crate) const QUIET: Color = rgb(182, 192, 212);
+pub(crate) const INFO: Color = rgb(130, 180, 255);
+pub(crate) const BORDER: Color = rgb(44, 58, 84);
+/// A selected row or control: the raised band under ink, never a cobalt fill chip.
+pub(crate) const SELECTED: Color = crate::chrome::RAISED;
+pub(crate) const SELECTED_TEXT: Color = crate::chrome::TEXT;
+pub(crate) const SUCCESS: Color = rgb(110, 224, 168);
+pub(crate) const WARNING: Color = rgb(246, 195, 107);
+pub(crate) const ERROR: Color = rgb(255, 135, 107);
 pub(crate) const TRACK: Color = rgb(37, 37, 39);
 pub(crate) const THUMB: Color = rgb(154, 158, 163);
 pub(crate) const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 
 pub(crate) struct Canvas {
     rows: Vec<Vec<(ContentStyle, String)>>,
+    images: Vec<(usize, crate::graphics::Slice)>,
     width: usize,
 }
 
@@ -42,7 +45,18 @@ impl Canvas {
     pub fn filled((width, height): (usize, usize), bg: Color) -> Self {
         Self {
             rows: vec![vec![(style(TEXT, bg, false), " ".into()); width]; height],
+            images: Vec::new(),
             width,
+        }
+    }
+
+    pub fn width(&self) -> usize {
+        self.width
+    }
+
+    pub fn image(&mut self, y: usize, slice: crate::graphics::Slice) {
+        if y < self.rows.len() {
+            self.images.push((y, slice));
         }
     }
 
@@ -87,35 +101,34 @@ impl Canvas {
         }
     }
 
-    pub fn border(
-        &mut self,
-        area: (usize, usize, usize, usize),
-        color: Color,
-        title: (&str, Color),
-    ) {
+    /// A section sheet: the area filled with the panel tone, no rule or frame, and its title on
+    /// the first row. Cells already banded (a selected row) keep their band.
+    pub fn sheet(&mut self, area: (usize, usize, usize, usize), title: (&str, Color)) {
         let (x, y, w, h) = area;
         if w < 2 || h < 2 {
             return;
         }
-        let end = x + w;
-        let horizontal = "─".repeat(w - 2);
-        self.text(x, y, end, &format!("┌{horizontal}┐"), color, false);
-        self.text(x, y + h - 1, end, &format!("└{horizontal}┘"), color, false);
-        for row in y + 1..y + h - 1 {
-            self.text(x, row, end, "│", color, false);
-            self.text(end - 1, row, end, "│", color, false);
+        let end = (x + w).min(self.width);
+        for row in self.rows.iter_mut().skip(y).take(h) {
+            for cell in row.iter_mut().take(end).skip(x) {
+                if cell.0.background_color.is_none_or(|bg| bg == BACKGROUND) {
+                    cell.0.background_color = Some(crate::dialog::PANEL);
+                }
+            }
         }
         if !title.0.is_empty() && title.0.width() + 4 <= w {
-            self.text(x + 2, y, end - 1, title.0, title.1, false);
+            self.text(x + 2, y, end - 1, title.0, title.1, true);
         }
     }
 
     pub fn frame(self, cursor: Option<(u16, u16)>) -> Frame {
         let width = self.width;
+        let images = self.images;
         let lines = self
             .rows
             .into_iter()
-            .map(|row| {
+            .enumerate()
+            .map(|(index, row)| {
                 let mut spans: Vec<(ContentStyle, String)> = Vec::new();
                 for (style, text) in row.into_iter().filter(|(_, text)| !text.is_empty()) {
                     match spans.last_mut() {
@@ -131,7 +144,16 @@ impl Canvas {
                     crate::terminal::Ink::Normal,
                 );
                 line.spans = spans;
-                line
+                let slices = images
+                    .iter()
+                    .filter(|(row, _)| *row == index)
+                    .map(|(_, slice)| slice.clone())
+                    .collect::<Vec<_>>();
+                if slices.is_empty() {
+                    line
+                } else {
+                    line.with_images(width, slices)
+                }
             })
             .collect();
         Frame {
@@ -279,7 +301,7 @@ impl State {
     }
     pub fn color(self, selected: bool) -> Color {
         if selected {
-            return FOCUSED_TEXT;
+            return SELECTED_TEXT;
         }
         match self {
             Self::Running => SUCCESS,
@@ -458,7 +480,7 @@ fn status_label(active: bool) -> &'static str {
 
 fn active_color(active: bool, selected: bool) -> Color {
     if selected {
-        FOCUSED_TEXT
+        SELECTED_TEXT
     } else if active {
         SUCCESS
     } else {
@@ -642,7 +664,6 @@ impl Projects {
         }
         let wide = width >= 120;
         let right = width - 3;
-        canvas.text(3, 1, right, "▌▐", MINT, false);
         let name = self
             .project_ref()
             .map(|project| project.name.as_str())
@@ -653,7 +674,7 @@ impl Projects {
             View::Settings => format!(" › {name} › Settings"),
             View::Members => format!(" › {name} › Members"),
         };
-        canvas.text(5, 1, right, &format!(" Projects{suffix}"), TEXT, false);
+        canvas.text(3, 1, right, &format!("Projects{suffix}"), TEXT, true);
         let back = if self.view == View::New {
             " esc cancel"
         } else {
@@ -706,7 +727,7 @@ impl Projects {
         if h < 3 || w < 5 {
             return;
         }
-        canvas.border(area, INFO, (&format!("▸ PROJECTS {}", self.len()), INFO));
+        canvas.sheet(area, (&format!("▸ PROJECTS {}", self.len()), INFO));
         let inner = x + 2;
         let limit = x + w - 2;
         let available = width.saturating_sub(11 + if wide { 44 } else { 0 });
@@ -763,9 +784,9 @@ impl Projects {
             }
             let selected = cursor == index;
             if selected {
-                canvas.band(inner, row, limit - inner, FOCUSED);
+                canvas.band(inner, row, limit - inner, SELECTED);
             }
-            let plain = if selected { FOCUSED_TEXT } else { TEXT };
+            let plain = if selected { SELECTED_TEXT } else { TEXT };
             let mut at = canvas.text(
                 inner,
                 row,
@@ -831,7 +852,7 @@ impl Projects {
         row += 1;
         if row < bottom {
             if cursor == len {
-                canvas.band(inner, row, limit - inner, FOCUSED);
+                canvas.band(inner, row, limit - inner, SELECTED);
             }
             let marker = if cursor == len { "▸ " } else { "  " };
             canvas.text(
@@ -868,7 +889,7 @@ impl Projects {
         if w < 5 {
             return;
         }
-        canvas.border(area, BORDER, ("LEGEND", QUIET));
+        canvas.sheet(area, ("LEGEND", QUIET));
         let inner = x + 2;
         let limit = x + w - 2;
         let mut at = canvas.text(inner, y + 1, limit, "LIVE ", TEXT, false);
@@ -927,11 +948,7 @@ fn preview_panel(
     if h < 3 {
         return;
     }
-    canvas.border(
-        area,
-        BORDER,
-        (&format!("{} · preview", project.name), QUIET),
-    );
+    canvas.sheet(area, (&format!("{} · preview", project.name), QUIET));
     let inner = x + 2;
     let limit = x + w - 2;
     let content = limit - inner;

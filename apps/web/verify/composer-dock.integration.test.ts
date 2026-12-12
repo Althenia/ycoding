@@ -14,7 +14,7 @@ beforeAll(async () => {
 })
 afterAll(async () => { await browser?.close(); server?.kill(); if (server) await server.exited })
 
-test("the hide control sits beneath the capsule and draft, and an open keyboard lifts the composer by the shell inset", async () => {
+test("the hide control sits above the draft card, clear of the draft, and an open keyboard lifts the composer by the shell inset", async () => {
   const page = await browser!.openPage()
   try {
     await page.navigate(`http://127.0.0.1:${port}/verify/composer-fixture.html`)
@@ -22,9 +22,9 @@ test("the hide control sits beneath the capsule and draft, and an open keyboard 
     await page.evaluate(`document.documentElement.dataset.theme = "dark"; localStorage.removeItem('ycoding.remote.composer-collapsed'); window.composerSetDraft('ses_fixture', ${JSON.stringify("Keep the draft clear of the hide control. ".repeat(12))})`)
     for (const viewport of [{ width: 390, height: 844 }, { width: 820, height: 1180 }]) {
       await page.setViewport(viewport.width, viewport.height)
-      const boxes = await page.evaluate(`(() => { const toggle=document.querySelector('.mini-composer__mount .composer__dock-toggle').getBoundingClientRect(); const capsule=document.querySelector('.mini-composer__mount .composer__row').getBoundingClientRect(); const field=document.querySelector('.mini-composer__mount .composer__input').getBoundingClientRect(); return { toggleTop:toggle.top, capsuleBottom:capsule.bottom, fieldBottom:field.bottom }; })()`, (value: unknown) => { const record = decodeRecord(value); return { ...record, toggleTop: (decodeNumber)(record["toggleTop"]), capsuleBottom: (decodeNumber)(record["capsuleBottom"]), fieldBottom: (decodeNumber)(record["fieldBottom"]) } })
-      expect(boxes.toggleTop).toBeGreaterThanOrEqual(boxes.capsuleBottom - 0.5)
-      expect(boxes.toggleTop).toBeGreaterThanOrEqual(boxes.fieldBottom - 0.5)
+      const boxes = await page.evaluate(`(() => { const toggle=document.querySelector('.mini-composer__mount .composer__dock-toggle').getBoundingClientRect(); const capsule=document.querySelector('.mini-composer__mount .composer__row').getBoundingClientRect(); const field=document.querySelector('.mini-composer__mount .composer__input').getBoundingClientRect(); return { toggleTop:toggle.top, capsuleBottom:capsule.bottom, fieldBottom:field.bottom, toggleBottom:toggle.bottom, cardTop:document.querySelector('.mini-composer__mount .composer__body').getBoundingClientRect().top, fieldTop:field.top }; })()`, (value: unknown) => { const record = decodeRecord(value); return { ...record, toggleTop: (decodeNumber)(record["toggleTop"]), capsuleBottom: (decodeNumber)(record["capsuleBottom"]), fieldBottom: (decodeNumber)(record["fieldBottom"]), toggleBottom: (decodeNumber)(record["toggleBottom"]), cardTop: (decodeNumber)(record["cardTop"]), fieldTop: (decodeNumber)(record["fieldTop"]) } })
+      expect(boxes.toggleBottom).toBeLessThanOrEqual(boxes.cardTop + 0.5)
+      expect(boxes.toggleBottom).toBeLessThanOrEqual(boxes.fieldTop + 0.5)
       await page.evaluate(`document.querySelector('.mini-composer__mount .composer__dock-toggle').click()`)
       await wait(page, `document.querySelector('.mini-composer__mount .composer--collapsed') !== null`)
       const handle = await page.evaluate(`document.querySelector('.mini-composer__mount .composer__dock').getBoundingClientRect().height`)
@@ -40,18 +40,18 @@ test("the hide control sits beneath the capsule and draft, and an open keyboard 
     await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?scenario=conversation-workspace-1440`)
     await wait(page, `document.querySelector('.composer-resident .composer__input') !== null`)
     const before = await page.evaluate(`document.querySelector('.composer-resident .composer').getBoundingClientRect().bottom`, decodeNumber)
-    const navBefore = await page.evaluate(`document.querySelector('.bottom-nav').getBoundingClientRect().height`, decodeNumber)
+    expect(await page.evaluate(`document.querySelector('.bottom-nav') === null && document.querySelectorAll('.top-bar').length === 1`)).toBe(true)
     const appBottomBefore = await page.evaluate(`document.querySelector('.app').getBoundingClientRect().bottom`, decodeNumber)
     await page.evaluate(`const app=document.querySelector('.app'); app.setAttribute('data-keyboard-open',''); app.style.setProperty('--yc-keyboard-inset','280px')`)
-    const lifted = await page.evaluate(`(() => { const node=document.querySelector('.composer-resident .composer'); const style=getComputedStyle(node); return { margin:style.marginBlockEnd, padding:style.paddingBlockEnd, bottom:node.getBoundingClientRect().bottom, appBottom:document.querySelector('.app').getBoundingClientRect().bottom, navDisplay:getComputedStyle(document.querySelector('.bottom-nav')).display }; })()`, (value: unknown) => { const record = decodeRecord(value); return { ...record, margin: (decodeString)(record["margin"]), padding: (decodeString)(record["padding"]), bottom: (decodeNumber)(record["bottom"]), appBottom: (decodeNumber)(record["appBottom"]), navDisplay: (decodeString)(record["navDisplay"]) } })
+    const lifted = await page.evaluate(`(() => { const node=document.querySelector('.composer-resident .composer'); const style=getComputedStyle(node); return { margin:style.marginBlockEnd, padding:style.paddingBlockEnd, bottom:node.getBoundingClientRect().bottom, appBottom:document.querySelector('.app').getBoundingClientRect().bottom, topBars:document.querySelectorAll('.top-bar').length }; })()`, (value: unknown) => { const record = decodeRecord(value); return { ...record, margin: (decodeString)(record["margin"]), padding: (decodeString)(record["padding"]), bottom: (decodeNumber)(record["bottom"]), appBottom: (decodeNumber)(record["appBottom"]), topBars: (decodeNumber)(record["topBars"]) } })
     expect(lifted.margin).toBe("280px")
     expect(Number.parseFloat(lifted.padding)).toBeLessThan(16)
-    expect(lifted.navDisplay).toBe("none")
+    expect(lifted.topBars).toBe(1)
     expect(Math.abs(lifted.appBottom - appBottomBefore)).toBeLessThanOrEqual(1)
     expect(lifted.appBottom - lifted.bottom).toBeGreaterThan(270)
     expect(lifted.appBottom - lifted.bottom).toBeLessThan(290)
-    expect(before + navBefore - lifted.bottom).toBeGreaterThan(270)
-    expect(before + navBefore - lifted.bottom).toBeLessThan(290)
+    expect(before - lifted.bottom).toBeGreaterThan(270)
+    expect(before - lifted.bottom).toBeLessThan(290)
   } finally { await page.close() }
 })
 
@@ -83,18 +83,18 @@ for (const viewport of [{ width: 390, height: 844, inset: 424 }, { width: 390, h
           Object.defineProperty(window, 'visualViewport', { configurable:true, value:stub }); window.dispatchEvent(new Event('resize'));
         })()`)
         if (state === "jump") {
-          const reader = await page.evaluate(`(() => { const rect=document.querySelector('.workspace__scroll').getBoundingClientRect(); return { x:rect.left+3, y:rect.top+rect.height/2 }; })()`, (value: unknown) => { const record = decodeRecord(value); return { ...record, x: (decodeNumber)(record["x"]), y: (decodeNumber)(record["y"]) } })
+          const reader = await page.evaluate(`(() => { const rect=document.querySelector('.workspace__scroll').getBoundingClientRect(), composer=document.querySelector('.composer-resident .composer').getBoundingClientRect(); return { x:rect.left+3, y:(rect.top+Math.min(rect.bottom, composer.top))/2 }; })()`, (value: unknown) => { const record = decodeRecord(value); return { ...record, x: (decodeNumber)(record["x"]), y: (decodeNumber)(record["y"]) } })
           await page.wheel(reader.x, reader.y, 0, -600)
           await wait(page, `document.querySelector('.conversation-jump-slot .transcript-navigation__controls--visible [aria-label="Jump to latest"]') !== null`)
         }
         await page.evaluate(`(async () => { await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))); await Promise.all([...document.querySelectorAll('.conversation-jump-slot .transcript-navigation__controls--visible')].flatMap(nav => nav.getAnimations()).map(animation => animation.finished.catch(() => {}))); })()`)
-        const geometry = await page.evaluate(keyboardGeometry(), (value: unknown) => { const record = decodeRecord(value); return { ...record, bottom: (decodeNumber)(record["bottom"]), toggleTop: (decodeNumber)(record["toggleTop"]), capsuleBottom: (decodeNumber)(record["capsuleBottom"]), scrollContainer: (decodeBoolean)(record["scrollContainer"]), smallTargets: (decodeArray(decodeString))(record["smallTargets"]), overlaps: (decodeArray(decodeString))(record["overlaps"]), coveredTargets: (decodeArray(decodeString))(record["coveredTargets"]), attachmentCount: (decodeNumber)(record["attachmentCount"]), attachmentProblems: (decodeArray(decodeString))(record["attachmentProblems"]) } })
+        const geometry = await page.evaluate(keyboardGeometry(), (value: unknown) => { const record = decodeRecord(value); return { ...record, bottom: (decodeNumber)(record["bottom"]), toggleTop: (decodeNumber)(record["toggleTop"]), capsuleBottom: (decodeNumber)(record["capsuleBottom"]), toggleBottom: (decodeNumber)(record["toggleBottom"]), cardTop: (decodeNumber)(record["cardTop"]), scrollContainer: (decodeBoolean)(record["scrollContainer"]), smallTargets: (decodeArray(decodeString))(record["smallTargets"]), overlaps: (decodeArray(decodeString))(record["overlaps"]), coveredTargets: (decodeArray(decodeString))(record["coveredTargets"]), attachmentCount: (decodeNumber)(record["attachmentCount"]), attachmentProblems: (decodeArray(decodeString))(record["attachmentProblems"]) } })
         if (state === "attachment") {
           expect(geometry.attachmentCount).toBe(2)
           expect(geometry.attachmentProblems, JSON.stringify(geometry)).toEqual([])
         }
         expect(geometry.bottom, JSON.stringify(geometry)).toBeLessThanOrEqual(viewport.height - viewport.inset + 1)
-        if (viewport.width >= 360) expect(geometry.toggleTop, JSON.stringify(geometry)).toBeGreaterThanOrEqual(geometry.capsuleBottom - 0.5)
+        if (viewport.width >= 360) expect(geometry.toggleBottom, JSON.stringify(geometry)).toBeLessThanOrEqual(geometry.cardTop + 0.5)
         expect(geometry.scrollContainer).toBe(false)
         expect(geometry.smallTargets, JSON.stringify(geometry)).toEqual([])
         expect(geometry.overlaps, JSON.stringify(geometry)).toEqual([])
@@ -165,9 +165,9 @@ test("queued status spans the keyboard-open draft row on phones", async () => {
       const indicator = await page.evaluate(`(() => { const rect=document.querySelector('.composer-resident .composer__queue-indicator').getBoundingClientRect(); return { width:rect.width, height:rect.height }; })()`, (value: unknown) => { const record = decodeRecord(value); return { ...record, width: (decodeNumber)(record["width"]), height: (decodeNumber)(record["height"]) } })
       expect(indicator.width).toBeGreaterThanOrEqual(200)
       expect(indicator.height).toBeLessThanOrEqual(24)
-      const geometry = await page.evaluate(keyboardGeometry(), (value: unknown) => { const record = decodeRecord(value); return { ...record, bottom: (decodeNumber)(record["bottom"]), toggleTop: (decodeNumber)(record["toggleTop"]), capsuleBottom: (decodeNumber)(record["capsuleBottom"]), scrollContainer: (decodeBoolean)(record["scrollContainer"]), smallTargets: (decodeArray(decodeString))(record["smallTargets"]), overlaps: (decodeArray(decodeString))(record["overlaps"]), coveredTargets: (decodeArray(decodeString))(record["coveredTargets"]), attachmentCount: (decodeNumber)(record["attachmentCount"]), attachmentProblems: (decodeArray(decodeString))(record["attachmentProblems"]) } })
+      const geometry = await page.evaluate(keyboardGeometry(), (value: unknown) => { const record = decodeRecord(value); return { ...record, bottom: (decodeNumber)(record["bottom"]), toggleTop: (decodeNumber)(record["toggleTop"]), capsuleBottom: (decodeNumber)(record["capsuleBottom"]), toggleBottom: (decodeNumber)(record["toggleBottom"]), cardTop: (decodeNumber)(record["cardTop"]), scrollContainer: (decodeBoolean)(record["scrollContainer"]), smallTargets: (decodeArray(decodeString))(record["smallTargets"]), overlaps: (decodeArray(decodeString))(record["overlaps"]), coveredTargets: (decodeArray(decodeString))(record["coveredTargets"]), attachmentCount: (decodeNumber)(record["attachmentCount"]), attachmentProblems: (decodeArray(decodeString))(record["attachmentProblems"]) } })
       expect(geometry.bottom, JSON.stringify(geometry)).toBeLessThanOrEqual(viewport.height - viewport.inset + 1)
-      if (viewport.width >= 360) expect(geometry.toggleTop, JSON.stringify(geometry)).toBeGreaterThanOrEqual(geometry.capsuleBottom - 0.5)
+      if (viewport.width >= 360) expect(geometry.toggleBottom, JSON.stringify(geometry)).toBeLessThanOrEqual(geometry.cardTop + 0.5)
       expect(geometry.scrollContainer).toBe(false)
       expect(geometry.smallTargets, JSON.stringify(geometry)).toEqual([])
       expect(geometry.overlaps, JSON.stringify(geometry)).toEqual([])
@@ -199,7 +199,7 @@ function keyboardGeometry() {
     const style=getComputedStyle(composer);
     const attachments=[...composer.querySelectorAll('.composer__attachment')];
     const attachmentProblems=attachments.filter(node=>{const name=node.querySelector('.composer__attachment-name');const remove=node.querySelector('button');const rect=remove.getBoundingClientRect();return !visible(node)||name.getBoundingClientRect().width<24||!visible(remove)||rect.width<43.5||rect.height<43.5||!remove.contains(document.elementFromPoint(rect.left+rect.width/2,rect.top+rect.height/2))}).map(node=>node.textContent.trim());
-    return {bottom:composer.getBoundingClientRect().bottom,toggleTop:toggle.top,capsuleBottom:capsule.bottom,scrollContainer:['auto','scroll'].includes(style.overflowY)||['auto','scroll'].includes(getComputedStyle(composer.closest('.composer-resident')).overflowY),smallTargets:controls.filter(node=>{const rect=node.getBoundingClientRect();return rect.width<43.5||rect.height<43.5}).map(label),overlaps,coveredTargets:controls.filter(node=>{const rect=node.getBoundingClientRect();const hit=document.elementFromPoint(rect.left+rect.width/2,rect.top+rect.height/2);return !node.contains(hit)}).map(label),attachmentCount:attachments.length,attachmentProblems};
+    return {bottom:composer.getBoundingClientRect().bottom,toggleTop:toggle.top,capsuleBottom:capsule.bottom,toggleBottom:toggle.bottom,cardTop:composer.querySelector('.composer__body').getBoundingClientRect().top,scrollContainer:['auto','scroll'].includes(style.overflowY)||['auto','scroll'].includes(getComputedStyle(composer.closest('.composer-resident')).overflowY),smallTargets:controls.filter(node=>{const rect=node.getBoundingClientRect();return rect.width<43.5||rect.height<43.5}).map(label),overlaps,coveredTargets:controls.filter(node=>{const rect=node.getBoundingClientRect();const hit=document.elementFromPoint(rect.left+rect.width/2,rect.top+rect.height/2);return !node.contains(hit)}).map(label),attachmentCount:attachments.length,attachmentProblems};
   })()`
 }
 

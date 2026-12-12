@@ -24,13 +24,13 @@ beforeAll(async () => {
     await Bun.sleep(100)
   }
   throw new Error("Vite did not start the machine picker fixture")
-})
+}, 60_000)
 
 afterAll(async () => {
   await browser?.close()
   server?.kill()
   if (server) await server.exited
-})
+}, 30_000)
 
 describe("machine settings row", () => {
   test("keeps offline and unenrolled machine states nonselectable without hiding recovery actions", async () => {
@@ -47,14 +47,17 @@ describe("machine settings row", () => {
           ? "The machine for this Session is offline. Reconnect that machine to open its Session."
           : "The machine for this Session is unavailable to this account."
         for (let attempt = 0; attempt < 40 && !await page.evaluate(`document.querySelector('[role="alert"]')?.textContent?.trim() === ${JSON.stringify(expectedAlert)}`); attempt += 1) await Bun.sleep(50)
-        const state = await page.evaluate(`({ pathname: location.pathname, search: location.search, activeView: [...document.querySelectorAll('.activity-bar__item[aria-current="page"], .bottom-nav__item[aria-current="page"]')].find(item => item.getClientRects().length > 0)?.textContent?.trim() ?? '', alert: document.querySelector('[role="alert"]')?.textContent?.trim() ?? '', requests: window.remoteDeviceRequests, text: document.body.innerText })`, (value: unknown) => { const record = decodeRecord(value); return { ...record, pathname: (decodeString)(record["pathname"]), search: (decodeString)(record["search"]), activeView: (decodeString)(record["activeView"]), alert: (decodeString)(record["alert"]), requests: (decodeArray((value: unknown) => { const record = decodeRecord(value); return { ...record, deviceID: (decodeString)(record["deviceID"]), operation: (decodeString)(record["operation"]) } }))(record["requests"]), text: (decodeString)(record["text"]) } })
+        const conversationText = await page.evaluate(`document.body.innerText`, decodeString)
+        await page.evaluate(`document.querySelector('.top-bar__switcher').click()`)
+        for (let attempt = 0; attempt < 40 && !await page.evaluate(`document.querySelector('.overlay--sessions-sheet[open] .destinations [aria-current="page"]') !== null`); attempt += 1) await Bun.sleep(50)
+        const state = await page.evaluate(`({ pathname: location.pathname, search: location.search, activeView: document.querySelector('.overlay--sessions-sheet .destinations [aria-current="page"] .destinations__label')?.textContent?.trim() ?? '', alert: document.querySelector('[role="alert"]')?.textContent?.trim() ?? '', requests: window.remoteDeviceRequests })`, (value: unknown) => { const record = decodeRecord(value); return { ...record, pathname: (decodeString)(record["pathname"]), search: (decodeString)(record["search"]), activeView: (decodeString)(record["activeView"]), alert: (decodeString)(record["alert"]), requests: (decodeArray((value: unknown) => { const record = decodeRecord(value); return { ...record, deviceID: (decodeString)(record["deviceID"]), operation: (decodeString)(record["operation"]) } }))(record["requests"]) } })
         expect(state.pathname).toBe("/remote/session")
         expect(state.search).toContain("session_id=ses_fixture")
         expect(state.search).toContain("device_id=dev_studio")
-        expect(state.activeView).toBe("Sessions")
+        expect(state.activeView).toBe("Chat")
         expect(state.alert).toBe(expectedAlert)
         expect(state.requests).toEqual([])
-        expect(state.text).not.toContain("ycoding remote connect")
+        expect(conversationText).not.toContain("ycoding remote connect")
       } finally { await page.close() }
     }
   }, 30_000)
@@ -80,9 +83,11 @@ describe("machine settings row", () => {
       try {
         await page.setViewport(width, height)
         await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?scenario=conversation-workspace-${width === 1440 ? 1440 : 390}`)
-        for (let attempt = 0; attempt < 40 && !await page.evaluate(`document.querySelector('.remote-connection') !== null`); attempt += 1) await Bun.sleep(50)
-        expect(await page.evaluate(`document.querySelector('.app-header [aria-label="Machine"]') === null && document.querySelector('.app-header .remote-connection') !== null`)).toBe(true)
-        await page.evaluate(`document.querySelector('a[href="/remote/settings"]')?.click()`)
+        for (let attempt = 0; attempt < 120 && !await page.evaluate(`document.querySelector('.top-bar__end .remote-connection') !== null`); attempt += 1) await Bun.sleep(50)
+        expect(await page.evaluate(`document.querySelector('.top-bar [aria-label="Machine"]') === null && document.querySelector('.top-bar__end .remote-connection') !== null`)).toBe(true)
+        await page.evaluate(`document.querySelector('.top-bar__switcher').click()`)
+        for (let attempt = 0; attempt < 40 && !await page.evaluate(`document.querySelector('.overlay--sessions-sheet[open] .destinations a[data-destination="settings"]') !== null`); attempt += 1) await Bun.sleep(50)
+        await page.evaluate(`document.querySelector('.overlay--sessions-sheet .destinations a[data-destination="settings"]').click()`)
         for (let attempt = 0; attempt < 40 && !await page.evaluate(`document.querySelector('#device-settings') !== null`); attempt += 1) await Bun.sleep(50)
         const current = `[...document.querySelectorAll('[aria-labelledby="machine-settings"] .machine-row__item[aria-current="true"] .machine-row__name')].map(name => name.textContent.trim()).join()`
         expect(await page.evaluate(current)).toBe("Studio Mac")

@@ -8,6 +8,7 @@ pub use usage_journey::usage_journey;
 mod plugins;
 pub use plugins::plugins_recovery;
 
+mod pages;
 mod paging;
 pub use paging::paging_journey;
 mod review;
@@ -18,6 +19,26 @@ const REFERENCE: (u16, u16) = (1440, 900);
 type Geometry = BTreeMap<String, [f32; 4]>;
 thread_local! {
     static GEOMETRY: RefCell<Option<Geometry>> = const { RefCell::new(None) };
+    static MIRROR_COMPOSER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static WIRES: RefCell<BTreeMap<String, Vec<[f32; 2]>>> = const { RefCell::new(BTreeMap::new()) };
+    static PAINTS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+}
+
+pub(crate) fn record_paint(name: &str) {
+    PAINTS.with(|paints| paints.borrow_mut().push(name.to_owned()));
+}
+
+pub(crate) fn record_wire(name: &str, points: &[(f32, f32)]) {
+    WIRES.with(|wires| {
+        wires.borrow_mut().insert(
+            name.to_owned(),
+            points.iter().map(|(x, y)| [*x, *y]).collect(),
+        );
+    });
+}
+
+pub(super) fn mirror_composer() -> bool {
+    MIRROR_COMPOSER.get()
 }
 
 pub(crate) fn probing() -> bool {
@@ -25,6 +46,8 @@ pub(crate) fn probing() -> bool {
 }
 
 pub(super) fn start_frame() {
+    WIRES.with(|wires| wires.borrow_mut().clear());
+    PAINTS.with(|paints| paints.borrow_mut().clear());
     GEOMETRY.with(|geometry| {
         if let Some(bounds) = geometry.borrow_mut().as_mut() {
             bounds.clear();
@@ -49,11 +72,11 @@ pub(crate) fn record(name: &str, bounds: Bounds<gpui::Pixels>) {
 }
 
 pub fn parse_viewport(value: &str) -> Result<(u16, u16), String> {
-    let invalid = || "viewport must be WIDTHxHEIGHT within 1000×600 and 2560×1600".to_owned();
+    let invalid = || "viewport must be WIDTHxHEIGHT within 1000×600 and 2560×4000".to_owned();
     let (width, height) = value.split_once('x').ok_or_else(invalid)?;
     let width = width.parse().map_err(|_| invalid())?;
     let height = height.parse().map_err(|_| invalid())?;
-    if !(1000..=2560).contains(&width) || !(600..=1600).contains(&height) {
+    if !(1000..=2560).contains(&width) || !(600..=4000).contains(&height) {
         return Err(invalid());
     }
     Ok((width, height))
@@ -64,6 +87,13 @@ const DIRECTORY: &str = "/synthetic/repo";
 const PROMPT: &str = "Please execute the virtual scroll test suite and verify that cursor pagination does not break reverse sorting when filter tags are updated. Then run the build step to confirm tree-shaking works.";
 const REPLY: &str = "Running regression test on virtual scroll indices. Waiting for the bundle compiler to confirm no duplicate DOM nodes are emitted.";
 const DRAFT: &str = "Also inspect the SQLite journal mode after hot reload.";
+const ATELIER_FIRST_PROMPT: &str =
+    "Audit the cursor pagination of the Session list and report which page boundaries drop a row.";
+const ATELIER_FIRST_ANSWER: &str = "Two boundaries drop a row: the first page when a filter tag changes, and the last page when the cursor equals the final sort key. Both are fixed in the paging module.";
+const ATELIER_PROMPT: &str = "Fix the reverse-sort paging defect, run the virtual scroll test suite and confirm the bundle still tree-shakes.";
+const ATELIER_REPLY: &str = "Reverse sorting now carries the cursor through filter changes. The suite is running and the bundle check waits on one permission.";
+const ATELIER_PATCH: &str = "diff --git a/src/page.ts b/src/page.ts\n--- a/src/page.ts\n+++ b/src/page.ts\n@@ -41,7 +41,9 @@ export function nextPage(cursor: Cursor) {\n   const key = cursor.key\n-  return rows.filter((row) => row.key > key)\n+  return cursor.reverse\n+    ? rows.filter((row) => row.key < key)\n+    : rows.filter((row) => row.key > key)\n }";
+const ATELIER_SECOND_PATCH: &str = "diff --git a/test/page.test.ts b/test/page.test.ts\n--- a/test/page.test.ts\n+++ b/test/page.test.ts\n@@ -12,3 +12,6 @@ describe(\"nextPage\", () => {\n+  test(\"reverse order keeps the cursor across a filter change\", () => {\n+    expect(nextPage({ key: 9, reverse: true })).toHaveLength(8)\n+  })\n })";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Scene {
@@ -72,9 +102,82 @@ enum Scene {
     NewChat,
     ContextMeter,
     ContextBreakdown,
+    AtelierDefault,
+    AtelierCanvas,
+    AtelierDaylight,
+    AtelierFocus,
+    AtelierFocusDetails,
+    AtelierProcessing,
+    AtelierCompanionWindow,
+    AtelierTimeline,
+    AtelierTimelineV2,
+    AtelierHome,
+    AtelierHomeV2,
+    AtelierSwitcher,
+    AtelierSettings,
+    AtelierUsage,
+    AtelierProjects,
+    AtelierWorkspaces,
+    AtelierTeam,
+    AtelierSessions,
+    AtelierDots,
+    AtelierGates,
+    AtelierPalette,
+    AtelierPaletteCalm,
+    AtelierPaletteEmpty,
+}
+
+const PALETTE_QUERIES: [&str; 6] = ["", "v", "vi", "vie", "view", "viewz"];
+
+fn palette_listing(desktop: &Desktop) -> serde_json::Value {
+    if !desktop.palette.is_open() {
+        return serde_json::Value::Null;
+    }
+    let actions = desktop.palette_actions();
+    let sections = palette::sections(&actions, &desktop.palette.query);
+    serde_json::json!({
+        "query": desktop.palette.query,
+        "active": desktop.palette.active,
+        "sections": sections.iter().map(|(group, rows)| serde_json::json!({
+            "group": group.label(),
+            "rows": rows.iter().map(|action| serde_json::json!({
+                "id": action.id,
+                "label": action.label,
+                "shortcut": action.shortcut,
+            })).collect::<Vec<_>>(),
+        })).collect::<Vec<_>>(),
+    })
 }
 
 impl Scene {
+    fn palette_open(self) -> bool {
+        matches!(
+            self,
+            Self::AtelierPalette | Self::AtelierPaletteCalm | Self::AtelierPaletteEmpty
+        )
+    }
+
+    fn atelier(self) -> Option<Option<crate::atelier::View>> {
+        match self {
+            Self::AtelierDefault | Self::AtelierTeam => Some(None),
+            Self::AtelierCanvas
+            | Self::AtelierDaylight
+            | Self::AtelierSwitcher
+            | Self::AtelierGates => Some(Some(crate::atelier::View::Canvas)),
+            Self::AtelierFocus
+            | Self::AtelierFocusDetails
+            | Self::AtelierProcessing
+            | Self::AtelierCompanionWindow
+            | Self::AtelierPalette
+            | Self::AtelierPaletteCalm
+            | Self::AtelierPaletteEmpty => Some(Some(crate::atelier::View::Focus)),
+            Self::AtelierTimeline | Self::AtelierTimelineV2 => {
+                Some(Some(crate::atelier::View::Timeline))
+            }
+            _ => None,
+        }
+    }
+
     fn parse(value: &str) -> Result<Self, String> {
         match value {
             "streaming" => Ok(Self::Streaming),
@@ -82,16 +185,101 @@ impl Scene {
             "new-chat" => Ok(Self::NewChat),
             "context-meter" => Ok(Self::ContextMeter),
             "context-breakdown" => Ok(Self::ContextBreakdown),
+            "atelier-default" => Ok(Self::AtelierDefault),
+            "atelier-canvas" => Ok(Self::AtelierCanvas),
+            "atelier-daylight" => Ok(Self::AtelierDaylight),
+            "atelier-focus" => Ok(Self::AtelierFocus),
+            "atelier-focus-details" => Ok(Self::AtelierFocusDetails),
+            "atelier-processing" => Ok(Self::AtelierProcessing),
+            "atelier-companion-window" => Ok(Self::AtelierCompanionWindow),
+            "atelier-timeline" => Ok(Self::AtelierTimeline),
+            "atelier-timeline-v2" => Ok(Self::AtelierTimelineV2),
+            "atelier-home" => Ok(Self::AtelierHome),
+            "atelier-home-v2" => Ok(Self::AtelierHomeV2),
+            "atelier-switcher" => Ok(Self::AtelierSwitcher),
+            "atelier-settings" => Ok(Self::AtelierSettings),
+            "atelier-usage" => Ok(Self::AtelierUsage),
+            "atelier-projects" => Ok(Self::AtelierProjects),
+            "atelier-workspaces" => Ok(Self::AtelierWorkspaces),
+            "atelier-team" => Ok(Self::AtelierTeam),
+            "atelier-sessions" => Ok(Self::AtelierSessions),
+            "atelier-dots" => Ok(Self::AtelierDots),
+            "atelier-gates" => Ok(Self::AtelierGates),
+            "atelier-palette" => Ok(Self::AtelierPalette),
+            "atelier-palette-calm" => Ok(Self::AtelierPaletteCalm),
+            "atelier-palette-empty" => Ok(Self::AtelierPaletteEmpty),
             _ => Err("unknown visual scene".into()),
         }
     }
 
+    fn themed(name: &str) -> Result<(Self, bool), String> {
+        match Self::parse(name) {
+            Ok(scene) => Ok((scene, scene == Self::AtelierDaylight)),
+            Err(error) => name
+                .strip_suffix("-daylight")
+                .and_then(|base| Self::parse(base).ok())
+                .map(|scene| (scene, true))
+                .ok_or(error),
+        }
+    }
+
     fn state(self) -> State {
-        let mut state = State::default();
-        state.page = if self == Self::Settings {
-            Page::Settings
-        } else {
-            Page::Chat
+        match self {
+            Self::AtelierHome => return pages::connected(Page::Chat),
+            Self::AtelierHomeV2 => return home_state(),
+            Self::AtelierSettings => return pages::settings(),
+            Self::AtelierUsage => return pages::usage(),
+            Self::AtelierProjects => return pages::projects(),
+            Self::AtelierWorkspaces => return pages::workspaces(),
+            Self::AtelierSessions => return pages::sessions(),
+            Self::AtelierDots => return pages::dots(),
+            Self::AtelierTeam => {
+                let mut state = atelier_state();
+                state.page = Page::Team;
+                return state;
+            }
+            _ => {}
+        }
+        if self == Self::AtelierFocusDetails {
+            return focus_details_state();
+        }
+        if self == Self::AtelierGates {
+            return gates_state();
+        }
+        if matches!(
+            self,
+            Self::AtelierPaletteCalm | Self::AtelierPaletteEmpty | Self::AtelierProcessing
+        ) {
+            let mut state = atelier_state();
+            if self == Self::AtelierProcessing {
+                if let Some(session) = state.chat.session.as_mut() {
+                    session.waiting = false;
+                }
+                if let Read::Ready(page) = &mut state.sessions {
+                    for row in &mut page.value.items {
+                        row.waiting = false;
+                    }
+                }
+            }
+            state.chat.requests = Read::Ready(ui::AtRevision {
+                revision: 1,
+                value: Vec::new(),
+            });
+            return state;
+        }
+        if self == Self::AtelierTimelineV2 {
+            return timeline_state();
+        }
+        if self.atelier().is_some() {
+            return atelier_state();
+        }
+        let mut state = State {
+            page: if self == Self::Settings {
+                Page::Settings
+            } else {
+                Page::Chat
+            },
+            ..Default::default()
         };
         state.connection.phase = ui::ConnectionPhase::Ready {
             revision: 1,
@@ -231,9 +419,478 @@ impl Scene {
             subagent_next: None,
             unattributed_shell_count: 0,
         });
+        companion.context = fixture_context();
         state.companion = Some(companion);
         state
     }
+}
+
+fn fixture_png() -> Vec<u8> {
+    const WIDTH: u32 = 320;
+    const HEIGHT: u32 = 180;
+    let mut raw = Vec::with_capacity((HEIGHT * (1 + WIDTH * 3)) as usize);
+    for y in 0..HEIGHT {
+        raw.push(0);
+        for x in 0..WIDTH {
+            let grid = x % 40 == 0 || y % 40 == 0;
+            let inside = (x as i32 - 190).pow(2) + (y as i32 - 90).pow(2) < 52 * 52;
+            let pixel = match (grid, inside) {
+                (_, true) => [214, 112, 84],
+                (true, false) => [118, 140, 178],
+                _ => [
+                    (28 + x * 40 / WIDTH) as u8,
+                    (44 + y * 50 / HEIGHT) as u8,
+                    (82 + x * 60 / WIDTH) as u8,
+                ],
+            };
+            raw.extend_from_slice(&pixel);
+        }
+    }
+    let mut zlib = vec![0x78, 0x01];
+    let blocks = raw.chunks(65_535).collect::<Vec<_>>();
+    for (index, block) in blocks.iter().enumerate() {
+        zlib.push(u8::from(index + 1 == blocks.len()));
+        zlib.extend_from_slice(&(block.len() as u16).to_le_bytes());
+        zlib.extend_from_slice(&(!(block.len() as u16)).to_le_bytes());
+        zlib.extend_from_slice(block);
+    }
+    let (mut low, mut high) = (1u32, 0u32);
+    for byte in &raw {
+        low = (low + u32::from(*byte)) % 65_521;
+        high = (high + low) % 65_521;
+    }
+    zlib.extend_from_slice(&((high << 16) | low).to_be_bytes());
+    let chunk = |png: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]| {
+        png.extend_from_slice(&(data.len() as u32).to_be_bytes());
+        let mut crc = u32::MAX;
+        for byte in kind.iter().chain(data) {
+            crc ^= u32::from(*byte);
+            for _ in 0..8 {
+                crc = (crc >> 1) ^ (0xEDB8_8320 & 0u32.wrapping_sub(crc & 1));
+            }
+        }
+        png.extend_from_slice(kind);
+        png.extend_from_slice(data);
+        png.extend_from_slice(&(!crc).to_be_bytes());
+    };
+    let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+    let mut header = Vec::new();
+    header.extend_from_slice(&WIDTH.to_be_bytes());
+    header.extend_from_slice(&HEIGHT.to_be_bytes());
+    header.extend_from_slice(&[8, 2, 0, 0, 0]);
+    chunk(&mut png, b"IHDR", &header);
+    chunk(&mut png, b"IDAT", &zlib);
+    chunk(&mut png, b"IEND", &[]);
+    png
+}
+
+fn fixture_context() -> Read<model::Context> {
+    Read::Ready(model::Context {
+        policy: Ok(model::SessionPolicy {
+            configured_modes: None,
+            goal: None,
+            goal_accepted: None,
+            goal_request: None,
+            revision: Some(1),
+            permissions: "manual".into(),
+            guardrails: "manual".into(),
+            answers: "manual".into(),
+            deferred: false,
+            execution: ui::ExecutionMode::Sandboxed,
+        }),
+        defaults: Err("Defaults are not part of this fixture.".into()),
+        guardrails: Err("Guardrails are not part of this fixture.".into()),
+        sections: Vec::new(),
+    })
+}
+
+fn atelier_state() -> State {
+    let png = fixture_png();
+    let digest: String = ring::digest::digest(&ring::digest::SHA256, &png)
+        .as_ref()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    let mut state = State {
+        page: Page::Chat,
+        ..Default::default()
+    };
+    state.connection.phase = ui::ConnectionPhase::Ready {
+        revision: 1,
+        version: "synthetic fixture".into(),
+        pid: 101,
+    };
+    let session = ui::SessionRow {
+        id: SESSION_ID.into(),
+        title: SESSION_TITLE.into(),
+        directory: Some(DIRECTORY.into()),
+        parent_id: None,
+        origin: None,
+        activity: 2,
+        archived: false,
+        pinned: false,
+        ordinary: true,
+        status_known: true,
+        running: true,
+        waiting: true,
+    };
+    state.sessions = Read::Ready(ui::AtRevision {
+        revision: 1,
+        value: ui::SessionPage {
+            items: pages::rows(),
+            next: None,
+        },
+    });
+    state.models = pages::models(ui::ModelSource::Session(SESSION_ID.into()));
+    state.chat.selected_session = Some(session.id.clone());
+    state.chat.session = Some(session);
+    let prompt = |id: &str, created: u64, text: &str, parts: Vec<ui::MessagePart>| ui::Message {
+        id: id.into(),
+        created,
+        streaming: false,
+        author: "You".into(),
+        text: text.into(),
+        from_user: true,
+        delivery: ui::DeliveryStatus::Read,
+        parts: [vec![ui::MessagePart::Text(text.into())], parts].concat(),
+    };
+    let reply =
+        |id: &str, created: u64, streaming: bool, text: &str, parts: Vec<ui::MessagePart>| {
+            ui::Message {
+                id: id.into(),
+                created,
+                streaming,
+                author: "build".into(),
+                text: text.into(),
+                from_user: false,
+                delivery: ui::DeliveryStatus::Sent,
+                parts: [parts, vec![ui::MessagePart::Text(text.into())]].concat(),
+            }
+        };
+    let delegated = |id: &str, child: &str| ui::MessagePart::Tool {
+        id: id.into(),
+        name: "subagent".into(),
+        status: "completed".into(),
+        input: r#"{"description":"Check the paging boundaries"}"#.into(),
+        content: Vec::new(),
+        executed: None,
+        time: ui::ToolTime::default(),
+        structured: Some(format!(r#"{{"sessionID":"{child}"}}"#)),
+        result: None,
+        error: None,
+    };
+    let shell = |id: &str, command: &str, status: &str| ui::MessagePart::Tool {
+        id: id.into(),
+        name: "shell".into(),
+        status: status.into(),
+        input: format!(r#"{{"command":"{command}"}}"#),
+        content: Vec::new(),
+        executed: None,
+        time: ui::ToolTime::default(),
+        structured: None,
+        result: None,
+        error: None,
+    };
+    state.chat.transcript = Read::Ready(ui::AtRevision {
+        revision: 1,
+        value: vec![
+            prompt(
+                "msg_atelier_prompt_1",
+                100,
+                ATELIER_FIRST_PROMPT,
+                Vec::new(),
+            ),
+            reply(
+                "msg_atelier_reply_1",
+                140,
+                false,
+                ATELIER_FIRST_ANSWER,
+                vec![delegated("part_audit", "ses_child_audit")],
+            ),
+            prompt(
+                "msg_atelier_prompt_2",
+                240,
+                ATELIER_PROMPT,
+                vec![
+                    ui::MessagePart::Attachment {
+                        name: "reverse-sort.png".into(),
+                        mime: "image/png".into(),
+                        digest: digest.clone(),
+                        bytes: png.len() as u64,
+                    },
+                    ui::MessagePart::Attachment {
+                        name: "restored-notes.txt".into(),
+                        mime: "text/plain".into(),
+                        digest: "a".repeat(64),
+                        bytes: 4,
+                    },
+                ],
+            ),
+            reply(
+                "msg_atelier_reply_2",
+                300,
+                true,
+                ATELIER_REPLY,
+                vec![
+                    ui::MessagePart::Reasoning("Synthetic reasoning summary".into()),
+                    tool("part_read", "read", r#"{"path":"src/page.ts"}"#),
+                    delegated("part_build", "ses_child_build"),
+                    shell("part_suite", "bun test test/page.test.ts", "completed"),
+                    shell("part_bundle", "bun run build", "running"),
+                ],
+            ),
+        ],
+    });
+    let child = |id: &str, title: &str, status: &str, created: u64, progress: &str| ui::TeamChild {
+        session_id: id.into(),
+        title: title.into(),
+        status: status.into(),
+        agent: Some("explore".into()),
+        model: Some("fixture-model".into()),
+        provider: Some("fixture-provider".into()),
+        created: Some(created),
+        updated: Some(created + 20),
+        progress: Some(progress.into()),
+        tokens: Some(12_400),
+        ..Default::default()
+    };
+    state.team = Read::Ready(ui::AtRevision {
+        revision: 1,
+        value: ui::Team {
+            session_id: SESSION_ID.into(),
+            total: 3,
+            active: 2,
+            children: vec![
+                child(
+                    "ses_child_audit",
+                    "Audit page boundaries",
+                    "completed",
+                    110,
+                    "Two boundaries drop a row.",
+                ),
+                child(
+                    "ses_child_build",
+                    "Verify the bundle",
+                    "running",
+                    260,
+                    "Waiting for the bundler.",
+                ),
+                child(
+                    "ses_child_docs",
+                    "Update paging notes",
+                    "running",
+                    270,
+                    "Reading the paging guide.",
+                ),
+            ],
+            ..Default::default()
+        },
+    });
+    state.chat.captured_origins = Read::Ready(Arc::new(crate::captured_origin::CapturedOrigins {
+        owner: model::Owner {
+            revision: 1,
+            generation: 1,
+            session: SESSION_ID.into(),
+        },
+        groups: vec![crate::captured_origin::Group {
+            message: "msg_atelier_reply_2".into(),
+            path: "src/page.ts".into(),
+            status: "modified".into(),
+            additions: 4,
+            deletions: 1,
+            files: vec![
+                crate::captured_origin::File {
+                    path: "src/page.ts".into(),
+                    patch: Some(ATELIER_PATCH.into()),
+                },
+                crate::captured_origin::File {
+                    path: "test/page.test.ts".into(),
+                    patch: Some(ATELIER_SECOND_PATCH.into()),
+                },
+            ],
+        }],
+        partial: false,
+    }));
+    state.chat.cost = Read::Ready(ui::AtRevision {
+        revision: 1,
+        value: crate::usage::Spend::Priced(0.14),
+    });
+    state.chat.requests = Read::Ready(ui::AtRevision {
+        revision: 1,
+        value: vec![ui::PendingRequest {
+            id: "req_bundle".into(),
+            owner_session_id: "ses_child_build".into(),
+            title: "Run bun run build".into(),
+            details: ui::DisplayValue::Text("bun run build".into()),
+            kind: ui::RequestKind::Permission { allow_always: true },
+            created: Some(290),
+        }],
+    });
+    state.chat.pending_inputs = Read::Ready(ui::AtRevision {
+        revision: 1,
+        value: Vec::new(),
+    });
+    state.chat.image_preview = Some(ui::ImagePreview {
+        session_id: SESSION_ID.into(),
+        message_id: "msg_atelier_prompt_2".into(),
+        digest,
+        status: ui::ImageStatus::Ready {
+            mime: "image/png".into(),
+            bytes: png.into(),
+        },
+    });
+    let owner = model::Owner::current(&state).expect("atelier fixture owner");
+    let mut companion = model::Snapshot::new(owner);
+    companion.context = fixture_context();
+    state.companion = Some(companion);
+    state
+}
+
+fn focus_details_state() -> State {
+    let mut state = atelier_state();
+    if let Read::Ready(transcript) = &mut state.chat.transcript {
+        for part in transcript
+            .value
+            .iter_mut()
+            .flat_map(|message| message.parts.iter_mut())
+        {
+            if let ui::MessagePart::Tool { id, time, .. } = part {
+                *time = match id.as_str() {
+                    "part_read" => ui::ToolTime {
+                        created: Some(1_000),
+                        ran: Some(1_020),
+                        completed: Some(1_200),
+                    },
+                    "part_build" => ui::ToolTime {
+                        created: Some(1_300),
+                        ran: Some(1_300),
+                        completed: Some(13_700),
+                    },
+                    "part_suite" => ui::ToolTime {
+                        created: Some(13_800),
+                        ran: Some(13_800),
+                        completed: Some(15_600),
+                    },
+                    "part_bundle" => ui::ToolTime {
+                        created: Some(15_700),
+                        ran: Some(15_700),
+                        completed: None,
+                    },
+                    _ => *time,
+                };
+            }
+        }
+    }
+    state
+}
+
+const HOME_NOW: u64 = 1_765_526_400_000;
+const HOME_HOUR: u32 = 19;
+
+fn home_state() -> State {
+    let mut state = pages::connected(Page::Chat);
+    if let Read::Ready(sessions) = &mut state.sessions {
+        for (row, ago) in sessions.value.items.iter_mut().zip([
+            40_000,
+            14 * 60_000,
+            3 * 3_600_000,
+            26 * 3_600_000,
+            4 * 86_400_000,
+        ]) {
+            row.activity = HOME_NOW - ago;
+        }
+    }
+    state
+}
+
+const TIMELINE_START: u64 = 1_765_440_000_000;
+
+fn timeline_state() -> State {
+    let mut state = atelier_state();
+    let at = |seconds: u64| TIMELINE_START + seconds * 1000;
+    if let Read::Ready(transcript) = &mut state.chat.transcript {
+        for message in &mut transcript.value {
+            message.created = at(match message.id.as_str() {
+                "msg_atelier_prompt_1" => 0,
+                "msg_atelier_reply_1" => 40,
+                "msg_atelier_prompt_2" => 120,
+                _ => 190,
+            });
+            for part in &mut message.parts {
+                if let ui::MessagePart::Tool { id, time, .. } = part {
+                    let started = match id.as_str() {
+                        "part_read" => 128,
+                        "part_suite" => 160,
+                        "part_bundle" => 176,
+                        _ => continue,
+                    };
+                    time.created = Some(at(started));
+                }
+            }
+        }
+    }
+    if let Read::Ready(team) = &mut state.team {
+        for child in &mut team.value.children {
+            let (created, updated) = match child.session_id.as_str() {
+                "ses_child_audit" => (10, 30),
+                "ses_child_build" => (140, 185),
+                _ => (150, 172),
+            };
+            child.created = Some(at(created));
+            child.updated = Some(at(updated));
+            if child.session_id == "ses_child_docs" {
+                child.status = "completed".into();
+                child.progress = Some("Paging guide updated.".into());
+            }
+        }
+    }
+    if let Read::Ready(requests) = &mut state.chat.requests {
+        for request in &mut requests.value {
+            request.created = Some(at(181));
+        }
+    }
+    state
+}
+
+fn gates_state() -> State {
+    let mut state = atelier_state();
+    let request = |id: &str, owner: &str, title: &str, kind, created| ui::PendingRequest {
+        id: id.into(),
+        owner_session_id: owner.into(),
+        title: title.into(),
+        details: ui::DisplayValue::Text(title.into()),
+        kind,
+        created: Some(created),
+    };
+    state.chat.requests = Read::Ready(ui::AtRevision {
+        revision: 1,
+        value: vec![
+            request(
+                "req_bundle",
+                "ses_child_build",
+                "Run bun run build",
+                ui::RequestKind::Permission { allow_always: true },
+                290,
+            ),
+            request(
+                "req_secret",
+                SESSION_ID,
+                "Read .env to compare settings",
+                ui::RequestKind::Guardrail,
+                291,
+            ),
+            request(
+                "req_scope",
+                "ses_child_build",
+                "Which package should the build target?",
+                ui::RequestKind::ChildQuestion {
+                    parent_id: "part_build".into(),
+                },
+                292,
+            ),
+        ],
+    });
+    state
 }
 
 fn tool(id: &str, name: &str, input: &str) -> ui::MessagePart {
@@ -266,42 +923,46 @@ impl Application for Fixture {
     fn shutdown(&self) {}
 }
 
-fn validate_context_meter_geometry(geometry: &Geometry) -> Result<[f32; 4], String> {
+fn validate_context_meter_geometry(geometry: &Geometry) -> Result<(), String> {
     let bounds = |id: &str| {
         geometry
             .get(id)
             .copied()
             .ok_or_else(|| format!("Context meter fixture is missing {id}"))
     };
-    let header = bounds("main-header")?;
+    let footer = bounds("status-footer")?;
     let button = bounds("companion-context")?;
-    let ring = bounds("companion-context-ring")?;
     let values = bounds("companion-context-values")?;
-    let within_button = |part: [f32; 4]| {
-        part[0] >= button[0]
-            && part[1] >= button[1]
-            && part[0] + part[2] <= button[0] + button[2]
-            && part[1] + part[3] <= button[1] + button[3]
+    let inside = |part: [f32; 4], outer: [f32; 4]| {
+        part[0] >= outer[0]
+            && part[1] >= outer[1]
+            && part[0] + part[2] <= outer[0] + outer[2]
+            && part[1] + part[3] <= outer[1] + outer[3]
     };
-    if button[1] < header[1]
-        || button[1] + button[3] > header[1] + header[3]
-        || ring[2] != 24.
-        || ring[3] != 24.
-        || values[0] < ring[0] + ring[2]
-        || values[2] <= 0.
-        || values[3] < 24.
-        || !within_button(ring)
-        || !within_button(values)
-    {
+    if !inside(button, footer) || !inside(values, button) || values[2] <= 0. {
         return Err(format!(
-            "Context meter geometry mismatch. Button {button:?}, ring {ring:?}, values {values:?}"
+            "Context meter geometry mismatch. Footer {footer:?}, button {button:?}, values {values:?}"
         ));
     }
-    Ok(ring)
+    Ok(())
 }
 
 pub fn capture(scene_name: &str, output: PathBuf, viewport: Option<&str>) -> Result<(), String> {
-    let scene = Scene::parse(scene_name)?;
+    capture_frames(scene_name, output, viewport, None)
+}
+
+/// Writes `frame-NNN.png` for each of `frames` advancing animation clock values spaced `frame_ms`
+/// apart (the pulse clock is driven directly, never by wall time) before the normal capture.
+pub fn capture_frames(
+    scene_name: &str,
+    output: PathBuf,
+    viewport: Option<&str>,
+    frames: Option<(usize, f64)>,
+) -> Result<(), String> {
+    let (base, animated) = scene_name
+        .strip_suffix("-motion")
+        .map_or((scene_name, false), |base| (base, true));
+    let (scene, light) = Scene::themed(base)?;
     let requested = viewport
         .map(parse_viewport)
         .transpose()?
@@ -321,6 +982,8 @@ pub fn capture(scene_name: &str, output: PathBuf, viewport: Option<&str>) -> Res
     let result = outcome.clone();
     gpui_platform::application().run(move |cx| {
         GEOMETRY.with(|geometry| *geometry.borrow_mut() = Some(BTreeMap::new()));
+        MIRROR_COMPOSER.set(true);
+        shell::fix_clock(HOME_HOUR, HOME_NOW);
         cx.set_quit_mode(QuitMode::Explicit);
         let app: Rc<dyn Application> = Rc::new(Fixture(Arc::new(scene.state())));
         let bounds = Bounds::centered(None, window_size, cx);
@@ -341,16 +1004,27 @@ pub fn capture(scene_name: &str, output: PathBuf, viewport: Option<&str>) -> Res
                     match Desktop::new(app, layout, window, cx) {
                         Ok(mut desktop) => {
                             desktop.appearance = presentation::Presentation {
-                                theme: "dark",
-                                animations: false,
+                                theme: if light { "light" } else { "dark" },
+                                animations: animated,
                                 ..Default::default()
                             };
-                            desktop.layout = Layout {
-                                list_width: None,
-                                list_collapsed: false,
-                            };
                             desktop.companion.state.open = false;
+                            desktop.companion.owner = model::Owner::current(&desktop.state);
                             desktop.apply_theme(cx);
+                            if let Some(Some(view)) = scene.atelier() {
+                                desktop.atelier_view = view;
+                            }
+                            if scene == Scene::AtelierHomeV2 {
+                                desktop.draft.directory = Some("/workspace/ycoding".into());
+                            }
+                            desktop.atelier_switcher = scene == Scene::AtelierSwitcher;
+                            if scene.palette_open() {
+                                desktop.palette.open();
+                            }
+                            if scene == Scene::AtelierPaletteEmpty {
+                                desktop.palette.set_query("zzz".into());
+                            }
+                            desktop.atelier_details = scene == Scene::AtelierFocusDetails;
                             if scene == Scene::Streaming {
                                 desktop.companion.state.open = true;
                                 desktop.companion.state.tab = model::Tab::Running;
@@ -380,6 +1054,36 @@ pub fn capture(scene_name: &str, output: PathBuf, viewport: Option<&str>) -> Res
             cx.background_executor()
                 .timer(Duration::from_millis(750))
                 .await;
+            let companion = if scene == Scene::AtelierCompanionWindow {
+                let _ = window.update(cx, |root, window, cx| {
+                    if let Some(desktop) = root.0.as_mut() {
+                        desktop.open_companion_window(window, cx);
+                    }
+                });
+                cx.background_executor().timer(Duration::from_millis(500)).await;
+                match window.update(cx, |root, _, _| root.0.as_ref().and_then(|desktop| desktop.companion_window)) {
+                    Ok(Some(handle)) => Some(handle),
+                    _ => {
+                        *result.borrow_mut() = Err("The companion window did not open".into());
+                        cx.update(|cx| cx.quit());
+                        return;
+                    }
+                }
+            } else {
+                None
+            };
+            if scene == Scene::AtelierFocusDetails {
+                let _ = window.update(cx, |root, window, _| {
+                    if let Some(desktop) = root.0.as_ref() {
+                        let end = desktop.scroll.max_offset().y;
+                        desktop.scroll.set_offset(gpui::point(px(0.), -end));
+                    }
+                    window.refresh();
+                });
+                cx.background_executor()
+                    .timer(Duration::from_millis(200))
+                    .await;
+            }
             if scene == Scene::ContextBreakdown {
                 use gpui::{MouseButton, MouseDownEvent, MouseUpEvent, PlatformInput};
                 let pressed = window.update(cx, |_, window, cx| {
@@ -406,9 +1110,45 @@ pub fn capture(scene_name: &str, output: PathBuf, viewport: Option<&str>) -> Res
                 }
                 cx.background_executor().timer(Duration::from_millis(500)).await;
             }
+            if let Some((count, frame_ms)) = frames {
+                for index in 0..count {
+                    motion::set_clock(Some(Duration::from_secs_f64(index as f64 * frame_ms / 1000.)));
+                    let _ = window.update(cx, |root, window, cx| {
+                        if let Some(desktop) = root.0.as_mut()
+                            && scene.palette_open()
+                        {
+                            desktop.palette.set_query(
+                                PALETTE_QUERIES[index * PALETTE_QUERIES.len() / count].into(),
+                            );
+                        }
+                        window.refresh();
+                        cx.notify();
+                    });
+                    cx.background_executor().timer(Duration::from_millis(60)).await;
+                    let image = window.update(cx, |_, window, _| window.render_to_image());
+                    let saved = match image {
+                        Ok(Ok(image)) => image
+                            .save(output.join(format!("frame-{index:03}.png")))
+                            .map_err(|error| error.to_string()),
+                        Ok(Err(error)) => Err(error.to_string()),
+                        Err(error) => Err(error.to_string()),
+                    };
+                    if let Err(error) = saved {
+                        *result.borrow_mut() = Err(format!("capture frame {index}: {error}"));
+                        cx.update(|cx| cx.quit());
+                        return;
+                    }
+                }
+                motion::set_clock(None);
+            }
             let capture = window.update(cx, |root, window, cx| {
                 let desktop = root.0.as_ref()?;
                 let docked = (scene == Scene::Streaming).then_some(desktop.companion.docked);
+                let desktop_view = scene.atelier().map(|_| desktop.atelier_view.label());
+                let listing = (
+                    palette_listing(desktop),
+                    format!("{:?}", desktop.glow).to_lowercase(),
+                );
                 let viewport = window.viewport_size();
                 let scale = window.scale_factor();
                 let display = window.display(cx).map(|display| {
@@ -422,12 +1162,25 @@ pub fn capture(scene_name: &str, output: PathBuf, viewport: Option<&str>) -> Res
                 Some(
                     window
                         .render_to_image()
-                        .map(|image| (viewport, scale, docked, display, image)),
+                        .map(|image| (viewport, scale, docked, desktop_view, display, listing, image)),
                 )
             });
+            let capture = match (capture, companion) {
+                (Ok(Some(Ok(mut parts))), Some(handle)) => {
+                    match handle.update(cx, |_, window, _| (window.viewport_size(), window.render_to_image())) {
+                        Ok((viewport, Ok(image))) => {
+                            parts.0 = viewport;
+                            parts.6 = image;
+                            Ok(Some(Ok(parts)))
+                        }
+                        Ok((_, Err(error))) | Err(error) => Ok(Some(Err(error))),
+                    }
+                }
+                (capture, _) => capture,
+            };
             if let Ok(Some(capture)) = capture {
                 *result.borrow_mut() = capture.map_err(|error| error.to_string()).and_then(
-                    |(viewport, scale, docked, display, image)| {
+                    |(viewport, scale, docked, desktop_view, display, listing, image)| {
                         let geometry = GEOMETRY.with(|geometry| geometry.borrow().clone());
                         if matches!(scene, Scene::ContextMeter | Scene::ContextBreakdown) {
                             let viewport = (f32::from(viewport.width), f32::from(viewport.height));
@@ -449,15 +1202,8 @@ pub fn capture(scene_name: &str, output: PathBuf, viewport: Option<&str>) -> Res
                                     actual.abs_diff((expected >> shift) as u8) <= 24
                                 })
                             };
-                            let ring = validate_context_meter_geometry(geometry)?;
-                            if scene == Scene::ContextMeter {
-                                // A clockwise 42% sweep covers three o'clock and leaves nine o'clock on the track.
-                                if !pixel_matches(ring[0] + 21., ring[1] + 12., palette.green_graphic)
-                                    || !pixel_matches(ring[0] + 3., ring[1] + 12., palette.field_edge)
-                                {
-                                    return Err("Context meter raster did not show the expected sweep and track".into());
-                                }
-                            } else {
+                            validate_context_meter_geometry(geometry)?;
+                            if scene == Scene::ContextBreakdown {
                                 let [left, top, width, height] = *geometry
                                     .get("companion-context-category-chart")
                                     .ok_or("Opening Context did not render the category chart")?;
@@ -466,8 +1212,8 @@ pub fn capture(scene_name: &str, output: PathBuf, viewport: Option<&str>) -> Res
                                     .ok_or("Context category legend was missing")?;
                                 if (width, height) != (104., 104.) || legend_top < top + height
                                     || legend_width <= 0.
-                                    || !pixel_matches(left + 92., top + 52., palette.teal_graphic)
-                                    || !pixel_matches(left + 12., top + 52., palette.green_graphic)
+                                    || !pixel_matches(left + 92., top + 52., palette.tool_graphic)
+                                    || !pixel_matches(left + 12., top + 52., palette.accent_graphic)
                                 {
                                     return Err("Context chart geometry or Tools and User segments did not match the fixture".into());
                                 }
@@ -475,8 +1221,16 @@ pub fn capture(scene_name: &str, output: PathBuf, viewport: Option<&str>) -> Res
                         }
                         let manifest = serde_json::json!({
                             "scene": scene_name,
-                            "appearance": "dark",
-                            "animations": false,
+                            "atelierView": desktop_view,
+                            "palette": listing.0,
+                            "glow": listing.1,
+                            "appearance": if light { "light" } else { "dark" },
+                            "nativeComposerMirrored": true,
+                            "animations": animated,
+                            "pulsingWires": motion::pulsing(),
+                            "animating": motion::running(),
+                            "wires": WIRES.with(|wires| wires.borrow().clone()),
+                            "paintOrder": PAINTS.with(|paints| paints.borrow().clone()),
                             "viewport": [f32::from(viewport.width), f32::from(viewport.height)],
                             "requestedViewport": [width, height],
                             "display": display,
@@ -812,4 +1566,720 @@ pub fn editor_focus(viewport: Option<&str>) -> Result<(), String> {
         );
     }
     checked
+}
+
+pub fn view_keys(viewport: Option<&str>) -> Result<(), String> {
+    use crate::{
+        atelier::View,
+        keyboard::{self, Focus, KeyInput},
+    };
+    use gpui::{KeyDownEvent, KeyUpEvent, Keystroke, PlatformInput};
+    const KEPT_DRAFT: &str = "Keep this draft 🧪 untouched.";
+
+    fn press(key: &'static str, window: &mut Window, cx: &mut App) {
+        let keystroke = Keystroke::parse(key).expect("known fixture key");
+        window.dispatch_event(
+            PlatformInput::KeyDown(KeyDownEvent {
+                keystroke: keystroke.clone(),
+                is_held: false,
+                prefer_character_input: false,
+            }),
+            cx,
+        );
+        window.dispatch_event(PlatformInput::KeyUp(KeyUpEvent { keystroke }), cx);
+    }
+
+    fn finish(checked: Result<(), String>) -> ! {
+        match checked {
+            Ok(()) => {
+                println!(
+                    "Cmd+1/2/3 and Cmd+[ / ] switched Board, Focus and Timeline from the focused composer without touching the draft; Right, End and Home moved the tab group."
+                );
+                std::process::exit(0)
+            }
+            Err(error) => {
+                eprintln!("{error}");
+                std::process::exit(1)
+            }
+        }
+    }
+
+    let chord = |key: &str| KeyInput {
+        key: key.into(),
+        ctrl: false,
+        meta: true,
+        alt: false,
+        shift: false,
+        repeat: false,
+        composing: false,
+        default_prevented: false,
+    };
+    let (width, height) = viewport
+        .map(parse_viewport)
+        .transpose()?
+        .unwrap_or(REFERENCE);
+    let window_size = size(px(f32::from(width)), px(f32::from(height)));
+    let state = Scene::AtelierDefault.state();
+    let outcome = Rc::new(RefCell::new(Err("view key fixture exited early".into())));
+    let result = outcome.clone();
+    gpui_platform::application().run(move |cx| {
+        cx.set_quit_mode(QuitMode::Explicit);
+        let backend: Rc<dyn Application> = Rc::new(Fixture(Arc::new(state.clone())));
+        let bounds = Bounds::centered(None, window_size, cx);
+        let layout = std::env::temp_dir()
+            .join(format!("ycoding-view-keys-{}", std::process::id()))
+            .join("layout.json");
+        let init = result.clone();
+        let window = match cx.open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                ..Default::default()
+            },
+            move |window, cx| {
+                cx.new(|cx| match Desktop::new(backend, layout, window, cx) {
+                    Ok(mut desktop) => {
+                        desktop.companion.state.open = false;
+                        desktop.draft.edit(KEPT_DRAFT.into());
+                        desktop.draft_sync = true;
+                        desktop.update_inputs();
+                        Root(Some(desktop))
+                    }
+                    Err(error) => {
+                        *init.borrow_mut() = Err(error);
+                        Root(None)
+                    }
+                })
+            },
+        ) {
+            Ok(window) => window,
+            Err(error) => {
+                finish(Err(format!("open view key fixture: {error}")));
+            }
+        };
+        cx.activate(true);
+        cx.spawn(async move |cx| {
+            let mut phase = 0;
+            for _ in 0..80 {
+                cx.background_executor()
+                    .timer(Duration::from_millis(100))
+                    .await;
+                let mut queued_key = None;
+                let step = window.update(cx, |root, window, cx| {
+                    let Some(desktop) = root.0.as_mut() else {
+                        return Some(Err("view key fixture desktop did not initialize".into()));
+                    };
+                    if !window.is_window_active() {
+                        return None;
+                    }
+                    let composer = desktop.composer.focus_handle(cx);
+                    match phase {
+                        0 => {
+                            window.focus(&composer, cx);
+                            if !composer.is_focused(window)
+                                || !desktop.composer.is_native_first_responder()
+                            {
+                                return None;
+                            }
+                            let editable = Focus {
+                                editable: true,
+                                modal: false,
+                                palette: false,
+                            };
+                            for (key, expected) in [
+                                ("2", View::Focus),
+                                ("3", View::Timeline),
+                                ("1", View::Canvas),
+                                ("]", View::Focus),
+                                ("]", View::Timeline),
+                                ("]", View::Canvas),
+                                ("[", View::Timeline),
+                                ("[", View::Focus),
+                            ] {
+                                let Some(action) = keyboard::desktop_shortcut(
+                                    &chord(key),
+                                    editable,
+                                    &keyboard::Overrides::new(),
+                                ) else {
+                                    return Some(Err(format!(
+                                        "Cmd+{key} is not bound while the composer is focused"
+                                    )));
+                                };
+                                desktop.handle(Action::RunShortcut(action), window, cx);
+                                if desktop.atelier_view != expected {
+                                    return Some(Err(format!(
+                                        "Cmd+{key} ({action}) selected {:?}, expected {expected:?}",
+                                        desktop.atelier_view
+                                    )));
+                                }
+                                if desktop.composer.text() != KEPT_DRAFT {
+                                    return Some(Err(format!("Cmd+{key} changed the draft")));
+                                }
+                                if !composer.is_focused(window) {
+                                    return Some(Err(format!(
+                                        "Cmd+{key} moved focus off the composer"
+                                    )));
+                                }
+                            }
+                            desktop.handle(Action::AtelierView(View::Canvas), window, cx);
+                            window.focus(&desktop.atelier_tabs[0], cx);
+                            phase = 1;
+                            None
+                        }
+                        1 => {
+                            if !desktop.atelier_tabs[0].is_focused(window) {
+                                return None;
+                            }
+                            queued_key = Some("right");
+                            phase = 2;
+                            None
+                        }
+                        2 => {
+                            if desktop.atelier_view != View::Focus {
+                                return None;
+                            }
+                            if !desktop.atelier_tabs[1].is_focused(window) {
+                                return Some(Err("Right did not move focus to Focus Sheet".into()));
+                            }
+                            queued_key = Some("end");
+                            phase = 3;
+                            None
+                        }
+                        3 => {
+                            if desktop.atelier_view != View::Timeline {
+                                return None;
+                            }
+                            if !desktop.atelier_tabs[2].is_focused(window) {
+                                return Some(Err("End did not move focus to Timeline".into()));
+                            }
+                            queued_key = Some("home");
+                            phase = 4;
+                            None
+                        }
+                        _ => {
+                            if desktop.atelier_view != View::Canvas {
+                                return None;
+                            }
+                            if !desktop.atelier_tabs[0].is_focused(window) {
+                                return Some(Err("Home did not move focus to Canvas".into()));
+                            }
+                            Some(if desktop.composer.text() == KEPT_DRAFT {
+                                Ok(())
+                            } else {
+                                Err("tab navigation changed the draft".into())
+                            })
+                        }
+                    }
+                });
+                match step {
+                    Ok(Some(checked)) => finish(checked),
+                    Ok(None) => {
+                        if let Some(key) = queued_key {
+                            let handle = gpui::AnyWindowHandle::from(window);
+                            if let Err(error) =
+                                handle.update(cx, |_, window, cx| press(key, window, cx))
+                            {
+                                finish(Err(format!("dispatch view key fixture key: {error}")));
+                            }
+                        }
+                    }
+                    Err(error) => {
+                        finish(Err(format!("update view key fixture: {error}")));
+                    }
+                }
+            }
+            finish(Err(format!(
+                "view key fixture did not finish phase {phase}"
+            )));
+        })
+        .detach();
+    });
+    outcome.replace(Ok(()))
+}
+
+/// Opt-in AppKit journey: the Canvas shows `Needs you N` beside the prompt pager while gates are
+/// pending, and activating it focuses the first gate sheet.
+pub fn needs_you_journey(viewport: Option<&str>) -> Result<(), String> {
+    use gpui::{MouseButton, MouseDownEvent, MouseUpEvent, PlatformInput};
+
+    fn finish(checked: Result<(), String>) -> ! {
+        match checked {
+            Ok(()) => {
+                println!("Needs you 3 appeared beside the pager and focused the first gate.");
+                std::process::exit(0)
+            }
+            Err(error) => {
+                eprintln!("{error}");
+                std::process::exit(1)
+            }
+        }
+    }
+
+    let (width, height) = viewport
+        .map(parse_viewport)
+        .transpose()?
+        .unwrap_or(REFERENCE);
+    let window_size = size(px(f32::from(width)), px(f32::from(height)));
+    let state = Scene::AtelierGates.state();
+    let outcome = Rc::new(RefCell::new(Err("needs you fixture exited early".into())));
+    let result = outcome.clone();
+    gpui_platform::application().run(move |cx| {
+        GEOMETRY.with(|geometry| *geometry.borrow_mut() = Some(BTreeMap::new()));
+        MIRROR_COMPOSER.set(true);
+        cx.set_quit_mode(QuitMode::Explicit);
+        let backend: Rc<dyn Application> = Rc::new(Fixture(Arc::new(state.clone())));
+        let bounds = Bounds::centered(None, window_size, cx);
+        let layout = std::env::temp_dir()
+            .join(format!("ycoding-needs-you-{}", std::process::id()))
+            .join("layout.json");
+        let init = result.clone();
+        let window = match cx.open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                ..Default::default()
+            },
+            move |window, cx| {
+                cx.new(|cx| match Desktop::new(backend, layout, window, cx) {
+                    Ok(mut desktop) => {
+                        desktop.appearance = presentation::Presentation {
+                            theme: "dark",
+                            animations: false,
+                            ..Default::default()
+                        };
+                        desktop.companion.state.open = false;
+                        desktop.apply_theme(cx);
+                        desktop.atelier_view = crate::atelier::View::Canvas;
+                        Root(Some(desktop))
+                    }
+                    Err(error) => {
+                        *init.borrow_mut() = Err(error);
+                        Root(None)
+                    }
+                })
+            },
+        ) {
+            Ok(window) => window,
+            Err(error) => finish(Err(format!("open needs you fixture: {error}"))),
+        };
+        cx.activate(true);
+        cx.spawn(async move |cx| {
+            let mut clicked = false;
+            for _ in 0..80 {
+                cx.background_executor()
+                    .timer(Duration::from_millis(100))
+                    .await;
+                let step = window.update(cx, |root, window, cx| {
+                    let Some(desktop) = root.0.as_mut() else {
+                        return Some(Err("needs you fixture desktop did not initialize".into()));
+                    };
+                    let geometry = GEOMETRY.with(|geometry| geometry.borrow().clone())?;
+                    let pill = geometry.get("atelier-needs-you-3").copied()?;
+                    let mut gates = geometry
+                        .iter()
+                        .filter(|(name, _)| name.starts_with("atelier-sheet-gate:"))
+                        .collect::<Vec<_>>();
+                    gates.sort_by(|a, b| a.1[1].total_cmp(&b.1[1]));
+                    let first = gates
+                        .first()?
+                        .0
+                        .trim_start_matches("atelier-sheet-")
+                        .to_owned();
+                    let focused = |desktop: &Desktop, window: &Window| {
+                        gates.iter().any(|(name, _)| {
+                            desktop
+                                .atelier_sheets
+                                .get(name.trim_start_matches("atelier-sheet-"))
+                                .is_some_and(|handle| handle.is_focused(window))
+                        })
+                    };
+                    if !clicked {
+                        if gates.len() != 3 {
+                            return Some(Err(format!(
+                                "expected 3 gate sheets, found {}",
+                                gates.len()
+                            )));
+                        }
+                        if focused(desktop, window) {
+                            return Some(Err("a gate was focused before the pill was used".into()));
+                        }
+                        let [left, top, width, height] = pill;
+                        let position = gpui::point(px(left + width / 2.), px(top + height / 2.));
+                        window.dispatch_event(
+                            PlatformInput::MouseDown(MouseDownEvent {
+                                button: MouseButton::Left,
+                                position,
+                                click_count: 1,
+                                ..Default::default()
+                            }),
+                            cx,
+                        );
+                        window.dispatch_event(
+                            PlatformInput::MouseUp(MouseUpEvent {
+                                button: MouseButton::Left,
+                                position,
+                                click_count: 1,
+                                ..Default::default()
+                            }),
+                            cx,
+                        );
+                        clicked = true;
+                        return None;
+                    }
+                    let handle = desktop.atelier_sheets.get(&first)?;
+                    if !handle.is_focused(window) {
+                        return None;
+                    }
+                    let others = gates.iter().skip(1).any(|(name, _)| {
+                        desktop
+                            .atelier_sheets
+                            .get(name.trim_start_matches("atelier-sheet-"))
+                            .is_some_and(|other| other.is_focused(window))
+                    });
+                    Some(if others {
+                        Err("the pill focused a gate other than the first".into())
+                    } else {
+                        Ok(())
+                    })
+                });
+                match step {
+                    Ok(Some(checked)) => finish(checked),
+                    Ok(None) => {}
+                    Err(error) => finish(Err(format!("update needs you fixture: {error}"))),
+                }
+            }
+            finish(Err(format!(
+                "needs you fixture did not finish (clicked: {clicked})"
+            )));
+        })
+        .detach();
+    });
+    outcome.replace(Ok(()))
+}
+
+/// Opt-in AppKit journey: a sheet that scrolls under the floating composer stays hit-testable
+/// above it and is blocked by the composer where they overlap.
+pub fn floating_journey(viewport: Option<&str>) -> Result<(), String> {
+    use gpui::{MouseButton, MouseDownEvent, MouseUpEvent, PlatformInput};
+
+    fn finish(checked: Result<(), String>) -> ! {
+        match checked {
+            Ok(()) => {
+                println!(
+                    "A sheet under the floating composer takes clicks above it and the composer blocks clicks over it."
+                );
+                std::process::exit(0)
+            }
+            Err(error) => {
+                eprintln!("{error}");
+                std::process::exit(1)
+            }
+        }
+    }
+
+    fn click(window: &mut Window, cx: &mut App, x: f32, y: f32) {
+        let position = gpui::point(px(x), px(y));
+        window.dispatch_event(
+            PlatformInput::MouseDown(MouseDownEvent {
+                button: MouseButton::Left,
+                position,
+                click_count: 1,
+                ..Default::default()
+            }),
+            cx,
+        );
+        window.dispatch_event(
+            PlatformInput::MouseUp(MouseUpEvent {
+                button: MouseButton::Left,
+                position,
+                click_count: 1,
+                ..Default::default()
+            }),
+            cx,
+        );
+    }
+
+    let (width, height) = viewport
+        .map(parse_viewport)
+        .transpose()?
+        .unwrap_or(REFERENCE);
+    let window_size = size(px(f32::from(width)), px(f32::from(height)));
+    let state = Scene::AtelierGates.state();
+    let outcome = Rc::new(RefCell::new(Err("floating fixture exited early".into())));
+    let result = outcome.clone();
+    gpui_platform::application().run(move |cx| {
+        GEOMETRY.with(|geometry| *geometry.borrow_mut() = Some(BTreeMap::new()));
+        MIRROR_COMPOSER.set(true);
+        cx.set_quit_mode(QuitMode::Explicit);
+        let backend: Rc<dyn Application> = Rc::new(Fixture(Arc::new(state.clone())));
+        let bounds = Bounds::centered(None, window_size, cx);
+        let layout = std::env::temp_dir()
+            .join(format!("ycoding-floating-{}", std::process::id()))
+            .join("layout.json");
+        let init = result.clone();
+        let window = match cx.open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                ..Default::default()
+            },
+            move |window, cx| {
+                cx.new(|cx| match Desktop::new(backend, layout, window, cx) {
+                    Ok(mut desktop) => {
+                        desktop.appearance = presentation::Presentation {
+                            theme: "dark",
+                            animations: false,
+                            ..Default::default()
+                        };
+                        desktop.companion.state.open = false;
+                        desktop.apply_theme(cx);
+                        desktop.atelier_view = crate::atelier::View::Canvas;
+                        Root(Some(desktop))
+                    }
+                    Err(error) => {
+                        *init.borrow_mut() = Err(error);
+                        Root(None)
+                    }
+                })
+            },
+        ) {
+            Ok(window) => window,
+            Err(error) => finish(Err(format!("open floating fixture: {error}"))),
+        };
+        cx.activate(true);
+        cx.spawn(async move |cx| {
+            let mut phase = 0;
+            let mut settled = 0;
+            for _ in 0..80 {
+                cx.background_executor()
+                    .timer(Duration::from_millis(100))
+                    .await;
+                let step = window.update(cx, |root, window, cx| {
+                    use crate::atelier::View;
+                    let Some(desktop) = root.0.as_mut() else {
+                        return Some(Err("floating fixture desktop did not initialize".into()));
+                    };
+                    match phase {
+                        1 => {
+                            settled += 1;
+                            return if desktop.atelier_view != View::Canvas {
+                                Some(Err(
+                                    "a click on the composer reached the sheet beneath it".into()
+                                ))
+                            } else {
+                                if settled >= 5 {
+                                    phase = 2;
+                                }
+                                None
+                            };
+                        }
+                        3 => {
+                            return (desktop.atelier_view == View::Focus).then_some(Ok(()));
+                        }
+                        _ => {}
+                    }
+                    let geometry = GEOMETRY.with(|geometry| geometry.borrow().clone())?;
+                    let composer = geometry.get("composer-dock").copied()?;
+                    let (_, sheet) = geometry
+                        .iter()
+                        .filter(|(name, _)| name.starts_with("atelier-sheet-"))
+                        .find(|(_, rect)| {
+                            rect[1] < composer[1] - 6.
+                                && rect[1] + rect[3] > composer[1] + 24.
+                                && rect[0] < composer[0] + composer[2]
+                                && rect[0] + rect[2] > composer[0]
+                        })?;
+                    let x = (sheet[0].max(composer[0])
+                        + (sheet[0] + sheet[2]).min(composer[0] + composer[2]))
+                        / 2.;
+                    if phase == 0 {
+                        click(window, cx, x, composer[1] + 24.);
+                        phase = 1;
+                    } else {
+                        click(window, cx, x, (sheet[1] + composer[1]) / 2.);
+                        phase = 3;
+                    }
+                    None
+                });
+                match step {
+                    Ok(Some(checked)) => finish(checked),
+                    Ok(None) => {}
+                    Err(error) => finish(Err(format!("update floating fixture: {error}"))),
+                }
+            }
+            finish(Err(format!(
+                "floating fixture did not finish phase {phase}"
+            )));
+        })
+        .detach();
+    });
+    outcome.replace(Ok(()))
+}
+
+fn click_at(window: &mut Window, cx: &mut App, x: f32, y: f32) {
+    use gpui::{MouseButton, MouseDownEvent, MouseUpEvent, PlatformInput};
+    let position = gpui::point(px(x), px(y));
+    window.dispatch_event(
+        PlatformInput::MouseDown(MouseDownEvent {
+            button: MouseButton::Left,
+            position,
+            click_count: 1,
+            ..Default::default()
+        }),
+        cx,
+    );
+    window.dispatch_event(
+        PlatformInput::MouseUp(MouseUpEvent {
+            button: MouseButton::Left,
+            position,
+            click_count: 1,
+            ..Default::default()
+        }),
+        cx,
+    );
+}
+
+fn run_click_journey(
+    viewport: Option<&str>,
+    state: State,
+    success: &'static str,
+    setup: fn(&mut Desktop),
+    mut tick: impl FnMut(&mut Desktop, &mut Window, &mut App) -> Option<Result<(), String>> + 'static,
+) -> Result<(), String> {
+    fn finish(checked: Result<(), String>, success: &str) -> ! {
+        match checked {
+            Ok(()) => {
+                println!("{success}");
+                std::process::exit(0)
+            }
+            Err(error) => {
+                eprintln!("{error}");
+                std::process::exit(1)
+            }
+        }
+    }
+
+    let (width, height) = viewport
+        .map(parse_viewport)
+        .transpose()?
+        .unwrap_or(REFERENCE);
+    let window_size = size(px(f32::from(width)), px(f32::from(height)));
+    let outcome = Rc::new(RefCell::new(Err("click journey exited early".into())));
+    let result = outcome.clone();
+    gpui_platform::application().run(move |cx| {
+        GEOMETRY.with(|geometry| *geometry.borrow_mut() = Some(BTreeMap::new()));
+        MIRROR_COMPOSER.set(true);
+        shell::fix_clock(HOME_HOUR, HOME_NOW);
+        cx.set_quit_mode(QuitMode::Explicit);
+        let backend: Rc<dyn Application> = Rc::new(Fixture(Arc::new(state.clone())));
+        let bounds = Bounds::centered(None, window_size, cx);
+        let layout = std::env::temp_dir()
+            .join(format!("ycoding-click-journey-{}", std::process::id()))
+            .join("layout.json");
+        let init = result.clone();
+        let window = match cx.open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                ..Default::default()
+            },
+            move |window, cx| {
+                cx.new(|cx| match Desktop::new(backend, layout, window, cx) {
+                    Ok(mut desktop) => {
+                        desktop.appearance = presentation::Presentation {
+                            theme: "dark",
+                            animations: false,
+                            ..Default::default()
+                        };
+                        desktop.companion.state.open = false;
+                        desktop.apply_theme(cx);
+                        setup(&mut desktop);
+                        Root(Some(desktop))
+                    }
+                    Err(error) => {
+                        *init.borrow_mut() = Err(error);
+                        Root(None)
+                    }
+                })
+            },
+        ) {
+            Ok(window) => window,
+            Err(error) => finish(Err(format!("open click journey: {error}")), success),
+        };
+        cx.activate(true);
+        cx.spawn(async move |cx| {
+            for _ in 0..80 {
+                cx.background_executor()
+                    .timer(Duration::from_millis(100))
+                    .await;
+                let step = window.update(cx, |root, window, cx| {
+                    let Some(desktop) = root.0.as_mut() else {
+                        return Some(Err("click journey desktop did not initialize".into()));
+                    };
+                    tick(desktop, window, cx)
+                });
+                match step {
+                    Ok(Some(checked)) => finish(checked, success),
+                    Ok(None) => {}
+                    Err(error) => finish(Err(format!("update click journey: {error}")), success),
+                }
+            }
+            finish(Err("click journey did not finish".into()), success);
+        })
+        .detach();
+    });
+    outcome.replace(Ok(()))
+}
+
+fn probe(name: &str) -> Option<[f32; 4]> {
+    GEOMETRY.with(|geometry| geometry.borrow().as_ref()?.get(name).copied())
+}
+
+/// Opt-in AppKit journey: clicking an event on the Timeline opens its unit in the Focus Sheet
+/// and records the event as the way back.
+pub fn timeline_click_journey(viewport: Option<&str>) -> Result<(), String> {
+    let mut clicked = false;
+    run_click_journey(
+        viewport,
+        Scene::AtelierTimelineV2.state(),
+        "A Timeline event opens its unit in the Focus Sheet and remembers the event.",
+        |desktop| desktop.atelier_view = crate::atelier::View::Timeline,
+        move |desktop, window, cx| {
+            use crate::atelier::View;
+            if !clicked {
+                let [x, y, width, height] = probe("atelier-tl-row-3")?;
+                click_at(window, cx, x + width / 2., y + height / 2.);
+                clicked = true;
+                return None;
+            }
+            if desktop.atelier_view != View::Focus {
+                return None;
+            }
+            let expected = ("msg_atelier_prompt_2", "shell:msg_atelier_prompt_2:0");
+            Some(match (&desktop.atelier_unit, &desktop.atelier_return) {
+                (Some(unit), Some((View::Timeline, key)))
+                    if unit == expected.0 && key == expected.1 =>
+                {
+                    Ok(())
+                }
+                other => Err(format!("unexpected Focus target: {other:?}")),
+            })
+        },
+    )
+}
+
+/// Opt-in AppKit journey: clicking a starter card fills the draft and focuses the composer.
+pub fn landing_click_journey(viewport: Option<&str>) -> Result<(), String> {
+    let mut clicked = false;
+    run_click_journey(
+        viewport,
+        Scene::AtelierHomeV2.state(),
+        "A starter card fills the draft.",
+        |desktop| desktop.draft.directory = Some("/workspace/ycoding".into()),
+        move |desktop, window, cx| {
+            if !clicked {
+                let [x, y, width, height] = probe("landing-suggestion-1")?;
+                click_at(window, cx, x + width / 2., y + height / 2.);
+                clicked = true;
+                return None;
+            }
+            (desktop.draft.text() == "Fix the failing test").then_some(Ok(()))
+        },
+    )
 }

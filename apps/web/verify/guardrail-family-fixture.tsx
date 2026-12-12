@@ -1,3 +1,4 @@
+import { outputFirst } from "../src/remote/ui/output-first"
 import { For } from "solid-js"
 import { render } from "solid-js/web"
 import { RemoteProvider, useRemote } from "../src/remote/context"
@@ -10,6 +11,8 @@ import "../src/styles/tokens.css"
 import "../src/styles/base.css"
 import "../src/styles/remote.css"
 import "../src/remote/ui/transcript.css"
+
+if (new URLSearchParams(location.search).get("details") !== "folded") outputFirst.setAll(true)
 
 const params = new URLSearchParams(location.search)
 const relay = new URL(params.get("relay") ?? "")

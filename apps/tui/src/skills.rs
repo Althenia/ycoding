@@ -1,21 +1,21 @@
 use crate::style::{Color, ContentStyle};
 use crate::{
     dialog::{
-        self, FOCUSED, FOCUSED_TEXT, INSET_RIGHT, LIST_TOP, Layout, Panel, SUBDUED, Select,
-        SelectOption, TEXT, View, row, style,
+        self, INSET_RIGHT, LIST_TOP, Layout, Panel, SELECTED, SUBDUED, Select, SelectOption, TEXT,
+        View, row, style,
     },
     session::App,
-    terminal::{self, Frame, Key},
+    terminal::{self, Key},
     wire::{self, field},
 };
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use ycoding_client::{Client, Location, Scope};
 
-const SUCCESS: Color = rgb(103, 215, 164);
-const WARNING: Color = rgb(240, 190, 98);
-const ERROR: Color = rgb(239, 125, 132);
-const HINT: Color = rgb(93, 102, 115);
+const SUCCESS: Color = rgb(110, 224, 168);
+const WARNING: Color = rgb(246, 195, 107);
+const ERROR: Color = rgb(255, 135, 107);
+const HINT: Color = rgb(143, 155, 180);
 
 const fn rgb(r: u8, g: u8, b: u8) -> Color {
     Color::Rgb { r, g, b }
@@ -161,8 +161,8 @@ pub(crate) fn key(app: &mut App, key: Key, size: (usize, usize)) -> Option<Op> {
     };
     let ordered = ordered(skills);
     let options = options(&ordered, &state.scopes);
-    let view = View::new(&options, &state.select.filter.text(), &[]);
-    let viewport = dialog::viewport(Layout::Dialog, size, &view);
+    let view = View::new(&options, &state.select.filter.text());
+    let viewport = dialog::viewport(Layout::Page, size, &view);
     match state.select.bound_key(key, &app.keymap, &view, viewport) {
         dialog::Outcome::Close => app.skills.dialog = None,
         dialog::Outcome::Submit(index) => {
@@ -290,7 +290,6 @@ fn options(skills: &[Value], scopes: &[(String, String)]) -> Vec<SelectOption> {
                 .into(),
                 keywords: id.into(),
                 footer: String::new(),
-                status: false,
                 current: false,
             }
         })
@@ -301,7 +300,7 @@ fn scroll_height(size: (usize, usize)) -> usize {
     (size.1 / 2)
         .saturating_sub(5)
         .max(3)
-        .min(dialog::bounded_height(size.1, size.1).saturating_sub(4))
+        .min(dialog::page_geometry(size).3.saturating_sub(4))
 }
 
 pub(crate) async fn perform(client: &Client, op: Op) -> Outcome {
@@ -440,11 +439,26 @@ pub(crate) fn apply(app: &mut App, outcome: Outcome) {
     }
 }
 
-pub(crate) fn overlay(app: &App, frame: &mut Frame, size: (usize, usize)) {
-    let Some(state) = &app.skills.dialog else {
-        return;
+/// Settles the open dialog's read with `skills`, as the runtime's reply would.
+#[cfg(test)]
+pub(crate) fn settle(app: &mut App, skills: Vec<Value>, scopes: Vec<(String, String)>) {
+    let outcome = Outcome {
+        session: app.id.clone().unwrap_or_default(),
+        skills: Ok(skills),
+        scopes,
+        serial: app.skills.serial,
+        epoch: app.backend_epoch().to_owned(),
+        resolution: None,
     };
-    dialog::overlay(frame, panel(state, size));
+    apply(app, outcome);
+}
+
+pub(crate) fn dialog_open(app: &App) -> bool {
+    app.skills.dialog.is_some()
+}
+
+pub(crate) fn panel_for(app: &App, size: (usize, usize)) -> Option<Panel> {
+    app.skills.dialog.as_ref().map(|state| panel(state, size))
 }
 
 fn panel(state: &Dialog, size: (usize, usize)) -> Panel {
@@ -475,14 +489,14 @@ fn panel(state: &Dialog, size: (usize, usize)) -> Panel {
     };
     let ordered = ordered(skills);
     let options = options(&ordered, &state.scopes);
-    let view = View::new(&options, &state.select.filter.text(), &[]);
+    let view = View::new(&options, &state.select.filter.text());
     let mut panel = dialog::select_panel(
         "Session skills",
         &state.select,
         &options,
         &view,
         size,
-        Layout::Dialog,
+        Layout::Page,
     );
     let width = panel.width;
     let hint = row(
@@ -504,10 +518,12 @@ fn panel(state: &Dialog, size: (usize, usize)) -> Panel {
             blank(width),
             blank(width),
         ]);
-        panel.lines.truncate(dialog::bounded_height(size.1, size.1));
-        return panel.centered(size);
+        panel.lines.truncate(dialog::page_geometry(size).3);
+        return panel.paged(size);
     }
-    let viewport = dialog::viewport(Layout::Dialog, size, &view);
+    let viewport = dialog::viewport(Layout::Page, size, &view);
+    let pane = dialog::pane(width);
+    let list = pane.unwrap_or(width);
     let rows = layout(&view, &options);
     for offset in 0..viewport {
         let Some(Some(at)) = rows.get(state.select.offset + offset) else {
@@ -516,7 +532,7 @@ fn panel(state: &Dialog, size: (usize, usize)) -> Panel {
         let index = view.order[*at];
         if let Some(line) = panel.lines.get_mut(LIST_TOP + offset) {
             *line = option_row(
-                width,
+                list,
                 &ordered[index],
                 &options[index],
                 *at == state.select.selected,
@@ -525,8 +541,89 @@ fn panel(state: &Dialog, size: (usize, usize)) -> Panel {
     }
     panel.lines.push(hint);
     panel.lines.extend([blank(width), blank(width)]);
-    panel.lines.truncate(dialog::bounded_height(size.1, size.1));
-    panel.centered(size)
+    panel.lines.truncate(dialog::page_geometry(size).3);
+    let mut panel = panel.paged(size);
+    if let (Some(left), Some(&index)) = (pane, view.order.get(state.select.selected)) {
+        let room = width.saturating_sub(left + 6 + INSET_RIGHT).max(1);
+        let rows = detail_rows(&ordered[index], &options[index], room);
+        dialog::detail_pane(&mut panel, left, LIST_TOP, rows);
+    }
+    panel
+}
+
+/// The detail pane beside the skill list: the focused skill's state, source, activation,
+/// conflicts and the start of its content.
+fn detail_rows(skill: &Value, option: &SelectOption, room: usize) -> Vec<dialog::PaneRow> {
+    let label = style(crate::chrome::LABEL, dialog::PANEL, false);
+    let plain = |text: String| (14, text, style(TEXT, dialog::PANEL, false));
+    let (state, ink) = if conflicted(skill) {
+        ("! Needs choice".to_owned(), WARNING)
+    } else if active(skill) {
+        ("✓ Active".to_owned(), SUCCESS)
+    } else {
+        match skill["inactiveReason"].as_str() {
+            Some(reason) => (format!("○ Inactive · {reason}"), SUBDUED),
+            None => ("○ Inactive".to_owned(), SUBDUED),
+        }
+    };
+    let mut rows = vec![
+        vec![(
+            0,
+            terminal::safe(text(&skill["name"])),
+            style(TEXT, dialog::PANEL, true),
+        )],
+        Vec::new(),
+        vec![
+            (0, "Status".into(), label),
+            (14, state, style(ink, dialog::PANEL, false)),
+        ],
+    ];
+    if let Some(source) = &option.description {
+        rows.push(vec![
+            (0, "Source".into(), label),
+            plain(terminal::safe(source)),
+        ]);
+    }
+    if let Some(by) = skill["activatedBy"].as_str() {
+        rows.push(vec![
+            (0, "Activated".into(), label),
+            plain(format!("by {by}")),
+        ]);
+    }
+    let conflicts = skill["conflicts"].as_array().cloned().unwrap_or_default();
+    if !conflicts.is_empty() {
+        rows.push(Vec::new());
+        rows.push(vec![(0, "Conflicts".into(), label)]);
+        rows.extend(conflicts.iter().map(|conflict| {
+            vec![(
+                0,
+                format!(
+                    "{} {}",
+                    text(&conflict["type"]),
+                    terminal::safe(text(&conflict["id"]))
+                ),
+                style(WARNING, dialog::PANEL, false),
+            )]
+        }));
+    }
+    let content = text(&skill["content"]);
+    if !content.is_empty() {
+        rows.push(Vec::new());
+        rows.push(vec![(0, "Content".into(), label)]);
+        rows.extend(
+            content
+                .lines()
+                .flat_map(|line| crate::rail::words(&terminal::safe(line), room))
+                .take(12)
+                .map(|line| vec![(0, line, style(SUBDUED, dialog::PANEL, false))]),
+        );
+    }
+    rows.push(Vec::new());
+    rows.push(vec![
+        (0, "enter".into(), style(TEXT, dialog::PANEL, true)),
+        (6, "details".into(), style(SUBDUED, dialog::PANEL, false)),
+    ]);
+    rows
 }
 
 fn layout(view: &View, options: &[SelectOption]) -> Vec<Option<usize>> {
@@ -551,7 +648,7 @@ fn option_row(
     option: &SelectOption,
     selected: bool,
 ) -> crate::terminal::Line {
-    let bg = if selected { FOCUSED } else { dialog::PANEL };
+    let bg = if selected { SELECTED } else { dialog::PANEL };
     let conflict = conflicted(skill);
     let (glyph, glyph_fg) = if conflict {
         ("!", ERROR)
@@ -565,14 +662,14 @@ fn option_row(
     } else if !active(skill) {
         SUBDUED
     } else if selected {
-        FOCUSED_TEXT
+        dialog::INFO
     } else {
         TEXT
     };
     let (footer, footer_fg) = if conflict {
         ("Needs choice", WARNING)
     } else if active(skill) {
-        ("Active", FOCUSED_TEXT)
+        ("Active", dialog::INFO)
     } else {
         ("Inactive", SUBDUED)
     };
@@ -580,11 +677,7 @@ fn option_row(
     let right = width.saturating_sub(1 + INSET_RIGHT);
     let footer_at = right.saturating_sub(terminal::cell_width(footer));
     let mut cells: Vec<(usize, String, ContentStyle)> = vec![
-        (
-            3,
-            glyph.into(),
-            style(if selected { FOCUSED_TEXT } else { glyph_fg }, bg, false),
-        ),
+        (3, glyph.into(), style(glyph_fg, bg, false)),
         (6, title.clone(), style(title_fg, bg, selected)),
     ];
     if let Some(description) = &option.description {
@@ -592,14 +685,14 @@ fn option_row(
         cells.push((
             start,
             terminal::trim_cells(&format!(" {description}"), footer_at.saturating_sub(start)),
-            style(if selected { FOCUSED_TEXT } else { SUBDUED }, bg, selected),
+            style(SUBDUED, bg, selected),
         ));
     }
     cells.push((footer_at, footer.into(), style(footer_fg, bg, false)));
     let mut line = row(width, cells);
     if selected {
         for (span, _) in &mut line.spans {
-            span.background_color = Some(FOCUSED);
+            span.background_color = Some(SELECTED);
         }
     }
     line
@@ -638,7 +731,7 @@ fn conflict_panel(state: &Dialog, size: (usize, usize)) -> Panel {
     for (index, skill) in pair.into_iter().enumerate() {
         let selected = index == state.choice;
         let (fg, bg) = if selected {
-            (FOCUSED_TEXT, FOCUSED)
+            (dialog::INFO, SELECTED)
         } else {
             (TEXT, dialog::PANEL)
         };
@@ -655,12 +748,12 @@ fn conflict_panel(state: &Dialog, size: (usize, usize)) -> Panel {
             ));
         }
     }
-    panel.lines.truncate(dialog::bounded_height(size.1, size.1));
-    panel.centered(size)
+    panel.lines.truncate(dialog::page_geometry(size).3);
+    panel.paged(size)
 }
 
 fn locked(title: &str, body: Vec<(String, ContentStyle)>, size: (usize, usize)) -> Panel {
-    let (x, _, width, _) = dialog::palette_geometry(size);
+    let (x, _, width, _) = dialog::page_geometry(size);
     let y = 0;
     let blank = || row(width, Vec::new());
     let mut lines = vec![blank(), blank(), heading(title, width), blank()];
@@ -670,7 +763,7 @@ fn locked(title: &str, body: Vec<(String, ContentStyle)>, size: (usize, usize)) 
         }
     }
     lines.extend([blank(), blank()]);
-    lines.truncate(dialog::bounded_height(size.1, size.1));
+    lines.truncate(dialog::page_geometry(size).3);
     Panel {
         x,
         y,
@@ -678,7 +771,7 @@ fn locked(title: &str, body: Vec<(String, ContentStyle)>, size: (usize, usize)) 
         lines,
         cursor: None,
     }
-    .centered(size)
+    .paged(size)
 }
 
 fn heading(title: &str, width: usize) -> crate::terminal::Line {
@@ -697,7 +790,7 @@ fn heading(title: &str, width: usize) -> crate::terminal::Line {
 }
 
 fn details(detail: &Detail, size: (usize, usize)) -> Panel {
-    let (x, _, width, _) = dialog::palette_geometry(size);
+    let (x, _, width, _) = dialog::page_geometry(size);
     let y = 0;
     let skill = &detail.skill;
     let inner = width.saturating_sub(8);
@@ -786,7 +879,7 @@ fn details(detail: &Detail, size: (usize, usize)) -> Panel {
             row(width, vec![(4, text.clone(), *style)])
         })
     }));
-    lines.truncate(dialog::bounded_height(size.1, size.1));
+    lines.truncate(dialog::page_geometry(size).3);
     Panel {
         x,
         y,
@@ -794,7 +887,7 @@ fn details(detail: &Detail, size: (usize, usize)) -> Panel {
         lines,
         cursor: None,
     }
-    .centered(size)
+    .paged(size)
 }
 
 #[cfg(test)]
@@ -834,18 +927,13 @@ mod tests {
     }
 
     fn render(app: &App, name: &str, size: (usize, usize)) -> Option<String> {
-        use crate::testing::{compare_relocated_dialog, encode, fixture};
-        let mut frame = crate::view::session_frame(
-            app,
-            size,
-            "local",
-            None,
-            &[("⌃x ⇧u", "usage"), ("⌃p", "commands")],
-            0,
-        );
-        overlay(app, &mut frame, size);
+        use crate::testing::{compare, encode, fixture};
+        let mut frame = crate::view::session_frame(app, size, "local", None, 0);
+        if let Some(panel) = panel_for(app, size) {
+            dialog::overlay(&mut frame, panel);
+        }
         let label = format!("commands-{name}-{}x{}", size.0, size.1);
-        compare_relocated_dialog(
+        compare(
             &label,
             &fixture(&format!("{label}.panel")),
             &encode(&frame, (0, 0, size.0, size.1)),
@@ -896,14 +984,16 @@ mod tests {
                 resolution: None,
             },
         );
-        let mut frame = Frame {
+        let mut frame = crate::terminal::Frame {
             width: size.0,
             lines: (0..size.1)
                 .map(|_| crate::terminal::Line::new("", crate::terminal::Ink::Normal))
                 .collect(),
             cursor: None,
         };
-        overlay(&app, &mut frame, size);
+        if let Some(panel) = panel_for(&app, size) {
+            dialog::overlay(&mut frame, panel);
+        }
         assert!(
             frame
                 .lines

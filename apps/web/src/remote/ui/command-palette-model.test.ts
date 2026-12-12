@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test"
-import { filterPaletteActions, paletteActions, paletteSections, type PaletteContext } from "./command-palette-model"
+import { filterPaletteActions, highlightSegments, paletteActions, paletteSections, type PaletteContext } from "./command-palette-model"
 
 const base: PaletteContext = {
   view: "/remote/session",
@@ -312,5 +312,30 @@ describe("palette search", () => {
   test("equal scores keep display order", () => {
     const result = filterPaletteActions(actions, "yolo")
     expect(result.map((action) => action.title)).toEqual([])
+  })
+})
+
+describe("Session view actions", () => {
+  test("list every other view with its shortcut plus next and previous, and none without Session tabs", () => {
+    const actions = paletteActions({ ...base, atelierView: "board" }).filter((action) => action.id.startsWith("view."))
+    expect(actions.map((action) => [action.id, action.title, action.hint, action.group, action.intent])).toEqual([
+      ["view.focus", "Show Focus", "Alt+2", "Navigation", { type: "atelierView", view: "focus" }],
+      ["view.timeline", "Show Timeline", "Alt+3", "Navigation", { type: "atelierView", view: "timeline" }],
+      ["view.next", "Next Session view", "Alt+]", "Navigation", { type: "atelierView", view: "focus" }],
+      ["view.previous", "Previous Session view", "Alt+[", "Navigation", { type: "atelierView", view: "timeline" }],
+    ])
+    expect(paletteActions(base).some((action) => action.id.startsWith("view."))).toBe(false)
+  })
+})
+
+describe("match highlighting", () => {
+  test("marks whole terms where they occur and letters in order otherwise", () => {
+    expect(highlightSegments("Compact session", "sess")).toEqual([{ text: "Compact ", match: false }, { text: "sess", match: true }, { text: "ion", match: false }])
+    expect(highlightSegments("Compact session", "cps")).toEqual([
+      { text: "C", match: true }, { text: "om", match: false }, { text: "p", match: true }, { text: "act ", match: false }, { text: "s", match: true }, { text: "ession", match: false },
+    ])
+    expect(highlightSegments("Go to Usage", "/usage")).toEqual([{ text: "Go to ", match: false }, { text: "Usage", match: true }])
+    expect(highlightSegments("Go to Usage", "")).toEqual([{ text: "Go to Usage", match: false }])
+    expect(highlightSegments("Go to Usage", "zzz")).toEqual([{ text: "Go to Usage", match: false }])
   })
 })

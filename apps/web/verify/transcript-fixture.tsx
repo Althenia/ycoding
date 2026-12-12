@@ -1,3 +1,4 @@
+import { outputFirst } from "../src/remote/ui/output-first"
 import { createEffect, createRoot, createSignal } from "solid-js"
 import { Store } from "@tanstack/solid-store"
 import { render } from "solid-js/web"
@@ -12,6 +13,8 @@ import "../src/styles/tokens.css"
 import "../src/styles/base.css"
 import "../src/styles/remote.css"
 import "../src/remote/ui/transcript-fixture.css"
+
+if (new URLSearchParams(location.search).get("details") !== "folded") outputFirst.setAll(true)
 
 document.documentElement.dataset.theme = new URLSearchParams(location.search).get("theme") === "dark" ? "dark" : "light"
 

@@ -12,10 +12,10 @@ const fn rgb(r: u8, g: u8, b: u8) -> Color {
     Color::Rgb { r, g, b }
 }
 
-const BORDER: Color = rgb(59, 66, 77);
-const OFFSET: Color = rgb(29, 33, 40);
-const SELECTED: Color = rgb(121, 184, 255);
-const SELECTED_TEXT: Color = rgb(15, 17, 21);
+const BORDER: Color = rgb(44, 58, 84);
+const OFFSET: Color = rgb(24, 32, 50);
+const SELECTED: Color = rgb(130, 180, 255);
+const SELECTED_TEXT: Color = rgb(13, 19, 32);
 const FOOTER: &str = "↑↓ move Enter accept Tab complete Esc close";
 
 #[derive(Clone, Debug)]
@@ -133,7 +133,7 @@ pub(crate) fn window(count: usize, selected: usize, rows: usize) -> usize {
 }
 
 pub(crate) fn rows(count: usize, anchor: usize) -> usize {
-    10.min(count.max(1)).min(anchor.saturating_sub(5).max(1))
+    10.min(count.max(1)).min(anchor.saturating_sub(6).max(1))
 }
 
 pub(crate) struct Popup {

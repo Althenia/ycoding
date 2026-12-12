@@ -46,7 +46,7 @@ test("completed question tools and durable parent answers stay readable without 
     for (const [width, theme] of [[390, "light"], [1440, "dark"]] as const) {
       await page.setViewport(width, 900)
       await page.navigate(`${origin}/verify/remote.html?view=chat&team=two&responseProbe=1&theme=${theme}`)
-      await wait(page, `!!window.responseSnapshot && !!document.querySelector('.conversation-breadcrumb')`)
+      await wait(page, `!!window.responseSnapshot && !!document.querySelector('.top-bar__switcher')`)
       await page.evaluate(`window.responseSnapshot(${JSON.stringify(history)}, [], false)`)
       await wait(page, `!!document.querySelector('[data-message-id="msg_history"]')`)
       await wait(page, `!document.querySelector('.workspace__scroll > .route-panel--exiting')`)
@@ -72,7 +72,7 @@ test("parent Conversation answers its pending child question through the same ow
   const page = await browser.openPage()
   try {
     await page.navigate(`${origin}/verify/remote.html?view=chat&team=two&childQuestion=1&childAnswerGate=1`)
-    await wait(page, `!!document.querySelector('.conversation-breadcrumb')`)
+    await wait(page, `!!document.querySelector('.top-bar__switcher')`)
     expect(await page.evaluate(`!!document.querySelector('.conversation-pane [data-child-question="qst_fixture"]')`)).toBe(true)
     await page.evaluate(`(() => {const form=document.querySelector('[data-child-question="qst_fixture"] form'), field=form.querySelector('textarea'); field.value='Yes, run focused tests'; field.dispatchEvent(new Event('input',{bubbles:true})); form.requestSubmit(); form.requestSubmit(); })()`)
     await wait(page, `window.requestLog.filter(row=>row.operation==='session.subagent.answer').length===1`)

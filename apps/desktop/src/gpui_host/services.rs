@@ -380,12 +380,26 @@ impl Desktop {
             })
     }
 
-    fn service_button(&self, id: &str, label: &str, form: Form, enabled: bool) -> AnyElement {
+    /// A service action as accent text with no frame or fill.
+    fn service_button(
+        &self,
+        id: &str,
+        label: &str,
+        form: Form,
+        enabled: bool,
+        palette: presentation::ShellPalette,
+    ) -> AnyElement {
         if enabled {
             self.button(id, label, None, Action::ServiceForm(form))
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .text_color(rgb(palette.accent_graphic))
+                .hover(move |style| style.bg(rgb(palette.hover)))
                 .into_any_element()
         } else {
-            disabled(label).into_any_element()
+            div()
+                .text_color(rgb(palette.tertiary_ink))
+                .child(disabled(label))
+                .into_any_element()
         }
     }
 
@@ -435,6 +449,7 @@ impl Desktop {
         cx: &mut App,
     ) -> Div {
         let enabled = !self.state.system_busy && !self.state.service_review_required;
+        let palette = self.window_palette(window);
         let search = column()
             .flex_1()
             .child(title("Search providers"))
@@ -485,6 +500,7 @@ impl Desktop {
                     "Open authorization link",
                     Form::OpenAuthorization,
                     enabled,
+                    palette,
                 ));
             }
             if active && attempt.oauth {
@@ -505,6 +521,7 @@ impl Desktop {
                     "Complete authorization",
                     Form::Attempt(attempt.id.clone(), AttemptAction::Complete),
                     enabled,
+                    palette,
                 ));
             }
             if !active {
@@ -513,6 +530,7 @@ impl Desktop {
                     "Dismiss authorization",
                     Form::DismissAuthorization(attempt.id),
                     enabled,
+                    palette,
                 )));
             }
             return result.child(
@@ -522,12 +540,14 @@ impl Desktop {
                         "Refresh authorization",
                         Form::Attempt(attempt.id.clone(), AttemptAction::Refresh),
                         enabled,
+                        palette,
                     ))
                     .child(self.service_button(
                         "auth-cancel",
                         "Cancel authorization",
                         Form::Attempt(attempt.id, AttemptAction::Cancel),
                         enabled,
+                        palette,
                     )),
             );
         }
@@ -543,6 +563,7 @@ impl Desktop {
             provider,
             self.services.custom_providers,
             &self.sender,
+            palette,
         );
         let selected = selected_provider(&built_in, &custom, provider);
         if selected.is_none() {
@@ -559,14 +580,46 @@ impl Desktop {
                     row,
                     self.services.provider.as_deref(),
                     &self.sender,
+                    palette,
                 ));
             }
         }
         if let Some(entry) = selected {
             let id = entry.id;
             let row = entry.value;
+            let connected = !rows(property(row, "connections")).is_empty();
             panel = panel
-                .child(title(&view::safe_text(entry.name)))
+                .child(
+                    div()
+                        .flex()
+                        .items_start()
+                        .justify_between()
+                        .gap_3()
+                        .pb_4()
+                        .mb_2()
+                        .border_b_1()
+                        .border_color(rgb(palette.divider))
+                        .child(
+                            column()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .font_family("Menlo")
+                                        .text_size(px(11.))
+                                        .text_color(rgb(palette.tertiary_ink))
+                                        .child("PROVIDER DETAIL"),
+                                )
+                                .child(
+                                    div()
+                                        .font_family("Georgia")
+                                        .text_size(px(26.))
+                                        .line_height(px(34.))
+                                        .text_color(rgb(palette.ink))
+                                        .child(view::safe_text(entry.name)),
+                                ),
+                        )
+                        .child(connection_state(connected, palette)),
+                )
                 .child("New profile label (optional)")
                 .child(self.field("service-profile", "New profile label", "", None, window, cx));
             for (index, method) in rows(property(row, "methods")).iter().enumerate() {
@@ -590,6 +643,7 @@ impl Desktop {
                                 "Connect API key",
                                 Form::ConnectKey(id.into()),
                                 enabled,
+                                palette,
                             ));
                     }
                     "oauth" | "command" => {
@@ -652,6 +706,7 @@ impl Desktop {
                                 inputs,
                             },
                             enabled,
+                            palette,
                         ));
                     }
                     "env" => {
@@ -701,6 +756,7 @@ impl Desktop {
                             name,
                             Form::Credential(credential.into(), action),
                             enabled,
+                            palette,
                         ));
                     }
                 }
@@ -727,10 +783,19 @@ impl Desktop {
                         "Add integration",
                         Form::WellKnown,
                         enabled,
+                        palette,
                     )),
             );
         }
-        result.child(provider_layout(registry, panel))
+        result.child(provider_layout(registry, panel, palette))
+    }
+
+    fn window_palette(&self, window: &Window) -> presentation::ShellPalette {
+        let dark = matches!(
+            window.appearance(),
+            WindowAppearance::Dark | WindowAppearance::VibrantDark
+        );
+        presentation::shell_palette(self.appearance.theme, dark)
     }
 
     pub(super) fn mcp_forms(
@@ -740,90 +805,264 @@ impl Desktop {
         cx: &mut App,
     ) -> Div {
         let enabled = !self.state.system_busy && !self.state.service_review_required;
-        let mut panel = column().gap_2().child(title("MCP servers"));
+        let palette = self.window_palette(window);
+        let label = |text: &str| {
+            div()
+                .pt_2()
+                .font_family("Menlo")
+                .text_size(px(11.))
+                .text_color(rgb(palette.tertiary_ink))
+                .child(text.to_uppercase())
+        };
+        let boxed = |field: AnyElement| {
+            div()
+                .min_h(px(36.))
+                .px_3()
+                .py_1()
+                .flex()
+                .items_center()
+                .rounded(px(6.))
+                .border_1()
+                .border_color(rgb(palette.field_edge))
+                .bg(rgb(palette.recess))
+                .child(div().flex_1().min_w_0().child(field))
+        };
+        let toggle = |button: gpui::Stateful<Div>, active: bool| {
+            button
+                .font_family("Menlo")
+                .text_size(px(12.))
+                .font_weight(if active {
+                    gpui::FontWeight::BOLD
+                } else {
+                    gpui::FontWeight::NORMAL
+                })
+                .text_color(rgb(if active {
+                    palette.accent_graphic
+                } else {
+                    palette.secondary_ink
+                }))
+                .hover(move |style| style.bg(rgb(palette.hover)))
+        };
         let servers = rows(system.sections.get("MCP servers"));
+        let mut list = column()
+            .w(gpui::relative(0.36))
+            .flex_none()
+            .overflow_hidden()
+            .rounded(px(8.))
+            .border_1()
+            .border_color(rgb(palette.divider))
+            .bg(rgb(palette.sheet))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .px(px(20.))
+                    .py(px(12.))
+                    .font_family("Menlo")
+                    .text_size(px(11.))
+                    .text_color(rgb(palette.tertiary_ink))
+                    .child("CONFIGURED")
+                    .child(match servers.len() {
+                        1 => "1 server".to_owned(),
+                        count => format!("{count} servers"),
+                    }),
+            );
         if servers.is_empty() {
-            panel = panel.child("No servers reported.");
+            list = list.child(
+                div()
+                    .px(px(20.))
+                    .py(px(12.))
+                    .border_t_1()
+                    .border_color(rgb(palette.divider))
+                    .text_color(rgb(palette.secondary_ink))
+                    .child("No servers reported."),
+            );
         }
         for server in servers {
             let Some(name) = text(server, "name") else {
                 continue;
             };
-            panel = panel
-                .child(title(&view::safe_text(name)))
-                .child(view::safe_text(
-                    text(server, "status").unwrap_or("Status unreported"),
-                ));
-            if let Some(error) = text(server, "error") {
-                panel = panel.child(view::safe_text(error));
-            }
+            let status = text(server, "status").unwrap_or("Status unreported");
+            let ink = match status.to_ascii_lowercase().as_str() {
+                "connected" => palette.success_ink,
+                "failed" | "error" | "needs_auth" | "needs_client_registration" => {
+                    palette.danger_ink
+                }
+                _ => palette.secondary_ink,
+            };
+            let mut actions = div().flex().flex_wrap().items_center().gap_3().ml(px(-8.));
             for (label, action) in [
                 ("Connect", McpAction::Connect),
                 ("Disconnect", McpAction::Disconnect),
                 ("Remove", McpAction::Remove),
             ] {
-                panel = panel.child(self.service_button(
+                actions = actions.child(self.service_button(
                     &format!("mcp-{name}-{label}"),
                     label,
                     Form::Mcp(name.into(), action),
                     enabled,
+                    palette,
                 ));
             }
+            list = list.child(
+                column()
+                    .gap_1()
+                    .px(px(20.))
+                    .py(px(12.))
+                    .border_t_1()
+                    .border_color(rgb(palette.divider))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_3()
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_size(px(15.))
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .text_color(rgb(palette.ink))
+                                    .child(view::safe_text(name)),
+                            )
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .text_size(px(13.))
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(rgb(ink))
+                                    .child(view::safe_text(status)),
+                            ),
+                    )
+                    .when_some(text(server, "error"), |row, error| {
+                        row.child(
+                            div()
+                                .font_family("Menlo")
+                                .text_size(px(12.))
+                                .text_color(rgb(palette.danger_ink))
+                                .child(view::safe_text(error)),
+                        )
+                    })
+                    .child(actions),
+            );
         }
-        panel = panel
-            .child(title("Add MCP server"))
-            .child("Server name")
-            .child(self.field("service-mcp-name", "MCP server name", "", None, window, cx))
-            .child(self.button(
-                "mcp-local",
-                "Local command",
-                Some(!self.services.remote_mcp),
-                Action::ServiceForm(Form::McpMode(false)),
-            ))
-            .child(self.button(
-                "mcp-remote",
-                "Remote HTTPS",
-                Some(self.services.remote_mcp),
-                Action::ServiceForm(Form::McpMode(true)),
-            ));
+        let mut add = column()
+            .flex_1()
+            .min_w_0()
+            .gap_2()
+            .p(px(28.))
+            .rounded(px(8.))
+            .border_1()
+            .border_color(rgb(palette.divider))
+            .bg(rgb(palette.sheet))
+            .child(
+                div()
+                    .font_family("Georgia")
+                    .text_size(px(24.))
+                    .line_height(px(32.))
+                    .text_color(rgb(palette.ink))
+                    .child("Add MCP server"),
+            )
+            .child(label("Server name"))
+            .child(boxed(self.field(
+                "service-mcp-name",
+                "MCP server name",
+                "",
+                None,
+                window,
+                cx,
+            )))
+            .child(label("Transport"))
+            .child(
+                div()
+                    .flex()
+                    .gap_3()
+                    .ml(px(-8.))
+                    .child(toggle(
+                        self.button(
+                            "mcp-local",
+                            "Local command",
+                            Some(!self.services.remote_mcp),
+                            Action::ServiceForm(Form::McpMode(false)),
+                        ),
+                        !self.services.remote_mcp,
+                    ))
+                    .child(toggle(
+                        self.button(
+                            "mcp-remote",
+                            "Remote HTTPS",
+                            Some(self.services.remote_mcp),
+                            Action::ServiceForm(Form::McpMode(true)),
+                        ),
+                        self.services.remote_mcp,
+                    )),
+            );
         if self.services.remote_mcp {
-            panel = panel.child("Server URL").child(self.field(
+            add = add.child(label("Server URL")).child(boxed(self.field(
                 "service-mcp-url",
                 "MCP server URL",
                 "",
                 None,
                 window,
                 cx,
-            ));
+            )));
         } else {
-            panel = panel
-                .child("Program and arguments (JSON array)")
-                .child(self.field(
+            add = add
+                .child(label("Program and arguments (JSON array)"))
+                .child(boxed(self.field(
                     "service-mcp-command",
                     "MCP command and arguments",
                     "",
                     None,
                     window,
                     cx,
-                ))
-                .child("Working directory (optional)")
-                .child(self.field(
+                )))
+                .child(label("Working directory (optional)"))
+                .child(boxed(self.field(
                     "service-mcp-directory",
                     "MCP working directory",
                     "",
                     None,
                     window,
                     cx,
-                ));
+                )));
         }
-        panel
-            .child(self.button(
-                "mcp-disabled",
-                "Start disabled",
-                Some(self.services.disabled_mcp),
-                Action::ServiceForm(Form::McpDisabled(!self.services.disabled_mcp)),
-            ))
-            .child(self.service_button("mcp-add", "Add MCP server", Form::AddMcp, enabled))
+        let add = add.child(
+            div()
+                .flex()
+                .items_center()
+                .justify_end()
+                .gap_4()
+                .pt_3()
+                .mt_2()
+                .border_t_1()
+                .border_color(rgb(palette.divider))
+                .child(toggle(
+                    self.button(
+                        "mcp-disabled",
+                        "Start disabled",
+                        Some(self.services.disabled_mcp),
+                        Action::ServiceForm(Form::McpDisabled(!self.services.disabled_mcp)),
+                    ),
+                    self.services.disabled_mcp,
+                ))
+                .child(self.service_button(
+                    "mcp-add",
+                    "Add MCP server",
+                    Form::AddMcp,
+                    enabled,
+                    palette,
+                )),
+        );
+        div()
+            .flex()
+            .items_start()
+            .gap_6()
+            .min_w_0()
+            .child(list)
+            .child(add)
     }
 }
 
@@ -849,20 +1088,40 @@ fn provider_registry_panel(
     selected: Option<&str>,
     custom_open: bool,
     sender: &Sender<Action>,
+    palette: presentation::ShellPalette,
 ) -> Div {
+    let shown = built_in
+        .iter()
+        .filter(|row| provider_matches(row.name, row.id, query))
+        .collect::<Vec<_>>();
     let mut registry = column()
         .w(gpui::relative(0.33))
         .flex_none()
-        .pr_3()
+        .overflow_hidden()
+        .rounded(px(8.))
+        .border_1()
+        .border_color(rgb(palette.divider))
+        .bg(rgb(palette.sheet))
         .scene_probe("provider-registry")
-        .debug_selector(|| "provider-registry".into());
-    let mut matched = false;
-    for row in built_in
-        .iter()
-        .filter(|row| provider_matches(row.name, row.id, query))
-    {
-        matched = true;
-        registry = registry.child(provider_row(row, selected, sender));
+        .debug_selector(|| "provider-registry".into())
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .px(px(20.))
+                .py(px(12.))
+                .font_family("Menlo")
+                .text_size(px(11.))
+                .text_color(rgb(palette.tertiary_ink))
+                .child("REGISTRY")
+                .child(match shown.len() {
+                    1 => "1 provider".to_owned(),
+                    count => format!("{count} providers"),
+                }),
+        );
+    for row in &shown {
+        registry = registry.child(provider_row(row, selected, sender, palette));
     }
     if custom_label_matches(query)
         || custom
@@ -871,29 +1130,40 @@ fn provider_registry_panel(
     {
         let sender = sender.clone();
         registry = registry.child(
-            gpui_view::action_button(
-                "custom-provider".into(),
-                CUSTOM_PROVIDER_LABEL.into(),
-                CUSTOM_PROVIDER_LABEL.into(),
-                Some(custom_open),
-                Rc::new(move || {
-                    let _ = sender.try_send(Action::ServiceForm(Form::CustomProviders));
-                }),
+            registry_row(
+                gpui_view::action_button(
+                    "custom-provider".into(),
+                    CUSTOM_PROVIDER_LABEL.into(),
+                    CUSTOM_PROVIDER_LABEL.into(),
+                    Some(custom_open),
+                    Rc::new(move || {
+                        let _ = sender.try_send(Action::ServiceForm(Form::CustomProviders));
+                    }),
+                ),
+                custom_open,
+                palette,
             )
-            .w_full()
-            .min_w_0(),
+            .text_size(px(15.)),
         );
-    } else if !matched {
-        registry = registry.child("No providers match this search.");
+    } else if shown.is_empty() {
+        registry = registry.child(
+            div()
+                .px(px(20.))
+                .py(px(12.))
+                .border_t_1()
+                .border_color(rgb(palette.divider))
+                .text_color(rgb(palette.secondary_ink))
+                .child("No providers match this search."),
+        );
     }
     registry
 }
 
-fn provider_layout(registry: Div, detail: Div) -> Div {
+fn provider_layout(registry: Div, detail: Div, palette: presentation::ShellPalette) -> Div {
     div()
         .flex()
         .items_start()
-        .gap_4()
+        .gap_6()
         .min_w_0()
         .scene_probe("provider-discovery")
         .debug_selector(|| "provider-discovery".into())
@@ -901,36 +1171,114 @@ fn provider_layout(registry: Div, detail: Div) -> Div {
         .child(
             detail
                 .flex_1()
+                .gap_2()
+                .p(px(28.))
+                .rounded(px(8.))
+                .border_1()
+                .border_color(rgb(palette.divider))
+                .bg(rgb(palette.sheet))
                 .scene_probe("provider-detail")
                 .debug_selector(|| "provider-detail".into()),
         )
+}
+
+/// A provider's connection state as text: sage when a credential is connected.
+fn connection_state(connected: bool, palette: presentation::ShellPalette) -> Div {
+    let (glyph, word, ink) = if connected {
+        ("●", "Connected", palette.success_ink)
+    } else {
+        ("○", "Not connected", palette.secondary_ink)
+    };
+    div()
+        .flex()
+        .flex_none()
+        .items_center()
+        .gap_2()
+        .text_size(px(13.))
+        .font_weight(gpui::FontWeight::SEMIBOLD)
+        .text_color(rgb(ink))
+        .child(glyph)
+        .child(word)
+}
+
+/// A registry row: a hairline above, the current one with an accent bar and the hover plane.
+fn registry_row(
+    button: gpui::Stateful<Div>,
+    selected: bool,
+    palette: presentation::ShellPalette,
+) -> gpui::Stateful<Div> {
+    button
+        .w_full()
+        .min_w_0()
+        .pl(px(if selected { 17. } else { 20. }))
+        .pr(px(20.))
+        .py(px(12.))
+        .rounded_none()
+        .border_t_1()
+        .border_color(rgb(palette.divider))
+        .font_weight(gpui::FontWeight::NORMAL)
+        .when(selected, |row| {
+            row.bg(rgb(palette.hover))
+                .border_l(px(3.))
+                .border_color(rgb(palette.accent_graphic))
+        })
+        .when(!selected, |row| {
+            row.hover(move |style| style.bg(rgb(palette.hover)))
+        })
 }
 
 fn provider_row(
     row: &management::ProviderEntry<'_>,
     selected: Option<&str>,
     sender: &Sender<Action>,
+    palette: presentation::ShellPalette,
 ) -> gpui::Stateful<Div> {
-    let body = column()
+    let connected = !rows(property(row.value, "connections")).is_empty();
+    let body = div()
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap_3()
+        .w_full()
+        .min_w_0()
         .child(
-            div()
-                .font_weight(gpui::FontWeight::SEMIBOLD)
-                .child(view::safe_text(row.name)),
+            column()
+                .min_w_0()
+                .gap(px(2.))
+                .child(
+                    div()
+                        .text_size(px(15.))
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .text_color(rgb(palette.ink))
+                        .child(view::safe_text(row.name)),
+                )
+                .child(
+                    div()
+                        .font_family("Menlo")
+                        .text_size(px(12.))
+                        .text_color(rgb(palette.tertiary_ink))
+                        .child(view::safe_text(row.id)),
+                ),
         )
-        .child(div().text_size(px(12.)).child(view::safe_text(row.id)));
+        .when(connected, |line| {
+            line.child(connection_state(true, palette))
+        });
     let sender = sender.clone();
     let id = row.id.to_owned();
-    gpui_view::action_button_with_body(
-        format!("provider-{id}"),
-        body,
-        view::safe_text(&format!("{} {id}", row.name)),
-        Some(selected == Some(row.id)),
-        Rc::new(move || {
-            let _ = sender.try_send(Action::ServiceForm(Form::Provider(id.clone())));
-        }),
+    let current = selected == Some(row.id);
+    registry_row(
+        gpui_view::action_button_with_body(
+            format!("provider-{id}"),
+            body,
+            view::safe_text(&format!("{} {id}", row.name)),
+            Some(current),
+            Rc::new(move || {
+                let _ = sender.try_send(Action::ServiceForm(Form::Provider(id.clone())));
+            }),
+        ),
+        current,
+        palette,
     )
-    .w_full()
-    .min_w_0()
 }
 
 #[cfg(test)]
@@ -949,6 +1297,7 @@ mod tests {
         fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
             let (built_in, custom) = provider_registry(&self.system);
             let selected = self.selected.as_deref();
+            let palette = presentation::shell_palette("dark", true);
             let registry = provider_registry_panel(
                 &built_in,
                 &custom,
@@ -956,6 +1305,7 @@ mod tests {
                 selected,
                 false,
                 &self.sender,
+                palette,
             );
             let detail = selected_provider(&built_in, &custom, selected).map_or_else(
                 || column().child("Choose a provider"),
@@ -968,7 +1318,7 @@ mod tests {
                     )
                 },
             );
-            provider_layout(registry, detail).w_full()
+            provider_layout(registry, detail, palette).w_full()
         }
     }
 

@@ -1,0 +1,77 @@
+import { approvalModeWord, executionModeWord } from "../autonomy"
+import { contextWindowDisplay, type ModelRefView, type SessionView } from "../projection"
+import type { SessionUsageTotal } from "../usage-read"
+import { runningExecution, type TeamPanelData } from "./team-model"
+import { money } from "./usage-model"
+
+/** A plain-text status item: a role tone, never a filled chip (root DESIGN.md R16, R23). */
+export type FooterItem = { readonly key: string; readonly text: string; readonly tone: "lead" | "label" | "accent" | "success" | "warning" | "danger" }
+
+export type SessionActivity = { readonly word: "waiting" | "processing" | "idle" | "interrupted" | "failed"; readonly tone: FooterItem["tone"] }
+
+/** The activity word and its tone for the top row: what needs you first, then what runs. */
+export function sessionActivity(view: Pick<SessionView, "status" | "requests"> | undefined): SessionActivity | undefined {
+  if (view === undefined) return undefined
+  if (view.requests.length > 0) return { word: "waiting", tone: "danger" }
+  if (view.status === "running") return { word: "processing", tone: "accent" }
+  if (view.status === "failed") return { word: "failed", tone: "danger" }
+  if (view.status === "interrupted") return { word: "interrupted", tone: "warning" }
+  return { word: "idle", tone: "success" }
+}
+
+/** The processing glow runs only while the Session works; a pending gate parks it (root DESIGN.md R24). */
+export function processingGlowActive(view: Pick<SessionView, "status" | "requests"> | undefined): boolean {
+  return view?.status === "running" && view.requests.length === 0
+}
+
+function executionItem(view: SessionView): FooterItem | undefined {
+  const autonomy = view.autonomy
+  if (autonomy === undefined) return undefined
+  const mode = autonomy.effective?.execution ?? autonomy.execution
+  return { key: "execution", text: executionModeWord(mode), tone: mode === "full_access" ? "warning" : "success" }
+}
+
+/** The left-hand Session items: agent, model, approval, execution mode and Goal. Unreported items are omitted. */
+export function footerIdentity(view: SessionView | undefined, labels: { readonly agent?: string; readonly model?: string }): readonly FooterItem[] {
+  const autonomy = view?.autonomy
+  const goal = autonomy?.goal
+  const execution = view === undefined ? undefined : executionItem(view)
+  return [
+    ...(labels.agent ? [{ key: "agent", text: labels.agent, tone: "lead" as const }] : []),
+    ...(labels.model ? [{ key: "model", text: labels.model, tone: "label" as const }] : []),
+    ...(autonomy ? [{ key: "approval", text: `Approval: ${approvalModeWord(autonomy.effective ?? autonomy)}`, tone: "label" as const }] : []),
+    ...(execution ? [execution] : []),
+    ...(autonomy ? [{ key: "goal", text: goal?.status === "active" ? `Goal ${goal.iteration}` : "Goal off", tone: goal?.status === "active" ? "accent" as const : "label" as const }] : []),
+  ]
+}
+
+/** The rest of the left side (defer and running work) and the right-hand meters. */
+export function footerStatus(view: SessionView | undefined, team: TeamPanelData | undefined, sessionModel?: ModelRefView) {
+  const autonomy = view?.autonomy
+  const deferred = autonomy === undefined ? undefined : autonomy.effective?.deferred ?? autonomy.defer !== undefined
+  const running = team === undefined ? undefined : runningExecution(team)
+  const context = contextWindowDisplay(view, view?.model ?? sessionModel)
+  const hit = view?.contextWindow?.stepDiagnostics?.hitRatio
+  const tail: readonly FooterItem[] = [
+    ...(deferred === undefined ? [] : [{ key: "defer", text: deferred ? "defer on" : "defer off", tone: deferred ? "accent" as const : "label" as const }]),
+    ...(team?.status === "ready" && running ? [{ key: "subagents", text: `subagents ${running.tasks.length}`, tone: "label" as const }] : []),
+    ...(team?.shellStatus === "ready" && running ? [{ key: "shells", text: `shells ${running.shells.length}`, tone: "label" as const }] : []),
+  ]
+  const meters: readonly FooterItem[] = view === undefined ? [] : [
+    ...(context ? [{ key: "context", text: `ctx ${context.usedPercent}%`, tone: "success" as const }] : []),
+    { key: "cache", text: hit === undefined ? "cache unreported" : `cache ${Math.round(hit * 100)}%`, tone: hit === undefined ? "label" as const : "accent" as const },
+  ]
+  return { tail, meters }
+}
+
+/**
+ * The Session's own cost for the top row (root DESIGN.md R6). A partial or stale total keeps its known subtotal qualified
+ * `incomplete`; missing coverage, no requests, or a priced count without an amount hide the item rather than show a bare $0.00.
+ */
+export function sessionCostText(total: SessionUsageTotal | undefined, unavailable = false) {
+  const coverage = total?.costCoverage
+  if (coverage === undefined || coverage.pricedRequests + coverage.unpricedRequests === 0) return undefined
+  if ((total?.cost === undefined) !== (coverage.pricedRequests === 0)) return undefined
+  const amount = money(total?.cost ?? 0)
+  return coverage.unpricedRequests > 0 || unavailable ? `${amount} · incomplete` : amount
+}

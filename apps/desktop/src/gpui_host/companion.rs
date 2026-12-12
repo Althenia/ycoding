@@ -2,8 +2,7 @@ use super::*;
 use crate::companion::patch::{self, Cell, Kind, Row};
 use crate::{
     companion::{
-        Companion, ContextLevel, Owner, Query, Request, Section, SessionNavigation, SessionPolicy,
-        Snapshot, Tab,
+        Companion, Owner, Query, Request, Section, SessionNavigation, SessionPolicy, Snapshot, Tab,
     },
     ui::DisplayValue,
 };
@@ -48,12 +47,11 @@ pub(super) struct Panel {
     pub docked: bool,
     pub focus: FocusHandle,
     toggle: FocusHandle,
-    context: FocusHandle,
     full_toggle: FocusHandle,
     patch_scroll: ScrollHandle,
     patch_layout: Option<(f32, presentation::DiffPreferences)>,
     opener: Option<FocusHandle>,
-    owner: Option<Owner>,
+    pub(super) owner: Option<Owner>,
     running_children: bool,
     children: Vec<String>,
     shell: Option<String>,
@@ -79,7 +77,6 @@ impl Panel {
             docked: Companion::docked(width),
             focus: cx.focus_handle(),
             toggle: cx.focus_handle(),
-            context: cx.focus_handle(),
             full_toggle: cx.focus_handle().tab_stop(true),
             patch_scroll: ScrollHandle::new(),
             patch_layout: None,
@@ -202,10 +199,11 @@ impl Desktop {
     }
 
     fn read_companion(&mut self, query: Query) {
-        if self.companion.state.open
+        if (self.companion.state.open
+            || (matches!(query, Query::Activity | Query::Context) && self.atelier_workspace()))
             && let Some(owner) = &self.companion.owner
         {
-            if query == Query::Context {
+            if query == Query::Context && self.companion.state.open {
                 self.companion.guardrail_details.clear();
             }
             self.write(Intent::ReadCompanion(Request {
@@ -225,6 +223,7 @@ impl Desktop {
         }
         for query in [
             Some(Query::Activity),
+            self.atelier_workspace().then_some(Query::Context),
             match tab {
                 Tab::Activity | Tab::Running => Some(Query::Bridges),
                 Tab::Review => None,
@@ -586,7 +585,9 @@ impl Desktop {
             self.read_companion_tab(false);
         } else if was_open && !open {
             self.companion.full = false;
-            if let Some(owner) = self.companion.owner.clone() {
+            if !self.atelier_workspace()
+                && let Some(owner) = self.companion.owner.clone()
+            {
                 self.write(Intent::CloseCompanion(owner));
             }
             self.companion.focus_closed(window, cx);
@@ -615,82 +616,8 @@ impl Desktop {
         self.button(id, label, selected, super::Action::Companion(action))
     }
 
-    pub(super) fn companion_toggle(&self) -> gpui::Stateful<Div> {
-        self.companion_button(
-            "companion-toggle",
-            self.companion.state.toggle_label(),
-            Some(self.companion.state.open),
-            Action::Toggle,
-        )
-        .track_focus(&self.companion.toggle)
-    }
-
-    pub(super) fn context_control(
-        &self,
-        palette: presentation::ShellPalette,
-    ) -> gpui::Stateful<Div> {
-        let report = view::displayable(&self.state.chat.context, &self.state.connection)
-            .and_then(Option::as_ref)
-            .filter(|report| report.stale.is_none())
-            .and_then(|report| {
-                let (fraction, percentage, level) =
-                    crate::companion::context_meter(report.used, report.limit)?;
-                Some((
-                    crate::companion::compact(report.used),
-                    fraction,
-                    percentage,
-                    level,
-                ))
-            });
-        let label = column()
-            .text_size(px(12.))
-            .line_height(px(14.))
-            .font_family("JetBrains Mono");
-        let (label, description, fill) = if let Some((amount, fraction, percentage, level)) = report
-        {
-            let color = match level {
-                ContextLevel::Normal => palette.green_graphic,
-                ContextLevel::Warning => palette.amber_graphic,
-                ContextLevel::Danger => palette.coral_graphic,
-            };
-            let description =
-                format!("Toggle Session context, {amount} tokens, {percentage}% used");
-            let label = label
-                .child(div().font_weight(gpui::FontWeight::SEMIBOLD).child(amount))
-                .child(
-                    div()
-                        .text_color(rgb(palette.secondary_ink))
-                        .child(format!("{percentage}%")),
-                );
-            (label, description, Some((fraction, color)))
-        } else {
-            (
-                label.child("Unknown"),
-                "Toggle Session context, usage unknown".into(),
-                None,
-            )
-        };
-        let sender = self.sender.clone();
-        gpui_view::action_button_with_body(
-            "companion-context".into(),
-            div()
-                .flex()
-                .items_center()
-                .gap_1()
-                .child(context_meter_ring(palette.field_edge, fill))
-                .child(label.scene_probe("companion-context-values")),
-            description,
-            Some(self.companion.state.open && self.visible_companion_tab() == Tab::Context),
-            Rc::new(move || {
-                let _ = sender.try_send(super::Action::Companion(Action::Context));
-            }),
-        )
-        .flex()
-        .items_center()
-        .min_h(px(32.))
-        .px_1()
-        .py_0()
-        .track_focus(&self.companion.context)
+    pub(super) fn companion_toggle_focus(&self) -> &gpui::FocusHandle {
+        &self.companion.toggle
     }
 
     pub(super) fn companion_panel(
@@ -1532,7 +1459,7 @@ impl Desktop {
         body
     }
 
-    fn current_companion_policy(&self) -> Option<&SessionPolicy> {
+    pub(super) fn current_companion_policy(&self) -> Option<&SessionPolicy> {
         let Read::Ready(context) = &self.companion_data()?.context else {
             return None;
         };
@@ -1933,27 +1860,6 @@ fn guardrail_field(label: &str, value: &str, missing: &str) -> String {
     }
 }
 
-fn context_meter_ring(track: u32, fill: Option<(f64, u32)>) -> Div {
-    div()
-        .size(px(24.))
-        .flex_none()
-        .scene_probe("companion-context-ring")
-        .child(
-            gpui::canvas(
-                |bounds, _, _| gpui::point(bounds.origin.x + px(12.), bounds.origin.y + px(12.)),
-                move |_, center, window, _| {
-                    paint_context_ring_arc(center, 9., 2., 0., 1., track, window);
-                    if let Some((fraction, color)) = fill
-                        && fraction > 0.
-                    {
-                        paint_context_ring_arc(center, 9., 2., 0., fraction, color, window);
-                    }
-                },
-            )
-            .size_full(),
-        )
-}
-
 fn estimated_context_section(
     report: &crate::companion::ContextReport,
     active: Div,
@@ -2000,12 +1906,12 @@ fn estimated_context_section(
 
 fn context_category_color(label: &str, palette: presentation::ShellPalette) -> u32 {
     match label {
-        "System" => palette.sky_graphic,
-        "Tools" => palette.teal_graphic,
-        "User" => palette.green_graphic,
-        "Assistant" => palette.amber_graphic,
-        "Reasoning" => palette.violet_graphic,
-        "Tool calls" => palette.coral_graphic,
+        "System" => palette.info_graphic,
+        "Tools" => palette.tool_graphic,
+        "User" => palette.accent_graphic,
+        "Assistant" => palette.warning_graphic,
+        "Reasoning" => palette.note_graphic,
+        "Tool calls" => palette.danger_graphic,
         _ => palette.secondary_ink,
     }
 }
@@ -2125,15 +2031,16 @@ fn surface(
         .scene_probe("companion-tabs")
         .debug_selector(|| "companion-tabs".into())
         .flex()
-        .gap_1()
-        .items_center()
+        .gap_5()
+        .items_end()
         .flex_none()
         .h(px(40.))
         .min_w_0()
-        .px_2()
-        .text_size(px(12.))
+        .px(px(20.))
+        .text_size(px(14.))
         .border_b_1()
-        .border_color(rgb(surface.palette.subtle));
+        .border_color(rgb(surface.palette.divider));
+    let palette = surface.palette;
     for tab in Tab::tabs(surface.running) {
         let action = action.clone();
         let id = format!("companion-tab-{}", tab.label());
@@ -2144,22 +2051,38 @@ fn surface(
         } else {
             tab.label().to_owned()
         };
+        let selected = tab == surface.selected;
         tabs = tabs.child(
             gpui_view::action_button_with_body(
                 id.clone(),
                 div().min_w_0().truncate().child(label.clone()),
                 label,
-                Some(tab == surface.selected),
+                Some(selected),
                 Rc::new(move || action(Action::Tab(tab))),
             )
             .debug_selector(|| id)
             .flex()
             .flex_initial()
             .min_w_0()
-            .h(px(32.))
+            .h(px(40.))
             .items_center()
-            .px(px(6.))
-            .py_0(),
+            .px_0()
+            .py_0()
+            .rounded_none()
+            .border_b_2()
+            .border_color(if selected {
+                rgb(palette.accent_graphic).into()
+            } else {
+                gpui::transparent_black()
+            })
+            .text_color(rgb(if selected {
+                palette.accent_graphic
+            } else {
+                palette.secondary_ink
+            }))
+            .when(!selected, |button| {
+                button.hover(move |style| style.text_color(rgb(palette.ink)))
+            }),
         );
     }
     tabs = tabs.child(
@@ -2173,7 +2096,10 @@ fn surface(
         .debug_selector(|| "companion-close".into())
         .flex()
         .flex_none()
-        .size(px(32.))
+        .ml_auto()
+        .text_color(rgb(palette.tertiary_ink))
+        .w(px(32.))
+        .h(px(40.))
         .items_center()
         .justify_center()
         .p_0()
@@ -2207,9 +2133,9 @@ fn surface(
         .track_focus(focus)
         .occlude()
         .min_h_0()
-        .bg(rgb(surface.palette.chrome))
+        .bg(rgb(surface.palette.sheet))
         .border_l_1()
-        .border_color(rgb(surface.palette.subtle))
+        .border_color(rgb(surface.palette.divider))
         .child(tabs)
         .child(body)
 }
@@ -2453,8 +2379,8 @@ fn diff_cell(cell: Option<Cell<'_>>, palette: presentation::ShellPalette) -> Div
 fn diff_color(kind: Kind, palette: presentation::ShellPalette) -> u32 {
     match kind {
         Kind::Context => palette.ink,
-        Kind::Added => palette.green_graphic,
-        Kind::Removed => palette.coral_graphic,
+        Kind::Added => palette.accent_graphic,
+        Kind::Removed => palette.danger_graphic,
     }
 }
 

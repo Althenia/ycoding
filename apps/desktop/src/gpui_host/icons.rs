@@ -1,0 +1,174 @@
+use gpui::{Pixels, canvas as drawing, point, prelude::*, px, rgb};
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Icon {
+    Folder,
+    Search,
+    People,
+    Plus,
+    Close,
+    Moon,
+    Sun,
+    Chat,
+    Lines,
+    Gauge,
+    Sliders,
+    Refresh,
+    Clip,
+    Hand,
+    Pin,
+}
+
+fn circle(path: &mut gpui::PathBuilder, origin: gpui::Point<Pixels>, x: f32, y: f32, radius: f32) {
+    let at = |x, y| origin + point(px(x), px(y));
+    let radii = point(px(radius), px(radius));
+    path.move_to(at(x + radius, y));
+    path.arc_to(radii, px(0.), true, true, at(x - radius, y));
+    path.arc_to(radii, px(0.), true, true, at(x + radius, y));
+}
+
+pub(crate) fn icon(icon: Icon, dimension: f32, color: u32) -> impl IntoElement {
+    drawing(
+        |_, _, _| (),
+        move |bounds, (), window, _| {
+            let origin = bounds.origin;
+            let scale = dimension / 16.;
+            let p = |x: f32, y: f32| origin + point(px(x * scale), px(y * scale));
+            let radii = |r: f32| point(px(r * scale), px(r * scale));
+            let mut path = gpui::PathBuilder::stroke(px(1.4 * scale.max(0.75)));
+            match icon {
+                Icon::Folder => {
+                    path.move_to(p(1.5, 3.5));
+                    path.line_to(p(6.2, 3.5));
+                    path.line_to(p(7.8, 5.2));
+                    path.line_to(p(14.5, 5.2));
+                    path.line_to(p(14.5, 12.8));
+                    path.line_to(p(1.5, 12.8));
+                    path.close();
+                }
+                Icon::Search => {
+                    let (cx, cy, r) = (7., 7., 4.6);
+                    path.move_to(p(cx + r, cy));
+                    path.arc_to(radii(r), px(0.), true, true, p(cx - r, cy));
+                    path.arc_to(radii(r), px(0.), true, true, p(cx + r, cy));
+                    path.move_to(p(10.4, 10.4));
+                    path.line_to(p(14., 14.));
+                }
+                Icon::People => {
+                    circle(&mut path, origin, 6. * scale, 5.5 * scale, 2.2 * scale);
+                    path.move_to(p(1.8, 13.5));
+                    path.arc_to(radii(4.2), px(0.), false, true, p(10.2, 13.5));
+                    path.move_to(p(10.4, 3.6));
+                    path.arc_to(radii(2.2), px(0.), false, true, p(10.4, 8.));
+                    path.move_to(p(11.5, 9.8));
+                    path.arc_to(radii(3.2), px(0.), false, true, p(14.4, 13.));
+                }
+                Icon::Plus => {
+                    path.move_to(p(8., 3.));
+                    path.line_to(p(8., 13.));
+                    path.move_to(p(3., 8.));
+                    path.line_to(p(13., 8.));
+                }
+                Icon::Close => {
+                    path.move_to(p(3.5, 3.5));
+                    path.line_to(p(12.5, 12.5));
+                    path.move_to(p(12.5, 3.5));
+                    path.line_to(p(3.5, 12.5));
+                }
+                Icon::Moon => {
+                    path.move_to(p(12.8, 9.6));
+                    path.arc_to(radii(5.2), px(0.), true, true, p(6.4, 3.2));
+                    path.arc_to(radii(4.2), px(0.), false, false, p(12.8, 9.6));
+                }
+                Icon::Sun => {
+                    circle(&mut path, origin, 8. * scale, 8. * scale, 2.8 * scale);
+                    for (x1, y1, x2, y2) in [
+                        (8., 1.5, 8., 3.),
+                        (8., 13., 8., 14.5),
+                        (1.5, 8., 3., 8.),
+                        (13., 8., 14.5, 8.),
+                    ] {
+                        path.move_to(p(x1, y1));
+                        path.line_to(p(x2, y2));
+                    }
+                }
+                Icon::Chat => {
+                    path.move_to(p(2., 3.));
+                    path.line_to(p(14., 3.));
+                    path.line_to(p(14., 11.));
+                    path.line_to(p(7., 11.));
+                    path.line_to(p(4., 13.5));
+                    path.line_to(p(4., 11.));
+                    path.line_to(p(2., 11.));
+                    path.close();
+                }
+                Icon::Lines => {
+                    for y in [4., 8., 12.] {
+                        path.move_to(p(2.5, y));
+                        path.line_to(p(if y == 12. { 9. } else { 13.5 }, y));
+                    }
+                }
+                Icon::Gauge => {
+                    path.move_to(p(2., 12.));
+                    path.arc_to(radii(6.), px(0.), true, true, p(14., 12.));
+                    path.move_to(p(8., 11.));
+                    path.line_to(p(11., 6.));
+                }
+                Icon::Sliders => {
+                    for (y, knob) in [(4., 10.), (8., 5.), (12., 11.)] {
+                        path.move_to(p(2., y));
+                        path.line_to(p(14., y));
+                        path.move_to(p(knob, y - 1.8));
+                        path.line_to(p(knob, y + 1.8));
+                    }
+                }
+                Icon::Refresh => {
+                    path.move_to(p(13., 8.));
+                    path.arc_to(radii(5.), px(0.), true, true, p(8., 3.));
+                    path.move_to(p(8., 0.8));
+                    path.line_to(p(10.6, 3.));
+                    path.line_to(p(8., 5.2));
+                }
+                Icon::Pin => {
+                    path.move_to(p(5.5, 2.));
+                    path.line_to(p(10.5, 2.));
+                    path.line_to(p(10., 6.5));
+                    path.line_to(p(12., 9.));
+                    path.line_to(p(4., 9.));
+                    path.line_to(p(6., 6.5));
+                    path.close();
+                    path.move_to(p(8., 9.));
+                    path.line_to(p(8., 14.5));
+                }
+                Icon::Clip => {
+                    path.move_to(p(11.5, 6.));
+                    path.line_to(p(7., 10.5));
+                    path.arc_to(radii(1.2), px(0.), false, true, p(5.3, 8.8));
+                    path.line_to(p(9.8, 4.3));
+                    path.arc_to(radii(2.2), px(0.), false, true, p(13., 7.5));
+                    path.line_to(p(8., 12.5));
+                    path.arc_to(radii(3.2), px(0.), false, true, p(3.5, 8.));
+                    path.line_to(p(8., 3.5));
+                }
+                Icon::Hand => {
+                    path.move_to(p(5., 8.));
+                    path.line_to(p(5., 3.5));
+                    path.move_to(p(8., 7.));
+                    path.line_to(p(8., 2.5));
+                    path.move_to(p(11., 8.));
+                    path.line_to(p(11., 4.));
+                    path.move_to(p(5., 10.));
+                    path.arc_to(radii(3.), px(0.), false, false, p(11., 10.));
+                    path.line_to(p(11., 8.));
+                    path.move_to(p(5., 10.));
+                    path.line_to(p(5., 8.));
+                }
+            }
+            if let Ok(path) = path.build() {
+                window.paint_path(path, rgb(color));
+            }
+        },
+    )
+    .size(px(dimension))
+    .flex_none()
+}

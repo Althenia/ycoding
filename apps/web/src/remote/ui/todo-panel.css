@@ -1,7 +1,7 @@
 .app--conversation.app--selected .workspace__main { grid-template-rows:minmax(0,1fr) auto auto; }
 .todo-panel { min-inline-size:0; max-block-size:calc(min(240px,30dvh) + 80px); padding:0 var(--conversation-inset, var(--yc-gutter)) var(--yc-space-2); overflow:hidden; opacity:1; transition:max-block-size var(--yc-dur-base) var(--yc-ease-exit),opacity var(--yc-dur-base) var(--yc-ease-exit); }
 .todo-panel--closing { max-block-size:0; padding-block-end:0; opacity:0; pointer-events:none; }
-.todo-panel__inner { inline-size:min(100%,var(--remote-column)); margin-inline:auto; border:0; border-radius:var(--yc-radius-card); background:var(--yc-plane-raised); color:var(--yc-ink); overflow:hidden; }
+.todo-panel__inner { inline-size:min(100%,var(--remote-column)); margin-inline:auto; border:0; border-radius:var(--yc-radius-card); background:var(--yc-plane-sheet); color:var(--yc-ink); overflow:hidden; }
 .todo-panel__toggle { display:flex; align-items:center; gap:var(--yc-space-2); inline-size:100%; min-block-size:40px; padding:var(--yc-space-2) var(--yc-space-3); border:0; background:transparent; color:inherit; text-align:start; font:var(--yc-weight-medium) var(--yc-size-xs)/var(--yc-leading-xs) var(--yc-font-sans); }
 @media (hover: hover) { .todo-panel__toggle:hover { border-radius:var(--yc-radius-card); background:var(--yc-plane-hover); } }
 .todo-panel__toggle:focus-visible { outline:2px solid var(--yc-focus); outline-offset:-2px; }
@@ -19,7 +19,7 @@
 .todo-panel__marker { flex:none; inline-size:16px; color:var(--yc-ink-secondary); }
 .todo-panel__item--completed { color:var(--yc-ink-secondary); }
 .todo-panel__item--in_progress { color:var(--yc-ink); font-weight:var(--yc-weight-semibold); }
-.todo-panel__item--in_progress .todo-panel__marker { color:var(--yc-sky-ink); }
+.todo-panel__item--in_progress .todo-panel__marker { color:var(--yc-info-ink); }
 .todo-panel__item--cancelled { color:var(--yc-ink-secondary); }
 .todo-panel__item--cancelled .todo-panel__text { text-decoration:line-through; }
 @media (pointer:coarse) { .todo-panel__toggle { min-block-size:44px; } }

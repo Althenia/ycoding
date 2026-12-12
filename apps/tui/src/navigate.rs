@@ -13,16 +13,6 @@ use std::path::PathBuf;
 use ycoding_client::{Client, Scope};
 
 const STASH_LIMIT: usize = 50;
-const DELETE: Color = Color::Rgb {
-    r: 239,
-    g: 125,
-    b: 132,
-};
-const DELETE_TEXT: Color = Color::Rgb {
-    r: 10,
-    g: 10,
-    b: 10,
-};
 const DROP: Color = Color::Rgb {
     r: 255,
     g: 255,
@@ -470,7 +460,7 @@ pub(crate) fn key(app: &mut App, key: Key, size: (usize, usize)) {
         return;
     };
     let options = options(&entries, state.armed, &shortcut, now);
-    let view = View::new(&options, &state.select.filter.text(), &[]);
+    let view = View::new(&options, &state.select.filter.text());
     let viewport = dialog::viewport(Layout::Dialog, size, &view);
     let index = |state: &StashDialog| {
         view.order
@@ -539,7 +529,6 @@ fn options(entries: &[Value], armed: Option<usize>, shortcut: &str, now: u64) ->
                     (0, lines) => format!("~{lines} lines"),
                     (pasted, _) => format!("{pasted} files"),
                 },
-                status: false,
                 current: false,
             }
         })
@@ -621,7 +610,7 @@ pub(crate) fn panel(
     now: u64,
 ) -> Panel {
     let options = options(entries, state.armed, shortcut, now);
-    let view = View::new(&options, &state.select.filter.text(), &[]);
+    let view = View::new(&options, &state.select.filter.text());
     let mut panel = dialog::select_panel(
         "Stashes",
         &state.select,
@@ -638,11 +627,8 @@ pub(crate) fn panel(
             && let Some(line) = panel.lines.get_mut(row)
         {
             for (style, _) in &mut line.spans {
-                if style.background_color == Some(dialog::FOCUSED) {
-                    style.background_color = Some(DELETE);
-                }
-                if style.foreground_color == Some(dialog::FOCUSED_TEXT) {
-                    style.foreground_color = Some(DELETE_TEXT);
+                if style.background_color == Some(dialog::SELECTED) {
+                    style.foreground_color = Some(crate::chrome::ERROR);
                 }
             }
         }
@@ -688,8 +674,6 @@ mod tests {
         view,
     };
     use ycoding_client::Location;
-
-    const HINTS: [(&str, &str); 2] = [("⌃x ⇧u", "usage"), ("⌃p", "commands")];
 
     fn app() -> App {
         let mut app = App::new(
@@ -737,7 +721,7 @@ mod tests {
     }
 
     fn render(app: &App, size: (usize, usize)) -> String {
-        let mut frame = view::session_frame(app, size, "local", None, &HINTS, 0);
+        let mut frame = view::session_frame(app, size, "local", None, 0);
         overlay(app, &mut frame, size);
         encode(&frame, (0, 0, size.0, size.1))
     }
@@ -843,7 +827,7 @@ mod tests {
         palette(&mut app, "Toggle session scrollbar", size);
         assert!(app.settings.scrollbar());
         let titles = |app: &App| {
-            crate::palette::options(app, size.0)
+            crate::palette::options(app)
                 .0
                 .into_iter()
                 .map(|option| option.title)
@@ -960,7 +944,7 @@ mod tests {
         let mut child = app();
         child.transcript.info["parentID"] = json!("ses_parent");
         let titles = |app: &App| {
-            crate::palette::options(app, size.0)
+            crate::palette::options(app)
                 .0
                 .into_iter()
                 .map(|option| option.title)

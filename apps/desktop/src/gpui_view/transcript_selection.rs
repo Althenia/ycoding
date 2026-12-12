@@ -16,6 +16,7 @@ const EDGE_ZONE: f32 = 32.;
 const AUTOSCROLL_TICK: Duration = Duration::from_millis(16);
 const FEEDBACK_LIFETIME: Duration = Duration::from_millis(2600);
 const CLICK_SLOP: f32 = 4.;
+const OVERLAY_OFFSET: Pixels = px(8.);
 const LAUNCHABLE_EXTENSIONS: [&str; 14] = [
     "app", "command", "sh", "zsh", "bash", "terminal", "tool", "pkg", "dmg", "workflow", "scpt",
     "jar", "action", "webloc",
@@ -492,6 +493,8 @@ impl Model {
 pub struct TranscriptUi {
     scroll: ScrollHandle,
     model: Rc<RefCell<Model>>,
+    bottom_inset: std::cell::Cell<f32>,
+    revealed: Rc<RefCell<std::collections::HashSet<SharedString>>>,
 }
 
 impl Default for TranscriptUi {
@@ -505,13 +508,27 @@ impl TranscriptUi {
         Self {
             scroll,
             model: Rc::default(),
+            bottom_inset: std::cell::Cell::new(0.),
+            revealed: Rc::default(),
         }
+    }
+
+    pub(crate) fn revealed(&self) -> Rc<RefCell<std::collections::HashSet<SharedString>>> {
+        self.revealed.clone()
     }
 
     pub(crate) fn begin(&self, directory: Option<&str>, selection: u32) {
         let mut model = self.model.borrow_mut();
         model.directory = directory.map(str::to_owned);
         model.selection = selection;
+    }
+
+    pub(crate) fn inset_next_bottom(&self, inset: f32) {
+        self.bottom_inset.set(inset);
+    }
+
+    pub(crate) fn take_bottom_inset(&self) -> f32 {
+        self.bottom_inset.replace(0.)
     }
 
     pub(crate) fn scroll(&self) -> &ScrollHandle {
@@ -1234,7 +1251,7 @@ pub(crate) fn message_overlay(
         .gap_1()
         .p_1()
         .rounded(px(8.))
-        .bg(rgb(palette.raised))
+        .bg(rgb(palette.sheet))
         .border_1()
         .border_color(rgb(palette.subtle))
         .text_color(rgb(palette.ink))
@@ -1322,7 +1339,7 @@ pub(crate) fn message_overlay(
     Some(
         gpui::deferred(
             gpui::anchored()
-                .position(position)
+                .position(position + gpui::point(OVERLAY_OFFSET, OVERLAY_OFFSET))
                 .snap_to_window_with_margin(px(8.))
                 .child(menu),
         )
@@ -1353,10 +1370,10 @@ pub(crate) fn feedback_view(
                     .px_3()
                     .py_1()
                     .rounded(px(6.))
-                    .bg(rgb(palette.raised))
+                    .bg(rgb(palette.sheet))
                     .border_1()
                     .border_color(rgb(if error {
-                        palette.coral_graphic
+                        palette.danger_graphic
                     } else {
                         palette.subtle
                     }))

@@ -37,7 +37,6 @@ import {
   connectionLabel,
   summarizeConnection,
   workspaceLabels,
-  workspaceDestination,
   newSessionDisplayView,
   type AccountReadState,
   type RemoteConnectionState,
@@ -183,14 +182,6 @@ describe("Dots connection display", () => {
     expect(dotsConnectionView({ ...input, status: { ...status } }).canAttach).toBe(false)
     expect(dotsConnectionView({ ...input, status: undefined }).canAttach).toBe(false)
   })
-})
-
-test("Focus navigation groups Session creation and detail under Sessions", () => {
-  for (const path of ["/remote", "/remote/session", "/remote/sessions"]) expect(workspaceDestination(path)).toBe("/remote/sessions")
-  expect(workspaceDestination("/remote/projects")).toBe("/remote/projects")
-  expect(workspaceDestination("/remote/workspaces")).toBe("/remote/workspaces")
-  expect(workspaceDestination("/remote/usage")).toBe("/remote/usage")
-  expect(workspaceDestination("/remote/settings")).toBe("/remote/settings")
 })
 
 test("carousel status prioritizes waiting over execution and excludes failure-only attention", () => {

@@ -7,9 +7,11 @@ import { useTheme } from "../../theme/theme-store"
 import { catalogKey, type CatalogTarget, type ModelOption } from "../catalog"
 import type { ModelRefView } from "../projection"
 import { useRemote } from "../context"
+import type { AtelierView } from "./atelier-view"
 import { workspaceLabels } from "../view-model"
 import {
   filterPaletteActions,
+  highlightSegments,
   paletteActions,
   paletteSections,
   type PaletteAction,
@@ -21,6 +23,7 @@ import { modelSelectionKey, orderedModelOptions, pickModelOption } from "./compo
 import type { AutonomyMode } from "../autonomy"
 import { noticeCenterView } from "./notifications"
 import { connectionStatusView, type RemoteView } from "./shell-model"
+import { COMMAND_PALETTE_EVENT } from "./status-footer"
 import "./command-palette.css"
 
 const sessionLimit = 25
@@ -30,6 +33,7 @@ export type PaletteHandlers = {
   readonly go: (view: "new" | "sessions" | "session" | "projects" | "usage" | "settings") => void
   readonly openSession: (sessionID: string) => void
   readonly openTeam: () => void
+  readonly atelierView: (view: AtelierView) => void
   readonly draft: (text: string) => void
   readonly approvalMode: (mode: AutonomyMode, sessionID: string) => void
   readonly connectProvider: (target: CatalogTarget, returnFocus: HTMLElement) => void
@@ -49,6 +53,7 @@ export function CommandPalette(props: {
   readonly sessionSelected: boolean
   readonly managedChild: boolean
   readonly hasTeam: boolean
+  readonly atelierView?: AtelierView
   readonly workspaceID?: string
   readonly modelBinding?: PaletteModelBinding
   readonly handlers: PaletteHandlers
@@ -60,7 +65,7 @@ export function CommandPalette(props: {
   const [generation, setGeneration] = createSignal(1)
   const [modelView, setModelView] = createSignal(false)
   const [modelScope, setModelScope] = createSignal<string>()
-  let trigger: HTMLButtonElement | undefined
+  const fallbackOpener = () => document.querySelector<HTMLElement>(".app-header__palette") ?? document.body
   let opener: HTMLElement | undefined
   let requestClose: (() => void) | undefined
 
@@ -135,14 +140,15 @@ export function CommandPalette(props: {
         lastRelayDrop: state.lastRelayDrop,
       })?.showReconnect === true,
       hasTeam: props.hasTeam,
+      ...(props.atelierView === undefined ? {} : { atelierView: props.atelierView }),
       signedIn: state.owner !== undefined,
     }
   })
   const actions = createMemo(() => paletteActions(context()))
 
-  const openPalette = () => {
-    const active = document.activeElement
-    opener = active instanceof HTMLElement && active !== document.body && active.isConnected ? active : trigger
+  const openPalette = (invoker?: HTMLElement) => {
+    const active = invoker ?? document.activeElement
+    opener = active instanceof HTMLElement && active !== document.body && active.isConnected ? active : fallbackOpener()
     if (closing()) setGeneration((current) => current + 1)
     setOpen(true)
     setModelView(false)
@@ -166,8 +172,16 @@ export function CommandPalette(props: {
     event.preventDefault()
     openPalette()
   }
+  const invoke = (event: Event) => {
+    if (open()) return
+    openPalette(event instanceof CustomEvent && event.detail instanceof HTMLElement ? event.detail : undefined)
+  }
   window.addEventListener("keydown", keydown)
-  onCleanup(() => window.removeEventListener("keydown", keydown))
+  window.addEventListener(COMMAND_PALETTE_EVENT, invoke)
+  onCleanup(() => {
+    window.removeEventListener("keydown", keydown)
+    window.removeEventListener(COMMAND_PALETTE_EVENT, invoke)
+  })
 
   const run = (intent: PaletteIntent) => {
     switch (intent.type) {
@@ -182,7 +196,7 @@ export function CommandPalette(props: {
       case "execution": void remote.store.setExecution(intent.execution); return
       case "defer": void remote.store.setDefer(intent.defer); return
       case "dotsConnection": {
-        const returnFocus = opener ?? trigger
+        const returnFocus = opener ?? fallbackOpener()
         if (returnFocus) props.handlers.dotsConnection(returnFocus)
         return
       }
@@ -197,6 +211,7 @@ export function CommandPalette(props: {
       case "go": props.handlers.go(intent.view); return
       case "openSession": props.handlers.openSession(intent.sessionID); return
       case "team": props.handlers.openTeam(); return
+      case "atelierView": props.handlers.atelierView(intent.view); return
       case "device": remote.store.connect(intent.deviceID); return
       case "workspace": remote.store.selectWorkspace(intent.workspaceID); return
       case "theme": theme.setPreference(intent.preference); return
@@ -205,7 +220,7 @@ export function CommandPalette(props: {
       case "model": setModelScope(modelSelectionKey(target(), remote.state().activeDeviceID, remote.state().generation)); setModelView(true); return
       case "connectProvider": {
         const current = target()
-        if (current && trigger) props.handlers.connectProvider(current, trigger)
+        if (current) props.handlers.connectProvider(current, opener ?? fallbackOpener())
         return
       }
       case "reconnect": {
@@ -219,26 +234,13 @@ export function CommandPalette(props: {
 
   return (
     <>
-      <button
-        ref={trigger}
-        type="button"
-        class="button button--ghost button--icon app-header__palette"
-        aria-label="Open command palette"
-        data-tooltip="Command palette (Ctrl+K)"
-        aria-haspopup="dialog"
-        aria-expanded={open()}
-        aria-keyshortcuts="Control+K Meta+K Control+P"
-        onClick={openPalette}
-      >
-        <Icon name="search" />
-      </button>
       <Show when={open() || closing()}>
         <Show when={generation()} keyed>{(current) => (
           <Portal>
           <Modal
             class="overlay--dialog overlay--command-palette"
             label="Command palette"
-            returnFocus={opener ?? trigger!}
+            returnFocus={opener ?? fallbackOpener()}
             requestClose={(close) => { requestClose = close }}
             onDismiss={() => { setClosing(true); setOpen(false) }}
             onClose={() => { if (generation() === current) setClosing(false) }}
@@ -390,9 +392,10 @@ function PaletteBody(props: {
                   onPointerMove={() => { if (activeID() !== id) setActiveID(id) }}
                   onClick={() => { const current = action(); if (current) props.onRun(current) }}
                 >
-                  <span class="command-palette__title">{action()?.title}</span>
+                  <span class="command-palette__title"><For each={highlightSegments(action()?.title ?? "", ranked() ? query() : "")}>{(run) => run.match ? <mark class="command-palette__match">{run.text}</mark> : run.text}</For></span>
                   <Show when={action()?.description}>{(description) => <span class="command-palette__description">{description()}</span>}</Show>
                   <Show when={section()?.group === undefined}><span class="command-palette__group-tag">{action()?.group}</span></Show>
+                  <Show when={action()?.hint}>{(hint) => <kbd class="command-palette__keys">{hint()}</kbd>}</Show>
                 </div>
                 )
               }}</For>

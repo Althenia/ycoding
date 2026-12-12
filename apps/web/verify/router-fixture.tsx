@@ -1,12 +1,18 @@
+import { outputFirst } from "../src/remote/ui/output-first"
 import { RouterProvider, createMemoryHistory } from "@tanstack/solid-router"
 import { render } from "solid-js/web"
 import { createAppRouter } from "../src/app"
 import { ThemeProvider } from "../src/theme/theme-store"
+import { ATELIER_VIEW_KEY } from "../src/remote/ui/atelier-view"
 import "../src/styles/tokens.css"
 import "../src/styles/base.css"
 import "../src/styles/site.css"
 import "../src/styles/docs.css"
 import "../src/styles/remote.css"
+
+if (new URLSearchParams(location.search).get("details") !== "folded") outputFirst.setAll(true)
+
+window.localStorage.setItem(ATELIER_VIEW_KEY, "focus")
 
 async function open(url: string) {
   const router = createAppRouter({ history: createMemoryHistory({ initialEntries: [url] }) })

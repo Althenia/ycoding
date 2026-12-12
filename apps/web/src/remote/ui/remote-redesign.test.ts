@@ -285,7 +285,7 @@ describe("session summary", () => {
     const slot = declarationsWhere(composerCss, (rule) => rule.header === ".new-session-composer__repository > :is(.mini-picker, .loading-placeholder--repository)")
     expect(slot.flex).toBe("0 1 18rem")
     const trigger = declarationsWhere(composerCss, (rule) => rule.header === ".new-session-composer__repository .mini-picker__trigger")
-    expect(trigger).toMatchObject({ "border-radius": "var(--yc-radius-control)", border: "var(--yc-border-width) solid var(--yc-line-field)", background: "var(--yc-plane-raised)", color: "var(--yc-ink)" })
+    expect(trigger).toMatchObject({ "border-radius": "var(--yc-radius-control)", border: "var(--yc-border-width) solid var(--yc-line-field)", background: "var(--yc-plane-recess)", color: "var(--yc-ink)" })
     const requiredButton = declarationsWhere(composerCss, (rule) => rule.header === ".new-session-composer__repository--required .mini-picker__trigger")
     expect(requiredButton.background).toBeUndefined()
     expect(requiredButton.color).toBeUndefined()
@@ -490,125 +490,55 @@ const boundaryFree = (declarations: Declarations) => {
   expect(declarations["border-radius"] === undefined || declarations["border-radius"] === "0").toBe(true)
 }
 
-describe("tonal sidebar and phone navigation", () => {
-  test("puts the Session list on the chrome plane behind a 3:1 pane separator and labels every activity destination", async () => {
+describe("Atelier top bar and switcher", () => {
+  const topBar = async () => parseStylesheet("top-bar.css", await Bun.file(new URL("./top-bar.css", import.meta.url)).text())
+
+  test("frames every route with one header row over the workspace and no navigation rail", async () => {
     const css = await readStylesheet("remote.css")
-    expect(declared(css, ".workspace__rail").background).toBe("var(--yc-plane-chrome)")
-    expect(declared(css, ".workspace__rail")["border-inline-end"]).toBe("0")
-    expect(declared(css, ".workspace__rail")["box-shadow"]).toBe("inset calc(var(--yc-border-width) * -1) 0 0 var(--yc-line-subtle)")
-    expect(declared(css, ".workspace__rail-body > .pane")["border-block-start"]).toBeUndefined()
-    const tablet = "@media (min-width: 768px)"
-    const phone = "@media (max-width: 767px), (max-height: 599px) and (pointer: coarse)"
-    expect(declared(css, ".app > .activity-bar")).toMatchObject({ "grid-area": "activity", display: "none" })
-    expect(css.rules.some((rule) => rule.header.includes("status-bar"))).toBe(false)
-    expect(declarationsWhere(css, (rule) => rule.header === ".app" && rule.conditions.includes(tablet))).toMatchObject({
-      "grid-template-columns": "var(--yc-activity-w) minmax(0, 1fr)",
-      "grid-template-rows": "auto minmax(0, 1fr)",
-      "grid-template-areas": '"activity header" "activity workspace"',
-    })
-    expect(declarationsWhere(css, (rule) => rule.header === ".app > .activity-bar" && rule.conditions.includes(tablet))).toMatchObject({ display: "flex", "z-index": "var(--yc-z-header)" })
-    expect(declarationsWhere(css, (rule) => rule.header.split(",").map((part) => part.trim()).includes(".app > .activity-bar") && rule.conditions.includes(phone)).display).toBe("none")
-    expect(declared(css, ".session-row--active").background).toBe("var(--yc-plane-selected)")
-    expect(declared(css, ".workspace__rail-navigation")["border-block-start"]).toBe("1px solid var(--yc-line-subtle)")
+    expect(declared(css, ".app")).toMatchObject({ "grid-template-columns": "minmax(0, 1fr)", "grid-template-rows": "auto minmax(0, 1fr)", "grid-template-areas": '"header" "workspace"' })
+    expect(css.rules.some((rule) => /workspace__rail|activity-bar|bottom-nav|rail-collapsed/.test(rule.header))).toBe(false)
+    expect(css.rules.filter((rule) => rule.header === ".app" && rule.declarations["grid-template-columns"] !== undefined).map((rule) => rule.declarations["grid-template-columns"])).toEqual(["minmax(0, 1fr)"])
     const source = await shell()
-    expect(source).not.toContain("function PrimaryNav")
-    expect(source).toContain('<SharedActivityBar label="Remote workspace" items={activityItems()}')
-    expect(source).not.toContain("SharedStatusBar")
-    expect(source).not.toContain("remoteStatusEntries")
-    expect(declarationsWhere(css, (rule) => rule.header === ".workspace__rail" && rule.conditions.includes(tablet))).toMatchObject({
-      position: "fixed",
-      "inset-inline-start": "var(--yc-activity-w)",
-      "z-index": "var(--yc-z-nav)",
-      "inline-size": "var(--yc-rail-w)",
-      "box-shadow": "inset calc(var(--yc-border-width) * -1) 0 0 var(--yc-line-subtle), var(--yc-elevation-float)",
-    })
-    expect(declarationsWhere(css, (rule) => rule.header === ".app--rail-collapsed .workspace__rail" && rule.conditions.includes(tablet))).toMatchObject({
-      "pointer-events": "none",
-    })
-    expect(declarationsWhere(css, (rule) => rule.header === ':root[data-motion="on"] .app--rail-collapsed .workspace__rail' && rule.conditions.includes(tablet))).toMatchObject({
-      opacity: "0",
-    })
-    expect(declarationsWhere(css, (rule) => rule.header === ':root:not([data-motion="on"]) .app--rail-collapsed .workspace__rail' && rule.conditions.includes(tablet))).toMatchObject({
-      "content-visibility": "hidden",
-    })
-    expect(source).toContain('aria-label={railCollapsed() ? "Show session list" : "Hide session list"}')
-    expect(source).toContain('aria-controls="session-rail"')
-    expect(source).toContain("aria-expanded={!railCollapsed()}")
+    for (const removed of ["SharedActivityBar", "bottom-nav", "railCollapsed", "session-rail", "SharedConversationHeader"]) expect(source).not.toContain(removed)
   })
 
-  test("keeps five labeled phone targets with owned leading under the icon and a heavier active label", async () => {
-    const css = await readStylesheet("remote.css")
-    const item = declared(css, ".bottom-nav__item")
-    expect(item["font-size"]).toBe("var(--yc-size-2xs)")
-    expect(item["min-height"]).toBe("var(--yc-bottom-nav-h)")
-    expect(declared(css, ".bottom-nav__label")["line-height"]).toBe("var(--yc-leading-2xs)")
-    expect(declared(css, ".bottom-nav__item--active .bottom-nav__label")["font-weight"]).toBe("var(--yc-weight-bold)")
-    expect(await shell()).toContain('<span class="bottom-nav__label" aria-hidden="true">{item.label}</span>')
-  })
-
-  test("restores the phone grid after desktop rules and makes coarse landscape navigation vertical", async () => {
-    const css = await readStylesheet("remote.css")
-    const phone = "@media (max-width: 767px), (max-height: 599px) and (pointer: coarse)"
-    const landscape = "@media (max-height: 599px) and (pointer: coarse) and (orientation: landscape)"
-    const at = (selector: string, condition: string) => declarationsWhere(css, (rule) => rule.header === selector && rule.conditions.includes(condition))
-    expect(at(":root", phone)["--yc-phone-layout"]).toBe("1")
-    expect(at(".app", phone)["grid-template-columns"]).toBe("minmax(0, 1fr)")
-    expect(at(".app", phone)["grid-template-areas"]).toBe('"header" "workspace" "navigation"')
-    expect(declarationsWhere(css, (rule) => rule.header.split(",").map((part) => part.trim()).includes(".workspace__rail") && rule.conditions.includes(phone)).display).toBe("none")
-    expect(at(".bottom-nav", phone).display).toBe("grid")
-    expect(css.rules.findIndex((rule) => rule.header === ".app" && rule.conditions.includes(phone))).toBeGreaterThan(css.rules.findIndex((rule) => rule.header === ".app" && rule.conditions.includes("@media (min-width: 768px)")))
-    expect(at(".app", landscape)["grid-template-areas"]).toBe('"navigation header" "navigation workspace"')
-    expect(at(".app", landscape)["grid-template-columns"]).toBe("var(--yc-activity-w) minmax(0, 1fr)")
-    expect(at(".bottom-nav", landscape)["inline-size"]).toBe("var(--yc-activity-w)")
-    expect(at(".bottom-nav__new", landscape).display).toBe("grid")
-    expect(declared(css, ".bottom-nav__new").display).toBe("none")
-    expect(declared(css, ".app[data-keyboard-open] > .bottom-nav").display).toBe("none")
-    expect(await shell()).toContain('<Link to="/remote" class="bottom-nav__new" ariaLabel="New chat" data-tooltip="New chat" onClick={props.onNavigate}><Icon name="plus" /></Link>')
-  })
-
-  test("keeps translucent portrait navigation legible and provides all opaque fallbacks", async () => {
-    const css = await readStylesheet("remote.css")
-    expect(declared(css, ".bottom-nav").background).toBe("var(--yc-plane-chrome)")
-    expect(declared(css, ".bottom-nav")["border-block-start"]).toBeUndefined()
-    expect(declared(css, ".bottom-nav")["box-shadow"]).toBe("inset 0 var(--yc-border-width) 0 var(--yc-line-subtle)")
-    expect(declared(css, ".bottom-nav")["backdrop-filter"]).toBeUndefined()
-    expect(declared(css, ".bottom-nav")["-webkit-backdrop-filter"]).toBeUndefined()
-    const support = "@supports (backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))"
-    const enhanced = declarationsWhere(css, (rule) => rule.header === ".bottom-nav" && rule.conditions.includes(support))
-    expect(enhanced).toMatchObject({
-      background: "color-mix(in srgb, var(--yc-plane-chrome) 94%, transparent)",
-      "backdrop-filter": "blur(12px)",
-      "-webkit-backdrop-filter": "blur(12px)",
-    })
-    expect(css.rules.some((rule) => rule.header === ".bottom-nav" && rule.conditions.includes("@supports not (backdrop-filter: blur(1px))"))).toBe(false)
-    for (const condition of ["@media (prefers-reduced-transparency: reduce)", "@media (forced-colors: active)"]) {
-      const fallback = declarationsWhere(css, (rule) => rule.header === ".bottom-nav" && rule.conditions.includes(condition))
-      expect(fallback.background).toBe("var(--yc-plane-chrome)")
-      expect(fallback["backdrop-filter"]).toBe("none")
-      expect(fallback["-webkit-backdrop-filter"]).toBe("none")
-      expect(css.rules.findIndex((rule) => rule.header === ".bottom-nav" && rule.conditions.includes(condition))).toBeGreaterThan(css.rules.findIndex((rule) => rule.header === ".bottom-nav" && rule.conditions.includes(support)))
-    }
-  })
-
-  test("retains distinct header borders and the existing focus and toast handoffs", async () => {
-    const css = await readStylesheet("remote.css")
-    for (const [selector, background] of [[".app > .app-header", "var(--yc-plane-canvas)"], [".workspace__topbar", "var(--yc-plane-canvas)"]] as const) {
-      expect(declared(css, selector).background).toBe(background)
-    }
-    expect(declared(css, ".app > .app-header")["border-block-end"]).toBeUndefined()
-    expect(declared(css, ".workspace__topbar")["border-block-end"]).toBe("1px solid var(--yc-line-subtle)")
+  test("lays one full-width top strip with the gradient mark, the switcher, the view switch and plain-text status", async () => {
+    const css = await topBar()
+    expect(declared(css, ".top-bar")).toMatchObject({ "padding-inline": "var(--yc-gutter)", "border-block-end": "var(--yc-border-width) solid var(--yc-line-divider)" })
+    expect(declared(css, ".top-bar")["border-radius"]).toBeUndefined()
+    expect(declared(css, ".top-bar")["box-shadow"]).toBeUndefined()
+    expect(declared(css, ".top-bar__brand").background).toBe("linear-gradient(90deg, var(--yc-danger-graphic), var(--yc-warning-graphic))")
+    expect(declared(css, ".atelier-tabs__indicator")).toMatchObject({ background: "var(--yc-accent-graphic)", "block-size": "1.5px" })
+    expect(declared(css, ".atelier-tabs__tab")).toMatchObject({ background: "transparent", "text-transform": "uppercase" })
+    for (const selector of [".top-bar__activity", ".top-bar__mode"]) expect(declared(css, selector).background ?? "transparent").toBe("transparent")
+    expect(declared(css, ".destinations__badge").background).toBeUndefined()
     const source = await shell()
-    expect(source).toContain('<header class="app-header" data-toast-clearance>')
-    expect(source).toContain(".workspace__topbar:not([inert]) .conversation-breadcrumb")
+    expect(source).toContain('<header class="app-header top-bar" data-toast-clearance>')
+    expect(source).toContain('<span class="top-bar__mark" aria-hidden="true">◆</span><span class="top-bar__wordmark">ycoding</span>')
+    expect(source).toContain('class="top-bar__switcher" aria-haspopup="dialog"')
     expect(source).toContain("focusAfterSelection")
-    expect(declared(css, ".workspace__rail")["overflow-anchor"]).toBe("none")
-    expect(declared(css, ".workspace__scroll")["overflow-anchor"]).toBe("none")
+    expect(source).toContain(".top-bar .top-bar__switcher")
+    expect(source).toContain("<AtelierViewTabs value={atelier.view()} onChange={atelier.set} />")
   })
 
-  test("keeps the Team count in the mono metadata role", async () => {
-    const count = declared(await readStylesheet("remote.css"), ".app-header__team-count")
-    expect(count["font-family"]).toBe("var(--yc-font-mono)")
-    expect(count["font-variant-numeric"]).toBe("tabular-nums")
+  test("moves Sessions and every workspace destination into the switcher sheet", async () => {
+    const source = await shell()
+    const sheet = source.slice(source.indexOf('class="overlay--slideover overlay--sessions-sheet"'), source.indexOf("</Modal>", source.indexOf('class="overlay--slideover overlay--sessions-sheet"')))
+    expect(sheet).toContain("<SessionPanel ")
+    expect(sheet).toContain('<SharedDestinations label="Workspace" items={destinations()}')
+    expect(sheet).toContain("<NewSessionButton newChat labeled")
+    const css = await topBar()
+    expect(declared(css, ".destinations__item[aria-current=\"page\"]")).toMatchObject({ background: "var(--yc-accent-tonal)", color: "var(--yc-accent-ink)" })
+  })
+
+  test("keeps the phone top bar to the mark, the Session title and the status words", async () => {
+    const css = await topBar()
+    const phone = "@media (max-width: 767px)"
+    const hidden = (selector: string) => declarationsWhere(css, (rule) => rule.header.split(",").map((part) => part.trim()).includes(selector) && rule.conditions.includes(phone)).display
+    for (const selector of [".top-bar__repository", ".top-bar__separator", ".top-bar__end > .session-details-toggle"]) expect(hidden(selector)).toBe("none")
+    expect(hidden(".top-bar__activity")).toBeUndefined()
+    expect(declarationsWhere(css, (rule) => rule.header === ".top-bar__switcher" && rule.conditions.includes(phone)).flex).toBe("1 1 auto")
+    expect(declarationsWhere(css, (rule) => rule.header.includes(".top-bar__switcher") && rule.conditions.includes("@media (pointer: coarse)"))["min-block-size"]).toBe("var(--yc-hit-min)")
   })
 })
 
@@ -620,8 +550,8 @@ describe("tonal status strips", () => {
       expect(strip["border-inline-start"]).toBeUndefined()
       expect(strip["border-block-end"]).toBeUndefined()
     }
-    expect(declared(shared, ".notice-strip").background).toBe("var(--yc-plane-raised)")
-    expect(declared(shared, ".notice-strip--warning").background).toBe("var(--yc-amber-tonal)")
+    expect(declared(shared, ".notice-strip").background).toBe("var(--yc-plane-recess)")
+    expect(declared(shared, ".notice-strip--warning").background).toBe("var(--yc-warning-tonal)")
   })
 
   test("leaves notice and empty planes to the shared stylesheet without re-adding a boundary", async () => {
@@ -641,7 +571,7 @@ describe("tonal status strips", () => {
   })
 })
 
-describe("W89 flat sign-in and invitation column", () => {
+describe("flat sign-in and invitation column", () => {
   test("lifts the top bar out of the panel and keeps the single-line access key field", async () => {
     const [source, invitePage] = await Promise.all([shell(), invite()])
     const screen = source.slice(source.indexOf("function SignInScreen"), source.indexOf("const noSessionTitle"))
@@ -656,17 +586,19 @@ describe("W89 flat sign-in and invitation column", () => {
     expect(invitePage).toContain("Accept to create your remote account and its access key.")
   })
 
-  test("draws no panel boundary and shows errors as rounded tonal notes with an icon", async () => {
+  test("sets the panel as one sheet on the desk with a serif title and shows errors as plain danger text with an icon", async () => {
     const css = await readStylesheet("remote.css")
     const panel = declared(css, ".sign-in__panel")
-    boundaryFree(panel)
-    expect(panel.background).toBeUndefined()
-    expect(panel["inline-size"]).toContain("420px")
+    expect(panel).toMatchObject({ background: "var(--yc-plane-sheet)", "border-radius": "var(--yc-radius-sheet)", "box-shadow": "var(--yc-elevation-sheet)" })
+    expect(panel["inline-size"]).toContain("32rem")
+    expect(declared(css, ".sign-in__title")["font-family"]).toBe("var(--yc-font-serif)")
+    expect(declared(css, ".sign-in__kicker")).toMatchObject({ "text-transform": "uppercase", font: "var(--yc-weight-medium) var(--yc-size-2xs)/var(--yc-leading-2xs) var(--yc-font-mono)" })
+    for (const page of [await shell(), await invite()]) expect(page).toContain('<main id="remote-main" class="sign-in desk">')
     expect(declared(css, ".sign-in__bar")["border-block-end"]).toBeUndefined()
     const error = declared(css, ".sign-in__error")
-    expect(error["border-radius"]).toBe("var(--yc-radius-card)")
     expect(error["border-inline-start"]).toBeUndefined()
-    expect(error.background).toBe("var(--yc-coral-tonal)")
+    expect(error.background).toBe("transparent")
+    expect(error.color).toBe("var(--yc-danger-ink)")
     expect(await invite()).toContain('<Icon name="alert" size={16} />')
   })
 })
@@ -694,14 +626,14 @@ describe("open Sessions rows", () => {
     expect(declared(css, ".sessions-table__row").height).toBeUndefined()
   })
 
-  test("shows status filters as tonal segmented pills", async () => {
+  test("shows status filters as plain text with the active filter in bold cobalt (root DESIGN.md R16)", async () => {
     const css = await readStylesheet("remote.css")
     const option = declared(css, ".session-filters__option")
-    expect(option["border-radius"]).toBe("var(--yc-radius-pill)")
+    expect(option).toMatchObject({ border: "0", background: "transparent" })
     expect(option["border-block-end"]).toBeUndefined()
     const active = declared(css, ".session-filters__option--active")
     expect(active["border-block-end-color"]).toBeUndefined()
-    expect(active.background).toBe("var(--yc-green-tonal)")
+    expect(active).toMatchObject({ background: "transparent", color: "var(--yc-accent-ink)", "font-weight": "var(--yc-weight-bold)" })
   })
 })
 
@@ -723,11 +655,11 @@ describe("Ledger rail, conversation header and companion wiring", () => {
     expect(declared(css, ".session-row__name")).toMatchObject({ "white-space": "normal", "overflow-wrap": "anywhere" })
     expect(rail).not.toContain("typicalSize: true")
     expect(declared(css, ".session-row--active")).toMatchObject({ color: "var(--yc-ink)", "border-color": "transparent" })
-    expect(declared(css, ".session-row__state").color).toBe("var(--yc-amber-ink)")
+    expect(declared(css, ".session-row__state").color).toBe("var(--yc-warning-ink)")
     expect(declared(css, ".session-row__signal-mark")).toMatchObject({ "inline-size": "6px", "block-size": "6px", background: "var(--yc-ink-tertiary)" })
   })
 
-  test("drops the rail workspace block, summary line, loaded-count footer and machine footer", async () => {
+  test("keeps the Session panel to search, status filters and rows without workspace, summary or machine footers", async () => {
     const source = await shell()
     const panel = source.slice(source.indexOf("function SessionPanel("), source.indexOf("function SessionRailList("))
     for (const removed of ["pane__head--sessions", "session-panel__workspace", "session-panel__summary", "loaded from", "visually-hidden\">Filter sessions"]) expect(panel).not.toContain(removed)
@@ -736,32 +668,21 @@ describe("Ledger rail, conversation header and companion wiring", () => {
     expect(panel).toContain('<span class="session-filters__count">')
     expect(source).not.toContain("machineName=")
     expect(source).not.toContain("machineAction=")
-    expect(source).toContain('class="workspace__new-chat"')
-    expect(source).not.toContain('title="YCoding home"><BrandMark compact /></Link>')
     const css = await readStylesheet("remote.css")
-    expect(declared(css, ".workspace__rail-head")).toMatchObject({ display: "flex", "align-items": "center", "justify-content": "space-between", "block-size": "var(--yc-header-public-h)", "padding-inline": "var(--yc-space-3)" })
-    expect(declared(css, ".workspace__new-chat")).toMatchObject({ "min-block-size": "28px", "padding-inline": "10px", "border-radius": "var(--yc-radius-control)", border: "1px solid var(--yc-line-subtle)", background: "var(--yc-plane-hover)" })
-    expect(declared(css, ".session-search .input")).toMatchObject({ "block-size": "var(--yc-space-8)", background: "var(--yc-plane-canvas)", border: "1px solid var(--yc-line-subtle)", "border-radius": "var(--yc-radius-card)" })
     expect(declared(css, ".session-panel .session-filters")["flex-wrap"]).toBe("wrap")
-    expect(declared(css, ".session-panel .session-filters__option--active")).toMatchObject({ background: "var(--yc-plane-hover)", color: "var(--yc-ink)", "border-color": "var(--yc-line-field)" })
-    expect(css.rules.some((rule) => rule.header.includes("workspace__rail-footer"))).toBe(false)
+    expect(declared(css, ".session-panel .session-filters__option--active")).toMatchObject({ background: "transparent", color: "var(--yc-accent-ink)", "border-color": "transparent" })
   })
 
-  test("titles the conversation on one baseline without native tooltips and shows the view switch only in Office", async () => {
+  test("titles the Session once in the switcher and shows the presentation switch only in Office", async () => {
     const source = await shell()
-    const header = source.slice(source.indexOf("<SharedConversationHeader"), source.indexOf("</SharedConversationHeader>"))
-    expect(header.match(/\btitle=/g)).toEqual(["title="])
-    expect(header).toContain("title={<strong>{activeSession()?.title ?? noSessionTitle}</strong>}")
-    expect(header).not.toContain("subtitleTitle")
-    expect(header).not.toContain("• ")
+    const bar = source.slice(source.indexOf("function AtelierTopBar("), source.indexOf("function useNavigationAttention("))
+    expect(bar).not.toMatch(/\btitle=/)
+    expect(bar).toContain('<span class="top-bar__title">{props.switcher.title}</span>')
+    expect(bar).toContain("aria-label={`${props.switcher.repository ? `${props.switcher.repository} / ` : \"\"}${props.switcher.title}. Open Sessions and workspace menu")
     expect(source.match(/<PresentationSwitch /g)).toEqual(["<PresentationSwitch "])
-    expect(header).toContain('<Show when={!phoneLayout() && office.presentation() === "office"}><PresentationSwitch ')
-    expect(source).toContain('<Link to="/remote/sessions" class="conversation-back button button--ghost button--icon" ariaLabel="Back to Sessions"><Icon name="arrow-left" /></Link>')
-    const css = await readStylesheet("remote.css")
-    expect(declared(css, ".workspace__topbar")["min-block-size"]).toBe("56px")
-    expect(declared(css, ".workspace__topbar .conversation-back").display).toBe("none")
-    expect(declarationsWhere(css, (rule) => rule.header === ".workspace__topbar .conversation-back" && rule.conditions.includes("@media (max-width: 767px), (max-height: 599px) and (pointer: coarse)")).display).toBe("inline-flex")
-    expect(declared(css, ".conversation-breadcrumb__project").font).toBe("var(--yc-size-2xs)/var(--yc-leading-2xs) var(--yc-font-mono)")
+    expect(source).toContain('<Show when={!phoneLayout() && office.presentation() === "office"}><PresentationSwitch ')
+    const css = parseStylesheet("top-bar.css", await Bun.file(new URL("./top-bar.css", import.meta.url)).text())
+    expect(declared(css, ".top-bar__title")).toMatchObject({ overflow: "hidden", "text-overflow": "ellipsis" })
   })
 
   test("wires Usage, Compact and transcript messages into the context panel instead of separate buttons", async () => {
@@ -778,31 +699,30 @@ describe("Ledger rail, conversation header and companion wiring", () => {
   })
 })
 
-describe("W90 new-session outcome strip", () => {
+describe("new-session outcome strip", () => {
   test("states failed or unknown creation on a rounded semantic plane", async () => {
     const css = await readStylesheet("remote.css")
     const outcome = declared(css, ".new-session__outcome")
     expect(outcome["border-radius"]).toBe("var(--yc-radius-card)")
     expect(outcome["border-inline-start"]).toBeUndefined()
-    expect(declared(css, '.new-session__outcome[role="alert"]').background).toBe("var(--yc-coral-tonal)")
-    expect(declared(css, ".new-session__outcome.new-session__outcome--unknown[role=\"alert\"]").background).toBe("var(--yc-amber-tonal)")
+    expect(declared(css, '.new-session__outcome[role="alert"]').background).toBe("var(--yc-danger-tonal)")
+    expect(declared(css, ".new-session__outcome.new-session__outcome--unknown[role=\"alert\"]").background).toBe("var(--yc-warning-tonal)")
   })
 })
 
-describe("W83 flat request forms", () => {
-  test("draws question choices as borderless rounded tonal options", async () => {
+describe("flat request forms", () => {
+  test("draws question choices as numbered rows with hairline dividers and a cobalt bar on the selected row", async () => {
     const css = await readStylesheet("remote.css")
     const option = declared(css, ".question__option")
-    expect(option.border).toBe("0")
-    expect(option["border-radius"]).toBe("var(--yc-radius-card)")
-    expect(option["border-block-end"]).toBeUndefined()
+    expect(option).toMatchObject({ border: "0", "border-radius": "0", "border-block-end": "var(--yc-border-width) solid var(--yc-line-divider)", "counter-increment": "question-option" })
+    expect(declared(css, ".question")["counter-reset"]).toBe("question-option")
     expect(option["min-block-size"]).toBe("var(--yc-hit-min)")
     expect(declared(css, ".question__option + .question__option")["margin-block-start"]).toBeUndefined()
     expect(declared(css, ".question__option:first-of-type")["border-start-start-radius"]).toBeUndefined()
     expect(declared(css, ".question__option:last-of-type")["border-end-end-radius"]).toBeUndefined()
     const checked = declared(css, ".question__option:has(input:checked)")
-    expect(checked.background).toBe("var(--yc-green-tonal)")
-    expect(checked["box-shadow"]).toBeUndefined()
+    expect(checked.background).toBe("transparent")
+    expect(checked["box-shadow"]).toBe("inset 2px 0 0 var(--yc-accent-graphic)")
     expect(checked["border-inline-start-color"]).toBeUndefined()
     expect(checked.color).toBe("var(--yc-ink)")
     for (const selector of ['.question__option input[type="radio"]', '.question__option input[type="checkbox"]']) {
@@ -829,27 +749,27 @@ describe("W83 flat request forms", () => {
     expect(grade.border).toBe("0")
     expect(grade["border-radius"]).toBe("var(--yc-radius-card)")
     expect(grade["border-block-end"]).toBeUndefined()
-    expect(declared(css, '.decision-grades li[data-selected="true"]').background).toBe("var(--yc-green-tonal)")
+    expect(declared(css, '.decision-grades li[data-selected="true"]').background).toBe("var(--yc-accent-tonal)")
     expect(css.rules.filter((rule) => rule.header.includes("request--hard"))).toEqual([])
   })
 })
 
 describe("Ledger accents and floating request cards", () => {
-  test("raises pending request cards as one bounded layer with an open answer row", async () => {
+  test("raises a pending request as one gate sheet with an open answer row and a plain-text badge", async () => {
     const css = await readStylesheet("remote.css")
     expect(declared(css, ".request")).toMatchObject({
-      border: "var(--yc-border-width) solid var(--yc-line-subtle)",
+      border: "2px solid var(--yc-danger-graphic)",
       "border-radius": "var(--yc-radius-card)",
-      background: "var(--yc-plane-raised)",
-      "box-shadow": "none",
+      background: "var(--yc-plane-sheet)",
+      "box-shadow": "var(--yc-elevation-raised), var(--yc-elevation-gate-glow)",
     })
     expect(declared(css, ".request__actions").background).toBeUndefined()
-    expect(declared(css, ".request__badge")).toMatchObject({ border: "0", background: "var(--yc-plane-raised)" })
+    expect(declared(css, ".request__badge")).toMatchObject({ border: "0", background: "transparent" })
   })
 
-  test("keeps companion header pills neutral and filters in the sans face", async () => {
+  test("keeps companion header status as neutral plain text and filters in the sans face", async () => {
     const css = await readStylesheet("remote.css")
-    expect(declared(css, ".companion__pill")).toMatchObject({ background: "var(--yc-plane-hover)", color: "var(--yc-ink-secondary)", "min-block-size": "var(--yc-space-6)", "padding-inline": "var(--yc-space-1)", border: "0" })
+    expect(declared(css, ".companion__pill")).toMatchObject({ background: "transparent", color: "var(--yc-ink-secondary)", "min-block-size": "var(--yc-space-6)", "padding-inline": "var(--yc-space-1)", border: "0" })
     expect(declared(css, ".companion__close")).toMatchObject({ "inline-size": "28px", "block-size": "28px", background: "transparent" })
     expect(declared(css, ".session-filters__option")["font-family"]).toBe("var(--yc-font-sans)")
     for (const selector of [".settings__head > svg", ".telemetry-consent > svg"]) expect(declared(css, selector).color).toBe("var(--yc-ink-secondary)")
@@ -857,18 +777,14 @@ describe("Ledger accents and floating request cards", () => {
 })
 
 describe("tonal Sessions status labels", () => {
-  test("shows status words inside soft pills without changing shared chip behavior", async () => {
+  test("shows status words as bold coloured text and the shared chip as plain text (root DESIGN.md R16)", async () => {
     const css = await readStylesheet("remote.css")
-    for (const selector of [".sessions-table__status .chip"]) {
-      const chip = declared(css, selector)
-      expect(chip.border).toBe("0")
-      expect(chip["border-radius"]).toBe("var(--yc-radius-pill)")
-      expect(chip.background).toBe("var(--yc-plane-raised)")
-      expect(chip.padding).toBe("var(--yc-space-1) var(--yc-space-2)")
-      expect(chip["font-weight"]).toBe("var(--yc-weight-semibold)")
-    }
-    const shared = await Bun.file(new URL("../../styles/base.css", import.meta.url)).text()
-    expect(shared).toContain("border-radius: var(--yc-radius-pill);")
+    const chip = declared(css, ".sessions-table__status .chip")
+    expect(chip["font-weight"]).toBe("var(--yc-weight-semibold)")
+    for (const property of ["background", "border-radius", "padding"]) expect(chip[property]).toBeUndefined()
+    const shared = await readStylesheet("base.css")
+    expect(declared(shared, ".chip")).toMatchObject({ padding: "0", border: "0", background: "transparent" })
+    expect(declared(shared, ".chip--success").color).toBe("var(--yc-success-ink)")
   })
 
   test("keeps the status label non-interactive so no boundary is owed", async () => {
@@ -896,7 +812,7 @@ describe("borderless remote component planes", () => {
       }
       if (file === "running-sessions.css") {
         expect(declared(css, ".running-sessions__list").gap).toBe("var(--yc-space-3)")
-        expect(declared(css, ".running-sessions__item").background).toBe("var(--yc-plane-raised)")
+        expect(declared(css, ".running-sessions__item").background).toBe("var(--yc-plane-sheet)")
         expect(declared(css, ".running-sessions__item")["border-radius"]).toBe("var(--yc-radius-card)")
       }
     }

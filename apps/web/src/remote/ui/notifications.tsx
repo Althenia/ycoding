@@ -250,6 +250,7 @@ function OutcomeToast(props: { readonly toast: MutationToast }): JSX.Element {
     <Toast class={`mutation-toast mutation-toast--${props.toast.state}`} role="alert" onDismiss={() => remote.store.dismissMutationToast(props.toast.id)}>{(dismiss) => <>
       <span class="yc-toast__icon" aria-hidden="true"><Icon name="alert" size={20} /></span>
       <div class="yc-toast__body"><strong>{props.toast.label} · {props.toast.state === "unknown" ? "Outcome unknown" : "Failed"}</strong><Show when={props.toast.detail}><span>{props.toast.detail}</span></Show></div>
+      <Show when={remote.state().mutations.some((mutation) => mutation.id === props.toast.id)}><button type="button" class="yc-toast__open" aria-label={`Retry ${props.toast.label}`} onClick={() => { void remote.store.retryMutation(props.toast.id); dismiss() }}>Retry</button></Show>
       <button type="button" class="yc-toast__close" aria-label={`Dismiss ${props.toast.label} outcome`} onClick={dismiss}><Icon name="close" size={16} /></button>
     </>}</Toast>
   )

@@ -185,7 +185,7 @@ pub(crate) fn relocated_dialog_text(encoded: &str) -> String {
             let bg = tone
                 .rsplit_once('/')
                 .map_or("", |(_, bg)| bg.get(..6).unwrap_or(bg));
-            if matches!(bg, "1d2128" | "79b8ff") {
+            if matches!(bg, "182032" | "82b4ff") {
                 left.get_or_insert(at);
                 right = at + count;
             }

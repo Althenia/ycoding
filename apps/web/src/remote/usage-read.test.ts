@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test"
 import { accountedTask } from "../../test/usage-fixture"
-import { readPromptCosts, readTaskCosts, readUsageCost, readUsageForecast } from "./usage-read"
+import { readPromptCosts, readSessionUsage, readTaskCosts, readUsageCost, readUsageForecast } from "./usage-read"
 import { accountingPresentation, unitCostLines } from "./ui/usage-accounting"
 
 test("frozen accounting reads preserve zero and partial pricing and reject false complete totals", () => {
@@ -38,4 +38,17 @@ test("an absent forecast section stays absent while an empty one stays empty", (
   expect(readUsageForecast({ ...base, localRates: [], quotas: [] })).toMatchObject({ localRates: [], quotas: [] })
   expect(readUsageForecast({ ...base, localRates: "none" })).toBeUndefined()
   expect(readUsageForecast({ ...base, quotas: {} })).toBeUndefined()
+})
+
+test("a Session usage report total keeps its cost coverage and rejects descendant scopes or malformed coverage", () => {
+  const tokens = { input: 1, output: 2, reasoning: 0, cache: { read: 0, write: 0 } }
+  const total = { logical: 2, physical: 2, helpers: 0, continued: 0, fallback: 0, tokens, cost: 0.14, costProvenance: "recorded", costCoverage: { pricedRequests: 1, unpricedRequests: 1 } }
+  const report = (patch: Record<string, unknown> = {}) => ({ group: "model", rows: [], rowCount: 1, scope: "session", total, ...patch })
+  expect(readSessionUsage({ data: report() })).toEqual({ cost: 0.14, costCoverage: { pricedRequests: 1, unpricedRequests: 1 } })
+  expect(readSessionUsage({ data: report({ total: { ...total, cost: undefined, costProvenance: undefined, costCoverage: { pricedRequests: 0, unpricedRequests: 2 } } }) })).toEqual({ costCoverage: { pricedRequests: 0, unpricedRequests: 2 } })
+  expect(readSessionUsage({ data: report({ total: { ...total, costCoverage: undefined } }) })).toEqual({ cost: 0.14 })
+  expect(readSessionUsage({ data: report({ scope: "subtree" }) })).toBeUndefined()
+  expect(readSessionUsage({ data: report({ total: { ...total, cost: -1 } }) })).toBeUndefined()
+  expect(readSessionUsage({ data: report({ total: { ...total, costCoverage: { pricedRequests: 1.5, unpricedRequests: 0 } } }) })).toBeUndefined()
+  expect(readSessionUsage({ data: {} })).toBeUndefined()
 })

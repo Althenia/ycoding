@@ -169,27 +169,26 @@ for (const theme of ["light", "dark"] as const) {
   })
 
   describe(`sidebar in ${theme}`, () => {
-    test("sizes the rail from its token and drops the machine footer", async () => {
+    test("keeps navigation in the top bar sheet with no rail and no machine footer", async () => {
       const page = await requireBrowser().openPage()
       try {
-        for (const width of [1440, 1800]) {
+        for (const width of [1440, 1800, 767]) {
           await page.setViewport(width, 900)
           await page.setColorScheme(theme)
           await page.navigate(chat(theme))
-          await until(page, `document.querySelector('.workspace__rail .session-row') !== null`)
-          const rail = await page.evaluate(`(() => { const rail = document.querySelector('.workspace__rail'), box = rail.getBoundingClientRect(); return { width: box.width, token: parseFloat(getComputedStyle(document.documentElement).getPropertyValue('--yc-rail-w')), overflow: [...rail.querySelectorAll('*')].filter((element) => element.getClientRects().length > 0 && element.getBoundingClientRect().right > box.right + 0.5).length, footer: document.querySelectorAll('.workspace__rail-footer').length, text: rail.innerText } })()`, (value: unknown) => { const record = decodeRecord(value); return { ...record, width: (decodeNumber)(record["width"]), token: (decodeNumber)(record["token"]), overflow: (decodeNumber)(record["overflow"]), footer: (decodeNumber)(record["footer"]), text: (decodeString)(record["text"]) } })
-          expect(rail.width).toBe(256)
-          expect(rail.width).toBe(rail.token)
-          expect(rail.overflow).toBe(0)
-          expect(rail.footer).toBe(0)
-          expect(rail.text).not.toContain("Selected machine")
-          expect(rail.text).not.toContain("Manage connection")
+          await until(page, `document.querySelector('.composer-resident textarea') !== null && document.querySelector('.top-bar__switcher') !== null`)
+          expect(await page.evaluate(`document.querySelectorAll('.workspace__rail, .workspace__rail-footer, .activity-bar, .bottom-nav').length`)).toBe(0)
+          expect(await page.evaluate(`document.querySelector('.workspace__scroll').getBoundingClientRect().width`)).toBeGreaterThanOrEqual(Math.min(width, 320))
+          await page.evaluate(`document.querySelector('.top-bar__switcher').click()`)
+          await until(page, `document.querySelector('.overlay--sessions-sheet .session-row') !== null`)
+          const sheet = await page.evaluate(`(() => { const sheet = document.querySelector('.overlay--sessions-sheet'), box = sheet.querySelector('.overlay__surface').getBoundingClientRect(); return { overflow: [...sheet.querySelectorAll('*')].filter((element) => element.getClientRects().length > 0 && element.getBoundingClientRect().right > box.right + 0.5).length, inside: box.left >= 0 && box.right <= innerWidth, text: sheet.innerText } })()`, (value: unknown) => { const record = decodeRecord(value); return { ...record, overflow: (decodeNumber)(record["overflow"]), inside: (decodeBoolean)(record["inside"]), text: (decodeString)(record["text"]) } })
+          expect(sheet.overflow).toBe(0)
+          expect(sheet.inside).toBe(true)
+          expect(sheet.text).not.toContain("Selected machine")
+          expect(sheet.text).not.toContain("Manage connection")
+          await page.pressEscape()
+          await until(page, `document.querySelector('.overlay--sessions-sheet') === null`)
         }
-        await page.setViewport(767, 900)
-        await page.navigate(chat(theme))
-        await until(page, `document.querySelector('.composer-resident textarea') !== null`)
-        expect(await page.evaluate(`({ rail: document.querySelector('.workspace__rail').getBoundingClientRect().width, column: document.querySelector('.workspace__scroll').getBoundingClientRect().width })`)).toMatchObject({ rail: 0 })
-        expect(await page.evaluate(`document.querySelector('.workspace__scroll').getBoundingClientRect().width`)).toBeGreaterThanOrEqual(320)
       } finally { await page.close() }
     }, 30_000)
 
@@ -210,33 +209,23 @@ for (const theme of ["light", "dark"] as const) {
         await page.setViewport(1440, 1000)
         await page.setColorScheme(theme)
         await page.navigate(chat(theme, "&priorityPins=1"))
-        await until(page, `document.querySelector('.workspace__rail [data-session-id="ses_idle_pinned"]') !== null`)
+        await page.evaluate(`document.querySelector('.top-bar__switcher').click()`)
+        await until(page, `document.querySelector('.overlay--sessions-sheet [data-session-id="ses_idle_pinned"]') !== null`)
         await page.evaluate(`window.remoteStatus(['ses_running'], ['ses_fixture'], ['ses_idle_pinned'])`)
-        await until(page, `document.querySelector('.workspace__rail [data-session-id="ses_idle_pinned"] [data-signal="failed"]') !== null`)
-        const rows = await page.evaluate(`[...document.querySelectorAll('.workspace__rail .session-row')].map((row) => { const signal = row.querySelector('.session-row__signal'), box = row.getBoundingClientRect(); return { id: row.dataset.sessionId, signal: signal?.dataset.signal ?? '', text: signal?.textContent.trim() ?? '', height: box.height, right: Math.round(box.right), animated: signal ? getComputedStyle(signal.querySelector('.session-row__signal-mark')).animationName !== 'none' : false, chips: [...row.querySelectorAll('.chip')].map((chip) => chip.textContent.trim()) } })`, decodeArray((value: unknown) => { const record = decodeRecord(value); return { ...record, id: (decodeString)(record["id"]), signal: (decodeString)(record["signal"]), text: (decodeString)(record["text"]), height: (decodeNumber)(record["height"]), right: (decodeNumber)(record["right"]), animated: (decodeBoolean)(record["animated"]), chips: (decodeArray(decodeString))(record["chips"]) } }))
+        await until(page, `document.querySelector('.overlay--sessions-sheet [data-session-id="ses_idle_pinned"] [data-signal="failed"]') !== null`)
+        const rows = await page.evaluate(`[...document.querySelectorAll('.overlay--sessions-sheet .session-row')].map((row) => { const signal = row.querySelector('.session-row__signal'), box = row.getBoundingClientRect(); return { id: row.dataset.sessionId, signal: signal?.dataset.signal ?? '', text: signal?.textContent.trim() ?? '', height: box.height, right: Math.round(box.right), animated: signal ? getComputedStyle(signal.querySelector('.session-row__signal-mark')).animationName !== 'none' : false, chips: [...row.querySelectorAll('.chip')].map((chip) => chip.textContent.trim()) } })`, decodeArray((value: unknown) => { const record = decodeRecord(value); return { ...record, id: (decodeString)(record["id"]), signal: (decodeString)(record["signal"]), text: (decodeString)(record["text"]), height: (decodeNumber)(record["height"]), right: (decodeNumber)(record["right"]), animated: (decodeBoolean)(record["animated"]), chips: (decodeArray(decodeString))(record["chips"]) } }))
         const byID = Object.fromEntries(rows.map((row) => [row.id, row]))
         expect(byID.ses_running).toMatchObject({ signal: "running", text: "Running", animated: true })
         expect(byID.ses_running?.chips).not.toContain("Running")
         expect(byID.ses_fixture).toMatchObject({ signal: "waiting", text: "Waiting for approval" })
         expect(byID.ses_idle_pinned).toMatchObject({ signal: "failed", text: "Failed" })
         expect(rows.every((row) => row.height >= 36)).toBe(true)
-        expect(await page.evaluate(`[...document.querySelectorAll('.workspace__rail .session-row')].every(row=>{const name=row.querySelector('.session-row__name');return name.getBoundingClientRect().bottom<=row.getBoundingClientRect().bottom&&name.scrollWidth<=name.clientWidth})`)).toBe(true)
+        expect(await page.evaluate(`[...document.querySelectorAll('.overlay--sessions-sheet .session-row')].every(row=>{const name=row.querySelector('.session-row__name');return name.getBoundingClientRect().bottom<=row.getBoundingClientRect().bottom&&name.scrollWidth<=name.clientWidth})`)).toBe(true)
         expect(new Set(rows.map((row) => row.right)).size).toBe(1)
-        expect(rows[0]?.right).toBe(await page.evaluate(`(() => { const body = document.querySelector('.workspace__rail-body'); return Math.round(body.getBoundingClientRect().left + body.clientLeft + body.clientWidth) })()`, decodeNumber))
+        expect(rows[0]?.right).toBe(await page.evaluate(`(() => { const body = document.querySelector('.overlay--sessions-sheet .sessions-drawer__list'); return Math.round(body.getBoundingClientRect().left + body.clientLeft + body.clientWidth - parseFloat(getComputedStyle(body).paddingRight)) })()`, decodeNumber))
         await page.setReducedMotion(true)
         await page.evaluate(`new Promise((resolve) => setTimeout(resolve, 100))`)
-        expect(await page.evaluate(`getComputedStyle(document.querySelector('.workspace__rail [data-session-id="ses_running"] .session-row__signal-mark')).animationName`)).toBe("none")
-      } finally { await page.close() }
-    }, 30_000)
-
-    test("collapses the rail without animating the grid track so its width settles at once", async () => {
-      const page = await requireBrowser().openPage()
-      try {
-        await page.setViewport(1440, 900)
-        await page.setColorScheme(theme)
-        await page.navigate(chat(theme))
-        await until(page, `document.querySelector('.workspace__rail .session-row') !== null`)
-        expect(await page.evaluate(`({ property: getComputedStyle(document.querySelector('.app')).transitionProperty, duration: getComputedStyle(document.querySelector('.app')).transitionDuration })`)).toEqual({ property: "all", duration: "0s" })
+        expect(await page.evaluate(`getComputedStyle(document.querySelector('.overlay--sessions-sheet [data-session-id="ses_running"] .session-row__signal-mark')).animationName`)).toBe("none")
       } finally { await page.close() }
     }, 30_000)
   })

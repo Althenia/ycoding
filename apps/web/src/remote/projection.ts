@@ -595,6 +595,12 @@ function formatElapsed(ms: number): string {
   return `${minutes}m${String(Math.floor(seconds % 60)).padStart(2, "0")}s`
 }
 
+/** A settled tool's run time, only when the device reported both its start and its end. */
+export function toolElapsed(part: Extract<AssistantPart, { kind: "tool" }>): number | undefined {
+  const start = part.ran ?? part.started
+  return start === undefined || part.completed === undefined || part.completed < start ? undefined : part.completed - start
+}
+
 export function formatPartDuration(ms: number): string {
   if (ms < 1_000) return `${Math.max(0, Math.round(ms))}ms`
   if (ms < 60_000) return `${Math.floor(ms / 1_000)}s`

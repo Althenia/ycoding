@@ -196,24 +196,29 @@ describe("public routes and design-system behavior", () => {
     const page = await requireBrowser().openPage()
     await page.setViewport(1440, 900)
     await page.navigate(url("/"))
-    await page.setAnimationPlaybackRate(0)
     await page.evaluate(`document.querySelector('nav[aria-label="Primary"] a[href="/docs"]')?.click()`)
-    const early = await page.evaluate(`new Promise((resolve, reject) => {
+    const fade = await page.evaluate(`new Promise((resolve, reject) => {
       const start = performance.now()
       const wait = () => {
         const main = document.querySelector('.marketing > main')
-        if (!(main instanceof HTMLElement) || !main.querySelector('.docs-article') || !main.getAnimations().some((animation) => animation.animationName === 'yc-page-in')) {
+        const animation = main?.getAnimations().find((candidate) => candidate.animationName === 'yc-page-in')
+        if (!(main instanceof HTMLElement) || !main.querySelector('.docs-article') || !animation?.effect) {
           if (performance.now() - start > 3000) return reject(new Error('docs route entry missing'))
           return requestAnimationFrame(wait)
         }
-        resolve(Number(getComputedStyle(main).opacity))
+        animation.pause()
+        animation.currentTime = 0
+        const early = Number(getComputedStyle(main).opacity)
+        animation.currentTime = animation.effect.getComputedTiming().duration / 2
+        const later = Number(getComputedStyle(main).opacity)
+        animation.finish()
+        resolve([early, later, Number(getComputedStyle(main).opacity)])
       }
       wait()
-    })`, decodeNumber)
-    expect(early).toBeLessThan(1)
-    await page.setAnimationPlaybackRate(1)
-    const later = await page.evaluate(`new Promise((resolve) => setTimeout(() => resolve(Number(getComputedStyle(document.querySelector('.marketing > main')).opacity)), 120))`)
-    expect(later).toBeGreaterThan(early)
+    })`, decodeArray(decodeNumber))
+    expect(fade[0]).toBeLessThan(fade[1]!)
+    expect(fade[1]).toBeLessThan(1)
+    expect(fade[2]).toBe(1)
     await page.navigate(url("/docs/quickstart"))
     const marker = await page.evaluate(`new Promise((resolve, reject) => {
       const list = document.querySelector('.docs-toc__list')
@@ -308,11 +313,11 @@ describe("public routes and design-system behavior", () => {
         return getComputedStyle(element).borderRadius
       })`, decodeArray(decodeString))
     }
-    expect(await radii("/", [".button--primary", ".feature", ".code-block"])).toEqual(["6px", "14px", "6px"])
+    expect(await radii("/", [".button--primary", ".feature", ".code-block"])).toEqual(["6px", "8px", "6px"])
     expect(await radii("/docs", [".docs-search-trigger", ".doc-section", ".card"])).toEqual(["999px", "0px", "6px"])
     expect(await radii("/docs/quickstart", [".docs-bar__nav-toggle"])).toEqual(["999px"])
-    expect(await radii("/docs/quickstart", [".code-block", ".callout"])).toEqual(["10px", "10px"])
-    expect(await radii("/changelog", [".release", ".filters__option"])).toEqual(["0px", "10px"])
+    expect(await radii("/docs/quickstart", [".code-block", ".callout"])).toEqual(["8px", "8px"])
+    expect(await radii("/changelog", [".release", ".filters__option"])).toEqual(["0px", "8px"])
     await page.setViewport(390, 844)
     for (const path of ["/", "/docs", "/docs/quickstart", "/changelog"]) {
       await page.navigate(url(path))
@@ -1014,10 +1019,11 @@ describe("public routes and design-system behavior", () => {
         await page.evaluate(`document.documentElement.dataset.theme = ${JSON.stringify(theme)}`)
         expect(await page.evaluate(`(() => {
           const grid = document.querySelector(".features__grid")
+          const section = grid?.closest(".features")
           const first = grid?.firstElementChild
           const last = grid?.lastElementChild
-          if (!(grid instanceof HTMLElement) || !(first instanceof HTMLElement) || !(last instanceof HTMLElement)) throw new Error("landing capabilities missing")
-          const style = getComputedStyle(grid)
+          if (!(grid instanceof HTMLElement) || !(section instanceof HTMLElement) || !(first instanceof HTMLElement) || !(last instanceof HTMLElement)) throw new Error("landing capabilities missing")
+          const style = getComputedStyle(section)
           const box = grid.getBoundingClientRect()
           return style.borderBlockStartStyle === "solid" && style.borderBlockStartWidth === "1px" && style.borderBlockStartColor !== "transparent" && Math.abs(box.left - first.getBoundingClientRect().left) < 1 && Math.abs(box.right - last.getBoundingClientRect().right) < 1
         })()`)).toBe(true)

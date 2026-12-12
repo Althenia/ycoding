@@ -15,6 +15,9 @@ import { declarationsWhere, readStylesheet, widthThreshold, type Declarations, t
  */
 
 const REMOVED = [
+  "--yc-header-session-h",
+  "--yc-bottom-nav-h",
+  "--yc-activity-w",
   "--yc-bg", "--yc-surface", "--yc-surface-sunken", "--yc-surface-raised", "--yc-text", "--yc-text-muted", "--yc-text-subtle",
   "--yc-border", "--yc-border-strong", "--yc-green", "--yc-green-strong", "--yc-green-soft", "--yc-primary-bg", "--yc-primary-fg",
   "--yc-yellow", "--yc-yellow-strong", "--yc-yellow-soft", "--yc-danger", "--yc-danger-soft", "--yc-signal",
@@ -24,10 +27,10 @@ const REMOVED = [
 ] as const
 
 const TERMINAL = {
-  "--yc-terminal-bg": "#0c1413",
-  "--yc-terminal-fg": "#d8e6de",
-  "--yc-terminal-dim": "#8fa79b",
-  "--yc-terminal-accent": "#5fe3a1",
+  "--yc-terminal-bg": "#182032",
+  "--yc-terminal-fg": "#f2efe9",
+  "--yc-terminal-dim": "#a9b4ca",
+  "--yc-terminal-accent": "#82b4ff",
 } as const
 
 /** Type size and the line height that pairs with it. */
@@ -71,8 +74,6 @@ const GUTTER_STEPS = [
 const INVARIANT_LAYOUT = {
   "--yc-header-h": "60px",
   "--yc-header-public-h": "56px",
-  "--yc-header-session-h": "44px",
-  "--yc-bottom-nav-h": "56px",
   "--yc-control-h": "44px",
   "--yc-control-h-dense": "36px",
   "--yc-hit-min": "44px",
@@ -82,6 +83,7 @@ const INVARIANT_LAYOUT = {
   "--yc-radius-control": "6px",
   "--yc-radius-card": "8px",
   "--yc-radius-composer": "12px",
+  "--yc-radius-sheet": "8px",
   "--yc-radius-pill": "999px",
   "--yc-icon-xs": "14px",
   "--yc-icon-sm": "16px",
@@ -97,11 +99,11 @@ const COMPOSITIONAL_LAYOUT = {
   "--yc-rail-w": "256px",
   "--yc-rail-min-w": "232px",
   "--yc-rail-max-w": "360px",
-  "--yc-activity-w": "80px",
   "--yc-companion-w": "448px",
   "--yc-docs-nav-w": "248px",
   "--yc-docs-toc-w": "200px",
   "--yc-device-max": "180px",
+  "--yc-timeline-h": "40px",
 } as const
 
 const MOTION = {
@@ -204,10 +206,35 @@ describe("approved token contract", () => {
     }
   })
 
-  test("declares one floating elevation per theme", async () => {
+  test("declares one floating elevation and one paper sheet shadow per theme", async () => {
     const sheet = await readStylesheet("tokens.css")
-    expect(rootDeclarations(sheet)["--yc-elevation-float"]).toBe("0 1px 2px rgba(0, 0, 0, 0.08), 0 12px 32px -8px rgba(0, 0, 0, 0.12)")
-    expect(blockDeclarations(sheet, '[data-theme="dark"]')["--yc-elevation-float"]).toBe("0 1px 2px rgba(0, 0, 0, 0.35), 0 12px 32px -8px rgba(0, 0, 0, 0.5)")
+    const light = rootDeclarations(sheet)
+    const dark = blockDeclarations(sheet, '[data-theme="dark"]')
+    expect(light["--yc-elevation-float"]).toBe("0 1px 2px rgba(24, 22, 19, 0.08), 0 12px 32px -8px rgba(24, 22, 19, 0.16)")
+    expect(dark["--yc-elevation-float"]).toBe("0 1px 2px rgba(5, 8, 16, 0.38), 0 12px 32px -8px rgba(5, 8, 16, 0.56)")
+    expect(light["--yc-elevation-sheet"]).toBe("0 1px 2px rgba(24, 22, 19, 0.08), 0 8px 24px rgba(24, 22, 19, 0.08)")
+    expect(dark["--yc-elevation-sheet"]).toBe("0 1px 2px rgba(5, 8, 16, 0.38), 0 8px 24px rgba(5, 8, 16, 0.38)")
+  })
+
+  test("paints the Atelier desk, sheet and role grammar in both modes", async () => {
+    const sheet = await readStylesheet("tokens.css")
+    const light = rootDeclarations(sheet)
+    const dark = blockDeclarations(sheet, '[data-theme="dark"]')
+    expect(pick(light, ["--yc-plane-canvas", "--yc-line-dot", "--yc-plane-sheet", "--yc-plane-recess", "--yc-line-divider", "--yc-ink", "--yc-ink-secondary", "--yc-accent-solid", "--yc-danger-solid", "--yc-success-solid", "--yc-warning-solid"])).toEqual({
+      "--yc-plane-canvas": "#f6f3ec", "--yc-line-dot": "#cfc8bc", "--yc-plane-sheet": "#fdfbf7", "--yc-plane-recess": "#efeae0", "--yc-line-divider": "#d8d1c4",
+      "--yc-ink": "#181613", "--yc-ink-secondary": "#524d45", "--yc-accent-solid": "#1e4fd6", "--yc-danger-solid": "#b83816", "--yc-success-solid": "#245c3e", "--yc-warning-solid": "#92400e",
+    })
+    expect(pick(dark, ["--yc-plane-canvas", "--yc-line-dot", "--yc-plane-sheet", "--yc-plane-recess", "--yc-line-divider", "--yc-ink", "--yc-ink-secondary", "--yc-accent-solid", "--yc-danger-solid", "--yc-success-solid", "--yc-warning-solid"])).toEqual({
+      "--yc-plane-canvas": "#111622", "--yc-line-dot": "#26334d", "--yc-plane-sheet": "#182032", "--yc-plane-recess": "#141b2b", "--yc-line-divider": "#2c3a54",
+      "--yc-ink": "#f2efe9", "--yc-ink-secondary": "#b6c0d4", "--yc-accent-solid": "#82b4ff", "--yc-danger-solid": "#ff876b", "--yc-success-solid": "#6ee0a8", "--yc-warning-solid": "#f6c36b",
+    })
+    for (const tokens of [light, dark]) expect(tokens["--yc-focus"]).toBe(tokens["--yc-accent-graphic"])
+  })
+
+  test("names color roles by their meaning, never by a hue", async () => {
+    const sheet = await readStylesheet("tokens.css")
+    const declared = sheet.rules.flatMap((rule) => Object.keys(rule.declarations))
+    expect(declared.filter((name) => /^--yc-(on-)?(green|mint|violet|teal|sky|amber|coral|cobalt|terracotta|sage)(-|$)/.test(name))).toEqual([])
   })
 
   test("declares control geometry as an invariant", async () => {

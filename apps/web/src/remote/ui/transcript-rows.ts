@@ -1,15 +1,17 @@
 import { visibleTranscriptMessages, type RemoteMessageView } from "../projection"
 import { mergeGuardrailDecisions, type GuardrailDecisionView } from "../decision-grades"
+import type { UnitDetails } from "./prompt-units"
 
 export type TranscriptRow =
   | { readonly kind: "message"; readonly id: string; readonly message: RemoteMessageView; readonly continued: boolean }
   | { readonly kind: "decision"; readonly id: string; readonly decision: GuardrailDecisionView }
+  | { readonly kind: "details"; readonly id: string; readonly details: UnitDetails }
 
 export function rowKey(message: RemoteMessageView): string {
   return message.kind === "compaction" && message.jobID ? message.jobID : message.id
 }
 
-export function transcriptRows(messages: readonly RemoteMessageView[], decisions: readonly GuardrailDecisionView[]): readonly TranscriptRow[] {
+export function transcriptRows(messages: readonly RemoteMessageView[], decisions: readonly GuardrailDecisionView[], details: ReadonlyMap<string, UnitDetails> = new Map()): readonly TranscriptRow[] {
   const checkpoint = (message: RemoteMessageView) => message.kind === "compaction" && message.status === "completed" || message.kind === "synthetic" && message.metadata?.compactionCheckpoint !== undefined
   const pending = (message: RemoteMessageView) => message.kind === "user" && message.state === "pending" || message.kind === "synthetic" && message.pending === true
   const floor = messages.flatMap((message) => message.kind !== "compaction" && !checkpoint(message) && !pending(message) && "created" in message && message.created !== undefined ? [message.created] : [])[0]
@@ -27,8 +29,12 @@ export function transcriptRows(messages: readonly RemoteMessageView[], decisions
     if (message.kind !== "compaction") drain("created" in message ? message.created ?? 0 : 0)
     if (message.kind !== "assistant") {
       rows.push({ kind: "message", id: rowKey(message), message, continued: false })
+      const unit = details.get(message.id)
+      if (unit) rows.push({ kind: "details", id: `details:${message.id}`, details: unit })
       continue
     }
+    const unit = details.get(message.id)
+    if (unit) rows.push({ kind: "details", id: `details:${message.id}`, details: unit })
     let start = 0
     let time = message.created
     for (let index = 0; index < message.parts.length; index++) {

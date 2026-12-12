@@ -89,6 +89,7 @@ test("older history loading appears without moving the resident message", async 
     for (let attempt = 0; attempt < 50 && !await page.evaluate(`document.querySelector('[data-message-id="prompt_1"]') !== null`); attempt += 1) await Bun.sleep(50)
     const before = await page.evaluate(`document.querySelector('[data-message-id="prompt_1"]').getBoundingClientRect().top`, decodeNumber)
     await page.evaluate(`window.startHistory()`)
+    for (let attempt = 0; attempt < 50 && !await page.evaluate(`document.querySelector('.transcript-navigation .loading-placeholder--history') !== null`); attempt += 1) await Bun.sleep(50)
     expect(await page.evaluate(`document.querySelector('.transcript-navigation .loading-placeholder--history') !== null`)).toBe(true)
     const after = await page.evaluate(`document.querySelector('[data-message-id="prompt_1"]').getBoundingClientRect().top`, decodeNumber)
     expect(Math.abs(after - before)).toBeLessThanOrEqual(1)

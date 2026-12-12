@@ -133,9 +133,9 @@ fn tone(tone: Tone) -> Color {
         b: value as u8,
     };
     match tone {
-        Tone::Text => rgb(0xf2f4f7),
-        Tone::Warning => rgb(0xf0be62),
-        Tone::Error => rgb(0xef7d84),
+        Tone::Text => rgb(0xf2efe9),
+        Tone::Warning => rgb(0xf6c36b),
+        Tone::Error => rgb(0xff876b),
         Tone::Syntax(index) => crate::theme::semantic(index as u8),
     }
 }
@@ -496,15 +496,15 @@ fn ink(stack: &ScopeStack, text: &str) -> Ink {
                     || (name == "constant.language.python" && text == "None")
             }) {
             Color::Rgb {
-                r: 239,
-                g: 125,
-                b: 132,
+                r: 255,
+                g: 135,
+                b: 107,
             }
         } else {
             index.map(crate::theme::semantic).unwrap_or(Color::Rgb {
                 r: 242,
-                g: 244,
-                b: 247,
+                g: 239,
+                b: 233,
             })
         },
         bg: None,
@@ -579,8 +579,8 @@ mod tests {
             ink(1, "(").fg,
             Color::Rgb {
                 r: 242,
-                g: 244,
-                b: 247
+                g: 239,
+                b: 233
             }
         );
         assert_eq!(ink(2, "Read it.").fg, crate::theme::semantic(4));
@@ -624,9 +624,9 @@ mod tests {
             colors(7, 11),
             vec![
                 Color::Rgb {
-                    r: 239,
-                    g: 125,
-                    b: 132
+                    r: 255,
+                    g: 135,
+                    b: 107
                 };
                 4
             ]

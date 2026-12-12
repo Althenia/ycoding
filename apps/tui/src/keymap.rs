@@ -119,15 +119,15 @@ const DEFAULTS: &[(&str, &str)] = &[
     ("session_child_cycle", "right"),
     ("session_child_cycle_reverse", "left"),
     ("session_parent", "up"),
-    ("session_quick_switch_1", "<leader>1"),
-    ("session_quick_switch_2", "<leader>2"),
-    ("session_quick_switch_3", "<leader>3"),
-    ("session_quick_switch_4", "<leader>4"),
-    ("session_quick_switch_5", "<leader>5"),
-    ("session_quick_switch_6", "<leader>6"),
-    ("session_quick_switch_7", "<leader>7"),
-    ("session_quick_switch_8", "<leader>8"),
-    ("session_quick_switch_9", "<leader>9"),
+    ("session_quick_switch_1", "<leader>alt+1"),
+    ("session_quick_switch_2", "<leader>alt+2"),
+    ("session_quick_switch_3", "<leader>alt+3"),
+    ("session_quick_switch_4", "<leader>alt+4"),
+    ("session_quick_switch_5", "<leader>alt+5"),
+    ("session_quick_switch_6", "<leader>alt+6"),
+    ("session_quick_switch_7", "<leader>alt+7"),
+    ("session_quick_switch_8", "<leader>alt+8"),
+    ("session_quick_switch_9", "<leader>alt+9"),
     ("stash_delete", "ctrl+d"),
     ("messages_first", "ctrl+g,home,alt+home"),
     ("messages_last", "ctrl+alt+g,end"),
@@ -205,6 +205,26 @@ const DEFAULTS: &[(&str, &str)] = &[
     ("diff_switch_source", "d"),
     ("diff_toggle_view", "v"),
     ("diff_help", "?"),
+    ("view_board", "1,<leader>1,alt+1"),
+    ("view_focus", "2,<leader>2,alt+2"),
+    ("view_timeline", "3,<leader>3,alt+3"),
+    ("view_next", "<leader>tab"),
+    ("view_previous", "<leader>shift+tab"),
+    ("view_toggle", "<leader>f"),
+    ("details_toggle", "<leader>D"),
+    ("board_left", "h,left"),
+    ("board_down", "j,down"),
+    ("board_up", "k,up"),
+    ("board_right", "l,right"),
+    ("board_next", "tab"),
+    ("board_previous", "shift+tab"),
+    ("board_open", "return"),
+    ("board_back", "escape"),
+    ("board_follow", "f"),
+    ("board_details", "d"),
+    ("gate_allow_once", "y"),
+    ("gate_allow_session", "a"),
+    ("gate_deny", "n"),
 ];
 
 const COMMANDS: &[(&str, Command)] = &[
@@ -220,6 +240,8 @@ const COMMANDS: &[(&str, Command)] = &[
     ("session_queued_prompts", Command::Pending),
     ("session_child_first", Command::Subagents),
     ("swarm_board", Command::Swarm),
+    ("view_toggle", Command::BoardToggle),
+    ("details_toggle", Command::Details),
     ("project_members", Command::ProjectMembers),
     ("app_exit", Command::Exit),
     ("model_list", Command::Models),
@@ -540,6 +562,52 @@ impl Keymap {
         items.join(", ")
     }
 
+    fn typed(sequence: &Sequence) -> bool {
+        let stroke = &sequence.stroke;
+        !sequence.leader
+            && !stroke.ctrl
+            && !stroke.meta
+            && !stroke.command
+            && !stroke.hyper
+            && stroke.name.chars().count() == 1
+    }
+
+    /// The first binding that reads as a key label, skipping bare printable strokes when the
+    /// composer would type them.
+    pub(crate) fn label(&self, name: &str, typing: bool) -> Option<String> {
+        let hidden = if typing {
+            self.sequences(name)
+                .iter()
+                .filter(|sequence| Self::typed(sequence))
+                .cloned()
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let shown = self.shown(name, &hidden);
+        let first = shown.split(", ").next().unwrap_or_default();
+        (!first.is_empty()).then(|| first.to_owned())
+    }
+
+    /// The key events that perform a binding, leader first, skipping bare printable strokes
+    /// when the composer would type them.
+    pub(crate) fn replay(&self, name: &str, typing: bool) -> Option<Vec<Key>> {
+        self.sequences(name)
+            .iter()
+            .filter(|sequence| !(typing && Self::typed(sequence)))
+            .find_map(|sequence| {
+                let stroke = key(&sequence.stroke)?;
+                if !sequence.leader {
+                    return Some(vec![stroke]);
+                }
+                Some(vec![key(self.leader.as_ref()?)?, stroke])
+            })
+    }
+
+    pub(crate) fn leader_key(&self) -> Option<Key> {
+        key(self.leader.as_ref()?)
+    }
+
     fn sequences(&self, name: &str) -> &[Sequence] {
         self.bindings
             .iter()
@@ -809,7 +877,8 @@ mod tests {
                 "dialog.image.next",
                 "agent_cycle",
                 "dialog.project_copy.generate",
-                "diff_switch_focus"
+                "diff_switch_focus",
+                "board_next"
             ]
         );
         assert_eq!(
@@ -828,7 +897,8 @@ mod tests {
                 "prompt.autocomplete.next",
                 "history_next",
                 "input_move_down",
-                "dialog.select.next"
+                "dialog.select.next",
+                "board_down"
             ]
         );
         assert_eq!(keys.commands(false, &Key::Char('q')), ["diff_close"]);
@@ -931,7 +1001,8 @@ mod tests {
                 "prompt.autocomplete.hide",
                 "shell_output_back",
                 "workspaces.back",
-                "diff_close"
+                "diff_close",
+                "board_back"
             ]
         );
         assert_eq!(
@@ -940,7 +1011,8 @@ mod tests {
                 "prompt.autocomplete.complete",
                 "dialog.image.next",
                 "dialog.project_copy.generate",
-                "diff_switch_focus"
+                "diff_switch_focus",
+                "board_next"
             ]
         );
         assert!(keys.commands(false, &Key::Ctrl('t')).is_empty());

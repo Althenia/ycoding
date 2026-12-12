@@ -274,11 +274,15 @@ MCP prompts are also runnable as commands named `<server>:<prompt>`, with charac
 
 ## Built-in role prompts
 
+Edit the shipped [role definitions](../apps/core/src/resources/agent/agents/) and [shared prompts](../apps/core/src/resources/agent/prompts/) in `apps/core`. The [base and model-family prompts](../apps/core/src/session/system_prompt/) belong to the Session generator. These are the source files; do not mirror them at the repository root. The `agents/` and `prompts/` paths below are editable runtime configuration, not additional source directories.
+
 The built-in agent catalog reads role definitions from `agents/<id>.md` and shared templates from `prompts/*.md`. Each canonical file is resolved first in the global config root and then in `<global config>/repos/<repo_id>/` for bound Git Locations. A seeded definition has `builtin_role: true`, which keeps the built-in composition. An unmarked agent file still uses normal agent configuration precedence. For built-in definitions, the optional `id` matches the filename stem and `description` is nonempty. The definition can also set `mode`, `hidden`, `color` and request settings. The runtime injects the Markdown body.
 
 Primary agents assemble `project.md`, their role body, `notice.md` and `main.md`. Subagents assemble `project.md`, their role body and `child.md`. Standalone Sessions use `standalone.md` after the role's opening sentence. BTW and the built-in helpers read their own role definitions by ID. An explicit agent system prompt takes precedence over `prompts/base.md` or the model-family prompt. The initial `AGENTS.md` snapshot follows the selected system prompt.
 
 Bound main and subagent prompts require a separate `scratchpad.md` for each Session under the YCoding tasks directory. The agent updates it as facts, agreements, blockers, checks and todos change, and reopens the same file on resume. Standalone Sessions keep these notes in context because they lack filesystem tools.
+
+The shared execution prompt directs agents to choose reversible defaults from evidence, inspect failed attempts before trying a different approach, and compare the result with the original request. The [individual personas](runtime.md#built-in-agents) specify how each agent chooses a next step and what evidence it returns. A blocked tool or child task does not transfer debugging to the requester. Approval and secure input still use their native channels.
 
 Startup seeds absent global resources from assets bundled in the native runtime. The layout upgrade imports definitions from an earlier `agents/builtin/` tier first, or from recognized misplaced `prompts/<id>.md` files. Shared workflow scaffolding such as `main.md` stays in `prompts/`. A file named `goal.md` used by the hidden Goal agent belongs to that agent. The archive at `.legacy-prompts-v1/` retains the original contents and file metadata for recognized legacy prompts whose bodies match valid canonical replacements. Differing or uncertain legacy files and existing canonical customizations remain in place.
 

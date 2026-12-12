@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="en" data-theme="light" data-theme-preference="system">
+<html lang="en" data-theme="light" data-theme-preference="light">
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
@@ -9,7 +9,7 @@
       ;(() => {
         try {
           const stored = localStorage.getItem("ycoding.theme")
-          const preference = stored === "light" || stored === "dark" || stored === "system" ? stored : "system"
+          const preference = stored === "light" || stored === "dark" || stored === "system" ? stored : "light"
           const dark =
             preference === "dark" ||
             (preference === "system" && window.matchMedia("(prefers-color-scheme: dark)").matches)
@@ -17,7 +17,7 @@
           document.documentElement.dataset.themePreference = preference
         } catch {
           document.documentElement.dataset.theme = "light"
-          document.documentElement.dataset.themePreference = "system"
+          document.documentElement.dataset.themePreference = "light"
         }
       })()
     </script>

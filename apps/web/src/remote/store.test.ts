@@ -3,8 +3,74 @@ import {
   MOQ_PUBLISH_DONE_INTERNAL_ERROR,
   MOQ_PUBLISH_DONE_TOO_FAR_BEHIND,
 } from "../../../shared/src/protocol/v5/moq"
-import { fixtureSourceEpoch } from "../../test/wire-peer"
+import type { Decision } from "@ycoding-ai/remote"
+import { fixtureSnapshot, fixtureSourceEpoch, type BinarySocket } from "../../test/wire-peer"
 import { storeTracksFixture } from "../../test/tracks-store"
+
+type Held = { readonly dispatch: Extract<Decision, { type: "dispatch" }>; readonly peer: BinarySocket }
+const permission = (id: string) => ({ data: [{ id, sessionID: "ses_a", action: "bash", resources: [`echo ${id}`] }] })
+
+test("Session reads that settle before the first snapshot keep their requests and autonomy after it applies", async () => {
+  const held: Held[] = []
+  const f = storeTracksFixture({ respond: (request, dispatch, peer) => {
+    if (request.operation === "session.snapshot" && request.sessionID === "ses_a") return held.push({ dispatch, peer }) > 0
+    if (request.operation === "session.permission.list" && request.sessionID === "ses_a") return peer.result(dispatch, permission("per_first")), true
+    return false
+  } })
+  try {
+    await f.flushMicrotasks()
+    const selected = f.store.selectSession("ses_a")
+    await f.advance(0)
+    expect(f.store.state().view?.requests.map((request) => request.id)).toEqual(["per_first"])
+    expect(f.store.state().view?.autonomy).toBeDefined()
+    expect(held).toHaveLength(1)
+    held[0]!.peer.result(held[0]!.dispatch, fixtureSnapshot("ses_a"))
+    await f.advance(0)
+    await selected
+    expect(f.store.state().view?.sourceEpoch).toBe(fixtureSourceEpoch)
+    expect(f.store.state().view?.requests.map((request) => request.id)).toEqual(["per_first"])
+    expect(f.store.state().view?.autonomy).toBeDefined()
+  } finally {
+    f.cleanup()
+  }
+})
+
+test("a new source epoch carries read-owned requests until the following Session read replaces them", async () => {
+  const restarted = "epoch_restarted"
+  const heldReads: Held[] = []
+  const sockets: BinarySocket[] = []
+  const f = storeTracksFixture({
+    sourceEpoch: (index) => index === 0 ? fixtureSourceEpoch : restarted,
+    respond: (request, dispatch, peer) => {
+      const second = sockets.indexOf(peer) > 0
+      if (request.operation === "session.snapshot" && request.sessionID === "ses_a")
+        return peer.result(dispatch, { data: { ...fixtureSnapshot("ses_a").data, sourceEpoch: second ? restarted : fixtureSourceEpoch } }), true
+      if (request.operation === "session.permission.list" && request.sessionID === "ses_a" && !second) return peer.result(dispatch, permission("per_before")), true
+      if (request.operation === "session.permission.list" && request.sessionID === "ses_a") return heldReads.push({ dispatch, peer }) > 0
+      return false
+    },
+  })
+  sockets.push(...f.sockets)
+  try {
+    await f.flushMicrotasks()
+    await f.store.selectSession("ses_a")
+    await f.advance(0)
+    expect(f.store.state().view?.requests.map((request) => request.id)).toEqual(["per_before"])
+    f.sockets[0]!.drop()
+    await f.advance(50)
+    sockets.push(f.sockets[1]!)
+    f.sockets[1]!.open()
+    await f.advance(0)
+    expect(f.store.state().view?.sourceEpoch).toBe(restarted)
+    expect(heldReads).toHaveLength(1)
+    expect(f.store.state().view?.requests.map((request) => request.id)).toEqual(["per_before"])
+    heldReads[0]!.peer.result(heldReads[0]!.dispatch, permission("per_after"))
+    await f.advance(0)
+    expect(f.store.state().view?.requests.map((request) => request.id)).toEqual(["per_after"])
+  } finally {
+    f.cleanup()
+  }
+})
 
 test.each([
   { reason: "encoder_fault", notice: "interrupted" },

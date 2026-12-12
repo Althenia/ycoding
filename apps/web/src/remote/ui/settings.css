@@ -11,14 +11,15 @@
 }
 
 .machine-awake__status[data-tone="danger"] {
-  color: var(--yc-coral-ink);
+  color: var(--yc-danger-ink);
 }
 
 .machine-awake__status[data-tone="attention"] {
-  color: var(--yc-amber-ink);
+  color: var(--yc-warning-ink);
 }
 
 .app--settings .page-head__title {
+  font-family: var(--yc-font-serif);
   font-size: var(--yc-size-2xl);
   line-height: var(--yc-leading-2xl);
   font-weight: var(--yc-weight-semibold);
@@ -52,13 +53,13 @@
 }
 
 .settings .settings__head > svg {
-  color: var(--settings-icon-ink, var(--yc-sky-ink));
+  color: var(--settings-icon-ink, var(--yc-info-ink));
 }
 
-.settings__section[data-category="Appearance"], .settings__section[data-category="Office"] { --settings-icon-ink: var(--yc-violet-ink); }
-.settings__section[data-category="Notifications"], .settings__section[data-category="Diagnostics"] { --settings-icon-ink: var(--yc-amber-ink); }
-.settings__section[data-category="Permissions"] { --settings-icon-ink: var(--yc-green-ink); }
-.settings__section[data-category="Devices"], .settings__section[data-category="Account"] { --settings-icon-ink: var(--yc-teal-ink); }
+.settings__section[data-category="Appearance"], .settings__section[data-category="Office"] { --settings-icon-ink: var(--yc-note-ink); }
+.settings__section[data-category="Notifications"], .settings__section[data-category="Diagnostics"] { --settings-icon-ink: var(--yc-warning-ink); }
+.settings__section[data-category="Permissions"] { --settings-icon-ink: var(--yc-accent-ink); }
+.settings__section[data-category="Devices"], .settings__section[data-category="Account"] { --settings-icon-ink: var(--yc-tool-ink); }
 
 .settings .settings__hint {
   color: var(--yc-ink-secondary);
@@ -172,12 +173,12 @@
 
 .machine-selected__status svg {
   flex: none;
-  color: var(--yc-green-ink);
+  color: var(--yc-accent-ink);
 }
 
 .machine-selected__status[data-tone="pending"],
 .machine-selected__status[data-tone="attention"] {
-  color: var(--yc-amber-ink);
+  color: var(--yc-warning-ink);
 }
 
 .settings .machine-selected__hint {
@@ -207,13 +208,13 @@
 }
 
 .machine-awake .switch input:checked {
-  border-color: var(--yc-green-ink);
-  background: var(--yc-green-tonal);
+  border-color: var(--yc-accent-ink);
+  background: var(--yc-accent-tonal);
 }
 
 .machine-awake .switch input:checked::after {
   translate: 14px 0;
-  background: var(--yc-green-ink);
+  background: var(--yc-accent-ink);
 }
 
 .machine-awake .switch input:focus-visible {
@@ -260,11 +261,11 @@
 }
 
 .settings .machine-awake__status[data-tone="danger"] {
-  color: var(--yc-coral-ink);
+  color: var(--yc-danger-ink);
 }
 
 .settings .machine-awake__status[data-tone="attention"] {
-  color: var(--yc-amber-ink);
+  color: var(--yc-warning-ink);
 }
 
 .settings .machine-awake .defs__key {

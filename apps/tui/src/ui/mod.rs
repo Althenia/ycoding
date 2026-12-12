@@ -27,13 +27,13 @@ pub(crate) struct Scene {
 #[cfg(all(test, unix))]
 pub(crate) fn ansi(frame: &Frame) -> Vec<u8> {
     let mut bytes = Vec::new();
-    ansi::diff(None, &render(frame), false, &mut bytes);
+    ansi::diff(None, &render(frame), crate::ink::Depth::True, &mut bytes);
     bytes
 }
 
 #[cfg(test)]
 pub(crate) fn diff(previous: Option<&iocraft::Canvas>, next: &iocraft::Canvas) -> Vec<u8> {
     let mut bytes = Vec::new();
-    ansi::diff(previous, next, false, &mut bytes);
+    ansi::diff(previous, next, crate::ink::Depth::True, &mut bytes);
     bytes
 }

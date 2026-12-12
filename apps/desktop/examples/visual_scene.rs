@@ -2,7 +2,7 @@
 fn main() -> Result<(), String> {
     let mut args = std::env::args_os().skip(1);
     let scene = args.next().and_then(|arg| arg.into_string().ok()).ok_or(
-        "usage: visual_scene <streaming|settings|new-chat|context-meter|context-breakdown> <output-directory> [WIDTHxHEIGHT], --paging-journey <output-directory> [WIDTHxHEIGHT], or --editor-focus|--plugins-recovery|--usage-journey [WIDTHxHEIGHT]",
+        "usage: visual_scene <streaming|settings|new-chat|context-meter|context-breakdown|atelier-default|atelier-canvas|atelier-daylight|atelier-focus|atelier-processing|atelier-companion-window|atelier-timeline|atelier-timeline-v2|atelier-home|atelier-home-v2|atelier-switcher|atelier-settings|atelier-usage|atelier-projects|atelier-workspaces|atelier-team|atelier-sessions|atelier-dots> <output-directory> [WIDTHxHEIGHT] (append -daylight to an atelier-* scene for the light theme), --paging-journey <output-directory> [WIDTHxHEIGHT], or --editor-focus|--plugins-recovery|--usage-journey|--view-keys|--needs-you|--floating|--timeline-click|--landing-click [WIDTHxHEIGHT]",
     )?;
     if scene == "--review-journey" {
         if args.next().is_some() {
@@ -26,7 +26,14 @@ fn main() -> Result<(), String> {
     }
     if matches!(
         scene.as_str(),
-        "--editor-focus" | "--plugins-recovery" | "--usage-journey"
+        "--editor-focus"
+            | "--plugins-recovery"
+            | "--usage-journey"
+            | "--view-keys"
+            | "--needs-you"
+            | "--floating"
+            | "--timeline-click"
+            | "--landing-click"
     ) {
         let viewport = args
             .next()
@@ -36,23 +43,53 @@ fn main() -> Result<(), String> {
             return Err("unexpected argument".into());
         }
         use ycoding_desktop::gpui_host::visual_fixture::{
-            editor_focus, plugins_recovery, usage_journey,
+            editor_focus, floating_journey, landing_click_journey, needs_you_journey,
+            plugins_recovery, timeline_click_journey, usage_journey, view_keys,
         };
         return match scene.as_str() {
             "--plugins-recovery" => plugins_recovery(viewport.as_deref()),
             "--usage-journey" => usage_journey(viewport.as_deref()),
+            "--view-keys" => view_keys(viewport.as_deref()),
+            "--needs-you" => needs_you_journey(viewport.as_deref()),
+            "--floating" => floating_journey(viewport.as_deref()),
+            "--timeline-click" => timeline_click_journey(viewport.as_deref()),
+            "--landing-click" => landing_click_journey(viewport.as_deref()),
             _ => editor_focus(viewport.as_deref()),
         };
     }
     let output = args.next().ok_or("missing output directory")?;
-    let viewport = args
-        .next()
-        .map(|value| value.into_string().map_err(|_| "invalid viewport"))
-        .transpose()?;
-    if args.next().is_some() {
+    let mut rest = args
+        .map(|value| value.into_string().map_err(|_| "invalid argument"))
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut frames = None;
+    if let Some(at) = rest.iter().position(|value| value == "--frames") {
+        let count = rest
+            .get(at + 1)
+            .and_then(|value| value.parse::<usize>().ok())
+            .filter(|count| *count > 0)
+            .ok_or("--frames needs a positive count")?;
+        let step = match rest.iter().position(|value| value == "--frame-ms") {
+            Some(ms) => rest
+                .get(ms + 1)
+                .and_then(|value| value.parse::<f64>().ok())
+                .filter(|value| *value > 0.)
+                .ok_or("--frame-ms needs a positive number")?,
+            None => 1000. / 15.,
+        };
+        frames = Some((count, step));
+        rest.retain(|value| {
+            !["--frames", "--frame-ms"].contains(&value.as_str()) && value.parse::<f64>().is_err()
+        });
+    }
+    if rest.len() > 1 {
         return Err("unexpected argument".into());
     }
-    ycoding_desktop::gpui_host::visual_fixture::capture(&scene, output.into(), viewport.as_deref())
+    ycoding_desktop::gpui_host::visual_fixture::capture_frames(
+        &scene,
+        output.into(),
+        rest.first().map(String::as_str),
+        frames,
+    )
 }
 
 #[cfg(not(target_os = "macos"))]

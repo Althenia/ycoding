@@ -24,6 +24,30 @@ beforeAll(async () => {
 }, 30_000)
 afterAll(async () => { await browser?.close(); server?.kill(); if (server) await server.exited; if (captures) await rm(captures, { recursive: true }) })
 
+test("a running Session uses one stable composer slot for Send and Stop", async () => {
+  const page = await browser!.openPage()
+  try {
+    await page.setViewport(390, 844)
+    await page.setCoarsePointer(true)
+    await openComposer(page, "light")
+    const action = `document.querySelector('${composer} :is(.mini-composer__send, .mini-composer__interrupt)')`
+    const count = `document.querySelectorAll('${composer} :is(.mini-composer__send, .mini-composer__interrupt)').length`
+    await page.evaluate(`window.composerPrimaryAction = ${action}; [...document.querySelectorAll('button')].find(button => button.textContent === 'Toggle running').click()`)
+    await wait(page, `document.querySelector('${composer} .mini-composer__interrupt') !== null`)
+    expect(await page.evaluate(count)).toBe(1)
+    expect(await page.evaluate(`${action} === window.composerPrimaryAction`)).toBe(true)
+    expect(await page.evaluate(`${action}.getAttribute('aria-label')`)).toBe("Interrupt the running step")
+    await page.evaluate(`document.querySelector('${composer} textarea').focus()`)
+    await page.pressKey("x", "KeyX", 88, "x")
+    await wait(page, `${action}.getAttribute('aria-label') === 'Send prompt' && !${action}.disabled`)
+    expect(await page.evaluate(count)).toBe(1)
+    expect(await page.evaluate(`${action} === window.composerPrimaryAction && document.activeElement.matches('${composer} textarea')`)).toBe(true)
+    await page.pressKey("Backspace", "Backspace", 8)
+    await wait(page, `${action}.getAttribute('aria-label') === 'Interrupt the running step'`)
+    expect(await page.evaluate(count)).toBe(1)
+  } finally { await page.close() }
+}, 60_000)
+
 for (const [width, height] of viewports) for (const theme of ["light", "dark"]) {
   test(`the conversation composer and companion keep controls and policy visible at ${width} in ${theme}`, async () => {
     const page = await browser!.openPage()
@@ -37,7 +61,7 @@ for (const [width, height] of viewports) for (const theme of ["light", "dark"]) 
       await wait(page, `document.querySelector('${composer} .mini-composer__interrupt') !== null`)
       const layout = await page.evaluate(`(() => {
         const mount = document.querySelector('${composer}'), row = mount.querySelector('.composer__row').getBoundingClientRect()
-        const named = { attach: '.composer__attach', delivery: '.composer__delivery-toggle', interrupt: '.mini-composer__interrupt', send: '.mini-composer__send', autonomy: '.session-status__autonomous-trigger', goal: '.session-status__goal-trigger' }
+        const named = { attach: '.composer__attach', delivery: '.composer__delivery-toggle', interrupt: '.mini-composer__interrupt', autonomy: '.session-status__autonomous-trigger', goal: '.session-status__goal-trigger' }
         const boxes = Object.entries(named).map(([name, selector]) => [name, mount.querySelector(selector).getBoundingClientRect()])
         const auto = mount.querySelector('.session-status__autonomous-trigger')
         return {
@@ -61,11 +85,11 @@ for (const [width, height] of viewports) for (const theme of ["light", "dark"]) 
       expect(layout.undersized).toEqual([])
       expect(layout.words).toBe("Goal active · Finish task")
       expect(layout.name).toBe("Approval: Mixed · Permissions Auto, Guardrails Auto, Answers Manual")
-      expect(layout.title).toBe(layout.name)
+      expect(layout.title).toBe(`${layout.name} · Switch to Always Ask`)
       expect(layout.chips).toEqual([])
       expect(layout.codes).toBe(false)
       expect(layout.trigger).toBe("Mixed")
-      expect(layout.names).toEqual(["Attach files", "Steer mode; switch to Queue", "Interrupt the running step", "Send prompt", "Approval: Mixed · Permissions Auto, Guardrails Auto, Answers Manual", "Goal active"])
+      expect(layout.names).toEqual(["Attach files", "Steer mode; switch to Queue", "Interrupt the running step", "Approval: Mixed · Permissions Auto, Guardrails Auto, Answers Manual", "Goal active"])
       expect(layout.draftLabel).toBe("Message your agent")
       expect(layout.draftHeight).toBeGreaterThanOrEqual(44)
       if (width < 768) expect(layout.summaryHeight).toBeLessThanOrEqual(320)

@@ -58,7 +58,7 @@ const fn shortcut(
     }
 }
 
-pub const SHORTCUTS: [Shortcut; 10] = [
+pub const SHORTCUTS: [Shortcut; 15] = [
     shortcut(
         "palette",
         "Commands",
@@ -78,6 +78,41 @@ pub const SHORTCUTS: [Shortcut; 10] = [
         "find",
         "Find in conversation",
         "F",
+        Modifier::Primary,
+        Context::Session,
+    ),
+    shortcut(
+        "canvas",
+        "Board view",
+        "1",
+        Modifier::Primary,
+        Context::Session,
+    ),
+    shortcut(
+        "focus-sheet",
+        "Focus view",
+        "2",
+        Modifier::Primary,
+        Context::Session,
+    ),
+    shortcut(
+        "timeline",
+        "Timeline view",
+        "3",
+        Modifier::Primary,
+        Context::Session,
+    ),
+    shortcut(
+        "previous-view",
+        "Previous view",
+        "[",
+        Modifier::Primary,
+        Context::Session,
+    ),
+    shortcut(
+        "next-view",
+        "Next view",
+        "]",
         Modifier::Primary,
         Context::Session,
     ),
@@ -111,7 +146,7 @@ pub const SHORTCUTS: [Shortcut; 10] = [
     ),
     shortcut(
         "sidebar",
-        "Toggle navigation rail",
+        "Toggle Session switcher",
         "B",
         Modifier::PrimaryShift,
         Context::Page,

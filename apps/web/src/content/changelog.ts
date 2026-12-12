@@ -22,6 +22,24 @@ export type ReleaseEntry = {
 
 export const RELEASES: readonly ReleaseEntry[] = [
   {
+    version: "0.17.0",
+    date: "2026-12-12",
+    title: "Atelier redesign for the TUI, web and desktop, with a processing glow and status footer",
+    tags: ["Added", "Changed", "Fixed"],
+    changes: [
+      { tag: "Added", text: "Show a rainbow processing glow around the web and desktop composer while a Session runs, easing back when it goes idle or waits on a decision, and holding still under reduced motion or with animations off." },
+      { tag: "Added", text: "Show a status footer in the TUI, web and desktop with the agent, model and effort, approval and execution modes, Goal, defer, subagent and shell counts, context and cache use, and the usage and command keys; unreported values stay hidden." },
+      { tag: "Added", text: "Show the selected Session's own cost in the web and desktop top bar, marked incomplete when some of its usage is unpriced and hidden when no cost is reported." },
+      { tag: "Added", text: "Open the desktop companion in its own window from the command palette, and show daily spend bars and a per-model table on the desktop Usage page." },
+      { tag: "Changed", text: "Redesign the TUI, web and desktop clients as Atelier: Board, Focus and Timeline views of the same Session, a one-row top bar, a text-only composer card, borderless cards with a state bar, and plain-text state labels instead of filled chips." },
+      { tag: "Changed", text: "Show Focus at full width with a floating prompt map, and show pending permission and guardrail gates as unframed cards with keyed actions." },
+      { tag: "Changed", text: "Restyle the landing, command palette, questions and forms, Session switcher, settings, usage, model picker, providers, Dots, projects, workspaces and team pages to the Atelier design, with a list and detail pane on the TUI Team page and the desktop Projects and Workspaces pages." },
+      { tag: "Changed", text: "Tighten the bundled agent and system prompts around observable outcomes, clear ownership, evidence-led decisions, and recovery from blockers before reporting completion." },
+      { tag: "Fixed", text: "Keep pending permission, guardrail and question requests and the Session's autonomy modes in the web client when they load before the Session's first transcript snapshot." },
+      { tag: "Fixed", text: "Keep hosted Dots app tools on the selected capability plugin instead of a duplicate executor-local registration." },
+    ],
+  },
+  {
     version: "0.16.13",
     date: "2026-12-11",
     title: "Large Session snapshot delivery, incremental transcript heads, and bulk pacing fix",

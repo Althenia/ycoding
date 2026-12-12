@@ -10,7 +10,7 @@ metadata:
 
 # Session Operator
 
-Use the built-in `ycoding_app` MCP server (`mcp__ycoding_app__*` tools, provisioned by `ycoding-app-tools@ycoding` over stdio and mirrored internally at `https://ycoding.invalid/mcp` for HTTP direct MCP; do not open that URL outside the executor). Never substitute Codex desktop thread tools or the YCoding CLI for native `ycoding_app` controls. Start with `tools/list` when inspecting available tools. Each mutation carries a stable client `requestID`; retry an uncertain mutation only with the identical `requestID` and arguments.
+Use the built-in `ycoding_app` MCP server (`mcp__ycoding_app__*` tools, provisioned by the selected `ycoding-app-tools@ycoding` plugin over stdio). Never substitute Codex desktop thread tools or the YCoding CLI for native `ycoding_app` controls. Start with `tools/list` when inspecting available tools. Each mutation carries a stable client `requestID`; retry an uncertain mutation only with the identical `requestID` and arguments.
 
 ## Safety
 

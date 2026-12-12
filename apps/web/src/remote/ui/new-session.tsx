@@ -1,7 +1,9 @@
-import { Show, createEffect, createSignal, onCleanup, type JSX } from "solid-js"
+import { For, Show, createEffect, createMemo, createSignal, onCleanup, type JSX } from "solid-js"
 import { useRemote } from "../context"
 import { createRemoteQuery } from "../query"
-import { newSessionDisplayView, workspaceLabels } from "../view-model"
+import { newSessionDisplayView, sessionProjectLabel, workspaceLabels } from "../view-model"
+import { LANDING_SUGGESTIONS, landingGreeting, recentSessionCards } from "./landing-model"
+import { LivingCanvas } from "./living-canvas"
 import { MiniComposer, type ComposerSubmission } from "./composer"
 import { ComposerPicker } from "./composer-picker"
 import { Icon } from "../../ui/icon"
@@ -14,7 +16,18 @@ export function NewSessionButton(props: { readonly disabled: boolean; readonly o
   return <button type="button" class={`button ${props.secondary ? "button--secondary" : "button--primary"} button--small new-session__trigger${props.labeled ? " new-session__trigger--labeled" : ""}`} aria-label={label()} data-tooltip={props.labeled ? undefined : label()} disabled={props.disabled} onClick={() => props.onClick()}><Icon name="plus" size={20} /><Show when={props.labeled}><span>{label()}</span><Show when={props.newChat}><kbd>⌘ N</kbd></Show></Show></button>
 }
 
-export function NewSessionComposer(props: { readonly workspaceID?: string; readonly repositoryRequired?: boolean; readonly onCreated: (sessionID: string) => void; readonly onWorkspaceChange?: (workspaceID: string | undefined) => void; readonly registerPaletteModel?: (binding: PaletteModelBinding) => () => void }): JSX.Element {
+/** Arrow keys move between the buttons of a starter or recent row; Tab and Enter keep their native roles. */
+function moveBetween(event: KeyboardEvent & { readonly currentTarget: HTMLElement }) {
+  const step = event.key === "ArrowRight" || event.key === "ArrowDown" ? 1 : event.key === "ArrowLeft" || event.key === "ArrowUp" ? -1 : 0
+  if (step === 0) return
+  const buttons = [...event.currentTarget.querySelectorAll<HTMLButtonElement>("button:not(:disabled)")]
+  const index = buttons.findIndex((button) => button === document.activeElement)
+  if (index < 0) return
+  event.preventDefault()
+  buttons[(index + step + buttons.length) % buttons.length]?.focus()
+}
+
+export function NewSessionComposer(props: { readonly workspaceID?: string; readonly onOpenSession?: (sessionID: string) => void; readonly repositoryRequired?: boolean; readonly onCreated: (sessionID: string) => void; readonly onWorkspaceChange?: (workspaceID: string | undefined) => void; readonly registerPaletteModel?: (binding: PaletteModelBinding) => () => void }): JSX.Element {
   const remote = useRemote()
   const helperId = `new-session-helper-${crypto.randomUUID()}`
   const [workspaceID, setWorkspaceID] = createSignal("")
@@ -87,13 +100,24 @@ export function NewSessionComposer(props: { readonly workspaceID?: string; reado
     if (mounted && sessionID) props.onCreated(sessionID)
     return sessionID !== undefined
   }
+  const recent = createMemo(() => recentSessionCards(state().sessions, sessionProjectLabel, Date.now()))
+  const greeting = landingGreeting(new Date().getHours())
+  const suggest = (suggestion: string) => {
+    setText(suggestion)
+    queueMicrotask(() => {
+      const field = document.querySelector<HTMLTextAreaElement>(".new-session-composer .composer__input")
+      field?.focus()
+      field?.setSelectionRange(field.value.length, field.value.length)
+    })
+  }
   const retry = async () => {
     const sessionID = await remote.store.retrySessionCreation()
     if (mounted && sessionID) props.onCreated(sessionID)
   }
-  return <section class="new-session-composer" aria-label="New chat">
+  return <section class="new-session-composer landing" aria-label="New chat">
+    <LivingCanvas />
     <div class="new-session-composer__header">
-      <h2>Start with a conversation.</h2>
+      <h2 class="new-session-composer__headline"><span class="landing__greeting">{greeting}</span> <span class="landing__ask">What shall we build?</span></h2>
       <Show when={workspaceStatus() === "ready"}>
         <span class="new-session-composer__repository-count">{workspaces().length} {workspaces().length === 1 ? "repository" : "repositories"}</span>
       </Show>
@@ -110,6 +134,25 @@ export function NewSessionComposer(props: { readonly workspaceID?: string; reado
     <p id={helperId} class="field__hint new-session-composer__helper" classList={{ "new-session-composer__helper--blocked": display().repositoryHighlight || display().refreshHighlight }} role={display().messageTone}>
       {display().message}<Show when={originUnavailable()}> <Link to="/remote" class="text-link">Choose another repository</Link>.</Show>
     </p>
+    <ul class="landing-starters" aria-label="Suggestions" onKeyDown={moveBetween}>
+      <For each={LANDING_SUGGESTIONS}>{(suggestion, index) => <li><button type="button" class="landing-starter" data-tone={suggestion.tone} disabled={!!creation()} onClick={() => suggest(suggestion.title)}>
+        <span class="landing-starter__kind" aria-hidden="true">{String(index() + 1).padStart(2, "0")} · {suggestion.kind}</span>
+        <span class="landing-starter__title">{suggestion.title}</span>
+        <span class="landing-starter__hint">{suggestion.hint}</span>
+      </button></li>}</For>
+    </ul>
+    <Show when={props.onOpenSession !== undefined}>
+      <section class="landing-recent" aria-labelledby={`${helperId}-recent`}>
+        <header class="landing-recent__head"><h3 id={`${helperId}-recent`} class="landing-recent__heading">Recent</h3><Show when={recent().length > 0}><span class="landing-recent__count">{recent().length === 1 ? "1 session" : `${recent().length} sessions`}</span></Show></header>
+        <Show when={recent().length > 0} fallback={<p class="landing-recent__empty">Your recent Sessions will gather here.</p>}><ul class="landing-recent__list" onKeyDown={moveBetween}>
+          <For each={recent()}>{(card) => <li><button type="button" class="landing-card" data-status={card.status} onClick={() => props.onOpenSession?.(card.id)}>
+            <span class="landing-card__title">{card.title}</span>
+            <span class="landing-card__meta"><span class="landing-card__workspace">{card.workspace}</span><span class="landing-card__time">{card.time}</span></span>
+            <span class="sheet-status" data-status={card.status === "unreported" ? undefined : card.status}><span class="sheet-status__dot" aria-hidden="true" /><span>{card.statusLabel}</span></span>
+          </button></li>}</For>
+        </ul></Show>
+      </section>
+    </Show>
     <Show when={creation()?.status === "creating"}><p role="status">Creating session…</p></Show>
     <Show when={creation()?.status === "unknown" || creation()?.status === "failed"}><div class="new-session__outcome" classList={{ "new-session__outcome--unknown": creation()?.status === "unknown" }} role="alert">
       <p>{creation()?.message ?? "Session creation failed."}</p>

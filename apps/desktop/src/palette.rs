@@ -1,11 +1,15 @@
 use crate::slash::advertised_slash_commands;
 use crate::ui::{Page, SessionRow};
-use crate::view::{rail_groups, workspace_base};
+use crate::view::{RequestKey, rail_groups, workspace_base};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Group {
+    Gate,
+    View,
     Session,
-    ModelAgent,
+    Model,
+    Autonomy,
+    Usage,
     WorkspaceGit,
     ProvidersMcp,
     Navigation,
@@ -16,9 +20,13 @@ pub enum Group {
 }
 
 impl Group {
-    pub const ORDER: [Self; 8] = [
+    pub const ORDER: [Self; 12] = [
+        Self::Gate,
+        Self::View,
         Self::Session,
-        Self::ModelAgent,
+        Self::Model,
+        Self::Autonomy,
+        Self::Usage,
         Self::WorkspaceGit,
         Self::ProvidersMcp,
         Self::Navigation,
@@ -29,8 +37,12 @@ impl Group {
 
     pub fn label(self) -> &'static str {
         match self {
+            Self::Gate => "Needs you",
+            Self::View => "View",
             Self::Session => "Session",
-            Self::ModelAgent => "Model & Agent",
+            Self::Model => "Model",
+            Self::Autonomy => "Autonomy",
+            Self::Usage => "Usage",
             Self::WorkspaceGit => "Workspace & Git",
             Self::ProvidersMcp => "Providers & MCP",
             Self::Navigation => "Navigation",
@@ -39,6 +51,37 @@ impl Group {
             Self::System => "System",
             Self::Results => "Results",
         }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Answer {
+    Deny,
+    Once,
+    Always,
+}
+
+impl Answer {
+    pub const ALL: [Self; 3] = [Self::Deny, Self::Once, Self::Always];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Deny => "Deny",
+            Self::Once => "Allow once",
+            Self::Always => "Allow for this Session",
+        }
+    }
+
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Deny => "n",
+            Self::Once => "y",
+            Self::Always => "a",
+        }
+    }
+
+    pub fn from_label(label: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|answer| answer.label() == label)
     }
 }
 
@@ -64,12 +107,17 @@ pub enum Run {
         revision: u64,
         session: String,
     },
+    Gate {
+        key: RequestKey,
+        answer: Answer,
+    },
     RefreshInteraction,
     RequestChrome,
     RequestMacos,
     ToggleAnimations,
-    ToggleRail,
+    ToggleSwitcher,
     ToggleCompanion,
+    CompanionWindow,
     CheckForUpdates,
 }
 
@@ -130,11 +178,20 @@ pub fn steer_draft(scope: &crate::commands::Scope<'_>) -> Option<Action> {
     ))
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Gate {
+    pub key: RequestKey,
+    pub kind: &'static str,
+    pub title: String,
+    pub answers: Vec<Answer>,
+}
+
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct Owner {
     pub session_id: Option<String>,
     pub can_send_to_parent: bool,
     pub interactions: Vec<Action>,
+    pub gates: Vec<Gate>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -182,8 +239,8 @@ pub struct Context<'a> {
     pub owner: Option<&'a Owner>,
     pub theme: &'a str,
     pub animations: bool,
-    pub rail_collapsed: bool,
-    pub new_shortcut: Option<String>,
+    pub switcher_open: bool,
+    pub chords: &'a dyn Fn(&str) -> Option<String>,
 }
 
 pub const THEMES: [(&str, &str, &str); 8] = [
@@ -258,7 +315,11 @@ const SESSION_COMMANDS: &[&str] = &[
     "sandbox",
     "variants",
     "find",
+    "canvas",
+    "focus-sheet",
     "timeline",
+    "previous-view",
+    "next-view",
     "copy",
     "export",
     "archive",
@@ -275,18 +336,42 @@ const SESSION_COMMANDS: &[&str] = &[
     "cd",
 ];
 const APPROVAL_COMMANDS: [&str; 3] = ["always-ask", "approve-for-me", "auto"];
+const AUTONOMY_COMMANDS: [&str; 6] = [
+    "always-ask",
+    "approve-for-me",
+    "auto",
+    "sandbox",
+    "defer",
+    "goal",
+];
+const VIEW_COMMANDS: [&str; 8] = [
+    "canvas",
+    "focus-sheet",
+    "timeline",
+    "previous-view",
+    "next-view",
+    "sidebar",
+    "companion",
+    "toggle-thinking",
+];
 const COMPOSER_COMMANDS: [&str; 4] = ["models", "editor", "prompt", "stash"];
 
 fn command_group(name: &str) -> Group {
-    if ["models", "variants", "agents", "skills"].contains(&name) {
-        Group::ModelAgent
+    if VIEW_COMMANDS.contains(&name) {
+        Group::View
+    } else if AUTONOMY_COMMANDS.contains(&name) {
+        Group::Autonomy
+    } else if name == "usage" {
+        Group::Usage
+    } else if ["models", "variants", "agents", "skills"].contains(&name) {
+        Group::Model
     } else if ["diff", "workspaces", "move"].contains(&name) {
         Group::WorkspaceGit
     } else if ["connect", "mcp"].contains(&name) {
         Group::ProvidersMcp
     } else if ["settings", "keep-awake"].contains(&name) {
         Group::Settings
-    } else if SESSION_COMMANDS.contains(&name) || APPROVAL_COMMANDS.contains(&name) {
+    } else if SESSION_COMMANDS.contains(&name) {
         Group::Session
     } else {
         Group::System
@@ -303,9 +388,31 @@ fn current(page: Page, selected_session: Option<&str>, destination: Page) -> boo
 pub fn actions(context: &Context<'_>) -> Vec<Action> {
     let owner = context.owner;
     let session = owner.and_then(|owner| owner.session_id.clone());
-    let mut list = vec![
+    let mut list: Vec<Action> = owner
+        .into_iter()
+        .flat_map(|owner| &owner.gates)
+        .flat_map(|gate| {
+            gate.answers.iter().map(move |answer| Action {
+                shortcut: Some(answer.key().into()),
+                ..detailed(
+                    action(
+                        &format!("gate-{}-{}", gate.key.id, answer.key()),
+                        Group::Gate,
+                        answer.label(),
+                        &format!("gate pending decision permission guardrail {}", gate.title),
+                        Run::Gate {
+                            key: gate.key.clone(),
+                            answer: *answer,
+                        },
+                    ),
+                    &format!("{} · {}", gate.kind, gate.title),
+                )
+            })
+        })
+        .collect();
+    list.extend([
         Action {
-            shortcut: context.new_shortcut.clone(),
+            shortcut: (context.chords)("new"),
             ..action(
                 "new-chat",
                 Group::Session,
@@ -321,7 +428,7 @@ pub fn actions(context: &Context<'_>) -> Vec<Action> {
             "reload update list",
             Run::Refresh,
         ),
-    ];
+    ]);
     for (id, label, page, detail) in DESTINATIONS {
         if current(context.page, context.selected_session, page) {
             continue;
@@ -334,7 +441,11 @@ pub fn actions(context: &Context<'_>) -> Vec<Action> {
         list.push(detailed(
             action(
                 &format!("go-{id}"),
-                Group::Navigation,
+                if id == "usage" {
+                    Group::Usage
+                } else {
+                    Group::Navigation
+                },
                 &format!("Go to {label}"),
                 &format!(
                     "go to open page destination {}{extra}",
@@ -394,19 +505,22 @@ pub fn actions(context: &Context<'_>) -> Vec<Action> {
             "sandbox" => "Toggle execution mode",
             _ => command.description,
         };
-        list.push(detailed(
-            action(
-                &format!("command-{name}"),
-                command_group(name),
-                label,
-                &format!("{name} {}", command.aliases.join(" ")),
-                Run::Command {
-                    name: if name == "themes" { "theme" } else { name },
-                    session: session.clone(),
-                },
-            ),
-            &format!("/{name}"),
-        ));
+        list.push(Action {
+            shortcut: (context.chords)(name),
+            ..detailed(
+                action(
+                    &format!("command-{name}"),
+                    command_group(name),
+                    label,
+                    &format!("{name} {}", command.aliases.join(" ")),
+                    Run::Command {
+                        name: if name == "themes" { "theme" } else { name },
+                        session: session.clone(),
+                    },
+                ),
+                &format!("/{name}"),
+            )
+        });
     }
     list.push(action(
         "branch-diff",
@@ -454,16 +568,16 @@ pub fn actions(context: &Context<'_>) -> Vec<Action> {
     ));
     list.push(detailed(
         action(
-            "toggle-rail",
+            "toggle-switcher",
             Group::Customize,
-            "Toggle navigation rail",
-            "sidebar collapse expand navigation customize",
-            Run::ToggleRail,
+            "Toggle Session switcher",
+            "sidebar switcher sessions navigation customize",
+            Run::ToggleSwitcher,
         ),
-        if context.rail_collapsed {
-            "Expand the rail"
+        if context.switcher_open {
+            "Close the switcher"
         } else {
-            "Collapse the rail"
+            "Open the switcher"
         },
     ));
     if context.page == Page::Chat {
@@ -473,6 +587,13 @@ pub fn actions(context: &Context<'_>) -> Vec<Action> {
             "Toggle Session companion",
             "activity running changes context",
             Run::ToggleCompanion,
+        ));
+        list.push(action(
+            "companion-window",
+            Group::Customize,
+            "Open companion window",
+            "companion window float pop out",
+            Run::CompanionWindow,
         ));
     }
     list.push(detailed(
@@ -522,6 +643,61 @@ pub fn rank(action: &Action, needle: &str) -> Option<u8> {
         .contains(needle)
         .then_some(3)
     }
+}
+
+pub fn highlight(text: &str, query: &str) -> Vec<(String, bool)> {
+    let lower: Vec<char> = text
+        .chars()
+        .map(|c| c.to_lowercase().next().unwrap_or(c))
+        .collect();
+    let mut marked = vec![false; lower.len()];
+    for term in query.split_whitespace() {
+        let term: Vec<char> = term
+            .trim_start_matches('/')
+            .chars()
+            .map(|c| c.to_lowercase().next().unwrap_or(c))
+            .collect();
+        if term.is_empty() {
+            continue;
+        }
+        if let Some(start) = lower
+            .windows(term.len())
+            .position(|window| window == term.as_slice())
+        {
+            marked[start..start + term.len()].fill(true);
+            continue;
+        }
+        let mut letters = Vec::new();
+        let mut next = 0;
+        for (index, character) in lower.iter().enumerate() {
+            if next < term.len() && *character == term[next] {
+                letters.push(index);
+                next += 1;
+            }
+        }
+        if next == term.len() {
+            letters.into_iter().for_each(|index| marked[index] = true);
+        }
+    }
+    let mut runs: Vec<(String, bool)> = Vec::new();
+    for (character, hit) in text.chars().zip(marked) {
+        match runs.last_mut() {
+            Some((run, last)) if *last == hit => run.push(character),
+            _ => runs.push((character.to_string(), hit)),
+        }
+    }
+    runs
+}
+
+pub fn child_index(sections: &[(Group, Vec<&Action>)], active: usize) -> usize {
+    let mut seen = 0;
+    for (position, (_, rows)) in sections.iter().enumerate() {
+        if active < seen + rows.len() {
+            return position + 1 + active;
+        }
+        seen += rows.len();
+    }
+    0
 }
 
 pub fn sections<'a>(actions: &'a [Action], query: &str) -> Vec<(Group, Vec<&'a Action>)> {
@@ -642,8 +818,11 @@ pub enum Effect {
     Palette,
     Find(String),
     Models,
-    ToggleRail,
+    ToggleSwitcher,
+    AtelierView(crate::atelier::View),
+    AtelierCycle(bool),
     ToggleCompanion,
+    CompanionWindow,
     ToggleThinking,
     SteerDraft,
     ToggleAnimations,
@@ -653,6 +832,7 @@ pub enum Effect {
     ComposeCommand(&'static str),
     SessionTool(SessionTool),
     Interaction(Run),
+    Gate { key: RequestKey, answer: Answer },
     Processes,
     Panel(crate::management::Tab),
     Note(String),
@@ -665,7 +845,11 @@ impl Effect {
     pub fn clears_composer(&self) -> bool {
         !matches!(
             self,
-            Self::Note(_) | Self::ConfirmQuit | Self::SessionTool(_) | Self::Interaction(_)
+            Self::Note(_)
+                | Self::ConfirmQuit
+                | Self::SessionTool(_)
+                | Self::Interaction(_)
+                | Self::Gate { .. }
         )
     }
 }
@@ -707,9 +891,14 @@ pub fn effect(run: &Run, scope: &crate::commands::Scope<'_>) -> Option<Effect> {
             Some(Effect::SteerDraft)
         }
         Run::ToggleAnimations => Some(Effect::ToggleAnimations),
-        Run::ToggleRail => Some(Effect::ToggleRail),
+        Run::ToggleSwitcher => Some(Effect::ToggleSwitcher),
         Run::ToggleCompanion => Some(Effect::ToggleCompanion),
+        Run::CompanionWindow => Some(Effect::CompanionWindow),
         Run::CheckForUpdates => Some(Effect::Intent(Box::new(Intent::CheckForUpdates))),
+        Run::Gate { key, answer } if scope.revision == Some(key.revision) => Some(Effect::Gate {
+            key: key.clone(),
+            answer: *answer,
+        }),
         Run::RefreshInteraction | Run::RequestChrome | Run::RequestMacos
             if scope.revision.is_some() && scope.session.is_some() =>
         {

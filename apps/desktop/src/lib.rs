@@ -1,6 +1,7 @@
 #[cfg(target_os = "macos")]
 mod appkit;
 pub mod application;
+pub mod atelier;
 pub mod attention;
 pub mod backend;
 pub mod captured_origin;
@@ -45,6 +46,7 @@ pub mod shortcuts;
 pub mod slash;
 pub mod stash;
 pub mod team;
+pub mod timeline;
 pub mod ui;
 #[cfg(test)]
 mod ui_state_tests;

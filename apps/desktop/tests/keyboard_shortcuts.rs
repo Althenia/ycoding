@@ -68,7 +68,7 @@ fn the_catalog_is_the_palette_plus_every_advertised_slash_command_without_aliase
     let mut expected = vec!["palette"];
     expected.extend(BUILT_IN_SLASH_COMMANDS.iter().map(|command| command.name));
     assert_eq!(ids, expected);
-    assert_eq!(ids.len(), 66);
+    assert_eq!(ids.len(), 70);
     assert_eq!(
         parse_overrides(Some(
             r#"{"companion":{"key":"J","modifier":"primary-shift"}}"#
@@ -110,12 +110,26 @@ fn default_bindings_match_the_desktop_reference() {
             ("previous-child", "Ctrl+ArrowLeft"),
             ("sidebar", "Ctrl+Shift+B"),
             ("companion", "Ctrl+Shift+J"),
+            ("canvas", "Ctrl+1"),
+            ("focus-sheet", "Ctrl+2"),
+            ("timeline", "Ctrl+3"),
+            ("previous-view", "Ctrl+["),
+            ("next-view", "Ctrl+]"),
             ("find", "Ctrl+F"),
             ("settings", "Ctrl+,"),
         ]
         .map(|(action, label)| (action, label.to_owned()))
     );
     let none = Overrides::new();
+    for (key, action) in [
+        ("1", "canvas"),
+        ("2", "focus-sheet"),
+        ("3", "timeline"),
+        ("[", "previous-view"),
+        ("]", "next-view"),
+    ] {
+        assert_eq!(desktop_shortcut(&meta(key), EDITABLE, &none), Some(action));
+    }
     assert_eq!(desktop_shortcut(&meta("k"), PAGE, &none), Some("palette"));
     assert_eq!(
         desktop_shortcut(&meta("K"), EDITABLE, &none),
@@ -349,7 +363,7 @@ fn a_chord_already_in_use_is_reported_instead_of_taken_over() {
         (bind("F", Modifier::Primary), "Find in conversation"),
         (bind("F", Modifier::Control), "Find in conversation"),
         (bind("P", Modifier::Primary), "Commands"),
-        (bind("B", Modifier::PrimaryShift), "Toggle navigation rail"),
+        (bind("B", Modifier::PrimaryShift), "Toggle Session switcher"),
     ] {
         let error = rejection(&none, "help", Change::Bind(binding));
         assert!(error.contains(owner), "{error}");

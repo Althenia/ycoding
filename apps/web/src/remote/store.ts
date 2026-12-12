@@ -14,7 +14,7 @@ import { catalogKey, readCatalog, readFileFind, type AgentAttachmentInput, type 
 import { remotePayloadCodecs, type DeviceAliasResponse } from "@ycoding-ai/remote"
 import { displayDeviceName } from "./device-alias"
 import { boardUpdateGroup, recordSwarmEvents, swarmLedgerKey, externalDelivery, readFilter, writeFilter, normalizeFilter, type ExternalKind, type NotificationFilter } from "./coordination"
-import { readTaskCosts } from "./usage-read"
+import { readSessionUsage, readTaskCosts, type SessionUsageTotal } from "./usage-read"
 import { isConversationRoot } from "./session-collection"
 import { readTeamTask, type TeamTaskView } from "./team-read"
 import { readGuardrailDecisions, mergeGuardrailDecisions } from "./decision-grades"
@@ -243,6 +243,8 @@ export type RemoteStoreState = {
   readonly sessionHasNext: boolean
   readonly sessionHasPrevious: boolean
   readonly selectedSessionInfo?: SessionInfoView
+  /** The open Session's own usage total; `unavailable` keeps the last read total after a failed reread. Absent when unsupported. */
+  readonly sessionUsage?: { readonly sessionID: string; readonly total?: SessionUsageTotal; readonly unavailable?: boolean }
   readonly confirmedModelSwitches?: Readonly<Record<string, { readonly revision: number; readonly model: ModelRefView }>>
   readonly drafts: Readonly<Record<string, string>>
   /** Exact draft text that must be admitted with delivery queue. Cleared when that draft is replaced or sent. */
@@ -1412,6 +1414,9 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
       return cue?.kind === "reported" && cue.outcome === "completed"
     })) scheduleCapturedRefresh()
     const accountingChanged = items.some((item) => typeof item.event === "object" && item.event !== null && ["session.input.promoted", "session.usage.updated", "session.step.failed", "session.task.updated", "session.compaction.ended", "session.compaction.failed", "session.execution.succeeded", "session.execution.failed", "session.execution.interrupted"].includes(String(Reflect.get(item.event, "type"))))
+    if (transport !== undefined && container.state.activeSessionID !== undefined && items.some((item) => item.sessionID === container.state.activeSessionID &&
+      typeof item.event === "object" && item.event !== null && Reflect.get(item.event, "type") === "session.usage.updated"))
+      readSessionUsageTotal(transport, container.state.activeSessionID, selectionToken)
     if (accountingChanged && !refreshTeam && teamWatching && transport && container.state.team?.status === "ready")
       void loadTeamEconomics(transport, selectionToken, container.state.team.rootID, container.state.team.tasks.map((task) => task.sessionID), "accounting")
     if (items.some((item) => typeof item.event === "object" && item.event !== null && Reflect.get(item.event, "type") === "session.compaction.started") &&
@@ -1650,6 +1655,57 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
     }
   }
 
+  /** The open Session's own usage total: one read at a time; usage changes inside the interval share one trailing reread. */
+  let sessionUsageRead: { readonly owner: RemoteTransport; readonly sessionID: string; readonly token: number
+    running: boolean; queued: boolean; cancel?: () => void; settledAt: number } | undefined
+  const sessionUsageUnsupported = new WeakSet<RemoteTransport>()
+  const resetSessionUsage = () => {
+    sessionUsageRead?.cancel?.()
+    sessionUsageRead = undefined
+  }
+
+  const readSessionUsageTotal = (owner: RemoteTransport, sessionID: string, token: number) => {
+    if (sessionUsageUnsupported.has(owner)) return
+    if (sessionUsageRead?.owner !== owner || sessionUsageRead.sessionID !== sessionID || sessionUsageRead.token !== token) {
+      resetSessionUsage()
+      sessionUsageRead = { owner, sessionID, token, running: false, queued: false, settledAt: -Infinity }
+    }
+    const state = sessionUsageRead
+    if (state.running) {
+      state.queued = true
+      return
+    }
+    if (state.cancel) return
+    const wait = Math.max(0, taskCostIntervalMs - (monotonicNow() - state.settledAt))
+    if (wait > 0) {
+      state.cancel = schedule(() => {
+        state.cancel = undefined
+        if (sessionUsageRead === state) void startSessionUsageRead(state)
+      }, wait)
+      return
+    }
+    void startSessionUsageRead(state)
+  }
+
+  const startSessionUsageRead = async (state: NonNullable<typeof sessionUsageRead>) => {
+    state.running = true
+    state.queued = false
+    const outcome = await state.owner.request("session.usageReport", { sessionID: state.sessionID, input: { group: "model", scope: "session", limit: 1 }, timeoutMs: 30_000 })
+    if (sessionUsageRead !== state) return
+    state.running = false
+    state.settledAt = monotonicNow()
+    if (state.token !== selectionToken || container.state.activeSessionID !== state.sessionID || !isCurrentConnection(state.owner)) return
+    if (outcome.status === "failed" && outcome.error.code === "unknown_operation") {
+      sessionUsageUnsupported.add(state.owner)
+      setState({ sessionUsage: undefined })
+      return
+    }
+    const total = outcome.status === "ok" ? readSessionUsage(outcome.value) : undefined
+    const previous = container.state.sessionUsage?.sessionID === state.sessionID ? container.state.sessionUsage.total : undefined
+    setState({ sessionUsage: total ? { sessionID: state.sessionID, total } : { sessionID: state.sessionID, ...(previous ? { total: previous } : {}), unavailable: true } })
+    if (state.queued) readSessionUsageTotal(state.owner, state.sessionID, state.token)
+  }
+
   const readTeamEconomicsRows = async (owner: RemoteTransport, token: number, rootID: string, sessionIDs: readonly string[]) => {
     const outcome = await owner.request("session.team.economics", { sessionID: rootID, input: { sessionIDs }, timeoutMs: 5_000 })
     if (!teamWatching || token !== selectionToken || !isCurrentConnection(owner) || container.state.team?.rootID !== rootID) return
@@ -1853,6 +1909,7 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
         sessionHasNext: false,
         sessionHasPrevious: false,
         selectedSessionInfo: undefined,
+        sessionUsage: undefined,
         team: undefined, familyActivity: undefined,
         teamCues: [],
         drafts: {},
@@ -2084,8 +2141,13 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
     const samePosition = base?.watermark === snapshot.watermark
     const compactionIndex = snapshot.messages.findLastIndex((message) => message.kind === "compaction" && message.status === "completed")
     const compacted = compactionIndex >= 0 && compactionIndex > snapshot.messages.findLastIndex((message) => message.kind === "assistant")
+    // A snapshot owns the transcript window; requests, guardrail decisions and autonomy belong to the Session reads, which rerun after every applied reload.
+    const reads = base === undefined && previous?.id === sessionID
+      ? { requests: previous.requests, ...(previous.guardrailDecisions === undefined ? {} : { guardrailDecisions: previous.guardrailDecisions }), ...(previous.autonomy === undefined ? {} : { autonomy: previous.autonomy }) }
+      : {}
     const projected: SessionView = {
       ...(base ?? createSessionView(sessionID)),
+      ...reads,
       id: sessionID,
       messages: unchanged ? combined : visibleTranscript(combined),
       generationSpeed: snapshot.generationSpeed ?? base?.generationSpeed,
@@ -2244,6 +2306,7 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
     const requestsDuringRead = { sessionID, live: [] as { readonly event: unknown; readonly at: number }[] }
     requestReads.add(requestsDuringRead)
     void loadTodos(active, sessionID, token, admitted)
+    readSessionUsageTotal(active, sessionID, token)
     try {
       const [autonomy, permissions, guardrails, forms, guardrailStatus] = await Promise.all([
         active.request("session.autonomy.get", { sessionID }),
@@ -3659,6 +3722,7 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
       sessionsFrameQueued = false
       resetCapturedRefresh()
       resetTaskCosts()
+      resetSessionUsage()
       statusReloadLocal = false
       carouselRefreshPending = false
       carouselRevision += 1
@@ -3690,6 +3754,7 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
         sessionGroups: [],
         selectedWorkspaceID: undefined,
         selectedSessionInfo: undefined,
+        sessionUsage: undefined,
         sessionListStatus: "idle",
         sessionListNotice: undefined,
         sessionPageLoading: false,
@@ -4089,6 +4154,7 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
       capturedUnsupported = false
       resetCapturedRefresh()
       resetTaskCosts()
+      resetSessionUsage()
       cancelSessionsFrameWindow?.()
       cancelSessionsFrameWindow = undefined
       sessionsFrameQueued = false
@@ -5279,6 +5345,7 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
       resetCapturedRefresh()
       stopFormRead()
       resetTaskCosts()
+      resetSessionUsage()
       clearPendingLatency()
       latency.dispose()
       goalsInFlight.clear()

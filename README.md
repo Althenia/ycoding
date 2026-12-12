@@ -7,7 +7,7 @@
 **A terminal-first coding agent that runs on your own machine.** One local runtime owns your Sessions, your repository access, your tools and every model request. The terminal, the macOS app and the browser are clients of that runtime.
 
 <p align="center">
-  <img src="./assets/showcase/ycoding-showcase.png" alt="YCoding in a terminal, a desktop browser, and a phone: the terminal shows a Session paused on a guardrail review, the browser shows the remote Session conversation, and the phone shows a guardrail review and a question waiting for an answer" width="900">
+  <img src="./assets/showcase/ycoding-showcase.png" alt="YCoding Atelier on four screens: terminal Board, native macOS Board, web Focus with the processing glow, and Focus on a phone" width="900">
 </p>
 
 ## Principles

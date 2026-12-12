@@ -1,4 +1,4 @@
-import { createMemo, createSignal, createUniqueId, For, onCleanup, onMount, Show, useContext, type JSX } from "solid-js"
+import { createMemo, createSignal, createUniqueId, For, onCleanup, Show, useContext, type JSX } from "solid-js"
 import { parseUnifiedPatch, summarizeFileChanges } from "../file-change-diff"
 import { CustomSelect } from "../../ui/custom-select"
 import { Icon, type IconName } from "../../ui/icon"
@@ -77,12 +77,6 @@ export function SharedChangesSurface(props: { readonly files: readonly SharedFil
   return <div class="rl-changes"><div class="rl-pane-section-heading"><Show when={props.turns?.length || props.selectedTurnID !== undefined} fallback={<strong>{props.scopeLabel ?? "Session changes"}</strong>}><div class="rl-turn-filter"><CustomSelect label="Change scope" sheetTitle="Change scope" sheetSubtitle="Choose which edits to review" placeholder="Turn unavailable" value={props.selectedTurnID ?? allTurnsValue} options={[{ value: allTurnsValue, label: "All Session changes" }, ...(props.turns ?? []).map((turn) => ({ value: turn.id, label: turn.label, detail: `${turn.files.length} ${turn.files.length === 1 ? "file" : "files"}` }))]} onChange={(value) => props.onSelectTurn?.(value === allTurnsValue ? undefined : value)} /></div></Show><span class="rl-diff-total"><span class="ws-add">+{totals().additions}</span> <span class="ws-del">−{totals().deletions}</span></span><Show when={props.onRefresh}><button type="button" class="rl-btn" disabled={props.refreshing} onClick={props.onRefresh}>Refresh</button></Show></div><Show when={props.scopeTruth}><p>{props.scopeTruth}</p></Show><Show when={props.turnsNotice}><p class="rl-quiet">{props.turnsNotice}</p></Show><Show when={props.revert}>{(revert) => <SharedRevertControls revert={revert()} />}</Show><Show when={files().length} fallback={<p>{props.selectedTurnID === undefined ? "No captured file changes for this Session." : props.turns?.some((turn) => turn.id === props.selectedTurnID) ? "No captured file changes in this turn." : "This turn is no longer available."}</p>}><div class="rl-file-jump" aria-label="Changed files"><For each={files()}>{(file) => <button type="button" data-selected={activeFile()?.path === file.path ? "true" : undefined} aria-current={activeFile()?.path === file.path ? "true" : undefined} onClick={() => { setLocalPath(file.path); props.onSelectFile?.(file.path) }}><span class="rl-file-jump__icon" aria-hidden="true"><Icon name="file" size={16} /></span><span class="rl-file-jump__path">{file.path}</span><span class="rl-diff-total"><span class="ws-add">+{file.additions}</span> <span class="ws-del">−{file.deletions}</span></span></button>}</For></div><Show when={activeFile()}>{(file) => <article class="rl-file-diff"><header><strong>{file().path}</strong></header><div class="rl-diff-scroll" tabindex="0" aria-label={`Unified diff for ${file().path}`}><Show when={diff()} fallback={<p>Diff unavailable for this file.</p>}>{(parsed) => <For each={parsed().unified}>{(line) => <div class="rl-diff-line" data-kind={line.kind}><span class="rl-diff-num">{line.kind === "hunk" ? "" : line.oldNumber ?? ""}</span><span class="rl-diff-num">{line.kind === "hunk" ? "" : line.newNumber ?? ""}</span><span class="rl-diff-sign">{line.kind === "added" ? "+" : line.kind === "removed" ? "-" : line.kind === "context" ? " " : "@"}</span><code>{line.text}</code></div>}</For>}</Show></div></article>}</Show></Show><Show when={props.onOpenFullChanges}><button type="button" class="rl-btn rl-changes-open-full" onClick={() => props.onOpenFullChanges?.()}><span class="rl-changes-open-full__icon" aria-hidden="true"><Icon name="file" size={16} /></span><span>{props.fullChangesLabel ?? "Open full changes page"}</span></button></Show></div>
 }
 
-export function SharedContextRingButton(props: { readonly fraction?: number; readonly stale?: boolean; readonly label: JSX.Element; readonly ariaLabel: string; readonly ariaDescription?: string; readonly ariaControls?: string; readonly expanded: boolean; readonly class?: string; readonly onClick: () => void }): JSX.Element {
-  return <button type="button" class={props.class} aria-label={props.ariaLabel} aria-description={props.ariaDescription} aria-controls={props.ariaControls} aria-expanded={props.expanded} data-level={(props.fraction ?? 0) >= 0.9 ? "danger" : (props.fraction ?? 0) >= 0.7 ? "warn" : "ok"} data-stale={props.stale ? "true" : undefined} onClick={props.onClick}>
-    <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9" pathLength="100" fill="none" stroke="var(--yc-line-field)" stroke-width="2" /><circle class="rl-ring-value" cx="12" cy="12" r="9" pathLength="100" fill="none" stroke="var(--rl-ring-stroke, var(--yc-green-ink))" stroke-width="2" stroke-dasharray={`${Math.min(100, Math.max(0, (props.fraction ?? 0) * 100))} 100`} /></svg><span>{props.label}</span>
-  </button>
-}
-
 export function SharedCompanionTabs(props: { readonly active: CompanionTab; readonly class?: string; readonly idPrefix?: string; readonly running?: boolean; readonly onSelect: (tab: CompanionTab) => void; readonly onCloseTab?: (id: CompanionTab) => void; readonly onAddTab?: () => void }): JSX.Element {
   const available = () => props.running ? ["activity", "running", "changes", "context"] as const : tabs
   return <div class={props.class ? `rl-pane-tabs ${props.class}` : "rl-pane-tabs"} role="tablist" aria-label="Session companion">
@@ -137,64 +131,29 @@ export const WORKSPACE_DESTINATIONS = [
   { id: "settings", label: "Settings", icon: "settings", route: "/remote/settings", desktopRoute: "/settings" },
 ] as const
 
-export function SharedWorkspaceFrame(props: { readonly activityBar?: JSX.Element; readonly railClass?: string; readonly railLabel?: string; readonly railInert?: boolean; readonly railHeader: JSX.Element; readonly newChat: JSX.Element; readonly railBody: JSX.Element; readonly railBodyRef?: (element: HTMLDivElement) => void; readonly railBodyInert?: boolean; readonly railNavigation?: JSX.Element; readonly machineName?: JSX.Element; readonly machineMeta?: JSX.Element; readonly machineAction?: JSX.Element; readonly topHeader?: JSX.Element; readonly workspaceClass?: string; readonly mainID?: string; readonly mainClass?: string; readonly mainRef?: (element: HTMLElement) => void; readonly workspaceAside?: JSX.Element; readonly companion?: JSX.Element; readonly children: JSX.Element }): JSX.Element {
-  let railEl: HTMLElement | undefined
-  let workspaceEl: HTMLDivElement | undefined
-  onMount(() => {
-    const updateTop = () => {
-      if (!railEl || !workspaceEl) return
-      railEl.style.setProperty("--yc-rail-top", `${Math.max(0, Math.round(workspaceEl.getBoundingClientRect().top))}px`)
-    }
-    updateTop()
-    if (typeof ResizeObserver === "undefined" || !workspaceEl) return
-    const observer = new ResizeObserver(updateTop)
-    observer.observe(workspaceEl)
-    onCleanup(() => observer.disconnect())
-  })
-  return <>{props.activityBar}<aside id="session-rail" ref={railEl} class={props.railClass ?? "workspace__rail"} aria-label={props.railLabel ?? "Workspace navigation"} aria-hidden={props.railInert ? "true" : undefined} inert={props.railInert}>
-    <div class="workspace__rail-head">{props.railHeader}{props.newChat}</div>
-    <div ref={props.railBodyRef} class="workspace__rail-body" inert={props.railBodyInert}>{props.railBody}</div>
-    <Show when={props.railNavigation !== undefined}><div class="workspace__rail-navigation">{props.railNavigation}</div></Show><Show when={props.machineName !== undefined}><div class="workspace__rail-footer"><span class="workspace-select__label">Selected machine</span><strong>{props.machineName}</strong>{props.machineMeta}{props.machineAction}</div></Show>
-  </aside>{props.topHeader}<div ref={workspaceEl} class={props.workspaceClass ?? "workspace"}><main id={props.mainID ?? "remote-main"} tabindex="-1" class={props.mainClass ?? "workspace__main"} ref={props.mainRef}>{props.children}</main>{props.workspaceAside}</div>{props.companion}</>
+export function SharedWorkspaceFrame(props: { readonly topBar: JSX.Element; readonly workspaceClass?: string; readonly mainID?: string; readonly mainClass?: string; readonly mainRef?: (element: HTMLElement) => void; readonly workspaceAside?: JSX.Element; readonly companion?: JSX.Element; readonly children: JSX.Element }): JSX.Element {
+  return <><div class="app__head">{props.topBar}</div><div class={props.workspaceClass ?? "workspace"}><main id={props.mainID ?? "remote-main"} tabindex="-1" class={props.mainClass ?? "workspace__main"} ref={props.mainRef}>{props.children}</main>{props.workspaceAside}</div>{props.companion}</>
 }
 
-export type SharedHue = "green" | "mint" | "violet" | "teal" | "sky" | "amber" | "coral"
+export type SharedTone = "accent" | "success" | "note" | "tool" | "info" | "warning" | "danger"
 
-export type SharedActivityItem = {
+export type SharedDestination = {
   readonly id: string
   readonly label: string
   readonly icon: IconName
   readonly href: string
   readonly current: boolean
-  readonly placement?: "start" | "end"
-  readonly description?: string
   readonly ariaLabel?: string
-  readonly badge?: { readonly count: number; readonly hue: "amber" | "mint"; readonly label: string }
+  readonly badge?: { readonly count: number; readonly label: string }
 }
 
-export function SharedActivityBar(props: { readonly label: string; readonly items: readonly SharedActivityItem[]; readonly brand?: JSX.Element; readonly class?: string; readonly onNavigate?: (item: SharedActivityItem) => void }): JSX.Element {
-  const item = (entry: SharedActivityItem) => <li><a class="activity-bar__item" href={entry.href} data-destination={entry.id} aria-current={entry.current ? "page" : undefined} aria-label={entry.ariaLabel} aria-description={entry.description} onClick={(event) => {
+/** The workspace routes, listed in the switcher sheet (Atelier has no permanent navigation rail). */
+export function SharedDestinations(props: { readonly label: string; readonly items: readonly SharedDestination[]; readonly onNavigate?: (item: SharedDestination) => void }): JSX.Element {
+  return <nav class="destinations" aria-label={props.label}><ul class="destinations__list"><For each={props.items}>{(entry) => <li><a class="destinations__item" href={entry.href} data-destination={entry.id} aria-current={entry.current ? "page" : undefined} aria-label={entry.ariaLabel} onClick={(event) => {
     if (!props.onNavigate || event.defaultPrevented || event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return
     event.preventDefault()
     props.onNavigate(entry)
-  }}>
-    <span class="activity-bar__glyph" data-icon={entry.icon}><Icon name={entry.icon} size={20} /><Show when={entry.badge !== undefined && entry.badge.count > 0}><span class="activity-bar__badge" data-hue={entry.badge!.hue}><span aria-hidden="true">{entry.badge!.count}</span><span class="visually-hidden">{entry.badge!.label}</span></span></Show></span>
-    <span class="activity-bar__label">{entry.label}</span>
-  </a></li>
-  return <nav class={props.class ?? "activity-bar"} aria-label={props.label}>
-    <Show when={props.brand !== undefined}><div class="activity-bar__brand">{props.brand}</div></Show>
-    <ul class="activity-bar__list"><For each={props.items.filter((entry) => entry.placement !== "end")}>{item}</For><li class="activity-bar__spacer" aria-hidden="true" /><For each={props.items.filter((entry) => entry.placement === "end")}>{item}</For></ul>
-  </nav>
-}
-
-export type SharedTraceState = { readonly running: boolean; readonly branch: boolean; readonly junction?: number }
-
-export function SharedTrace(props: SharedTraceState): JSX.Element {
-  return <div class="trace" aria-hidden="true" data-run={String(props.running)} data-branch={String(props.branch)} style={props.junction === undefined ? undefined : { "--trace-junction": `${Math.round(props.junction * 100)}%` }}>
-    <span class="trace__rail" /><span class="trace__run" />
-    <span class="trace__branch"><svg viewBox="0 0 100 16" preserveAspectRatio="none" aria-hidden="true"><path d="M0 0 C6 0 10 9 16 9 L100 9" /></svg><span class="trace__branch-run" /></span>
-    <span class="trace__junction" />
-  </div>
+  }}><Icon name={entry.icon} size={16} /><span class="destinations__label">{entry.label}</span><Show when={entry.badge !== undefined && entry.badge.count > 0}><span class="destinations__badge"><span aria-hidden="true">{entry.badge!.count}</span><span class="visually-hidden">{entry.badge!.label}</span></span></Show></a></li>}</For></ul></nav>
 }
 
 export const LIST_WIDTH_STEP = 8
@@ -249,10 +208,10 @@ export function SharedListColumn(props: { readonly id: string; readonly label: s
   </aside>
 }
 
-export type SharedSessionGroup<T> = { readonly id: string; readonly label: string; readonly icon?: IconName; readonly hue?: SharedHue; readonly items: readonly T[] }
+export type SharedSessionGroup<T> = { readonly id: string; readonly label: string; readonly icon?: IconName; readonly tone?: SharedTone; readonly items: readonly T[] }
 
-export function SharedSessionGroupHeading(props: { readonly id: string; readonly label: string; readonly count: number; readonly icon?: IconName; readonly hue?: SharedHue }): JSX.Element {
-  return <h3 class="session-group__head" id={props.id} data-hue={props.hue}><Show when={props.icon !== undefined}><Icon name={props.icon!} size={14} /></Show><span class="session-group__label">{props.label}</span><span class="session-group__count" aria-label={`${props.count} ${props.count === 1 ? "Session" : "Sessions"}`}>{props.count}</span></h3>
+export function SharedSessionGroupHeading(props: { readonly id: string; readonly label: string; readonly count: number; readonly icon?: IconName; readonly tone?: SharedTone }): JSX.Element {
+  return <h3 class="session-group__head" id={props.id} data-tone={props.tone}><Show when={props.icon !== undefined}><Icon name={props.icon!} size={14} /></Show><span class="session-group__label">{props.label}</span><span class="session-group__count" aria-label={`${props.count} ${props.count === 1 ? "Session" : "Sessions"}`}>{props.count}</span></h3>
 }
 
 export function SharedSessionGroups<T>(props: { readonly label: string; readonly groups: readonly SharedSessionGroup<T>[]; readonly row: (item: T) => JSX.Element; readonly idPrefix?: string }): JSX.Element {
@@ -262,7 +221,7 @@ export function SharedSessionGroups<T>(props: { readonly label: string; readonly
     const group = () => groups().get(key)
     const id = () => `${prefix()}-${encodeURIComponent(key)}`
     return <section class="session-group" aria-labelledby={id()}>
-      <SharedSessionGroupHeading id={id()} label={group()?.label ?? ""} count={group()?.items.length ?? 0} icon={group()?.icon} hue={group()?.hue} />
+      <SharedSessionGroupHeading id={id()} label={group()?.label ?? ""} count={group()?.items.length ?? 0} icon={group()?.icon} tone={group()?.tone} />
       <ul class="session-group__rows"><For each={group()?.items}>{(entry) => <li>{props.row(entry)}</li>}</For></ul>
     </section>
   }}</For></div>
@@ -273,10 +232,6 @@ export function SharedCompanionSurface(props: { readonly active: CompanionTab; r
     <div id="companion-activity" class="motion-enter" role="tabpanel" hidden={props.active !== "activity"}><div class="companion__activity-heading"><div><h2>Activity</h2><p>{props.activitySubtitle}</p></div><Show when={props.onRefresh}><button type="button" class="button button--secondary button--small" onClick={props.onRefresh}><Icon name="refresh" size={16} /><span>Refresh</span></button></Show></div>{props.activityContent}</div>
     <Show when={props.runningContent !== undefined}><div id="companion-running" class="motion-enter" role="tabpanel" aria-label="Running" hidden={props.active !== "running"}>{props.runningContent}</div></Show><div id="companion-changes" class="motion-enter" role="tabpanel" hidden={props.active !== "changes"}>{props.changesContent}</div><div id="companion-context" class="motion-enter" role="tabpanel" hidden={props.active !== "context"}>{props.contextContent ?? <SharedContextBreakdownPanel />}{props.contextActions}</div>
   </section>
-}
-
-export function SharedConversationHeader(props: { readonly title?: JSX.Element; readonly subtitle?: JSX.Element; readonly subtitleTitle?: string; readonly menu?: JSX.Element; readonly breadcrumb?: JSX.Element; readonly middle?: JSX.Element; readonly actions?: JSX.Element; readonly class?: string; readonly children?: JSX.Element; readonly hidden?: boolean }): JSX.Element {
-  return <div class={props.class ?? "workspace__topbar"} data-toast-clearance aria-hidden={props.hidden ? "true" : undefined} inert={props.hidden}>{props.menu}<Show when={props.children} fallback={<div class="workspace__heading"><div class="conversation-breadcrumb" tabindex="-1" aria-label="Selected workspace and session">{props.breadcrumb}<div class="conversation-breadcrumb__identity"><h1>{props.title}</h1><span class="conversation-breadcrumb__project" data-tooltip={props.subtitleTitle}>{props.subtitle}</span></div></div>{props.middle}</div>}>{props.children}</Show><div class="conversation-header__actions">{props.actions}</div></div>
 }
 
 export function SharedCompactionDivider(props: { readonly completed: boolean; readonly status?: "running" | "pending" | "completed" | "failed" | "cancelled"; readonly label: string; readonly total: string; readonly reduction: number; readonly number: string; readonly items: string }): JSX.Element {

@@ -22,7 +22,7 @@ test("a service-worker message in an open window on another machine lands on the
   const page = await browser!.openPage()
   try {
     await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?view=chat&machines=distinct`)
-    await wait(page, `document.querySelector('.workspace__topbar:not([inert]) .conversation-breadcrumb strong')?.textContent?.includes('Stream remote output safely') === true`)
+    await wait(page, `document.querySelector('.top-bar:not([inert]) .top-bar__title')?.textContent?.includes('Stream remote output safely') === true`)
     expect(await page.evaluate(`navigator.serviceWorker !== undefined`)).toBe(true)
     await page.evaluate(`window.remoteDeviceRequests.length = 0; navigator.serviceWorker.dispatchEvent(new MessageEvent('message', { data: ${JSON.stringify(landing)} }))`)
     await expectLanded(page)
@@ -33,7 +33,7 @@ for (const laptop of ["offline", "unlisted"]) test(`a service-worker message lan
   const page = await browser!.openPage()
   try {
     await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?view=chat&machines=distinct&laptop=${laptop}`)
-    await wait(page, `document.querySelector('.workspace__topbar:not([inert]) .conversation-breadcrumb strong')?.textContent?.includes('Stream remote output safely') === true`)
+    await wait(page, `document.querySelector('.top-bar:not([inert]) .top-bar__title')?.textContent?.includes('Stream remote output safely') === true`)
     expect(await page.evaluate(`window.providerAuthState().devices.find(item => item.id === 'dev_laptop')?.online ?? 'unlisted'`)).toBe(laptop === "offline" ? false : "unlisted")
     await page.evaluate(`window.remoteBringLaptopOnline(); window.remoteDeviceRequests.length = 0; navigator.serviceWorker.dispatchEvent(new MessageEvent('message', { data: ${JSON.stringify(landing)} }))`)
     await expectLanded(page)
@@ -52,7 +52,7 @@ test("a failed account refresh settles the notification landing without switchin
   const page = await browser!.openPage()
   try {
     await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?view=chat&machines=distinct&laptop=offline&accountRefresh=failed`)
-    await wait(page, `document.querySelector('.workspace__topbar:not([inert]) .conversation-breadcrumb strong') !== null`)
+    await wait(page, `document.querySelector('.top-bar:not([inert]) .top-bar__title') !== null`)
     await page.evaluate(`window.remoteBringLaptopOnline(); navigator.serviceWorker.dispatchEvent(new MessageEvent('message', { data: ${JSON.stringify(landing)} }))`)
     await wait(page, `document.querySelector('.route-panel:not([inert]) [role="alert"]')?.textContent?.includes('offline') === true`)
     expect(await page.evaluate(`window.providerAuthState().activeDeviceID`)).toBe("dev_studio")
@@ -65,7 +65,7 @@ for (const [deviceID, copy] of [["dev_unknown", "unavailable to this account"], 
     const page = await browser!.openPage()
     try {
       await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?view=chat&machines=distinct`)
-      await wait(page, `document.querySelector('.workspace__topbar:not([inert]) .conversation-breadcrumb strong')?.textContent?.includes('Stream remote output safely') === true`)
+      await wait(page, `document.querySelector('.top-bar:not([inert]) .top-bar__title')?.textContent?.includes('Stream remote output safely') === true`)
       await page.evaluate(`window.remoteDeviceRequests.length = 0; navigator.serviceWorker.dispatchEvent(new MessageEvent('message', { data: ${JSON.stringify({ ...landing, deviceID })} }))`)
       await wait(page, `document.body.innerText.includes(${JSON.stringify(copy)})`)
       expect(await page.evaluate(`(() => { const state = window.providerAuthState(); return { device: state.activeDeviceID, transport: state.transport.kind } })()`)).toEqual({ device: "dev_studio", transport: "open" })
@@ -76,7 +76,7 @@ for (const [deviceID, copy] of [["dev_unknown", "unavailable to this account"], 
   }, 30_000)
 
 const usageLanding = { type: "ycoding:open-usage", deviceID: "dev_laptop" }
-const studioReady = `document.querySelector('.workspace__topbar:not([inert]) .conversation-breadcrumb strong')?.textContent?.includes('Stream remote output safely') === true`
+const studioReady = `document.querySelector('.top-bar:not([inert]) .top-bar__title')?.textContent?.includes('Stream remote output safely') === true`
 
 test("a service-worker usage message in an open window lands on the notified machine's Usage without a Session lookup", async () => {
   const page = await browser!.openPage()
@@ -171,7 +171,7 @@ async function expectUsageLanded(page: Page) {
 }
 
 async function expectLanded(page: Page) {
-  await wait(page, `document.querySelector('.workspace__topbar:not([inert]) .conversation-breadcrumb strong')?.textContent?.includes('Laptop release check') === true`)
+  await wait(page, `document.querySelector('.top-bar:not([inert]) .top-bar__title')?.textContent?.includes('Laptop release check') === true`)
   await wait(page, `document.querySelector('.remote-conversation-view:not([inert])')?.innerText?.includes('The laptop release build passed.') === true`)
   await wait(page, `window.remoteDeviceRequests.some(item => item.operation === 'notice.read')`)
   const laptop = await page.evaluate(`window.remoteMachineStatuses.filter(item => item.deviceID === 'dev_laptop').map(item => item.kind)`, decodeArray(decodeString))
@@ -196,6 +196,6 @@ async function wait(page: Page, expression: string) {
     if (await page.evaluate(expression)) return
     await Bun.sleep(100)
   }
-  throw new Error(`Timed out: ${expression}; ${await page.evaluate(`JSON.stringify({ url: location.href, breadcrumb: document.querySelector('.workspace__topbar:not([inert]) .conversation-breadcrumb')?.textContent, state: (() => { const state = window.providerAuthState(); return { device: state.activeDeviceID, session: state.activeSessionID, view: state.view?.id, viewStatus: state.view?.status, transport: state.transport.kind, connection: state.connection.kind, notice: state.notice } })(), statuses: window.remoteMachineStatuses, requests: window.remoteDeviceRequests.slice(-12), body: document.body.innerText.slice(-400) })`, decodeString)}`)
+  throw new Error(`Timed out: ${expression}; ${await page.evaluate(`JSON.stringify({ url: location.href, breadcrumb: document.querySelector('.top-bar:not([inert]) .top-bar__switcher')?.textContent, state: (() => { const state = window.providerAuthState(); return { device: state.activeDeviceID, session: state.activeSessionID, view: state.view?.id, viewStatus: state.view?.status, transport: state.transport.kind, connection: state.connection.kind, notice: state.notice } })(), statuses: window.remoteMachineStatuses, requests: window.remoteDeviceRequests.slice(-12), body: document.body.innerText.slice(-400) })`, decodeString)}`)
 }
 async function ready() { return fetch(`http://127.0.0.1:${port}/verify/remote.html`).then((response) => response.ok, () => false) }

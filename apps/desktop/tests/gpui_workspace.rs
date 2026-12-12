@@ -32,6 +32,7 @@ impl Render for Workspace {
                 master_draft,
                 None,
                 ycoding_desktop::presentation::shell_palette("light", false),
+                true,
             ))
     }
 }
@@ -140,6 +141,84 @@ fn project_board_is_requested_only_when_opened(cx: &mut TestAppContext) {
             group_revision: 2,
         })],
     );
+}
+
+fn projects_state() -> ui::State {
+    let mut state = ui::State {
+        page: ui::Page::Projects,
+        ..Default::default()
+    };
+    state.connection.phase = ui::ConnectionPhase::Ready {
+        revision: 5,
+        version: "test".into(),
+        pid: 1,
+    };
+    state.workspace = ui::Read::Ready(ui::AtRevision {
+        revision: 5,
+        value: Vec::new(),
+    });
+    state.projects = ui::Read::Ready(ui::AtRevision {
+        revision: 5,
+        value: vec![ui::ProjectGroup {
+            id: "cgrp_example".into(),
+            name: "Build".into(),
+            revision: 2,
+            active: true,
+            master: ui::Participant {
+                session_id: "ses_master".into(),
+                title: "Master".into(),
+                directory: "/synthetic".into(),
+                state: "idle".into(),
+            },
+            members: Vec::new(),
+        }],
+    });
+    state
+}
+
+#[gpui::test]
+fn project_delete_dispatches_the_confirmed_intent_for_that_project(cx: &mut TestAppContext) {
+    let actions = Rc::new(RefCell::new(Vec::new()));
+    let output = actions.clone();
+    let state = projects_state();
+    let (_, cx) = cx.add_window_view(move |_, _| Workspace {
+        state,
+        actions: output,
+    });
+    let delete = cx.debug_bounds("project-delete-cgrp_example").unwrap();
+    cx.simulate_click(delete.center(), Default::default());
+    assert_eq!(
+        actions.borrow().as_slice(),
+        &[Intent::DeleteProject {
+            revision: 5,
+            project: "cgrp_example".into(),
+            name: "Build".into(),
+        }],
+    );
+}
+
+#[gpui::test]
+fn new_project_opens_a_form_that_dispatches_nothing_until_filled(cx: &mut TestAppContext) {
+    let actions = Rc::new(RefCell::new(Vec::new()));
+    let output = actions.clone();
+    let state = projects_state();
+    let (_, cx) = cx.add_window_view(move |_, _| Workspace {
+        state,
+        actions: output,
+    });
+    assert!(cx.debug_bounds("projects-create-form").is_none());
+    let new = cx.debug_bounds("projects-new").unwrap();
+    cx.simulate_click(new.center(), Default::default());
+    assert!(cx.debug_bounds("projects-create-form").is_some());
+
+    let create = cx.debug_bounds("projects-create").unwrap();
+    cx.simulate_click(create.center(), Default::default());
+    assert!(actions.borrow().is_empty());
+
+    let cancel = cx.debug_bounds("projects-create-cancel").unwrap();
+    cx.simulate_click(cancel.center(), Default::default());
+    assert!(actions.borrow().is_empty());
+    assert!(cx.debug_bounds("projects-create-form").is_none());
 }
 
 #[gpui::test]
@@ -353,4 +432,130 @@ fn team_and_usage_retain_content_read_only_across_reconnect_gap(cx: &mut TestApp
         });
     });
     assert!(cx.debug_bounds("usage-quota-card-0").is_some());
+}
+
+fn participant(session_id: &str, title: &str, state: &str) -> ui::Participant {
+    ui::Participant {
+        session_id: session_id.into(),
+        title: title.into(),
+        directory: format!("/synthetic/{session_id}"),
+        state: state.into(),
+    }
+}
+
+#[gpui::test]
+fn projects_list_selects_a_project_into_the_detail_pane_by_click_and_arrow_keys(
+    cx: &mut TestAppContext,
+) {
+    let mut state = projects_state();
+    let ui::Read::Ready(projects) = &mut state.projects else {
+        unreachable!()
+    };
+    projects.value[0].members = vec![participant("ses_member", "Member", "running")];
+    projects.value.push(ui::ProjectGroup {
+        id: "cgrp_docs".into(),
+        name: "Docs".into(),
+        revision: 1,
+        active: false,
+        master: participant("ses_docs", "Docs master", "idle"),
+        members: Vec::new(),
+    });
+    let actions = Rc::new(RefCell::new(Vec::new()));
+    let output = actions.clone();
+    let (_, cx) = cx.add_window_view(move |_, _| Workspace {
+        state,
+        actions: output,
+    });
+    cx.simulate_resize(gpui::size(px(1280.), px(840.)));
+    let list = cx.debug_bounds("project-row-cgrp_example").unwrap();
+    let detail = cx.debug_bounds("project-detail-cgrp_example").unwrap();
+    assert!(
+        detail.left() > list.right(),
+        "the detail pane sits beside the list"
+    );
+    assert!(cx.debug_bounds("project-roster-ses_master").is_some());
+    assert!(cx.debug_bounds("project-roster-ses_member").is_some());
+    assert!(cx.debug_bounds("project-detail-cgrp_docs").is_none());
+
+    let docs = cx.debug_bounds("project-row-cgrp_docs").unwrap();
+    cx.simulate_click(docs.center(), Default::default());
+    assert!(cx.debug_bounds("project-detail-cgrp_docs").is_some());
+    assert!(cx.debug_bounds("project-detail-cgrp_example").is_none());
+    assert!(cx.debug_bounds("project-roster-ses_docs").is_some());
+
+    cx.simulate_keystrokes("up");
+    assert!(cx.debug_bounds("project-detail-cgrp_example").is_some());
+    cx.simulate_keystrokes("down");
+    assert!(cx.debug_bounds("project-detail-cgrp_docs").is_some());
+    assert!(actions.borrow().is_empty(), "selection reads nothing");
+}
+
+#[gpui::test]
+fn workspaces_list_selects_a_directory_and_shows_its_project_working_copies(
+    cx: &mut TestAppContext,
+) {
+    let entry = |name: &str, project: &str, directory: &str| ui::DisplayRow {
+        title: name.into(),
+        details: ui::DisplayValue::Fields(
+            [
+                ("projectID", ui::DisplayValue::Text(project.into())),
+                ("directory", ui::DisplayValue::Text(directory.into())),
+                (
+                    "worktree",
+                    ui::DisplayValue::Text("/synthetic/atlas".into()),
+                ),
+                ("available", ui::DisplayValue::Flag(true)),
+                ("sessions", ui::DisplayValue::Number(2.)),
+            ]
+            .into_iter()
+            .map(|(key, value)| (key.to_owned(), value))
+            .collect(),
+        ),
+        session_id: None,
+    };
+    let mut state = ui::State {
+        page: ui::Page::Workspaces,
+        ..Default::default()
+    };
+    state.connection.phase = ui::ConnectionPhase::Ready {
+        revision: 5,
+        version: "test".into(),
+        pid: 1,
+    };
+    state.workspace = ui::Read::Ready(ui::AtRevision {
+        revision: 5,
+        value: vec![
+            entry("Atlas", "prj_atlas", "/synthetic/atlas"),
+            entry("Guidebook", "prj_guide", "/synthetic/guidebook"),
+            entry("Atlas notes", "prj_atlas", "/synthetic/atlas-notes"),
+        ],
+    });
+    let actions = Rc::new(RefCell::new(Vec::new()));
+    let output = actions.clone();
+    let (_, cx) = cx.add_window_view(move |_, _| Workspace {
+        state,
+        actions: output,
+    });
+    cx.simulate_resize(gpui::size(px(1280.), px(840.)));
+    let list = cx.debug_bounds("workspace-row-0").unwrap();
+    let detail = cx.debug_bounds("workspace-detail-0").unwrap();
+    assert!(
+        detail.left() > list.right(),
+        "the detail pane sits beside the list"
+    );
+    assert!(cx.debug_bounds("workspace-copy-0").is_some());
+    assert!(cx.debug_bounds("workspace-copy-2").is_some());
+    assert!(cx.debug_bounds("workspace-copy-1").is_none());
+
+    let guide = cx.debug_bounds("workspace-row-1").unwrap();
+    cx.simulate_click(guide.center(), Default::default());
+    assert!(cx.debug_bounds("workspace-detail-1").is_some());
+    assert!(cx.debug_bounds("workspace-copy-1").is_some());
+    assert!(cx.debug_bounds("workspace-copy-0").is_none());
+
+    cx.simulate_keystrokes("down");
+    assert!(cx.debug_bounds("workspace-detail-2").is_some());
+    cx.simulate_keystrokes("up up");
+    assert!(cx.debug_bounds("workspace-detail-0").is_some());
+    assert!(actions.borrow().is_empty(), "selection reads nothing");
 }

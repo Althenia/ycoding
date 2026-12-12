@@ -465,8 +465,6 @@ fn the_rail_footer_and_read_states_match_the_reference_text() {
         ),
         Err("Loading Sessions…")
     );
-    assert_eq!(view::rail_toggle_label(false), "Hide session list");
-    assert_eq!(view::rail_toggle_label(true), "Show session list");
 }
 
 #[test]

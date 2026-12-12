@@ -107,6 +107,10 @@ function answer(request: RelayRequestView, dispatch: Dispatch, peer: BinarySocke
         },
       }),
     })
+  if (request.operation === "session.usageReport")
+    return peer.result(dispatch, {
+      data: { group: "model", rows: [], rowCount: 0, scope: "session", total: { logical: 0, physical: 0, helpers: 0, continued: 0, fallback: 0, tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } } } },
+    })
   if (request.operation === "session.guardrail.status" && request.sessionID)
     return peer.result(dispatch, {
       data: { rootSessionID: request.sessionID, profile: "standard", customRules: 0, approvals: 0, blocked: 0, counters: [], invalidFiles: [], decisions: [] },

@@ -14,7 +14,7 @@ test("child inspection reads its bounded snapshot through the supplied connectio
     const snapshot = await client.fetchQuery(queries.childSnapshot(scope, true, "ses_child", 1))
     expect(snapshot.sessionID).toBe("ses_child")
     expect(snapshot.messages).toMatchObject([{ kind: "user", text: "Reported message for ses_child" }])
-    expect(calls).toEqual([[scope, "session.snapshot", { sessionID: "ses_child", input: { limit: 40 } }]])
+    expect(calls).toEqual([[scope, "session.snapshot", { sessionID: "ses_child", input: { limit: 40 }, hydrateLive: false, signal: expect.any(AbortSignal) }]])
   } finally { client.clear() }
 })
 
@@ -66,8 +66,8 @@ for (const failure of [
     expect(client.getQueryData(options.queryKey)).toBeUndefined()
     await client.refetchQueries({ queryKey: options.queryKey, exact: true }, { throwOnError: true })
     expect(calls).toEqual([
-      [scope, "session.snapshot", { sessionID: "ses_child", input: { limit: 40 } }],
-      [scope, "session.snapshot", { sessionID: "ses_child", input: { limit: 40 } }],
+      [scope, "session.snapshot", { sessionID: "ses_child", input: { limit: 40 }, hydrateLive: false, signal: expect.any(AbortSignal) }],
+      [scope, "session.snapshot", { sessionID: "ses_child", input: { limit: 40 }, hydrateLive: false, signal: expect.any(AbortSignal) }],
     ])
     expect(client.getQueryData(options.queryKey)).toMatchObject({ sessionID: "ses_child", messages: [{ kind: "user", text: "Reported message for ses_child" }] })
   } finally { client.clear() }

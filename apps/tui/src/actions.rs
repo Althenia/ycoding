@@ -13,14 +13,14 @@ use std::time::{Duration, Instant};
 use ycoding_client::{Client, Error, Scope};
 
 const OVERLAY: Color = Color::Rgb {
-    r: 37,
-    g: 42,
-    b: 51,
+    r: 20,
+    g: 27,
+    b: 43,
 };
 const FORMFIELD: Color = Color::Rgb {
-    r: 111,
-    g: 120,
-    b: 133,
+    r: 154,
+    g: 166,
+    b: 190,
 };
 const TOAST_WIDTH: usize = 60;
 const TOAST_TOP: usize = 3;
@@ -89,10 +89,10 @@ pub(crate) enum Next {
 impl Variant {
     fn color(self) -> Color {
         let (r, g, b) = match self {
-            Self::Info => (121, 184, 255),
-            Self::Success => (103, 215, 164),
-            Self::Warning => (240, 190, 98),
-            Self::Error => (239, 125, 132),
+            Self::Info => (130, 180, 255),
+            Self::Success => (110, 224, 168),
+            Self::Warning => (246, 195, 107),
+            Self::Error => (255, 135, 107),
         };
         Color::Rgb { r, g, b }
     }
@@ -852,12 +852,8 @@ fn prompt_panel(prompt: &Prompt, submit: String, size: (usize, usize)) -> Panel 
         dialog::row(
             panel,
             vec![
-                (
-                    6,
-                    "S".into(),
-                    style(dialog::FOCUSED_TEXT, dialog::FOCUSED, false),
-                ),
-                (7, "earch".into(), style(SUBDUED, PANEL, false)),
+                (6, "S".into(), style(dialog::INFO, dialog::SELECTED, false)),
+                (6, "Search".into(), style(SUBDUED, PANEL, false)),
             ],
         ),
         blank(),
@@ -1070,8 +1066,7 @@ mod tests {
     }
 
     fn render(app: &App, size: (usize, usize)) -> String {
-        let hints = [("⌃x ⇧u", "usage"), ("⌃p", "commands")];
-        let mut frame = view::session_frame(app, size, "local", None, &hints, 0);
+        let mut frame = view::session_frame(app, size, "local", None, 0);
         overlay(app, &mut frame, size);
         crate::actions::present_toast(app.actions.toast.as_ref(), &mut frame, size);
         encode(&frame, (0, 0, size.0, size.1))
@@ -1457,8 +1452,8 @@ mod tests {
             })
             .collect::<Vec<_>>();
         let app = self::app(manual(false));
-        let (options, _, _) = crate::palette::options(&app, 110);
-        let view = crate::dialog::View::new(&options, "", &[]);
+        let (options, _) = crate::palette::options(&app);
+        let view = crate::dialog::View::new(&options, "");
         let rows = view
             .order
             .iter()
@@ -1500,7 +1495,7 @@ mod tests {
         assert!(rows.windows(2).all(|pair| pair[0].0 < pair[1].0));
         let mut reverted = self::app(manual(false));
         reverted.transcript.info["revert"] = json!({"messageID": "msg_1"});
-        let (options, _, _) = crate::palette::options(&reverted, 110);
+        let (options, _) = crate::palette::options(&reverted);
         let titles = options
             .iter()
             .map(|option| option.title.as_str())
@@ -1511,7 +1506,7 @@ mod tests {
             .unwrap();
         assert_eq!(titles[undo + 1], "Redo");
         assert!(
-            !crate::palette::options(&app, 110)
+            !crate::palette::options(&app)
                 .0
                 .iter()
                 .any(|option| option.title == "Redo")
@@ -1529,8 +1524,7 @@ mod tests {
     }
 
     fn fork_render(app: &App, size: (usize, usize)) -> String {
-        let hints = [("⌃x ⇧u", "usage"), ("⌃p", "commands")];
-        let mut frame = view::session_frame(app, size, "local", None, &hints, 0);
+        let mut frame = view::session_frame(app, size, "local", None, 0);
         let picker = app.actions.fork.as_ref().unwrap();
         dialog::overlay(&mut frame, crate::fork::panel(app, picker, size, |_| 0));
         encode(&frame, (0, 0, size.0, size.1))
@@ -1608,8 +1602,13 @@ mod tests {
         let lines = render.lines().collect::<Vec<_>>();
         lines
             .windows(2)
-            .find(|pair| pair[1].contains("0f1115/79b8ffb"))
-            .map(|pair| pair[0].trim_start_matches('|').trim().to_owned())
+            .find(|pair| pair[1].contains("82b4ff/20293f"))
+            .map(|pair| {
+                pair[0]
+                    .trim_start_matches(['|', ' ', '▌'])
+                    .trim()
+                    .to_owned()
+            })
     }
 
     fn fork_input(app: &mut App, kind: &str, seq: u64, id: &str) {

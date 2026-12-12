@@ -78,13 +78,13 @@
   min-inline-size: 0;
   padding: var(--yc-space-3) var(--yc-space-4);
   border-inline-start: 3px solid transparent;
-  border-radius: var(--yc-radius-card);
+  border-radius: 0;
   font-size: var(--yc-size-sm);
 }
 
 .command-palette__option[data-active] {
-  background: var(--yc-green-tonal);
-  border-inline-start-color: var(--yc-green-ink);
+  background: var(--yc-plane-hover);
+  border-inline-start-color: var(--yc-accent-graphic);
 }
 
 @media (hover: hover) { .command-palette__option:not([data-active]):hover { background: var(--yc-plane-hover); } }
@@ -209,10 +209,31 @@
   }
 }
 
-/* The header hides its secondary controls on the narrowest phones; the palette is the way to
-   reach them there, so its trigger stays. */
-@media (max-width: 479px) {
-  .app .app-header__end > button.app-header__palette {
-    display: inline-flex;
-  }
+.command-palette__match { background:transparent; color:var(--yc-accent-ink); font-weight:var(--yc-weight-semibold); }
+.command-palette__keys { flex:none; margin-inline-start:var(--yc-space-2); color:var(--yc-ink-tertiary); font:var(--yc-size-2xs)/var(--yc-leading-2xs) var(--yc-font-mono); }
+.command-palette__group-tag:last-child { margin-inline-start:auto; }
+.command-palette__description + .command-palette__keys { margin-inline-start:auto; }
+.command-palette__option { transition:background var(--yc-motion-effect-dur) var(--yc-motion-ease); }
+.command-palette__search { padding-inline:var(--yc-space-5); }
+.command-palette__search:focus-within { box-shadow:inset 0 calc(-1 * var(--yc-border-width)) 0 var(--yc-focus), 0 1px 12px -4px color-mix(in srgb, var(--yc-focus) 45%, transparent); }
+@media (min-width: 768px) {
+  .overlay--command-palette .overlay__surface { inline-size:min(720px, calc(100vw - 2 * var(--yc-gutter))); block-size:min(560px, 80vh); border-radius:var(--yc-radius-composer); box-shadow:var(--yc-elevation-lifted); }
+  .command-palette__input { font-size:var(--yc-size-md); }
 }
+
+/* Atelier v4 palette (root DESIGN.md R16, R23): the search row opens the sheet, close reads as "esc",
+   groups are mono kickers over divided runs, rows are plain text with the shortcut as plain mono text,
+   and the active row carries the cobalt bar on a raised plane. */
+@media (min-width: 768px) {
+  .overlay--command-palette .overlay__surface { grid-template-rows:minmax(0, 1fr); border:var(--yc-border-width) solid var(--yc-line-divider); border-radius:var(--yc-radius-sheet); background:var(--yc-plane-sheet); }
+  .overlay--command-palette .overlay__head { position:absolute; inset-block-start:0; inset-inline-end:var(--yc-space-3); z-index:1; display:flex; align-items:center; min-block-size:var(--yc-hit-min); padding:0; border:0; background:transparent; }
+  .overlay--command-palette .overlay__title { position:absolute; inline-size:1px; block-size:1px; overflow:hidden; clip-path:inset(50%); white-space:nowrap; }
+  .overlay--command-palette .overlay__close { inline-size:auto; min-inline-size:0; padding-inline:var(--yc-space-2); border:0; background:transparent; color:var(--yc-ink-tertiary); font:var(--yc-size-xs)/var(--yc-leading-xs) var(--yc-font-mono); }
+  .overlay--command-palette .overlay__close > svg { display:none; }
+  .overlay--command-palette .overlay__close::after { content:"esc"; }
+  .overlay--command-palette .command-palette__search { padding-inline-end:calc(var(--yc-space-5) + 3rem); }
+}
+.command-palette__heading { color:var(--yc-ink-tertiary); font-family:var(--yc-font-mono); letter-spacing:var(--yc-tracking-wide); text-transform:uppercase; }
+.command-palette__group + .command-palette__group { border-block-start:var(--yc-border-width) solid var(--yc-line-divider); }
+.command-palette__title { font-weight:var(--yc-weight-regular); }
+.command-palette__description { color:var(--yc-ink-tertiary); }

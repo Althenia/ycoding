@@ -239,6 +239,27 @@ pub struct TeamChild {
     pub background: bool,
 }
 
+impl From<crate::workspace::Child> for TeamChild {
+    fn from(child: crate::workspace::Child) -> Self {
+        Self {
+            session_id: child.session_id,
+            title: child.title,
+            status: child.status,
+            agent: child.agent,
+            model: child.model,
+            provider: child.provider,
+            variant: child.variant,
+            profile: child.profile,
+            created: child.created,
+            updated: child.updated,
+            progress: child.progress,
+            question: child.question,
+            tokens: None,
+            background: child.background,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct TeamShell {
     pub id: String,
@@ -883,6 +904,8 @@ pub struct Chat {
     pub(crate) transcript_pages: Option<TranscriptPages>,
     pub context: Read<AtRevision<Option<crate::companion::ContextReport>>>,
     pub context_transcript: Read<AtRevision<crate::companion::ContextTranscript>>,
+    /// The selected Session's own cost from `session.usage` (root R6).
+    pub cost: Read<AtRevision<crate::usage::Spend>>,
     pub transcript_history: Option<TranscriptHistory>,
     pub captured_origins: Read<std::sync::Arc<crate::captured_origin::CapturedOrigins>>,
     pub requests: Read<AtRevision<Vec<PendingRequest>>>,
@@ -892,6 +915,183 @@ pub struct Chat {
     pub files: Read<AtRevision<Vec<crate::workspace::FileChange>>>,
     pub directories: Read<AtRevision<Vec<Directory>>>,
     pub outbox: Vec<OutboxMessage>,
+    pub image_preview: Option<ImagePreview>,
+}
+
+pub const IMAGE_PREVIEW_MAX_BYTES: u64 = 8 * 1024 * 1024;
+pub const IMAGE_PREVIEW_MAX_PIXELS: u64 = 16 * 1000 * 1000;
+
+pub fn previewable_image(mime: &str, bytes: u64) -> bool {
+    matches!(mime, "image/png" | "image/jpeg") && bytes > 0 && bytes <= IMAGE_PREVIEW_MAX_BYTES
+}
+
+/// Admits only a single-frame PNG or JPEG whose header declares a bounded pixel count, so the
+/// decoder never allocates more than `IMAGE_PREVIEW_MAX_PIXELS` RGBA pixels or collects frames.
+pub fn safe_static_raster(mime: &str, bytes: &[u8]) -> bool {
+    let dimensions = match mime {
+        "image/png" => png_dimensions(bytes),
+        "image/jpeg" => jpeg_dimensions(bytes),
+        _ => None,
+    };
+    dimensions.is_some_and(|(width, height)| {
+        width > 0 && height > 0 && u64::from(width) * u64::from(height) <= IMAGE_PREVIEW_MAX_PIXELS
+    })
+}
+
+fn be32(bytes: &[u8], at: usize) -> Option<u32> {
+    Some(u32::from_be_bytes(bytes.get(at..at + 4)?.try_into().ok()?))
+}
+
+fn png_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    if !bytes.starts_with(b"\x89PNG\r\n\x1a\n") || bytes.get(12..16)? != b"IHDR" {
+        return None;
+    }
+    let dimensions = (be32(bytes, 16)?, be32(bytes, 20)?);
+    let mut at = 8;
+    while let (Some(length), Some(kind)) = (be32(bytes, at), bytes.get(at + 4..at + 8)) {
+        match kind {
+            b"acTL" => return None,
+            b"IDAT" | b"IEND" => return Some(dimensions),
+            _ => {
+                at = at
+                    .checked_add(usize::try_from(length).ok()?)?
+                    .checked_add(12)?
+            }
+        }
+    }
+    None
+}
+
+fn jpeg_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    if !bytes.starts_with(&[0xff, 0xd8]) {
+        return None;
+    }
+    let mut at = 2;
+    loop {
+        while *bytes.get(at)? != 0xff {
+            at += 1;
+        }
+        while *bytes.get(at)? == 0xff {
+            at += 1;
+        }
+        let marker = *bytes.get(at)?;
+        at += 1;
+        match marker {
+            0x00 | 0x01 | 0xd0..=0xd8 => {}
+            0xd9 | 0xda => return None,
+            _ => {
+                let length =
+                    usize::from(u16::from_be_bytes(bytes.get(at..at + 2)?.try_into().ok()?));
+                if matches!(marker, 0xc0..=0xcf) && !matches!(marker, 0xc4 | 0xc8 | 0xcc) {
+                    let height = u16::from_be_bytes(bytes.get(at + 3..at + 5)?.try_into().ok()?);
+                    let width = u16::from_be_bytes(bytes.get(at + 5..at + 7)?.try_into().ok()?);
+                    return Some((u32::from(width), u32::from(height)));
+                }
+                at = at.checked_add(length.max(2))?;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn test_png(width: u32, height: u32, animated: bool) -> Vec<u8> {
+    let chunk = |kind: &[u8; 4], data: &[u8]| {
+        [&(data.len() as u32).to_be_bytes()[..], kind, data, &[0; 4]].concat()
+    };
+    let mut header = [width.to_be_bytes(), height.to_be_bytes()].concat();
+    header.extend_from_slice(&[8, 2, 0, 0, 0]);
+    [
+        b"\x89PNG\r\n\x1a\n".to_vec(),
+        chunk(b"IHDR", &header),
+        if animated {
+            chunk(b"acTL", &[0, 0, 0, 2, 0, 0, 0, 0])
+        } else {
+            Vec::new()
+        },
+        chunk(b"IDAT", &[0]),
+        chunk(b"IEND", &[]),
+    ]
+    .concat()
+}
+
+#[cfg(test)]
+mod image_preview_tests {
+    use super::*;
+
+    fn jpeg(width: u16, height: u16) -> Vec<u8> {
+        let mut bytes = vec![0xff, 0xd8, 0xff, 0xe0, 0, 4, 0, 0, 0xff, 0xc0, 0, 11, 8];
+        bytes.extend_from_slice(&height.to_be_bytes());
+        bytes.extend_from_slice(&width.to_be_bytes());
+        bytes.extend_from_slice(&[1, 1, 0x11, 0, 0xff, 0xd9]);
+        bytes
+    }
+
+    #[test]
+    fn only_png_and_jpeg_within_the_byte_bound_are_previewable() {
+        for mime in ["image/png", "image/jpeg"] {
+            assert!(previewable_image(mime, 1) && previewable_image(mime, IMAGE_PREVIEW_MAX_BYTES));
+            assert!(
+                !previewable_image(mime, 0)
+                    && !previewable_image(mime, IMAGE_PREVIEW_MAX_BYTES + 1)
+            );
+        }
+        for mime in ["image/gif", "image/webp", "image/svg+xml", "text/plain"] {
+            assert!(!previewable_image(mime, 4));
+        }
+    }
+
+    #[test]
+    fn headers_bound_decoded_pixels_and_reject_animated_or_malformed_rasters() {
+        assert!(safe_static_raster(
+            "image/png",
+            &test_png(4000, 4000, false)
+        ));
+        assert!(!safe_static_raster(
+            "image/png",
+            &test_png(4001, 4000, false)
+        ));
+        assert!(!safe_static_raster("image/png", &test_png(0, 10, false)));
+        assert!(!safe_static_raster("image/png", &test_png(8, 8, true)));
+        assert!(!safe_static_raster(
+            "image/png",
+            &test_png(8, 8, false)[..20]
+        ));
+        assert!(!safe_static_raster("image/png", b"not an image"));
+        assert!(safe_static_raster("image/jpeg", &jpeg(4000, 4000)));
+        assert!(!safe_static_raster("image/jpeg", &jpeg(4001, 4000)));
+        assert!(!safe_static_raster("image/jpeg", &jpeg(0, 4)));
+        assert!(!safe_static_raster("image/jpeg", &[0xff, 0xd8, 0xff, 0xd9]));
+        assert!(!safe_static_raster("image/jpeg", b"\x89PNG"));
+        assert!(!safe_static_raster("image/gif", &test_png(8, 8, false)));
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ImagePreview {
+    pub session_id: String,
+    pub message_id: String,
+    pub digest: String,
+    pub status: ImageStatus,
+}
+
+#[derive(Clone, Eq, PartialEq)]
+pub enum ImageStatus {
+    Loading,
+    Ready {
+        mime: String,
+        bytes: std::sync::Arc<[u8]>,
+    },
+    Failed(String),
+}
+
+impl std::fmt::Debug for ImageStatus {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(match self {
+            Self::Loading => "Loading",
+            Self::Ready { .. } => "Ready",
+            Self::Failed(_) => "Failed",
+        })
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -1120,6 +1320,17 @@ pub enum RequestKind {
     Question(Vec<Question>),
     ChildQuestion { parent_id: String },
     Review(ReviewKind),
+}
+
+impl RequestKind {
+    pub fn is_gate(&self) -> bool {
+        matches!(
+            self,
+            Self::Permission { .. }
+                | Self::Guardrail
+                | Self::Review(ReviewKind::Permission { .. } | ReviewKind::Guardrail)
+        )
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1453,6 +1664,12 @@ pub enum Intent {
         path: String,
     },
     CancelAttachment,
+    PreviewImage {
+        revision: u64,
+        session_id: String,
+        message_id: String,
+        digest: String,
+    },
     Connect(Selection),
     RetryConnection,
     Disconnect,
@@ -1581,6 +1798,16 @@ pub enum Intent {
     ChangeMember {
         revision: u64,
         change: MemberChange,
+    },
+    CreateProject {
+        revision: u64,
+        name: String,
+        directory: String,
+    },
+    DeleteProject {
+        revision: u64,
+        project: String,
+        name: String,
     },
     OpenDotThread(String),
     RefreshDotThread,

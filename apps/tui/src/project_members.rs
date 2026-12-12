@@ -4,7 +4,7 @@ use crate::{
     dialog::{PANEL, style},
     project_form::{Edit, Form, Row, Style, truncate_left},
     projects::{
-        BORDER, Canvas, Choice, ERROR, FOCUSED, FOCUSED_TEXT, INFO, Project, QUIET, TEXT, Write,
+        BORDER, Canvas, Choice, ERROR, INFO, Project, QUIET, SELECTED, SELECTED_TEXT, TEXT, Write,
         age_label, middle, picker_rows, recent_directories, truncate, updated_label, wrap,
     },
     terminal::Key,
@@ -362,8 +362,8 @@ impl Pane {
         ])];
         rows.extend(members.iter().enumerate().map(|(index, member)| {
             let focused = index == selected;
-            let bg = if focused { FOCUSED } else { PANEL };
-            let ink = |color| style(if focused { FOCUSED_TEXT } else { color }, bg, false);
+            let bg = if focused { SELECTED } else { PANEL };
+            let ink = |color| style(if focused { SELECTED_TEXT } else { color }, bg, false);
             let mut spans = vec![(
                 ink(TEXT),
                 column(&crate::terminal::safe(&member.title), title_cells),
@@ -397,7 +397,7 @@ impl Pane {
             let used = spans.iter().map(|(_, text)| text.width()).sum::<usize>();
             spans.push((ink(TEXT), " ".repeat(width.saturating_sub(used))));
             crate::composer::Row {
-                mark: focused.then_some((FOCUSED_TEXT, FOCUSED)),
+                mark: focused.then_some((SELECTED_TEXT, SELECTED)),
                 spans,
                 hit: Some(crate::terminal::Hit::Toggle {
                     target: "project-member".into(),
@@ -565,9 +565,9 @@ impl Pane {
                 break;
             }
             let selected = position == self.index.min(members.len() - 1);
-            let fg = |color| if selected { FOCUSED_TEXT } else { color };
+            let fg = |color| if selected { SELECTED_TEXT } else { color };
             if selected {
-                canvas.band(left, row, inner, FOCUSED);
+                canvas.band(left, row, inner, SELECTED);
             }
             let limit = left + inner;
             let title = truncate(&member.title, title_cells.saturating_sub(lead(member) + 2));
@@ -631,7 +631,7 @@ impl Pane {
                     row,
                     limit,
                     "[o] Open",
-                    FOCUSED_TEXT,
+                    SELECTED_TEXT,
                     false,
                 );
             }

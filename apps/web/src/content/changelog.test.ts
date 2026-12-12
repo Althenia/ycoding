@@ -9,8 +9,23 @@ const removedNoteTest = /v0\.(?:11|12)\..*(?:published notes|with its notes|Bun 
 const test = (name: string, body: () => void | Promise<unknown>) => removedNoteTest.test(name) ? bunTest.skip(name, body) : bunTest(name, body)
 
 describe("release entries", () => {
-  test("lists v0.16.13 first and matches its release notes", async () => {
+  test("lists v0.17.0 first and matches its release notes", async () => {
     const entry = RELEASES[0]
+    expect(entry).toMatchObject({ version: "0.17.0", date: "2026-12-12", title: "Atelier redesign for the TUI, web and desktop, with a processing glow and status footer", tags: ["Added", "Changed", "Fixed"] })
+    const notes = await Bun.file(new URL("../../../../docs/releases/v0.17.0.md", import.meta.url)).text()
+    expect(notes).toStartWith("# YCoding v0.17.0\n")
+    const changes = notes.split(/^## /m).flatMap((section) => {
+      const tag = TAGS.find((tag) => section.startsWith(tag + "\n"))
+      return tag ? [...section.matchAll(/^- (.+)$/gm)].map((match) => ({ tag, text: match[1]! })) : []
+    })
+    expect(entry?.changes).toEqual(changes)
+    expect(after("0.17.0")?.version).toBe("0.16.13")
+    expect(after("0.16.13")?.version).toBe("0.16.12")
+    expect(after("0.16.12")?.version).toBe("0.16.11")
+  })
+
+  test("retains v0.16.13 and matches its release notes", async () => {
+    const entry = byVersion("0.16.13")
     expect(entry).toMatchObject({ version: "0.16.13", date: "2026-12-11", title: "Large Session snapshot delivery, incremental transcript heads, and bulk pacing fix", tags: ["Changed", "Fixed"] })
     const notes = await Bun.file(new URL("../../../../docs/releases/v0.16.13.md", import.meta.url)).text()
     expect(notes).toStartWith("# YCoding v0.16.13\n")
@@ -20,8 +35,6 @@ describe("release entries", () => {
     })
     expect(entry?.changes).toEqual(changes)
     expect(after("0.16.13")?.version).toBe("0.16.12")
-    expect(after("0.16.12")?.version).toBe("0.16.11")
-    expect(after("0.16.11")?.version).toBe("0.16.10")
   })
 
   test("retains v0.16.12 and matches its release notes", async () => {
@@ -2243,7 +2256,8 @@ describe("release entries", () => {
 
   test("are unique and ordered newest first", () => {
     const versions = RELEASES.map((release) => release.version)
-    expect(versions.slice(0, 94)).toEqual([
+    expect(versions.slice(0, 95)).toEqual([
+      "0.17.0",
       "0.16.13",
       "0.16.12",
       "0.16.11",

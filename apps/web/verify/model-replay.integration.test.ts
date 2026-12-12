@@ -251,7 +251,7 @@ test("models without adjustable effort explain their settings in the picker", as
 test("omitted effort is not an offered slider stop and clearing stays separate from variant selection", async () => {
   const h = await harness({ providerID: "openai", id: "model-a" })
   try {
-    expect(await h.page.evaluate(`document.querySelector('.model-control__effort').textContent`)).toBe("Model settings")
+    expect(await h.page.evaluate(`document.querySelector('.model-control__effort')?.textContent ?? null`)).toBe(null)
     await openModelSettings(h.page)
     expect(await h.page.evaluate(`[...document.querySelectorAll('.model-control__labels span')].map(node=>node.textContent)`)).toEqual(["Low", "High", "Max"])
     expect(await h.page.evaluate(`document.querySelector('[role="slider"]').getAttribute('aria-valuetext')`)).toBe("No effort override")
@@ -669,7 +669,7 @@ test("each model restores its own valid effort instead of another model's effort
   const h = await harness()
   try {
     await choose(h.page, "Model B")
-    expect(await h.page.evaluate(`document.querySelector('.model-control__effort').textContent`)).toBe("Model settings")
+    expect(await h.page.evaluate(`document.querySelector('.model-control__effort')?.textContent ?? null`)).toBe(null)
     await choose(h.page, "Model A")
     expect(await h.page.evaluate(`document.querySelector('.model-control__effort').textContent`)).toBe("Max")
     await choose(h.page, "Model B")
@@ -680,7 +680,7 @@ test("each model restores its own valid effort instead of another model's effort
     await effort(h.page, "Model settings")
     await choose(h.page, "Model B")
     await choose(h.page, "Model A")
-    expect(await h.page.evaluate(`document.querySelector('.model-control__effort').textContent`)).toBe("Model settings")
+    expect(await h.page.evaluate(`document.querySelector('.model-control__effort')?.textContent ?? null`)).toBe(null)
     expect(h.relay.requests.filter((request) => request.operation === "session.switchModel")).toHaveLength(0)
   } finally { await h.close() }
 })
@@ -760,7 +760,7 @@ test("an omitted effort stays unselected with authoritative diagnostics and no i
     const sample = { model: h.current(), tokens: 12, durationNs: 2_000_000_000, tokensPerSecond: 6 }
     h.relay.pushEvent("ses_a", { type: "session.diagnostics.updated", data: { sessionID: "ses_a", diagnostics: { model: h.current(), context: { total: 800, limit: 2_000 }, generationSpeed: { latest: sample, recent: [sample] } } } })
     await wait(h.page, `window.modelReplayStore.state().view.contextWindow?.used === 800`)
-    expect(await h.page.evaluate(`document.querySelector('.model-control__effort').textContent`)).toBe("Model settings")
+    expect(await h.page.evaluate(`document.querySelector('.model-control__effort')?.textContent ?? null`)).toBe(null)
     expect(await h.page.evaluate(`document.querySelector('.composer__speed')?.textContent ?? ''`)).toContain("6 tok/s")
     expect(await h.page.evaluate(`document.querySelector('.composer__context-trigger') !== null`)).toBe(true)
     await send(h.page, "Keep the actual model")

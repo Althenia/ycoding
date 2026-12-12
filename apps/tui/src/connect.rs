@@ -430,6 +430,7 @@ fn spec<'a>(title: &'a str, items: &'a [Item]) -> Spec<'a> {
         filter: true,
         locked: false,
         footer: Vec::new(),
+        page: true,
     }
 }
 
@@ -926,7 +927,7 @@ pub(crate) fn panel(connect: &Connect, size: (usize, usize)) -> Panel {
             let items = antigravity_methods(connect);
             crate::listing::panel(&spec("Connect Antigravity", &items), methods, size)
         }
-        Stage::AntigravitySubscription { catalog, .. } => catalog.panel(size),
+        Stage::AntigravitySubscription { catalog, .. } => catalog.panel(size).paged(size),
         Stage::Methods(integration, list) => {
             let items = method_items(integration);
             let title = format!("Connect {}", name(integration));
@@ -946,7 +947,8 @@ pub(crate) fn panel(connect: &Connect, size: (usize, usize)) -> Panel {
             false,
             None,
             size,
-        ),
+        )
+        .paged(size),
         Stage::Key {
             integration,
             method,
@@ -962,6 +964,7 @@ pub(crate) fn panel(connect: &Connect, size: (usize, usize)) -> Panel {
                     .unwrap_or_else(|| format!("Connect {}", name(integration))),
             };
             crate::listing::prompt(&title, "API key", input, true, error.as_deref(), size)
+                .paged(size)
         }
     }
 }

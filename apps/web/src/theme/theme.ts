@@ -12,7 +12,7 @@ function isThemePreference(value: unknown): value is ThemePreference {
 }
 
 export function normalizeThemePreference(value: unknown): ThemePreference {
-  return isThemePreference(value) ? value : "system"
+  return isThemePreference(value) ? value : "light"
 }
 
 export function resolveTheme(preference: ThemePreference, systemPrefersDark: boolean): ResolvedTheme {
@@ -55,7 +55,7 @@ export function writeSchemePreference(storage: StorageLike | null | undefined, s
   return writeStored(storage, SCHEME_STORAGE_KEY, scheme)
 }
 
-export const DEFAULT_CANVAS = { light: "#fffaf0", dark: "#191f19" } as const
+export const DEFAULT_CANVAS = { light: "#f6f3ec", dark: "#111622" } as const
 
 export function themeColor(scheme: SchemeID, resolved: ResolvedTheme): string {
   return schemeBackground(scheme, resolved) ?? DEFAULT_CANVAS[resolved]

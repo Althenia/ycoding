@@ -425,7 +425,8 @@ fn team_review_keeps_each_pending_answer_draft_when_switching_rows() {
 fn decision_dock_keeps_session_chrome_and_transcript_visible() {
     use decision::Kind::*;
     let size = (192, 51);
-    let footer_start = 48;
+    let footer_start =
+        size.1 - crate::view::FOOTER_ROWS - crate::view::docked_composer_rows(size.1);
     let main = size.0 - crate::rail::columns(crate::rail::Placement::Docked, size.0);
     let question = json!({"id":"qst_sample","sessionID":"ses_review","questions":[{"question":"Which label?","options":[{"label":"sample","description":"Use the sample label"}]}]});
     let form = json!({"id":"frm_sample","sessionID":"ses_review","title":"Questions","fields":[{"key":"label","type":"string","required":true}]});
@@ -441,6 +442,7 @@ fn decision_dock_keeps_session_chrome_and_transcript_visible() {
     ] {
         let mut app = open_request(kind, item, size);
         app.rail.hidden = false;
+        app.rail.open = true;
         app.system_light = false;
         app.transcript.info = json!({"id":"ses_review","title":"Review fixture"});
         app.transcript.messages = vec![
@@ -479,7 +481,7 @@ fn decision_dock_keeps_session_chrome_and_transcript_visible() {
                 .any(|row| row.contains(last_action)),
             "{kind:?}: {docked}"
         );
-        assert!(!docked.contains("Keep this composer draft"));
+        assert!(docked.contains("Keep this composer draft"));
         let panel_ink =
             crate::dialog::style(crate::dialog::TEXT, crate::dialog::PANEL, false).background_color;
         let actual = view::frame(&app, size);
@@ -517,7 +519,7 @@ fn decision_dock_keeps_session_chrome_and_transcript_visible() {
                 "sidebar row {row}"
             );
         }
-        for row in footer_start..size.1 {
+        for row in size.1 - crate::view::FOOTER_ROWS..size.1 {
             assert_eq!(
                 terminal::cells(&actual.lines[row], size.0),
                 terminal::cells(&normal.lines[row], size.0),
@@ -633,7 +635,7 @@ fn decision_dock_confines_drag_to_its_painted_area() {
     else {
         panic!("expected the panel text to be copied");
     };
-    assert_eq!(text.trim(), "Guardrail");
+    assert_eq!(text.trim(), "◆ Guardrail");
 }
 
 #[test]
@@ -907,7 +909,10 @@ fn option_focus_and_answer_caret_remain_visible_while_paging_and_resizing() {
         );
         if size.1 >= 14 {
             assert_eq!((panel.x, panel.width), (0, size.0));
-            assert_eq!(panel.y + panel.lines.len(), size.1 - 3);
+            assert_eq!(
+                panel.y + panel.lines.len(),
+                size.1 - crate::view::FOOTER_ROWS - crate::view::docked_composer_rows(size.1)
+            );
         } else {
             assert!(panel.width <= 98 && panel.lines.len() <= 13);
             assert!(panel.x > 0 && panel.y > 0);
@@ -1050,14 +1055,15 @@ fn stale_location_form_has_no_actions_until_its_list_recovers() {
     let text = screen(&app, size);
     assert!(
         text.lines()
-            .nth(1)
+            .next()
             .unwrap()
-            .contains("Session command failed")
+            .contains("Session command failed"),
+        "the top bar keeps the session failure:\n{text}"
     );
     assert!(
         !text
             .lines()
-            .nth(1)
+            .next()
             .unwrap()
             .contains("Forms deadline expired")
     );
@@ -1078,7 +1084,7 @@ fn stale_location_form_has_no_actions_until_its_list_recovers() {
     let text = screen(&app, size);
     assert!(
         text.lines()
-            .nth(1)
+            .next()
             .unwrap()
             .contains("Session command failed")
     );
@@ -1437,7 +1443,7 @@ fn sandbox_command_autonomous_row_and_footer_execution_mode() {
         Some(Command::Sandbox)
     );
 
-    let Action::Control(_, call, _) = app.run(Command::Sandbox, size.0) else {
+    let Action::Control(_, call, _) = app.run(Command::Sandbox) else {
         panic!("expected session.autonomy.set");
     };
     assert_eq!(call.operation, "session.autonomy.set");

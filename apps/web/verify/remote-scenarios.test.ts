@@ -1,10 +1,12 @@
 import { describe, expect, test } from "bun:test"
+import { readCapturedChangesPage } from "../src/remote/projection"
 import { REMOTE_SCENARIOS, remoteScenario } from "./remote-scenarios"
 
 describe("remote product-state scenarios", () => {
   test("defines product states on the handoff viewport matrix with unique IDs", () => {
-    expect(REMOTE_SCENARIOS).toHaveLength(33)
-    expect(new Set(REMOTE_SCENARIOS.map((scenario) => scenario.id)).size).toBe(33)
+    expect(REMOTE_SCENARIOS).toHaveLength(39)
+    expect(new Set(REMOTE_SCENARIOS.map((scenario) => scenario.id)).size).toBe(REMOTE_SCENARIOS.length)
+    expect(REMOTE_SCENARIOS.filter((scenario) => scenario.name === "atelier-showcase").map((scenario) => scenario.viewport)).toEqual([1440, 390])
     expect(REMOTE_SCENARIOS.map((scenario) => scenario.name)).toContain("conversation-workspace")
     expect(REMOTE_SCENARIOS.map((scenario) => scenario.name)).toContain("conversation-landing")
     expect(REMOTE_SCENARIOS.map((scenario) => scenario.name)).toContain("session-list")
@@ -18,6 +20,23 @@ describe("remote product-state scenarios", () => {
     expect(REMOTE_SCENARIOS.map((scenario) => scenario.name)).toContain("devices-enrollment")
     expect(REMOTE_SCENARIOS.map((scenario) => scenario.name)).toContain("autonomy-goal-notification-settings")
     expect(REMOTE_SCENARIOS.map((scenario) => scenario.name)).toContain("coordination-projects")
+  })
+
+  test("the Atelier Board scenarios hold a realistic multi-unit Session in daylight", () => {
+    for (const id of ["atelier-board-1440", "atelier-board-390", "atelier-board-long-1440"]) {
+      const board = remoteScenario(new URLSearchParams(`scenario=${id}`))!
+      expect(board).toMatchObject({ view: "chat", theme: "light" })
+      const prompts = board.messages.filter((message) => message["type"] === "user")
+      expect(prompts.length).toBeGreaterThanOrEqual(3)
+      const tools = board.messages.flatMap((message) => Array.isArray(message["content"]) ? message["content"] : []).filter((part) => part.type === "tool")
+      expect(tools.filter((part) => part.name === "subagent").map((part) => part.state.structured.sessionID)).toEqual(board.tasks!.map((task) => task.sessionID))
+      expect(board.tasks).toHaveLength(2)
+      expect(readCapturedChangesPage({ data: board.capturedChanges })?.data.map((change) => change.path)).toEqual(["apps/client/src/reconnect.rs", "apps/client/tests/reconnect.rs"])
+      expect(board.messages.some((message) => message["type"] === "shell")).toBe(true)
+      expect(board.permissions).toHaveLength(1)
+    }
+    const long = remoteScenario(new URLSearchParams("scenario=atelier-board-long-1440"))!
+    expect(long.messages.filter((message) => message["type"] === "user").length).toBeGreaterThan(12)
   })
 
   test("the Projects scenario opens the full-screen route with several root Sessions to coordinate", () => {
@@ -39,7 +58,7 @@ describe("remote product-state scenarios", () => {
     expect(remoteScenario(new URLSearchParams("scenario=conversation-landing-390"))).toMatchObject({
       view: "chat",
       noSelection: true,
-      expectedText: ["Start with a conversation.", "Default agent"],
+      expectedText: ["What shall we build?", "Controls"],
     })
     expect(remoteScenario(new URLSearchParams("scenario=empty-backend-1440"))).toMatchObject({ account: "ok", connection: "open", emptyBackend: true, noSelection: true })
     expect(remoteScenario(new URLSearchParams("scenario=selected-machine-offline-768"))).toMatchObject({ account: "ok", connection: "offline", noSelection: true })

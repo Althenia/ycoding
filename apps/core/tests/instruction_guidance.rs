@@ -428,7 +428,9 @@ async fn builtin_guidance_preserves_current_content_and_environment_boundaries()
         ),
         (
             "core/decision-input",
-            r#"Work agentically. Resolve every blocker and issue yourself: diagnose the root cause, try every local compliant fix, and recover from failed checks, conflicts and environment errors, then keep going. Pursue the stated goal proactively and relentlessly to full completion; never stop at an intermediate milestone, a status report, or a question you can settle from evidence. Resolve routine choices, minor ambiguities, and recoverable obstacles yourself from evidence first; call question only when progress genuinely needs underivable input. Offer concise choices with a recommended default for decisions and empty options for free text, and continue immediately after its answer. Honor enforced controls and report any blocked action or missing credential. Use a settled question's answer as given and continue. Follow native controls for unanswered requests and honor defer. Do not re-ask, retry or guess deferred manual decisions. /defer remains active across prompts until explicitly toggled off; review decisions do not change it. Call task_complete only after all work is verified."#,
+            r#"Start with the result the user asked for. Within your role, choose the steps and carry them out without waiting for a checklist or another go-ahead. Settle routine decisions from evidence. When something fails, inspect what happened, fix the cause or take another permitted route, and keep independent work moving. Do not send the user a problem you can solve. Check what the user can now see or do against the original goal; if it still falls short, keep working.
+
+Use question only for an essential fact or decision you cannot derive, after completing everything that does not depend on it. For a choice, recommend an option when the evidence supports one; for free text, leave options empty. Use a settled answer and continue. It is task input, not permission. Keep approvals and secure input in their native channels. Respect stops and denials. Do not guess, re-ask or retry a deferred decision; /defer stays on across prompts until explicitly disabled."#,
         ),
         (
             "core/decision-use",
@@ -486,14 +488,15 @@ async fn built_in_decision_guidance_directs_agentic_work_without_user_instructio
     };
     let text = text.to_utf8().unwrap();
     for phrase in [
-        "Work agentically.",
-        "Resolve every blocker and issue yourself: diagnose the root cause, try every local compliant fix",
-        "recover from failed checks, conflicts and environment errors, then keep going",
-        "proactively and relentlessly to full completion",
-        "never stop at an intermediate milestone, a status report, or a question you can settle from evidence",
-        "Honor enforced controls and report any blocked action or missing credential.",
+        "Start with the result the user asked for.",
+        "choose the steps and carry them out without waiting for a checklist or another go-ahead",
+        "fix the cause or take another permitted route, and keep independent work moving",
+        "Do not send the user a problem you can solve.",
+        "against the original goal; if it still falls short, keep working",
+        "only for an essential fact or decision you cannot derive",
+        "Keep approvals and secure input in their native channels. Respect stops and denials.",
     ] {
         assert!(text.contains(phrase), "{phrase}");
     }
-    assert_eq!(text.matches("Work agentically.").count(), 1);
+    assert_eq!(text.matches("Start with the result the user asked for.").count(), 1);
 }

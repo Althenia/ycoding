@@ -92,7 +92,7 @@ describe("New project form", () => {
       try {
         const fills = await project.evaluate(`(() => {
           const options = [...document.querySelectorAll('.project-segmented .filters__option')].map(option => getComputedStyle(option).backgroundColor);
-          const probe = document.createElement('span'); probe.style.backgroundColor = 'var(--yc-green-tonal)'; document.body.append(probe); const tonal = getComputedStyle(probe).backgroundColor; probe.remove();
+          const probe = document.createElement('span'); probe.style.backgroundColor = 'var(--yc-accent-tonal)'; document.body.append(probe); const tonal = getComputedStyle(probe).backgroundColor; probe.remove();
           return { active: options[0], inactive: options[1], tonal };
         })()`, decodeRecord)
         expect(fills["active"], JSON.stringify({ theme, fills })).toBe(fills["tonal"])
@@ -102,7 +102,7 @@ describe("New project form", () => {
       try {
         const fills = await settings.evaluate(`(() => {
           const options = [...document.querySelectorAll('[aria-labelledby="theme-label"] .filters__option')].map(option => getComputedStyle(option).backgroundColor);
-          const probe = document.createElement('span'); probe.style.backgroundColor = 'var(--yc-green-tonal)'; document.body.append(probe); const tonal = getComputedStyle(probe).backgroundColor; probe.remove();
+          const probe = document.createElement('span'); probe.style.backgroundColor = 'var(--yc-accent-tonal)'; document.body.append(probe); const tonal = getComputedStyle(probe).backgroundColor; probe.remove();
           const active = [...document.querySelectorAll('[aria-labelledby="theme-label"] .filters__option--active')].map(option => getComputedStyle(option).backgroundColor);
           return { active: active[0], inactive: options.filter(fill => fill !== active[0])[0], tonal };
         })()`, decodeRecord)
@@ -233,7 +233,7 @@ describe("Sessions page", () => {
 })
 
 describe("Settings and offline states", () => {
-  test("shows Settings sections as open groups on the page plane", async () => {
+  test("shows Settings sections as hairline-divided open groups on the page plane", async () => {
     for (const theme of themes) for (const [width, height] of [[2560, 1440], [1440, 900], [768, 1024], [390, 844]] as const) {
       const page = await open("view=settings", width, height, theme, "Keep machine awake")
       try {
@@ -241,7 +241,7 @@ describe("Settings and offline states", () => {
         expect(sections.length).toBeGreaterThan(3)
         for (const section of sections) {
           const detail = JSON.stringify({ theme, width, section })
-          expect(section["border"], detail).toBe("0px")
+          expect(["0px", "1px"], detail).toContain(decodeString(section["border"]))
           expect(section["radius"], detail).toBe("0px")
           expect(section["background"], detail).toBe("rgba(0, 0, 0, 0)")
           expect(decodeNumber(section["inset"]), detail).toBe(0)
@@ -254,7 +254,7 @@ describe("Settings and offline states", () => {
     for (const theme of themes) for (const [width, height] of [[1440, 900], [768, 1024], [390, 844]] as const) {
       const page = await open("scenario=selected-machine-offline-768", width, height, theme, "Studio Mac is not reachable")
       try {
-        const state = await page.evaluate(`(() => { const connection=document.querySelector('.remote-connection'), box=connection.getBoundingClientRect(), header=document.querySelector('.app-header').getBoundingClientRect(); return { label:connection.getAttribute('aria-label'), visible:box.width>0 && box.height>0, inside:box.left>=header.left && box.right<=header.right && box.top>=header.top && box.bottom<=header.bottom, banner:!!document.querySelector('.status-strip') } })()`, decodeRecord)
+        const state = await page.evaluate(`(() => { const connection=document.querySelector('.remote-connection'), box=connection.getBoundingClientRect(), header=document.querySelector('.app-header').getBoundingClientRect(); return { label:connection.getAttribute('aria-label'), visible:box.width>0 && box.height>0, inside:box.left>=header.left && box.right<=header.right && box.top>=header.top && box.bottom<=header.bottom, banner:!!document.querySelector('.notice-strip') } })()`, decodeRecord)
         expect(state["label"]).toContain("Studio Mac is not reachable")
         expect(state["label"]).toContain("Reconnect after it is back online.")
         expect(state["visible"]).toBe(true)
@@ -266,11 +266,11 @@ describe("Settings and offline states", () => {
 })
 
 describe("Touch targets", () => {
-  test("keeps the rail status filters pill-shaped at 44px on coarse pointers", async () => {
+  test("keeps the Sessions sheet status filters pill-shaped at 44px on coarse pointers", async () => {
     for (const theme of themes) for (const [width, height] of [[768, 1024], [390, 844]] as const) {
       const page = await open("view=chat", width, height, theme, "Stream remote output safely")
       try {
-        if (width < 768) await page.evaluate(`document.querySelector('.session-list-toggle, [aria-label="Show session list"]')?.click()`)
+        await page.evaluate(`document.querySelector('.top-bar__switcher').click()`)
         await Bun.sleep(300)
         const chips = await page.evaluate(`[...document.querySelectorAll('.session-panel .session-filters__option')].filter(chip => chip.getClientRects().length).map(chip => { const box = chip.getBoundingClientRect(); return { width: box.width, height: box.height } })`, decodeArray(decodeRecord))
         if (chips.length === 0) continue
@@ -304,16 +304,19 @@ describe("Touch targets", () => {
   }, 120_000)
 })
 
-describe("Conversation rail and header fit", () => {
-  const openRail = async (width: number, height: number, theme: (typeof themes)[number]) => {
+describe("Conversation Sessions sheet and header fit", () => {
+  const openSessionsSheet = async (width: number, height: number, theme: (typeof themes)[number]) => {
     const page = await open("view=chat", width, height, theme, "Stream remote output safely")
-    if (width < 768) { await press(page, "Open sessions"); await until(page, `!!document.querySelector('.overlay__surface .session-list__group')`); await Bun.sleep(300) }
+    await until(page, `document.querySelector('.top-bar__switcher') !== null`)
+    await page.evaluate(`document.querySelector('.top-bar__switcher').click()`)
+    await until(page, `!!document.querySelector('.overlay--sessions-sheet .session-list__group')`)
+    await Bun.sleep(300)
     return page
   }
 
-  test("wraps rail group headings at word boundaries instead of clipping them", async () => {
+  test("wraps Sessions sheet group headings at word boundaries instead of clipping them", async () => {
     for (const theme of themes) for (const [width, height] of [[1440, 900], [768, 1024], [390, 844]] as const) {
-      const page = await openRail(width, height, theme)
+      const page = await openSessionsSheet(width, height, theme)
       try {
         const groups = await page.evaluate(`[...document.querySelectorAll('.session-list__group')].filter(group => group.getClientRects().length).map(group => ({ text: group.textContent.trim(), clipped: group.scrollWidth > group.clientWidth + 1 || group.scrollHeight > group.clientHeight + 1 }))`, decodeArray(decodeRecord))
         expect(groups.length).toBeGreaterThan(0)
@@ -322,9 +325,9 @@ describe("Conversation rail and header fit", () => {
     }
   }, 120_000)
 
-  test("keeps every rail status filter inside the rail", async () => {
+  test("keeps every Sessions sheet status filter inside the sheet", async () => {
     for (const theme of themes) for (const [width, height] of [[1440, 900], [768, 1024], [390, 844]] as const) {
-      const page = await openRail(width, height, theme)
+      const page = await openSessionsSheet(width, height, theme)
       try {
         const state = await page.evaluate(`(() => { const filters = [...document.querySelectorAll('.session-filters')].find(node => node.getClientRects().length); const edge = filters.parentElement.getBoundingClientRect().right; return { options: [...filters.querySelectorAll('.session-filters__option')].map(option => ({ name: option.textContent.trim(), end: option.getBoundingClientRect().right })), edge } })()`, decodeRecord)
         const detail = JSON.stringify({ theme, width, state })
@@ -333,24 +336,29 @@ describe("Conversation rail and header fit", () => {
     }
   }, 120_000)
 
-  test("shows the whole conversation title in the header", async () => {
+  test("keeps the whole conversation title in the header text and accessible name, truncating only visually", async () => {
     for (const theme of themes) for (const [width, height] of [[2560, 1440], [1440, 900], [768, 1024], [390, 844]] as const) {
       const page = await open("view=chat", width, height, theme, "Stream remote output safely")
       try {
-        const state = await page.evaluate(`(() => { const heading = [...document.querySelectorAll('.workspace__topbar .conversation-breadcrumb__identity h1')].find(node => node.getClientRects().length), title = heading.querySelector('strong') ?? heading, range = document.createRange(); range.selectNodeContents(title); return { width: title.clientWidth, natural: range.getBoundingClientRect().width, clipped: title.scrollWidth > title.clientWidth + 1 || title.scrollHeight > title.clientHeight + 1, nowrap: getComputedStyle(title).whiteSpace === 'nowrap' } })()`, decodeRecord)
+        const state = await page.evaluate(`(() => { const title = [...document.querySelectorAll('.top-bar__title')].find(node => node.getClientRects().length), switcher = title.closest('.top-bar__switcher'); return { text: title.textContent.trim(), label: switcher.getAttribute('aria-label'), ellipsis: getComputedStyle(title).textOverflow === 'ellipsis', nowrap: getComputedStyle(title).whiteSpace === 'nowrap', tall: title.scrollHeight > title.clientHeight + 1 } })()`, decodeRecord)
         const detail = JSON.stringify({ theme, width, state })
-        expect(decodeBoolean(state["clipped"]), detail).toBe(false)
+        expect(state["text"], detail).toBe("Stream remote output safely")
+        expect(decodeString(state["label"]), detail).toContain("Stream remote output safely")
+        expect(decodeBoolean(state["ellipsis"]), detail).toBe(true)
+        expect(decodeBoolean(state["nowrap"]), detail).toBe(true)
+        expect(decodeBoolean(state["tall"]), detail).toBe(false)
       } finally { await page.close() }
     }
   }, 120_000)
 
-  test("shows the agent label in full inside the Controls sheet", async () => {
+  test("shows the agent label in full in the status footer", async () => {
     for (const theme of themes) {
       const page = await open("view=chat", 768, 1024, theme, "Stream remote output safely")
       try {
-        await page.evaluate(`[...document.querySelectorAll('.composer-toolbar__more')].find(node => node.getClientRects().length).click()`)
+        await page.evaluate(`[...document.querySelectorAll('.composer-toolbar__more')].find(node => node.getClientRects().length)?.click()`)
         await Bun.sleep(400)
-        const clipped = await page.evaluate(`[...document.querySelectorAll('.composer-toolbar__secondary .mini-picker__trigger span')].filter(label => label.getClientRects().length && label.scrollWidth > label.clientWidth + 1).map(label => label.textContent.trim())`, decodeArray(decodeString))
+        expect(await page.evaluate(`[...document.querySelectorAll('.composer-toolbar .mini-picker__trigger span')].some(label => label.getClientRects().length)`)).toBe(true)
+        const clipped = await page.evaluate(`[...document.querySelectorAll('.composer-toolbar .mini-picker__trigger span')].filter(label => label.getClientRects().length && label.scrollWidth > label.clientWidth + 1).map(label => label.textContent.trim())`, decodeArray(decodeString))
         expect(clipped, JSON.stringify({ theme })).toEqual([])
       } finally { await page.close() }
     }

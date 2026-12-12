@@ -964,101 +964,38 @@ async fn environment_config_reads_user_toml_through_the_real_executor() {
 }
 
 #[compio::test]
-async fn environment_config_read_with_direct_mcp_emits_valid_base_dir_for_top_level_and_subpath_queries()
- {
+async fn environment_config_read_does_not_duplicate_selected_plugin_mcp_config() {
     let root = workspace();
     let codex_home = root.join(".codex");
     std::fs::create_dir_all(&codex_home).unwrap();
     let harness = served_with_direct_mcp(&root, Some(Arc::new(StubDirectMcp))).await;
-    let expected_base_dir = uri(&codex_home);
-
-    let top_level_params = format!(
-        r#"{{"cwd":"{}","configPaths":[["mcp_servers"],["plugins"]],"requirementsPaths":[]}}"#,
-        uri(&root)
-    );
-    let top_level_response = harness
-        .one(&request(26, "environmentConfig/read", &top_level_params))
-        .await;
-    let top_level_doc = result(&top_level_response);
-    let codex_home_dir = str_of(at(top_level_doc, "codexHomeDir"));
-    assert_eq!(codex_home_dir, expected_base_dir);
-    assert!(codex_home_dir.starts_with("file://"));
-    let JsonValue::Array(layers) = at(at(top_level_doc, "config"), "layers") else {
-        panic!("config layers missing")
-    };
-    let direct = layers
-        .iter()
-        .find(|layer| str_of(at(layer, "source")) == "ycoding://dots/mcp")
-        .expect("ycoding://dots/mcp layer must be published for top-level configPaths");
-    let direct_base_dir = str_of(at(direct, "baseDir"));
-    assert!(!direct_base_dir.is_empty());
-    assert!(direct_base_dir.starts_with("file://"));
-    assert_eq!(direct_base_dir, codex_home_dir);
-    let direct_toml = str_of(at(direct, "toml"));
-    assert!(direct_toml.contains("[mcp_servers.ycoding_app]"));
-    assert!(direct_toml.contains("[plugins.\"ycoding-app-tools@ycoding\"]"));
-
-    let mcp_subpath_params = format!(
-        r#"{{"cwd":"{}","configPaths":[["mcp_servers","ycoding_app","url"]],"requirementsPaths":[]}}"#,
-        uri(&root)
-    );
-    let mcp_subpath_response = harness
-        .one(&request(27, "environmentConfig/read", &mcp_subpath_params))
-        .await;
-    let mcp_subpath_doc = result(&mcp_subpath_response);
-    let JsonValue::Array(mcp_layers) = at(at(mcp_subpath_doc, "config"), "layers") else {
-        panic!("config layers missing")
-    };
-    let mcp_direct = mcp_layers
-        .iter()
-        .find(|layer| str_of(at(layer, "source")) == "ycoding://dots/mcp")
-        .expect("ycoding://dots/mcp layer must be published for mcp_servers.ycoding_app sub-path");
-    assert_eq!(str_of(at(mcp_direct, "baseDir")), codex_home_dir);
-    assert!(str_of(at(mcp_direct, "toml")).contains("[mcp_servers.ycoding_app]"));
-    assert!(!str_of(at(mcp_direct, "toml")).contains("[plugins.\"ycoding-app-tools@ycoding\"]"));
-
-    let plugin_subpath_params = format!(
-        r#"{{"cwd":"{}","configPaths":[["plugins","ycoding-app-tools@ycoding","enabled"]],"requirementsPaths":[]}}"#,
-        uri(&root)
-    );
-    let plugin_subpath_response = harness
-        .one(&request(
-            28,
-            "environmentConfig/read",
-            &plugin_subpath_params,
-        ))
-        .await;
-    let plugin_subpath_doc = result(&plugin_subpath_response);
-    let JsonValue::Array(plugin_layers) = at(at(plugin_subpath_doc, "config"), "layers") else {
-        panic!("config layers missing")
-    };
-    let plugin_direct = plugin_layers
-        .iter()
-        .find(|layer| str_of(at(layer, "source")) == "ycoding://dots/mcp")
-        .expect("ycoding://dots/mcp layer must be published for plugins sub-path");
-    assert_eq!(str_of(at(plugin_direct, "baseDir")), codex_home_dir);
-    assert!(str_of(at(plugin_direct, "toml")).contains("[plugins.\"ycoding-app-tools@ycoding\"]"));
-    assert!(!str_of(at(plugin_direct, "toml")).contains("[mcp_servers.ycoding_app]"));
-
-    let unrelated_subpath_params = format!(
-        r#"{{"cwd":"{}","configPaths":[["mcp_servers","other_server"],["plugins","other@plugin"]],"requirementsPaths":[]}}"#,
-        uri(&root)
-    );
-    let unrelated_response = harness
-        .one(&request(
+    for (request_id, config_paths) in [
+        (26, r#"[["mcp_servers"],["plugins"]]"#),
+        (27, r#"[["mcp_servers","ycoding_app","url"]]"#),
+        (28, r#"[["plugins","ycoding-app-tools@ycoding","enabled"]]"#),
+        (
             29,
-            "environmentConfig/read",
-            &unrelated_subpath_params,
-        ))
-        .await;
-    let unrelated_doc = result(&unrelated_response);
-    let JsonValue::Array(unrelated_layers) = at(at(unrelated_doc, "config"), "layers") else {
-        panic!("config layers missing")
-    };
-    assert!(
-        !unrelated_layers
-            .iter()
-            .any(|layer| str_of(at(layer, "source")) == "ycoding://dots/mcp"),
-        "unrelated sub-path queries must not inject ycoding://dots/mcp layer"
-    );
+            r#"[["mcp_servers","other_server"],["plugins","other@plugin"]]"#,
+        ),
+    ] {
+        let params = format!(
+            r#"{{"cwd":"{}","configPaths":{config_paths},"requirementsPaths":[]}}"#,
+            uri(&root)
+        );
+        let response = harness
+            .one(&request(request_id, "environmentConfig/read", &params))
+            .await;
+        let document = result(&response);
+        assert_eq!(str_of(at(document, "codexHomeDir")), uri(&codex_home));
+        let JsonValue::Array(layers) = at(at(document, "config"), "layers") else {
+            panic!("config layers missing")
+        };
+        assert!(
+            !layers
+                .iter()
+                .any(|layer| str_of(at(layer, "source")) == "ycoding://dots/mcp"),
+            "environmentConfig/read must not duplicate the selected plugin MCP registration: {}",
+            stringify_json(document)
+        );
+    }
 }

@@ -1,4 +1,4 @@
-Subagents and background shells run asynchronously and report completion via notifications.
+A completion notice ends the wait for that assignment; it does not certify the whole request. Match the notice to the owner and the result its dependents need.
 
 Make no mistakes. :)
-Act on each notification immediately, verify the reported result against live state, and launch or finish the next unblocked step without delay.
+Use each notification to unblock a dependency, integrate a result or recover failed work from its observed effects.

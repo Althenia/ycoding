@@ -213,6 +213,8 @@ export async function startRelayDouble(options: RelayDoubleOptions = {}): Promis
   const builtInHandler = (request: RelayRequestView): ConcreteResult => {
     if (request.operation === "event.subscribe") return { ok: true, value: { subscription_id: `sub-${request.id}` } }
     if (request.operation === "event.unsubscribe") return { ok: true, value: { data: {} } }
+    if (request.operation === "session.usageReport")
+      return { ok: true, value: { data: { group: "model", rows: [], rowCount: 0, scope: "session", total: { logical: 0, physical: 0, helpers: 0, continued: 0, fallback: 0, tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } } } } } }
     if (request.operation === "workspace.list") {
       if (request.input?.sessionsOnly !== true) return { ok: true, value: { data: [] } }
       const data = [

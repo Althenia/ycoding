@@ -28,9 +28,9 @@
   overflow-wrap: anywhere;
 }
 
-.interaction-control__label[data-state="active"] { color: var(--yc-mint-ink); }
+.interaction-control__label[data-state="active"] { color: var(--yc-success-ink); }
 .interaction-control__label[data-state="pending"],
-.interaction-control__label[data-state="paused"] { color: var(--yc-amber-ink); }
+.interaction-control__label[data-state="paused"] { color: var(--yc-warning-ink); }
 
 .interaction-control__button {
   display: inline-flex;
@@ -42,7 +42,7 @@
   border: var(--yc-border-width) solid var(--yc-line-field);
   border-radius: var(--yc-radius-pill);
   color: var(--yc-ink);
-  background: var(--yc-plane-raised);
+  background: var(--yc-plane-recess);
   font: inherit;
   touch-action: manipulation;
 }
@@ -54,13 +54,13 @@
 .interaction-control__pip-label > span { grid-area: 1 / 1; }
 .interaction-control__pip-label[data-denied="true"] > :first-child,
 .interaction-control__pip-label[data-denied="false"] > :last-child { visibility: hidden; }
-.interaction-control__resume { color: var(--yc-green-ink); border-color: var(--yc-green-line); background: var(--yc-green-tonal); }
-.interaction-control__resume:enabled:active { background: var(--yc-green-tonal-hover); }
+.interaction-control__resume { color: var(--yc-accent-ink); border-color: var(--yc-accent-line); background: var(--yc-accent-tonal); }
+.interaction-control__resume:enabled:active { background: var(--yc-accent-tonal-hover); }
 @media (hover: hover) {
   .interaction-control__button:enabled:hover { background: var(--yc-plane-hover); }
-  .interaction-control__resume:enabled:hover { background: var(--yc-green-tonal-hover); }
+  .interaction-control__resume:enabled:hover { background: var(--yc-accent-tonal-hover); }
 }
-.interaction-control__stop { color: var(--yc-coral-ink); }
+.interaction-control__stop { color: var(--yc-danger-ink); }
 .interaction-control__notice { margin: var(--yc-space-1) 0 0; }
 
 .interaction-preview { margin: var(--yc-space-2) 0 0; min-inline-size: 0; }
@@ -71,7 +71,7 @@
   block-size: min(12rem, 25vh);
   overflow: hidden;
   border-radius: var(--yc-radius-card);
-  background: var(--yc-plane-raised);
+  background: var(--yc-plane-recess);
   color: var(--yc-ink-secondary);
 }
 

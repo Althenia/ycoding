@@ -24,13 +24,13 @@ beforeAll(async () => {
     await Bun.sleep(100)
   }
   throw new Error("Vite did not start the remote fixture")
-})
+}, 60_000)
 
 afterAll(async () => {
   await browser?.close()
   server?.kill()
   if (server) await server.exited
-})
+}, 30_000)
 
 async function until(page: Page, expression: string) {
   for (let attempt = 0; attempt < 100; attempt += 1) {
@@ -66,15 +66,18 @@ describe("selected machine placement", () => {
     })
   }
 
-  test("the desktop sidebar drops the machine footer and keeps Settings one navigation step away", async () => {
+  test("the Sessions sheet drops the machine footer and keeps Settings one navigation step away", async () => {
     const page = await open("view=chat", 1440, 900)
     try {
-      await until(page, `document.querySelector('.workspace__rail .session-row') !== null && document.querySelector('.remote-connection-label')?.textContent.trim() === 'Connected'`)
-      const rail = await page.evaluate(`document.querySelector('.workspace__rail').textContent`)
-      expect(rail).not.toContain("Selected machine")
-      expect(rail).not.toContain("Manage connection")
+      await until(page, `document.querySelector('.remote-connection-label')?.textContent.trim() === 'Connected'`)
+      expect(await page.evaluate(`document.querySelector('.workspace__rail') === null && document.querySelector('.activity-bar') === null`)).toBe(true)
+      await page.evaluate(`document.querySelector('.top-bar:not([inert]) .top-bar__switcher').click()`)
+      await until(page, `document.querySelector('dialog.overlay--sessions-sheet[open] .session-row') !== null`)
+      const sheet = await page.evaluate(`document.querySelector('dialog.overlay--sessions-sheet[open]').textContent`)
+      expect(sheet).not.toContain("Selected machine")
+      expect(sheet).not.toContain("Manage connection")
       expect(await page.evaluate(`document.querySelectorAll('.workspace__rail-footer').length`)).toBe(0)
-      expect(await page.evaluate(`document.querySelector('.activity-bar a[data-destination="settings"]')?.getAttribute('href') ?? null`)).toBe("/remote/settings")
+      expect(await page.evaluate(`document.querySelector('dialog.overlay--sessions-sheet[open] .destinations a[data-destination="settings"]')?.getAttribute('href') ?? null`)).toBe("/remote/settings")
     } finally { await page.close() }
-  })
+  }, 30_000)
 })

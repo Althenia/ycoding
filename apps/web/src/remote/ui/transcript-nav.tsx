@@ -3,28 +3,36 @@ import { Portal } from "solid-js/web"
 import { TranscriptActivityRow } from "./conversation"
 import { createDebouncer, createThrottler } from "@tanstack/solid-pacer"
 import { useRemote } from "../context"
-import { dotSteerDisplay, hasCompactionCheckpoint, type RemoteMessageView } from "../projection"
+import { dotSteerDisplay, hasCompactionCheckpoint, toolTone, type RemoteMessageView } from "../projection"
 import type { GuardrailDecisionView } from "../decision-grades"
 import { MessageRow } from "./conversation"
 import { GuardrailDecisionRows } from "./decision-grades"
 import { transcriptRows, type TranscriptRow } from "./transcript-rows"
+import { outputFirstMessages, promptUnits, type UnitDetails } from "./prompt-units"
+import { outputFirst, stepsLabel } from "./output-first"
+import { Icon } from "../../ui/icon"
 export { rowKey } from "./transcript-rows"
 import { LoadingPlaceholder } from "./loading"
 import { createRowVirtualizer, sameKeys } from "./virtual-rows"
 import { transcriptSelectionText } from "./transcript-copy"
-import { JumpControls, PromptRail, followState, jumpBehavior, navigationTargets, pillClearance, promptTicks, promptsInView, sameSet } from "./transcript-rail"
+import { JumpControls, PromptRail, followState, type FolioDot, jumpBehavior, navigationTargets, pillClearance, promptTicks, promptsInView, sameSet } from "./transcript-rail"
+import { spineLive, spineMarks } from "./focus-spine"
+import { SpineNode } from "./spine-node"
+import { createDocumentVisibility } from "./visibility"
 import "./transcript-nav.css"
 
 export function estimateRowHeight(message: RemoteMessageView | undefined): number {
-  if (message === undefined) return 120
-  if (message.kind === "compaction") return 196
-  if (message.kind === "user" || dotSteerDisplay(message) !== undefined) return 64
-  return 176
+  if (message === undefined) return 136
+  if (message.kind === "compaction") return 212
+  if (message.kind === "user" || dotSteerDisplay(message) !== undefined) return 144
+  return 192
 }
 
 export type TranscriptPosition = { readonly top: number; readonly key?: string; readonly offset?: number }
 
-export function TranscriptNavigation(props: { readonly messages: () => readonly RemoteMessageView[]; readonly decisions?: readonly GuardrailDecisionView[]; readonly active?: boolean; readonly position?: TranscriptPosition; readonly onPositioned?: () => void }): JSX.Element {
+const enteredRows = new Map<string, ReadonlySet<string>>()
+
+export function TranscriptNavigation(props: { readonly messages: () => readonly RemoteMessageView[]; readonly decisions?: readonly GuardrailDecisionView[]; readonly active?: boolean; readonly waiting?: boolean; readonly position?: TranscriptPosition; readonly onPositioned?: () => void }): JSX.Element {
   const remote = useRemote()
   const [intent, setIntent] = createSignal<"following" | "leaving" | "reading">("following")
   const following = () => intent() === "following"
@@ -35,7 +43,12 @@ export function TranscriptNavigation(props: { readonly messages: () => readonly 
   const [jumpSlot, setJumpSlot] = createSignal<HTMLElement>()
   const [clearance, setClearance] = createSignal(0)
   const targets = () => navigationTargets(scrollTop(), !away())
-  const rows = createMemo(() => transcriptRows(props.messages(), props.decisions ?? []))
+  const units = createMemo(() => promptUnits(props.messages(), remote.state().view?.status))
+  const shaped = createMemo(() => outputFirstMessages(props.messages(), units(), outputFirst.expanded))
+  const rows = createMemo(() => transcriptRows(shaped().messages, props.decisions ?? [], shaped().details))
+  const marks = createMemo(() => spineMarks(rows(), remote.state().history?.before === undefined))
+  const visibleDocument = createDocumentVisibility()
+  const live = () => spineLive({ active: props.active !== false, visible: visibleDocument(), running: remote.state().view?.status === "running", waiting: props.waiting === true })
   const checkpoint = createMemo(() => hasCompactionCheckpoint(props.messages()))
   const ids = createMemo(() => rows().map((row) => row.id), [], { equals: sameKeys })
   const byKey = createMemo(() => new Map(rows().map((entry) => [entry.id, entry])))
@@ -44,6 +57,14 @@ export function TranscriptNavigation(props: { readonly messages: () => readonly 
     if (row.message.kind === "user") return { id: row.id, text: row.message.text }
     const steer = dotSteerDisplay(row.message)
     return steer === undefined ? undefined : { id: row.id, text: steer.text }
+  }, (row): readonly FolioDot[] => {
+    if (row.kind === "decision") return ["failed"]
+    if (row.kind !== "message" || row.message.kind !== "assistant") return []
+    return row.message.parts.flatMap((part): readonly FolioDot[] => {
+      if (part.kind !== "tool") return []
+      const tone = toolTone(part)
+      return [tone === "success" ? "done" : tone === "running" ? "running" : "failed"]
+    })
   }))
   let wrapper: HTMLDivElement | undefined
   let list: HTMLOListElement | undefined
@@ -63,7 +84,7 @@ export function TranscriptNavigation(props: { readonly messages: () => readonly 
   let mounted = false
   let pinnedTop: number | undefined
   let arrivals = new Set<string>()
-  let known = new Set<string>()
+  let settling: number | undefined
   const active = () => props.active !== false
 
   const distance = () => scrollRoot ? Math.max(0, scrollRoot.scrollHeight - scrollRoot.clientHeight - scrollRoot.scrollTop) : 0
@@ -145,7 +166,7 @@ export function TranscriptNavigation(props: { readonly messages: () => readonly 
     list: () => list,
     scroller: () => scrollRoot ??= wrapper?.closest<HTMLElement>(".workspace__scroll") ?? undefined,
     keys: ids,
-    estimate: (index) => { const row = rows()[index]; return row?.kind === "decision" ? 56 : estimateRowHeight(row?.message) },
+    estimate: (index) => { const row = rows()[index]; return row?.kind === "decision" ? 56 : row?.kind === "details" ? 60 : estimateRowHeight(row?.message) },
     overscan: 8,
     scrollPaddingStart: 12,
     scrollEndThreshold: 48,
@@ -169,9 +190,21 @@ export function TranscriptNavigation(props: { readonly messages: () => readonly 
     setFollowing(false)
     sessionID = remote.state().activeSessionID
     contentUpdate = false
-    virtual.write(scrollRoot, row ? scrollRoot.scrollTop + row.getBoundingClientRect().top - scrollRoot.getBoundingClientRect().top - (position.offset ?? 0) : position.top)
-    setScrollTop(scrollRoot.scrollTop)
-    props.onPositioned?.()
+    const root = scrollRoot
+    const drift = () => row ? row.getBoundingClientRect().top - root.getBoundingClientRect().top - (position.offset ?? 0) : position.top - root.scrollTop
+    virtual.write(root, root.scrollTop + drift())
+    setScrollTop(root.scrollTop)
+    if (settling !== undefined) cancelAnimationFrame(settling)
+    const settle = (frames: number) => {
+      settling = requestAnimationFrame(() => {
+        settling = undefined
+        if (props.position !== position || !mounted) return
+        if (Math.abs(drift()) > 1) virtual.write(root, root.scrollTop + drift())
+        if (frames > 1) settle(frames - 1)
+        else props.onPositioned?.()
+      })
+    }
+    settle(6)
   }
   createEffect(() => {
     props.position
@@ -220,6 +253,11 @@ export function TranscriptNavigation(props: { readonly messages: () => readonly 
     jumpingTop = false
     selecting = false
     pinnedTop = undefined
+    if (settling !== undefined) {
+      cancelAnimationFrame(settling)
+      settling = undefined
+      props.onPositioned?.()
+    }
     if (event instanceof WheelEvent && event.deltaY < 0 && !event.ctrlKey && !event.metaKey) setIntent("leaving")
     if (event.type === "touchstart" && event instanceof TouchEvent) touchY = event.touches.length === 1 ? event.touches[0]?.clientY : undefined
     if (event instanceof KeyboardEvent && ["ArrowUp", "PageUp", "Home"].includes(event.key) && event.target instanceof HTMLElement && !event.target.closest("input, textarea, select, [contenteditable='true'], [role='slider'], [role='combobox'], [role='listbox'], [role='menu']")) setIntent("leaving")
@@ -373,14 +411,15 @@ export function TranscriptNavigation(props: { readonly messages: () => readonly 
     }
     start()
     createEffect(() => { if (active()) start(); else stop() })
-    onCleanup(() => { mounted = false; stop() })
+    onCleanup(() => { mounted = false; stop(); if (settling !== undefined) cancelAnimationFrame(settling) })
   })
 
   createComputed(() => {
     const current = ids()
     const session = remote.state().activeSessionID
-    const arrived = session === sessionID ? new Set(current.filter((id) => !known.has(id))) : new Set(current)
-    known = new Set(current)
+    const entered = session === undefined ? undefined : enteredRows.get(session)
+    const arrived = new Set(entered === undefined ? current : current.filter((id) => !entered.has(id)))
+    if (session !== undefined) enteredRows.set(session, new Set([...(entered ?? []), ...current]))
     arrivals = arrived
     queueMicrotask(() => { if (arrivals === arrived) arrivals = new Set() })
   })
@@ -400,7 +439,7 @@ export function TranscriptNavigation(props: { readonly messages: () => readonly 
     if (activeNow) pin()
   })
 
-  return <div class="transcript-navigation" classList={{ "transcript-navigation--empty": rows().length === 0 }} ref={wrapper}>
+  return <div class="transcript-navigation" classList={{ "transcript-navigation--empty": rows().length === 0 }} ref={wrapper} data-running={remote.state().view?.status === "running" ? "" : undefined} data-waiting={props.waiting ? "" : undefined} data-live={live() ? "" : undefined}>
     <PromptRail prompts={ticks()} visible={visible()} onSelect={selectPrompt} />
     <Show when={historyHeader() === "loading"}><div class="transcript-navigation__history-loading"><LoadingPlaceholder kind="history" label="Loading older messages…" /></div></Show>
     <Show when={historyHeader() === "beginning"}><p class="transcript-navigation__beginning">Beginning of conversation</p></Show>
@@ -409,13 +448,15 @@ export function TranscriptNavigation(props: { readonly messages: () => readonly 
       <For each={virtual.rendered()}>{(id) => {
         const row = virtual.row(id)
         const settled = !arrivals.has(id)
+        const step = settled ? 0 : Math.min(6, Math.max(0, virtual.rendered().filter((key) => arrivals.has(key)).indexOf(id)))
         const item = createMemo<TranscriptRow>((previous) => byKey().get(id) ?? previous, byKey().get(id)!)
         const message = () => { const current = item(); return current.kind === "message" ? current.message : undefined }
         const decision = () => { const current = item(); return current.kind === "decision" ? current.decision : undefined }
+        const details = () => { const current = item(); return current.kind === "details" ? current.details : undefined }
         const continued = () => { const current = item(); return current.kind === "message" && current.continued }
         const first = () => { const current = message(); return current !== undefined && current.id === id }
         const prompt = () => { const current = message(); return current !== undefined && (current.kind === "user" || dotSteerDisplay(current) !== undefined) }
-        return <li class="transcript-navigation__item" classList={{ "motion-enter": !settled && message()?.kind !== "compaction" }} data-message-id={id} data-index={row.index()} data-settled={settled ? "" : undefined} data-prompt-id={prompt() ? id : undefined} tabindex={prompt() ? -1 : undefined} style={{ "inset-block-start": `${row.top()}px` }}
+        return <li class="transcript-navigation__item" classList={{ "motion-enter": !settled && message()?.kind !== "compaction" }} data-message-id={id} data-index={row.index()} data-settled={settled ? "" : undefined} data-prompt-id={prompt() ? id : undefined} data-spine={marks().get(id)?.kind} data-last={row.index() === ids().length - 1 ? "" : undefined} tabindex={prompt() ? -1 : undefined} style={{ "inset-block-start": `${row.top()}px`, "--yc-enter-step": String(step) }}
           onFocusOut={(event) => { if (!event.currentTarget.contains(event.relatedTarget as Node | null)) virtual.release(id) }}
           ref={(element) => {
             row.measure(element)
@@ -424,10 +465,22 @@ export function TranscriptNavigation(props: { readonly messages: () => readonly 
               pendingFocus = undefined
               element.focus({ preventScroll: true })
             })
-          }}><Show when={decision()}>{(value) => <GuardrailDecisionRows decisions={[value()]} />}</Show><Show when={message()}><MessageRow message={() => message()!} continued={continued()} head={first()} /></Show></li>
+          }}><Show when={marks().get(id)}>{(mark) => <SpineNode mark={mark()} />}</Show><Show when={row.index() === ids().length - 1}><span class="spine-tail" aria-hidden="true" /></Show><Show when={decision()}>{(value) => <GuardrailDecisionRows decisions={[value()]} />}</Show><Show when={details()}>{(value) => <UnitDetailsToggle details={value()} onToggle={() => { setFollowing(false); outputFirst.toggle(value().unit.id) }} />}</Show><Show when={message()}><MessageRow message={() => message()!} continued={continued()} head={first()} /></Show></li>
       }}</For>
     </ol>
     <TranscriptActivityRow />
     <Show when={jumpSlot()}>{(slot) => <Portal mount={slot()}><JumpControls hidden={!active()} clearance={clearance()} onTop={targets().top ? jumpToTop : undefined} onBottom={targets().bottom ? jumpToBottom : undefined} /></Portal>}</Show>
+  </div>
+}
+
+/** The per-unit disclosure that folds a unit's process behind its outcomes (output-first). Opening it leaves latest-follow so the reader stays on the clicked unit. */
+function UnitDetailsToggle(props: { readonly details: UnitDetails; readonly onToggle: () => void }): JSX.Element {
+  const unit = () => props.details.unit
+  const label = () => unit().steps > 0 ? `Details · ${stepsLabel(unit().steps)}` : "Details"
+  return <div class="unit-details" data-unit-id={unit().id} data-status={unit().status}>
+    <button type="button" class="unit-details__toggle" aria-expanded={props.details.expanded} onClick={() => props.onToggle()}>
+      <Icon name={props.details.expanded ? "chevron-down" : "chevron-right"} size={14} />
+      <span>{label()}</span>
+    </button>
   </div>
 }

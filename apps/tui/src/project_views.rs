@@ -3,8 +3,8 @@ use crate::{
     project_form::{Edit, Row, Style},
     project_members::{self, Mode, Pane},
     projects::{
-        BORDER, Canvas, DELEGATED_CATEGORIES, ERROR, FOCUSED, FOCUSED_TEXT, INFO, Master,
-        NOTIFICATION_KINDS, Outcome, Project, Projects, QUIET, TEXT, THUMB, TRACK, WARNING, Write,
+        Canvas, DELEGATED_CATEGORIES, ERROR, INFO, Master, NOTIFICATION_KINDS, Outcome, Project,
+        Projects, QUIET, SELECTED, SELECTED_TEXT, TEXT, THUMB, TRACK, WARNING, Write,
         created_label, delegation_summary, master_choices, middle, narrowing_error,
         parse_concurrency, parse_expiry, parse_list, picker_rows, recent_directories, wrap,
     },
@@ -967,7 +967,7 @@ impl Projects {
         for (index, lines) in tail.iter().enumerate() {
             row += 2;
             if index == 0 && other {
-                canvas.border((3, row, width - 6, 8), BORDER, ("OTHER SECTIONS", QUIET));
+                canvas.sheet((3, row, width - 6, 8), ("OTHER SECTIONS", QUIET));
                 for (offset, (text, color)) in lines.iter().enumerate() {
                     canvas.text(5, row + 1 + offset, width - 5, text, *color, false);
                 }
@@ -989,11 +989,11 @@ impl Projects {
             if self.view == View::New {
                 self.narrow_list(canvas, (3, 3, 32, main));
             } else {
-                canvas.border((3, 3, 32, 9), BORDER, ("SECTIONS", QUIET));
+                canvas.sheet((3, 3, 32, 9), ("SECTIONS", QUIET));
                 for (index, label) in SECTIONS.iter().enumerate() {
                     let selected = index == self.section;
                     if selected {
-                        canvas.band(5, 4 + index, 28, FOCUSED);
+                        canvas.band(5, 4 + index, 28, SELECTED);
                     }
                     canvas.text(
                         5,
@@ -1012,7 +1012,7 @@ impl Projects {
             View::Members => "MEMBERS".to_owned(),
             _ => SECTIONS[self.section].to_uppercase(),
         };
-        canvas.border((x, 3, w, main), INFO, (&format!("▸ {title}"), INFO));
+        canvas.sheet((x, 3, w, main), (&format!("▸ {title}"), INFO));
         let inner = (x + 2, 4, w.saturating_sub(4), main.saturating_sub(2));
         if self.pane_active() {
             let (Some(pane), Some(project)) = (&self.pane, self.project_ref()) else {
@@ -1068,7 +1068,7 @@ impl Projects {
         if h < 3 {
             return;
         }
-        canvas.border(area, BORDER, (&format!("PROJECTS {}", self.count()), QUIET));
+        canvas.sheet(area, (&format!("PROJECTS {}", self.count()), QUIET));
         let inner = x + 2;
         let limit = x + w - 2;
         let bottom = y + h - 1;
@@ -1107,7 +1107,7 @@ impl Projects {
             }
             let selected = index == cursor;
             if selected {
-                canvas.band(inner, row, limit - inner, FOCUSED);
+                canvas.band(inner, row, limit - inner, SELECTED);
             }
             let text = format!(
                 "{}{} {}",
@@ -1120,7 +1120,7 @@ impl Projects {
                 row,
                 limit,
                 &middle(&text, limit - inner),
-                if selected { FOCUSED_TEXT } else { TEXT },
+                if selected { SELECTED_TEXT } else { TEXT },
                 false,
             );
             row += 1;
@@ -1129,7 +1129,7 @@ impl Projects {
         if row < bottom {
             let selected = cursor == self.count();
             if selected {
-                canvas.band(inner, row, limit - inner, FOCUSED);
+                canvas.band(inner, row, limit - inner, SELECTED);
             }
             canvas.text(
                 inner,

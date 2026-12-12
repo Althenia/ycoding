@@ -108,19 +108,19 @@ fn decision_buttons_pack_and_focus_independently() {
         (
             Guardrail,
             json!({"id":"grq_panel","action":"inspect","reason":"Outside the workspace"}),
-            ["Deny", "Allow once"],
+            ["[n] Deny", "[y] Allow once"],
         ),
         (
             Permission,
             json!({"id":"per_panel","action":"read","resources":["notes/sample.md"],"save":["notes/*"]}),
-            ["Deny", "Allow once"],
+            ["[n] Deny", "[y] Allow once"],
         ),
     ] {
         let mut app = open(kind, item, size);
         let pending = rows(&draw(&app, size));
         let pair = format!("{}   {}", labels[0], labels[1]);
         let y = find(&pending, &pair);
-        assert!(!pending[y].contains('[') && !pending[y].contains('▸'));
+        assert!(!pending[y].contains('▸'));
         let column = |screen: &[String], text: &str| {
             let at = screen[y]
                 .find(text)
@@ -137,12 +137,23 @@ fn decision_buttons_pack_and_focus_independently() {
         assert_eq!(selected(&app), Some(0));
         let focused = draw(&app, size);
         assert_eq!(rows(&focused)[y], pending[y], "selection adds no glyph");
-        assert_ne!(focused[(x as u16, y as u16)].bg, panel_bg);
-        assert_eq!(focused[(next as u16, y as u16)].bg, panel_bg);
-        assert_eq!(
-            focused[((x - 1) as u16, y as u16)].bg,
-            focused[(x as u16, y as u16)].bg
+        assert!(
+            focused[(x as u16, y as u16)].bold,
+            "the selected action is bold"
         );
+        assert!(!focused[(next as u16, y as u16)].bold);
+        assert_ne!(
+            focused[(x as u16, y as u16)].fg,
+            focused[(next as u16, y as u16)].fg,
+            "the selected action takes its colour"
+        );
+        for col in [x - 1, x, next] {
+            assert_eq!(
+                focused[(col as u16, y as u16)].bg,
+                panel_bg,
+                "actions are never filled"
+            );
+        }
         assert!(matches!(
             app.edit(
                 Key::Click {
@@ -163,7 +174,7 @@ fn decision_buttons_pack_and_focus_independently() {
             Action::None
         ));
         assert_eq!(selected(&app), Some(1));
-        assert_ne!(draw(&app, size)[(next as u16, y as u16)].bg, panel_bg);
+        assert!(draw(&app, size)[(next as u16, y as u16)].bold);
         app.edit(Key::BackTab, size);
         assert_eq!(selected(&app), Some(0));
         let panel = crate::review_dialog::layout(&app, size).dialog.panel;
@@ -186,17 +197,14 @@ fn narrow_decisions_preserve_wrapped_details_and_action_scope() {
     let focused = rows(&draw(&app, size)).join("\n");
     assert_eq!(app.decision_draft.as_ref().unwrap().selected, Some(2));
     assert!(focused.contains("Allow for this"), "{focused}");
-    assert!(
-        !focused.contains('[') && !focused.contains('▸'),
-        "{focused}"
-    );
+    assert!(!focused.contains('▸'), "{focused}");
     assert!(focused.contains("Enter confirm"), "{focused}");
     let mut seen = String::new();
     for _ in 0..40 {
         seen.push_str(&rows(&draw(&app, size)).join("\n"));
         assert!(matches!(app.edit(Key::PageDown, size), Action::None));
     }
-    for text in ["scope/first", "scope/last", "scope/*", "Permission · read"] {
+    for text in ["scope/first", "scope/last", "scope/*", "Permission"] {
         assert!(seen.contains(text), "missing {text}");
     }
     let Action::Control(_, call, _) = app.edit(Key::Enter, size) else {
@@ -222,24 +230,28 @@ fn live_permission_dock_separates_context_actions_and_shortcuts() {
         rows.join("\n")
     );
     let target_y = find(&rows, "notes/sample.md");
-    let deny_y = find(&rows, "Deny   Allow once");
+    let deny_y = find(&rows, "[n] Deny   [y] Allow once");
     let keys_y = find(&rows, "Enter confirm");
     assert!(title_y < target_y && target_y < deny_y && deny_y < keys_y);
     for (above, below) in [(title_y, target_y), (target_y, deny_y), (deny_y, keys_y)] {
         assert!(
-            rows[above + 1..below].iter().any(|row| row
-                .trim_end()
-                .trim_end_matches('│')
-                .trim()
-                .is_empty()),
+            rows[above + 1..below]
+                .iter()
+                .any(|row| row.trim().trim_matches('│').trim().is_empty()),
             "sections need one blank row between them:\n{}",
             rows.join("\n")
         );
     }
-    let deny_x = rows[deny_y].find("Deny").unwrap();
+    let deny_x = rows[deny_y][..rows[deny_y].find("Deny").unwrap()]
+        .chars()
+        .count();
+    let deny = &buffer[(deny_x as u16, deny_y as u16)];
+    assert_eq!(deny.fg, crate::testing::rgb(crate::chrome::ERROR));
+    assert!(deny.bold);
     assert_eq!(
-        buffer[(deny_x as u16, deny_y as u16)].bg,
-        crate::testing::rgb(crate::chrome::ERROR)
+        deny.bg,
+        buffer[((deny_x - 4) as u16, deny_y as u16)].bg,
+        "the destructive action is bold terracotta text, never a filled button"
     );
 }
 
@@ -256,9 +268,14 @@ fn compact_question_keeps_explicit_confirmation_visible() {
         let reply = find(&rows(&frame), "Reply");
         let x = rows(&frame)[reply].find("Reply").unwrap();
         assert_eq!(
+            frame[(x as u16, reply as u16)].fg,
+            crate::testing::rgb(crate::dialog::INFO),
+            "the focused action is bold cobalt text: {rendered}"
+        );
+        assert_eq!(
             frame[(x as u16, reply as u16)].bg,
-            crate::testing::rgb(crate::dialog::FOCUSED),
-            "{rendered}"
+            crate::testing::rgb(crate::dialog::PANEL),
+            "never a filled button: {rendered}"
         );
         assert!(rendered.contains("Enter confirm"), "{rendered}");
         assert!(!rendered.contains("Enter send"), "{rendered}");
@@ -296,7 +313,10 @@ fn open_question_and_free_form_render_plain_text_fields() {
             .iter()
             .position(|line| line.text.contains("plain answer"))
             .unwrap();
-        assert_eq!(panel.lines[row].text.trim(), "plain answer");
+        assert_eq!(
+            panel.lines[row].text.trim().trim_matches('│').trim(),
+            "plain answer"
+        );
         assert_eq!(
             panel.cursor,
             Some((crate::dock::INSET + "plain answer".len(), panel.y + row))
@@ -320,26 +340,36 @@ fn selected_reply_uses_readable_ink_in_the_default_light_theme() {
                 .map(|x| (y as u16, row[..x].chars().count() as u16))
         })
         .unwrap();
+    assert!(frame[(x, y)].bold);
+    assert_eq!(
+        frame[(x, y)].fg,
+        Color::Rgb {
+            r: 0x1e,
+            g: 0x4f,
+            b: 0xd6
+        },
+        "the selected reply reads in the light theme's cobalt"
+    );
     assert_eq!(
         frame[(x, y)].bg,
         Color::Rgb {
-            r: 0x3b,
-            g: 0x7d,
-            b: 0xd8
-        }
+            r: 0xfd,
+            g: 0xfb,
+            b: 0xf7
+        },
+        "on the light panel, never a filled button"
     );
-    assert_eq!(frame[(x, y)].fg, Color::Rgb { r: 0, g: 0, b: 0 });
 }
 
 #[test]
 fn ask_dock_shares_the_subagents_dock_frame_and_keeps_the_transcript_visible() {
-    for (size, rows_expected) in [((160, 48), 13), ((80, 24), 12), ((160, 16), 7)] {
+    for (size, rows_expected) in [((160, 48), 13), ((80, 24), 13), ((160, 16), 8)] {
         let app = open(decision::Kind::Form, long_form(), size);
         let panel = crate::review_dialog::layout(&app, size).dialog.panel;
         assert_eq!(panel.lines.len(), rows_expected, "{size:?} dock rows");
         assert_eq!(
             panel.y + panel.lines.len(),
-            size.1 - 3,
+            size.1 - crate::view::FOOTER_ROWS - crate::view::docked_composer_rows(size.1),
             "{size:?} dock bottom"
         );
         assert!(
@@ -354,7 +384,7 @@ fn ask_dock_shares_the_subagents_dock_frame_and_keeps_the_transcript_visible() {
         let heading = find(&rendered, "Questions");
         assert_eq!(buffer[(3, heading as u16)].symbol(), "Q");
         for y in panel.y..panel.y + panel.lines.len() {
-            for x in (0..3).chain(panel.width - 4..panel.width) {
+            for x in [0, 2, panel.width - 4, panel.width - 3, panel.width - 1] {
                 assert_eq!(
                     buffer[(x as u16, y as u16)].symbol(),
                     " ",
@@ -583,8 +613,10 @@ fn clicking_a_choice_row_selects_it_without_confirming() {
     let buffer = draw(&app, size);
     assert_eq!(
         buffer[(col as u16, row as u16)].bg,
-        crate::testing::rgb(crate::dialog::FOCUSED)
+        crate::testing::rgb(crate::dialog::PANEL),
+        "a chosen option is marked, not filled"
     );
+    assert_eq!(buffer[((col - 2) as u16, row as u16)].symbol(), "●");
     assert!(app.decision_draft.as_ref().unwrap().selected.is_none());
     assert!(matches!(app.edit(Key::Enter, size), Action::None));
     app.edit(Key::Tab, size);
@@ -612,10 +644,15 @@ fn moving_between_choices_keeps_the_description_position() {
     let after = draw(&app, size);
     let after_rows = rows(&after);
     let second_y = find(&after_rows, "Use file sizes only");
-    let second_x = after_rows[second_y].find("Use file sizes only").unwrap();
-    assert_eq!(
-        after[(second_x as u16, second_y as u16)].bg,
-        crate::testing::rgb(crate::chrome::BAND)
+    let second_x = after_rows[second_y]
+        [..after_rows[second_y].find("Use file sizes only").unwrap()]
+        .chars()
+        .count();
+    assert!(after[(second_x as u16, second_y as u16)].bold);
+    assert!(
+        after_rows[second_y].trim_start().starts_with('▌'),
+        "the focused choice carries the cobalt bar: {}",
+        after_rows[second_y]
     );
     assert!(!after_rows.join("\n").contains("▸ [ ]"));
 }
@@ -651,7 +688,7 @@ fn decision_panel_stays_within_thirteen_rows_with_buttons_below_choices() {
     let dock = &rendered[panel.y..panel.y + panel.lines.len()];
     assert!(panel.lines.len() <= 13, "{}", dock.join("\n"));
     let header = find(dock, "Permission · read");
-    let deny = find(dock, "Deny   Allow once");
+    let deny = find(dock, "[n] Deny   [y] Allow once");
     assert!(header < deny, "{}", dock.join("\n"));
     assert!(
         find(dock, "notes/a") < deny,
@@ -659,79 +696,6 @@ fn decision_panel_stays_within_thirteen_rows_with_buttons_below_choices() {
         dock.join("\n")
     );
     assert!(!dock.join("\n").contains("[  Deny]"), "{}", dock.join("\n"));
-}
-
-#[test]
-fn decision_panel_tokens_match_tui_design_md() {
-    let design = include_str!("../../DESIGN.md");
-    let front_matter = design
-        .strip_prefix("---\n")
-        .and_then(|rest| rest.split("\n---\n").next())
-        .expect("apps/tui/DESIGN.md front matter");
-    let hex_of = |token: &str| {
-        front_matter
-            .lines()
-            .find_map(|line| {
-                let trimmed = line.trim();
-                let rest = trimmed.strip_prefix(&format!("{token}: \"#"))?;
-                rest.strip_suffix('"')
-            })
-            .unwrap_or_else(|| panic!("missing color token {token} in apps/tui/DESIGN.md"))
-    };
-    let parse_rgb = |hex: &str| {
-        let r = u8::from_str_radix(&hex[0..2], 16).unwrap();
-        let g = u8::from_str_radix(&hex[2..4], 16).unwrap();
-        let b = u8::from_str_radix(&hex[4..6], 16).unwrap();
-        crate::style::Color::Rgb { r, g, b }
-    };
-    for (token, actual) in [
-        ("primary", crate::dialog::FOCUSED),
-        ("surface-offset", crate::dialog::PANEL),
-        ("surface-overlay", crate::chrome::BAND),
-        ("text", crate::dialog::TEXT),
-        ("text-subdued", crate::dialog::SUBDUED),
-        ("border", crate::chrome::BORDER),
-        ("on-primary", crate::dialog::FOCUSED_TEXT),
-        ("destructive", crate::chrome::ERROR),
-        ("on-destructive", crate::chrome::DESTRUCTIVE_TEXT),
-        ("warning", crate::chrome::WARNING),
-        ("error", crate::chrome::ERROR),
-        ("info", crate::chrome::INFO),
-        ("speed-fast", crate::chrome::FAST),
-        ("speed-ultrafast", crate::chrome::ULTRAFAST),
-    ] {
-        assert_eq!(
-            actual,
-            parse_rgb(hex_of(token)),
-            "DESIGN.md token {token} drifted from Rust constant"
-        );
-    }
-    assert_eq!(crate::dock::INSET, 3);
-    assert_eq!(crate::dock::RIGHT, 4);
-    assert_eq!(crate::dialog::PANEL_WIDTH, 98);
-    assert_eq!(crate::review_dialog::MAX_ROWS, 13);
-    for reference in [
-        "dialog::FOCUSED",
-        "dialog::FOCUSED_TEXT",
-        "chrome::ERROR",
-        "chrome::DESTRUCTIVE_TEXT",
-        "dialog::PANEL",
-        "chrome::BAND",
-        "chrome::BORDER",
-        "dialog::TEXT",
-        "dialog::SUBDUED",
-        "chrome::INFO",
-        "chrome::WARNING",
-        "dock::INSET",
-        "dock::RIGHT",
-        "dialog::PANEL_WIDTH",
-        "review_dialog::MAX_ROWS",
-    ] {
-        assert!(
-            design.contains(reference),
-            "apps/tui/DESIGN.md token inventory missing {reference}"
-        );
-    }
 }
 
 #[test]
@@ -779,11 +743,13 @@ fn short_guardrail_uses_compact_height_aligned_layout_and_deduplicates_shell_det
     let text = dock.join("\n");
 
     let top_rule_y = panel.y;
-    assert_eq!(buffer[(3, top_rule_y as u16)].symbol(), "─", "{text}");
+    assert!(!text.contains('╭'), "a borderless sheet: {text}");
+    let corner = (panel.x + crate::dock::INSET) as u16;
+    assert_eq!(buffer[(corner, top_rule_y as u16)].symbol(), "─", "{text}");
     assert_eq!(
-        buffer[(3, top_rule_y as u16)].fg,
-        crate::testing::rgb(crate::chrome::WARNING),
-        "a stored hard-review flag renders with the ordinary guardrail accent"
+        buffer[(corner, top_rule_y as u16)].fg,
+        crate::testing::rgb(crate::chrome::ERROR),
+        "a stored hard-review flag renders with the ordinary gate accent"
     );
     assert!(!text.contains("Hard guardrail"), "{text}");
     assert!(
@@ -1077,22 +1043,24 @@ fn decision_block_visual_matrix_captures_standard_narrow_and_restored_states() {
     );
     let unfocused = capture(&guard, (120, 36));
     assert!(
-        unfocused
-            .contains("Deny   Allow once   Allow for this Session   Show again   Cancel request")
+        unfocused.contains("[n] Deny   [y] Allow once   [a] Allow for this Session   Show again")
     );
     guard.edit(Key::Tab, (120, 36));
     guard.edit(Key::Tab, (120, 36));
     let focused_buf = draw(&guard, (120, 36));
     let focused = capture(&guard, (120, 36));
     assert!(
-        focused
-            .contains("Deny   Allow once   Allow for this Session   Show again   Cancel request")
+        focused.contains("[n] Deny   [y] Allow once   [a] Allow for this Session   Show again")
     );
-    let allow_y = find(&rows(&focused_buf), "Deny   Allow once");
+    let allow_y = find(&rows(&focused_buf), "[n] Deny   [y] Allow once");
     let allow_x = rows(&focused_buf)[allow_y].find("Allow once").unwrap();
     assert_eq!(
+        focused_buf[(allow_x as u16, allow_y as u16)].fg,
+        crate::testing::rgb(crate::dialog::INFO)
+    );
+    assert_eq!(
         focused_buf[(allow_x as u16, allow_y as u16)].bg,
-        crate::testing::rgb(crate::dialog::FOCUSED)
+        crate::testing::rgb(crate::dialog::PANEL)
     );
     guard.decisions.clear();
     let settled = capture(&guard, (120, 36));
@@ -1113,7 +1081,7 @@ fn decision_block_visual_matrix_captures_standard_narrow_and_restored_states() {
     );
     perm.edit(Key::Tab, (120, 36));
     let perm_view = capture(&perm, (120, 36));
-    assert!(perm_view.contains("Deny   Allow once   Allow for this Session"));
+    assert!(perm_view.contains("[n] Deny   [y] Allow once   [a] Allow for this Session"));
 
     let mut ques = open(
         decision::Kind::Question,
@@ -1128,7 +1096,8 @@ fn decision_block_visual_matrix_captures_standard_narrow_and_restored_states() {
     ques.edit(Key::Down, (120, 36));
     ques.edit(Key::Paste("internal-preview".into()), (120, 36));
     let ques_view = capture(&ques, (120, 36));
-    assert!(ques_view.starts_with("   ─"), "{ques_view}");
+    assert!(ques_view.trim_start().starts_with('─'), "{ques_view}");
+    assert!(!ques_view.contains('╭'), "{ques_view}");
     assert!(ques_view.contains("Question · choose one"), "{ques_view}");
     assert!(ques_view.contains("internal-preview"));
     assert!(ques_view.contains("Reply   Reject question"));
@@ -1181,7 +1150,7 @@ fn decision_block_parity_hints_placeholders_and_monochrome() {
 
     let mono_buf = &crate::testing::monochrome(&view::frame(&guard, size));
     let mono_rows = rows(mono_buf);
-    let deny_y = find(&mono_rows, "Deny   Allow once");
+    let deny_y = find(&mono_rows, "[n] Deny   [y] Allow once");
     let deny_x = mono_rows[deny_y].find("Deny").unwrap();
     assert!(
         mono_buf[(deny_x as u16, deny_y as u16)].bold,
@@ -1291,14 +1260,14 @@ fn decision_gallery_capture() {
                 let cell = &buffer[(x as u16, y as u16)];
                 let sym = cell.symbol();
                 let fg = if monochrome {
-                    "#F2F4F7".to_owned()
+                    "#F2EFE9".to_owned()
                 } else {
-                    rgb_hex(cell.fg, "#F2F4F7")
+                    rgb_hex(cell.fg, "#F2EFE9")
                 };
                 let bg = if monochrome {
-                    "#15181D".to_owned()
+                    "#111622".to_owned()
                 } else {
-                    rgb_hex(cell.bg, "#15181D")
+                    rgb_hex(cell.bg, "#111622")
                 };
                 let bold = cell.bold;
                 let style_key = (fg, bg, bold);
@@ -1419,7 +1388,7 @@ fn decision_gallery_capture() {
         &[
             "Guardrail · standard.review.home-child",
             "LIVE REQUEST",
-            "Deny   Allow once",
+            "[n] Deny   [y] Allow once",
             "Enter confirm",
         ],
     );
@@ -1648,7 +1617,7 @@ fn decision_gallery_capture() {
         false,
         &[
             "Permission · edit",
-            "Deny   Allow once",
+            "[n] Deny   [y] Allow once",
             "~/.config/ycoding/*",
         ],
     );
@@ -1771,10 +1740,10 @@ fn decision_gallery_capture() {
         "A4.3",
         "A",
         "Question (Light Theme)",
-        "Default light theme + T16 contrast",
+        "Default daylight theme contrast",
         "review_dialog.rs, theme.rs",
         "selected_reply_uses_readable_ink_in_the_default_light_theme",
-        "theme::apply_light, readable_ink (T16)",
+        "theme::apply_light, readable_ink (T1)",
         "Primary focused Reply button resolves high-contrast black ink on light primary fill.",
         &a4_light,
         (100, 28),

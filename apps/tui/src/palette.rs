@@ -119,6 +119,15 @@ pub(crate) enum Command {
     HalfPageDown,
     Chrome,
     IsolatedBrowser,
+    Board,
+    FocusSheet,
+    UnitTimeline,
+    BoardToggle,
+    Details,
+    Usage,
+    GateAllowOnce,
+    GateAllowSession,
+    GateDeny,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -142,6 +151,7 @@ enum Scope {
     Project,
     ProjectComposer,
     Home,
+    Gate,
 }
 
 struct Entry {
@@ -179,6 +189,72 @@ const fn described(mut entry: Entry, description: &'static str) -> Entry {
 }
 
 const ENTRIES: &[Entry] = &[
+    described(
+        entry(
+            Command::GateAllowOnce,
+            "Allow once",
+            "Gate",
+            &[],
+            "",
+            Scope::Gate,
+        ),
+        "approve the pending request",
+    ),
+    described(
+        entry(
+            Command::GateAllowSession,
+            "Allow for this Session",
+            "Gate",
+            &[],
+            "",
+            Scope::Gate,
+        ),
+        "trust it for this Session",
+    ),
+    described(
+        entry(Command::GateDeny, "Deny", "Gate", &[], "", Scope::Gate),
+        "reject the request",
+    ),
+    entry(
+        Command::Board,
+        "Board",
+        "View",
+        &["board"],
+        "⌃x 1",
+        Scope::Session,
+    ),
+    entry(
+        Command::FocusSheet,
+        "Focus Sheet",
+        "View",
+        &["focus"],
+        "⌃x 2",
+        Scope::Session,
+    ),
+    entry(
+        Command::UnitTimeline,
+        "Timeline",
+        "View",
+        &["units"],
+        "⌃x 3",
+        Scope::Session,
+    ),
+    entry(
+        Command::BoardToggle,
+        "Toggle Board and Focus Sheet",
+        "View",
+        &[],
+        "⌃x f",
+        Scope::Session,
+    ),
+    entry(
+        Command::Details,
+        "Toggle details",
+        "View",
+        &["details"],
+        "⌃x D",
+        Scope::Session,
+    ),
     entry(
         Command::RetrySend,
         "Retry send",
@@ -636,10 +712,21 @@ const ENTRIES: &[Entry] = &[
     entry(
         Command::GoalToggle,
         "Goal: off (toggle on)",
-        "Session",
+        "Autonomy",
         &[],
         "",
         Scope::Session,
+    ),
+    described(
+        entry(
+            Command::Usage,
+            "Usage",
+            "Usage",
+            &["usage"],
+            "⌃x ⇧u",
+            Scope::Always,
+        ),
+        "tokens, cost and quota",
     ),
     entry(
         Command::Compact,
@@ -903,7 +990,7 @@ const ENTRIES: &[Entry] = &[
     entry(
         Command::Approval,
         "Autonomous",
-        "Session",
+        "Autonomy",
         &[],
         "",
         Scope::Session,
@@ -911,7 +998,7 @@ const ENTRIES: &[Entry] = &[
     entry(
         Command::GoalSet,
         "Set autonomous goal",
-        "Session",
+        "Autonomy",
         &["goal"],
         "",
         Scope::Always,
@@ -919,7 +1006,7 @@ const ENTRIES: &[Entry] = &[
     entry(
         Command::ApprovalManual,
         "Set approval mode to Always Ask",
-        "Session",
+        "Autonomy",
         &["always-ask"],
         "",
         Scope::Always,
@@ -927,7 +1014,7 @@ const ENTRIES: &[Entry] = &[
     entry(
         Command::ApprovalApproveForMe,
         "Set approval mode to Approve for me",
-        "Session",
+        "Autonomy",
         &["approve-for-me"],
         "",
         Scope::Always,
@@ -935,7 +1022,7 @@ const ENTRIES: &[Entry] = &[
     entry(
         Command::ApprovalAuto,
         "Set approval mode to Auto",
-        "Session",
+        "Autonomy",
         &["auto"],
         "",
         Scope::Always,
@@ -943,7 +1030,7 @@ const ENTRIES: &[Entry] = &[
     entry(
         Command::Defer,
         "Toggle deferred reviews",
-        "Session",
+        "Autonomy",
         &["defer"],
         "",
         Scope::Always,
@@ -951,7 +1038,7 @@ const ENTRIES: &[Entry] = &[
     entry(
         Command::Sandbox,
         "Toggle execution sandbox",
-        "Session",
+        "Autonomy",
         &["sandbox"],
         "",
         Scope::Always,
@@ -1097,7 +1184,32 @@ const ENTRIES: &[Entry] = &[
     ),
 ];
 
-const PROMOTED: &[Command] = &[Command::Sessions, Command::Models, Command::Settings];
+/// The request action a Gate command settles.
+pub(crate) fn gate_label(command: Command) -> Option<&'static str> {
+    match command {
+        Command::GateAllowOnce => Some("Allow once"),
+        Command::GateAllowSession => Some("Allow for this Session"),
+        Command::GateDeny => Some("Deny"),
+        _ => None,
+    }
+}
+
+/// The oldest pending request with a gate action: the one the Gate section settles.
+pub(crate) fn pending_gate(app: &App) -> Option<(String, Vec<&'static str>)> {
+    app.decisions_by_arrival().into_iter().find_map(|request| {
+        let actions = request
+            .actions
+            .iter()
+            .copied()
+            .filter(|action| {
+                crate::sheet::GATE_BINDINGS
+                    .iter()
+                    .any(|(label, _)| label == action)
+            })
+            .collect::<Vec<_>>();
+        (!actions.is_empty()).then(|| (request.identity.id().to_owned(), actions))
+    })
+}
 
 pub(crate) fn route_enabled(app: &App, command: Command) -> bool {
     match command {
@@ -1139,6 +1251,9 @@ fn available(app: &App) -> impl Iterator<Item = &'static Entry> {
         Scope::Drafted => drafted,
         Scope::EditorSelection => app.can_clear_editor_selection(),
         Scope::Stashed => stashed,
+        Scope::Gate => gate_label(entry.command).is_some_and(|label| {
+            pending_gate(app).is_some_and(|(_, actions)| actions.contains(&label))
+        }),
         Scope::Home => !session,
     })
 }
@@ -1165,15 +1280,25 @@ fn slashable(app: &App) -> impl Iterator<Item = &'static Entry> {
         | Scope::HistoryError
         | Scope::SendRetry
         | Scope::SendRecovery
-        | Scope::ProjectComposer => false,
+        | Scope::ProjectComposer
+        | Scope::Gate => false,
     })
 }
 
-pub(crate) fn options(app: &App, width: usize) -> (Vec<SelectOption>, Vec<usize>, Vec<Command>) {
+/// The palette's leading groups in their reading order; every other group follows in catalog order.
+const LEADING: [&str; 5] = ["Gate", "View", "Session", "Autonomy", "Usage"];
+
+pub(crate) fn options(app: &App) -> (Vec<SelectOption>, Vec<Command>) {
     let mut entries = available(app)
         .filter(|entry| crate::history::listed(app, entry.command))
         .filter(|entry| crate::system::listed(app, entry.command))
         .collect::<Vec<_>>();
+    entries.sort_by_key(|entry| {
+        LEADING
+            .iter()
+            .position(|category| *category == entry.category)
+            .unwrap_or(LEADING.len())
+    });
     if app.id.is_none() {
         let (prompt, rest) = entries
             .into_iter()
@@ -1187,7 +1312,7 @@ pub(crate) fn options(app: &App, width: usize) -> (Vec<SelectOption>, Vec<usize>
     let mut options: Vec<_> = entries
         .iter()
         .map(|entry| SelectOption {
-            title: if entry.command == Command::Sidebar && !crate::rail::visible(app, width) {
+            title: if entry.command == Command::Sidebar && !crate::rail::visible(app) {
                 "Show sidebar".into()
             } else if let Some(title) = crate::actions::title(app, entry.command)
                 .or_else(|| crate::history::title(app, entry.command))
@@ -1209,16 +1334,8 @@ pub(crate) fn options(app: &App, width: usize) -> (Vec<SelectOption>, Vec<usize>
                 .collect::<Vec<_>>()
                 .join(" "),
             footer: footer(app, entry),
-            status: matches!(
-                entry.command,
-                Command::Sidebar | Command::KeepAwake | Command::RemoteToggle
-            ),
             current: false,
         })
-        .collect();
-    let promoted = PROMOTED
-        .iter()
-        .filter_map(|command| entries.iter().position(|entry| entry.command == *command))
         .collect();
     let mut commands: Vec<_> = entries.iter().map(|entry| entry.command).collect();
     for (package, manifest) in app.frontend_manifests().iter().enumerate() {
@@ -1229,13 +1346,12 @@ pub(crate) fn options(app: &App, width: usize) -> (Vec<SelectOption>, Vec<usize>
                 category: "Extensions".into(),
                 keywords: format!("{} {}", manifest.id, route.name),
                 footer: String::new(),
-                status: false,
                 current: false,
             });
             commands.push(Command::FrontendRoute(package, index));
         }
     }
-    (options, promoted, commands)
+    (options, commands)
 }
 
 fn footer(app: &App, entry: &Entry) -> String {
@@ -1245,6 +1361,13 @@ fn footer(app: &App, entry: &Entry) -> String {
         Command::RemoteToggle => crate::services::remote_palette_status(app),
         Command::Projects if app.id.is_none() => String::new(),
         Command::Help if shown == app.keymap.led("⌃x ?") => String::new(),
+        Command::GateAllowOnce | Command::GateAllowSession | Command::GateDeny => {
+            crate::sheet::GATE_BINDINGS
+                .iter()
+                .find(|(label, _)| Some(*label) == gate_label(entry.command))
+                .and_then(|(_, binding)| crate::atelier::key_label(app, binding))
+                .unwrap_or_default()
+        }
         _ => shown,
     }
 }
@@ -1296,8 +1419,8 @@ mod tests {
     }
 
     fn shown(app: &App) -> Vec<[String; 5]> {
-        let (options, _, _) = options(app, 110);
-        let view = crate::dialog::View::new(&options, "", &[]);
+        let (options, _) = options(app);
+        let view = crate::dialog::View::new(&options, "");
         view.order
             .iter()
             .map(|&index| &options[index])
@@ -1339,14 +1462,7 @@ mod tests {
             session(rows.iter().map(|row| row.to_vec()).collect()),
             session(bun.clone())
         );
-        let (listed, promoted, commands) = options(&app, 110);
-        assert_eq!(
-            promoted
-                .iter()
-                .map(|&index| listed[index].title.as_str())
-                .collect::<Vec<_>>(),
-            ["Switch session", "Switch model", "Open settings"]
-        );
+        let (_, commands) = options(&app);
         assert!(commands.contains(&Command::Chrome));
         assert_eq!(slash(&app, "daybreak"), Some(Command::Daybreak));
         let mut session = home();

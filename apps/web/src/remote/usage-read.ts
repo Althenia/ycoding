@@ -1,4 +1,4 @@
-import type { RemoteUsageBreakdown, RemoteUsageCost, RemoteUsageForecast, RemoteUsagePromptCostsValue, RemoteUsageTaskCostsValue } from "@ycoding-ai/remote"
+import type { RemoteUsageBreakdown, RemoteUsageCost, RemoteUsageForecast, RemoteUsageMetrics, RemoteUsagePromptCostsValue, RemoteUsageTaskCostsValue } from "@ycoding-ai/remote"
 
 const record = (value: unknown): value is Record<string, unknown> => typeof value === "object" && value !== null && !Array.isArray(value)
 const count = (value: unknown): value is number => typeof value === "number" && Number.isSafeInteger(value) && value >= 0
@@ -30,6 +30,16 @@ export function readPromptCosts(value: unknown): RemoteUsagePromptCostsValue["da
   if (!record(value) || !Array.isArray(value.units) || value.units.length > 100 || !breakdown(value.unattributed) ||
     value.history !== "retained" && value.history !== "partial" || !value.units.every((item) => unit(item) && record(item) && record(item.anchor) && typeof item.anchor.sessionID === "string" && typeof item.anchor.inputID === "string")) return undefined
   return value as RemoteUsagePromptCostsValue["data"]
+}
+
+export type SessionUsageTotal = Pick<RemoteUsageMetrics, "cost" | "costCoverage">
+
+/** The open Session's own total from a `session.usageReport` read; descendant scopes and malformed coverage read as absent. */
+export function readSessionUsage(value: unknown): SessionUsageTotal | undefined {
+  if (!record(value) || !record(value.data) || value.data.scope !== "session" || !record(value.data.total)) return undefined
+  const cost = value.data.total.cost, coverage = value.data.total.costCoverage
+  if (cost !== undefined && !amount(cost) || coverage !== undefined && !(record(coverage) && count(coverage.pricedRequests) && count(coverage.unpricedRequests))) return undefined
+  return { ...(typeof cost === "number" ? { cost } : {}), ...(record(coverage) ? { costCoverage: { pricedRequests: Number(coverage.pricedRequests), unpricedRequests: Number(coverage.unpricedRequests) } } : {}) }
 }
 
 export function readTaskCosts(value: unknown): RemoteUsageTaskCostsValue["data"] | undefined {

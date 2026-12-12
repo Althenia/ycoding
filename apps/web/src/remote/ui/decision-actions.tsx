@@ -10,8 +10,8 @@ export function DecisionActions(props: {
 }): JSX.Element {
   const allowDisabled = () => props.disabled || props.allowDisabled === true
   return <div class="request__actions">
-    <button type="button" class="button button--ghost button--small" disabled={props.disabled} onClick={() => props.decide("reject")}>Deny</button>
-    <button type="button" class="button button--ghost button--small" disabled={allowDisabled()} onClick={() => props.decide("once")}>Allow once</button>
-    <Show when={props.session}><button type="button" class="button button--ghost button--small" disabled={allowDisabled()} onClick={() => props.decide("always")}>Allow for this Session</button></Show>
+    <button type="button" class="button button--ghost button--small" data-decision-key="n" disabled={props.disabled} onClick={() => props.decide("reject")}>Deny</button>
+    <button type="button" class="button button--ghost button--small" data-decision-key="y" disabled={allowDisabled()} onClick={() => props.decide("once")}>Allow once</button>
+    <Show when={props.session}><button type="button" class="button button--ghost button--small" data-decision-key="a" disabled={allowDisabled()} onClick={() => props.decide("always")}>Allow for this Session</button></Show>
   </div>
 }

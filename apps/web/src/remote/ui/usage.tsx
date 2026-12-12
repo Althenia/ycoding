@@ -24,7 +24,7 @@ const columns = [
   { key: "output", label: "Output" }, { key: "reasoning", label: "Reasoning" }, { key: "cacheRead", label: "Cache read" }, { key: "cacheWrite", label: "Cache write" }, { key: "cost", label: "Cost" },
 ] as const
 const count = (value: number) => new Intl.NumberFormat().format(value)
-const distributionColors = ["var(--yc-green-ink)", "var(--yc-amber-ink)", "var(--yc-ink-secondary)", "var(--yc-mint-graphic)", "var(--yc-line-field)"]
+const distributionColors = ["var(--yc-accent-ink)", "var(--yc-warning-ink)", "var(--yc-ink-secondary)", "var(--yc-success-graphic)", "var(--yc-line-field)"]
 const tileIDs = ["today", "yesterday", "last30"] as const
 const tileLabels = { today: "Today", yesterday: "Yesterday", last30: "Last 30 days" }
 export function UsagePage(props: { readonly active?: boolean }) {

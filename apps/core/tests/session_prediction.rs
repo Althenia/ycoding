@@ -176,9 +176,10 @@ async fn request_returns_the_suggestion_publishes_it_and_includes_a_trimmed_boun
         assert_eq!(text(&field(&message, "assistant")), "The build is fixed.");
         assert_eq!(field(&message, "memory"), JsonValue::Array(vec![]));
         assert_eq!(text(&field(&message, "hint")), "cover the regression tests");
-        assert!(f.helper_system(0).contains(
-            "An optional hint is the user's guidance for what the next message should be about"
-        ));
+        assert!(
+            f.helper_system(0)
+                .contains(ycoding_core::resources::agent::prompts::PREDICTION.trim())
+        );
 
         let blank = service
             .request(

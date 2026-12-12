@@ -303,7 +303,7 @@ mod tests {
     }
 
     fn titles(app: &App) -> Vec<String> {
-        crate::palette::options(app, 110)
+        crate::palette::options(app)
             .0
             .into_iter()
             .map(|option| option.title)
@@ -421,9 +421,9 @@ mod tests {
             app.transcript.clock = Some(clock);
             encode(&view::frame(app, size), (0, 0, size.0, size.1))
         };
-        assert_ne!(render(&mut app, 100_000), render(&mut app, 100_080));
+        assert_ne!(render(&mut app, 100_100), render(&mut app, 100_180));
         app.apply_settings(Settings::with(json!({"animations": false})));
-        assert_eq!(render(&mut app, 100_000), render(&mut app, 100_080));
+        assert_eq!(render(&mut app, 100_100), render(&mut app, 100_180));
     }
 
     #[test]
@@ -466,7 +466,7 @@ mod tests {
         let bun = crate::testing::fixture("palette-catalog-session.tsv");
         let mut app = crate::browse::sample();
         app.apply_settings(Settings::with(json!({"theme": {"mode": "system"}})));
-        let options = crate::palette::options(&app, 110).0;
+        let options = crate::palette::options(&app).0;
         for title in [
             "Find in loaded history",
             "Session skills",

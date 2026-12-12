@@ -3,6 +3,7 @@ import { createRemoteHttp } from "../src/remote/http"
 import { createRemoteStore } from "../src/remote/store"
 import { createRemoteTransport } from "../src/remote/transport"
 import { usageSlots } from "../src/remote/ui/team-model"
+import { sessionCostText } from "../src/remote/ui/status-footer-model"
 import { accountingPresentation } from "../src/remote/ui/usage-accounting"
 import { accountedTask } from "./usage-fixture"
 import { startRelayDouble, waitFor } from "./relay-double"
@@ -154,5 +155,49 @@ test("a connector without task costs shows the update state once and is not aske
     await Bun.sleep(40); await clock.advanceBy(10_000); await Bun.sleep(20)
     expect(relay.requests.filter((request) => request.operation === "session.taskCosts")).toHaveLength(1)
     expect(store.state().team?.tasks.every((entry) => entry.accountingUnavailable !== true)).toBe(true)
+  } finally { store.dispose(); await relay.stop() }
+})
+
+test("the open Session reads its own usage total, rereads after usage changes once per interval, qualifies a failed lookup and hides when unsupported", async () => {
+  const source = { cost: 0.14, unpriced: 0, failed: false, supported: true }
+  const relay = await startRelayDouble({ handler: (request) => {
+    if (request.operation !== "session.usageReport") return "default"
+    if (!source.supported) return { ok: false, code: "unknown_operation", message: "Unknown operation" }
+    if (source.failed) return { ok: false, code: "internal_error", message: "Unavailable" }
+    return { ok: true, value: { data: { group: "model", rows: [], rowCount: 1, scope: "session", total: { logical: 3, physical: 3, helpers: 0, continued: 0, fallback: 0,
+      tokens: fixtureTokens, cost: source.cost, costProvenance: "recorded", costCoverage: { pricedRequests: 3 - source.unpriced, unpricedRequests: source.unpriced } } } } }
+  } })
+  const clock = createRemoteStoreClock()
+  const store = createRemoteStore({ http: createRemoteHttp({ baseURL: relay.httpURL }), createTransport: (id, handlers, fence) => createRemoteTransport({ ...fence, url: relay.wsURL(id), handlers }), schedule: clock.schedule, monotonicNow: clock.now })
+  const settle = async (expected: () => boolean) => { for (let attempt = 0; attempt < 200 && !expected(); attempt += 1) { await clock.advanceBy(100); await Bun.sleep(5) } }
+  const reads = () => relay.requests.filter((request) => request.operation === "session.usageReport")
+  const text = () => store.state().sessionUsage?.sessionID === "ses_a" ? sessionCostText(store.state().sessionUsage?.total, store.state().sessionUsage?.unavailable) : undefined
+  const usage = (id: string) => relay.pushEvent("ses_a", { id, created: 10, type: "session.usage.updated", data: { sessionID: "ses_a", cost: source.cost, tokens: fixtureTokens } })
+  try {
+    await store.load(); await waitFor(() => store.state().transport.kind === "open"); await store.selectSession("ses_a")
+    await settle(() => text() === "$0.14")
+    expect(text()).toBe("$0.14")
+    expect(reads().map((request) => [request.sessionID, request.input])).toEqual([["ses_a", { group: "model", scope: "session", limit: 1 }]])
+    source.cost = 0.2; source.unpriced = 1
+    usage("evt_usage_1")
+    await settle(() => text() === "$0.20 · incomplete")
+    expect(text()).toBe("$0.20 · incomplete")
+    expect(reads()).toHaveLength(2)
+    source.failed = true
+    usage("evt_usage_2")
+    await settle(() => store.state().sessionUsage?.unavailable === true)
+    expect(text()).toBe("$0.20 · incomplete")
+    source.failed = false; source.unpriced = 0
+    usage("evt_usage_3")
+    await settle(() => text() === "$0.20")
+    expect(text()).toBe("$0.20")
+    source.supported = false
+    usage("evt_usage_4")
+    await settle(() => store.state().sessionUsage === undefined)
+    expect(text()).toBeUndefined()
+    const before = reads().length
+    usage("evt_usage_5")
+    await clock.advanceBy(10_000); await Bun.sleep(20)
+    expect(reads()).toHaveLength(before)
   } finally { store.dispose(); await relay.stop() }
 })

@@ -21,6 +21,7 @@ import {
   readTeamCue,
   noticeSummary,
   formatPartDuration,
+  toolElapsed,
   sessionStatusLabel,
   sessionStatusTimed,
   toolSummary,
@@ -2037,4 +2038,13 @@ describe("lifecycle events", () => {
     const quiet = applyLifecycleEvent(applyLifecycleEvent(base(), recorded("lc_c", 20, "continue", "tool_results")), recorded("lc_a", 21, "complete", "answered"))
     expect(visibleTranscriptMessages(quiet.messages).map((message) => message.id)).toEqual(["u1", "a1"])
   })
+})
+
+test("a tool's elapsed time needs both a reported start and end, preferring when it began to run", () => {
+  const tool = { kind: "tool", callID: "c", name: "shell", status: "completed", content: [] } as const
+  expect(toolElapsed({ ...tool, started: 1_000, completed: 4_000 })).toBe(3_000)
+  expect(toolElapsed({ ...tool, started: 1_000, ran: 2_500, completed: 4_000 })).toBe(1_500)
+  expect(toolElapsed({ ...tool, completed: 4_000 })).toBeUndefined()
+  expect(toolElapsed({ ...tool, started: 1_000 })).toBeUndefined()
+  expect(toolElapsed({ ...tool, started: 5_000, completed: 4_000 })).toBeUndefined()
 })

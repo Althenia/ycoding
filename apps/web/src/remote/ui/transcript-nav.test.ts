@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test"
 import { estimateRowHeight, rowKey } from "./transcript-nav"
-import { followState, navigationTargets, pillClearance, promptPreview, promptTicks, promptsInView, sameSet } from "./transcript-rail"
+import { folioSummary, followState, navigationTargets, pillClearance, promptPreview, promptTicks, promptsInView, sameSet } from "./transcript-rail"
 
 test("follows only near the end, yields to user scroll, and resets for another Session", () => {
   expect(followState(true, { kind: "scroll", distance: 48 })).toBe(true)
@@ -37,17 +37,23 @@ test("estimates rows so the compaction divider keeps its reserved height before 
   expect(estimateRowHeight(undefined)).toBeGreaterThan(0)
 })
 
-test("reserves a turn head's height for unmeasured user and assistant rows", () => {
-  expect(estimateRowHeight({ kind: "user", id: "u", text: "", state: "consumed", created: 1 })).toBeGreaterThanOrEqual(64)
-  expect(estimateRowHeight({ kind: "assistant", id: "a", parts: [], created: 1 })).toBeGreaterThanOrEqual(176)
+test("reserves a Focus row's spacing for unmeasured prompt and reply rows", () => {
+  expect(estimateRowHeight({ kind: "user", id: "u", text: "", state: "consumed", created: 1 })).toBeGreaterThanOrEqual(144)
+  expect(estimateRowHeight({ kind: "assistant", id: "a", parts: [], created: 1 })).toBeGreaterThanOrEqual(192)
 })
 
-test("ticks only user prompts, in order, from any row shape", () => {
-  const rows = [{ id: "a", kind: "user", text: "first" }, { id: "b", kind: "assistant", text: "reply" }, { id: "c", kind: "compaction", text: "" }, { id: "d", kind: "user", text: "second" }]
+test("ticks only user prompts, in order, each holding the events up to the next prompt", () => {
+  const rows = [{ id: "z", kind: "tool", text: "orphan" }, { id: "a", kind: "user", text: "first" }, { id: "b", kind: "tool", text: "done" }, { id: "c", kind: "compaction", text: "" }, { id: "e", kind: "tool", text: "failed" }, { id: "d", kind: "user", text: "second" }, { id: "f", kind: "tool", text: "running" }]
   const pick = (row: (typeof rows)[number]) => row.kind === "user" ? { id: row.id, text: row.text } : undefined
-  expect(promptTicks(rows, pick)).toEqual([{ id: "a", text: "first" }, { id: "d", text: "second" }])
-  expect(promptTicks([], pick)).toEqual([])
-  expect(promptTicks(rows.filter((row) => row.kind !== "user"), pick)).toEqual([])
+  const events = (row: (typeof rows)[number]) => row.kind === "tool" ? [row.text === "done" ? "done" as const : row.text === "failed" ? "failed" as const : "running" as const] : []
+  expect(promptTicks(rows, pick, events)).toEqual([{ id: "a", text: "first", dots: ["done", "failed"] }, { id: "d", text: "second", dots: ["running"] }])
+  expect(promptTicks([], pick, events)).toEqual([])
+  expect(promptTicks(rows.filter((row) => row.kind !== "user"), pick, events)).toEqual([])
+})
+
+test("a folio summary counts running, failed and done events", () => {
+  expect(folioSummary(["done", "failed", "done", "running"])).toBe("1 running · 1 failed · 2 done")
+  expect(folioSummary([])).toBe("")
 })
 
 test("marks as active exactly the prompts that intersect the scroll viewport", () => {

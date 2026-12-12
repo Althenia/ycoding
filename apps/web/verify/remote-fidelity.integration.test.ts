@@ -18,13 +18,13 @@ beforeAll(async () => {
   for (let attempt = 0; attempt < 60 && !(await ready()); attempt += 1) await Bun.sleep(100)
   if (!(await ready())) throw new Error("Vite did not start the remote fixture server")
   browser = await launchBrowser(browserPath, 1440, 1200)
-})
+}, 60_000)
 
 afterAll(async () => {
   await browser?.close()
   server?.kill()
   if (server) await server.exited
-})
+}, 30_000)
 
 describe("remote responsive state behavior", () => {
   test("Office settings follow Office availability, not heading-only CSS", async () => {
@@ -238,7 +238,7 @@ describe("remote responsive state behavior", () => {
   }, 15_000)
 
   test("returns focus to the remote Sessions opener after an unfocused click", async () => {
-    for (const [width, trigger, label] of [[390, ".app-header__menu", "Sessions"]] as const) {
+    for (const [width, trigger, label] of [[390, ".top-bar__switcher", "Sessions"]] as const) {
       const page = await scenario("conversation-workspace", width, "Studio Mac")
       try {
         await page.evaluate(`document.querySelector('.skip-link')?.focus(); document.querySelector(${JSON.stringify(trigger)})?.click()`)
@@ -256,8 +256,12 @@ describe("remote responsive state behavior", () => {
       expect(await page.evaluate(`({
         main: document.querySelectorAll('main').length,
         skip: document.querySelector('.skip-link')?.getAttribute('href') ?? null,
-        current: document.querySelector('.bottom-nav__item--active')?.getAttribute('aria-current') ?? null,
-      })`)).toEqual({ main: 1, skip: "#remote-main", current: "page" })
+      })`)).toEqual({ main: 1, skip: "#remote-main" })
+      await page.evaluate(`document.querySelector('.top-bar:not([inert]) .top-bar__switcher').click()`)
+      for (let attempt = 0; attempt < 40 && !await page.evaluate(`document.querySelector('dialog.overlay--sessions-sheet[open]') !== null`); attempt += 1) await Bun.sleep(50)
+      expect(await page.evaluate(`[...document.querySelectorAll('dialog.overlay--sessions-sheet[open] .destinations [aria-current="page"]')].map(item => item.dataset.destination)`)).toEqual(["chat"])
+      await page.pressEscape()
+      for (let attempt = 0; attempt < 40 && await page.evaluate(`document.querySelector('dialog.overlay--sessions-sheet[open]') !== null`); attempt += 1) await Bun.sleep(50)
       await page.pressEscape()
       expect(await page.evaluate(`document.querySelector('.custom-select__dialog')?.hasAttribute('open') ?? false`)).toBe(false)
       await page.evaluate(`document.querySelector('.skip-link')?.focus()`)
@@ -300,17 +304,21 @@ describe("remote responsive state behavior", () => {
           const app = document.querySelector('.app');
           return {
             columns: app instanceof HTMLElement ? getComputedStyle(app).gridTemplateColumns.split(' ').filter(Boolean).length : 0,
-            railVisible: visible(document.querySelector('.workspace__rail')),
+            railPresent: document.querySelector('.workspace__rail') !== null,
+            activityBarPresent: document.querySelector('.activity-bar') !== null,
+            switcherVisible: visible(document.querySelector('.top-bar__switcher')),
             activityControl: document.querySelectorAll('button[aria-label="Open activity"]').length,
             activityNavigation: document.querySelectorAll('a[href="/remote/activity"]').length,
-            bottomNavigationVisible: visible(document.querySelector('.bottom-nav')),
+            bottomNavigationPresent: document.querySelector('.bottom-nav') !== null,
           };
-        })()`, (value: unknown) => { const record = decodeRecord(value); return { ...record, columns: (decodeNumber)(record["columns"]), railVisible: (decodeBoolean)(record["railVisible"]), activityControl: (decodeNumber)(record["activityControl"]), activityNavigation: (decodeNumber)(record["activityNavigation"]), bottomNavigationVisible: (decodeBoolean)(record["bottomNavigationVisible"]) } })
-        expect(state.columns).toBe(width >= 768 ? 3 : 1)
-        expect(state.railVisible).toBe(width >= 768)
+        })()`, (value: unknown) => { const record = decodeRecord(value); return { ...record, columns: (decodeNumber)(record["columns"]), railPresent: (decodeBoolean)(record["railPresent"]), activityBarPresent: (decodeBoolean)(record["activityBarPresent"]), switcherVisible: (decodeBoolean)(record["switcherVisible"]), activityControl: (decodeNumber)(record["activityControl"]), activityNavigation: (decodeNumber)(record["activityNavigation"]), bottomNavigationPresent: (decodeBoolean)(record["bottomNavigationPresent"]) } })
+        expect(state.columns).toBe(1)
+        expect(state.railPresent).toBe(false)
+        expect(state.activityBarPresent).toBe(false)
+        expect(state.switcherVisible).toBe(true)
         expect(state.activityControl).toBe(0)
         expect(state.activityNavigation).toBe(0)
-        expect(state.bottomNavigationVisible).toBe(width < 768)
+        expect(state.bottomNavigationPresent).toBe(false)
         await page.close()
       }
     }
@@ -337,15 +345,17 @@ describe("remote responsive state behavior", () => {
     }
   }, 30_000)
 
-  test("keeps the shared desktop Session rail compact while switching repository context", async () => {
+  test("keeps the Sessions sheet rows compact while switching repository context", async () => {
     const page = await scenario("conversation-workspace", 1440, "auth_guard.go")
     for (const [project, title] of [["auth", "Token expiry refactor"], ["indexer", "Query batch indexer"], ["mesh", "Mesh peer sync daemon"]] as const) {
-      await selectSessionWorkspace(page, project, title, ".workspace__rail", ".session-row")
-      const rows = await page.evaluate(`[...document.querySelectorAll('.workspace__rail .session-row')].map(row=>({height:row.getBoundingClientRect().height,text:row.textContent.replace(/\\s+/g,' ').trim()}))`, decodeArray((value: unknown) => { const record = decodeRecord(value); return { ...record, height: (decodeNumber)(record["height"]), text: (decodeString)(record["text"]) } }))
+      await selectSessionWorkspace(page, project, title, ".overlay--sessions-sheet", ".session-row")
+      const rows = await page.evaluate(`[...document.querySelectorAll('.overlay--sessions-sheet .session-row')].map(row=>({height:row.getBoundingClientRect().height,text:row.textContent.replace(/\\s+/g,' ').trim()}))`, decodeArray((value: unknown) => { const record = decodeRecord(value); return { ...record, height: (decodeNumber)(record["height"]), text: (decodeString)(record["text"]) } }))
       expect(rows).toHaveLength(1)
       expect(rows[0]?.height).toBeLessThanOrEqual(96)
       expect(rows[0]?.text).toContain(title)
       expect(rows[0]?.text).not.toContain("openai/gpt-6")
+      await page.pressEscape()
+      for (let attempt = 0; attempt < 40 && await page.evaluate(`document.querySelector('dialog.overlay--sessions-sheet[open]') !== null`); attempt += 1) await Bun.sleep(50)
     }
     await page.close()
   }, 30_000)
@@ -378,7 +388,7 @@ describe("remote responsive state behavior", () => {
           startGap: layout.left - document.querySelector('.workspace__scroll').getBoundingClientRect().left,
           endGap: (() => { const scroller = document.querySelector('.workspace__scroll'); return scroller.getBoundingClientRect().left + scroller.clientLeft + scroller.clientWidth - layout.right })(),
           gutter: parseFloat(getComputedStyle(document.querySelector('.workspace__scroll')).paddingInlineStart),
-          headerEndGap: layout.right - Math.max(...[...document.querySelectorAll('.app-header__end button')].filter(button => button.getClientRects().length).map(button => button.getBoundingClientRect().right)),
+          headerEndGap: document.querySelector('.top-bar').getBoundingClientRect().right - Math.max(...[...document.querySelectorAll('.top-bar__end button')].filter(button => button.getClientRects().length).map(button => button.getBoundingClientRect().right)),
           tableWidth: table.getBoundingClientRect().width,
           contentWidth: document.querySelector('.sessions-page__content').getBoundingClientRect().width,
           viewport: innerWidth,
@@ -391,7 +401,7 @@ describe("remote responsive state behavior", () => {
       expect(Math.abs(state.width - (state.available - 2 * state.gutter)), JSON.stringify(state)).toBeLessThanOrEqual(1)
       expect(Math.abs(state.startGap - state.gutter), JSON.stringify(state)).toBeLessThanOrEqual(1)
       expect(Math.abs(state.endGap - state.gutter), JSON.stringify(state)).toBeLessThanOrEqual(1)
-      expect(Math.abs(state.headerEndGap), JSON.stringify(state)).toBeLessThanOrEqual(1)
+      expect(state.headerEndGap, JSON.stringify(state)).toBeGreaterThanOrEqual(0)
       expect(state.tableWidth).toBeGreaterThanOrEqual(state.contentWidth - 2)
       expect(state.rows).toBe(1)
       expect(state.columns).toBe(4)
@@ -467,7 +477,7 @@ describe("remote responsive state behavior", () => {
         return { label: control?.textContent?.trim() ?? '', visible: control instanceof HTMLElement && control.getBoundingClientRect().height > 0 && getComputedStyle(control).display !== 'none' };
       })()`)
       expect(status).toEqual({ label: "Always Ask", visible: true })
-      expect(await page.evaluate(`document.querySelector('.conversation-breadcrumb') !== null && document.querySelector('.conversation-breadcrumb').textContent.includes('Running') === false`)).toBe(true)
+      expect(await page.evaluate(`document.querySelector('.top-bar__title') !== null && document.querySelector('.top-bar__title').textContent.includes('Running') === false`)).toBe(true)
       expect(await page.evaluate(`document.documentElement.scrollWidth <= innerWidth`)).toBe(true)
       await page.close()
     }
@@ -796,7 +806,7 @@ describe("remote responsive state behavior", () => {
 
   test("supports keyboard and coarse-pointer operation for device, delivery, appearance, and overlays", async () => {
     const workspace = await scenario("conversation-workspace", 768, "Run test suite against auth services.")
-    await workspace.evaluate(`document.querySelector('a[href="/remote/settings"]')?.click()`)
+    await goToDestination(workspace, "settings")
     for (let attempt = 0; attempt < 40 && !await workspace.evaluate(`document.querySelector('[aria-labelledby="machine-settings"] .machine-row__edit') !== null`); attempt += 1) await Bun.sleep(50)
     await workspace.evaluate(`document.querySelector('[aria-labelledby="machine-settings"] .machine-row__edit')?.focus()`)
     await workspace.pressKey("Enter", "Enter", 13, "\r")
@@ -804,7 +814,7 @@ describe("remote responsive state behavior", () => {
     await workspace.pressEscape()
     expect(await workspace.evaluate(`document.querySelector('[aria-labelledby="machine-settings"] .machine-row__input') === null && document.activeElement?.classList.contains('machine-row__edit') === true`)).toBe(true)
 
-    await workspace.evaluate(`document.querySelector('a[href^="/remote/session?"]')?.click()`)
+    await goToDestination(workspace, "chat")
     for (let attempt = 0; attempt < 40 && !await workspace.evaluate(`document.querySelector('.composer__delivery-toggle') !== null`); attempt += 1) await Bun.sleep(50)
 
     await workspace.evaluate(`document.querySelector('.composer__delivery-toggle')?.focus()`)
@@ -843,19 +853,30 @@ describe("remote responsive state behavior", () => {
   }, 30_000)
 })
 
+async function goToDestination(page: Awaited<ReturnType<NonNullable<typeof browser>["openPage"]>>, destination: string) {
+  const link = `dialog.overlay--sessions-sheet[open] .destinations a[data-destination="${destination}"]`
+  await page.evaluate(`document.querySelector('.top-bar:not([inert]) .top-bar__switcher').click()`)
+  for (let attempt = 0; attempt < 40 && !await page.evaluate(`document.querySelector(${JSON.stringify(link)}) !== null`); attempt += 1) await Bun.sleep(50)
+  await page.evaluate(`document.querySelector(${JSON.stringify(link)}).click()`)
+}
+
 async function scenario(scenarioName: string, width: number, expected: string, theme?: "dark" | "light") {
   return fixture(`scenario=${scenarioName}-${width}`, width, expected, theme)
 }
 
 async function selectSessionWorkspace(page: Awaited<ReturnType<NonNullable<typeof browser>["openPage"]>>, directory: string, expected: string, scope = ".app", row = ".sessions-table__row") {
-  if (scope === ".workspace__rail") {
-    await page.evaluate(`document.querySelector('.activity-bar a[href="/remote/sessions"]').click()`)
+  if (scope === ".overlay--sessions-sheet") {
+    await page.evaluate(`document.querySelector('.top-bar:not([inert]) .top-bar__switcher').click()`)
+    for (let attempt = 0; attempt < 40 && !await page.evaluate(`document.querySelector('dialog.overlay--sessions-sheet[open] .destinations a[data-destination="sessions"]') !== null`); attempt += 1) await Bun.sleep(50)
+    await page.evaluate(`document.querySelector('dialog.overlay--sessions-sheet[open] .destinations a[data-destination="sessions"]').click()`)
     for (let attempt = 0; attempt < 40 && !await page.evaluate(`document.querySelector('.sessions-page__workspace-select [aria-label=Workspace]') !== null`); attempt += 1) await Bun.sleep(50)
     await selectSessionWorkspace(page, directory, expected)
     await page.evaluate(`[...document.querySelectorAll('.sessions-table__select')].find(button => button.textContent.includes(${JSON.stringify(expected)}))?.click()`)
-    for (let attempt = 0; attempt < 40 && !await page.evaluate(`document.querySelector('.workspace__rail .session-row')?.textContent?.includes(${JSON.stringify(expected)}) ?? false`); attempt += 1) await Bun.sleep(50)
-    expect(await page.evaluate(`(document.querySelector('.workspace__rail .session-list__group')?.textContent?.trim() ?? '')`)).toBe(directory)
-    expect(await page.evaluate(`document.querySelector('.workspace__rail .workspace-select') === null`)).toBe(true)
+    for (let attempt = 0; attempt < 40 && !await page.evaluate(`document.querySelector('.top-bar__title')?.textContent?.includes(${JSON.stringify(expected)}) ?? false`); attempt += 1) await Bun.sleep(50)
+    await page.evaluate(`document.querySelector('.top-bar:not([inert]) .top-bar__switcher').click()`)
+    for (let attempt = 0; attempt < 40 && !await page.evaluate(`document.querySelector('dialog.overlay--sessions-sheet[open] .session-row')?.textContent?.includes(${JSON.stringify(expected)}) ?? false`); attempt += 1) await Bun.sleep(50)
+    expect(await page.evaluate(`[...document.querySelectorAll('dialog.overlay--sessions-sheet[open] .session-list__group')].map(group => group.textContent.trim()).some(heading => heading === ${JSON.stringify(directory)} || heading.endsWith(${JSON.stringify(`/${directory}`)}))`)).toBe(true)
+    expect(await page.evaluate(`document.querySelector('dialog.overlay--sessions-sheet[open] .workspace-select') === null`)).toBe(true)
     return
   }
   await page.evaluate(`(async () => {

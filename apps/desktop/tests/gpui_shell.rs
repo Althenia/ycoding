@@ -1,22 +1,21 @@
 #![cfg(target_os = "macos")]
-use gpui::{Context, FocusHandle, TestAppContext, Window, div, prelude::*};
+use gpui::{Context, TestAppContext, Window, div, prelude::*};
 use std::{cell::RefCell, rc::Rc};
 use ycoding_desktop::{
-    gpui_view::{self, RailFilter},
+    gpui_view,
     ui::{self, Intent},
 };
 
 struct Shell {
     state: ui::State,
     actions: Rc<RefCell<Vec<Intent>>>,
-    focus: FocusHandle,
     interaction: gpui_view::TranscriptUi,
 }
 impl Render for Shell {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         let actions = self.actions.clone();
         let submit: Rc<dyn Fn(Intent)> = Rc::new(move |intent| actions.borrow_mut().push(intent));
-        let content = gpui_view::chat(
+        div().size_full().child(gpui_view::chat(
             &self.state,
             ycoding_desktop::presentation::Presentation {
                 thinking: true,
@@ -24,34 +23,17 @@ impl Render for Shell {
             },
             ycoding_desktop::presentation::shell_palette("dark", true),
             false,
-            submit.clone(),
+            submit,
             Rc::new(|_, _, _, _| {}),
             Rc::new(|_| {}),
             div().into_any_element(),
             &self.interaction,
-        )
-        .into_any_element();
-        gpui_view::workspace_shell(
-            &self.state,
-            &self.focus,
-            submit.clone(),
-            gpui_view::session_rail(
-                &self.state,
-                false,
-                RailFilter::All,
-                submit,
-                Rc::new(|_| {}),
-                ycoding_desktop::presentation::shell_palette("dark", true),
-            )
-            .into_any_element(),
-            content,
-            ycoding_desktop::presentation::shell_palette("dark", true),
-        )
+        ))
     }
 }
 
 #[gpui::test]
-fn shell_routes_navigation_and_pending_actions_to_the_same_controller(cx: &mut TestAppContext) {
+fn conversation_routes_pending_actions_to_the_controller(cx: &mut TestAppContext) {
     let mut state = ui::State::default();
     state.connection.phase = ui::ConnectionPhase::Ready {
         revision: 7,
@@ -87,32 +69,26 @@ fn shell_routes_navigation_and_pending_actions_to_the_same_controller(cx: &mut T
     let actions = Rc::new(RefCell::new(Vec::new()));
     let output = actions.clone();
     let (_, cx) = cx.add_window_view(move |window, cx| {
-        let focus = cx.focus_handle();
-        window.focus(&focus, cx);
+        let _ = (window, cx);
         Shell {
             state,
             actions: output,
-            focus,
             interaction: Default::default(),
         }
     });
-    cx.simulate_keystrokes("tab enter");
-    cx.simulate_keystrokes("tab shift-tab space");
-    for selector in ["new-chat", "Remove-msg_example"] {
-        let bounds = cx
-            .debug_bounds(selector)
-            .expect("visible controller action");
-        cx.simulate_click(bounds.center(), Default::default());
-    }
+    let bounds = cx
+        .debug_bounds("Remove-msg_example")
+        .expect("visible controller action");
+    cx.simulate_click(bounds.center(), Default::default());
     assert!(
-        matches!(&actions.borrow()[..], [Intent::Show(ui::Page::Chat), Intent::Show(ui::Page::Chat), Intent::NewChat, Intent::ChangePendingInput { revision: 7, session_id, message_id, action: ui::PendingInputAction::Remove }] if session_id == "ses_example" && message_id == "msg_example"),
+        matches!(&actions.borrow()[..], [Intent::ChangePendingInput { revision: 7, session_id, message_id, action: ui::PendingInputAction::Remove }] if session_id == "ses_example" && message_id == "msg_example"),
         "unexpected controller actions: {:?}",
         actions.borrow(),
     );
 }
 
 #[gpui::test]
-fn shell_retains_rail_and_pending_inputs_read_only_across_reconnect_gap(cx: &mut TestAppContext) {
+fn conversation_keeps_pending_inputs_read_only_across_the_reconnect_gap(cx: &mut TestAppContext) {
     let mut state = ui::State::default();
     state.connection.phase = ui::ConnectionPhase::Ready {
         revision: 7,
@@ -165,12 +141,10 @@ fn shell_retains_rail_and_pending_inputs_read_only_across_reconnect_gap(cx: &mut
     let actions = Rc::new(RefCell::new(Vec::new()));
     let output = actions.clone();
     let (view, cx) = cx.add_window_view(move |window, cx| {
-        let focus = cx.focus_handle();
-        window.focus(&focus, cx);
+        let _ = (window, cx);
         Shell {
             state,
             actions: output,
-            focus,
             interaction: Default::default(),
         }
     });
@@ -189,17 +163,11 @@ fn shell_retains_rail_and_pending_inputs_read_only_across_reconnect_gap(cx: &mut
                 cx.notify();
             });
         });
-        for selector in [
-            "new-chat",
-            "session-ses_example",
-            "pin-ses_example",
-            "Remove-msg_example",
-        ] {
-            let bounds = cx
-                .debug_bounds(selector)
-                .unwrap_or_else(|| panic!("{selector} should remain mounted during {phase:?}"));
-            cx.simulate_click(bounds.center(), Default::default());
-        }
+        let selector = "Remove-msg_example";
+        let bounds = cx
+            .debug_bounds(selector)
+            .unwrap_or_else(|| panic!("{selector} should remain mounted during {phase:?}"));
+        cx.simulate_click(bounds.center(), Default::default());
         assert!(
             actions.borrow().is_empty(),
             "stale/reconnecting clicks must not dispatch intents during {phase:?}: {:?}",
@@ -209,16 +177,123 @@ fn shell_retains_rail_and_pending_inputs_read_only_across_reconnect_gap(cx: &mut
 
     cx.update(|_, cx| {
         view.update(cx, |view, cx| {
-            if let ui::Read::Ready(page) = &mut view.state.sessions {
-                page.revision = 8;
+            if let ui::Read::Ready(pending) = &mut view.state.chat.pending_inputs {
+                pending.revision = 8;
             }
             cx.notify();
         });
     });
-    let row = cx.debug_bounds("session-ses_example").unwrap();
-    cx.simulate_click(row.center(), Default::default());
+    let remove = cx.debug_bounds("Remove-msg_example").unwrap();
+    cx.simulate_click(remove.center(), Default::default());
     assert!(matches!(
         &actions.borrow()[..],
-        [Intent::SelectSession { revision: 8, session_id }] if session_id == "ses_example"
+        [Intent::ChangePendingInput { revision: 8, session_id, message_id, action: ui::PendingInputAction::Remove }]
+            if session_id == "ses_example" && message_id == "msg_example"
     ));
+}
+
+#[cfg(feature = "visual-fixture")]
+static JOURNEYS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(feature = "visual-fixture")]
+#[test]
+fn view_shortcuts_and_tab_arrows_switch_views_from_the_focused_composer() {
+    let _serial = JOURNEYS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let executable = std::env::current_exe().expect("test executable");
+    let fixture = executable
+        .ancestors()
+        .map(|directory| directory.join("examples/visual_scene"))
+        .find(|example| example.is_file())
+        .expect("build the fixture first: cargo build --locked -p ycoding-desktop --features visual-fixture --example visual_scene");
+    let result = std::process::Command::new(fixture)
+        .args(["--view-keys", "1280x840"])
+        .output()
+        .expect("run the view key journey");
+    assert!(
+        result.status.success(),
+        "view key journey failed: {}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+}
+
+#[cfg(feature = "visual-fixture")]
+#[test]
+fn needs_you_pill_shows_the_pending_count_and_focuses_the_first_gate_on_click() {
+    let _serial = JOURNEYS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let executable = std::env::current_exe().expect("test executable");
+    let fixture = executable
+        .ancestors()
+        .map(|directory| directory.join("examples/visual_scene"))
+        .find(|example| example.is_file())
+        .expect("build the fixture first: cargo build --locked -p ycoding-desktop --features visual-fixture --example visual_scene");
+    let result = std::process::Command::new(fixture)
+        .args(["--needs-you", "1280x840"])
+        .output()
+        .expect("run the needs you journey");
+    assert!(
+        result.status.success(),
+        "needs you journey failed: {}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+}
+
+#[cfg(feature = "visual-fixture")]
+#[test]
+fn a_sheet_under_the_floating_composer_is_clickable_above_it_and_blocked_by_it() {
+    let _serial = JOURNEYS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let executable = std::env::current_exe().expect("test executable");
+    let fixture = executable
+        .ancestors()
+        .map(|directory| directory.join("examples/visual_scene"))
+        .find(|example| example.is_file())
+        .expect("build the fixture first: cargo build --locked -p ycoding-desktop --features visual-fixture --example visual_scene");
+    let result = std::process::Command::new(fixture)
+        .args(["--floating", "1280x840"])
+        .output()
+        .expect("run the floating composer journey");
+    assert!(
+        result.status.success(),
+        "floating composer journey failed: {}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+}
+
+#[cfg(feature = "visual-fixture")]
+fn run_journey(flag: &str) {
+    let _serial = JOURNEYS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let executable = std::env::current_exe().expect("test executable");
+    let fixture = executable
+        .ancestors()
+        .map(|directory| directory.join("examples/visual_scene"))
+        .find(|example| example.is_file())
+        .expect("build the fixture first: cargo build --locked -p ycoding-desktop --features visual-fixture --example visual_scene");
+    let result = std::process::Command::new(fixture)
+        .args([flag, "1280x840"])
+        .output()
+        .expect("run the journey");
+    assert!(
+        result.status.success(),
+        "{flag} journey failed: {}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+}
+
+#[cfg(feature = "visual-fixture")]
+#[test]
+fn a_timeline_event_opens_its_unit_in_the_focus_sheet_at_that_event() {
+    run_journey("--timeline-click");
+}
+
+#[cfg(feature = "visual-fixture")]
+#[test]
+fn a_landing_starter_card_fills_the_draft() {
+    run_journey("--landing-click");
 }

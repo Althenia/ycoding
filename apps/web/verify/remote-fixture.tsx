@@ -7,6 +7,7 @@
  * synthetic, so browser checks of layout, streaming, requests, and reconnect can
  * run without a hosted relay or credentials.
  */
+import { outputFirst } from "../src/remote/ui/output-first"
 import { accountedTask } from "../test/usage-fixture"
 import { render } from "solid-js/web"
 import { Show, onMount } from "solid-js"
@@ -29,6 +30,7 @@ import type {
 import { RemoteLimits, isRemoteLatencySample, noticePageValue, noticeSequence, type RemoteCapturedChangesPage, type RemoteDeviceInfo, type RemoteLatencySample, type RemoteNotice, type RemoteNoticeFrame } from "@ycoding-ai/remote"
 import { remoteScenario, type WireSession } from "./remote-scenarios"
 import { createProviderAuthFixture } from "./provider-auth-fixture"
+import { ATELIER_VIEW_KEY } from "../src/remote/ui/atelier-view"
 import type { FormAssessment } from "../src/remote/presentation/contracts"
 import { noResend } from "../test/transport-fence"
 import "../src/styles/tokens.css"
@@ -96,6 +98,9 @@ Object.assign(window, { remoteReleaseAttachments: () => attachmentGate.resolve()
 let inventoryHeld = accountParams.get("inventoryGate") === "1"
 const inventoryWaiters: (() => void)[] = []
 Object.assign(window, { remoteReleaseInventory: () => { inventoryHeld = false; inventoryWaiters.splice(0).forEach((release) => release()) } })
+const sessionView = accountParams.get("sessionView")
+if (sessionView !== "keep") window.localStorage.setItem(ATELIER_VIEW_KEY, sessionView === "board" || sessionView === "timeline" ? sessionView : "focus")
+if (accountParams.get("details") !== "folded") outputFirst.setAll(true)
 if (accountParams.get("presentation") !== "keep") {
   window.localStorage.setItem(WORKSPACE_PRESENTATION_KEY, accountParams.get("presentation") === "office" ? "office" : "conversation")
   window.localStorage.removeItem(OFFICE_PREFERENCES_KEY)
@@ -492,8 +497,9 @@ const guardrail = {
   reason: "Recursive deletion needs review",
 }
 const requestMode = accountParams.get("requests")
-const permissions = ledger ? (requestMode === "form" ? [permission] : []) : requestMode === "form" || questionFlow ? [] : remoteScenarioData?.permissions ?? [permission]
-const guardrails = requestMode === "form" || questionFlow || ledger ? [] : remoteScenarioData?.guardrails ?? [guardrail]
+const gatesCleared = accountParams.get("gates") === "none"
+const permissions = gatesCleared ? [] : ledger ? (requestMode === "form" ? [permission] : []) : requestMode === "form" || questionFlow ? [] : remoteScenarioData?.permissions ?? [permission]
+const guardrails = gatesCleared || requestMode === "form" || questionFlow || ledger ? [] : remoteScenarioData?.guardrails ?? [guardrail]
 let pendingInputs: readonly unknown[] = accountParams.get("queued") === "1" || ledger && accountParams.get("queued") !== "0"
   ? [{ id: "msg_queued", sessionID, type: "user", delivery: "queue", timeCreated: Date.now(), data: { text: ledger ? "Also check the light theme at 1800px." : "After that, also run the remote integration suite and report anything flaky." } }]
   : []
@@ -1161,6 +1167,7 @@ function createFixtureStore(): Fixture {
       storedLatency.unshift(...samples.map((sample) => ({ receivedAt: Date.now(), sample })))
       return { status: "ok", value: { accepted: samples.length } }
     }
+    if (remoteScenarioData?.capturedChanges !== undefined && operation === "session.capturedChanges.list") return { status: "ok", value: { data: targetSessionID === sessionID ? structuredClone(remoteScenarioData.capturedChanges) : [] } }
     if (responseProbe && operation === "session.capturedChanges.list") return { status: "ok", value: { data: structuredClone(responseCaptured) } }
     if (ledger && operation === "session.capturedChanges.list") return { status: "ok", value: { data: [
       { path: "apps/web/src/remote/ui/context-panel.css", additions: 31, deletions: 12 },
@@ -1368,6 +1375,11 @@ function createFixtureStore(): Fixture {
         return { status: "ok", value: { data: { data, summary: { total: data.length, active: running + waiting, running, waiting }, cursor: {} } } }
       }
       if (accountParams.get("team") === "unsupported") return { status: "failed", error: { code: "unknown_operation", message: "Unknown operation" } }
+      if (remoteScenarioData?.tasks !== undefined) {
+        const data = targetSessionID === sessionID ? remoteScenarioData.tasks.map((task) => ({ ...task, model, background: true, revision: 1, time: { created: ago(5), updated: ago(1), ...(task.state === "completed" ? { completed: ago(2) } : {}) } })) : []
+        const running = data.filter((task) => task.state === "running").length
+        return { status: "ok", value: { data: { data, summary: { total: data.length, active: running, running, waiting: 0 }, cursor: {} } } }
+      }
       const tasks = targetSessionID === sessionID && accountParams.get("team") !== "none" ? [{
         sessionID: "ses_child", parentID: sessionID, description: "Fix flaky suite", agent: "general", model, background: true,
         ...(teamSize === 5 ? { pinnedAt: ago(10) } : {}),
@@ -1487,6 +1499,10 @@ function createFixtureStore(): Fixture {
         } },
       }
     }
+    if (operation === "session.usageReport") return accountParams.get("sessionCost") === "none" ? { status: "failed", error: { code: "unknown_operation", message: "Unknown operation" } } : { status: "ok", value: { data: {
+      group: "model", rows: [], rowCount: 1, scope: "session",
+      total: { logical: 3, physical: 3, helpers: 0, continued: 0, fallback: 0, tokens: { input: 1200, output: 400, reasoning: 0, cache: { read: 0, write: 0 } },
+        cost: 0.14, costProvenance: "recorded", costCoverage: { pricedRequests: 3, unpricedRequests: 0 } } } } }
     if (operation === "session.autonomy.get") {
       if (createdSessions.has(targetSessionID)) return autonomyResponse({ mode: "normal" }, { permissions: "manual", guardrails: "manual", answers: "manual" })
       return autonomyResponse(remoteScenarioData?.autonomy ?? {
@@ -1506,7 +1522,7 @@ function createFixtureStore(): Fixture {
     } } }
     if (ledger && requestMode !== "form" && operation === "session.form.list") return { status: "ok", value: [] }
     if (operation === "session.form.list" && readingDecision && targetSessionID === sessionID) return { status: "ok", value: [readingForm] }
-    if (operation === "session.form.list" && questionHidden.value) return { status: "ok", value: [] }
+    if (operation === "session.form.list" && (questionHidden.value || gatesCleared)) return { status: "ok", value: [] }
     if (operation === "session.form.list") return {
       status: "ok",
       value: targetSessionID !== sessionID || accountParams.get("team") === "two" ? [] : remoteScenarioData === undefined

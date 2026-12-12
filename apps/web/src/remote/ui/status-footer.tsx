@@ -1,0 +1,59 @@
+import { For, Show, type JSX } from "solid-js"
+import { useRemote } from "../context"
+import { footerIdentity, footerStatus, type FooterItem } from "./status-footer-model"
+import { teamActivityLabel } from "./team-model"
+import "./status-footer.css"
+
+export const COMMAND_PALETTE_EVENT = "ycoding:command-palette"
+
+/** Opens the one mounted command palette; the invoking control receives focus back when it closes. */
+export function openCommandPalette(opener: HTMLElement) {
+  window.dispatchEvent(new CustomEvent<HTMLElement>(COMMAND_PALETTE_EVENT, { detail: opener }))
+}
+
+export type StatusFooterActions = {
+  readonly onUsage: () => void
+  readonly onTeam?: () => void
+  readonly teamExpanded?: boolean
+}
+
+function Item(props: { readonly item: FooterItem }): JSX.Element {
+  return <span class="status-footer__item" data-key={props.item.key} data-tone={props.item.tone}>{props.item.text}</span>
+}
+
+/**
+ * The shared tail of the status footer: defer and running work at the left, then the meters,
+ * Usage and Commands at the right. `context` is false where the composer owns the ctx trigger.
+ */
+export function StatusFooterTail(props: StatusFooterActions & { readonly context: boolean }): JSX.Element {
+  const remote = useRemote()
+  const status = () => footerStatus(remote.state().view, remote.state().team, remote.state().selectedSessionInfo?.model)
+  const running = () => status().tail.filter((item) => item.key === "subagents" || item.key === "shells")
+  return <>
+    <For each={status().tail.filter((item) => item.key === "defer")}>{(item) => <Item item={item} />}</For>
+    <Show when={props.onTeam} fallback={<For each={running()}>{(item) => <Item item={item} />}</For>}>{(open) =>
+      <button type="button" class="status-footer__item status-footer__action app-header__team" data-key="team" aria-label="Open Team"
+        aria-description={remote.state().team === undefined ? "Activity unreported" : teamActivityLabel(remote.state().team!)}
+        aria-controls="session-companion-panel" aria-expanded={props.teamExpanded === true} onClick={() => open()()}>
+        <Show when={running().length > 0} fallback="Team"><For each={running()}>{(item) => <span data-key={item.key}>{item.text}</span>}</For></Show>
+      </button>}</Show>
+    <span class="status-footer__spacer" aria-hidden="true" />
+    <For each={status().meters.filter((item) => props.context || item.key !== "context")}>{(item) => <Item item={item} />}</For>
+    <button type="button" class="status-footer__item status-footer__action" data-key="usage" onClick={() => props.onUsage()}>Usage</button>
+    <button type="button" class="status-footer__item status-footer__action app-header__palette" data-key="commands" aria-label="Open command palette"
+      aria-haspopup="dialog" aria-keyshortcuts="Control+K Meta+K Control+P" onClick={(event) => openCommandPalette(event.currentTarget)}>Commands</button>
+  </>
+}
+
+/** The status footer for routes where no Session composer hosts it (landing, management pages, Office). */
+export function StatusFooter(props: StatusFooterActions & { readonly session: boolean }): JSX.Element {
+  const remote = useRemote()
+  const identity = () => props.session ? footerIdentity(remote.state().view, {
+    agent: remote.state().view?.agent ?? remote.state().selectedSessionInfo?.agent,
+    model: remote.state().selectedSessionInfo?.modelLabel,
+  }) : []
+  return <footer class="status-footer status-footer--standalone" aria-label="Session status">
+    <For each={identity()}>{(item) => <Show when={item.key === "model"} fallback={<Item item={item} />}><span class="status-footer__item" data-key="model" data-tone="label"><span class="status-footer__bolt" aria-hidden="true">ϟ</span> {item.text}</span></Show>}</For>
+    <StatusFooterTail context onUsage={props.onUsage} onTeam={props.session ? props.onTeam : undefined} teamExpanded={props.teamExpanded} />
+  </footer>
+}

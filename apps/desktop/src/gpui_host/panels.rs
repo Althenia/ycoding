@@ -1,44 +1,21 @@
+use gpui::{FontWeight, Stateful, point};
+
 use super::*;
+use presentation::ShellPalette;
+
+const MONO: &str = "Menlo";
 
 impl Desktop {
     pub(super) fn settings_panel(
         &mut self,
         window: &mut Window,
         cx: &mut App,
-        palette: presentation::ShellPalette,
+        palette: ShellPalette,
     ) -> Div {
         let state = self.state.clone();
-        let mut machine = column().child(title("Machine"));
-        for (mode, label) in [
-            (Mode::Shared, "Use a shared backend"),
-            (Mode::Own, "Start my own backend"),
-        ] {
-            machine = machine.child(
-                self.button(
-                    label,
-                    label,
-                    Some(self.connection.mode == mode),
-                    Action::Mode(mode),
-                )
-                .when(self.connection.mode == mode, |button| {
-                    button.track_focus(&self.mode_focus)
-                }),
-            );
-        }
-        if view::shared_endpoint_visible(state.page, self.connection.mode) {
-            let endpoint = self.connection.endpoint.clone();
-            machine = machine
-                .child("Shared endpoint (leave blank for managed discovery)")
-                .child(self.field(
-                    "endpoint",
-                    "Shared backend endpoint",
-                    &endpoint,
-                    Some(Action::Connect),
-                    window,
-                    cx,
-                ));
-        }
         let phase = &state.connection.phase;
+        let active_mode = state.connection.mode.unwrap_or(state.settings.mode);
+        let (status_label, status_tone) = backend_status(phase);
         let pending = matches!(
             phase,
             ui::ConnectionPhase::Connecting
@@ -53,87 +30,194 @@ impl Desktop {
         } else {
             "Connect"
         };
-        machine = machine.child(
-            if !matches!(phase, ui::ConnectionPhase::Disconnecting) && (!pending || changed) {
-                self.button("connect", connect, None, Action::Connect)
-                    .into_any_element()
+
+        let mut rows = column().gap(px(8.));
+        for (mode, name, label) in [
+            (Mode::Shared, "Shared backend", "Use a shared backend"),
+            (Mode::Own, "Own backend", "Start my own backend"),
+        ] {
+            let selected = self.connection.mode == mode;
+            let (state_label, state_tone) = if mode == active_mode {
+                (status_label, status_tone)
             } else {
-                disabled(connect).into_any_element()
-            },
-        );
-        if !matches!(
-            phase,
-            ui::ConnectionPhase::Idle | ui::ConnectionPhase::Disconnecting
-        ) {
-            machine = machine.child(self.button(
-                "disconnect",
-                "Disconnect",
-                None,
-                Action::Intent(Intent::Disconnect),
-            ));
-        }
-        let mode = state.connection.mode.unwrap_or(state.settings.mode);
-        machine = machine.child(match mode {
-            Mode::Own => "Closing Desktop stops its private backend.",
-            Mode::Shared => "Closing Desktop leaves its shared backend running.",
-        });
-        machine = machine.child(self.backend_settings_panel(&state));
-        let wide = window.viewport_size().width >= px(1280.);
-        let machine = settings_primary_card(
-            "settings-machine",
-            "Machine & Backend",
-            machine,
-            palette,
-            wide,
-        );
-        let updates = settings_primary_card(
-            "settings-updates",
-            "Updates",
-            desktop_update_panel(
-                &state.desktop_update,
-                &state.connection.phase,
-                (
-                    self.update_relaunch_blocked(),
-                    self.update_relaunch.attempted(),
-                ),
-                &self.updates_focus,
-                self.sender.clone(),
-            ),
-            palette,
-            wide,
-        )
-        .anchor_scroll(Some(self.updates_anchor.clone()));
-        let mut panel = column().child(
-            column()
-                .gap_4()
-                .when(wide, |row| row.flex_row().items_start())
-                .child(machine)
-                .child(updates),
-        );
-        panel = panel.child(title("Appearance"));
-        panel = panel
-            .child(
-                self.button(
-                    "open-appearance",
-                    "Open Appearance",
-                    None,
-                    Action::OpenAppearance,
-                )
-                .track_focus(&self.settings_appearance_focus),
+                ("Available", Tone::Neutral)
+            };
+            let sender = self.sender.clone();
+            let identity = gpui_view::action_button_with_body(
+                label.into(),
+                column()
+                    .gap(px(2.))
+                    .child(
+                        div()
+                            .text_size(px(14.))
+                            .line_height(px(22.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(palette.ink))
+                            .child(name),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .child(state_text(state_label, state_tone, palette)),
+                    ),
+                label.into(),
+                Some(selected),
+                Rc::new(move || {
+                    let _ = sender.try_send(Action::Mode(mode));
+                }),
             )
-            .child(self.button(
+            .p_0()
+            .min_w(px(168.))
+            .flex_none()
+            .rounded(px(6.))
+            .font_weight(FontWeight::NORMAL)
+            .when(selected, |button| {
+                button
+                    .track_focus(&self.mode_focus)
+                    .aria_description(format!(
+                        "{state_label}. {}",
+                        match mode {
+                            Mode::Own => "Closing Desktop stops its private backend.",
+                            Mode::Shared => "Closing Desktop leaves its shared backend running.",
+                        }
+                    ))
+            });
+            let mut row = div()
+                .flex()
+                .items_center()
+                .gap_3()
+                .w_full()
+                .pl(px(if selected { 13. } else { 16. }))
+                .pr_3()
+                .py_2()
+                .when(selected, |row| {
+                    row.border_l(px(3.))
+                        .border_color(rgb(palette.accent_graphic))
+                })
+                .child(identity);
+            if selected {
+                row = row.child(
+                    if !matches!(phase, ui::ConnectionPhase::Disconnecting) && (!pending || changed)
+                    {
+                        secondary(
+                            self.button("connect", connect, None, Action::Connect),
+                            palette,
+                        )
+                        .h(px(44.))
+                        .into_any_element()
+                    } else {
+                        let shown = if matches!(phase, ui::ConnectionPhase::Ready { .. }) {
+                            "Connected"
+                        } else {
+                            connect
+                        };
+                        unavailable_control(format!("disabled-{connect}"), shown, connect, palette)
+                            .h(px(44.))
+                            .into_any_element()
+                    },
+                );
+                if !matches!(
+                    phase,
+                    ui::ConnectionPhase::Idle | ui::ConnectionPhase::Disconnecting
+                ) {
+                    row = row.child(
+                        secondary(
+                            self.button(
+                                "disconnect",
+                                "Disconnect",
+                                None,
+                                Action::Intent(Intent::Disconnect),
+                            ),
+                            palette,
+                        )
+                        .h(px(44.)),
+                    );
+                }
+            }
+            rows = rows.child(row);
+        }
+
+        let mut machine = column()
+            .gap(px(12.))
+            .child(hint("Choose where Desktop runs its Sessions.", palette))
+            .child(rows);
+        if view::shared_endpoint_visible(state.page, self.connection.mode) {
+            let endpoint = self.connection.endpoint.clone();
+            let field = self.field(
+                "endpoint",
+                "Shared backend endpoint",
+                &endpoint,
+                Some(Action::Connect),
+                window,
+                cx,
+            );
+            machine = machine
+                .child(hint(
+                    "Shared endpoint (leave blank for managed discovery)",
+                    palette,
+                ))
+                .child(field_frame(field, palette));
+        }
+        machine = machine.child(caption(
+            match active_mode {
+                Mode::Own => "Closing Desktop stops its private backend.",
+                Mode::Shared => "Closing Desktop leaves its shared backend running.",
+            },
+            palette,
+        ));
+        let backend = self.backend_settings_sections(&state, palette);
+        machine = machine.child(backend.machine);
+
+        let mut page = column().child(settings_section(
+            "settings-machine",
+            "Machine",
+            palette,
+            machine,
+        ));
+
+        let mut appearance = column()
+            .gap(px(12.))
+            .child(hint(
+                "Light, dark, or system, and a color scheme. Display choices apply to every Session.",
+                palette,
+            ))
+            .child(
+                div().flex().child(
+                    secondary(
+                        self.button(
+                            "open-appearance",
+                            "Open Appearance",
+                            None,
+                            Action::OpenAppearance,
+                        )
+                        .track_focus(&self.settings_appearance_focus),
+                        palette,
+                    ),
+                ),
+            )
+            .child(self.switch_row(
                 "animations",
                 "Motion",
-                Some(self.appearance.animations),
+                self.appearance.animations,
+                true,
                 Action::Presentation(PresentationChange::Animations(!self.appearance.animations)),
-            ))
-            .child(session_display_choices(
-                self.appearance,
-                self.sender.clone(),
+                palette,
             ));
-        panel = panel.child(title("Attention"));
+        appearance = appearance.child(session_display_choices(
+            self.appearance,
+            self.sender.clone(),
+            palette,
+        ));
+        page = page.child(settings_section(
+            "settings-appearance",
+            "Appearance",
+            palette,
+            appearance,
+        ));
+
+        let mut attention_panel = column().gap(px(4.));
         if let Some(notice) = self.attention_output.authorization.notice() {
-            panel = panel.child(notice);
+            attention_panel = attention_panel.child(hint(notice, palette));
         }
         let attention = self.attention_output.settings;
         for (label, value, settings, enabled) in [
@@ -165,19 +249,21 @@ impl Desktop {
                 attention.enabled,
             ),
         ] {
-            if enabled {
-                panel = panel.child(self.button(
-                    label,
-                    label,
-                    Some(value),
-                    Action::Attention(settings),
-                ));
-            } else {
-                panel = panel.child(disabled(label));
-            }
+            attention_panel = attention_panel.child(self.switch_row(
+                label,
+                label,
+                value,
+                enabled,
+                Action::Attention(settings),
+                palette,
+            ));
         }
         let volume = (attention.volume * 100.).round().clamp(0., 100.) as u8;
-        panel = panel.child(format!("Sound volume: {volume}%"));
+        attention_panel = attention_panel.child(
+            div()
+                .pt_2()
+                .child(hint(format!("Sound volume: {volume}%"), palette)),
+        );
         if attention.enabled && attention.sound {
             let mut volumes = div()
                 .id("attention-volume")
@@ -187,33 +273,92 @@ impl Desktop {
                 .role(Role::Group)
                 .aria_label("Sound volume");
             for step in (0..=100).step_by(5) {
-                volumes = volumes.child(self.button(
-                    format!("volume-{step}"),
-                    format!("{step}%"),
-                    Some(volume == step),
-                    Action::Attention(preferences::Attention {
-                        volume: f64::from(step) / 100.,
-                        ..attention
-                    }),
+                volumes = volumes.child(choice(
+                    self.button(
+                        format!("volume-{step}"),
+                        format!("{step}%"),
+                        Some(volume == step),
+                        Action::Attention(preferences::Attention {
+                            volume: f64::from(step) / 100.,
+                            ..attention
+                        }),
+                    ),
+                    volume == step,
+                    palette,
                 ));
             }
-            panel = panel.child(volumes);
+            attention_panel = attention_panel.child(volumes);
         }
-        panel = panel.child(title("Keyboard shortcuts"));
+        page = page.child(settings_section(
+            "settings-attention",
+            "Attention",
+            palette,
+            attention_panel,
+        ));
+
+        let mut shortcuts = column().gap(px(12.));
+        let mut list = column().gap(px(2.));
         for row in self.shortcuts.rows(true) {
             let assignment = if row.chords.is_empty() {
                 "Unassigned".to_owned()
             } else {
                 row.chords.join(", ")
             };
-            panel = panel.child(self.button(
-                format!("shortcut-{}", row.id),
-                format!("{} · {assignment}", row.label),
-                Some(row.selected),
-                Action::SelectShortcut(row.id),
-            ));
+            let label = format!("{} · {assignment}", row.label);
+            let sender = self.sender.clone();
+            let id = row.id;
+            list = list.child(
+                gpui_view::action_button_with_body(
+                    format!("shortcut-{id}"),
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_3()
+                        .w_full()
+                        .child(
+                            div()
+                                .min_w_0()
+                                .text_size(px(13.))
+                                .text_color(rgb(palette.ink))
+                                .child(row.label),
+                        )
+                        .child(
+                            div()
+                                .flex_none()
+                                .font_family(MONO)
+                                .text_size(px(12.))
+                                .text_color(rgb(palette.secondary_ink))
+                                .child(assignment),
+                        ),
+                    label,
+                    Some(row.selected),
+                    Rc::new(move || {
+                        let _ = sender.try_send(Action::SelectShortcut(id));
+                    }),
+                )
+                .w_full()
+                .min_h(px(36.))
+                .px_3()
+                .py_1()
+                .flex()
+                .items_center()
+                .rounded(px(6.))
+                .font_weight(FontWeight::NORMAL)
+                .when(row.selected, |button| button.bg(rgb(palette.current)))
+                .hover(|style| {
+                    style.bg(rgb(if row.selected {
+                        palette.current
+                    } else {
+                        palette.hover
+                    }))
+                }),
+            );
         }
-        panel = panel.child(ShortcutEditor::hint(true));
+        shortcuts = shortcuts
+            .child(list)
+            .child(caption(ShortcutEditor::hint(true), palette));
+        let mut shortcut_actions = div().flex().flex_wrap().gap_2();
         for (label, action, enabled) in [
             (
                 if self.shortcuts.recording() {
@@ -240,43 +385,100 @@ impl Desktop {
                 self.shortcuts.can_reset_all(),
             ),
         ] {
-            if enabled {
-                panel = panel.child(self.button(label, label, None, action));
+            shortcut_actions = shortcut_actions.child(if enabled {
+                secondary(self.button(label, label, None, action), palette).into_any_element()
             } else {
-                panel = panel.child(disabled(label));
-            }
+                unavailable_control(format!("disabled-{label}"), label, label, palette)
+                    .into_any_element()
+            });
         }
+        shortcuts = shortcuts.child(shortcut_actions);
         if let Some(error) = self.shortcuts.error() {
-            panel = panel.child(view::safe_text(error));
+            shortcuts = shortcuts.child(
+                div()
+                    .text_size(px(13.))
+                    .text_color(rgb(palette.danger_ink))
+                    .child(view::safe_text(error)),
+            );
         }
-        panel
-            .child(title("Models & Providers"))
-            .child(
-                self.button(
-                    "settings-providers",
-                    "Open providers",
-                    None,
-                    Action::System(management::Tab::Providers),
-                )
-                .track_focus(&self.settings_service_focus[0]),
-            )
-            .child(title("MCP"))
-            .child(
-                self.button(
-                    "settings-mcp",
-                    "Open MCP servers",
-                    None,
-                    Action::System(management::Tab::Mcp),
-                )
-                .track_focus(&self.settings_service_focus[1]),
-            )
-            .child(title(management::TITLE))
-            .children(
+        page = page.child(settings_section(
+            "settings-shortcuts",
+            "Keyboard shortcuts",
+            palette,
+            shortcuts,
+        ));
+
+        page = page
+            .child(settings_section(
+                "settings-models",
+                "Models & Providers",
+                palette,
+                div().flex().child(secondary(
+                    self.button(
+                        "settings-providers",
+                        "Open providers",
+                        None,
+                        Action::System(management::Tab::Providers),
+                    )
+                    .track_focus(&self.settings_service_focus[0]),
+                    palette,
+                )),
+            ))
+            .child(settings_section(
+                "settings-mcp",
+                "MCP",
+                palette,
+                div().flex().child(secondary(
+                    self.button(
+                        "settings-mcp",
+                        "Open MCP servers",
+                        None,
+                        Action::System(management::Tab::Mcp),
+                    )
+                    .track_focus(&self.settings_service_focus[1]),
+                    palette,
+                )),
+            ));
+        if let Some(diagnostics) = backend.diagnostics {
+            page = page.child(diagnostics);
+        }
+        if let Some(permissions) = backend.permissions {
+            page = page.child(permissions);
+        }
+        let updates = settings_section(
+            "settings-updates",
+            "Updates",
+            palette,
+            desktop_update_panel(
+                &state.desktop_update,
+                &state.connection.phase,
+                (
+                    self.update_relaunch_blocked(),
+                    self.update_relaunch.attempted(),
+                ),
+                &self.updates_focus,
+                self.sender.clone(),
+                palette,
+            ),
+        )
+        .anchor_scroll(Some(self.updates_anchor.clone()));
+        let page = page.child(updates).child(settings_section(
+            "settings-system",
+            management::TITLE,
+            palette,
+            div().flex().flex_wrap().gap_2().children(
                 management::Tab::ALL
                     .into_iter()
                     .filter(|tab| tab.service().is_none())
-                    .map(|tab| self.button(tab.label(), tab.label(), None, Action::System(tab))),
-            )
+                    .map(|tab| {
+                        secondary(
+                            self.button(tab.label(), tab.label(), None, Action::System(tab)),
+                            palette,
+                        )
+                    }),
+            ),
+        ));
+        settings_page("Settings", page, palette)
     }
 
     pub(super) fn focus_updates(&self, window: &mut Window, cx: &mut App) {
@@ -286,179 +488,372 @@ impl Desktop {
         }
     }
 
-    fn backend_settings_panel(&self, state: &State) -> Div {
-        use ui::BackendSettingsChange;
-        let mut panel = column()
-            .gap_1()
-            .child(title("Backend settings"))
-            .child(self.button(
-                "refresh-backend-settings",
-                "Refresh backend settings",
-                None,
-                Action::BackendSettingsRefresh,
+    /// A setting row: the label, then `On / Off` as text with the current value bold in accent
+    /// ink; the whole value is one switch.
+    fn switch_row(
+        &self,
+        id: &str,
+        label: &str,
+        on: bool,
+        enabled: bool,
+        action: Action,
+        palette: ShellPalette,
+    ) -> Div {
+        let value = div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .font_family(MONO)
+            .text_size(px(13.))
+            .children([("On", on), ("Off", !on)].into_iter().enumerate().map(
+                |(index, (word, active))| {
+                    div()
+                        .flex()
+                        .gap_2()
+                        .when(index > 0, |word| {
+                            word.child(div().text_color(rgb(palette.divider)).child("/"))
+                        })
+                        .child(
+                            div()
+                                .text_color(rgb(if active {
+                                    palette.accent_graphic
+                                } else {
+                                    palette.secondary_ink
+                                }))
+                                .when(active, |word| word.font_weight(FontWeight::BOLD))
+                                .child(word),
+                        )
+                },
             ));
+        let toggle = if enabled {
+            let sender = self.sender.clone();
+            gpui_view::action_button_with_body(
+                id.into(),
+                value,
+                label.into(),
+                Some(on),
+                Rc::new(move || {
+                    let _ = sender.try_send(action.clone());
+                }),
+            )
+            .role(Role::Switch)
+            .px_1()
+            .py_0()
+            .h(px(28.))
+            .flex()
+            .items_center()
+            .rounded(px(6.))
+            .font_weight(FontWeight::NORMAL)
+            .hover(move |style| style.bg(rgb(palette.hover)))
+            .focus_visible(|style| style.shadow(shell::glow(palette)))
+            .into_any_element()
+        } else {
+            div()
+                .id(format!("disabled-{id}"))
+                .scene_probe(&format!("disabled-{id}"))
+                .role(Role::Switch)
+                .aria_label(format!("{label}, unavailable"))
+                .px_1()
+                .opacity(0.55)
+                .child(value)
+                .into_any_element()
+        };
+        div()
+            .flex()
+            .items_center()
+            .gap_3()
+            .min_h(px(36.))
+            .child(
+                div()
+                    .w(px(200.))
+                    .flex_none()
+                    .text_size(px(14.))
+                    .text_color(rgb(palette.secondary_ink))
+                    .child(label.to_owned()),
+            )
+            .child(toggle)
+    }
+
+    fn backend_settings_sections(&self, state: &State, palette: ShellPalette) -> BackendSections {
+        use ui::BackendSettingsChange;
+        let mut machine = column().gap(px(12.));
         if let Some(notice) = &state.backend_settings_notice {
-            panel = panel.child(
+            machine = machine.child(
                 div()
                     .id("backend-settings-status")
                     .role(Role::Status)
+                    .text_size(px(13.))
+                    .text_color(rgb(palette.secondary_ink))
                     .child(view::safe_text(notice)),
             );
         }
         if state.backend_settings_busy {
-            panel = panel.child(
+            machine = machine.child(
                 div()
                     .id("backend-settings-working")
                     .role(Role::Status)
+                    .text_size(px(13.))
+                    .text_color(rgb(palette.secondary_ink))
                     .child("Applying change…"),
             );
         }
+        let refresh = div().flex().child(
+            ghost(
+                self.button(
+                    "refresh-backend-settings",
+                    "Refresh backend settings",
+                    None,
+                    Action::BackendSettingsRefresh,
+                ),
+                palette,
+            )
+            .ml(px(-12.)),
+        );
 
         let Some(current) = view::visible(&state.backend_settings, state.connection.revision())
             .filter(|settings| settings.source == self.system_source())
         else {
-            return panel.child(view::unavailable(
-                &state.backend_settings,
-                "Backend settings",
-            ));
+            return BackendSections {
+                machine: machine
+                    .child(hint(
+                        view::unavailable(&state.backend_settings, "Backend settings"),
+                        palette,
+                    ))
+                    .child(refresh),
+                diagnostics: None,
+                permissions: None,
+            };
         };
 
-        panel = panel.child(title("Operational monitoring · Machine"));
-        panel = match &current.monitoring {
-            Read::Ready(lines) => lines
-                .iter()
-                .fold(panel, |panel, line| panel.child(view::safe_text(line))),
-            Read::Failed(error) => {
-                panel.child(format!("Monitoring degraded: {}", view::safe_text(error)))
-            }
-            Read::Loading => panel.child("Monitoring loading…"),
-            Read::Unavailable => panel.child("Monitoring unavailable."),
-        };
+        let monitoring = column()
+            .gap(px(4.))
+            .child(caps("Operational monitoring", palette));
+        machine = machine.child(match &current.monitoring {
+            Read::Ready(lines) => lines.iter().fold(monitoring, |region, line| {
+                region.child(caption(view::safe_text(line), palette))
+            }),
+            Read::Failed(error) => monitoring.child(hint(
+                format!("Monitoring degraded: {}", view::safe_text(error)),
+                palette,
+            )),
+            Read::Loading => monitoring.child(caption("Monitoring loading…", palette)),
+            Read::Unavailable => monitoring.child(caption("Monitoring unavailable.", palette)),
+        });
         let enabled = !state.backend_settings_busy && !state.backend_settings_review;
-        panel = panel.child(title("Keep machine awake"));
-        panel = match &current.keep_awake {
+        machine = match &current.keep_awake {
             Read::Ready(value) => {
-                let state = match (value.state.as_str(), value.manual) {
+                let summary = match (value.state.as_str(), value.manual) {
                     ("unsupported", _) => "Keep awake is unsupported on this machine.",
                     ("error", _) => "Keep awake is unavailable.",
                     (_, Some(true)) => "Manual keep awake is on.",
                     (_, Some(false)) => "Manual keep awake is off.",
                     (_, None) => "Keep awake is unavailable.",
                 };
-                let mut region = column().child(state);
-                if let Some(message) = &value.message {
-                    region = region.child(view::safe_text(message));
-                }
-                if value.defer_hold == Some(true) {
-                    region = region.child("A Session deferral is keeping the machine awake.");
-                }
-                if enabled
-                    && let Some(manual) = value.manual
-                    && matches!(value.state.as_str(), "on" | "off")
-                {
-                    region = region.child(self.button(
+                let toggle = value
+                    .manual
+                    .filter(|_| enabled && matches!(value.state.as_str(), "on" | "off"));
+                let mut region = column().gap(px(4.)).child(match toggle {
+                    Some(manual) => self.switch_row(
                         "manual-keep-awake",
                         "Manual keep awake",
-                        Some(manual),
+                        manual,
+                        true,
                         Action::BackendSettingsChange(BackendSettingsChange::KeepAwake(!manual)),
+                        palette,
+                    ),
+                    None => div().min_h(px(36.)).flex().items_center().child(
+                        div()
+                            .text_size(px(14.))
+                            .text_color(rgb(palette.ink))
+                            .child("Keep machine awake"),
+                    ),
+                });
+                region = region.child(caption(summary, palette));
+                if let Some(message) = &value.message {
+                    region = region.child(caption(view::safe_text(message), palette));
+                }
+                if value.defer_hold == Some(true) {
+                    region = region.child(caption(
+                        "A Session deferral is keeping the machine awake.",
+                        palette,
                     ));
                 }
-                panel.child(region)
+                machine.child(region)
             }
-            Read::Failed(error) => panel.child(view::safe_text(error)),
-            _ => panel,
+            Read::Failed(error) => machine.child(hint(view::safe_text(error), palette)),
+            _ => machine,
         };
-        panel = panel.child(title("Latency diagnostics"));
-        panel = match &current.telemetry {
+        machine = machine.child(refresh);
+
+        let mut diagnostics = column().gap(px(12.));
+        diagnostics = match &current.telemetry {
             Read::Ready(consent) => {
-                let mut region = column().child(match consent {
-                    Some(true) => "Retention enabled",
-                    Some(false) => "Retention disabled",
-                    None => "Consent undecided",
-                });
+                let mut region = column().gap(px(8.)).child(
+                    div()
+                        .font_family(MONO)
+                        .text_size(px(12.))
+                        .text_color(rgb(palette.secondary_ink))
+                        .child(match consent {
+                            Some(true) => "Retention enabled",
+                            Some(false) => "Retention disabled",
+                            None => "Consent undecided",
+                        }),
+                );
                 if enabled {
+                    let mut actions = div().flex().flex_wrap().gap_2();
                     for (allow, label) in [
                         (true, "Allow latency diagnostics"),
                         (false, "Do not allow latency diagnostics"),
                     ] {
                         if *consent != Some(allow) {
-                            region = region.child(self.button(
-                                label,
-                                label,
-                                None,
-                                Action::BackendSettingsChange(BackendSettingsChange::Telemetry(
-                                    allow,
-                                )),
+                            actions = actions.child(secondary(
+                                self.button(
+                                    label,
+                                    label,
+                                    None,
+                                    Action::BackendSettingsChange(
+                                        BackendSettingsChange::Telemetry(allow),
+                                    ),
+                                ),
+                                palette,
                             ));
                         }
                     }
+                    region = region.child(actions);
                 }
-                panel.child(region)
+                diagnostics.child(region)
             }
-            Read::Failed(error) => panel.child(view::safe_text(error)),
-            _ => panel,
+            Read::Failed(error) => diagnostics.child(hint(view::safe_text(error), palette)),
+            _ => diagnostics,
         };
         match &current.samples {
             Read::Ready(samples) if samples.is_empty() => {
-                panel = panel.child("No latency samples reported.")
+                diagnostics = diagnostics.child(hint("No latency samples reported.", palette))
             }
             Read::Ready(samples) => {
+                let mut list = column().gap(px(2.));
                 for sample in samples {
                     let kind = view::safe_text(&sample.kind);
-                    panel = panel.child(
-                        sample
-                            .duration_ms
-                            .map_or_else(|| kind.clone(), |ms| format!("{kind} · {ms:.1} ms")),
-                    );
+                    list =
+                        list.child(
+                            div()
+                                .font_family(MONO)
+                                .text_size(px(12.))
+                                .text_color(rgb(palette.secondary_ink))
+                                .child(sample.duration_ms.map_or_else(
+                                    || kind.clone(),
+                                    |ms| format!("{kind} · {ms:.1} ms"),
+                                )),
+                        );
                 }
+                diagnostics = diagnostics.child(list);
             }
-            Read::Failed(error) => panel = panel.child(view::safe_text(error)),
+            Read::Failed(error) => {
+                diagnostics = diagnostics.child(hint(view::safe_text(error), palette))
+            }
             _ => {}
         }
-        panel = panel.child(title("Saved permissions"));
+
+        let mut permissions = column().gap(px(8.));
         if state.chat.session.is_none() {
-            panel = panel.child(self.button(
-                "permission-folder",
-                "Choose working folder",
-                None,
-                Action::ChooseFolder,
-            ));
+            permissions = permissions.child(div().flex().child(secondary(
+                self.button(
+                    "permission-folder",
+                    "Choose working folder",
+                    None,
+                    Action::ChooseFolder,
+                ),
+                palette,
+            )));
         }
-        match &current.saved_permissions {
-            Read::Ready(items) if items.is_empty() => panel.child("No saved permissions."),
+        permissions = match &current.saved_permissions {
+            Read::Ready(items) if items.is_empty() => {
+                permissions.child(hint("No saved permissions.", palette))
+            }
             Read::Ready(items) => {
                 for (index, item) in items.iter().enumerate() {
-                    let label = format!(
-                        "{} · {}",
-                        view::safe_text(&item.action),
-                        view::safe_text(&item.resource)
-                    );
-                    panel = panel.child(label);
+                    let mut row = div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_3()
+                        .min_h(px(36.))
+                        .child(
+                            div()
+                                .min_w_0()
+                                .font_family(MONO)
+                                .text_size(px(12.))
+                                .text_color(rgb(palette.ink))
+                                .child(format!(
+                                    "{} · {}",
+                                    view::safe_text(&item.action),
+                                    view::safe_text(&item.resource)
+                                )),
+                        );
                     if enabled {
-                        panel = panel.child(self.button(
-                            format!("permission-remove-{index}"),
-                            "Remove saved permission",
-                            None,
-                            Action::BackendSettingsChange(BackendSettingsChange::RemovePermission(
-                                item.id.clone(),
-                            )),
+                        row = row.child(ghost(
+                            self.button(
+                                format!("permission-remove-{index}"),
+                                "Remove saved permission",
+                                None,
+                                Action::BackendSettingsChange(
+                                    BackendSettingsChange::RemovePermission(item.id.clone()),
+                                ),
+                            ),
+                            palette,
                         ));
                     }
+                    permissions = permissions.child(row);
                 }
-                panel
+                permissions
             }
-            Read::Failed(error) => panel.child(view::safe_text(error)),
-            _ => panel,
+            Read::Failed(error) => permissions.child(hint(view::safe_text(error), palette)),
+            _ => permissions,
+        };
+
+        BackendSections {
+            machine,
+            diagnostics: Some(settings_section(
+                "settings-diagnostics",
+                "Latency diagnostics",
+                palette,
+                diagnostics,
+            )),
+            permissions: Some(settings_section(
+                "settings-permissions",
+                "Saved permissions",
+                palette,
+                permissions,
+            )),
         }
     }
 
-    pub(super) fn sessions_panel(&self, state: &State, palette: presentation::ShellPalette) -> Div {
+    pub(super) fn sessions_panel(
+        &mut self,
+        state: &State,
+        window: &mut Window,
+        cx: &mut App,
+        palette: ShellPalette,
+    ) -> Div {
+        let searchable = state.connection.revision().is_some()
+            || matches!(state.connection.phase, ui::ConnectionPhase::Reconnecting);
+        let search = searchable.then(|| {
+            self.field(
+                "sessions-search",
+                "Search Sessions",
+                "",
+                Some(Action::Search),
+                window,
+                cx,
+            )
+        });
         sessions_panel_view(
             state,
             self.session_filter,
             self.pin_mode,
             &self.sender,
             palette,
+            search,
         )
     }
 
@@ -467,9 +862,11 @@ impl Desktop {
         state: &State,
         window: &mut Window,
         cx: &mut Context<Root>,
-        palette: presentation::ShellPalette,
+        palette: ShellPalette,
     ) -> Div {
-        let mut panel = column().gap_3();
+        let mut panel = page_column(palette)
+            .gap(px(16.))
+            .child(div().pb_2().child(page_title("Dot threads", palette)));
         let connected = state.connection.revision().is_some();
         let reconnecting = matches!(state.connection.phase, ui::ConnectionPhase::Reconnecting);
         if connected || reconnecting {
@@ -482,31 +879,39 @@ impl Desktop {
                 cx,
             );
             let search_btn = if connected {
-                self.button(
-                    "overview-dot-threads-search",
-                    "Search",
-                    None,
-                    Action::SearchDotThreads,
+                secondary(
+                    self.button(
+                        "overview-dot-threads-search",
+                        "Search",
+                        None,
+                        Action::SearchDotThreads,
+                    ),
+                    palette,
                 )
             } else {
-                gpui_view::disabled_button(
+                unavailable_control(
                     "overview-dot-threads-search".into(),
                     "Search",
-                    "Search".into(),
+                    "Search",
+                    palette,
                 )
             };
             let refresh_btn = if connected {
-                self.button(
-                    "overview-dot-threads-refresh",
-                    "Refresh",
-                    None,
-                    Action::Intent(Intent::RefreshDotThreads),
+                secondary(
+                    self.button(
+                        "overview-dot-threads-refresh",
+                        "Refresh",
+                        None,
+                        Action::Intent(Intent::RefreshDotThreads),
+                    ),
+                    palette,
                 )
             } else {
-                gpui_view::disabled_button(
+                unavailable_control(
                     "overview-dot-threads-refresh".into(),
                     "Refresh",
-                    "Refresh".into(),
+                    "Refresh",
+                    palette,
                 )
             };
             panel = panel.child(
@@ -514,7 +919,12 @@ impl Desktop {
                     .flex()
                     .items_center()
                     .gap_2()
-                    .child(div().flex_1().min_w_0().child(search_field))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(field_frame(search_field, palette).max_w_full()),
+                    )
                     .child(search_btn)
                     .child(refresh_btn),
             );
@@ -706,94 +1116,192 @@ impl Desktop {
             .scroll_to_item(index + headers + all_heading);
     }
 
-    pub(super) fn models_panel(&mut self, window: &mut Window, cx: &mut App) -> Div {
+    pub(super) fn models_panel(
+        &mut self,
+        palette: ShellPalette,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Div {
         let state = self.state.clone();
         let revision = state.connection.revision();
         let source = self.model_source();
         let Some(catalog) =
             view::visible(&state.models, revision).filter(|catalog| catalog.source == source)
         else {
-            return column().child(view::unavailable(&state.models, "Model catalog"));
+            return column()
+                .px(px(18.))
+                .py_4()
+                .text_color(rgb(palette.secondary_ink))
+                .child(view::unavailable(&state.models, "Model catalog"));
+        };
+        let provider = |id: &str| {
+            view::safe_text(management::provider_display_name(
+                id,
+                view::visible(&state.system, revision),
+            ))
         };
         let identity = |model: &ui::ModelIdentity| {
+            let name = catalog
+                .items
+                .iter()
+                .find(|item| item.identity == *model)
+                .map(|item| crate::model_picker::display_name(&catalog.items, item))
+                .unwrap_or_else(|| model.id.clone());
             format!(
-                "{} / {}",
-                view::safe_text(management::provider_display_name(
-                    &model.provider_id,
-                    view::visible(&state.system, revision),
-                )),
-                view::safe_text(
-                    &catalog
-                        .items
-                        .iter()
-                        .find(|item| item.identity == *model)
-                        .map(|item| crate::model_picker::display_name(&catalog.items, item))
-                        .unwrap_or_else(|| model.id.clone())
-                )
+                "{} · {}",
+                view::safe_text(&name),
+                provider(&model.provider_id)
             )
         };
-        let mut panel = column().child(title("Models"));
+        let heading = |text: &str| {
+            div()
+                .flex_none()
+                .px(px(18.))
+                .pt(px(10.))
+                .pb_1()
+                .font_family(MONO)
+                .text_size(px(10.5))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(rgb(palette.tertiary_ink))
+                .child(text.to_uppercase())
+        };
+        let meta = |text: String| {
+            div()
+                .flex_none()
+                .font_family(MONO)
+                .text_size(px(12.))
+                .text_color(rgb(palette.tertiary_ink))
+                .child(text)
+        };
+        let field = self
+            .model
+            .is_none()
+            .then(|| self.field("model-search", "Search models", "", None, window, cx));
+        let prior = self.model_prior(catalog);
+        let mut facts = Vec::new();
         if let Some(current) = &catalog.current {
-            panel = panel.child(format!("Current model: {}", identity(&current.identity),));
+            facts.push(format!("current {}", identity(&current.identity)));
         }
         if let Some(default) = &catalog.default {
-            panel = panel.child(format!("Backend default: {}", identity(&default.identity),));
+            facts.push(format!("backend default {}", identity(&default.identity)));
         }
-        if let Some(choice) = self.staged_model_choice()
-            && matches!(source, ui::ModelSource::Directory(_))
-        {
+        let staged = self
+            .staged_model_choice()
+            .filter(|_| matches!(source, ui::ModelSource::Directory(_)))
+            .cloned();
+        if let Some(choice) = &staged {
             let variant = choice.variant.as_deref().map_or(String::new(), |value| {
-                format!(" · {}", view::safe_text(value))
+                format!(" {}", view::safe_text(value))
             });
-            panel = panel
-                .child(format!(
-                    "New chat model: {}{variant}",
-                    identity(&choice.identity)
-                ))
-                .child(self.button(
-                    "default-model",
-                    "Use server default",
-                    None,
-                    Action::DefaultModel,
-                ));
+            facts.push(format!("new chat {}{variant}", identity(&choice.identity)));
         }
-        if self.model.is_none() {
-            panel = panel.child("Search models").child(self.field(
-                "model-search",
-                "Search models",
-                "",
-                None,
-                window,
-                cx,
-            ));
+        let facts = (!facts.is_empty()).then(|| {
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap_x_3()
+                .px(px(18.))
+                .py_2()
+                .border_b_1()
+                .border_color(rgb(palette.divider))
+                .font_family(MONO)
+                .text_size(px(11.5))
+                .text_color(rgb(palette.tertiary_ink))
+                .child(facts.join("  ·  "))
+                .when(staged.is_some(), |line| {
+                    line.child(secondary(
+                        self.button(
+                            "default-model",
+                            "Use server default",
+                            None,
+                            Action::DefaultModel,
+                        ),
+                        palette,
+                    ))
+                })
+        });
+        if let Some(field) = field {
+            let profile = prior
+                .and_then(|(_, profile, _)| profile)
+                .map(view::safe_text);
+            let search = div()
+                .flex()
+                .flex_none()
+                .items_center()
+                .gap(px(10.))
+                .px(px(18.))
+                .py(px(14.))
+                .border_b_1()
+                .border_color(rgb(palette.divider))
+                .child(icons::icon(icons::Icon::Search, 16., palette.secondary_ink))
+                .child(div().flex_1().min_w_0().text_size(px(15.)).child(field))
+                .when_some(profile, |row, profile| {
+                    row.child(
+                        div()
+                            .flex()
+                            .flex_none()
+                            .gap_2()
+                            .font_family(MONO)
+                            .text_size(px(12.))
+                            .child(
+                                div()
+                                    .text_color(rgb(palette.tertiary_ink))
+                                    .child("profile:"),
+                            )
+                            .child(
+                                div()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(palette.ink))
+                                    .child(profile),
+                            ),
+                    )
+                });
             let query = self.field_text("model-search");
             let rows = crate::model_picker::rows(&catalog.items, self.recent_models(), &query);
-            let prior = self.model_prior(catalog);
             let mut list = div()
                 .id("model-options")
                 .flex()
                 .flex_col()
+                .flex_1()
+                .min_h_0()
                 .min_w_0()
-                .max_h(px(270.))
+                .pb_2()
                 .overflow_y_scroll()
                 .track_scroll(&self.model_scroll);
-            let mut all_heading = false;
+            let mut section = None;
             for row in &rows {
-                if row.recent.is_none() && !all_heading {
-                    list = list.child(title("All Models").flex_none());
-                    all_heading = true;
-                }
-                if let Some(heading) = row.heading {
-                    let display = management::provider_display_name(
-                        heading,
-                        view::visible(&state.system, revision),
-                    );
-                    list = list.child(title(&view::safe_text(display)).flex_none());
+                let recent = row.recent.is_some();
+                if section != Some(recent) {
+                    if section.is_some() {
+                        list = list.child(
+                            div()
+                                .flex_none()
+                                .h(px(1.))
+                                .my(px(6.))
+                                .bg(rgb(palette.divider)),
+                        );
+                    }
+                    list = list.child(heading(if recent { "Recent" } else { "All Models" }));
+                    section = Some(recent);
                 }
                 let item = row.item;
                 let choice = crate::model_picker::choose(&catalog.items, item, prior, row.recent);
                 let context = crate::model_picker::context(item, choice.profile.as_deref());
-                let context = (context != "Context unavailable").then_some(context);
+                let context =
+                    (context != "Context unavailable").then(|| context.replace(" tokens", " ctx"));
+                let speed = item.speed.as_ref().map(|speed| match speed.tier {
+                    ui::SpeedTier::Fast => "fast",
+                    ui::SpeedTier::Ultrafast => "ultrafast",
+                });
+                let efforts = view::variants(item, choice.profile.as_deref())
+                    .filter(|values| !values.is_empty())
+                    .map(|values| match (values.first(), values.last()) {
+                        (Some(first), Some(last)) if first != last => {
+                            format!("{}–{}", view::safe_text(first), view::safe_text(last))
+                        }
+                        _ => view::safe_text(&values[0]),
+                    });
                 let key = row.key();
                 let cursor = self.model_cursor.as_ref() == Some(&key);
                 let selected = prior.is_some_and(|(model, _, _)| {
@@ -809,42 +1317,90 @@ impl Desktop {
                                     == crate::model_picker::family(item)
                         })
                 });
-                let name = format!(
-                    "{} · {}",
-                    view::safe_text(&crate::model_picker::display_name(&catalog.items, item)),
-                    view::safe_text(crate::model_picker::family(item))
-                );
-                let name = if row.recent.is_some() {
-                    format!(
-                        "{} / {name}",
-                        view::safe_text(management::provider_display_name(
-                            &item.identity.provider_id,
-                            view::visible(&state.system, revision),
-                        )),
-                    )
-                } else {
-                    name
-                };
+                let display =
+                    view::safe_text(&crate::model_picker::display_name(&catalog.items, item));
+                let family = view::safe_text(crate::model_picker::family(item));
+                let owner = provider(&item.identity.provider_id);
                 let profile = row.recent.and_then(|recent| recent.profile.as_deref());
-                let name = profile.map_or(name.clone(), |profile| {
-                    format!("{name} · {}", view::safe_text(profile))
-                });
-                let accessible = if row.recent.is_some() {
-                    name.clone()
+                let mut detail = format!("· {owner}");
+                if let Some(profile) = profile {
+                    detail = format!("{detail} · {}", view::safe_text(profile));
+                }
+                let named = if recent {
+                    format!("{owner} / {display} · {family}")
                 } else {
-                    format!("{} · {name}", view::safe_text(&item.identity.provider_id))
+                    format!("{display} · {family}")
                 };
+                let named = match profile {
+                    Some(profile) => format!("{named} · {}", view::safe_text(profile)),
+                    None => named,
+                };
+                let accessible = if recent {
+                    named
+                } else {
+                    format!("{} · {named}", view::safe_text(&item.identity.provider_id))
+                };
+                let specs = [speed.map(str::to_owned), context]
+                    .into_iter()
+                    .flatten()
+                    .collect::<Vec<_>>()
+                    .join(" · ");
+                let current_effort = selected
+                    .then(|| prior.and_then(|(_, _, variant)| variant))
+                    .flatten()
+                    .map(view::safe_text);
                 let sender = self.sender.clone();
                 list = list.child(
                     gpui_view::action_button_with_body(
                         format!("model-{key:?}"),
                         div()
                             .flex()
+                            .items_center()
+                            .gap_3()
+                            .w_full()
                             .min_w_0()
-                            .gap_2()
-                            .child(div().flex_1().min_w_0().truncate().child(name))
-                            .when_some(context, |row, context| {
-                                row.child(div().flex_none().whitespace_nowrap().child(context))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_1()
+                                    .items_baseline()
+                                    .gap_2()
+                                    .min_w_0()
+                                    .child(
+                                        div()
+                                            .flex_none()
+                                            .text_size(px(15.))
+                                            .font_weight(if selected {
+                                                FontWeight::SEMIBOLD
+                                            } else {
+                                                FontWeight::MEDIUM
+                                            })
+                                            .text_color(rgb(palette.ink))
+                                            .child(display),
+                                    )
+                                    .child(
+                                        div()
+                                            .min_w_0()
+                                            .truncate()
+                                            .text_size(px(13.))
+                                            .text_color(rgb(palette.tertiary_ink))
+                                            .child(detail),
+                                    ),
+                            )
+                            .when_some(efforts.filter(|_| !selected), |row, efforts| {
+                                row.child(meta(efforts))
+                            })
+                            .when(!specs.is_empty(), |row| row.child(meta(specs)))
+                            .when_some(current_effort, |row, effort| {
+                                row.child(
+                                    div()
+                                        .flex_none()
+                                        .font_family(MONO)
+                                        .text_size(px(12.))
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(rgb(palette.accent_graphic))
+                                        .child(effort),
+                                )
                             }),
                         accessible,
                         Some(selected),
@@ -854,37 +1410,104 @@ impl Desktop {
                     )
                     .flex_none()
                     .tab_stop(false)
-                    .when(cursor, |row| row.underline()),
+                    .w_full()
+                    .min_h(px(40.))
+                    .pl(px(if cursor { 15. } else { 18. }))
+                    .pr(px(18.))
+                    .py_1()
+                    .rounded_none()
+                    .font_weight(FontWeight::NORMAL)
+                    .when(cursor, |row| {
+                        row.bg(rgb(palette.sheet))
+                            .border_l(px(3.))
+                            .border_color(rgb(palette.accent_graphic))
+                    })
+                    .when(!cursor, |row| {
+                        row.hover(move |style| style.bg(rgb(palette.sheet)))
+                    }),
                 );
             }
-            panel = if rows.is_empty() {
-                panel.child("No matching models.")
-            } else {
-                panel.child(list)
-            };
-            return panel;
+            if rows.is_empty() {
+                list = list.child(
+                    div()
+                        .px(px(18.))
+                        .py_4()
+                        .text_color(rgb(palette.secondary_ink))
+                        .child("No matching models."),
+                );
+            }
+            return column()
+                .flex_1()
+                .min_h_0()
+                .child(search)
+                .children(facts)
+                .child(list);
         }
         let Some(item) = catalog
             .items
             .iter()
             .find(|item| self.model.as_ref() == Some(&item.identity))
         else {
-            return panel;
+            return column().children(facts);
         };
-        panel = panel
-            .child(
-                self.button(
-                    "back-to-models",
-                    "Back to models",
-                    None,
-                    Action::BackToModels,
+        let option_row = |label: &str| {
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap_x_4()
+                .gap_y_1()
+                .px(px(18.))
+                .py_2()
+                .child(
+                    div()
+                        .w(px(64.))
+                        .flex_none()
+                        .font_family(MONO)
+                        .text_size(px(12.))
+                        .text_color(rgb(palette.tertiary_ink))
+                        .child(format!("{label}:")),
                 )
-                .track_focus(&self.model_stage_focus),
+        };
+        let option = |button: Stateful<Div>, active: bool| choice(button, active, palette).px_0();
+        let mut panel = column()
+            .pb_3()
+            .child(
+                div()
+                    .flex()
+                    .items_baseline()
+                    .gap_3()
+                    .px(px(18.))
+                    .py(px(14.))
+                    .border_b_1()
+                    .border_color(rgb(palette.divider))
+                    .child(
+                        secondary(
+                            self.button("back-to-models", "‹ Models", None, Action::BackToModels),
+                            palette,
+                        )
+                        .ml(px(-8.))
+                        .aria_label("Back to models")
+                        .track_focus(&self.model_stage_focus),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(15.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(palette.ink))
+                            .child(view::safe_text(&crate::model_picker::display_name(
+                                &catalog.items,
+                                item,
+                            ))),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(13.))
+                            .text_color(rgb(palette.tertiary_ink))
+                            .child(format!("· {}", provider(&item.identity.provider_id))),
+                    ),
             )
-            .child(title(&view::safe_text(&crate::model_picker::display_name(
-                &catalog.items,
-                item,
-            ))));
+            .children(facts);
         let mut speeds = crate::model_picker::speeds(
             &catalog.items,
             item,
@@ -893,69 +1516,95 @@ impl Desktop {
         )
         .peekable();
         if speeds.peek().is_some() {
-            panel = panel.child(title("Model speed"));
+            let mut row = option_row("speed");
             for (label, active, choice) in speeds {
-                panel = panel.child(self.button(
-                    format!("speed-{}", choice.identity.id),
-                    label,
-                    Some(active),
-                    Action::ModelSpeed(choice),
+                row = row.child(option(
+                    self.button(
+                        format!("speed-{}", choice.identity.id),
+                        label,
+                        Some(active),
+                        Action::ModelSpeed(choice),
+                    ),
+                    active,
                 ));
             }
+            panel = panel.child(row);
         }
         if self.model_profile_pending || usize::from(item.enabled) + item.profiles.len() > 1 {
-            panel = panel.child(title("Select profile"));
+            let mut row = option_row("profile");
             if let Some(profile) = &self.profile
                 && !item.profiles.iter().any(|item| &item.name == profile)
             {
-                panel = panel.child(format!("{} (unavailable)", view::safe_text(profile)));
+                row = row.child(
+                    div()
+                        .text_size(px(12.))
+                        .text_color(rgb(palette.danger_ink))
+                        .child(format!("{} (unavailable)", view::safe_text(profile))),
+                );
             }
             if item.enabled {
-                panel = panel.child(self.button(
-                    "no-profile",
-                    "Use provider default",
-                    Some(self.profile.is_none()),
-                    Action::Profile(None),
+                row = row.child(option(
+                    self.button(
+                        "no-profile",
+                        "Use provider default",
+                        Some(self.profile.is_none()),
+                        Action::Profile(None),
+                    ),
+                    self.profile.is_none(),
                 ));
             }
             for (index, profile) in item.profiles.iter().enumerate() {
-                panel = panel.child(self.button(
-                    format!("profile-{index}"),
-                    view::safe_text(&profile.name),
-                    Some(self.profile.as_ref() == Some(&profile.name)),
-                    Action::Profile(Some(profile.name.clone())),
+                let active = self.profile.as_ref() == Some(&profile.name);
+                row = row.child(option(
+                    self.button(
+                        format!("profile-{index}"),
+                        view::safe_text(&profile.name),
+                        Some(active),
+                        Action::Profile(Some(profile.name.clone())),
+                    ),
+                    active,
                 ));
             }
+            panel = panel.child(row);
         }
         if self.model_profile_pending {
             return panel;
         }
         let variants = view::variants(item, self.profile.as_deref());
         if let Some(variants) = variants.as_ref().filter(|values| !values.is_empty()) {
-            panel = panel.child(title("Reasoning variant")).child(self.button(
-                "default-variant",
-                "Default variant",
-                Some(self.variant.is_none()),
-                Action::Variant(None),
+            let mut row = option_row("effort").child(option(
+                self.button(
+                    "default-variant",
+                    "default",
+                    Some(self.variant.is_none()),
+                    Action::Variant(None),
+                ),
+                self.variant.is_none(),
             ));
             for (index, variant) in variants.iter().enumerate() {
-                panel = panel.child(self.button(
-                    format!("variant-{index}"),
-                    view::safe_text(variant),
-                    Some(self.variant.as_ref() == Some(variant)),
-                    Action::Variant(Some(variant.clone())),
+                let active = self.variant.as_ref() == Some(variant);
+                row = row.child(option(
+                    self.button(
+                        format!("variant-{index}"),
+                        view::safe_text(variant),
+                        Some(active),
+                        Action::Variant(Some(variant.clone())),
+                    ),
+                    active,
                 ));
             }
+            panel = panel.child(row);
         }
         let choice = ui::ModelChoice {
             identity: item.identity.clone(),
             profile: self.profile.clone(),
             variant: self.variant.clone(),
         };
+        let mut note = None;
         let (label, enabled) = match &source {
             ui::ModelSource::Session(session) => {
                 if catalog.running {
-                    panel = panel.child("Stop the chat before switching models.");
+                    note = Some("Stop the chat before switching models.");
                 }
                 (
                     "Switch model",
@@ -969,11 +1618,28 @@ impl Desktop {
                 !self.draft.locked() && view::listed_choice(catalog, &choice),
             ),
         };
-        if enabled {
-            panel.child(self.button("apply-model", label, None, Action::ApplyModel))
-        } else {
-            panel.child(disabled(label))
-        }
+        panel.child(
+            div()
+                .flex()
+                .items_center()
+                .gap_4()
+                .px(px(18.))
+                .pt_2()
+                .child(if enabled {
+                    primary(
+                        self.button("apply-model", label, None, Action::ApplyModel),
+                        palette,
+                    )
+                    .ml(px(-8.))
+                    .into_any_element()
+                } else {
+                    div()
+                        .text_color(rgb(palette.tertiary_ink))
+                        .child(disabled(label))
+                        .into_any_element()
+                })
+                .when_some(note, |row, note| row.child(caption(note, palette))),
+        )
     }
 
     fn system_change_button(
@@ -981,20 +1647,30 @@ impl Desktop {
         revision: u64,
         source: &ui::ModelSource,
         control: management::Control,
+        palette: ShellPalette,
     ) -> AnyElement {
         if !control.enabled {
-            return disabled(&control.label).into_any_element();
+            return unavailable_control(
+                format!("disabled-{}", control.label),
+                &control.label,
+                &control.label,
+                palette,
+            )
+            .into_any_element();
         }
         let id = if matches!(&control.change, ui::SystemChange::RemoteSet(_)) {
             "remote-connection".to_owned()
         } else {
             control.label.clone()
         };
-        self.button(
-            id,
-            control.label,
-            None,
-            Action::SystemChange(revision, source.clone(), control.change),
+        secondary(
+            self.button(
+                id,
+                control.label,
+                None,
+                Action::SystemChange(revision, source.clone(), control.change),
+            ),
+            palette,
         )
         .into_any_element()
     }
@@ -1006,59 +1682,92 @@ impl Desktop {
         cx: &mut App,
     ) -> Div {
         let state = self.state.clone();
+        let dark = matches!(
+            window.appearance(),
+            WindowAppearance::Dark | WindowAppearance::VibrantDark
+        );
+        let palette = presentation::shell_palette(self.appearance.theme, dark);
         let providers = tab == management::Tab::Providers;
-        let heading = match tab {
-            management::Tab::Providers => "Connect providers",
-            management::Tab::Dots => "Dots access",
-            _ => management::TITLE,
+        let heading = tab.page();
+        let status = |id: String, text: String| {
+            div()
+                .id(id)
+                .role(Role::Status)
+                .text_size(px(13.))
+                .line_height(px(20.))
+                .text_color(rgb(palette.secondary_ink))
+                .child(text)
         };
-        let mut panel = column()
-            .when(providers, |panel| {
-                panel.w_full().max_w(px(880.)).mx_auto().p_3()
-            })
-            .child(title(heading))
+        let mut panel = page_column(palette)
+            .gap(px(16.))
+            .when(providers, |panel| panel.max_w(px(928.)))
             .child(
-                self.button(
-                    "close-system",
-                    "Close system tools",
-                    None,
-                    Action::CloseSystem,
-                )
-                .track_focus(&self.system_close_focus),
+                div()
+                    .flex()
+                    .items_end()
+                    .justify_between()
+                    .gap_3()
+                    .child(page_head(
+                        &format!("{heading} · {}", tab.label()),
+                        heading,
+                        palette,
+                    ))
+                    .child(secondary(
+                        self.button(
+                            "close-system",
+                            "Close system tools",
+                            None,
+                            Action::CloseSystem,
+                        )
+                        .track_focus(&self.system_close_focus),
+                        palette,
+                    )),
             );
-        let tabs = div()
-            .flex()
-            .flex_wrap()
-            .gap_1()
-            .children(management::Tab::ALL.map(|item| {
-                self.button(
-                    item.label(),
-                    item.label(),
-                    Some(item == tab),
-                    Action::System(item),
+        let tabs =
+            segmented("system-tabs", "System tools").children(management::Tab::ALL.map(|item| {
+                segment(
+                    self.button(
+                        item.label(),
+                        item.label(),
+                        Some(item == tab),
+                        Action::System(item),
+                    ),
+                    item == tab,
+                    palette,
                 )
             }));
         panel = panel.child(tabs).when(!providers, |panel| {
             if state.system_busy
                 || (tab == management::Tab::RemotePairing && state.remote_pending.is_some())
             {
-                panel.child(disabled("Refresh status"))
-            } else {
-                panel.child(self.button(
-                    "refresh-system",
+                panel.child(div().flex().child(unavailable_control(
+                    "disabled-Refresh status".into(),
                     "Refresh status",
-                    None,
-                    Action::RefreshSystem(tab),
-                ))
+                    "Refresh status",
+                    palette,
+                )))
+            } else {
+                panel.child(div().flex().child(ghost(
+                    self.button(
+                        "refresh-system",
+                        "Refresh status",
+                        None,
+                        Action::RefreshSystem(tab),
+                    ),
+                    palette,
+                )))
             }
         });
         if tab.service().is_some() && state.chat.session.is_none() {
-            panel = panel.child(self.button(
-                "service-folder",
-                "Choose working folder",
-                None,
-                Action::ChooseFolder,
-            ));
+            panel = panel.child(div().flex().child(secondary(
+                self.button(
+                    "service-folder",
+                    "Choose working folder",
+                    None,
+                    Action::ChooseFolder,
+                ),
+                palette,
+            )));
         }
         let Some((revision, system)) = state.connection.revision().and_then(|revision| {
             view::visible(&state.system, Some(revision))
@@ -1068,7 +1777,7 @@ impl Desktop {
             if providers {
                 panel = panel.child(self.provider_forms(None, window, cx));
             }
-            panel = panel.child(view::unavailable(&state.system, heading));
+            panel = panel.child(hint(view::unavailable(&state.system, heading), palette));
             if tab == management::Tab::Plugins {
                 panel = panel.child(plugins_panel(management::PluginInventory::Missing));
             }
@@ -1094,29 +1803,17 @@ impl Desktop {
             .chain(body.note.map(str::to_owned))
             .enumerate()
         {
-            panel = panel.child(
-                div()
-                    .id(format!("system-notice-{index}"))
-                    .role(Role::Status)
-                    .child(note),
-            );
+            panel = panel.child(status(format!("system-notice-{index}"), note));
         }
         if tab.service().is_some() {
             if let Some(notice) = &state.service_notice {
-                panel = panel.child(
-                    div()
-                        .id("service-status")
-                        .role(Role::Status)
-                        .child(view::safe_text(notice)),
-                );
+                panel = panel.child(status("service-status".into(), view::safe_text(notice)));
             }
             if state.system_busy {
-                panel = panel.child(
-                    div()
-                        .id("service-working")
-                        .role(Role::Status)
-                        .child("Applying service action…"),
-                );
+                panel = panel.child(status(
+                    "service-working".into(),
+                    "Applying service action…".into(),
+                ));
             }
             panel = match tab {
                 management::Tab::Providers => {
@@ -1128,26 +1825,29 @@ impl Desktop {
         }
         let mut controls = body.controls.into_iter().peekable();
         if tab == management::Tab::Dots {
+            let mut access = div().flex().flex_wrap().gap_2();
             while let Some(control) = controls
                 .next_if(|control| matches!(control.change, ui::SystemChange::DotsAccess(_)))
             {
-                panel = panel.child(self.system_change_button(revision, &system.source, control));
+                access = access.child(self.system_change_button(
+                    revision,
+                    &system.source,
+                    control,
+                    palette,
+                ));
             }
+            panel = panel.child(access);
             if state.system_busy {
-                panel = panel.child(
-                    div()
-                        .id("dots-working")
-                        .role(Role::Status)
-                        .child("Applying Dots change…"),
-                );
+                panel = panel.child(status(
+                    "dots-working".into(),
+                    "Applying Dots change…".into(),
+                ));
             }
+        }
+        let mut facts = Vec::new();
+        if tab == management::Tab::Dots {
             for (label, value) in management::dots_status_rows(system) {
-                panel = panel.child(
-                    column()
-                        .gap_1()
-                        .child(title(label))
-                        .child(view::safe_text(&value)),
-                );
+                facts.push(fact_row(label, view::safe_text(&value), palette));
             }
         }
         for row in body.rows {
@@ -1156,14 +1856,49 @@ impl Desktop {
             {
                 continue;
             }
-            panel = panel.child(title(&view::safe_text(&row.title))).child(
+            facts.push(fact_row(
+                &view::safe_text(&row.title),
                 if row.title == "Pairing" && issued_pairing.is_none() {
-                    management::NO_PAIRING.into()
+                    management::NO_PAIRING.to_owned()
                 } else {
                     view::display(&row.details)
                 },
+                palette,
+            ));
+        }
+        if !facts.is_empty() {
+            panel = panel.child(
+                paper(palette)
+                    .id("system-facts")
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .pb_2()
+                            .child(
+                                div()
+                                    .font_family("Georgia")
+                                    .text_size(px(17.))
+                                    .text_color(rgb(palette.ink))
+                                    .child(tab.label()),
+                            )
+                            .child(
+                                div()
+                                    .font_family(MONO)
+                                    .text_size(px(11.))
+                                    .text_color(rgb(palette.tertiary_ink))
+                                    .child(if facts.len() == 1 {
+                                        "1 ITEM".to_owned()
+                                    } else {
+                                        format!("{} ITEMS", facts.len())
+                                    }),
+                            ),
+                    )
+                    .children(facts),
             );
         }
+        let mut actions = div().flex().flex_wrap().items_center().gap_2();
         for control in controls {
             if control.enabled
                 && matches!(
@@ -1171,28 +1906,28 @@ impl Desktop {
                     ui::SystemChange::IsolatedBrowserStart { .. }
                 )
             {
-                panel = panel.child("Browser URL").child(self.field(
-                    "browser-url",
-                    "Isolated browser URL",
-                    "",
-                    None,
-                    window,
-                    cx,
+                panel = panel.child(hint("Browser URL", palette)).child(field_frame(
+                    self.field("browser-url", "Isolated browser URL", "", None, window, cx),
+                    palette,
                 ));
             }
-            panel = panel.child(self.system_change_button(revision, &system.source, control));
+            actions = actions.child(self.system_change_button(
+                revision,
+                &system.source,
+                control,
+                palette,
+            ));
         }
+        panel = panel.child(actions);
         if matches!(
             tab,
             management::Tab::Browser | management::Tab::RemotePairing
         ) && issued_pairing.is_some_and(|pairing| !pairing.active_at(management::now_ms()))
         {
-            panel = panel.child(
-                div()
-                    .id("pairing-expired")
-                    .role(Role::Status)
-                    .child("Pair again to issue a new secret."),
-            );
+            panel = panel.child(status(
+                "pairing-expired".into(),
+                "Pair again to issue a new secret.".into(),
+            ));
         }
         if let Some(pairing) =
             issued_pairing.filter(|pairing| pairing.active_at(management::now_ms()))
@@ -1203,31 +1938,68 @@ impl Desktop {
         {
             let revealed = self.pairing_revealed(revision, &system.source, pairing);
             panel = panel
-                .child(if revealed {
-                    view::safe_text(&pairing.secret)
-                } else {
-                    "••••••••••••••••".into()
-                })
-                .child(format!(
-                    "Expires {}",
-                    crate::usage::utc_timestamp(pairing.expires_at)
+                .child(
+                    div()
+                        .px_3()
+                        .py_2()
+                        .rounded(px(8.))
+                        .border_1()
+                        .border_color(rgb(palette.field_edge))
+                        .bg(rgb(palette.recess))
+                        .font_family(MONO)
+                        .text_size(px(13.))
+                        .text_color(rgb(palette.ink))
+                        .child(if revealed {
+                            view::safe_text(&pairing.secret)
+                        } else {
+                            "••••••••••••••••".into()
+                        }),
+                )
+                .child(caption(
+                    format!(
+                        "Expires {}",
+                        crate::usage::utc_timestamp(pairing.expires_at)
+                    ),
+                    palette,
                 ))
-                .child(self.button(
-                    "show-pairing",
-                    if revealed {
-                        "Hide pairing secret"
-                    } else {
-                        "Reveal pairing secret"
-                    },
-                    Some(revealed),
-                    Action::Pairing(revision, system.source.clone(), pairing.clone(), false),
-                ))
-                .child(self.button(
-                    "copy-pairing",
-                    "Copy pairing secret",
-                    None,
-                    Action::Pairing(revision, system.source.clone(), pairing.clone(), true),
-                ));
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .gap_2()
+                        .child(secondary(
+                            self.button(
+                                "show-pairing",
+                                if revealed {
+                                    "Hide pairing secret"
+                                } else {
+                                    "Reveal pairing secret"
+                                },
+                                Some(revealed),
+                                Action::Pairing(
+                                    revision,
+                                    system.source.clone(),
+                                    pairing.clone(),
+                                    false,
+                                ),
+                            ),
+                            palette,
+                        ))
+                        .child(secondary(
+                            self.button(
+                                "copy-pairing",
+                                "Copy pairing secret",
+                                None,
+                                Action::Pairing(
+                                    revision,
+                                    system.source.clone(),
+                                    pairing.clone(),
+                                    true,
+                                ),
+                            ),
+                            palette,
+                        )),
+                );
             if let Some(feedback) = self.pairing_copy_feedback(revision, &system.source, pairing) {
                 let role = if feedback == management::PairingCopy::Copied {
                     Role::Status
@@ -1238,45 +2010,16 @@ impl Desktop {
                     div()
                         .id("pairing-copy-feedback")
                         .role(role)
+                        .text_size(px(13.))
+                        .text_color(rgb(if role == Role::Alert {
+                            palette.danger_ink
+                        } else {
+                            palette.secondary_ink
+                        }))
                         .child(feedback.label()),
                 );
             }
         }
-        panel
-    }
-
-    pub(super) fn palette_panel(&mut self, window: &mut Window, cx: &mut App) -> Div {
-        let mut panel = column()
-            .flex_1()
-            .min_h_0()
-            .child(title("Commands"))
-            .child(self.field("palette", "Search commands", "", None, window, cx))
-            .child(self.button("close-commands", "Close commands", None, Action::Palette));
-        let mut list = column();
-        let actions = self.palette_actions();
-        let mut index = 0;
-        for (group, rows) in palette::sections(&actions, &self.palette.query) {
-            list = list.child(title(group.label()));
-            for action in rows {
-                let context = action
-                    .detail
-                    .iter()
-                    .chain(action.shortcut.iter())
-                    .map(|text| format!(" · {text}"))
-                    .collect::<String>();
-                list = list.child(self.button(
-                    format!("command-{}", action.id),
-                    format!("{}{context}", action.label),
-                    Some(index == self.palette.active),
-                    Action::PaletteChoose(action.run.clone()),
-                ));
-                index += 1;
-            }
-        }
-        if index == 0 {
-            list = list.child("No matching commands.");
-        }
-        panel = panel.child(scroll_panel("command-list", list));
         panel
     }
 }
@@ -1284,7 +2027,7 @@ impl Desktop {
 fn dot_threads_panel_view(
     state: &State,
     sender: &Sender<Action>,
-    palette: presentation::ShellPalette,
+    palette: ShellPalette,
 ) -> gpui::Stateful<Div> {
     let button =
         |id: String, text: String, label: String, pressed: Option<bool>, action: Action| {
@@ -1303,14 +2046,20 @@ fn dot_threads_panel_view(
         .id("dot-threads-overview-panel")
         .scene_probe("dot-threads-overview-panel")
         .debug_selector(|| "dot-threads-overview-panel".into())
-        .gap_3();
+        .gap(px(16.));
     let Some((_, actionable_revision)) =
         view::displayable_at(&state.dot_threads, &state.connection)
     else {
         if state.connection.revision().is_none() {
-            return panel.child("Dot threads unavailable. Connect to a backend first.");
+            return panel.child(hint(
+                "Dot threads unavailable. Connect to a backend first.",
+                palette,
+            ));
         }
-        return panel.child(view::unavailable(&state.dot_threads, "Dot threads"));
+        return panel.child(hint(
+            view::unavailable(&state.dot_threads, "Dot threads"),
+            palette,
+        ));
     };
     let groups = view::displayable_grouped_dot_threads(state);
     if groups.is_empty() {
@@ -1319,7 +2068,7 @@ fn dot_threads_panel_view(
         } else {
             "No Dot threads match your search."
         };
-        return panel.child(message);
+        return panel.child(hint(message, palette));
     }
     let sections: [(&str, &str, &[&ui::DotThreadSummary], bool, bool); 3] = [
         ("pinned", "Pinned", &groups.pinned, true, false),
@@ -1345,10 +2094,8 @@ fn dot_threads_panel_view(
             .gap_2()
             .child(
                 div()
-                    .text_size(px(12.))
-                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                    .text_color(rgb(palette.secondary_ink))
-                    .child(format!("{heading} ({})", threads.len())),
+                    .px_2()
+                    .child(caps(&format!("{heading} · {}", threads.len()), palette)),
             );
         for thread in threads {
             let selected = state.dot_thread.as_ref().is_some_and(|active| {
@@ -1372,25 +2119,26 @@ fn dot_threads_panel_view(
                     &title,
                     format!("Open {title}"),
                 )
-            };
+            }
+            .p_0()
+            .min_w_0()
+            .text_size(px(14.))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(rgb(palette.ink));
             let mut row = div()
                 .flex()
                 .items_center()
                 .flex_wrap()
                 .gap_2()
-                .p_2()
+                .px_3()
+                .py_2()
+                .min_h(px(48.))
                 .rounded(px(6.))
-                .bg(rgb(if selected {
-                    palette.current
-                } else {
-                    palette.raised
-                }))
-                .border_1()
-                .border_color(rgb(if selected {
-                    palette.green_graphic
-                } else {
-                    palette.subtle
-                }))
+                .when(selected, |row| {
+                    row.bg(rgb(palette.hover))
+                        .border_l(px(3.))
+                        .border_color(rgb(palette.accent_graphic))
+                })
                 .child(open_control)
                 .child(gpui_view::dot_thread_badge(
                     &format!("overview-dot-thread-badge-{}", thread.thread_id),
@@ -1441,7 +2189,10 @@ fn dot_threads_panel_view(
                     archive_label,
                 )
             };
-            row = row.child(pin_control).child(archive_control);
+            row = row
+                .child(div().flex_1())
+                .child(ghost(pin_control, palette).font_weight(FontWeight::MEDIUM))
+                .child(ghost(archive_control, palette).font_weight(FontWeight::MEDIUM));
             group = group.child(row);
         }
         panel = panel.child(group);
@@ -1454,7 +2205,8 @@ fn sessions_panel_view(
     session_filter: usize,
     pin_mode: bool,
     sender: &Sender<Action>,
-    palette: presentation::ShellPalette,
+    palette: ShellPalette,
+    search: Option<AnyElement>,
 ) -> Div {
     let button = |id: String, label: String, pressed: Option<bool>, action: Action| {
         let sender = sender.clone();
@@ -1468,77 +2220,169 @@ fn sessions_panel_view(
             }),
         )
     };
-    let mut panel = column();
+    let mut panel = page_column(palette).gap(px(16.));
     let Some((page, actionable_revision)) =
         view::displayable_at(&state.sessions, &state.connection)
     else {
-        return panel.child(view::unavailable(&state.sessions, "Sessions"));
+        return panel.child(page_title("Sessions", palette)).child(hint(
+            view::unavailable(&state.sessions, "Sessions"),
+            palette,
+        ));
     };
     let items = page
         .items
         .iter()
         .filter(|row| view::session_listed(row))
         .collect::<Vec<_>>();
-    let labels = ["All", "Waiting", "Running", "Unknown"];
-    let mut filters = div().flex().flex_wrap().gap_1();
-    for (index, label) in labels.into_iter().enumerate() {
-        let count = items
-            .iter()
-            .filter(|row| index == 0 || view::session_status(row) == label)
-            .count();
-        filters = filters.child(button(
-            format!("session-status-{label}"),
-            format!("{label} ({count})"),
-            Some(index == session_filter),
-            Action::SessionFilter(index),
-        ));
-    }
-    panel = panel
-        .child(filters)
-        .child(format!(
-            "{} loaded · {} pinned",
-            items.len(),
-            items.iter().filter(|row| row.pinned).count()
-        ))
-        .child(button(
-            "pin-mode".into(),
-            if pin_mode {
-                "Done pinning"
-            } else {
-                "Manage pins"
-            }
-            .into(),
-            Some(pin_mode),
-            Action::PinMode,
-        ))
-        .child(if actionable_revision.is_some() {
+    let labels = ["All", "Waiting", "Running", "Idle", "Unknown"];
+    let session_filter = session_filter.min(labels.len() - 1);
+
+    let new_chat = if actionable_revision.is_some() {
+        primary(
             button(
                 "overview-new".into(),
                 "New Chat".into(),
                 None,
                 Action::Intent(Intent::NewChat),
+            ),
+            palette,
+        )
+    } else {
+        unavailable_control("overview-new".into(), "New Chat", "New Chat", palette)
+    };
+    panel = panel.child(
+        div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .justify_between()
+            .gap_3()
+            .pb_2()
+            .child(page_title("Sessions", palette))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(secondary(
+                        button(
+                            "pin-mode".into(),
+                            if pin_mode {
+                                "Done pinning"
+                            } else {
+                                "Manage pins"
+                            }
+                            .into(),
+                            Some(pin_mode),
+                            Action::PinMode,
+                        ),
+                        palette,
+                    ))
+                    .child(secondary(
+                        button(
+                            "overview-workspaces".into(),
+                            "Open Workspaces".into(),
+                            None,
+                            Action::Intent(Intent::Show(Page::Workspaces)),
+                        ),
+                        palette,
+                    ))
+                    .child(new_chat),
+            ),
+    );
+
+    let mut filters = segmented("session-status-filters", "Session status");
+    for (index, label) in labels.into_iter().enumerate() {
+        let count = items
+            .iter()
+            .filter(|row| index == 0 || view::session_status(row) == label)
+            .count();
+        let active = index == session_filter;
+        let filter = sender.clone();
+        let option = gpui_view::action_button(
+            format!("session-status-{label}"),
+            label.into(),
+            format!("{label} ({count})"),
+            Some(active),
+            Rc::new(move || {
+                let _ = filter.try_send(Action::SessionFilter(index));
+            }),
+        )
+        .child(
+            div()
+                .ml_1()
+                .font_family(MONO)
+                .text_size(px(11.))
+                .text_color(rgb(palette.secondary_ink))
+                .child(count.to_string()),
+        );
+        filters = filters.child(segment(option, active, palette));
+    }
+    if let Some(search) = search {
+        let find = if actionable_revision.is_some() {
+            secondary(
+                button(
+                    "search-sessions".into(),
+                    "Search Sessions".into(),
+                    None,
+                    Action::Search,
+                ),
+                palette,
             )
         } else {
-            gpui_view::disabled_button("overview-new".into(), "New Chat", "New Chat".into())
-        })
-        .child(button(
-            "overview-workspaces".into(),
-            "Open Workspaces".into(),
-            None,
-            Action::Intent(Intent::Show(Page::Workspaces)),
-        ));
+            unavailable_control(
+                "search-sessions".into(),
+                "Search Sessions",
+                "Search Sessions",
+                palette,
+            )
+        };
+        panel = panel.child(
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .child(field_frame(search, palette).max_w_full()),
+                )
+                .child(find),
+        );
+    }
+    panel = panel.child(
+        div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .justify_between()
+            .gap_3()
+            .child(filters)
+            .child(caps(
+                &format!(
+                    "{} loaded · {} pinned",
+                    items.len(),
+                    items.iter().filter(|row| row.pinned).count()
+                ),
+                palette,
+            )),
+    );
+
+    let mut list = column().id("sessions-list").gap(px(2.));
     let mut empty = true;
     for row in items
         .into_iter()
         .filter(|row| session_filter == 0 || view::session_status(row) == labels[session_filter])
     {
         empty = false;
+        let status = view::session_status(row);
         let label = if pin_mode {
             view::pin_label(row)
         } else {
             view::safe_text(&row.title)
         };
-        let row_button = if let Some(revision) = actionable_revision {
+        let activate: Option<Rc<dyn Fn()>> = actionable_revision.map(|revision| {
             let intent = if pin_mode {
                 view::pin_intent(revision, row)
             } else {
@@ -1547,82 +2391,129 @@ fn sessions_panel_view(
                     session_id: row.id.clone(),
                 }
             };
-            button(
-                format!("overview-session-{}", row.id),
-                label,
-                pin_mode.then_some(row.pinned),
-                Action::Intent(intent),
-            )
-        } else {
-            gpui_view::disabled_button(
-                format!("overview-session-{}", row.id),
-                &label,
-                label.clone(),
-            )
-        };
-        let row_header = div()
+            let sender = sender.clone();
+            Rc::new(move || {
+                let _ = sender.try_send(Action::Intent(intent.clone()));
+            }) as Rc<dyn Fn()>
+        });
+        let directory = row.directory.as_deref().map(view::safe_text);
+        let body = div()
             .flex()
             .items_center()
-            .gap_2()
-            .child(row_button)
-            .when(row.origin.as_deref() == Some("dots-executor"), |header| {
-                header.child(gpui_view::dots_origin_badge(&row.id, palette))
-            });
-        panel = panel.child(row_header).child(format!(
-            "{}{} · {}",
-            view::session_status(row),
-            if row.pinned { " · Pinned" } else { "" },
-            row.directory
-                .as_deref()
-                .map_or_else(String::new, view::safe_text)
+            .gap_3()
+            .w_full()
+            .min_w_0()
+            .child(session_signal(status, palette))
+            .child(
+                column()
+                    .flex_1()
+                    .min_w_0()
+                    .gap(px(2.))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_size(px(14.))
+                                    .line_height(px(20.))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .child(view::safe_text(&row.title)),
+                            )
+                            .when(row.origin.as_deref() == Some("dots-executor"), |header| {
+                                header.child(gpui_view::dots_origin_badge(&row.id, palette))
+                            }),
+                    )
+                    .when_some(directory, |column, directory| {
+                        column.child(
+                            div()
+                                .truncate()
+                                .font_family(MONO)
+                                .text_size(px(12.))
+                                .line_height(px(16.))
+                                .text_color(rgb(palette.secondary_ink))
+                                .child(directory),
+                        )
+                    }),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .gap_3()
+                    .font_family(MONO)
+                    .text_size(px(12.))
+                    .when(row.pinned, |tail| {
+                        tail.child(
+                            div()
+                                .debug_selector(|| format!("overview-pinned-{}", row.id))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .size(px(22.))
+                                .rounded_full()
+                                .bg(rgb(palette.recess))
+                                .child(icons::icon(icons::Icon::Pin, 16., palette.secondary_ink)),
+                        )
+                    })
+                    .when(pin_mode, |tail| {
+                        tail.child(div().text_color(rgb(palette.ink)).child(if row.pinned {
+                            "Unpin"
+                        } else {
+                            "Pin"
+                        }))
+                    })
+                    .child(shell::state_label(
+                        status,
+                        session_status_tone(status),
+                        palette,
+                    )),
+            );
+        list = list.child(list_row(
+            format!("overview-session-{}", row.id),
+            body,
+            label,
+            pin_mode.then_some(row.pinned),
+            activate,
+            palette,
         ));
     }
     if empty {
-        panel = panel.child("No Sessions found.");
+        list = list.child(div().px_3().child(hint("No Sessions found.", palette)));
     }
+    panel = panel.child(list);
     if let Some(cursor) = &page.next {
-        panel = panel.child(if let Some(revision) = actionable_revision {
-            button(
-                "overview-more".into(),
-                "Load more Sessions".into(),
-                None,
-                Action::Intent(Intent::MoreSessions {
-                    revision,
-                    cursor: cursor.clone(),
+        panel = panel.child(
+            div()
+                .flex()
+                .child(if let Some(revision) = actionable_revision {
+                    secondary(
+                        button(
+                            "overview-more".into(),
+                            "Load more Sessions".into(),
+                            None,
+                            Action::Intent(Intent::MoreSessions {
+                                revision,
+                                cursor: cursor.clone(),
+                            }),
+                        ),
+                        palette,
+                    )
+                } else {
+                    unavailable_control(
+                        "overview-more".into(),
+                        "Load more Sessions",
+                        "Load more Sessions",
+                        palette,
+                    )
                 }),
-            )
-        } else {
-            gpui_view::disabled_button(
-                "overview-more".into(),
-                "Load more Sessions",
-                "Load more Sessions".into(),
-            )
-        });
+        );
     }
     panel
-}
-
-fn settings_primary_card(
-    id: &'static str,
-    label: &'static str,
-    body: Div,
-    palette: presentation::ShellPalette,
-    wide: bool,
-) -> gpui::Stateful<Div> {
-    div()
-        .id(id)
-        .scene_probe(id)
-        .role(Role::Group)
-        .aria_label(label)
-        .min_w_0()
-        .when(wide, |card| card.flex_1())
-        .when(!wide, |card| card.w_full())
-        .p_5()
-        .rounded_lg()
-        .border_1()
-        .border_color(rgb(palette.subtle))
-        .bg(rgb(palette.raised))
-        .child(body)
 }
 
 fn desktop_update_panel(
@@ -1631,35 +2522,44 @@ fn desktop_update_panel(
     (relaunch_blocked, relaunch_attempted): (bool, bool),
     focus: &FocusHandle,
     sender: Sender<Action>,
+    palette: ShellPalette,
 ) -> Div {
     let checking = updates.checking;
     let blocked = checking || updates.installing || updates.installed.is_some();
     let check = sender.clone();
+    let action = |id: &'static str, text: &'static str, activate: Rc<dyn Fn()>| {
+        secondary(
+            gpui_view::action_button(id.into(), text.into(), text.into(), None, activate),
+            palette,
+        )
+    };
     let mut panel = column()
-        .gap_1()
-        .child(title("Updates"))
-        .child(format!(
-            "Current Desktop version {}",
-            crate::application::APP_VERSION
+        .gap(px(12.))
+        .child(hint(
+            format!(
+                "Current Desktop version {}",
+                crate::application::APP_VERSION
+            ),
+            palette,
         ))
         .child(
-            gpui_view::action_button(
-                "check-for-desktop-updates".into(),
-                "Check for updates".into(),
-                "Check for updates".into(),
-                None,
-                Rc::new(move || {
-                    if !blocked {
-                        let _ = check.try_send(Action::Intent(Intent::CheckForUpdates));
-                    }
+            div().flex().child(
+                action(
+                    "check-for-desktop-updates",
+                    "Check for updates",
+                    Rc::new(move || {
+                        if !blocked {
+                            let _ = check.try_send(Action::Intent(Intent::CheckForUpdates));
+                        }
+                    }),
+                )
+                .track_focus(focus)
+                .when(blocked, |button| {
+                    button
+                        .opacity(0.55)
+                        .aria_description("Unavailable during an update")
                 }),
-            )
-            .track_focus(focus)
-            .when(blocked, |button| {
-                button
-                    .opacity(0.6)
-                    .aria_description("Unavailable during an update")
-            }),
+            ),
         );
     if let Some(release) = &updates.latest {
         let status = if release.available {
@@ -1675,7 +2575,18 @@ fn desktop_update_panel(
                 .id("desktop-update-result")
                 .debug_selector(|| "desktop-update-result".into())
                 .role(Role::Status)
-                .child(status),
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(state_text(
+                    status,
+                    if release.available {
+                        Tone::Accent
+                    } else {
+                        Tone::Neutral
+                    },
+                    palette,
+                )),
         );
         if updates.installed.is_some() {
             let detail = if relaunch_blocked {
@@ -1689,66 +2600,84 @@ fn desktop_update_panel(
                 div()
                     .id("desktop-update-installed")
                     .role(Role::Status)
+                    .text_size(px(13.))
+                    .text_color(rgb(palette.secondary_ink))
                     .child(format!("Installed v{}. {detail}", release.version)),
             );
             if !relaunch_blocked && !relaunch_attempted {
                 let restart = sender.clone();
-                panel = panel.child(gpui_view::action_button(
-                    "finish-desktop-update".into(),
-                    "Restart Desktop".into(),
-                    "Restart Desktop".into(),
-                    None,
-                    Rc::new(move || {
-                        let _ = restart.try_send(Action::FinishDesktopUpdate);
-                    }),
-                ));
+                panel = panel.child(div().flex().child(primary(
+                    gpui_view::action_button(
+                        "finish-desktop-update".into(),
+                        "Restart Desktop".into(),
+                        "Restart Desktop".into(),
+                        None,
+                        Rc::new(move || {
+                            let _ = restart.try_send(Action::FinishDesktopUpdate);
+                        }),
+                    ),
+                    palette,
+                )));
             }
         } else if updates.installing {
             panel = panel.child(
                 div()
                     .id("desktop-update-installing")
                     .role(Role::Status)
+                    .text_size(px(13.))
+                    .text_color(rgb(palette.secondary_ink))
                     .child("Validating and installing the signed update…"),
             );
         } else if let Some(reason) = updates.install_blocker(phase) {
-            panel = panel.child(reason);
+            panel = panel.child(hint(reason, palette));
         } else if release.available && !checking && relaunch_blocked {
-            panel = panel.child("Finish or stash unsaved work before installing the update.");
+            panel = panel.child(hint(
+                "Finish or stash unsaved work before installing the update.",
+                palette,
+            ));
         } else if release.available && !checking {
             let install = sender.clone();
             let version = release.version.clone();
-            panel = panel.child(gpui_view::action_button(
-                "install-desktop-update".into(),
-                "Install update".into(),
-                "Install update".into(),
-                None,
-                Rc::new(move || {
-                    let _ = install.try_send(Action::Intent(Intent::InstallDesktopUpdate(
-                        version.clone(),
-                    )));
-                }),
-            ));
+            panel = panel.child(div().flex().child(primary(
+                gpui_view::action_button(
+                    "install-desktop-update".into(),
+                    "Install update".into(),
+                    "Install update".into(),
+                    None,
+                    Rc::new(move || {
+                        let _ = install.try_send(Action::Intent(Intent::InstallDesktopUpdate(
+                            version.clone(),
+                        )));
+                    }),
+                ),
+                palette,
+            )));
         }
         if !release.notes.is_empty() {
-            panel = panel.child(view::safe_text(&release.notes));
+            panel = panel.child(hint(view::safe_text(&release.notes), palette));
         }
-        panel = panel.child(gpui_view::action_button(
-            "desktop-release-page".into(),
-            "Release notes".into(),
-            "Release notes".into(),
-            None,
-            Rc::new(move || {
-                let _ = sender.try_send(Action::OpenDesktopRelease);
-            }),
-        ));
+        panel = panel.child(div().flex().child(ghost(
+            gpui_view::action_button(
+                "desktop-release-page".into(),
+                "Release notes".into(),
+                "Release notes".into(),
+                None,
+                Rc::new(move || {
+                    let _ = sender.try_send(Action::OpenDesktopRelease);
+                }),
+            ),
+            palette,
+        )));
     } else if !checking && updates.error.is_none() {
-        panel = panel.child("Not checked yet");
+        panel = panel.child(hint("Not checked yet", palette));
     }
     if checking {
         panel = panel.child(
             div()
                 .id("desktop-update-checking")
                 .role(Role::Status)
+                .text_size(px(13.))
+                .text_color(rgb(palette.secondary_ink))
                 .child("Checking for updates…"),
         );
     }
@@ -1758,19 +2687,42 @@ fn desktop_update_panel(
                 .id("desktop-update-error")
                 .debug_selector(|| "desktop-update-error".into())
                 .role(Role::Alert)
+                .text_size(px(13.))
+                .text_color(rgb(palette.danger_ink))
                 .child(view::safe_text(error)),
         );
     }
     panel
 }
 
-fn session_display_choices(appearance: presentation::Presentation, sender: Sender<Action>) -> Div {
+fn session_display_choices(
+    appearance: presentation::Presentation,
+    sender: Sender<Action>,
+    palette: ShellPalette,
+) -> Div {
     use presentation::{CompanionLaunch, Grouping};
-    let mut panel = column().child(title("Session display"));
-    for (name, options) in [
+    let mut panel = column().gap(px(12.));
+    type Choices = &'static [(&'static str, &'static str, PresentationChange)];
+    let groups: [(&str, Choices); 5] = [
+        (
+            "Theme",
+            &[
+                (
+                    "theme-system",
+                    "System",
+                    PresentationChange::Theme("system"),
+                ),
+                (
+                    "theme-light",
+                    "Daylight",
+                    PresentationChange::Theme("light"),
+                ),
+                ("theme-dark", "Dark", PresentationChange::Theme("dark")),
+            ],
+        ),
         (
             "Large pastes",
-            [
+            &[
                 (
                     "paste-compact",
                     "Compact placeholder",
@@ -1785,7 +2737,7 @@ fn session_display_choices(appearance: presentation::Presentation, sender: Sende
         ),
         (
             "Reasoning",
-            [
+            &[
                 (
                     "reasoning-expanded",
                     "Expanded",
@@ -1800,7 +2752,7 @@ fn session_display_choices(appearance: presentation::Presentation, sender: Sende
         ),
         (
             "Tool calls",
-            [
+            &[
                 (
                     "tool-calls-grouped",
                     "Group consecutive calls",
@@ -1815,7 +2767,7 @@ fn session_display_choices(appearance: presentation::Presentation, sender: Sende
         ),
         (
             "Session companion at launch",
-            [
+            &[
                 (
                     "companion-launch-docked",
                     "Open when the window is wide enough to dock it",
@@ -1828,33 +2780,498 @@ fn session_display_choices(appearance: presentation::Presentation, sender: Sende
                 ),
             ],
         ),
-    ] {
+    ];
+    for (name, options) in groups {
         let mut choices = div()
             .id(name)
             .role(Role::RadioGroup)
             .aria_label(name)
             .flex()
             .flex_wrap()
-            .gap_1();
-        for (id, label, change) in options {
+            .gap_2();
+        for &(id, label, change) in options {
             let sender = sender.clone();
+            let active = change.apply(appearance) == appearance;
             choices = choices.child(
-                gpui_view::action_button(
-                    id.into(),
-                    label.into(),
-                    label.into(),
-                    Some(change.apply(appearance) == appearance),
-                    Rc::new(move || {
-                        let _ = sender.try_send(Action::Presentation(change));
-                    }),
+                choice(
+                    gpui_view::action_button(
+                        id.into(),
+                        label.into(),
+                        label.into(),
+                        Some(active),
+                        Rc::new(move || {
+                            let _ = sender.try_send(Action::Presentation(change));
+                        }),
+                    )
+                    .role(Role::RadioButton),
+                    active,
+                    palette,
                 )
-                .role(Role::RadioButton)
                 .max_w_full(),
             );
         }
-        panel = panel.child(title(name)).child(choices);
+        panel = panel.child(
+            column()
+                .gap(px(6.))
+                .child(caps(name, palette))
+                .child(choices),
+        );
     }
     panel
+}
+
+struct BackendSections {
+    machine: Div,
+    diagnostics: Option<Stateful<Div>>,
+    permissions: Option<Stateful<Div>>,
+}
+
+fn dark_palette(palette: ShellPalette) -> bool {
+    (palette.canvas >> 16) & 0xff < 0x80
+}
+
+fn card_shadow(palette: ShellPalette, lifted: bool) -> Vec<gpui::BoxShadow> {
+    let mut shadows = if lifted {
+        shell::lifted(palette)
+    } else {
+        shell::raised(palette)
+    };
+    shadows.push(gpui::BoxShadow {
+        color: shell::alpha(0xffffff, if dark_palette(palette) { 0.07 } else { 0.7 }),
+        offset: point(px(0.), px(1.)),
+        blur_radius: px(0.),
+        spread_radius: px(0.),
+        inset: true,
+    });
+    shadows
+}
+
+#[derive(Clone, Copy)]
+enum Tone {
+    Accent,
+    Warning,
+    Danger,
+    Neutral,
+}
+
+/// A state label: a dot and bold mono text in the tone's ink, never a filled chip.
+fn state_text(label: impl Into<gpui::SharedString>, tone: Tone, palette: ShellPalette) -> Div {
+    let (ink, dot) = match tone {
+        Tone::Accent => (palette.current_ink, palette.accent_graphic),
+        Tone::Warning => (palette.warning_ink, palette.warning_graphic),
+        Tone::Danger => (palette.danger_ink, palette.danger_graphic),
+        Tone::Neutral => (palette.secondary_ink, palette.tertiary_ink),
+    };
+    shell::mono()
+        .flex()
+        .flex_none()
+        .items_center()
+        .gap_1p5()
+        .h(px(20.))
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_size(px(11.))
+        .text_color(rgb(ink))
+        .child(div().size(px(6.)).rounded_full().bg(rgb(dot)))
+        .child(label.into())
+}
+
+fn caps(text: &str, palette: ShellPalette) -> Div {
+    div()
+        .font_family(MONO)
+        .text_size(px(11.))
+        .line_height(px(16.))
+        .text_color(rgb(palette.secondary_ink))
+        .child(text.to_uppercase())
+}
+
+fn segmented(id: &'static str, label: &'static str) -> Stateful<Div> {
+    div()
+        .id(id)
+        .role(Role::Group)
+        .aria_label(label)
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .gap_4()
+}
+
+/// One option of a text switch: the active one bold in accent ink over a 2pt accent underline.
+fn segment(button: Stateful<Div>, active: bool, palette: ShellPalette) -> AnyElement {
+    control_text(button, palette)
+        .h(px(28.))
+        .px_0()
+        .py_0()
+        .rounded_none()
+        .border_0()
+        .border_b_2()
+        .border_color(if active {
+            rgb(palette.accent_graphic).into()
+        } else {
+            gpui::transparent_black()
+        })
+        .text_size(px(13.))
+        .font_weight(if active {
+            FontWeight::BOLD
+        } else {
+            FontWeight::NORMAL
+        })
+        .text_color(rgb(if active {
+            palette.accent_graphic
+        } else {
+            palette.secondary_ink
+        }))
+        .when(!active, |button| {
+            button.hover(|style| style.text_color(rgb(palette.ink)))
+        })
+        .into_any_element()
+}
+
+fn backend_status(phase: &ui::ConnectionPhase) -> (&'static str, Tone) {
+    match phase {
+        ui::ConnectionPhase::Ready { .. } => ("Connected", Tone::Accent),
+        ui::ConnectionPhase::Connecting => ("Connecting", Tone::Warning),
+        ui::ConnectionPhase::Reconnecting => ("Reconnecting", Tone::Warning),
+        ui::ConnectionPhase::Disconnecting => ("Disconnecting", Tone::Warning),
+        ui::ConnectionPhase::Failed(_) => ("Connection failed", Tone::Danger),
+        ui::ConnectionPhase::Idle => ("Not connected", Tone::Neutral),
+    }
+}
+
+fn hint(text: impl Into<gpui::SharedString>, palette: ShellPalette) -> Div {
+    div()
+        .max_w(px(584.))
+        .text_size(px(13.))
+        .line_height(px(20.))
+        .text_color(rgb(palette.secondary_ink))
+        .child(text.into())
+}
+
+/// An opaque paper sheet that groups a page's rows.
+fn paper(palette: ShellPalette) -> Div {
+    column()
+        .min_w_0()
+        .px(px(28.))
+        .py(px(20.))
+        .rounded(px(8.))
+        .border_1()
+        .border_color(rgb(palette.divider))
+        .bg(rgb(palette.sheet))
+        .shadow(card_shadow(palette, false))
+}
+
+/// One reported fact: the label in secondary ink, the value in mono ink.
+fn fact_row(label: &str, value: String, palette: ShellPalette) -> Div {
+    div()
+        .flex()
+        .items_start()
+        .gap_4()
+        .min_w_0()
+        .py(px(5.))
+        .text_size(px(13.))
+        .child(
+            div()
+                .w(px(220.))
+                .flex_none()
+                .text_color(rgb(palette.secondary_ink))
+                .child(label.to_owned()),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .font_family(MONO)
+                .text_size(px(12.5))
+                .text_color(rgb(palette.ink))
+                .child(value),
+        )
+}
+
+fn caption(text: impl Into<gpui::SharedString>, palette: ShellPalette) -> Div {
+    div()
+        .max_w(px(584.))
+        .text_size(px(12.))
+        .line_height(px(18.))
+        .text_color(rgb(palette.secondary_ink))
+        .child(text.into())
+}
+
+fn page_column(_palette: ShellPalette) -> Div {
+    column()
+        .w_full()
+        .max_w(px(1024.))
+        .mx_auto()
+        .px_6()
+        .pt(px(40.))
+        .pb(px(64.))
+}
+
+fn page_title(text: &'static str, palette: ShellPalette) -> Div {
+    div()
+        .font_family("Georgia")
+        .text_size(px(24.))
+        .line_height(px(32.))
+        .text_color(rgb(palette.ink))
+        .child(text)
+}
+
+/// A management page head: a spaced mono kicker over the serif page title.
+fn page_head(kicker: &str, heading: &'static str, palette: ShellPalette) -> Div {
+    column()
+        .gap_1()
+        .pb_2()
+        .child(
+            div()
+                .font_family(MONO)
+                .text_size(px(11.))
+                .text_color(rgb(palette.tertiary_ink))
+                .child(kicker.to_uppercase()),
+        )
+        .child(page_title(heading, palette))
+}
+
+/// The Settings page: the page head over one card whose sections are separated by hairlines.
+fn settings_page(heading: &'static str, card: Div, palette: ShellPalette) -> Div {
+    page_column(palette)
+        .gap(px(16.))
+        .child(page_head("Preferences · Runtime", heading, palette))
+        .child(
+            column()
+                .id("settings-card")
+                .px(px(28.))
+                .pb_2()
+                .rounded(px(8.))
+                .border_l_1()
+                .border_r_1()
+                .border_b_1()
+                .border_color(rgb(palette.divider))
+                .bg(rgb(palette.sheet))
+                .shadow(card_shadow(palette, false))
+                .child(card),
+        )
+}
+
+fn settings_section(
+    id: &'static str,
+    label: &'static str,
+    palette: ShellPalette,
+    body: impl IntoElement,
+) -> Stateful<Div> {
+    div()
+        .id(id)
+        .scene_probe(id)
+        .role(Role::Group)
+        .aria_label(label)
+        .flex()
+        .flex_col()
+        .min_w_0()
+        .gap(px(12.))
+        .py(px(20.))
+        .border_t_1()
+        .border_color(rgb(palette.divider))
+        .child(
+            div()
+                .font_family("Georgia")
+                .text_size(px(20.))
+                .line_height(px(28.))
+                .text_color(rgb(palette.ink))
+                .child(label),
+        )
+        .child(body)
+}
+
+fn control_text(button: Stateful<Div>, palette: ShellPalette) -> Stateful<Div> {
+    button
+        .flex()
+        .items_center()
+        .justify_center()
+        .flex_none()
+        .whitespace_nowrap()
+        .text_size(px(13.))
+        .line_height(px(16.))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(rgb(palette.ink))
+        .border_1()
+        .focus_visible(|style| {
+            style
+                .border_color(rgb(palette.focus))
+                .shadow(shell::glow(palette))
+        })
+}
+
+/// An action as accent text with no frame or fill; hover tints the hit area.
+fn secondary(button: Stateful<Div>, palette: ShellPalette) -> Stateful<Div> {
+    control_text(button, palette)
+        .h(px(32.))
+        .px_2()
+        .py_0()
+        .rounded(px(6.))
+        .border_color(gpui::transparent_black())
+        .text_color(rgb(palette.accent_graphic))
+        .hover(|style| style.bg(rgb(palette.hover)))
+}
+
+/// The leading action of a group: bold accent text with no frame or fill.
+fn primary(button: Stateful<Div>, palette: ShellPalette) -> Stateful<Div> {
+    secondary(button, palette).font_weight(FontWeight::BOLD)
+}
+
+fn ghost(button: Stateful<Div>, palette: ShellPalette) -> Stateful<Div> {
+    control_text(button, palette)
+        .h(px(32.))
+        .px_3()
+        .py_0()
+        .rounded(px(8.))
+        .border_color(gpui::transparent_black())
+        .text_color(rgb(palette.secondary_ink))
+        .hover(|style| style.bg(rgb(palette.hover)).text_color(rgb(palette.ink)))
+}
+
+/// A choice among siblings as plain text: the active one in bold accent ink, never a filled chip.
+fn choice(button: Stateful<Div>, active: bool, palette: ShellPalette) -> Stateful<Div> {
+    control_text(button, palette)
+        .h(px(28.))
+        .px_2()
+        .py_0()
+        .rounded(px(6.))
+        .text_size(px(12.))
+        .font_family("Menlo")
+        .border_color(gpui::transparent_black())
+        .font_weight(if active {
+            FontWeight::BOLD
+        } else {
+            FontWeight::NORMAL
+        })
+        .text_color(rgb(if active {
+            palette.current_ink
+        } else {
+            palette.secondary_ink
+        }))
+        .when(!active, |button| {
+            button.hover(|style| style.bg(rgb(palette.hover)).text_color(rgb(palette.ink)))
+        })
+}
+
+fn unavailable_control(
+    id: String,
+    text: &str,
+    label: &str,
+    palette: ShellPalette,
+) -> Stateful<Div> {
+    control_text(
+        gpui_view::disabled_button(id, text, label.to_owned()),
+        palette,
+    )
+    .h(px(32.))
+    .px_2()
+    .py_0()
+    .rounded(px(6.))
+    .border_color(gpui::transparent_black())
+    .text_color(rgb(palette.tertiary_ink))
+}
+
+fn field_frame(field: AnyElement, palette: ShellPalette) -> Div {
+    div()
+        .w_full()
+        .max_w(px(584.))
+        .h(px(36.))
+        .px_3()
+        .flex()
+        .items_center()
+        .rounded(px(8.))
+        .border_1()
+        .border_color(rgb(palette.field_edge))
+        .bg(rgb(palette.recess))
+        .text_size(px(13.))
+        .child(div().flex_1().min_w_0().child(field))
+}
+
+fn session_status_tone(status: &str) -> shell::Tone {
+    match status {
+        "Waiting" => shell::Tone::Waiting,
+        "Running" => shell::Tone::Running,
+        _ => shell::Tone::Idle,
+    }
+}
+
+fn session_signal(status: &str, palette: ShellPalette) -> Div {
+    let slot = div()
+        .size(px(16.))
+        .flex_none()
+        .flex()
+        .items_center()
+        .justify_center();
+    match status {
+        "Waiting" => slot.child(
+            div()
+                .size(px(10.))
+                .rounded_full()
+                .bg(rgb(palette.warning_graphic)),
+        ),
+        "Running" => slot.child(
+            div()
+                .size(px(12.))
+                .rounded_full()
+                .border_2()
+                .border_color(rgb(palette.info_graphic)),
+        ),
+        "Idle" => slot.child(
+            div()
+                .size(px(6.))
+                .rounded_full()
+                .bg(rgb(palette.secondary_ink)),
+        ),
+        _ => slot.child(
+            div()
+                .size(px(8.))
+                .rounded_full()
+                .border_1()
+                .border_color(rgb(palette.secondary_ink)),
+        ),
+    }
+}
+
+fn list_row(
+    id: String,
+    body: Div,
+    label: String,
+    pressed: Option<bool>,
+    activate: Option<Rc<dyn Fn()>>,
+    palette: ShellPalette,
+) -> Stateful<Div> {
+    let row = match activate {
+        Some(activate) => gpui_view::action_button_with_body(id, body, label, pressed, activate),
+        None => div()
+            .scene_probe(&id)
+            .debug_selector(|| id.clone())
+            .id(id)
+            .role(Role::Button)
+            .aria_label(format!("{label}, unavailable"))
+            .opacity(0.6)
+            .child(body),
+    };
+    row.w_full()
+        .min_h(px(48.))
+        .px_3()
+        .py_2()
+        .flex()
+        .items_center()
+        .gap_3()
+        .rounded(px(8.))
+        .font_weight(FontWeight::NORMAL)
+        .text_color(rgb(palette.ink))
+        .border_1()
+        .border_color(gpui::transparent_black())
+        .hover(|style| {
+            style
+                .bg(rgb(palette.hover))
+                .border_color(rgb(palette.subtle))
+                .shadow(card_shadow(palette, false))
+        })
+        .focus_visible(|style| {
+            style
+                .border_color(rgb(palette.focus))
+                .shadow(shell::glow(palette))
+        })
 }
 
 pub(super) struct AppearanceDialog {
@@ -2165,7 +3582,7 @@ pub(super) fn appearance_panel(
         .overflow_hidden()
         .border_1()
         .border_color(rgb(colors.subtle))
-        .bg(rgb(colors.raised))
+        .bg(rgb(colors.sheet))
         .shadow(elevation)
         .on_key_down(move |event, window, cx| {
             let modifiers = event.keystroke.modifiers;
@@ -2331,7 +3748,7 @@ fn color_scheme_choices(
                             .w(px(20.))
                             .border_r_1()
                             .border_color(gpui::rgb(colors.subtle))
-                            .bg(gpui::rgb(colors.chrome)),
+                            .bg(gpui::rgb(colors.sheet)),
                     )
                     .child(
                         div()
@@ -2487,6 +3904,7 @@ mod appearance_tests {
                     (false, false),
                     &self.focus,
                     self.actions.clone(),
+                    presentation::shell_palette("dark", true),
                 )
             }
         }
@@ -2552,13 +3970,20 @@ mod appearance_tests {
         struct Fixture(Sender<Action>);
         impl Render for Fixture {
             fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-                session_display_choices(presentation::Presentation::default(), self.0.clone())
+                session_display_choices(
+                    presentation::Presentation::default(),
+                    self.0.clone(),
+                    presentation::shell_palette("dark", true),
+                )
             }
         }
 
         let (sender, actions) = async_channel::unbounded();
         let (_, cx) = cx.add_window_view(move |_, _| Fixture(sender));
         for expected in [
+            PresentationChange::Theme("system"),
+            PresentationChange::Theme("light"),
+            PresentationChange::Theme("dark"),
             PresentationChange::CompactPaste(true),
             PresentationChange::CompactPaste(false),
             PresentationChange::Thinking(true),
@@ -2572,6 +3997,7 @@ mod appearance_tests {
         }
 
         for (id, expected) in [
+            ("theme-light", PresentationChange::Theme("light")),
             (
                 "tool-calls-separate",
                 PresentationChange::Grouping(presentation::Grouping::Separate),
@@ -2889,6 +4315,7 @@ mod appearance_tests {
                     false,
                     &self.sender,
                     presentation::shell_palette("dark", true),
+                    None,
                 )
             }
         }
@@ -2961,46 +4388,9 @@ mod appearance_tests {
     }
 
     #[gpui::test]
-    fn session_rail_and_panel_omit_cloud_dot_threads_while_dedicated_dot_threads_views_group_filter_pin_and_archive(
+    fn sessions_overview_omits_cloud_dot_threads_while_dot_threads_overview_groups_pins_and_archives(
         cx: &mut gpui::TestAppContext,
     ) {
-        use std::cell::RefCell;
-
-        struct SessionRailFixture {
-            state: State,
-            actions: Rc<RefCell<Vec<Intent>>>,
-        }
-
-        impl Render for SessionRailFixture {
-            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-                let actions = self.actions.clone();
-                gpui_view::session_rail(
-                    &self.state,
-                    false,
-                    gpui_view::RailFilter::All,
-                    Rc::new(move |intent| actions.borrow_mut().push(intent)),
-                    Rc::new(|_| {}),
-                    presentation::shell_palette("dark", true),
-                )
-            }
-        }
-
-        struct DotRailFixture {
-            state: State,
-            actions: Rc<RefCell<Vec<Intent>>>,
-        }
-
-        impl Render for DotRailFixture {
-            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-                let actions = self.actions.clone();
-                gpui_view::dot_threads_rail(
-                    &self.state,
-                    Rc::new(move |intent| actions.borrow_mut().push(intent)),
-                    presentation::shell_palette("dark", true),
-                )
-            }
-        }
-
         struct SessionsOverviewFixture {
             state: State,
             sender: Sender<Action>,
@@ -3014,6 +4404,7 @@ mod appearance_tests {
                     false,
                     &self.sender,
                     presentation::shell_palette("dark", true),
+                    None,
                 )
             }
         }
@@ -3091,25 +4482,6 @@ mod appearance_tests {
         state.pinned_dot_threads = vec!["thr_renewal".into()];
         state.archived_dot_threads = vec!["thr_old".into()];
 
-        let session_actions = Rc::new(RefCell::new(Vec::new()));
-        let (_, session_rail_cx) = cx.add_window_view({
-            let state = state.clone();
-            let actions = session_actions.clone();
-            move |_, _| SessionRailFixture { state, actions }
-        });
-        assert!(session_rail_cx.debug_bounds("session-ses_exec").is_some());
-        assert!(
-            session_rail_cx
-                .debug_bounds("dots-origin-ses_exec")
-                .is_some()
-        );
-        assert!(session_rail_cx.debug_bounds("dot-threads-group").is_none());
-        assert!(
-            session_rail_cx
-                .debug_bounds("dot-thread-thr_smoke")
-                .is_none()
-        );
-
         let (sessions_sender, _) = async_channel::unbounded();
         let (_, sessions_overview_cx) = cx.add_window_view({
             let state = state.clone();
@@ -3138,74 +4510,6 @@ mod appearance_tests {
                 .debug_bounds("overview-dot-thread-thr_smoke")
                 .is_none()
         );
-
-        let dot_actions = Rc::new(RefCell::new(Vec::new()));
-        let (dot_rail_view, dot_rail_cx) = cx.add_window_view({
-            let state = state.clone();
-            let actions = dot_actions.clone();
-            move |_, _| DotRailFixture { state, actions }
-        });
-        assert!(dot_rail_cx.debug_bounds("dot-threads-rail").is_some());
-        let pinned_bounds = dot_rail_cx
-            .debug_bounds("dot-threads-section-pinned")
-            .expect("pinned section");
-        let active_bounds = dot_rail_cx
-            .debug_bounds("dot-threads-section-active")
-            .expect("active section");
-        let archived_bounds = dot_rail_cx
-            .debug_bounds("dot-threads-section-archived")
-            .expect("archived section");
-        assert!(pinned_bounds.origin.y < active_bounds.origin.y);
-        assert!(active_bounds.origin.y < archived_bounds.origin.y);
-        assert!(dot_rail_cx.debug_bounds("dot-thread-thr_renewal").is_some());
-        assert!(dot_rail_cx.debug_bounds("dot-thread-thr_smoke").is_some());
-        assert!(dot_rail_cx.debug_bounds("dot-thread-thr_old").is_some());
-        assert!(
-            dot_rail_cx
-                .debug_bounds("dot-thread-badge-thr_smoke")
-                .is_some()
-        );
-
-        let open_center = dot_rail_cx
-            .debug_bounds("dot-thread-thr_smoke")
-            .expect("dot thread button bounds")
-            .center();
-        dot_rail_cx.simulate_click(open_center, gpui::Modifiers::none());
-        let pin_center = dot_rail_cx
-            .debug_bounds("pin-dot-thread-thr_smoke")
-            .expect("pin button bounds")
-            .center();
-        dot_rail_cx.simulate_click(pin_center, gpui::Modifiers::none());
-        let archive_center = dot_rail_cx
-            .debug_bounds("archive-dot-thread-thr_smoke")
-            .expect("archive button bounds")
-            .center();
-        dot_rail_cx.simulate_click(archive_center, gpui::Modifiers::none());
-        assert_eq!(
-            dot_actions.borrow().as_slice(),
-            &[
-                Intent::OpenDotThread("thr_smoke".into()),
-                Intent::PinDotThread {
-                    thread_id: "thr_smoke".into(),
-                    pinned: true,
-                },
-                Intent::ArchiveDotThread {
-                    thread_id: "thr_smoke".into(),
-                    archived: true,
-                },
-            ]
-        );
-
-        dot_rail_cx.update(|window, cx| {
-            dot_rail_view.update(cx, |fixture, cx| {
-                fixture.state.dot_threads_search = "smoke".into();
-                cx.notify();
-            });
-            window.refresh();
-        });
-        assert!(dot_rail_cx.debug_bounds("dot-thread-thr_smoke").is_some());
-        assert!(dot_rail_cx.debug_bounds("dot-thread-thr_renewal").is_none());
-        assert!(dot_rail_cx.debug_bounds("dot-thread-thr_old").is_none());
 
         let (dot_sender, rx) = async_channel::unbounded();
         let (_, dot_overview_cx) = cx.add_window_view(move |_, _| DotOverviewFixture {

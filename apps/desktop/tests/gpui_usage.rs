@@ -30,6 +30,7 @@ impl Render for Usage {
                 None,
                 None,
                 ycoding_desktop::presentation::shell_palette("light", false),
+                true,
             ))
     }
 }
@@ -82,6 +83,7 @@ fn retained_session_and_project_rows_open_and_close_details_without_a_request(
                 None,
                 None,
                 ycoding_desktop::presentation::shell_palette("light", false),
+                true,
             ))
         }
     }
@@ -133,4 +135,145 @@ fn retained_session_and_project_rows_open_and_close_details_without_a_request(
         assert!(cx.debug_bounds("usage-close-retained-details").is_none());
         assert!(actions.borrow().is_empty());
     }
+}
+
+#[gpui::test]
+fn overview_ledger_draws_seven_day_bars_and_model_rows_and_keeps_their_geometry_while_loading(
+    cx: &mut TestAppContext,
+) {
+    use ycoding_desktop::usage::{Ledger, ModelSpend, Report, Spend, SpendDay};
+
+    struct Overview(ui::State);
+
+    impl Render for Overview {
+        fn render(&mut self, window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .size_full()
+                .flex()
+                .flex_col()
+                .child(gpui_view::workspace_rows(
+                    &self.0,
+                    Rc::new(|_| {}),
+                    window.viewport_size().width,
+                    None,
+                    None,
+                    ycoding_desktop::presentation::shell_palette("dark", false),
+                    false,
+                ))
+        }
+    }
+
+    let day = |date: &str, weekday: &'static str, spend: Option<Spend>| SpendDay {
+        date: date.into(),
+        weekday,
+        spend,
+    };
+    let ledger = Ledger {
+        steps: Some(6),
+        tokens: None,
+        cost: Spend::Incomplete(1.58),
+        days: vec![
+            day("2027-01-09", "Sat", Some(Spend::Priced(0.5))),
+            day("2027-01-10", "Sun", None),
+            day("2027-01-11", "Mon", Some(Spend::Priced(1.0))),
+            day("2027-01-12", "Tue", Some(Spend::Unreported)),
+            day("2027-01-13", "Wed", Some(Spend::Incomplete(0.25))),
+            day("2027-01-14", "Thu", None),
+            day("2027-01-15", "Fri", Some(Spend::Priced(0.75))),
+        ],
+        models: vec![
+            ModelSpend {
+                name: "openai/gpt-5.4-codex".into(),
+                steps: 4,
+                input: Some("780K".into()),
+                output: Some("54K".into()),
+                cost: Spend::Priced(2.84),
+            },
+            ModelSpend {
+                name: "local/llama".into(),
+                steps: 2,
+                input: None,
+                output: None,
+                cost: Spend::Incomplete(0.),
+            },
+        ],
+    };
+    let state = |usage| {
+        let mut state = ui::State {
+            page: Page::Usage,
+            usage,
+            ..Default::default()
+        };
+        state.connection.phase = ui::ConnectionPhase::Ready {
+            revision: 1,
+            version: "synthetic".into(),
+            pid: 1,
+        };
+        state
+    };
+    let ready = state(ui::Read::Ready(ui::AtRevision {
+        revision: 1,
+        value: Report {
+            ledger: Some(ledger),
+            ..Default::default()
+        },
+    }));
+    let chart = {
+        let (_, cx) = cx.add_window_view(move |_, _| Overview(ready));
+        cx.simulate_resize(gpui::size(gpui::px(1280.), gpui::px(840.)));
+        let chart = cx.debug_bounds("usage-daily").unwrap();
+        const TRACKS: [&str; 7] = [
+            "usage-day-track-0",
+            "usage-day-track-1",
+            "usage-day-track-2",
+            "usage-day-track-3",
+            "usage-day-track-4",
+            "usage-day-track-5",
+            "usage-day-track-6",
+        ];
+        const FILLS: [&str; 7] = [
+            "usage-day-fill-0",
+            "usage-day-fill-1",
+            "usage-day-fill-2",
+            "usage-day-fill-3",
+            "usage-day-fill-4",
+            "usage-day-fill-5",
+            "usage-day-fill-6",
+        ];
+        let tracks: Vec<_> = TRACKS
+            .iter()
+            .map(|selector| cx.debug_bounds(selector).unwrap())
+            .collect();
+        let fills: Vec<_> = FILLS
+            .iter()
+            .map(|selector| cx.debug_bounds(selector))
+            .collect();
+        for pair in tracks.windows(2) {
+            assert_eq!(pair[0].size, pair[1].size);
+            assert!(pair[1].left() > pair[0].right());
+        }
+        let height = |index: usize| f32::from(fills[index].unwrap().size.height);
+        let full = f32::from(tracks[2].size.height);
+        assert!(
+            (height(2) - full).abs() < 0.5,
+            "the peak day fills its track"
+        );
+        assert!((height(0) - full / 2.).abs() < 0.5);
+        assert!((height(4) - full / 4.).abs() < 0.5);
+        for empty in [1, 3, 5] {
+            assert!(fills[empty].is_none(), "day {empty} has no reported spend");
+        }
+        let first = cx.debug_bounds("usage-model-0").unwrap();
+        assert!(first.bottom() <= cx.debug_bounds("usage-model-1").unwrap().top());
+        assert!(cx.debug_bounds("usage-model-1-input-unreported").is_some());
+        assert!(cx.debug_bounds("usage-ledger-tokens-unreported").is_some());
+        chart
+    };
+
+    let loading = state(ui::Read::Loading);
+    let (_, cx) = cx.add_window_view(move |_, _| Overview(loading));
+    cx.simulate_resize(gpui::size(gpui::px(1280.), gpui::px(840.)));
+    let reserved = cx.debug_bounds("usage-daily").unwrap();
+    assert_eq!(reserved.size, chart.size);
+    assert!(cx.debug_bounds("usage-day-fill-0").is_none());
 }

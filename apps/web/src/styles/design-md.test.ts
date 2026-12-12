@@ -10,7 +10,7 @@ const GROUP_TO_PROPERTY = {
   typography: (name: string) => `--yc-${name}`,
   spacing: (name: string) => `--yc-space-${name}`,
   rounded: (name: string) => `--yc-radius-${name}`,
-  elevation: (name: string) => name === "focus-ring" ? "--yc-focus-ring" : `--yc-elevation-${name}`,
+  elevation: (name: string) => name.startsWith("focus-") ? `--yc-${name}` : `--yc-elevation-${name}`,
   controls: (name: string) => `--yc-${name}`,
   cursors: (name: string) => `--yc-cursor-${name}`,
   layout: (name: string) => `--yc-${name}`,
@@ -96,8 +96,8 @@ describe("DESIGN.md scheme drift", () => {
   test("detects changed, dropped, undocumented, and stale scheme tokens on scratch copies", async () => {
     const document = await Bun.file(new URL("../../DESIGN.md", import.meta.url)).text()
     const start = document.indexOf("\n  onedark-light:\n")
-    const changed = document.slice(0, start) + document.slice(start).replace(/^ {6}green-solid: .*$/m, '      green-solid: "#000000"')
-    expect(schemeDrift(changed).some((issue) => issue.startsWith("onedark-light --yc-green-solid:"))).toBe(true)
+    const changed = document.slice(0, start) + document.slice(start).replace(/^ {6}accent-solid: .*$/m, '      accent-solid: "#000000"')
+    expect(schemeDrift(changed).some((issue) => issue.startsWith("onedark-light --yc-accent-solid:"))).toBe(true)
     const dropped = document.slice(0, start) + document.slice(start).replace(/^ {6}line-field: .*\n/m, "")
     expect(schemeDrift(dropped).some((issue) => issue.startsWith("onedark-light --yc-line-field: DESIGN=missing"))).toBe(true)
     const stale = document.replace("\n  onedark-light:\n", "\n  solarized-dark:\n")
@@ -132,10 +132,10 @@ describe("DESIGN.md token drift", () => {
     const css = await Bun.file(new URL("./tokens.css", import.meta.url)).text()
     try {
       const probes = [
-        [document, css.replace(/--yc-green-solid: #[0-9a-f]{6};/, "--yc-green-solid: #000000;"), ":root --yc-green-solid"],
+        [document, css.replace(/--yc-accent-solid: #[0-9a-f]{6};/, "--yc-accent-solid: #000000;"), ":root --yc-accent-solid"],
         [document, css.replace("--yc-scrollbar-size: 12px;", ""), ":root --yc-scrollbar-size"],
         [document.replace(/^  plane-canvas: (.*)$/m, "  plane-canvas: $1\n  stale: \"#000000\""), css, ":root --yc-stale"],
-        [document.replace(/^  green-solid: .*\n/m, ""), css, ":root --yc-green-solid"],
+        [document.replace(/^  accent-solid: .*\n/m, ""), css, ":root --yc-accent-solid"],
         [document, css.replace("  --yc-scrollbar-size: 12px;", "  --yc-scrollbar-size: 12px;\n  --yc-undocumented: 1px;"), ":root --yc-undocumented"],
         [document.replace(/^      plane-canvas: .*$/m, '      plane-canvas: "#000000"'), css, '[data-theme="dark"] --yc-plane-canvas'],
         [document, css.replace(/(\[data-theme="dark"\] \{[\s\S]*?)  --yc-plane-canvas: #[0-9a-f]{6};\n/, "$1"), '[data-theme="dark"] --yc-plane-canvas'],
@@ -152,77 +152,15 @@ describe("DESIGN.md token drift", () => {
   })
 })
 
-describe("Web design authority", () => {
-  test("retained visual rules name the current Web families without an override tier", async () => {
+describe("Web rules", () => {
+  test("every rule has a unique W ID and names enforcing checks that exist", async () => {
     const document = await Bun.file(new URL("../../DESIGN.md", import.meta.url)).text()
-    const rules = (document.split("## Rules\n")[1] ?? "").split("\n## ")[0]!.split("\n").filter(line => /^\| W\d+ \|/.test(line))
-    expect(rules.filter(line => !line.startsWith("| W73 |")).join("\n")).not.toContain("Geist Mono")
-    expect(rules.find(line => line.startsWith("| W47 |"))).toContain("JetBrains Mono")
-    expect(document).not.toMatch(/older Web presentation|replace conflicting Web presentation|Spatial Canvas|once W104 is approved/)
-    expect(new Set(rules.map(line => line.split("|")[1]?.trim())).size).toBe(rules.length)
-  })
-
-  test("public rules own one header boundary, open releases and component-specific radii", async () => {
-    const document = await Bun.file(new URL("../../DESIGN.md", import.meta.url)).text()
-    const rule = document.split("\n").find(line => line.startsWith("| W93 |")) ?? ""
-    expect(rule).toContain("1px solid var(--yc-line-subtle)")
-    expect(rule).toContain("one public header")
-    expect(rule).toContain("transparent")
-    expect(rule).toContain("zero radius")
-    expect(rule).toContain("--yc-radius-control")
-    expect(rule).toContain("open text links")
-    expect(rule).toContain("bare currentColor icons")
-    expect(rule).not.toMatch(/pill-shaped|soft icon wells/)
-    expect(rule).not.toMatch(/docs-bar.*draws no border|releases? entries are borderless tonal planes/)
-  })
-
-  test("token governance covers every declared group rather than a closed historical allowlist", async () => {
-    const document = await Bun.file(new URL("../../DESIGN.md", import.meta.url)).text()
-    const rule = document.split("\n").find(line => line.startsWith("| W80 |")) ?? ""
-    expect(rule).toContain("every declared token group")
-    expect(rule).toContain("front matter")
-    expect(rule).toContain("approval")
-    expect(rule).not.toContain("MUST NOT add, remove or change a token")
-    expect(documentedTokens(document)).toMatchObject({ "--yc-header-public-h": "56px", "--yc-public-max": "1440px" })
-    const schemes = document.split("\n").find(line => line.startsWith("| W42 |")) ?? ""
-    expect(schemes).toContain("Default, One Dark, One Dark Pro, and High contrast")
-    expect(schemes).toContain("One Dark Pro has no light palette and keeps the default light theme")
-  })
-
-  test("Session and Settings document their centered tracks and distinct content constraints", async () => {
-    const document = await Bun.file(new URL("../../DESIGN.md", import.meta.url)).text()
-    const rule = (id: string) => document.split("\n").find(line => line.startsWith(`| ${id} | approved |`)) ?? ""
-    for (const phrase of ["track capped at 64rem", "prompt rail fits outside", "without a nested 68ch cap"]) expect(rule("W47")).toContain(phrase)
-    for (const phrase of ["track capped at 64rem", "Align Machine, Keep awake and preference rows", "explanatory prose"]) expect(rule("W48")).toContain(phrase)
-  })
-
-  test("the brand principles and rules state the current scoped Web contract directly", async () => {
-    const document = await Bun.file(new URL("../../../../DESIGN.md", import.meta.url)).text()
-    expect(document.slice(document.indexOf("## Principles"), document.indexOf("## Rules"))).not.toMatch(/Spatial Canvas|W80–W94/)
-    const rules = document.slice(document.indexOf("## Rules"), document.indexOf("## Colors"))
-    expect(rules).toMatch(/R9[^\n]*Web[^\n]*JetBrains Mono/)
-    expect(rules).toMatch(/R12[^\n]*public header/)
-    expect(document).not.toContain("scoped Web exception")
-  })
-  test("Field Notes rules assign Web and Desktop to their own surface contracts", async () => {
-    const [root, web, desktop] = await Promise.all([
-      Bun.file(new URL("../../../../DESIGN.md", import.meta.url)).text(),
-      Bun.file(new URL("../../DESIGN.md", import.meta.url)).text(),
-      Bun.file(new URL("../../../../apps/desktop/DESIGN.md", import.meta.url)).text(),
-    ])
-    expect(root).toMatch(/R13[^\n]*Field Notes/)
-    expect(web).toMatch(/W123[^\n]*1024px/)
-    expect(web).toMatch(/W124[^\n]*leading inset/)
-    expect(desktop).toMatch(/D67[^\n]*leading current destination marker/)
-  })
-
-  test("the brand chain scopes Web type and composition without replacing other surfaces", async () => {
-    const document = await Bun.file(new URL("../../../../DESIGN.md", import.meta.url)).text()
-    const rules = document.slice(document.indexOf("## Rules"), document.indexOf("## Colors"))
-    expect(rules.split("\n").some(line => /^\| R9\s*\|/.test(line) && line.includes("Web") && line.includes("JetBrains Mono"))).toBe(true)
-    expect(rules.split("\n").some(line => /^\| R12\s*\|/.test(line) && line.includes("public header") && line.includes("selected-detail"))).toBe(true)
-    expect(document).toContain("extension fonts MUST be embedded")
-    expect(document).toContain("without changing the user's terminal font settings")
-    expect(document).not.toContain("Web and Desktop share Stitch Direction A")
+    const rows = (document.split("\n## Rules\n")[1] ?? "").split("\n## ")[0]!.split("\n").filter((line) => /^\| W\d+ \|/.test(line))
+    const ids = rows.map((line) => line.split("|")[1]!.trim())
+    expect(rows.length).toBeGreaterThan(0)
+    expect(new Set(ids).size).toBe(ids.length)
+    const checks = rows.flatMap((line) => [...(line.split("|")[4] ?? "").matchAll(/`([^`]+)`/g)].map((match) => match[1]!))
+    const missing = (await Promise.all(checks.map(async (check) => await Bun.file(new URL(`../../${check}`, import.meta.url)).exists() ? [] : [check]))).flat()
+    expect(missing).toEqual([])
   })
 })

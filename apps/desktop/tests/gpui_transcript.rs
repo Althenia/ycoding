@@ -732,3 +732,138 @@ fn relative_file_links_without_a_session_directory_report_why_they_cannot_open(
     assert_eq!(platform.opened_url(), None);
     assert!(window.debug_bounds("transcript-feedback").is_some());
 }
+
+fn focus_tool(id: &str, name: &str, status: &str) -> ui::MessagePart {
+    ui::MessagePart::Tool {
+        id: id.into(),
+        name: name.into(),
+        status: status.into(),
+        input: r#"{"command":"bun test"}"#.into(),
+        content: Vec::new(),
+        executed: None,
+        time: ui::ToolTime::default(),
+        structured: None,
+        result: None,
+        error: None,
+    }
+}
+
+struct FocusSheet {
+    state: ui::State,
+    session: Vec<ui::Message>,
+    opened: Rc<RefCell<Vec<String>>>,
+    interaction: gpui_view::TranscriptUi,
+}
+
+impl Render for FocusSheet {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        let units = ycoding_desktop::atelier::units(&self.session, true);
+        let model = ycoding_desktop::atelier::canvas(&ycoding_desktop::atelier::Input {
+            session: Some("ses_focus"),
+            units: &units,
+            children: &[],
+            origins: None,
+            gates: Vec::new(),
+            older_history: false,
+            picked: None,
+        });
+        let opened = self.opened.clone();
+        gpui::div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .child(gpui_view::focus_sheet(
+                &self.state,
+                Some(gpui_view::Folio {
+                    model: &model,
+                    units: &units,
+                    open: Rc::new(move |unit| opened.borrow_mut().push(unit)),
+                }),
+                Some(gpui::div().child("Decision dock").into_any_element()),
+                Presentation::default(),
+                ycoding_desktop::presentation::shell_palette("dark", true),
+                false,
+                Rc::new(|_: Intent| {}),
+                Rc::new(|_, _, _, _| {}),
+                &self.interaction,
+            ))
+    }
+}
+
+#[gpui::test]
+fn focus_folio_numbers_its_prompt_in_a_kicker_over_a_serif_headline_without_a_spine(
+    cx: &mut TestAppContext,
+) {
+    let mut first = message("msg_first", true, "Audit paging");
+    first.parts = vec![ui::MessagePart::Text("Audit paging".into())];
+    let mut answer = message("msg_answer", false, "Two boundaries");
+    answer.parts = vec![ui::MessagePart::Text("Two boundaries".into())];
+    let mut prompt = message("msg_prompt", true, "Fix paging");
+    prompt.parts = vec![ui::MessagePart::Text("Fix paging".into())];
+    let mut reply = message("msg_reply", false, "Fixed");
+    reply.parts = vec![
+        focus_tool("part_shell", "shell", "completed"),
+        focus_tool("part_child", "subagent", "running"),
+        focus_tool("part_read", "read", "error"),
+        ui::MessagePart::Text("Fixed".into()),
+    ];
+    let mut state = interactive_state(vec![first, answer, prompt, reply]);
+    state.chat.selected_session = Some("ses_focus".into());
+    let gate = ui::PendingRequest {
+        id: "req_build".into(),
+        owner_session_id: "ses_focus".into(),
+        title: "Run bun run build".into(),
+        details: ui::DisplayValue::Text("bun run build".into()),
+        kind: ui::RequestKind::Permission { allow_always: true },
+        created: Some(9),
+    };
+    state.chat.requests = ui::Read::Ready(ui::AtRevision {
+        revision: 4,
+        value: vec![gate],
+    });
+    let session = match &state.chat.transcript {
+        ui::Read::Ready(read) => read.value.clone(),
+        _ => unreachable!(),
+    };
+    let mut focused = state.clone();
+    focused.chat.transcript = ui::Read::Ready(ui::AtRevision {
+        revision: 4,
+        value: session[2..].to_vec(),
+    });
+    let opened = Rc::new(RefCell::new(Vec::new()));
+    let clicks = opened.clone();
+    let (_, cx) = cx.add_window_view(move |_, _| FocusSheet {
+        state: focused,
+        session,
+        opened: clicks,
+        interaction: Default::default(),
+    });
+    let kicker = cx.debug_bounds("focus-kicker").expect("numbered kicker");
+    let headline = cx.debug_bounds("focus-prompt-msg_prompt").unwrap();
+    assert!(
+        kicker.bottom() <= headline.top(),
+        "the number sits above the prompt"
+    );
+    assert_eq!(
+        kicker.left(),
+        headline.left(),
+        "no pull-quote rule indents the prompt"
+    );
+    let reply = cx.debug_bounds("focus-reply-msg_reply").unwrap();
+    assert_eq!(
+        reply.left(),
+        headline.left(),
+        "the reply shares the prompt's measure edge"
+    );
+    for kind in ["prompt", "tool", "subagent", "error", "reply", "gate"] {
+        assert!(
+            cx.debug_bounds(format!("focus-node-0-{kind}").leak())
+                .is_none(),
+            "no spine node is drawn ({kind})"
+        );
+    }
+    assert!(cx.debug_bounds("focus-gate-card-req_build").is_some());
+    let first_unit = cx.debug_bounds("focus-folio-0").expect("folio map tick");
+    cx.simulate_click(first_unit.center(), Default::default());
+    assert_eq!(&opened.borrow()[..], ["msg_first".to_owned()]);
+}

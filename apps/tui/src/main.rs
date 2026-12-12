@@ -1,6 +1,7 @@
 mod actions;
 #[cfg(unix)]
 mod api;
+mod atelier;
 mod attachment;
 mod attention;
 #[cfg(any(target_os = "linux", all(unix, test)))]
@@ -28,17 +29,22 @@ mod editor_buffer;
 mod export;
 mod feed;
 mod find;
+mod folio;
 mod fork;
 mod frontend_extensions;
 mod fuzzy;
 mod graphics;
 mod highlight;
 mod history;
+mod home;
 mod image_view;
+mod ink;
 mod inspector;
+mod intro;
 mod keymap;
 mod launch;
 mod listing;
+mod live;
 mod mcp;
 #[cfg(unix)]
 mod mcp_stdio;
@@ -56,13 +62,17 @@ mod projects;
 mod rail;
 mod recall;
 mod review_dialog;
+mod river;
 mod services;
 mod session;
 mod session_memory;
 mod settings;
+mod sheet;
+mod sheet_view;
 mod shell;
 mod skills;
 mod slash;
+mod spine;
 mod style;
 mod swarm;
 mod switcher;
@@ -79,6 +89,7 @@ mod ui;
 mod usage;
 mod view;
 mod wire;
+mod wires;
 mod workspaces;
 
 use std::{io, process::ExitCode};

@@ -7,25 +7,25 @@
     <style>
       :root {
         color-scheme: light dark;
-        --bg: #fffaf0;
-        --surface: #e8dfce;
-        --text: #23251c;
-        --muted: #414639;
-        --border: #777664;
-        --green: #045e39;
-        --action-bg: #007547;
-        --action-ink: #fafcfe;
+        --bg: #f6f3ec;
+        --surface: #fdfbf7;
+        --text: #181613;
+        --muted: #524d45;
+        --border: #857d70;
+        --accent: #1e4fd6;
+        --action-bg: #1e4fd6;
+        --action-ink: #fdfbf7;
       }
       @media (prefers-color-scheme: dark) {
         :root {
-          --bg: #191f19;
-          --surface: #222b21;
-          --text: #f3f5e9;
-          --muted: #c2ccbb;
-          --border: #818e7b;
-          --green: #9ac8ac;
-          --action-bg: #027e4d;
-          --action-ink: #f1f4f8;
+          --bg: #111622;
+          --surface: #182032;
+          --text: #f2efe9;
+          --muted: #b6c0d4;
+          --border: #63769b;
+          --accent: #9ec5ff;
+          --action-bg: #82b4ff;
+          --action-ink: #0d1320;
         }
       }
       * {
@@ -65,11 +65,11 @@
         text-decoration: none;
       }
       a:hover {
-        color: var(--green);
+        color: var(--accent);
         text-decoration: underline;
       }
       a:focus-visible {
-        outline: 2px solid var(--green);
+        outline: 2px solid var(--accent);
         outline-offset: 3px;
       }
       main {
@@ -87,7 +87,7 @@
         padding-bottom: 16px;
         margin: 0 0 24px;
         border-bottom: 1px solid var(--border);
-        color: var(--green);
+        color: var(--accent);
         font: 12px/1.5 ui-monospace, monospace;
         letter-spacing: 0.06em;
       }
@@ -99,7 +99,7 @@
         margin-bottom: 20px;
         border: 1px solid var(--border);
         border-radius: 6px;
-        color: var(--green);
+        color: var(--accent);
       }
       h1 {
         font-size: 20px;

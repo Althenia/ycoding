@@ -3,7 +3,7 @@ use crate::{
     actions::{Variant, toast},
     chrome::{BAND, ERROR},
     connect::{Connect, Stage},
-    dialog::{self, FOCUSED, FOCUSED_TEXT, PANEL, Panel, SUBDUED, TEXT, row, style},
+    dialog::{self, PANEL, Panel, SUBDUED, TEXT, row, style},
     listing::{Item, List, Outcome, Spec, item},
     services::{Dialog, Next, call},
     session::{App, Modal},
@@ -24,7 +24,7 @@ use ycoding_client::{Client, Location, Scope};
 const TIMEOUT: Duration = Duration::from_secs(30);
 const POLL: Duration = Duration::from_millis(500);
 const LINK: Color = rgb(250, 178, 131);
-const FORMFIELD: Color = rgb(111, 120, 133);
+const FORMFIELD: Color = rgb(154, 166, 190);
 
 const fn rgb(r: u8, g: u8, b: u8) -> Color {
     Color::Rgb { r, g, b }
@@ -301,6 +301,7 @@ fn spec<'a>(title: &'a str, items: &'a [Item]) -> Spec<'a> {
         filter: true,
         locked: false,
         footer: Vec::new(),
+        page: false,
     }
 }
 
@@ -1028,7 +1029,7 @@ fn prompt(
         row(
             width,
             vec![
-                (6, "S".into(), style(FOCUSED_TEXT, FOCUSED, false)),
+                (3, "▌".into(), style(dialog::INFO, PANEL, false)),
                 (7, "earch".into(), subdued),
             ],
         ),
@@ -1250,8 +1251,7 @@ mod tests {
     }
 
     fn render(app: &App, size: (usize, usize)) -> String {
-        let hints = [("⌃x ⇧u", "usage"), ("⌃p", "commands")];
-        let mut frame = crate::view::session_frame(app, size, "local", None, &hints, 0);
+        let mut frame = crate::view::session_frame(app, size, "local", None, 0);
         crate::actions::overlay(app, &mut frame, size);
         match &app.modal {
             Modal::Service(dialog) => {

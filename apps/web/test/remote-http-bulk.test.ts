@@ -88,7 +88,7 @@ test.each(["request abort", "request timeout", "socket close"])("cancels a pendi
     if (reason === "request abort") controller.abort()
     if (reason === "request timeout") f.advance(10)
     if (reason === "socket close") f.sockets[0]!.drop()
-    expect(await read).toMatchObject({ status: "unknown" })
+    expect(await read).toMatchObject(reason === "request timeout" ? { status: "failed", error: { code: "timeout" } } : { status: "unknown" })
     await cancelled.promise
     expect(f.sockets).toHaveLength(1)
   } finally { f.transport.close() }

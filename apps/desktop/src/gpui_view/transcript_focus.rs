@@ -1,0 +1,1551 @@
+use std::{cell::RefCell, collections::HashSet, rc::Rc, time::Duration};
+
+use gpui::{
+    AnimationExt as _, AnyElement, Bounds, Div, ElementId, FontWeight, Hsla, Role, SharedString,
+    Stateful, Window, canvas, div, point, prelude::*, px, relative, rgb, size,
+};
+
+use super::{
+    SceneProbe, Scoper, Section, TranscriptDisclosure, TranscriptText, TranscriptUi, action_button,
+    attachment_chip, bubble_click, conversation_inset, delivery_status_view, desk, disabled_button,
+    feedback_view, message_overlay, scoped_markdown, section_element, tracker, transcript,
+    transcript_notice,
+};
+use crate::{
+    atelier::{Canvas, Status, Tick, Unit},
+    gpui_host::{motion, shell},
+    presentation::{Grouping, Presentation, ShellPalette},
+    ui::{self, Intent, Read},
+    view::{ToolItem, TranscriptBlock},
+};
+
+/// The reading column fills the page and stops this far from its trailing edge, where the
+/// floating prompt map sits.
+const MAP_RESERVE: f32 = 260.;
+const MAP_INSET: f32 = 24.;
+const DASH: f32 = 6.;
+const GAP: f32 = 5.;
+const MARCH: f32 = 4.;
+const ENTRY_MS: f32 = 360.;
+const STAGGER_MS: f32 = 30.;
+const STAGGER_CAP: usize = 10;
+const REST: f32 = 0.5;
+
+/// The selected prompt unit read as one folio of the Focus Sheet, with every resident unit for
+/// the folio map.
+pub struct Folio<'a> {
+    pub model: &'a Canvas,
+    pub units: &'a [Unit],
+    pub open: Rc<dyn Fn(String)>,
+}
+
+/// What a tool row stands for: an ordinary tool, a subagent launch or a failed tool.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ToolKind {
+    Tool,
+    Subagent,
+    Error,
+}
+
+#[derive(Clone)]
+struct Tool {
+    item: ToolItem,
+    kind: ToolKind,
+    family: String,
+    label: String,
+    millis: Option<u64>,
+    child: Option<String>,
+    running: bool,
+}
+
+enum Entry<'a> {
+    Prompt(&'a ui::Message),
+    Ornament,
+    Thought {
+        message: &'a ui::Message,
+        index: usize,
+        text: String,
+        seconds: Option<u64>,
+    },
+    Tool {
+        message: &'a ui::Message,
+        tool: Box<Tool>,
+        lead: bool,
+    },
+    Reply {
+        message: &'a ui::Message,
+        index: usize,
+        text: String,
+        lead: bool,
+    },
+    Captured(&'a ui::Message),
+    Notice(&'a ui::TranscriptNotice),
+    Gate {
+        request: &'a ui::PendingRequest,
+        first: bool,
+    },
+}
+
+fn input_field(input: &str) -> Option<String> {
+    let value = serde_json::from_str::<serde_json::Value>(input).ok()?;
+    [
+        "command",
+        "filePath",
+        "path",
+        "pattern",
+        "url",
+        "query",
+        "description",
+    ]
+    .iter()
+    .find_map(|key| value.get(key)?.as_str().map(str::to_owned))
+    .filter(|text| !text.trim().is_empty())
+}
+
+fn tool(message: &ui::Message, item: ToolItem) -> Tool {
+    let part = message.parts.iter().find_map(|part| match part {
+        ui::MessagePart::Tool {
+            id,
+            name,
+            status,
+            input,
+            time,
+            structured,
+            error,
+            ..
+        } if *id == item.id => Some((name, status, input, *time, structured, error)),
+        _ => None,
+    });
+    let (family, failed, label, millis, child, running) = match part {
+        Some((name, status, input, time, structured, error)) => (
+            name.clone(),
+            error.is_some() || matches!(status.as_str(), "failed" | "error"),
+            input_field(input),
+            time.completed
+                .zip(time.ran.or(time.created))
+                .and_then(|(end, start)| (end > start).then_some(end - start)),
+            crate::atelier::child_session(structured.as_deref()),
+            matches!(status.as_str(), "running" | "pending"),
+        ),
+        None => (
+            item.display_name.clone(),
+            item.error.is_some(),
+            None,
+            None,
+            None,
+            false,
+        ),
+    };
+    let kind = if failed || item.error.is_some() {
+        ToolKind::Error
+    } else if matches!(family.as_str(), "subagent" | "task") {
+        ToolKind::Subagent
+    } else {
+        ToolKind::Tool
+    };
+    Tool {
+        label: crate::view::safe_text(&label.unwrap_or_else(|| item.display_name.clone())),
+        item,
+        kind,
+        family,
+        millis,
+        child,
+        running,
+    }
+}
+
+fn entries<'a>(
+    messages: &'a [ui::Message],
+    notices: &'a [ui::TranscriptNotice],
+    presentation: Presentation,
+    gates: &[&'a ui::PendingRequest],
+) -> Vec<Entry<'a>> {
+    let separate = Presentation {
+        grouping: Grouping::Separate,
+        ..presentation
+    };
+    let mut placements = transcript_notice::placements(messages, notices).into_iter();
+    let mut out = Vec::new();
+    let mut replied = false;
+    let mut prompted = false;
+    for message in messages {
+        out.extend(placements.next().into_iter().flatten().map(Entry::Notice));
+        if message.from_user {
+            out.push(Entry::Prompt(message));
+            prompted = true;
+            continue;
+        }
+        if replied || prompted {
+            out.push(Entry::Ornament);
+        }
+        replied = true;
+        let blocks = crate::view::transcript_blocks(message, separate);
+        let lead_text = blocks
+            .iter()
+            .position(|block| matches!(block, TranscriptBlock::Text { .. }));
+        let lead_tool = blocks
+            .iter()
+            .position(|block| matches!(block, TranscriptBlock::Tools { .. }));
+        let lead = lead_text.or(lead_tool);
+        for (position, block) in blocks.into_iter().enumerate() {
+            let lead = lead == Some(position);
+            match block {
+                TranscriptBlock::Text { index, text } => out.push(Entry::Reply {
+                    message,
+                    index,
+                    text,
+                    lead,
+                }),
+                TranscriptBlock::Reasoning {
+                    index,
+                    text,
+                    seconds,
+                } => out.push(Entry::Thought {
+                    message,
+                    index,
+                    text,
+                    seconds,
+                }),
+                TranscriptBlock::Tools { items, .. } => {
+                    for (offset, item) in items.into_iter().enumerate() {
+                        out.push(Entry::Tool {
+                            message,
+                            tool: Box::new(tool(message, item)),
+                            lead: lead && offset == 0,
+                        });
+                    }
+                }
+            }
+        }
+        out.push(Entry::Captured(message));
+    }
+    out.extend(placements.next().into_iter().flatten().map(Entry::Notice));
+    out.extend(
+        gates
+            .iter()
+            .enumerate()
+            .map(|(index, request)| Entry::Gate {
+                request,
+                first: index == 0,
+            }),
+    );
+    out
+}
+
+/// The label of the newest running tool, for the live row above the composer.
+pub fn running_tool(messages: &[ui::Message]) -> Option<String> {
+    entries(messages, &[], Presentation::default(), &[])
+        .into_iter()
+        .rev()
+        .find_map(|entry| match entry {
+            Entry::Tool { tool, .. } if tool.running => Some(tool.label),
+            _ => None,
+        })
+}
+
+pub(super) fn displayed_phase(state: &ui::State) -> bool {
+    matches!(
+        state.connection.phase,
+        ui::ConnectionPhase::Reconnecting | ui::ConnectionPhase::Ready { .. }
+    )
+}
+
+pub(super) fn older_history(state: &ui::State, submit: &Rc<dyn Fn(Intent)>) -> Vec<AnyElement> {
+    let Some(history) = state.chat.transcript_pages.as_ref().filter(|history| {
+        displayed_phase(state)
+            && state.chat.selected_session.as_deref() == Some(&history.page.session)
+            && matches!(&state.chat.transcript, Read::Ready(transcript) if transcript.revision == history.revision)
+    }) else {
+        return Vec::new();
+    };
+    let actionable = state.connection.revision() == Some(history.revision)
+        && state.connection.generation == history.generation;
+    let mut rows = Vec::new();
+    if let Some(error) = &history.error {
+        rows.push(crate::view::safe_text(error).into_any_element());
+    }
+    if let Some(cursor) = &history.page.before {
+        rows.push(if history.loading {
+            "Reading older history…".into_any_element()
+        } else if actionable {
+            let intent = Intent::MoreTranscript {
+                revision: history.revision,
+                session_id: history.page.session.clone(),
+                cursor: cursor.clone(),
+            };
+            let submit = submit.clone();
+            action_button(
+                "more-transcript".into(),
+                "Load older messages".into(),
+                "Load older messages".into(),
+                None,
+                Rc::new(move || submit(intent.clone())),
+            )
+            .into_any_element()
+        } else {
+            disabled_button(
+                "more-transcript".into(),
+                "Load older messages",
+                "Load older messages".into(),
+            )
+            .into_any_element()
+        });
+    }
+    rows
+}
+
+pub(super) fn attachment_controls(
+    state: &ui::State,
+    message: &ui::Message,
+    actionable_revision: Option<u64>,
+    save_attachment: &Rc<dyn Fn(u64, String, String, String)>,
+    submit: &Rc<dyn Fn(Intent)>,
+    palette: ShellPalette,
+) -> Vec<AnyElement> {
+    let mut controls = Vec::new();
+    let Some(session) = &state.chat.session else {
+        return controls;
+    };
+    for part in &message.parts {
+        let ui::MessagePart::Attachment { name, digest, .. } = part else {
+            continue;
+        };
+        if !state.attachment.as_ref().is_some_and(|item| item.pending) {
+            let label = format!("Save attachment: {}", crate::view::safe_text(name));
+            let button_id = format!("save-{}-{digest}", message.id);
+            controls.push(if let Some(revision) = actionable_revision {
+                let action = save_attachment.clone();
+                let session_id = session.id.clone();
+                let message_id = message.id.clone();
+                let digest = digest.clone();
+                attachment_chip(
+                    action_button(
+                        button_id,
+                        label.clone(),
+                        label,
+                        None,
+                        Rc::new(move || {
+                            action(
+                                revision,
+                                session_id.clone(),
+                                message_id.clone(),
+                                digest.clone(),
+                            )
+                        }),
+                    ),
+                    palette,
+                )
+                .into_any_element()
+            } else {
+                attachment_chip(disabled_button(button_id, &label, label.clone()), palette)
+                    .into_any_element()
+            });
+        }
+        if let Some(item) = state
+            .attachment
+            .as_ref()
+            .filter(|item| item.message_id == message.id && item.digest == *digest)
+        {
+            controls.push(item.notice.clone().into_any_element());
+            if item.pending {
+                let cancel = submit.clone();
+                controls.push(
+                    action_button(
+                        "cancel-attachment".into(),
+                        "Cancel attachment save".into(),
+                        "Cancel attachment save".into(),
+                        None,
+                        Rc::new(move || cancel(Intent::CancelAttachment)),
+                    )
+                    .into_any_element(),
+                );
+            }
+        }
+    }
+    controls
+}
+
+pub(super) fn captured_disclosures(
+    captured: Option<&crate::captured_origin::CapturedOrigins>,
+    message: &ui::Message,
+    theme: &'static str,
+    scoper: &Scoper,
+) -> Vec<TranscriptDisclosure> {
+    let Some(captured) = captured else {
+        return Vec::new();
+    };
+    captured
+        .groups
+        .iter()
+        .filter(|group| group.message == message.id)
+        .enumerate()
+        .map(|(index, group)| {
+            let path = crate::view::safe_text(&group.path);
+            let summary = format!(
+                "Captured changes · {path} · {} · +{} −{}",
+                crate::view::safe_text(&group.status),
+                group.additions,
+                group.deletions,
+            );
+            let evidence = group.files.iter().map(|file| {
+                let path = crate::view::safe_text(&file.path);
+                Section::Plain(match &file.patch {
+                    Some(patch) => format!("{path}\n{}", crate::view::safe_text(patch)),
+                    None => format!("{path} · patch unavailable"),
+                })
+            });
+            TranscriptDisclosure {
+                id: format!(
+                    "captured-origin-{}-{}-{index}",
+                    captured.owner.session, message.id,
+                )
+                .into(),
+                summary,
+                sections: evidence.collect(),
+                reasoning: false,
+                theme,
+                initially_open: false,
+                scoper: Some(scoper.nested(&format!("c{index}"))),
+            }
+        })
+        .collect()
+}
+
+/// What may move on this folio. Nothing moves while the folio is idle.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) struct Liveness {
+    pub gate: bool,
+    pub stream: bool,
+}
+
+pub(crate) fn liveness(animate: bool, gates: usize, streaming: bool) -> Liveness {
+    if !animate {
+        return Liveness::default();
+    }
+    Liveness {
+        gate: gates > 0,
+        stream: streaming,
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Beat {
+    phase: f32,
+    breath: f32,
+}
+
+const RESTING: Beat = Beat {
+    phase: 0.,
+    breath: REST,
+};
+
+fn beat(delta: f32) -> Beat {
+    Beat {
+        phase: delta * MARCH * (DASH + GAP),
+        breath: motion::breath(delta),
+    }
+}
+
+fn diamond(window: &mut Window, center: (f32, f32), half: f32, color: Hsla) {
+    let mut path = gpui::PathBuilder::fill();
+    path.move_to(point(px(center.0), px(center.1 - half)));
+    path.line_to(point(px(center.0 + half), px(center.1)));
+    path.line_to(point(px(center.0), px(center.1 + half)));
+    path.line_to(point(px(center.0 - half), px(center.1)));
+    path.close();
+    if let Ok(path) = path.build() {
+        window.paint_path(path, color);
+    }
+}
+
+fn ornament(palette: ShellPalette, closing: bool) -> Div {
+    let color = palette.subtle;
+    let accent = palette.accent_line;
+    div().w_full().flex().justify_center().py_1().child(
+        canvas(
+            |_, _, _| (),
+            move |bounds, (), window, _| {
+                let center = bounds.center();
+                let (cx, cy) = (f32::from(center.x), f32::from(center.y));
+                let reach = 72.;
+                for side in [-1f32, 1.] {
+                    let mut path = gpui::PathBuilder::fill();
+                    let near = cx + side * 14.;
+                    let far = cx + side * (14. + reach);
+                    path.move_to(point(px(near), px(cy - 0.8)));
+                    path.line_to(point(px(far), px(cy)));
+                    path.line_to(point(px(near), px(cy + 0.8)));
+                    path.close();
+                    if let Ok(path) = path.build() {
+                        window.paint_path(path, shell::alpha(color, 0.7));
+                    }
+                }
+                if closing {
+                    for offset in [-7f32, 7.] {
+                        diamond(window, (cx + offset, cy), 2., shell::alpha(color, 0.9));
+                    }
+                }
+                diamond(window, (cx, cy), 3.5, rgb(accent).into());
+            },
+        )
+        .w(px(200.))
+        .h(px(14.)),
+    )
+}
+
+fn prompt_texts(message: &ui::Message) -> Vec<(usize, String)> {
+    if message.parts.is_empty() {
+        return vec![(0, crate::view::safe_text(&message.text))];
+    }
+    message
+        .parts
+        .iter()
+        .enumerate()
+        .filter_map(|(index, part)| match part {
+            ui::MessagePart::Text(text) if !text.trim().is_empty() => {
+                Some((index, crate::view::safe_text(text)))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+fn mono_caps(text: impl Into<String>, color: u32) -> Div {
+    desk::tabular(
+        div()
+            .font_family(desk::MONO)
+            .text_size(px(11.))
+            .line_height(px(16.))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(rgb(color))
+            .child(text.into().to_uppercase()),
+    )
+}
+
+fn plural(count: usize, one: &str, many: &str) -> String {
+    format!("{count} {}", if count == 1 { one } else { many })
+}
+
+fn row(top_gap: f32) -> Div {
+    div()
+        .relative()
+        .w_full()
+        .min_w_0()
+        .pr(px(MAP_RESERVE))
+        .pt(px(top_gap))
+}
+
+#[derive(Clone)]
+struct Reveal {
+    folio: SharedString,
+    seen: Rc<RefCell<HashSet<SharedString>>>,
+    animate: bool,
+}
+
+impl Reveal {
+    fn wrap(&self, element: Div, order: usize, last: bool) -> AnyElement {
+        if !self.animate || self.seen.borrow().contains(&self.folio) {
+            return element.into_any_element();
+        }
+        motion::count();
+        let delay = order.min(STAGGER_CAP) as f32 * STAGGER_MS;
+        let total = ENTRY_MS + delay;
+        let seen = self.seen.clone();
+        let folio = self.folio.clone();
+        element
+            .with_animation(
+                ElementId::Name(format!("focus-enter-{}-{order}", self.folio).into()),
+                gpui::Animation::new(Duration::from_millis(total as u64)),
+                move |element, delta| {
+                    if last && delta >= 1. {
+                        seen.borrow_mut().insert(folio.clone());
+                    }
+                    let local = ((delta * total - delay) / ENTRY_MS).clamp(0., 1.);
+                    let eased = desk::reveal(local);
+                    element.top(px(10. * (1. - eased))).opacity(eased)
+                },
+            )
+            .into_any_element()
+    }
+}
+
+fn status_label(tool: &Tool, palette: ShellPalette) -> Div {
+    let status = tool.item.status.to_ascii_lowercase();
+    let (label, tone) = if tool.kind == ToolKind::Error {
+        ("failed".to_owned(), desk::Status::Failed)
+    } else {
+        match status.as_str() {
+            "completed" => ("done".to_owned(), desk::Status::Done),
+            "running" | "pending" => ("running".to_owned(), desk::Status::Running),
+            _ => (status, desk::Status::Quiet),
+        }
+    };
+    desk::status_label(&label, tone, palette)
+}
+
+fn seconds(millis: u64) -> String {
+    crate::view::format_tool_duration(ui::ToolTime {
+        created: Some(0),
+        ran: None,
+        completed: Some(millis),
+    })
+    .unwrap_or_default()
+}
+
+#[derive(IntoElement)]
+struct InkChip {
+    id: SharedString,
+    tool: Tool,
+    title: String,
+    longest: Option<u64>,
+    theme: &'static str,
+    scoper: Scoper,
+    animate: bool,
+    palette: ShellPalette,
+}
+
+impl RenderOnce for InkChip {
+    fn render(self, window: &mut Window, cx: &mut gpui::App) -> impl IntoElement {
+        let palette = self.palette;
+        let state = window.use_keyed_state(format!("{}-open", self.id), cx, |_, _| (false, 0u32));
+        let (open, generation) = *state.read(cx);
+        let toggle = state.clone();
+        let keyboard = state.clone();
+        let mut body = Vec::new();
+        if let Some(input) = &self.tool.item.input {
+            body.push(Section::Plain("Arguments".into()));
+            body.push(Section::Code {
+                language: crate::reasoning_markdown::language_label("json"),
+                text: input.clone(),
+            });
+        }
+        if let Some(output) = &self.tool.item.output {
+            body.push(Section::Plain(output.clone()));
+        }
+        if let Some(error) = &self.tool.item.error {
+            body.push(Section::Plain(match &error.kind {
+                Some(kind) => format!("Error ({kind}): {}", error.message),
+                None => format!("Error: {}", error.message),
+            }));
+        }
+        let expandable = !body.is_empty();
+        let failed = self.tool.kind == ToolKind::Error;
+        let label = format!(
+            "{} {}, {}{}",
+            self.tool.item.display_name,
+            self.title,
+            self.tool.item.status,
+            if expandable {
+                if open {
+                    ", hide output"
+                } else {
+                    ", show output"
+                }
+            } else {
+                ""
+            }
+        );
+        let flip = move |cx: &mut gpui::App, state: &gpui::Entity<(bool, u32)>| {
+            state.update(cx, |(open, generation), cx| {
+                *open = !*open;
+                *generation = generation.wrapping_add(1);
+                cx.notify();
+            });
+        };
+        let header = div()
+            .id(format!("{}-chip", self.id))
+            .debug_selector({
+                let id = format!("{}-chip", self.id);
+                move || id
+            })
+            .role(Role::Button)
+            .aria_label(label)
+            .when(expandable, |chip| chip.aria_expanded(open))
+            .focusable()
+            .tab_stop(expandable)
+            .flex()
+            .items_center()
+            .gap_3()
+            .h(px(36.))
+            .px_3()
+            .min_w_0()
+            .rounded(px(8.))
+            .bg(rgb(palette.recess))
+            .border_1()
+            .border_color(rgb(palette.divider))
+            .when(failed, |chip| {
+                chip.border_l_2().border_color(rgb(palette.danger_graphic))
+            })
+            .when(expandable, |chip| {
+                chip.cursor_pointer().hover(move |style| {
+                    style
+                        .border_color(rgb(palette.subtle))
+                        .shadow(desk::raised(palette))
+                })
+            })
+            .focus_visible(|style| style.shadow(desk::focus_ring()))
+            .child(mono_caps(self.tool.family.clone(), palette.tertiary_ink).flex_none())
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .font_family(desk::MONO)
+                    .text_size(px(12.5))
+                    .text_color(rgb(palette.ink))
+                    .child(self.title.clone()),
+            )
+            .children(self.tool.millis.map(|millis| {
+                desk::tabular(
+                    div()
+                        .flex_none()
+                        .font_family(desk::MONO)
+                        .text_size(px(11.))
+                        .text_color(rgb(palette.tertiary_ink))
+                        .child(seconds(millis)),
+                )
+            }))
+            .child(status_label(&self.tool, palette))
+            .on_key_down(move |event, _, cx| {
+                if expandable && matches!(event.keystroke.key.as_str(), "enter" | "space") {
+                    flip(cx, &keyboard);
+                    cx.stop_propagation();
+                }
+            })
+            .on_click(move |_, _, cx| {
+                if expandable {
+                    flip(cx, &toggle);
+                    cx.stop_propagation();
+                }
+            });
+        let hairline =
+            self.tool.millis.zip(self.longest).map(|(millis, longest)| {
+                let share = (millis as f32 / longest.max(1) as f32).clamp(0.04, 1.);
+                div().mx(px(8.)).h(px(1.5)).child(
+                    div()
+                        .h_full()
+                        .w(relative(share))
+                        .rounded_full()
+                        .bg(rgb(if failed {
+                            palette.danger_graphic
+                        } else {
+                            palette.success_line
+                        })),
+                )
+            });
+        let id = self.id.clone();
+        let output = open.then(|| {
+            let sections = div()
+                .debug_selector({
+                    let id = format!("{id}-output");
+                    move || id
+                })
+                .flex()
+                .flex_col()
+                .min_w_0()
+                .gap_2()
+                .pt_2()
+                .overflow_hidden()
+                .children(body.into_iter().enumerate().map(|(index, section)| {
+                    section_element(
+                        section,
+                        format!("{id}-body-{index}"),
+                        self.theme,
+                        Some(self.scoper.nested(&index.to_string())),
+                    )
+                }));
+            if self.animate {
+                motion::count();
+                sections
+                    .with_animation(
+                        ElementId::Name(format!("{id}-reveal-{generation}").into()),
+                        gpui::Animation::new(Duration::from_millis(320)),
+                        |sections, delta| {
+                            let eased = desk::reveal(delta);
+                            sections.max_h(px(640. * eased)).opacity(eased)
+                        },
+                    )
+                    .into_any_element()
+            } else {
+                sections.into_any_element()
+            }
+        });
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(5.))
+            .w_full()
+            .min_w_0()
+            .child(header)
+            .children(hairline)
+            .children(output)
+    }
+}
+
+fn shimmer(palette: ShellPalette, beat: Beat) -> gpui::Canvas<()> {
+    canvas(
+        |_, _, _| (),
+        move |bounds, (), window, _| {
+            let x0 = f32::from(bounds.origin.x);
+            let y = f32::from(bounds.origin.y) + 9.;
+            window.paint_quad(gpui::fill(
+                Bounds::new(point(px(x0), px(y - 9.)), size(px(2.5), px(18.))),
+                shell::alpha(palette.accent_graphic, 0.4 + 0.55 * beat.breath),
+            ));
+            let (left, width, band) = (x0 + 12., 196., 44.);
+            window.paint_quad(
+                gpui::fill(
+                    Bounds::new(point(px(left), px(y - 3.)), size(px(width), px(6.))),
+                    shell::alpha(palette.subtle, 0.2),
+                )
+                .corner_radii(px(3.)),
+            );
+            let travel = beat.phase / (MARCH * (DASH + GAP));
+            let center = left - band + (width + 2. * band) * travel;
+            for slice in 0..22 {
+                let offset = -band + slice as f32 * 4.;
+                let (from, to) = (
+                    (center + offset).max(left),
+                    (center + offset + 4.).min(left + width),
+                );
+                if to <= from {
+                    continue;
+                }
+                let falloff = (1. - (offset + 2.).abs() / band).max(0.).powi(2);
+                window.paint_quad(gpui::fill(
+                    Bounds::new(point(px(from), px(y - 3.)), size(px(to - from), px(6.))),
+                    shell::alpha(palette.accent_graphic, 0.5 * falloff),
+                ));
+            }
+        },
+    )
+    .w(px(216.))
+    .h(px(18.))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn focus_sheet(
+    state: &ui::State,
+    folio: Option<Folio<'_>>,
+    dock: Option<AnyElement>,
+    presentation: Presentation,
+    palette: ShellPalette,
+    animate: bool,
+    submit: Rc<dyn Fn(Intent)>,
+    save_attachment: Rc<dyn Fn(u64, String, String, String)>,
+    interaction: &TranscriptUi,
+) -> AnyElement {
+    let Some((folio, unit)) = folio.and_then(|folio| {
+        let unit = folio.model.unit.clone()?;
+        Some((folio, unit))
+    }) else {
+        return div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .child(transcript(
+                state,
+                presentation,
+                palette,
+                animate,
+                submit,
+                save_attachment,
+                interaction,
+            ))
+            .child(conversation_inset().children(dock))
+            .into_any_element();
+    };
+    interaction.begin(
+        state
+            .chat
+            .session
+            .as_ref()
+            .and_then(|session| session.directory.as_deref()),
+        palette.selection,
+    );
+    let bottom_inset = interaction.take_bottom_inset();
+    let overlay = message_overlay(state, interaction, &submit, palette);
+    let messages = match &state.chat.transcript {
+        Read::Ready(messages)
+            if crate::view::displayable(&state.chat.transcript, &state.connection).is_some() =>
+        {
+            Some((
+                messages,
+                state
+                    .connection
+                    .revision()
+                    .filter(|revision| *revision == messages.revision),
+            ))
+        }
+        _ => None,
+    };
+    let gates = if folio.model.latest {
+        crate::view::dockable_requests(state)
+    } else {
+        Vec::new()
+    };
+    let history = state.chat.transcript_history.as_ref().filter(|history| {
+        displayed_phase(state)
+            && state
+                .chat
+                .session
+                .as_ref()
+                .is_some_and(|session| session.id == history.session_id)
+    });
+    let records = history
+        .and_then(|history| match &history.notices {
+            Read::Ready(records) => Some(records.as_slice()),
+            _ => None,
+        })
+        .unwrap_or_default();
+    let scope = history.map(|history| history.session_id.as_str());
+    let (values, revision, actionable) = messages
+        .map_or((&[][..], 0, None), |(messages, actionable)| {
+            (messages.value.as_slice(), messages.revision, actionable)
+        });
+    let list = entries(values, records, presentation, &gates);
+    let running = unit.status == Status::Running;
+    let streaming = values
+        .iter()
+        .any(|message| message.streaming && !message.from_user);
+    let live = liveness(animate, gates.len(), streaming);
+    let calm_live = running || !gates.is_empty();
+    let reveal = Reveal {
+        folio: unit.id.clone().into(),
+        seen: interaction.revealed(),
+        animate,
+    };
+    let longest = list
+        .iter()
+        .filter_map(|entry| match entry {
+            Entry::Tool { tool, .. } => tool.millis,
+            _ => None,
+        })
+        .max();
+    let team = crate::view::displayable(&state.team, &state.connection);
+    let captured = crate::captured_origin::current(state);
+    let session_key = state
+        .chat
+        .selected_session
+        .clone()
+        .unwrap_or_else(|| "session".into());
+    let theme = presentation.theme;
+
+    let mut rows: Vec<Div> = Vec::new();
+    let history_rows = older_history(state, &submit);
+    if !history_rows.is_empty() {
+        rows.push(row(0.).flex().flex_col().gap_2().children(history_rows));
+    }
+    let meta = {
+        let mut parts = Vec::new();
+        if unit.steps > 0 {
+            parts.push(plural(unit.steps, "step", "steps"));
+        }
+        if unit.tools > 0 {
+            parts.push(plural(unit.tools, "tool", "tools"));
+        }
+        if !unit.attachments.is_empty() {
+            parts.push(plural(unit.attachments.len(), "attachment", "attachments"));
+        }
+        if !running
+            && let Some(elapsed) = crate::view::format_tool_duration(ui::ToolTime {
+                created: Some(unit.started),
+                ran: None,
+                completed: unit.ended,
+            })
+        {
+            parts.push(elapsed);
+        }
+        parts.join(" · ")
+    };
+    let ordinal = folio.model.ordinal.map(|ordinal| format!("{ordinal:02}"));
+    let kicker = |ordinal: Option<String>| {
+        div()
+            .debug_selector(|| "focus-kicker".into())
+            .flex()
+            .items_center()
+            .gap_2()
+            .font_family(desk::MONO)
+            .text_size(px(13.))
+            .line_height(px(18.))
+            .children(ordinal.map(|ordinal| {
+                div()
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(rgb(palette.accent_graphic))
+                    .child(ordinal)
+            }))
+            .child(div().text_color(rgb(palette.tertiary_ink)).child("PROMPT"))
+    };
+    if !list.iter().any(|entry| matches!(entry, Entry::Prompt(_))) {
+        rows.push(
+            row(4.)
+                .flex()
+                .flex_col()
+                .gap_2()
+                .child(kicker(ordinal.clone()))
+                .child(
+                    div()
+                        .font_family(desk::SERIF)
+                        .italic()
+                        .text_size(px(19.))
+                        .line_height(px(30.))
+                        .text_color(rgb(palette.secondary_ink))
+                        .child("Continued work"),
+                ),
+        );
+    }
+    let mut gate_dock = dock;
+    let stream_tail = list
+        .iter()
+        .rposition(|entry| matches!(entry, Entry::Reply { message, .. } if message.streaming));
+    for (position, entry) in list.iter().enumerate() {
+        match entry {
+            Entry::Prompt(message) => {
+                let scoper = Scoper::new(interaction, message.id.clone());
+                let mut quote = div()
+                    .id(format!("bubble-{}", message.id))
+                    .debug_selector({
+                        let id = format!("focus-prompt-{}", message.id);
+                        move || id
+                    })
+                    .on_click(bubble_click(interaction, message.id.clone()))
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .min_w_0()
+                    .font_family(desk::SERIF)
+                    .text_size(px(30.))
+                    .line_height(px(40.))
+                    .text_color(rgb(palette.ink));
+                for (index, text) in prompt_texts(message) {
+                    let id = format!("transcript-{revision}-{}-{index}", message.id);
+                    let (markdown, links) = crate::reasoning_markdown::plain_text_links(&text);
+                    let key = index.to_string();
+                    quote = quote.child(TranscriptText {
+                        id: id.into(),
+                        scope: Some(scoper.scope(&key, &key, text.clone(), None)),
+                        text: text.into(),
+                        markdown,
+                        links,
+                    });
+                }
+                let attachments = attachment_controls(
+                    state,
+                    message,
+                    actionable,
+                    &save_attachment,
+                    &submit,
+                    palette,
+                );
+                rows.push(
+                    row(10.).child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_3()
+                            .min_w_0()
+                            .child(kicker(ordinal.clone()))
+                            .child(quote)
+                            .when(!attachments.is_empty(), |column| {
+                                column.child(div().flex().flex_col().gap_1().children(attachments))
+                            })
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_3()
+                                    .when(!meta.is_empty(), |line| {
+                                        line.child(mono_caps(meta.clone(), palette.tertiary_ink))
+                                    })
+                                    .child(delivery_status_view(
+                                        &message.id,
+                                        message.delivery,
+                                        palette,
+                                        animate,
+                                    )),
+                            ),
+                    ),
+                );
+            }
+            Entry::Ornament => rows.push(row(6.).child(ornament(palette, false))),
+            Entry::Thought {
+                message,
+                index,
+                text,
+                seconds,
+            } => {
+                let label = if message.streaming {
+                    "Thinking"
+                } else {
+                    "Thought"
+                };
+                rows.push(
+                    row(0.).child(
+                        div().child(TranscriptDisclosure {
+                            id: format!("reasoning-{session_key}-{}-{index}", message.id).into(),
+                            summary: seconds.map_or_else(
+                                || label.into(),
+                                |seconds| format!("{label} · {seconds}s"),
+                            ),
+                            sections: vec![Section::Markdown(text.clone())],
+                            reasoning: true,
+                            theme,
+                            initially_open: presentation.thinking,
+                            scoper: Some(
+                                Scoper::new(interaction, message.id.clone())
+                                    .nested(&format!("r{index}")),
+                            ),
+                        }),
+                    ),
+                );
+            }
+            Entry::Tool {
+                message,
+                tool,
+                lead,
+            } => {
+                let scoper = Scoper::new(interaction, message.id.clone())
+                    .nested(&format!("t{}", tool.item.id));
+                let subagent = tool.kind == ToolKind::Subagent;
+                let title = match (&tool.child, team) {
+                    (Some(child), Some(team)) if subagent => team
+                        .children
+                        .iter()
+                        .find(|row| row.session_id == *child)
+                        .map(|row| crate::view::safe_text(&row.title))
+                        .unwrap_or_else(|| tool.label.clone()),
+                    _ => tool.label.clone(),
+                };
+                let chip = InkChip {
+                    id: format!("focus-tool-{}-{}", message.id, tool.item.id).into(),
+                    tool: (**tool).clone(),
+                    title,
+                    longest,
+                    theme,
+                    scoper,
+                    animate,
+                    palette,
+                };
+                let header = lead.then(|| agent_sigil(&message.author, palette));
+                rows.push(
+                    row(0.).child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_2()
+                            .min_w_0()
+                            .children(header)
+                            .child(
+                                div()
+                                    .when(subagent, |chip| {
+                                        chip.pl(px(14.))
+                                            .border_l_1()
+                                            .border_color(rgb(palette.divider))
+                                    })
+                                    .child(chip),
+                            ),
+                    ),
+                );
+            }
+            Entry::Reply {
+                message,
+                index,
+                text,
+                lead,
+            } => {
+                let scoper = Scoper::new(interaction, message.id.clone());
+                let id = format!("transcript-{revision}-{}-{index}", message.id);
+                let caret = (stream_tail == Some(position)).then(|| {
+                    if live.stream {
+                        motion::pulse(
+                            shimmer(palette, RESTING),
+                            ElementId::Name(format!("focus-shimmer-{}", message.id).into()),
+                            move |delta| shimmer(palette, beat(delta)),
+                        )
+                    } else {
+                        shimmer(palette, RESTING).into_any_element()
+                    }
+                });
+                let reply = format!("focus-reply-{}", message.id);
+                rows.push(
+                    row(0.).child(
+                        div()
+                            .id(format!("message-{}-{index}", message.id))
+                            .debug_selector(move || reply)
+                            .on_click(bubble_click(interaction, message.id.clone()))
+                            .flex()
+                            .flex_col()
+                            .gap_3()
+                            .min_w_0()
+                            .when(*lead, |column| {
+                                column.child(agent_sigil(&message.author, palette))
+                            })
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .max_w(px(680.))
+                                    .text_size(px(15.))
+                                    .line_height(px(26.))
+                                    .text_color(rgb(palette.ink))
+                                    .child(scoped_markdown(
+                                        &id,
+                                        text,
+                                        theme,
+                                        "Assistant table",
+                                        Some(&scoper.nested(&index.to_string())),
+                                    )),
+                            )
+                            .children(caret),
+                    ),
+                );
+            }
+            Entry::Captured(message) => {
+                let scoper = Scoper::new(interaction, message.id.clone());
+                let disclosures = captured_disclosures(captured, message, theme, &scoper);
+                if !disclosures.is_empty() {
+                    rows.push(row(0.).child(div().flex().flex_col().gap_1().children(disclosures)));
+                }
+            }
+            Entry::Notice(notice) => {
+                if let Some(row_view) =
+                    scope.and_then(|scope| transcript_notice::Row::new(scope, notice))
+                {
+                    rows.push(row(0.).child(div().child(row_view)));
+                }
+            }
+            Entry::Gate { request, first } => {
+                let kind = crate::view::request_kind_label(&request.kind);
+                let card = first.then(|| gate_dock.take()).flatten();
+                let body = match card {
+                    Some(card) => gate_card(card, &request.id, live.gate, palette),
+                    None => div()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(mono_caps(format!("Needs you · {kind}"), palette.danger_ink))
+                        .child(
+                            div()
+                                .text_size(px(14.))
+                                .line_height(px(20.))
+                                .text_color(rgb(palette.ink))
+                                .child(crate::view::safe_text(&request.title)),
+                        )
+                        .into_any_element(),
+                };
+                rows.push(row(4.).child(div().min_w_0().child(body)));
+            }
+        }
+    }
+    if let Some(card) = gate_dock {
+        rows.push(row(4.).child(div().min_w_0().child(card)));
+    }
+    if !calm_live && matches!(unit.status, Status::Done | Status::Failed) {
+        rows.push(row(10.).child(ornament(palette, true)));
+    }
+    let count = rows.len();
+    let manuscript = div()
+        .relative()
+        .flex()
+        .flex_col()
+        .gap(px(18.))
+        .w_full()
+        .min_w_0()
+        .pt_3()
+        .text_size(px(14.))
+        .line_height(px(22.))
+        .debug_selector(|| "focus-manuscript".into())
+        .children(
+            rows.into_iter()
+                .enumerate()
+                .map(|(order, row)| reveal.wrap(row, order, order + 1 == count)),
+        );
+    let map = folio_map(&folio, gates.len(), palette);
+    div()
+        .relative()
+        .flex()
+        .flex_col()
+        .flex_1()
+        .min_h_0()
+        .child(
+            div()
+                .id("transcript")
+                .scene_probe("transcript-scroll")
+                .role(Role::Group)
+                .aria_label("Focus")
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_h_0()
+                .track_scroll(interaction.scroll())
+                .overflow_y_scroll()
+                .child(
+                    conversation_inset()
+                        .child(manuscript)
+                        .child(div().flex_none().h(px(bottom_inset + 24.)))
+                        .child(tracker(interaction)),
+                ),
+        )
+        .children(map)
+        .children(overlay)
+        .children(feedback_view(interaction, palette))
+        .into_any_element()
+}
+
+fn gate_card(card: AnyElement, id: &str, breathe: bool, palette: ShellPalette) -> AnyElement {
+    let frame = div()
+        .debug_selector({
+            let id = format!("focus-gate-card-{id}");
+            move || id
+        })
+        .rounded(px(10.))
+        .border_2()
+        .bg(rgb(palette.sheet))
+        .child(card);
+    let glow = move |frame: Div, breath: f32| {
+        frame
+            .border_color(rgb(shell::gate_edge(palette, breath)))
+            .shadow(shell::gate_glow(palette.danger_graphic, breath))
+    };
+    if breathe {
+        motion::pulse_sheet(
+            frame,
+            ElementId::Name(format!("focus-gate-{id}").into()),
+            move |frame, delta| glow(frame, motion::breath(delta)),
+        )
+    } else {
+        glow(frame, shell::GATE_REST_BREATH).into_any_element()
+    }
+}
+
+fn agent_sigil(author: &str, palette: ShellPalette) -> Div {
+    desk::agent_name(author, palette).h(px(24.))
+}
+
+pub fn gate_decision(
+    id: String,
+    label: &str,
+    hint: Option<&str>,
+    palette: ShellPalette,
+    activate: Rc<dyn Fn()>,
+) -> Stateful<Div> {
+    let negative = ["Deny", "Reject", "Dismiss"]
+        .iter()
+        .any(|word| label.starts_with(word))
+        || label == "Stop";
+    let name = match hint {
+        Some(hint) => format!("{label} ({hint})"),
+        None => label.to_owned(),
+    };
+    let primary = label == "Allow once";
+    super::action_button_with_body(
+        id,
+        div()
+            .flex()
+            .items_center()
+            .gap(px(6.))
+            .children(hint.map(|hint| {
+                div()
+                    .text_color(rgb(if primary {
+                        palette.current_ink
+                    } else {
+                        palette.tertiary_ink
+                    }))
+                    .child(format!("[{hint}]"))
+            }))
+            .child(label.to_owned()),
+        name,
+        None,
+        activate,
+    )
+    .flex()
+    .flex_none()
+    .items_center()
+    .h(px(30.))
+    .px_2()
+    .py_0()
+    .rounded(px(6.))
+    .font_family(desk::MONO)
+    .text_size(px(12.))
+    .font_weight(if primary {
+        FontWeight::BOLD
+    } else {
+        FontWeight::NORMAL
+    })
+    .text_color(rgb(if negative {
+        palette.danger_ink
+    } else if primary {
+        palette.current_ink
+    } else {
+        palette.ink
+    }))
+    .when(primary, |button| {
+        button
+            .border_l_2()
+            .border_color(rgb(palette.accent_graphic))
+    })
+    .hover(move |style| style.bg(rgb(palette.hover)))
+}
+
+struct FolioTip {
+    title: SharedString,
+    palette: ShellPalette,
+}
+
+impl Render for FolioTip {
+    fn render(&mut self, _: &mut Window, _: &mut gpui::Context<Self>) -> impl IntoElement {
+        div()
+            .max_w(px(320.))
+            .px(px(10.))
+            .py(px(6.))
+            .rounded(px(6.))
+            .border_1()
+            .border_color(rgb(self.palette.subtle))
+            .bg(rgb(self.palette.sheet))
+            .shadow(desk::lifted(self.palette))
+            .text_size(px(12.))
+            .text_color(rgb(self.palette.ink))
+            .child(self.title.clone())
+    }
+}
+
+/// The prompt map floats over the top-right corner of the Focus page with no panel or frame:
+/// one right-aligned row per resident prompt, title then number, the current one in accent ink.
+fn folio_map(folio: &Folio<'_>, gates: usize, palette: ShellPalette) -> Option<Stateful<Div>> {
+    let last = folio.units.len().checked_sub(1)?;
+    let current = folio.model.index;
+    let mut group = div()
+        .absolute()
+        .top(px(16.))
+        .right(px(MAP_INSET))
+        .w(px(MAP_RESERVE - MAP_INSET))
+        .debug_selector(|| "focus-folio-map".into())
+        .id("focus-folio-map")
+        .role(Role::Group)
+        .aria_label("Prompt map")
+        .flex()
+        .flex_col()
+        .items_end()
+        .gap(px(2.));
+    for tick in &folio.model.ticks {
+        let Tick::Unit {
+            index,
+            status,
+            label,
+            ..
+        } = tick
+        else {
+            group = group.child(
+                div()
+                    .pr(px(6.))
+                    .text_size(px(11.))
+                    .text_color(rgb(palette.tertiary_ink))
+                    .child("⋯"),
+            );
+            continue;
+        };
+        let Some(unit) = folio.units.get(*index) else {
+            continue;
+        };
+        let selected = current == Some(*index);
+        let tone = if selected {
+            palette.current_ink
+        } else if (*index == last && gates > 0) || *status == Status::Failed {
+            palette.danger_ink
+        } else {
+            palette.tertiary_ink
+        };
+        let number = folio.model.ordinal.map(|_| format!("{:02}", index + 1));
+        let title = SharedString::from(crate::view::safe_text(label));
+        let name = match &number {
+            Some(number) => format!("Open prompt {number}: {title}"),
+            None => format!("Open prompt: {title}"),
+        };
+        let open = folio.open.clone();
+        let id = unit.id.clone();
+        let tip = title.clone();
+        group = group.child(
+            super::action_button_with_body(
+                format!("focus-folio-{index}"),
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_end()
+                    .gap(px(10.))
+                    .h(px(22.))
+                    .min_w_0()
+                    .text_color(rgb(tone))
+                    .font_weight(if selected {
+                        FontWeight::SEMIBOLD
+                    } else {
+                        FontWeight::NORMAL
+                    })
+                    .child(div().min_w_0().truncate().text_size(px(13.)).child(title))
+                    .children(number.map(|number| {
+                        div()
+                            .flex_none()
+                            .font_family(desk::MONO)
+                            .text_size(px(12.))
+                            .child(number)
+                    })),
+                name,
+                Some(selected),
+                Rc::new(move || open(id.clone())),
+            )
+            .max_w_full()
+            .px(px(6.))
+            .py_0()
+            .rounded(px(4.))
+            .hover(move |style| style.bg(rgb(palette.hover)))
+            .tooltip(move |_, cx| {
+                let title = tip.clone();
+                cx.new(|_| FolioTip { title, palette }).into()
+            }),
+        );
+    }
+    Some(group)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_pending_gate_breathes_only_with_animation_and_an_idle_folio_requests_no_frame() {
+        let palette = crate::presentation::shell_palette("dark", true);
+        let frame = |animate: bool, gates: usize| {
+            let live = liveness(animate, gates, false);
+            motion::begin_frame();
+            if gates > 0 {
+                let _ = gate_card(div().into_any_element(), "req", live.gate, palette);
+            }
+            (motion::running(), motion::pulsing())
+        };
+        assert_eq!(frame(true, 1), (1, 1));
+        assert_eq!(frame(false, 1), (0, 0));
+        assert_eq!(frame(true, 0), (0, 0));
+        assert_eq!(frame(false, 0), (0, 0));
+    }
+
+    #[test]
+    fn a_revealed_folio_never_animates_its_entry_again() {
+        let seen = Rc::new(RefCell::new(HashSet::new()));
+        let reveal = Reveal {
+            folio: "unit".into(),
+            seen: seen.clone(),
+            animate: true,
+        };
+        motion::begin_frame();
+        let _ = reveal.wrap(div(), 0, true);
+        assert_eq!(motion::running(), 1);
+        seen.borrow_mut().insert("unit".into());
+        motion::begin_frame();
+        let _ = reveal.wrap(div(), 0, true);
+        let _ = Reveal {
+            animate: false,
+            ..reveal
+        }
+        .wrap(div(), 1, true);
+        assert_eq!(motion::running(), 0);
+    }
+}

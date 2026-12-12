@@ -35,7 +35,7 @@
 }
 
 .marketing .feature {
-  border-radius: var(--yc-radius-card);
+  border-radius: var(--yc-radius-sheet);
 }
 
 .marketing .trust__item {
@@ -120,7 +120,7 @@
 }
 
 .site-footer {
-  background: var(--yc-plane-raised);
+  background: var(--yc-plane-chrome);
   border-block-start: 1px solid var(--yc-line-subtle);
   padding-block: var(--yc-space-10);
 }
@@ -161,7 +161,7 @@
   align-items: center;
   gap: var(--yc-space-2);
   padding: 0;
-  color: var(--yc-green-ink);
+  color: var(--yc-accent-ink);
   font-family: var(--yc-font-mono);
   font-size: var(--yc-size-2xs);
   font-weight: var(--yc-weight-bold);
@@ -174,10 +174,11 @@
 }
 
 .hero__headline {
+  font-family: var(--yc-font-serif);
   font-size: var(--yc-size-display);
   line-height: var(--yc-leading-display);
-  font-weight: var(--yc-weight-bold);
-  letter-spacing: var(--yc-tracking-tight);
+  font-weight: var(--yc-weight-medium);
+  letter-spacing: -0.01em;
   max-inline-size: 28ch;
   margin: 0;
 }
@@ -291,7 +292,7 @@
   gap: var(--yc-space-3);
   padding: var(--yc-space-3) var(--yc-space-4);
   border-radius: var(--yc-radius-card);
-  background: var(--yc-plane-raised);
+  background: var(--yc-plane-recess);
   font-size: var(--yc-size-xs);
   color: var(--yc-ink-secondary);
   margin-block-start: var(--yc-space-4);
@@ -338,9 +339,10 @@
   display: grid;
   gap: var(--yc-space-2);
   align-content: start;
-  padding: var(--yc-space-5) 0;
-  border: 0;
-  background: transparent;
+  padding: var(--yc-space-5);
+  border: var(--yc-border-width) solid var(--yc-line-divider);
+  background: var(--yc-plane-sheet);
+  box-shadow: var(--yc-elevation-sheet);
 }
 
 @media (max-width: 479px) {
@@ -355,17 +357,18 @@
   display: grid;
   place-content: center;
   border-radius: var(--yc-radius-card);
-  background: var(--yc-green-tonal);
+  background: var(--yc-accent-tonal);
   border: 0;
-  color: var(--yc-green-ink);
+  color: var(--yc-accent-ink);
 }
 
-.feature > svg { color: var(--yc-green-ink); margin-block-end: var(--yc-space-2); }
+.feature > svg { color: var(--yc-accent-ink); margin-block-end: var(--yc-space-2); }
 
 .feature__title {
-  font-size: var(--yc-size-md);
-  line-height: var(--yc-leading-md);
-  font-weight: var(--yc-weight-semibold);
+  font-family: var(--yc-font-serif);
+  font-size: var(--yc-size-xl);
+  line-height: var(--yc-leading-xl);
+  font-weight: var(--yc-weight-medium);
 }
 
 .feature__text {
@@ -456,10 +459,13 @@
 
   .marketing .feature > svg { margin-block-end:0; }
 
-  .marketing .feature__title { line-height:var(--yc-leading-sm); }
+  .marketing .feature__title {
+    font-size: var(--yc-size-lg);
+    line-height: var(--yc-leading-sm);
+  }
 
   .marketing .feature__text {
-    line-height: var(--yc-leading-sm);
+    line-height: var(--yc-leading-xs);
   }
 
 }
@@ -482,9 +488,10 @@
   display: grid;
   gap: var(--yc-space-2);
   padding: var(--yc-space-5);
-  border: 0;
+  border: var(--yc-border-width) solid var(--yc-line-divider);
   border-radius: var(--yc-radius-composer);
-  background: var(--yc-plane-raised);
+  background: var(--yc-plane-sheet);
+  box-shadow: var(--yc-elevation-sheet);
 }
 
 .trust__title {
@@ -626,13 +633,19 @@
 }
 
 .hero--compact + .features {
-  padding-block-start: 0;
+  padding-block: var(--yc-space-8);
+  border-block-start: var(--yc-border-width) solid var(--yc-line-subtle);
+  background-color: var(--yc-plane-canvas);
+  background-image: radial-gradient(circle at center, var(--yc-line-dot) 1px, transparent 1.5px);
+  background-size: var(--yc-space-6) var(--yc-space-6);
 }
 
 .hero--compact + .features .features__grid {
-  border-block-start: var(--yc-border-width) solid var(--yc-line-subtle);
   margin-block-start: 0;
-  padding-block-start: var(--yc-space-6);
+}
+
+@media (forced-colors: active) {
+  .hero--compact + .features { background-image: none; }
 }
 
 .hero--compact .hero__actions {
@@ -641,7 +654,7 @@
 
 .hero--compact .code-block {
   min-inline-size: 0;
-  border-inline-start: calc(2 * var(--yc-border-width)) solid var(--yc-green-graphic);
+  border-inline-start: calc(2 * var(--yc-border-width)) solid var(--yc-accent-graphic);
 }
 
 .hero--compact .code-block__head {
@@ -673,11 +686,11 @@
   text-align: center;
 }
 
-.not-found__icon { display: grid; place-items: center; inline-size: var(--yc-space-16); block-size: var(--yc-space-16); color: var(--yc-green-ink); }
+.not-found__icon { display: grid; place-items: center; inline-size: var(--yc-space-16); block-size: var(--yc-space-16); color: var(--yc-accent-ink); }
 .not-found__card .prose { max-inline-size: var(--yc-measure-narrow); }
 .not-found__card .not-found__actions { justify-content: center; margin-block-start: var(--yc-space-4); }
 .not-found__workspace { justify-self: center; }
-.not-found h1 { font-size: var(--yc-size-display); line-height: var(--yc-leading-display); }
+.not-found h1 { font-family: var(--yc-font-serif); font-weight: var(--yc-weight-medium); font-size: var(--yc-size-display); line-height: var(--yc-leading-display); }
 
 .primary-nav {
   display: grid;
@@ -730,7 +743,7 @@
 
   .primary-nav__routes .docs-nav__link {
     min-block-size: var(--yc-hit-min);
-    background: var(--yc-plane-raised);
+    background: var(--yc-plane-recess);
   }
 
   .primary-nav__aux {
@@ -765,3 +778,11 @@
     flex: 1 1 100%;
   }
 }
+
+/* Atelier public header (root R16, W109): the serif `◆ YCoding` wordmark with a terracotta
+   diamond, open text navigation and the workspace link as accent text, never a filled button. */
+.marketing .brand__name { display:inline-flex; align-items:center; gap:var(--yc-space-2); font:var(--yc-weight-medium) var(--yc-size-xl)/var(--yc-leading-xl) var(--yc-font-serif); letter-spacing:var(--yc-tracking-tight); }
+.marketing .brand__name::before { content:"◆" / ""; color:var(--yc-danger-graphic); font:var(--yc-size-xs)/1 var(--yc-font-sans); }
+.marketing .app-header__cta .button { min-block-size:var(--yc-hit-min); padding-inline:var(--yc-space-2); border-color:transparent; background:transparent; box-shadow:none; color:var(--yc-accent-ink); font-weight:var(--yc-weight-medium); }
+@media (hover: hover) { .marketing .app-header__cta .button:hover { border-color:transparent; background:transparent; color:var(--yc-ink); } }
+@media (forced-colors: active) { .marketing .brand__name::before { color:CanvasText; } }

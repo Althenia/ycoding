@@ -1,6 +1,6 @@
 import type { RemoteDeviceInfo } from "@ycoding-ai/remote"
 
-type RemoteScenarioName = "conversation-workspace" | "conversation-landing" | "session-list" | "workspace-directory" | "session-list-waiting" | "conversation-tool-terminal-output" | "permission-guardrail-form-requests" | "empty-backend" | "selected-machine-offline" | "signed-out" | "devices-enrollment" | "autonomy-goal-notification-settings" | "usage-quotas" | "coordination-projects"
+type RemoteScenarioName = "atelier-board" | "atelier-board-long" | "atelier-showcase" | "atelier-three-gates" | "conversation-workspace" | "conversation-landing" | "session-list" | "workspace-directory" | "session-list-waiting" | "conversation-tool-terminal-output" | "permission-guardrail-form-requests" | "empty-backend" | "selected-machine-offline" | "signed-out" | "devices-enrollment" | "autonomy-goal-notification-settings" | "usage-quotas" | "coordination-projects"
 type RemoteScenarioViewport = 1440 | 768 | 390
 type RemoteScenarioView = "chat" | "sessions" | "projects" | "workspaces" | "usage" | "settings"
 
@@ -17,6 +17,8 @@ export type WireSession = {
 }
 
 type WireMessage = Readonly<Record<string, unknown>>
+export type WireTask = { readonly sessionID: string; readonly parentID: string; readonly description: string; readonly agent: string; readonly state: string; readonly question?: { readonly id: string; readonly text: string } }
+export type WireCapturedChange = { readonly placementMessageID: string; readonly path: string; readonly additions: number; readonly deletions: number; readonly status: string; readonly files: readonly { readonly path: string; readonly diff: string; readonly additions: number; readonly deletions: number; readonly status: string }[] }
 type WirePermission = Readonly<Record<string, unknown>> & { readonly id: string }
 type WireGuardrail = Readonly<Record<string, unknown>> & { readonly id: string }
 type WireForm = {
@@ -45,6 +47,8 @@ export type RemoteScenario = {
   readonly permissions: readonly WirePermission[]
   readonly guardrails: readonly WireGuardrail[]
   readonly forms: readonly WireForm[]
+  readonly tasks?: readonly WireTask[]
+  readonly capturedChanges?: readonly WireCapturedChange[]
   readonly autonomy: Readonly<Record<string, unknown>>
   readonly openControl?: "device" | "enrollment"
   readonly expectedText: readonly string[]
@@ -273,6 +277,60 @@ function permissionGuardrailFormRequestsForms(viewport: RemoteScenarioViewport):
   ]
 }
 
+const boardRoot = "ses_fixture"
+const boardSessions: readonly WireSession[] = [
+  baseSession({ title: "Harden relay reconnect backoff", projectID: "project-relay", location: { directory: "/workspace/ycoding" }, running: true, time: time(1) }),
+  baseSession({ id: "ses_audit_moq", parentID: boardRoot, title: "Audit the MoQ carrier reconnect path", location: { directory: "/workspace/ycoding" }, running: true, time: time(2) }),
+  baseSession({ id: "ses_audit_ws", parentID: boardRoot, title: "Audit the WebSocket fallback retry", location: { directory: "/workspace/ycoding" }, time: time(4) }),
+]
+const boardTasks: readonly WireTask[] = [
+  { sessionID: "ses_audit_moq", parentID: boardRoot, description: "Audit the MoQ carrier reconnect path", agent: "researcher", state: "running" },
+  { sessionID: "ses_audit_ws", parentID: boardRoot, description: "Audit the WebSocket fallback retry", agent: "researcher", state: "completed" },
+]
+const capturedFile = (path: string, status: "created" | "modified", removed: readonly string[], added: readonly string[]): WireCapturedChange => {
+  const diff = [`@@ -1,${removed.length} +1,${added.length} @@`, ...removed.map((line) => `-${line}`), ...added.map((line) => `+${line}`)].join("\n")
+  return { placementMessageID: "msg_board_reply_cap", path, additions: added.length, deletions: removed.length, status, files: [{ path, diff, additions: added.length, deletions: removed.length, status }] }
+}
+const boardChanges: readonly WireCapturedChange[] = [
+  capturedFile("apps/client/src/reconnect.rs", "modified",
+    ["    let delay = self.backoff.next();", "    sleep(delay).await;"],
+    ["    let delay = self.backoff.next().min(MAX_DELAY);", "    sleep(delay).await;", "    if handshake.completed() {", "        self.backoff.reset();", "    }"]),
+  capturedFile("apps/client/tests/reconnect.rs", "created", [],
+    ["#[test]", "fn delay_never_exceeds_the_cap() {", "    let mut backoff = Backoff::default();", "    for _ in 0..32 { assert!(backoff.next().min(MAX_DELAY) <= MAX_DELAY); }", "}", "", "#[test]", "fn handshake_resets_the_delay() {", "    let mut backoff = Backoff::default();", "    backoff.next();", "    backoff.reset();", "    assert_eq!(backoff.next(), BASE_DELAY);", "}"]),
+]
+
+function boardMessages(earlier: number, showcase: boolean): readonly WireMessage[] {
+  const history = Array.from({ length: earlier }, (_, index) => [
+    user(`msg_board_history_${index}`, `Review ${["store", "runtime", "client", "protocol"][index % 4]} module ${index + 1} for blocking calls on compio workers.`, 400 - index * 20),
+    assistant(`msg_board_history_reply_${index}`, [tool(`call_board_history_${index}`, "grep", { pattern: "block_on" }, "2 matches", 399 - index * 20), text(`No blocking call runs on a compio worker in module ${index + 1}; both matches use exec::spawn_blocking.`)], 399 - index * 20),
+  ]).flat()
+  return [
+    ...history,
+    user("msg_board_trace", "Trace how the relay connector retries after the socket drops.", 42),
+    assistant("msg_board_reply_trace", [
+      { type: "reasoning", text: "Start at the connector loop, then follow the backoff type." },
+      tool("call_board_read", "read", { path: "apps/client/src/reconnect.rs" }, "pub async fn reconnect(&mut self) { … }", 41),
+      tool("call_board_grep", "grep", { pattern: "Backoff::" }, "apps/client/src/reconnect.rs:44", 41),
+      text("The connector retries with no ceiling: `reconnect()` doubles the delay from 250 ms on every drop and never resets it after a successful handshake, so a flaky link waits minutes between attempts."),
+    ], 40),
+    user("msg_board_cap", "Cap the backoff at 30 seconds, reset it after a handshake, and cover both with tests.", 30),
+    assistant("msg_board_reply_cap", [
+      tool("call_board_cap_read", "read", { path: "apps/client/src/reconnect.rs" }, "const BASE: Duration", 29),
+      tool("call_board_patch", "apply_patch", { path: "apps/client/src/reconnect.rs" }, "Updated 2 files", 28),
+      text("Capped the retry delay at 30 s and reset it once a handshake completes. Six reconnect tests cover the cap, the reset and jitter bounds."),
+    ], 27),
+    { id: "msg_board_shell", type: "shell", shellID: "sh_board_tests", command: "cargo test --locked -p ycoding-client --test reconnect", status: "exited", exit: 0,
+      output: { output: "running 6 tests\ntest result: ok. 6 passed; 0 failed\n", cursor: 48, size: 48, truncated: false }, time: { created: now - 26 * 60_000, completed: now - 25 * 60_000 } },
+    { ...user("msg_board_audit", "Check the other transports for the same unbounded retry, in parallel.", 6), ...(showcase ? { files: [{ name: "relay-layout.png", mime: "image/png", content: { type: "managed", digest: `a${"0".repeat(63)}`, bytes: 2_048, path: `attachments/sha256/a0/a${"0".repeat(63)}` } }] } : {}) },
+    { id: "msg_board_reply_audit", type: "assistant", agent: "YCoding Agent", model, time: { created: now - 5 * 60_000 }, content: boardTasks.map((task, index) => ({
+        type: "tool", id: `call_board_subagent_${index}`, name: "subagent", executed: true,
+        state: { status: task.state === "completed" ? "completed" : "running", input: { agent: task.agent, description: task.description }, content: [], structured: { sessionID: task.sessionID, status: task.state === "completed" ? "completed" : "running" } },
+        time: { created: now - 5 * 60_000, ran: now - 5 * 60_000 + 200, ...(task.state === "completed" ? { completed: now - 2 * 60_000 } : {}) },
+      })) },
+    ...(showcase ? [{ id: "msg_board_audit_shell", type: "shell", shellID: "sh_board_audit", command: "cargo test --locked -p ycoding-client --test reconnect", status: "exited", exit: 0, time: messageTime(3) }] : []),
+  ]
+}
+
 function scenario(name: RemoteScenarioName, viewport: RemoteScenarioViewport): RemoteScenario {
   const common = {
     id: `${name}-${viewport}`,
@@ -293,6 +351,29 @@ function scenario(name: RemoteScenarioName, viewport: RemoteScenarioViewport): R
     expectedText: [] as readonly string[],
   }
 
+  if (name === "atelier-three-gates") return {
+    ...common,
+    view: "chat",
+    theme: "light",
+    sessions: boardSessions,
+    messages: boardMessages(0, true),
+    tasks: boardTasks.map((task) => task.sessionID === "ses_audit_moq" ? { ...task, state: "waiting", question: { id: "qst_board_backoff", text: "Should the reconnect delay cap at 30 seconds or follow the relay's advertised limit?" } } : task),
+    capturedChanges: [...boardChanges, ...boardChanges.map((change) => ({ ...change, placementMessageID: "msg_board_reply_audit" }))],
+    permissions: [permission("per_board_cleanup", "Run shell command", ["rm -rf target/reconnect-fixtures"])],
+    guardrails: [guardrail("grd_board_push", "Run shell command", "Pushing to a protected branch needs a reviewer.", "no-protected-push", ["git push origin main"])],
+    expectedText: ["Harden relay reconnect backoff"],
+  }
+  if (name === "atelier-board" || name === "atelier-board-long" || name === "atelier-showcase") return {
+    ...common,
+    view: "chat",
+    theme: "light",
+    sessions: boardSessions,
+    messages: boardMessages(name === "atelier-board-long" ? 14 : 0, name === "atelier-showcase"),
+    tasks: boardTasks,
+    capturedChanges: name === "atelier-showcase" ? [...boardChanges, ...boardChanges.map((change) => ({ ...change, placementMessageID: "msg_board_reply_audit" }))] : boardChanges,
+    permissions: [permission("per_board_cleanup", "Run shell command", ["rm -rf target/reconnect-fixtures"])],
+    expectedText: ["Harden relay reconnect backoff", "Check the other transports for the same unbounded retry, in parallel."],
+  }
   if (name === "conversation-workspace") return {
     ...common,
     view: "chat",
@@ -302,7 +383,7 @@ function scenario(name: RemoteScenarioName, viewport: RemoteScenarioViewport): R
     ...(viewport === 1440 || viewport === 390 ? { openControl: "device" as const } : {}),
     expectedText: viewport === 390
       ? ["Session bound to Studio Mac in auth.", "Verify non-blocking lock on expiration.", "Studio Mac"]
-      : ["Token expiry refactor", "Workspace", "auth", viewport === 768 ? "Run test suite against auth services." : "auth_guard.go"],
+      : ["Token expiry refactor", "auth", viewport === 768 ? "Run test suite against auth services." : "auth_guard.go"],
   }
   if (name === "session-list") return {
     ...common,
@@ -324,16 +405,16 @@ function scenario(name: RemoteScenarioName, viewport: RemoteScenarioViewport): R
     ...common,
     view: "chat",
     noSelection: true,
-    expectedText: ["Start with a conversation.", "Default agent"],
+    expectedText: ["What shall we build?", viewport === 390 ? "Controls" : "Default agent"],
   }
   if (name === "conversation-tool-terminal-output") return {
     ...common,
     view: "chat",
     messages: conversationToolTerminalOutputMessages(viewport),
     expectedText: viewport === 1440
-      ? ["session bus synchronization", "Test Suite Execution Output", "Diff Preview: session_bus.rs"]
+      ? ["session bus synchronization", "Test Suite Execution Output", "Diff Preview · Session Bus · Rs"]
       : viewport === 768
-        ? ["Add defensive timeout handling", "write_file_patch", "5000ms handshake deadline"]
+        ? ["Add defensive timeout handling", "Write File Patch", "5000ms handshake deadline"]
         : ["Run sanity checks on worker threads.", "Checked worker threads."],
   }
   if (name === "permission-guardrail-form-requests") return {
@@ -366,7 +447,7 @@ function scenario(name: RemoteScenarioName, viewport: RemoteScenarioViewport): R
       noSelection: true,
       emptyBackend: true,
       sessions: [],
-      expectedText: ["Start with a conversation.", "Default agent"],
+      expectedText: ["What shall we build?", "Default agent"],
     }
   if (name === "selected-machine-offline") return {
       ...common,
@@ -438,6 +519,12 @@ const viewports: readonly RemoteScenarioViewport[] = [1440, 768, 390]
 
 export const REMOTE_SCENARIOS = [
   ...scenarioNames.flatMap((name) => viewports.map((viewport) => scenario(name, viewport))),
+  scenario("atelier-board", 1440),
+  scenario("atelier-board", 390),
+  scenario("atelier-board-long", 1440),
+  scenario("atelier-showcase", 1440),
+  scenario("atelier-three-gates", 1440),
+  scenario("atelier-showcase", 390),
   scenario("session-list-waiting", 390),
   scenario("session-list-waiting", 1440),
   scenario("conversation-landing", 390),

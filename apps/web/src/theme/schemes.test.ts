@@ -44,11 +44,11 @@ describe("scheme palettes", () => {
     expect(Object.keys(schemeTokens(palette)).filter((property) => declared[property] === undefined)).toEqual([])
   })
 
-  test("keeps green as the interaction hue in every palette", () => {
+  test("keeps each alternate palette's green accent as its interaction and focus role", () => {
     for (const { scheme, mode, palette } of palettes) {
-      const [red, green, blue] = [1, 3, 5].map((offset) => Number.parseInt(palette["green-solid"].slice(offset, offset + 2), 16))
+      const [red, green, blue] = [1, 3, 5].map((offset) => Number.parseInt(palette["accent-solid"].slice(offset, offset + 2), 16))
       expect({ scheme, mode, greenLeads: green! > red! && green! > blue! }).toEqual({ scheme, mode, greenLeads: true })
-      expect(palette.focus).toBe(palette["green-graphic"])
+      expect(palette.focus).toBe(palette["accent-graphic"])
     }
   })
 })
@@ -130,18 +130,25 @@ describe("first-paint theme script", () => {
     })
   })
 
+  test("paints daylight without a stored preference even when the system is dark", async () => {
+    expect(await paint({}, { dark: true, contrast: false })).toMatchObject({ theme: "light", themePreference: "light", scheme: "default" })
+    expect(await paint({ "ycoding.theme": "midnight" }, { dark: true, contrast: false })).toMatchObject({ theme: "light", themePreference: "light" })
+    expect(await paint({ "ycoding.theme": "system" }, { dark: true, contrast: false })).toMatchObject({ theme: "dark", themePreference: "system" })
+  })
+
   test("falls back to the default scheme for absent or unknown values", async () => {
     expect((await paint({}, { dark: true, contrast: false })).scheme).toBe("default")
     expect((await paint({ "ycoding.theme-scheme": "solarized" }, { dark: true, contrast: false })).scheme).toBe("default")
   })
 
-  test("honors a system request for more contrast only under System with the default scheme", async () => {
-    expect((await paint({}, { dark: false, contrast: true })).scheme).toBe("high-contrast")
+  test("honors a system request for more contrast only under a chosen System preference with the default scheme", async () => {
+    expect((await paint({ "ycoding.theme": "system" }, { dark: false, contrast: true })).scheme).toBe("high-contrast")
+    expect((await paint({}, { dark: false, contrast: true })).scheme).toBe("default")
     expect((await paint({ "ycoding.theme": "light" }, { dark: false, contrast: true })).scheme).toBe("default")
     expect((await paint({ "ycoding.theme-scheme": "onedark" }, { dark: false, contrast: true })).scheme).toBe("onedark")
   })
 
   test("blocked storage paints the default scheme", async () => {
-    expect(await paint({}, "blocked")).toMatchObject({ theme: "light", themePreference: "system", scheme: "default" })
+    expect(await paint({}, "blocked")).toMatchObject({ theme: "light", themePreference: "light", scheme: "default" })
   })
 })

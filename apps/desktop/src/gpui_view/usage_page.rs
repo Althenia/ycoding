@@ -1,32 +1,37 @@
-use std::{cell::RefCell, rc::Rc};
+use std::{cell::RefCell, rc::Rc, time::Duration};
 
 use gpui::{
-    AnyElement, App, Div, Role, SharedString, Stateful, Window, WindowAppearance, div, prelude::*,
-    px, rgb,
+    Animation, AnimationExt as _, AnyElement, App, Div, ElementId, Role, SharedString, Stateful,
+    Window, WindowAppearance, div, prelude::*, px, rgb,
 };
 
 use crate::{
     gpui_input::{Input, InputCommand, InputEvent},
     ui::{Intent, Read, State},
     usage::{
-        ActivityDay, Control, FILTER_LABELS, IncidentDetail, QuotaSeverity, QuotaWindow, View,
-        incident_bounds, utc_iso_timestamp,
+        ActivityDay, Control, FILTER_LABELS, IncidentDetail, Ledger, QuotaSeverity, QuotaWindow,
+        Spend, View, incident_bounds, utc_iso_timestamp,
     },
     view::safe_text,
 };
 
-use super::{action_button, action_button_with_context};
+use super::{
+    action_button, action_button_with_context,
+    desk::{self, MONO, Tone},
+};
 
-fn button(
+fn view_button(
     id: &str,
     label: &str,
     active: Option<bool>,
     action: Control,
     submit: &Rc<dyn Fn(Intent)>,
+    colors: crate::presentation::ShellPalette,
 ) -> Stateful<Div> {
     let submit = submit.clone();
     let id = format!("usage-{id}");
     let selector = id.clone();
+    let selected = active == Some(true);
     action_button(
         id,
         label.to_owned(),
@@ -35,6 +40,30 @@ fn button(
         Rc::new(move || submit(Intent::Usage(action.clone()))),
     )
     .debug_selector(move || selector)
+    .flex()
+    .items_center()
+    .h(px(30.))
+    .px_0()
+    .py_0()
+    .rounded_none()
+    .border_b_2()
+    .border_color(if selected {
+        rgb(colors.accent_graphic).into()
+    } else {
+        gpui::transparent_black()
+    })
+    .text_size(px(13.))
+    .font_weight(if selected {
+        gpui::FontWeight::BOLD
+    } else {
+        gpui::FontWeight::NORMAL
+    })
+    .text_color(rgb(if selected {
+        colors.accent_graphic
+    } else {
+        colors.secondary_ink
+    }))
+    .hover(move |style| style.text_color(rgb(colors.ink)))
 }
 
 #[derive(IntoElement)]
@@ -42,16 +71,18 @@ pub(super) struct Page {
     pub(super) state: State,
     pub(super) submit: Rc<dyn Fn(Intent)>,
     pub(super) palette: crate::presentation::ShellPalette,
-    pub(super) width: gpui::Pixels,
+    pub(super) animate: bool,
 }
 
 impl RenderOnce for Page {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let width = (f32::from(window.viewport_size().width) - 80.).max(320.);
         render(
             &self.state,
             self.submit,
             self.palette,
-            self.width,
+            px(width),
+            self.animate,
             window,
             cx,
         )
@@ -70,6 +101,7 @@ fn editor(
     field(
         format!("usage-input-{label}"),
         label,
+        148.,
         Rc::new(RefCell::new(initial.to_owned())),
         Some(Rc::new(move |value| submit(Intent::Usage(control(value))))),
         window,
@@ -77,9 +109,10 @@ fn editor(
     )
 }
 
-fn field(
+pub(super) fn field(
     id: String,
     label: &'static str,
+    width: f32,
     text: Rc<RefCell<String>>,
     enter: Option<Rc<dyn Fn(String)>>,
     window: &mut Window,
@@ -132,7 +165,7 @@ fn field(
     div()
         .flex()
         .flex_col()
-        .w(px(148.))
+        .w(px(width))
         .child(label)
         .child(input)
         .into_any_element()
@@ -183,6 +216,7 @@ fn incident_report_fields(
         panel = panel.child(field(
             format!("{key}-{index}"),
             label,
+            148.,
             value,
             None,
             window,
@@ -223,6 +257,7 @@ fn incident_detail_fields(
         panel = panel.child(field(
             format!("{key}-{index}"),
             label,
+            148.,
             fields[index].clone(),
             None,
             window,
@@ -339,20 +374,30 @@ fn quota_windows(
     account: Option<&str>,
     windows: &[QuotaWindow],
     colors: crate::presentation::ShellPalette,
+    animate: bool,
 ) -> Div {
     let provider = safe_text(provider);
     let identity = account.map_or_else(
         || provider.clone(),
         |account| format!("{provider} ({})", safe_text(account)),
     );
-    let mut body = div().flex().flex_col().gap_2();
+    let mut body = div().flex().flex_col().gap_3();
     for (index, window) in windows.iter().enumerate() {
         let group = window
             .group
             .as_deref()
             .filter(|group| index == 0 || windows[index - 1].group.as_deref() != Some(group));
         body = body
-            .when_some(group, |body, group| body.child(safe_text(group)))
+            .when_some(group, |body, group| {
+                body.child(
+                    div()
+                        .font_family(MONO)
+                        .text_size(px(12.))
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .text_color(rgb(colors.ink))
+                        .child(safe_text(group)),
+                )
+            })
             .child(
                 div()
                     .id(format!("usage-quota-window-{index}"))
@@ -361,13 +406,29 @@ fn quota_windows(
                     .flex()
                     .flex_col()
                     .gap_1()
-                    .child(safe_text(&window.label))
-                    .when_some(window.saturation(), |row, label| row.child(label))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .font_family(MONO)
+                            .text_size(px(12.))
+                            .child(div().min_w_0().child(safe_text(&window.label)))
+                            .when_some(window.saturation(), |row, label| {
+                                row.child(
+                                    div()
+                                        .flex_none()
+                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                        .child(label),
+                                )
+                            }),
+                    )
                     .when_some(window.percent, |row, percent| {
                         let fill = match QuotaSeverity::for_percent(percent) {
-                            QuotaSeverity::Normal => colors.green_graphic,
-                            QuotaSeverity::Warning => colors.amber_graphic,
-                            QuotaSeverity::Danger => colors.coral_graphic,
+                            QuotaSeverity::Normal => colors.accent_graphic,
+                            QuotaSeverity::Warning => colors.warning_graphic,
+                            QuotaSeverity::Danger => colors.danger_graphic,
                         };
                         row.child(
                             div()
@@ -379,17 +440,36 @@ fn quota_windows(
                                 .aria_max_numeric_value(100.)
                                 .aria_numeric_value(percent)
                                 .w_full()
-                                .h(px(6.))
-                                .rounded_sm()
+                                .h(px(7.))
+                                .rounded_full()
                                 .overflow_hidden()
                                 .bg(rgb(colors.hover))
-                                .child(
-                                    div()
+                                .child({
+                                    let bar = div()
                                         .debug_selector(|| format!("usage-quota-fill-{index}"))
                                         .h_full()
-                                        .w(gpui::relative(percent as f32 / 100.))
-                                        .bg(rgb(fill)),
-                                ),
+                                        .rounded_full()
+                                        .bg(rgb(fill));
+                                    let fraction = percent as f32 / 100.;
+                                    if animate {
+                                        bar.w(gpui::relative(0.))
+                                            .with_animation(
+                                                ElementId::Name(
+                                                    format!("usage-quota-fill-motion-{index}")
+                                                        .into(),
+                                                ),
+                                                Animation::new(Duration::from_millis(280)),
+                                                move |bar, delta| {
+                                                    bar.w(gpui::relative(
+                                                        fraction * desk::reveal(delta),
+                                                    ))
+                                                },
+                                            )
+                                            .into_any_element()
+                                    } else {
+                                        bar.w(gpui::relative(fraction)).into_any_element()
+                                    }
+                                }),
                         )
                     })
                     .when(window.percent.is_none(), |row| {
@@ -397,24 +477,41 @@ fn quota_windows(
                             div()
                                 .debug_selector(|| format!("usage-quota-empty-track-{index}"))
                                 .w_full()
-                                .h(px(6.))
+                                .h(px(7.))
                                 .rounded_full()
                                 .bg(rgb(colors.subtle))
                                 .opacity(0.5),
                         )
                     })
                     .when(!window.details.is_empty(), |row| {
-                        row.child(safe_text(&window.details.join(" · ")))
+                        row.child(
+                            div()
+                                .font_family(MONO)
+                                .text_size(px(12.))
+                                .line_height(px(16.))
+                                .text_color(rgb(colors.secondary_ink))
+                                .child(safe_text(&window.details.join(" · "))),
+                        )
                     }),
             );
     }
     body
 }
 
+fn section_head(title: &str, colors: crate::presentation::ShellPalette) -> Div {
+    div()
+        .font_family(MONO)
+        .text_size(px(11.))
+        .line_height(px(16.))
+        .text_color(rgb(colors.tertiary_ink))
+        .child(title.to_uppercase())
+}
+
 fn quota_cards(
     rows: &[crate::usage::Row],
     width: gpui::Pixels,
     colors: crate::presentation::ShellPalette,
+    animate: bool,
 ) -> Option<Div> {
     let cards: Vec<_> = rows
         .iter()
@@ -424,17 +521,23 @@ fn quota_cards(
         return None;
     }
     let columns =
-        (((f32::from(width) + 12.) / (384. + 12.)).floor() as usize).clamp(1, cards.len());
+        (((f32::from(width) + 20.) / (384. + 20.)).floor() as usize).clamp(1, cards.len());
     let grid = div()
         .grid()
         .grid_cols(columns as u16)
-        .gap(px(12.))
+        .gap(px(20.))
         .children(cards.into_iter().enumerate().map(|(index, (row, quota))| {
             let account = quota.account.as_deref();
             let accessible_label = account.map_or_else(
                 || safe_text(&row.label),
                 |account| format!("{} · {}", safe_text(&row.label), safe_text(account)),
             );
+            let status_graphic = match quota.status.as_deref() {
+                Some("available") => colors.accent_graphic,
+                Some("stale") => colors.warning_graphic,
+                Some("unauthorized" | "error") => colors.danger_graphic,
+                _ => colors.secondary_ink,
+            };
             div()
                 .id(format!("usage-quota-card-{index}"))
                 .debug_selector(|| format!("usage-quota-card-{index}"))
@@ -443,59 +546,490 @@ fn quota_cards(
                 .min_w_0()
                 .flex()
                 .flex_col()
-                .gap_2()
-                .p_3()
-                .border_1()
+                .gap_3()
+                .pl_4()
+                .border_l_2()
                 .border_color(rgb(colors.subtle))
-                .rounded_md()
-                .bg(rgb(colors.raised))
                 .child(
                     div()
-                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .child(safe_text(&row.label)),
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(desk::dot(status_graphic, 8.))
+                        .child(
+                            div()
+                                .min_w_0()
+                                .text_size(px(14.))
+                                .line_height(px(22.))
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .text_color(rgb(colors.ink))
+                                .child(safe_text(&row.label)),
+                        )
+                        .when_some(account, |head, account| {
+                            head.child(
+                                div()
+                                    .min_w_0()
+                                    .font_family(MONO)
+                                    .text_size(px(12.))
+                                    .text_color(rgb(colors.secondary_ink))
+                                    .child(safe_text(account)),
+                            )
+                        }),
                 )
-                .when_some(account, |card, account| {
-                    card.child(
-                        div()
-                            .text_color(rgb(colors.secondary_ink))
-                            .child(safe_text(account)),
-                    )
-                })
                 .when_some(quota.status.as_deref(), |card, status| {
-                    let graphic = match status {
-                        "available" => Some(colors.green_graphic),
-                        "stale" => Some(colors.amber_graphic),
-                        "unauthorized" | "error" => Some(colors.coral_graphic),
-                        _ => None,
-                    };
                     card.child(
                         div()
                             .id("usage-quota-status")
                             .role(Role::Status)
-                            .flex()
-                            .items_center()
-                            .gap_1()
-                            .when_some(graphic, |label, graphic| {
-                                label.child(div().size(px(6.)).rounded_full().bg(rgb(graphic)))
-                            })
+                            .font_family(MONO)
+                            .text_size(px(12.))
+                            .text_color(rgb(if status == "available" {
+                                colors.secondary_ink
+                            } else {
+                                colors.warning_ink
+                            }))
                             .child(format!("Status · {}", safe_text(status))),
                     )
                 })
                 .when(!quota.windows.is_empty(), |card| {
-                    card.child(quota_windows(&row.label, account, &quota.windows, colors))
+                    card.child(quota_windows(
+                        &row.label,
+                        account,
+                        &quota.windows,
+                        colors,
+                        animate,
+                    ))
                 })
                 .when(!row.lines.is_empty(), |card| {
-                    card.child(safe_text(&row.lines.join(" · ")))
+                    card.child(
+                        div()
+                            .font_family(MONO)
+                            .text_size(px(12.))
+                            .line_height(px(16.))
+                            .text_color(rgb(colors.secondary_ink))
+                            .child(safe_text(&row.lines.join(" · "))),
+                    )
                 })
         }));
     Some(
         div()
             .flex()
             .flex_col()
-            .gap_2()
-            .child("Provider quota windows")
+            .gap_3()
+            .child(section_head("Provider quota windows", colors))
             .child(grid),
     )
+}
+
+fn stat_split(line: &str) -> Option<(&str, &str)> {
+    let figure_first = line
+        .chars()
+        .next()
+        .is_some_and(|first| first.is_ascii_digit() || matches!(first, '$' | '≥' | '<'));
+    if figure_first {
+        return Some(match line.split_once(' ') {
+            Some((value, label)) => (label, value),
+            None => ("Cost", line),
+        });
+    }
+    let (caption, figure) = line.rsplit_once(' ')?;
+    (!caption.is_empty() && figure.chars().any(|c| c.is_ascii_digit())).then_some((caption, figure))
+}
+
+fn stat_figure(line: &str, colors: crate::presentation::ShellPalette) -> Div {
+    let body = div().min_w_0().flex().flex_col().gap_1();
+    match stat_split(line) {
+        Some((caption, figure)) => body
+            .child(
+                div()
+                    .font_family(MONO)
+                    .text_size(px(18.))
+                    .line_height(px(26.))
+                    .text_color(rgb(colors.ink))
+                    .child(safe_text(figure)),
+            )
+            .child(
+                div()
+                    .font_family(MONO)
+                    .text_size(px(11.))
+                    .line_height(px(16.))
+                    .text_color(rgb(colors.secondary_ink))
+                    .child(safe_text(caption)),
+            ),
+        None => body.child(
+            div()
+                .font_family(MONO)
+                .text_size(px(12.))
+                .line_height(px(16.))
+                .text_color(rgb(colors.secondary_ink))
+                .child(safe_text(line)),
+        ),
+    }
+}
+
+fn stat_grid(lines: &[String], width: f32, colors: crate::presentation::ShellPalette) -> Div {
+    let gap = 24.;
+    let columns = (((width + gap) / (168. + gap)).floor() as usize).clamp(1, 6);
+    let cell = ((width - gap * (columns as f32 - 1.)) / columns as f32).floor();
+    div()
+        .flex()
+        .flex_wrap()
+        .gap_x(px(gap))
+        .gap_y(px(20.))
+        .children(
+            lines
+                .iter()
+                .map(|line| stat_figure(line, colors).w(px(cell))),
+        )
+}
+
+const DAY_TRACK: f32 = 64.;
+
+fn ledger_figure(
+    id: &'static str,
+    caption: &str,
+    value: Option<String>,
+    colors: crate::presentation::ShellPalette,
+) -> Div {
+    let unreported = value.is_none();
+    div()
+        .flex_1()
+        .min_w(px(150.))
+        .flex()
+        .flex_col()
+        .gap_2()
+        .child(section_head(caption, colors))
+        .child(
+            div()
+                .id(id)
+                .font_family(MONO)
+                .text_size(px(16.))
+                .line_height(px(24.))
+                .text_color(rgb(colors.ink))
+                .when(unreported, |figure| {
+                    figure
+                        .debug_selector(|| id.into())
+                        .text_color(rgb(colors.tertiary_ink))
+                })
+                .child(value.map_or_else(|| "unreported".into(), |value| safe_text(&value))),
+        )
+}
+
+fn spend_text(spend: &Spend, colors: crate::presentation::ShellPalette) -> Div {
+    let line = div().flex().items_center().gap_2().font_family(MONO);
+    match spend {
+        Spend::Unreported => line
+            .text_color(rgb(colors.tertiary_ink))
+            .child("unreported"),
+        Spend::Priced(_) => line.child(spend.label()),
+        Spend::Incomplete(cost) => line
+            .child(Spend::Priced(*cost).label())
+            .child("·")
+            .child(div().text_color(rgb(colors.danger_ink)).child("incomplete")),
+    }
+}
+
+/// The Overview ledger card. `ledger` is `None` while the dashboard loads or prepares; the
+/// chart and the table keep their geometry so the page does not jump when it arrives.
+fn ledger_card(
+    ledger: Option<&Ledger>,
+    quotas: Option<Div>,
+    colors: crate::presentation::ShellPalette,
+) -> Stateful<Div> {
+    let days = ledger.map_or(&[][..], |ledger| ledger.days.as_slice());
+    let peak = days
+        .iter()
+        .filter_map(|day| day.spend.as_ref()?.amount())
+        .fold(0_f64, f64::max);
+    let columns = (0..7).map(|index| {
+        let day = days.get(index);
+        let amount = day
+            .and_then(|day| day.spend.as_ref()?.amount())
+            .filter(|amount| *amount > 0. && peak > 0.);
+        let is_peak = amount.is_some_and(|amount| amount >= peak);
+        let label = day.map(|day| match &day.spend {
+            None => div().text_color(rgb(colors.tertiary_ink)).child("—"),
+            Some(Spend::Unreported) => div()
+                .text_color(rgb(colors.tertiary_ink))
+                .child("unreported"),
+            Some(spend @ (Spend::Priced(_) | Spend::Incomplete(_))) => {
+                let cost = Spend::Priced(spend.amount().unwrap_or_default()).label();
+                div()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .text_color(rgb(if is_peak {
+                        colors.ink
+                    } else {
+                        colors.secondary_ink
+                    }))
+                    .child(cost)
+                    .when(matches!(spend, Spend::Incomplete(_)), |label| {
+                        label.child(div().text_color(rgb(colors.danger_ink)).child("incomplete"))
+                    })
+            }
+        });
+        let track = div()
+            .id(format!("usage-day-track-{index}"))
+            .debug_selector(move || format!("usage-day-track-{index}"))
+            .relative()
+            .w(px(56.))
+            .h(px(DAY_TRACK))
+            .rounded(px(2.))
+            .bg(rgb(colors.canvas))
+            .when_some(amount, |track, amount| {
+                track.child(
+                    div()
+                        .id(format!("usage-day-fill-{index}"))
+                        .debug_selector(move || format!("usage-day-fill-{index}"))
+                        .absolute()
+                        .bottom_0()
+                        .left_0()
+                        .w_full()
+                        .h(px(DAY_TRACK * (amount / peak) as f32))
+                        .rounded(px(2.))
+                        .bg(rgb(colors.accent_graphic)),
+                )
+            });
+        let aria = day.map_or_else(
+            || "Loading".to_owned(),
+            |day| {
+                format!(
+                    "{} {}: {}",
+                    day.weekday,
+                    day.date,
+                    day.spend
+                        .as_ref()
+                        .map_or_else(|| "no usage recorded".into(), Spend::label)
+                )
+            },
+        );
+        div()
+            .id(format!("usage-day-{index}"))
+            .role(Role::Group)
+            .aria_label(aria)
+            .flex_1()
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .items_center()
+            .gap_2()
+            .font_family(MONO)
+            .text_size(px(11.))
+            .line_height(px(14.))
+            .child(div().h(px(30.)).flex().items_end().children(label))
+            .child(track)
+            .child(
+                div()
+                    .h(px(16.))
+                    .text_color(rgb(if is_peak {
+                        colors.ink
+                    } else {
+                        colors.secondary_ink
+                    }))
+                    .when(is_peak, |label| {
+                        label.font_weight(gpui::FontWeight::SEMIBOLD)
+                    })
+                    .children(day.map(|day| day.weekday)),
+            )
+    });
+    let header = |label: &'static str, right: bool| {
+        div()
+            .when(right, |cell| {
+                cell.w(px(if label == "Cost" { 180. } else { 96. }))
+                    .flex_none()
+                    .flex()
+                    .justify_end()
+            })
+            .when(!right, |cell| cell.flex_1().min_w_0())
+            .child(label)
+    };
+    let models = ledger.map_or(&[][..], |ledger| ledger.models.as_slice());
+    let table = div()
+        .id("usage-models")
+        .role(Role::Table)
+        .aria_label("Per-model breakdown")
+        .flex()
+        .flex_col()
+        .min_h(px(44. * 3. + 28.))
+        .child(
+            div()
+                .flex()
+                .gap_4()
+                .pb_2()
+                .border_b_1()
+                .border_color(rgb(colors.divider))
+                .font_family(MONO)
+                .text_size(px(12.))
+                .text_color(rgb(colors.secondary_ink))
+                .child(header("Model", false))
+                .child(header("Steps", true))
+                .child(header("Input", true))
+                .child(header("Output", true))
+                .child(header("Cost", true)),
+        )
+        .children(models.iter().enumerate().map(|(index, model)| {
+            let cell = |key: &'static str, value: &Option<String>| {
+                let id = format!("usage-model-{index}-{key}-unreported");
+                div()
+                    .id(id.clone())
+                    .w(px(96.))
+                    .flex_none()
+                    .flex()
+                    .justify_end()
+                    .text_color(rgb(colors.secondary_ink))
+                    .when(value.is_none(), |cell| {
+                        cell.debug_selector(move || id)
+                            .text_color(rgb(colors.tertiary_ink))
+                    })
+                    .child(
+                        value
+                            .as_deref()
+                            .map_or_else(|| "unreported".into(), safe_text),
+                    )
+            };
+            div()
+                .id(format!("usage-model-{index}"))
+                .debug_selector(move || format!("usage-model-{index}"))
+                .role(Role::Row)
+                .aria_label(format!(
+                    "{} · {}",
+                    safe_text(&model.name),
+                    model.cost.label()
+                ))
+                .flex()
+                .items_center()
+                .gap_4()
+                .h(px(44.))
+                .border_b_1()
+                .border_color(rgb(colors.divider))
+                .font_family(MONO)
+                .text_size(px(13.))
+                .text_color(rgb(colors.ink))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .child(safe_text(&model.name)),
+                )
+                .child(
+                    div()
+                        .w(px(96.))
+                        .flex_none()
+                        .flex()
+                        .justify_end()
+                        .child(model.steps.to_string()),
+                )
+                .child(cell("input", &model.input))
+                .child(cell("output", &model.output))
+                .child(
+                    div()
+                        .w(px(180.))
+                        .flex_none()
+                        .flex()
+                        .justify_end()
+                        .child(spend_text(&model.cost, colors)),
+                )
+        }))
+        .when(ledger.is_some() && models.is_empty(), |table| {
+            table.child(
+                div()
+                    .pt_3()
+                    .font_family(MONO)
+                    .text_size(px(12.))
+                    .text_color(rgb(colors.secondary_ink))
+                    .child("No model usage recorded in the last 7 days."),
+            )
+        });
+    let figures = div()
+        .flex()
+        .flex_wrap()
+        .gap_x(px(32.))
+        .gap_y_4()
+        .child(ledger_figure(
+            "usage-ledger-window",
+            "Window",
+            Some("Last 7 days".into()),
+            colors,
+        ))
+        .child(ledger_figure(
+            "usage-ledger-steps-unreported",
+            "Volume",
+            ledger.and_then(|ledger| ledger.steps.map(|steps| format!("{steps} steps"))),
+            colors,
+        ))
+        .child(ledger_figure(
+            "usage-ledger-tokens-unreported",
+            "Tokens",
+            ledger.and_then(|ledger| ledger.tokens.clone()),
+            colors,
+        ))
+        .child(
+            div()
+                .flex_1()
+                .min_w(px(150.))
+                .flex()
+                .flex_col()
+                .gap_2()
+                .child(section_head("Ledger total", colors))
+                .child(
+                    spend_text(
+                        ledger.map_or(&Spend::Unreported, |ledger| &ledger.cost),
+                        colors,
+                    )
+                    .text_size(px(16.))
+                    .line_height(px(24.))
+                    .text_color(rgb(colors.ink)),
+                ),
+        );
+    let divided = |section: Div| {
+        section
+            .pt_5()
+            .border_t_1()
+            .border_color(rgb(colors.divider))
+    };
+    desk::sheet_card(colors)
+        .id("usage-ledger")
+        .debug_selector(|| "usage-ledger".into())
+        .role(Role::Group)
+        .aria_label("Usage ledger, last 7 days")
+        .gap_5()
+        .px(px(28.))
+        .py(px(24.))
+        .child(figures)
+        .child(divided(
+            div()
+                .flex()
+                .flex_col()
+                .gap_4()
+                .child(
+                    div()
+                        .flex()
+                        .justify_between()
+                        .child(section_head("Daily spend · 7-day cadence", colors))
+                        .child(section_head("USD / day", colors)),
+                )
+                .child(
+                    div()
+                        .id("usage-daily")
+                        .debug_selector(|| "usage-daily".into())
+                        .role(Role::Group)
+                        .aria_label("Daily spend")
+                        .flex()
+                        .gap_4()
+                        .children(columns),
+                ),
+        ))
+        .child(divided(
+            div()
+                .flex()
+                .flex_col()
+                .gap_3()
+                .child(section_head("Per-model breakdown", colors))
+                .child(table),
+        ))
+        .children(quotas.map(divided))
 }
 
 fn render(
@@ -503,10 +1037,18 @@ fn render(
     submit: Rc<dyn Fn(Intent)>,
     colors: crate::presentation::ShellPalette,
     width: gpui::Pixels,
+    animate: bool,
     window: &mut Window,
     cx: &mut App,
 ) -> AnyElement {
     let query = &state.usage_query;
+    let button = |id: &str,
+                  label: &str,
+                  active: Option<bool>,
+                  action: Control,
+                  submit: &Rc<dyn Fn(Intent)>| {
+        view_button(id, label, active, action, submit, colors)
+    };
     let selected = View::ALL
         .iter()
         .position(|view| *view == query.view)
@@ -518,7 +1060,9 @@ fn render(
         .aria_label("Usage views")
         .flex()
         .flex_wrap()
-        .gap_1()
+        .self_start()
+        .gap_x(px(20.))
+        .gap_y_1()
         .children(View::ALL.map(|view| {
             button(
                 view.label(),
@@ -592,39 +1136,75 @@ fn render(
             })
             .collect::<Vec<_>>(),
     );
+    let refresh_label = if query.view == View::Incidents {
+        "Refresh incidents"
+    } else {
+        "Refresh"
+    };
+    let refresh = {
+        let submit = submit.clone();
+        desk::pill(
+            "usage-refresh".into(),
+            refresh_label,
+            Tone::Quiet,
+            36.,
+            colors,
+            Rc::new(move || submit(Intent::Usage(Control::Refresh))),
+        )
+    };
+    let range = query.controls().then(|| {
+        let ranges: [(&str, &str, Option<u64>); 4] = [
+            ("all", "All time", None),
+            ("1", "Today", Some(1)),
+            ("7", "7 days", Some(7)),
+            ("30", "30 days", Some(30)),
+        ];
+        desk::segmented(
+            "usage-range",
+            ranges
+                .into_iter()
+                .map(|(key, label, days)| {
+                    let submit = submit.clone();
+                    let selected = query.custom.is_none() && query.days == days;
+                    let activate: Rc<dyn Fn(&mut App)> =
+                        Rc::new(move |_| submit(Intent::Usage(Control::SetRange(days))));
+                    (key, label.to_owned(), selected, activate)
+                })
+                .collect(),
+            36.,
+            colors,
+        )
+    });
+    let custom_range =
+        (query.custom.is_some()).then(|| desk::chip("Custom UTC range", Tone::Primary, colors));
+    let control = |id: &str,
+                   label: &str,
+                   active: Option<bool>,
+                   action: Control,
+                   submit: &Rc<dyn Fn(Intent)>| {
+        view_button(id, label, active, action, submit, colors)
+            .h(px(32.))
+            .px_2()
+            .rounded(px(6.))
+            .border_b_0()
+            .font_weight(gpui::FontWeight::SEMIBOLD)
+            .text_color(rgb(colors.accent_graphic))
+    };
     let controls = div()
         .flex()
         .flex_wrap()
-        .gap_1()
-        .child(button(
-            "refresh",
-            if query.view == View::Incidents {
-                "Refresh incidents"
-            } else {
-                "Refresh"
-            },
-            None,
-            Control::Refresh,
-            &submit,
-        ))
-        .when(query.controls(), |controls| {
-            let range = match (query.custom, query.days) {
-                (Some(_), _) => "Custom UTC range",
-                (None, Some(7)) => "Last 7 days",
-                (None, Some(30)) => "Last 30 days",
-                _ => "All retained history",
-            };
-            controls.child(button("range", range, None, Control::CycleRange, &submit))
-        })
+        .items_center()
+        .gap_3()
+        .ml(px(-8.))
         .when(query.report_controls(), |controls| {
             let group = format!("Group by {}", query.group_key().unwrap_or("model"));
-            controls.child(button("group", &group, None, Control::CycleGroup, &submit))
+            controls.child(control("group", &group, None, Control::CycleGroup, &submit))
         })
         .when(query.sort_controls(), |controls| {
             let order = format!("Sort by {}", query.sort_key());
             controls
-                .child(button("sort", &order, None, Control::CycleSort, &submit))
-                .child(button(
+                .child(control("sort", &order, None, Control::CycleSort, &submit))
+                .child(control(
                     "order",
                     "Reverse sort",
                     None,
@@ -638,7 +1218,7 @@ fn render(
             } else {
                 "Group by model"
             };
-            controls.child(button(
+            controls.child(control(
                 "group",
                 label,
                 None,
@@ -649,7 +1229,7 @@ fn render(
         .when(
             query.offset > 0 && query.incident_detail.is_none(),
             |controls| {
-                controls.child(button(
+                controls.child(control(
                     "previous",
                     "Previous page",
                     None,
@@ -660,7 +1240,7 @@ fn render(
         )
         .when(
             report.is_some_and(|report| report.next.is_some()),
-            |controls| controls.child(button("next", "Next page", None, Control::Next, &submit)),
+            |controls| controls.child(control("next", "Next page", None, Control::Next, &submit)),
         );
     let mut filters = div().flex().flex_wrap().gap_2();
     if query.scope_filters() {
@@ -716,11 +1296,14 @@ fn render(
         .min_h_0()
         .overflow_y_scroll()
         .track_scroll(&scroll)
-        .gap_2();
+        .gap_6()
+        .pb_8();
     if let Some(report) = report {
         if matches!(query.view, View::Prompts | View::Tasks) {
             body = body.child(
                 div()
+                    .font_family(MONO)
+                    .text_size(px(12.))
                     .text_color(rgb(colors.secondary_ink))
                     .child("Based on retained request records."),
             );
@@ -733,6 +1316,9 @@ fn render(
                 div()
                     .id("usage-status")
                     .role(Role::Status)
+                    .font_family(MONO)
+                    .text_size(px(12.))
+                    .text_color(rgb(colors.secondary_ink))
                     .child(safe_text(status)),
             );
         }
@@ -745,7 +1331,12 @@ fn render(
                     .aria_label("Usage details")
                     .flex()
                     .flex_col()
-                    .gap_1()
+                    .gap_2()
+                    .p_4()
+                    .rounded(px(8.))
+                    .border_1()
+                    .border_color(rgb(colors.divider))
+                    .bg(rgb(colors.sheet))
                     .child(
                         div()
                             .font_weight(gpui::FontWeight::SEMIBOLD)
@@ -775,7 +1366,12 @@ fn render(
                     .aria_label(safe_text(&detail.label))
                     .flex()
                     .flex_col()
-                    .gap_1()
+                    .gap_2()
+                    .p_4()
+                    .rounded(px(8.))
+                    .border_1()
+                    .border_color(rgb(colors.divider))
+                    .bg(rgb(colors.sheet))
                     .child(
                         div()
                             .font_weight(gpui::FontWeight::SEMIBOLD)
@@ -799,7 +1395,12 @@ fn render(
                     .aria_label("Incident details")
                     .flex()
                     .flex_col()
-                    .gap_1()
+                    .gap_2()
+                    .p_4()
+                    .rounded(px(8.))
+                    .border_1()
+                    .border_color(rgb(colors.divider))
+                    .bg(rgb(colors.sheet))
                     .children(report.incident_details.iter().map(|row| {
                         div()
                             .flex()
@@ -866,7 +1467,10 @@ fn render(
                 ));
             }
         }
-        if let Some(cards) = quota_cards(&report.rows, width, colors) {
+        let quotas = quota_cards(&report.rows, width, colors, animate);
+        if query.view == View::Overview {
+            body = body.child(ledger_card(report.ledger.as_ref(), quotas, colors));
+        } else if let Some(cards) = quotas {
             body = body.child(cards);
         }
         if let Some(section) = &report.recorded_consumption {
@@ -877,7 +1481,12 @@ fn render(
                     .aria_label(safe_text(&section.label))
                     .flex()
                     .flex_col()
-                    .gap_1()
+                    .gap_2()
+                    .p_4()
+                    .rounded(px(8.))
+                    .border_1()
+                    .border_color(rgb(colors.divider))
+                    .bg(rgb(colors.sheet))
                     .child(
                         div()
                             .font_weight(gpui::FontWeight::SEMIBOLD)
@@ -971,21 +1580,27 @@ fn render(
                         .into_any_element()
                     } else {
                         div()
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .child(safe_text(&row.label))
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .font_family(MONO)
+                            .text_size(px(11.))
+                            .line_height(px(16.))
+                            .text_color(rgb(colors.tertiary_ink))
+                            .child(safe_text(&row.label).to_uppercase())
                             .into_any_element()
                     };
-                    div()
+                    let lines = &row.lines;
+                    desk::sheet_card(colors)
                         .id(format!("usage-row-{index}"))
                         .role(Role::Group)
                         .aria_label(safe_text(&row.label))
-                        .flex()
-                        .flex_col()
-                        .gap_1()
-                        .py_1()
+                        .gap_4()
+                        .p_5()
+                        .hover(move |style| style.shadow(desk::lifted(colors)))
                         .child(heading)
-                        .when(!row.lines.is_empty(), |element| {
-                            element.child(safe_text(&row.lines.join(" · ")))
+                        .when(!lines.is_empty(), |element| {
+                            element.child(stat_grid(lines, f32::from(width) - 42., colors))
                         })
                 }),
         );
@@ -996,8 +1611,56 @@ fn render(
             _ => "Usage unavailable.".into(),
         };
         body = body.child(div().id("usage-status").role(Role::Status).child(label));
+        if query.view == View::Overview {
+            body = body.child(ledger_card(None, None, colors));
+        }
     }
 
+    let freshness = match &state.usage {
+        Read::Loading => ("Updating…", colors.warning_graphic),
+        Read::Failed(_) => ("Read failed", colors.danger_graphic),
+        Read::Ready(_) => ("Up to date", colors.secondary_ink),
+        Read::Unavailable => ("Unavailable", colors.secondary_ink),
+    };
+    let head = div()
+        .flex()
+        .flex_wrap()
+        .items_end()
+        .justify_between()
+        .gap_4()
+        .pb_4()
+        .border_b_1()
+        .border_color(rgb(colors.divider))
+        .child(div().flex_1().min_w_0().child(desk::page_title(
+            "Usage · Ledger & quota",
+            "Usage",
+            colors,
+        )))
+        .child(
+            div()
+                .flex()
+                .flex_wrap()
+                .flex_none()
+                .items_center()
+                .gap_3()
+                .child(
+                    div()
+                        .id("usage-freshness")
+                        .role(Role::Status)
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .font_family(MONO)
+                        .text_size(px(12.))
+                        .text_color(rgb(colors.secondary_ink))
+                        .child(desk::dot(freshness.1, 7.))
+                        .child(freshness.0),
+                )
+                .children(range)
+                .children(custom_range)
+                .child(desk::chip("UTC", Tone::Quiet, colors))
+                .child(refresh),
+        );
     div()
         .id("usage-page")
         .role(Role::Group)
@@ -1006,7 +1669,9 @@ fn render(
         .flex_col()
         .flex_1()
         .min_h_0()
-        .gap_2()
+        .gap_3()
+        .pt_6()
+        .child(head)
         .child(navigation)
         .child(controls)
         .child(filters)
@@ -1015,6 +1680,7 @@ fn render(
                 div()
                     .id("usage-filter-error")
                     .role(Role::Alert)
+                    .text_color(rgb(colors.danger_ink))
                     .child(safe_text(error)),
             )
         })
@@ -1066,6 +1732,7 @@ mod tests {
                         &rows,
                         width,
                         crate::presentation::shell_palette("light", false),
+                        false,
                     )
                     .unwrap(),
                 )
@@ -1110,6 +1777,7 @@ mod tests {
                     Some("Team"),
                     &windows,
                     crate::presentation::shell_palette("light", false),
+                    false,
                 ))
             }
         }

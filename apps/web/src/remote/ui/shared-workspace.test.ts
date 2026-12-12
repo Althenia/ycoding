@@ -1,13 +1,12 @@
 import { expect, test } from "bun:test"
 import { createComponent } from "solid-js"
 import { renderToString } from "solid-js/web"
-import { SharedCompactionDivider, SharedCompanionTabs, SharedComposerCapsule, SharedContextBreakdownPanel, SharedContextRingButton, SharedTurnHead, SharedWorkspaceFrame, SharedCompanionSurface, SharedConversationHeader, SharedMessageTurn, SharedComposerSurface, WORKSPACE_DESTINATIONS } from "./shared-workspace"
+import { SharedCompactionDivider, SharedCompanionTabs, SharedComposerCapsule, SharedContextBreakdownPanel, SharedTurnHead, SharedWorkspaceFrame, SharedCompanionSurface, SharedDestinations, SharedMessageTurn, SharedComposerSurface, WORKSPACE_DESTINATIONS } from "./shared-workspace"
 import { SharedActivitySurface, SharedChangesSurface, SharedEditedFilesCard, SharedReasoningDisclosure, SharedToolDisclosure } from "./shared-workspace"
 import { SharedPageSurface, SharedProjectsSurface, SharedSessionsSurface, SharedWorkspacesSurface, SharedUsageSurface, SharedSettingsSurface } from "./shared-workspace"
 import { createSharedProjectForm, type SharedProjectDirectoryInput, type SharedProjectCreateInput } from "./shared-workspace"
 import { SharedRadioGroup, SharedLoadingSkeleton } from "./shared-workspace"
-import { SharedActivityBar, SharedDeliveryStatus, SharedListColumn, SharedSessionGroups, SharedTrace, clampListWidth, listWidthForKey } from "./shared-workspace"
-import { readStylesheet } from "../../styles/css-rules"
+import { SharedDeliveryStatus, SharedListColumn, SharedSessionGroups, clampListWidth, listWidthForKey } from "./shared-workspace"
 import { Icon, type IconName } from "../../ui/icon"
 
 test("context diagnostics omit unknown cache counters and show a reported zero", () => {
@@ -157,17 +156,13 @@ test("shared presentation stays independent of remote state and is consumed by t
   for (const forbidden of ["../context", "../store", "@ycoding-ai/core", "@ycoding-ai/server"]) expect(source).not.toContain(forbidden)
   for (const name of ["shell", "conversation", "composer"]) expect(await Bun.file(new URL(`./${name}.tsx`, import.meta.url)).text()).toContain('from "./shared-workspace"')
   const shell = await Bun.file(new URL("./shell.tsx", import.meta.url)).text()
-  for (const component of ["SharedWorkspaceFrame", "SharedCompanionSurface", "SharedConversationHeader", "WORKSPACE_DESTINATIONS"]) expect(shell).toContain(component)
+  for (const component of ["SharedWorkspaceFrame", "SharedCompanionSurface", "SharedDestinations", "WORKSPACE_DESTINATIONS"]) expect(shell).toContain(component)
   const conversation = await Bun.file(new URL("./conversation.tsx", import.meta.url)).text()
   for (const component of ["SharedMessageTurn", "SharedCompactionDivider"]) expect(conversation).toContain(`<${component}`)
   expect(await Bun.file(new URL("./composer.tsx", import.meta.url)).text()).toContain("<SharedComposerSurface")
 })
 
-test("context ring and companion tabs expose labels, selection and panel relationships", () => {
-  const ring = renderToString(() => createComponent(SharedContextRingButton, { fraction: 0.42, label: "42%", ariaLabel: "Open context", expanded: false, onClick: () => {} }))
-  expect(ring).toContain('aria-label="Open context"')
-  expect(ring).toContain('stroke-dasharray="42 100"')
-  expect(ring).toContain("42%")
+test("companion tabs expose labels, selection and panel relationships", () => {
   const tabs = renderToString(() => createComponent(SharedCompanionTabs, { active: "changes", onSelect: () => {} }))
   expect(tabs).toContain('aria-label="Session companion"')
   expect(tabs).toContain('aria-controls="companion-changes"')
@@ -202,11 +197,9 @@ test("workspace frame and companion render owned landmarks and sections", () => 
   expect(companion).toContain('id="companion-activity"')
   expect(companion).toContain('id="companion-context"')
   expect(companion).toContain("Shell output")
-  const frame = renderToString(() => createComponent(SharedWorkspaceFrame, { railHeader: "Brand", newChat: "New chat", railBody: "Sessions", railNavigation: "Navigation", machineName: "Machine", children: "Chat" }))
-  for (const text of ['id="session-rail"', '<div class="workspace__rail-head">BrandNew chat</div>', 'class="workspace__rail-body"', 'class="workspace__rail-footer"', 'id="remote-main"', "Machine", "Chat"]) expect(frame).toContain(text)
-  expect(frame.match(/class="workspace__rail-navigation"/g)?.length).toBe(1)
-  const bare = renderToString(() => createComponent(SharedWorkspaceFrame, { railHeader: "Brand", newChat: "New chat", railBody: "Sessions", railNavigation: "Navigation", children: "Chat" }))
-  expect(bare).not.toContain("workspace__rail-footer")
+  const frame = renderToString(() => createComponent(SharedWorkspaceFrame, { topBar: "Top bar", companion: "Companion", children: "Chat" }))
+  expect(frame).toBe('<div class="app__head">Top bar</div><div class="workspace"><main id="remote-main" tabindex="-1" class="workspace__main">Chat</main></div>Companion')
+  expect(frame).not.toContain("rail")
   expect(WORKSPACE_DESTINATIONS.map((entry) => entry.id)).toEqual(["projects", "sessions", "workspaces", "usage", "settings"])
   expect(WORKSPACE_DESTINATIONS.map((entry) => entry.route)).toEqual(["/remote/projects", "/remote/sessions", "/remote/workspaces", "/remote/usage", "/remote/settings"])
   expect(WORKSPACE_DESTINATIONS.map((entry) => entry.desktopRoute)).toEqual(["/projects", "/sessions", "/workspaces", "/usage", "/settings"])
@@ -221,10 +214,6 @@ test("companion exposes Running separately from Activity when supplied", () => {
 })
 
 test("shared conversation and composer compositions render their semantic containers", () => {
-  const header = renderToString(() => createComponent(SharedConversationHeader, { title: "Session", subtitle: "Machine · Workspace", actions: "Actions" }))
-  expect(header).toContain('class="workspace__topbar"')
-  expect(header).toContain("<h1")
-  expect(header).toContain('class="conversation-header__actions"')
   const user = renderToString(() => createComponent(SharedMessageTurn, { kind: "user", markdownText: "Hello", receipt: "Sent" }))
   expect(user).toContain('class="transcript-message transcript-message--user"')
   expect(user).toContain('class="transcript-message__bubble"')
@@ -643,17 +632,11 @@ test("loading skeleton exposes status semantics and a stable kind", () => {
   }
 })
 
-test("shared surfaces expose semantic hooks: page surface, project split, ring level, counts, running steps", () => {
+test("shared surfaces expose semantic hooks: page surface, project split, counts, running steps", () => {
   const page = renderToString(() => createComponent(SharedPageSurface, { title: "Usage Overview", children: "Body" }))
   expect(page).toContain('data-part="page" data-surface="usage-overview"')
   const projects = renderToString(() => createComponent(SharedProjectsSurface, { projects: [{ id: "p", name: "Project", active: true, statusText: "Ready", revision: 3, masterTitle: "Master", master: { sessionID: "s", title: "Master", state: "Running" }, members: [], openNote: "Opens master" }], selectedID: "p", onSelect: () => {}, onOpenMaster: () => {}, onChangeConcurrency: () => {} }))
   expect(projects).toContain('class="ws-split ws-projects"')
-  for (const [fraction, level] of [[0.42, "ok"], [0.7, "warn"], [0.9, "danger"], [undefined, "ok"]] as const) {
-    const ring = renderToString(() => createComponent(SharedContextRingButton, { fraction, label: "x", ariaLabel: "Open context", expanded: false, onClick: () => {} }))
-    expect(ring).toContain(`data-level="${level}"`)
-    expect(ring).toContain('class="rl-ring-value"')
-    expect(ring).not.toContain('stroke="var(--yc-green-ink)"')
-  }
   const sessions = renderToString(() => createComponent(SharedSessionsSurface, { search: "", filters: [{ value: "all", label: "All", count: 1250 }], filter: "all", pinning: false, items: [{ id: "a", title: "A", hint: "Waiting for input", meta: "now", pinned: false }, { id: "b", title: "B", hint: "Running", meta: "now", pinned: false }, { id: "c", title: "C", hint: "Idle", meta: "now", pinned: false }], totalLoaded: 1250, pinnedCount: 0, onNewSession: () => {}, onSearch: () => {}, onFilter: () => {}, onTogglePinMode: () => {}, onSelect: () => {} }))
   expect(sessions).toContain("All 1,250")
   expect(sessions.match(/1,250/g)?.length).toBe(2)
@@ -765,22 +748,26 @@ test("pages, sessions and settings render the open Ledger without debug badges o
   for (const debug of ["rl-capability", "rl-sim", "rl-badge", "title=", "ycoding keep-awake setup"]) expect(standard).not.toContain(debug)
 })
 
-test("the activity bar names every destination with a visible label, current state and badge text", () => {
-  const html = renderToString(() => createComponent(SharedActivityBar, {
-    label: "Primary",
+test("the switcher destinations name every route with a visible label, current state and badge text", () => {
+  const html = renderToString(() => createComponent(SharedDestinations, {
+    label: "Workspace",
     items: [
-      { id: "chat", label: "Chat", icon: "chat", href: "/remote", current: true, badge: { count: 2, hue: "amber", label: "2 Sessions need action" } },
+      { id: "sessions", label: "Sessions", icon: "sessions", href: "/remote/sessions", current: true, badge: { count: 2, label: "2 Sessions need action" } },
       { id: "projects", label: "Projects", icon: "team", href: "/remote/projects", current: false },
-      { id: "settings", label: "Settings", icon: "settings", href: "/remote/settings", current: false, placement: "end" },
+      { id: "settings", label: "Settings", icon: "settings", href: "/remote/settings", current: false, badge: { count: 0, label: "Nothing waiting" } },
     ],
   }))
-  expect(html).toMatch(/^<nav class="activity-bar" aria-label="Primary">/)
-  for (const label of ["Chat", "Projects", "Settings"]) expect(html).toContain(`<span class="activity-bar__label">${label}</span>`)
+  expect(html).toMatch(/^<nav class="destinations" aria-label="Workspace">/)
+  for (const label of ["Sessions", "Projects", "Settings"]) expect(html).toContain(`<span class="destinations__label">${label}</span>`)
   expect(html.match(/aria-current="page"/g)?.length).toBe(1)
-  expect(html).toMatch(/<a class="activity-bar__item" href="\/remote" data-destination="chat" aria-current="page">/)
-  expect(html).toContain('<span class="activity-bar__badge" data-hue="amber"><span aria-hidden="true">2</span><span class="visually-hidden">2 Sessions need action</span></span>')
-  expect(html.indexOf('class="activity-bar__spacer"')).toBeLessThan(html.indexOf('data-destination="settings"'))
-  expect(html.indexOf('class="activity-bar__spacer"')).toBeGreaterThan(html.indexOf('data-destination="projects"'))
+  expect(html).toMatch(/<a class="destinations__item" href="\/remote\/sessions" data-destination="sessions" aria-current="page">/)
+  expect(html).toContain('<span class="destinations__badge"><span aria-hidden="true">2</span><span class="visually-hidden">2 Sessions need action</span></span>')
+  expect(html).not.toContain("Nothing waiting")
+})
+
+test("the shared workspace exports no navigation rail, activity bar or conversation header", async () => {
+  const exports = await import("./shared-workspace")
+  for (const removed of ["SharedActivityBar", "SharedConversationHeader"]) expect(removed in exports).toBe(false)
 })
 
 test("the shared workspace exports no bottom status bar", async () => {
@@ -844,34 +831,6 @@ test("assistant turns carry one copy control that is absent when there is nothin
   expect(renderToString(() => createComponent(SharedMessageTurn, { kind: "assistant", body: "x" }))).not.toContain("Copy message")
 })
 
-test("the trace states its run and branch poses and hides itself from assistive technology", () => {
-  const idle = renderToString(() => createComponent(SharedTrace, { running: false, branch: false }))
-  const branching = renderToString(() => createComponent(SharedTrace, { running: true, branch: true, junction: 0.4 }))
-  expect(idle).toContain('aria-hidden="true" data-run="false" data-branch="false"')
-  expect(branching).toContain('data-run="true" data-branch="true" style="--trace-junction:40%"')
-  for (const part of ["trace__rail", "trace__run", "trace__branch", "trace__junction", "trace__branch-run"]) expect(branching).toContain(`class="${part}"`)
-})
-
-test("trace and status motion stop under reduced motion and the Desktop animation-off preference", async () => {
-  const sheet = await readStylesheet("workspace-shell.css")
-  const running = sheet.rules.filter((rule) => rule.header.includes("trace") && rule.declarations.animation?.includes("infinite") && rule.conditions.length === 0)
-  expect(running.map((rule) => rule.header).sort()).toEqual([".trace[data-branch=\"true\"][data-run=\"true\"] .trace__branch-run", ".trace[data-run=\"true\"] .trace__run"].sort())
-  for (const condition of ["@media (prefers-reduced-motion: reduce)"]) {
-    const reduced = sheet.rules.filter((rule) => rule.conditions.includes(condition))
-    for (const selector of [".trace[data-run=\"true\"] .trace__run", ".trace[data-branch=\"true\"][data-run=\"true\"] .trace__branch-run"]) {
-      expect(reduced.find((rule) => rule.header === selector)?.declarations.animation, `${condition} ${selector}`).toBe("none")
-    }
-    expect(reduced.find((rule) => rule.header === ".trace[data-run=\"true\"] .trace__run")?.declarations.transform).toBe("none")
-    expect(reduced.find((rule) => rule.header === ".trace__branch")?.declarations.transition).toBe("none")
-  }
-  for (const selector of [':root[data-animations="off"] .trace[data-run="true"] .trace__run', ':root[data-animations="off"] .trace[data-branch="true"][data-run="true"] .trace__branch-run']) {
-    expect(sheet.rules.find((rule) => rule.header === selector)?.declarations.animation, selector).toBe("none")
-  }
-  const transitions = sheet.rules.filter((rule) => rule.header.includes("trace") && rule.conditions.length === 0).flatMap((rule) => [rule.declarations.transition, rule.declarations.animation].filter((value): value is string => value !== undefined))
-  expect(transitions.length).toBeGreaterThan(0)
-  expect(transitions.filter((value) => /(^|[\s,(])\d+m?s\b/.test(value))).toEqual([])
-})
-
 test("the list column exposes a keyboard and pointer resize separator bounded by its width tokens", () => {
   const html = renderToString(() => createComponent(SharedListColumn, {
     id: "session-list",
@@ -899,14 +858,14 @@ test("Session groups render the caller's grouping with counts and omit empty gro
   const html = renderToString(() => createComponent(SharedSessionGroups<{ readonly id: string; readonly title: string }>, {
     label: "Sessions",
     groups: [
-      { id: "needs-action", label: "Needs action", icon: "hand", hue: "amber", items: [{ id: "a", title: "Review migration" }] },
-      { id: "running", label: "Running", icon: "zap", hue: "mint", items: [] },
+      { id: "needs-action", label: "Needs action", icon: "hand", tone: "warning", items: [{ id: "a", title: "Review migration" }] },
+      { id: "running", label: "Running", icon: "zap", tone: "success", items: [] },
       { id: "recent", label: "Recent", items: [{ id: "b", title: "Docs" }, { id: "c", title: "Release" }] },
     ],
     row: (item) => `<${item.title}>`,
   }))
   expect(html).toContain('aria-label="Sessions"')
-  expect(html).toContain('<h3 class="session-group__head" id="session-group-needs-action" data-hue="amber">')
+  expect(html).toContain('<h3 class="session-group__head" id="session-group-needs-action" data-tone="warning">')
   expect(html).toContain('<span class="session-group__label">Needs action</span><span class="session-group__count" aria-label="1 Session">1</span>')
   expect(html).toContain('<span class="session-group__label">Recent</span><span class="session-group__count" aria-label="2 Sessions">2</span>')
   expect(html).not.toContain("Running")

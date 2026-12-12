@@ -1,8 +1,8 @@
 use crate::{commands, management, palette, slash, ui, view};
 
 use palette::{
-    Context, Group, Interaction, Owner, PaletteState, Run, actions, interaction_actions, rank,
-    sections,
+    Answer, Context, Gate, Group, Interaction, Owner, PaletteState, Run, actions, child_index,
+    highlight, interaction_actions, rank, sections,
 };
 use slash::{CatalogCommand, CatalogSkill, SuggestionKind, composer_suggestions, composer_trigger};
 use ui::{Page, SessionRow};
@@ -61,8 +61,8 @@ fn context<'a>(rows: &'a [SessionRow], owner: Option<&'a Owner>) -> Context<'a> 
         owner,
         theme: "system",
         animations: true,
-        rail_collapsed: false,
-        new_shortcut: Some("⌘+N".into()),
+        switcher_open: false,
+        chords: &|name| (name == "new").then(|| "⌘+N".into()),
     }
 }
 
@@ -75,6 +75,7 @@ fn session_owner(id: &str) -> Owner {
         session_id: Some(id.into()),
         can_send_to_parent: false,
         interactions: Vec::new(),
+        gates: Vec::new(),
     }
 }
 
@@ -121,7 +122,7 @@ fn without_an_owner_the_palette_hides_session_and_composer_commands() {
         "theme-dark",
         "branch-diff",
         "toggle-animations",
-        "toggle-rail",
+        "toggle-switcher",
         "machine-backend",
         "check-for-updates",
     ] {
@@ -208,11 +209,11 @@ fn a_session_owner_adds_session_commands_archive_actions_and_interactions() {
     assert_eq!(
         groups,
         [
-            Group::ModelAgent,
+            Group::Model,
             Group::WorkspaceGit,
             Group::ProvidersMcp,
             Group::Settings,
-            Group::Session,
+            Group::Autonomy,
             Group::Session,
             Group::System
         ]
@@ -252,6 +253,7 @@ fn a_session_owner_adds_session_commands_archive_actions_and_interactions() {
         session_id: None,
         can_send_to_parent: false,
         interactions: Vec::new(),
+        gates: Vec::new(),
     };
     let draft = ids(&actions(&context(&[], Some(&new_chat))));
     assert!(draft.iter().any(|id| id == "command-models"));
@@ -313,7 +315,7 @@ fn customize_rows_reflect_the_current_window_state() {
     let mut window = context(&[], None);
     window.theme = "dark";
     window.animations = false;
-    window.rail_collapsed = true;
+    window.switcher_open = true;
     let list = actions(&window);
     let find = |id: &str| list.iter().find(|action| action.id == id).unwrap();
     assert!(!list.iter().any(|action| action.id == "theme-dark"));
@@ -321,10 +323,15 @@ fn customize_rows_reflect_the_current_window_state() {
     assert_eq!(find("theme-onedark-pro").label, "Theme: One Dark Pro");
     assert_eq!(find("toggle-animations").label, "Animations: Turn on");
     assert_eq!(
-        find("toggle-rail").detail.as_deref(),
-        Some("Expand the rail")
+        find("toggle-switcher").detail.as_deref(),
+        Some("Close the switcher")
     );
     assert_eq!(find("toggle-companion").label, "Toggle Session companion");
+    assert_eq!(find("companion-window").label, "Open companion window");
+    assert_eq!(
+        palette::effect(&find("companion-window").run, &commands::Scope::default()),
+        Some(palette::Effect::CompanionWindow)
+    );
     window.page = Page::Settings;
     assert!(
         !actions(&window)
@@ -348,8 +355,10 @@ fn search_ranks_prefix_then_word_then_substring_then_keywords() {
     assert_eq!(
         labels,
         [
+            "View",
             "Session",
-            "Model & Agent",
+            "Model",
+            "Usage",
             "Workspace & Git",
             "Providers & MCP",
             "Navigation",
@@ -487,10 +496,11 @@ fn composer_suggestions_merge_commands_and_skills_without_duplicates() {
         [
             (SuggestionKind::Local, "/btw-send"),
             (SuggestionKind::Local, "/previous-child"),
+            (SuggestionKind::Local, "/previous-view"),
             (SuggestionKind::Backend, "/review"),
         ]
     );
-    assert_eq!(review[2].description.as_deref(), Some("Review changes"));
+    assert_eq!(review[3].description.as_deref(), Some("Review changes"));
     let every = composer_suggestions(&composer_trigger("/", 1).unwrap(), &backend, &skills);
     assert_eq!(every.len(), 12);
     assert_eq!(every[0].label, "/new");
@@ -565,7 +575,7 @@ fn native_effects_cover_navigation_find_models_rail_and_quit() {
         "command-toggle-thinking",
         "session-delete",
         "toggle-animations",
-        "toggle-rail",
+        "toggle-switcher",
         "command-companion",
         "toggle-companion",
         "machine-backend",
@@ -606,7 +616,7 @@ fn native_effects_cover_navigation_find_models_rail_and_quit() {
     assert_eq!(effect("theme-dark"), Some(Effect::Theme("dark")));
     assert_eq!(effect("command-exit"), Some(Effect::ConfirmQuit));
     assert_eq!(effect("command-models"), Some(Effect::Models));
-    assert_eq!(effect("command-sidebar"), Some(Effect::ToggleRail));
+    assert_eq!(effect("command-sidebar"), Some(Effect::ToggleSwitcher));
     assert_eq!(
         effect("command-compact"),
         Some(Effect::ManageSession(ui::SessionManage::Compact))
@@ -740,7 +750,7 @@ fn native_effects_cover_navigation_find_models_rail_and_quit() {
     );
     assert_eq!(
         shortcut_effect("sidebar", &offline),
-        Some(Effect::ToggleRail)
+        Some(Effect::ToggleSwitcher)
     );
     assert_eq!(
         shortcut_effect("companion", &offline),
@@ -811,4 +821,226 @@ fn palette_routes_session_tools_and_only_offers_parent_messaging_in_a_side_chat(
             Some(Effect::SessionTool(tool))
         );
     }
+}
+
+fn bound_chords(name: &str) -> Option<String> {
+    let chords = crate::keyboard::bindings(&Default::default())
+        .iter()
+        .filter(|entry| entry.action == name)
+        .map(|entry| crate::keyboard::shortcut_label(&entry.binding, true))
+        .collect::<Vec<_>>()
+        .join(", ");
+    (!chords.is_empty()).then_some(chords)
+}
+
+fn gate(id: &str, answers: &[Answer]) -> Gate {
+    Gate {
+        key: view::RequestKey {
+            revision: 3,
+            owner_session_id: "ses_child".into(),
+            id: id.into(),
+        },
+        kind: "Permission",
+        title: "Run bun run build".into(),
+        answers: answers.to_vec(),
+    }
+}
+
+#[test]
+fn view_commands_form_their_own_section_with_the_bound_shortcuts() {
+    let owner = session_owner("ses_a");
+    let list = actions(&Context {
+        chords: &bound_chords,
+        ..context(&[], Some(&owner))
+    });
+    let shown: Vec<_> = [
+        "canvas",
+        "focus-sheet",
+        "timeline",
+        "previous-view",
+        "next-view",
+    ]
+    .iter()
+    .map(|name| {
+        let action = list
+            .iter()
+            .find(|action| action.id == format!("command-{name}"))
+            .unwrap();
+        (action.group, action.shortcut.clone().unwrap())
+    })
+    .collect();
+    assert_eq!(
+        shown,
+        [
+            (Group::View, "⌘+1".to_owned()),
+            (Group::View, "⌘+2".to_owned()),
+            (Group::View, "⌘+3".to_owned()),
+            (Group::View, "⌘+[".to_owned()),
+            (Group::View, "⌘+]".to_owned()),
+        ]
+    );
+    let grouped = sections(&list, "");
+    let labels: Vec<_> = grouped.iter().map(|(group, _)| group.label()).collect();
+    assert_eq!(
+        labels,
+        [
+            "View",
+            "Session",
+            "Model",
+            "Autonomy",
+            "Usage",
+            "Workspace & Git",
+            "Providers & MCP",
+            "Navigation",
+            "Customize",
+            "Settings",
+            "System"
+        ]
+    );
+    let autonomy: Vec<_> = grouped
+        .iter()
+        .find(|(group, _)| *group == Group::Autonomy)
+        .unwrap()
+        .1
+        .iter()
+        .map(|action| action.id.as_str())
+        .collect();
+    for id in [
+        "command-always-ask",
+        "command-approve-for-me",
+        "command-auto",
+        "command-sandbox",
+        "command-defer",
+    ] {
+        assert!(autonomy.contains(&id), "{id}");
+    }
+    let usage: Vec<_> = grouped
+        .iter()
+        .find(|(group, _)| *group == Group::Usage)
+        .unwrap()
+        .1
+        .iter()
+        .map(|action| action.id.as_str())
+        .collect();
+    assert_eq!(usage, ["go-usage", "command-usage"]);
+}
+
+#[test]
+fn gate_rows_exist_only_while_a_gate_is_pending_and_carry_the_decision_keys() {
+    let calm = session_owner("ses_a");
+    assert!(
+        !actions(&context(&[], Some(&calm)))
+            .iter()
+            .any(|action| action.group == Group::Gate)
+    );
+    assert!(
+        sections(&actions(&context(&[], Some(&calm))), "")
+            .iter()
+            .all(|(group, _)| *group != Group::Gate)
+    );
+
+    let mut pending = session_owner("ses_a");
+    pending.gates = vec![gate("req_bundle", &Answer::ALL)];
+    let list = actions(&context(&[], Some(&pending)));
+    let rows: Vec<_> = list
+        .iter()
+        .filter(|action| action.group == Group::Gate)
+        .collect();
+    assert_eq!(
+        rows.iter()
+            .map(|action| (
+                action.label.as_str(),
+                action.shortcut.as_deref().unwrap(),
+                action.detail.as_deref().unwrap()
+            ))
+            .collect::<Vec<_>>(),
+        [
+            ("Deny", "n", "Permission · Run bun run build"),
+            ("Allow once", "y", "Permission · Run bun run build"),
+            (
+                "Allow for this Session",
+                "a",
+                "Permission · Run bun run build"
+            ),
+        ]
+    );
+    assert_eq!(sections(&list, "")[0].0, Group::Gate);
+    assert_eq!(
+        rows[1].run,
+        Run::Gate {
+            key: pending.gates[0].key.clone(),
+            answer: Answer::Once
+        }
+    );
+
+    pending.gates = vec![gate("req_bundle", &[Answer::Deny, Answer::Once])];
+    let limited = actions(&context(&[], Some(&pending)));
+    assert_eq!(
+        limited
+            .iter()
+            .filter(|action| action.group == Group::Gate)
+            .count(),
+        2
+    );
+    let found = sections(&limited, "allow once");
+    assert_eq!(found[0].1[0].id, "gate-req_bundle-y");
+}
+
+#[test]
+fn a_gate_run_resolves_only_against_the_revision_that_raised_it() {
+    let run = Run::Gate {
+        key: gate("req_bundle", &Answer::ALL).key,
+        answer: Answer::Deny,
+    };
+    let scope = |revision| commands::Scope {
+        revision,
+        session: None,
+    };
+    assert_eq!(
+        palette::effect(&run, &scope(Some(3))),
+        Some(palette::Effect::Gate {
+            key: gate("req_bundle", &Answer::ALL).key,
+            answer: Answer::Deny
+        })
+    );
+    assert_eq!(palette::effect(&run, &scope(Some(4))), None);
+    assert!(
+        !palette::Effect::Gate {
+            key: gate("req_bundle", &Answer::ALL).key,
+            answer: Answer::Deny
+        }
+        .clears_composer()
+    );
+}
+
+#[test]
+fn matched_letters_are_marked_term_by_term_and_scrolling_counts_the_headings() {
+    assert_eq!(
+        highlight("Show the Canvas view", "can"),
+        [
+            ("Show the ".to_owned(), false),
+            ("Can".to_owned(), true),
+            ("vas view".to_owned(), false)
+        ]
+    );
+    assert_eq!(
+        highlight("Next view", "nv"),
+        [
+            ("N".to_owned(), true),
+            ("ext ".to_owned(), false),
+            ("v".to_owned(), true),
+            ("iew".to_owned(), false)
+        ]
+    );
+    assert_eq!(
+        highlight("Archive Session", ""),
+        [("Archive Session".to_owned(), false)]
+    );
+    let owner = session_owner("ses_a");
+    let list = actions(&context(&[], Some(&owner)));
+    let grouped = sections(&list, "");
+    let first_of_second = grouped[0].1.len();
+    assert_eq!(child_index(&grouped, 0), 1);
+    assert_eq!(child_index(&grouped, first_of_second - 1), first_of_second);
+    assert_eq!(child_index(&grouped, first_of_second), first_of_second + 2);
 }

@@ -493,8 +493,8 @@ impl IsolatedBrowser {
         {
             return isolated_browser_start_panel(app, input, *invalid, size);
         }
-        let width = dialog::bounded_width(size.0, dialog::PANEL_WIDTH);
-        let height = dialog::bounded_height(size.1, size.1);
+        let width = dialog::page_geometry(size).2;
+        let height = dialog::page_geometry(size).3;
         let ink = |role, bold| style(role, PANEL, bold);
         let visible =
             |text: &str| -> String { text.chars().filter(|ch| !ch.is_control()).collect() };
@@ -633,6 +633,7 @@ impl IsolatedBrowser {
             lines,
             cursor: None,
         }
+        .paged(size)
     }
 }
 
@@ -642,8 +643,8 @@ fn isolated_browser_start_panel(
     invalid: bool,
     size: (usize, usize),
 ) -> Panel {
-    let width = dialog::bounded_width(size.0, dialog::PANEL_WIDTH);
-    let height = dialog::bounded_height(size.1, size.1);
+    let width = dialog::page_geometry(size).2;
+    let height = dialog::page_geometry(size).3;
     let inset = 3;
     let room = width.saturating_sub(2 * inset).max(1);
     let line = |text, role, bold| row(width, vec![(inset, text, style(role, PANEL, bold))]);
@@ -713,6 +714,7 @@ fn isolated_browser_start_panel(
             )
         }),
     }
+    .paged(size)
 }
 
 fn validated_isolated_browser_url(value: &str) -> Option<String> {
@@ -1262,48 +1264,189 @@ fn settled_awake(app: &mut App, enabled: bool, result: Result<Value, String>) {
     app.services.keep_awake = Some(next);
 }
 
-const SETTINGS: &[(&str, &str, &[&str], &str)] = &[
-    ("Theme", "Appearance", &["theme", "name"], "ycoding"),
-    ("Color mode", "Appearance", &["theme", "mode"], "system"),
-    ("Animations", "Appearance", &["animations"], "true"),
-    ("Onboarding", "Appearance", &["hints", "onboarding"], "true"),
-    ("Sidebar", "Session", &["session", "sidebar"], "auto"),
-    ("Scrollbar", "Session", &["session", "scrollbar"], "false"),
-    ("Thinking", "Session", &["session", "thinking"], "hide"),
-    ("Grouping", "Session", &["session", "grouping"], "auto"),
-    ("Layout", "Diffs", &["diffs", "view"], "auto"),
-    ("Wrapping", "Diffs", &["diffs", "wrap"], "word"),
-    ("File tree", "Diffs", &["diffs", "tree"], "true"),
-    ("Single patch", "Diffs", &["diffs", "single"], "false"),
-    ("Scroll speed", "Input", &["scroll", "speed"], "3"),
+const SETTINGS: &[(&str, &str, &[&str], &str, &str)] = &[
+    (
+        "Theme",
+        "Appearance",
+        &["theme", "name"],
+        "ycoding",
+        "Built-in colour theme",
+    ),
+    (
+        "Color mode",
+        "Appearance",
+        &["theme", "mode"],
+        "system",
+        "System follows the terminal's light or dark report",
+    ),
+    (
+        "Animations",
+        "Appearance",
+        &["animations"],
+        "true",
+        "Spinners, live-row shimmer, breathing gates and intro",
+    ),
+    (
+        "Onboarding",
+        "Appearance",
+        &["hints", "onboarding"],
+        "true",
+        "First-run guidance",
+    ),
+    (
+        "Sidebar",
+        "Session",
+        &["session", "sidebar"],
+        "auto",
+        "Auto shows the Session rail when the width permits",
+    ),
+    (
+        "Scrollbar",
+        "Session",
+        &["session", "scrollbar"],
+        "false",
+        "Transcript scrollbar track",
+    ),
+    (
+        "Thinking",
+        "Session",
+        &["session", "thinking"],
+        "hide",
+        "Default reasoning visibility",
+    ),
+    (
+        "Grouping",
+        "Session",
+        &["session", "grouping"],
+        "auto",
+        "Group related exploration tool calls",
+    ),
+    (
+        "Layout",
+        "Diffs",
+        &["diffs", "view"],
+        "auto",
+        "Diff layout; auto picks split or unified by width",
+    ),
+    (
+        "Wrapping",
+        "Diffs",
+        &["diffs", "wrap"],
+        "word",
+        "Diff line wrapping",
+    ),
+    (
+        "File tree",
+        "Diffs",
+        &["diffs", "tree"],
+        "true",
+        "File tree in the diff viewer",
+    ),
+    (
+        "Single patch",
+        "Diffs",
+        &["diffs", "single"],
+        "false",
+        "One file's patch at a time in the diff viewer",
+    ),
+    (
+        "Scroll speed",
+        "Input",
+        &["scroll", "speed"],
+        "3",
+        "Distance per scroll-input tick",
+    ),
     (
         "Acceleration",
         "Input",
         &["scroll", "acceleration"],
         "false",
+        "Repeated scroll-input acceleration",
     ),
-    ("Mouse", "Input", &["mouse"], "true"),
-    ("Editor context", "Input", &["prompt", "editor"], "true"),
-    ("Large pastes", "Input", &["prompt", "paste"], "compact"),
-    ("Leader timeout", "Input", &["leader", "timeout"], "2000"),
-    ("Attention", "Alerts", &["attention", "enabled"], "true"),
+    (
+        "Mouse",
+        "Input",
+        &["mouse"],
+        "true",
+        "Terminal mouse capture",
+    ),
+    (
+        "Editor context",
+        "Input",
+        &["prompt", "editor"],
+        "true",
+        "Add the active editor file or selection to prompts",
+    ),
+    (
+        "Large pastes",
+        "Input",
+        &["prompt", "paste"],
+        "compact",
+        "Compact summarizes large pastes; full inserts them",
+    ),
+    (
+        "Leader timeout",
+        "Input",
+        &["leader", "timeout"],
+        "2000",
+        "Wait after the leader key",
+    ),
+    (
+        "Attention",
+        "Alerts",
+        &["attention", "enabled"],
+        "true",
+        "Master switch for attention alerts",
+    ),
     (
         "Notifications",
         "Alerts",
         &["attention", "notifications"],
         "true",
+        "System notifications for attention events",
     ),
-    ("Sounds", "Alerts", &["attention", "sound"], "true"),
-    ("Volume", "Alerts", &["attention", "volume"], "0.4"),
-    ("Window title", "Terminal", &["terminal", "title"], "true"),
+    (
+        "Sounds",
+        "Alerts",
+        &["attention", "sound"],
+        "true",
+        "Attention sound",
+    ),
+    (
+        "Volume",
+        "Alerts",
+        &["attention", "volume"],
+        "0.4",
+        "Attention-sound volume",
+    ),
+    (
+        "Window title",
+        "Terminal",
+        &["terminal", "title"],
+        "true",
+        "Terminal title updates",
+    ),
     (
         "Dialog copy on select",
         "Terminal",
         &["terminal", "copy_on_select"],
         "true",
+        "Copy a dialog's mouse selection on release",
     ),
-    ("DevTools", "Debug", &["debug", "devtools"], "false"),
-    ("Timing", "Debug", &["debug", "timing"], "false"),
+    (
+        "DevTools",
+        "Debug",
+        &["debug", "devtools"],
+        "false",
+        "Developer diagnostics",
+    ),
+    (
+        "Timing",
+        "Debug",
+        &["debug", "timing"],
+        "false",
+        "Timing diagnostics",
+    ),
 ];
 
 const CANONICAL: &[&str] = &[
@@ -1341,7 +1484,7 @@ fn range(title: &str) -> (f64, f64, f64) {
 }
 
 fn setting_value(values: &Value, index: usize) -> Value {
-    let (_, _, path, default) = SETTINGS[index];
+    let (_, _, path, default, _) = SETTINGS[index];
     let current = path.iter().try_fold(values, |node, key| node.get(*key));
     match current {
         Some(value) if !value.is_null() => value.clone(),
@@ -1375,11 +1518,12 @@ fn settings_items(values: &Value, query: &str) -> (Vec<Item>, Vec<usize>) {
         .iter()
         .enumerate()
         .filter(|(_, (title, ..))| !query.is_empty() || CANONICAL.contains(title))
-        .map(|(index, (title, category, ..))| {
+        .map(|(index, (title, category, .., description))| {
             (
                 item(*title)
                     .category(category)
-                    .footer(display(index, &setting_value(values, index))),
+                    .footer(display(index, &setting_value(values, index)))
+                    .describe(*description),
                 index,
             )
         })
@@ -1387,7 +1531,7 @@ fn settings_items(values: &Value, query: &str) -> (Vec<Item>, Vec<usize>) {
 }
 
 fn change(app: &mut App, values: &mut Value, index: usize, direction: i32) {
-    let (title, _, path, _) = SETTINGS[index];
+    let (title, _, path, ..) = SETTINGS[index];
     let current = setting_value(values, index);
     let next = match choices(title) {
         Some(list) => {
@@ -2021,6 +2165,7 @@ fn spec<'a>(title: &'a str, items: &'a [Item]) -> Spec<'a> {
         filter: true,
         locked: false,
         footer: Vec::new(),
+        page: true,
     }
 }
 
@@ -2155,8 +2300,8 @@ fn pair_key(info: &Info, pair: &mut Pair, key: Key, size: (usize, usize)) -> (bo
 type Target = Option<(Range<usize>, Range<usize>)>;
 
 fn pair_panel(info: &Info, pair: &Pair, size: (usize, usize)) -> (Panel, Target, usize) {
-    let width = dialog::bounded_width(size.0, dialog::PANEL_WIDTH);
-    let height = dialog::bounded_height(size.1, size.1);
+    let width = dialog::page_geometry(size).2;
+    let height = dialog::page_geometry(size).3;
     let blank = || row(width, Vec::new());
     let subdued = style(SUBDUED, PANEL, false);
     let text = style(TEXT, PANEL, false);
@@ -2293,7 +2438,7 @@ fn pair_panel(info: &Info, pair: &Pair, size: (usize, usize)) -> (Panel, Target,
     }
     lines.push(blank());
     lines.truncate(height);
-    let (x, y) = dialog::centered_origin(size, width, lines.len());
+    let (x, y, _, _) = dialog::page_geometry(size);
     let password = password.map(|(rows, columns)| {
         (
             rows.start + y..rows.end + y,
@@ -2307,7 +2452,8 @@ fn pair_panel(info: &Info, pair: &Pair, size: (usize, usize)) -> (Panel, Target,
             width,
             lines,
             cursor: None,
-        },
+        }
+        .paged(size),
         password,
         overflow,
     )
@@ -2909,7 +3055,7 @@ mod tests {
     #[test]
     fn remote_palette_row_uses_the_shared_status_and_one_command() {
         let mut app = app();
-        let (options, _, commands) = crate::palette::options(&app, SIZE.0);
+        let (options, commands) = crate::palette::options(&app);
         let remote = options
             .iter()
             .zip(commands)
@@ -2922,7 +3068,7 @@ mod tests {
             &mut app,
             Response::Remote(0, None, Ok(json!({"state":"on"}))),
         );
-        let (options, _, _) = crate::palette::options(&app, SIZE.0);
+        let (options, _) = crate::palette::options(&app);
         assert!(
             options
                 .iter()
@@ -3695,8 +3841,7 @@ mod tests {
     }
 
     fn render(app: &App, size: (usize, usize)) -> String {
-        let hints = [("⌃x ⇧u", "usage"), ("⌃p", "commands")];
-        let mut frame = view::session_frame(app, size, "local", None, &hints, 0);
+        let mut frame = view::session_frame(app, size, "local", None, 0);
         crate::actions::overlay(app, &mut frame, size);
         if let Modal::Service(dialog) = &app.modal {
             dialog::overlay(&mut frame, panel(app, dialog, size));
@@ -3793,7 +3938,14 @@ mod tests {
         }
         let mut app = opened(Command::Status, SIZE);
         keys(&mut app, &[Key::Down, Key::Down], SIZE);
-        assert!(render(&app, SIZE).contains("YCoding local"));
+        let status = render(&app, SIZE);
+        assert!(
+            status
+                .lines()
+                .any(|line| line.split_whitespace().collect::<Vec<_>>()
+                    == ["|", "YCoding", "Connected", "local"]),
+            "{status}"
+        );
         let mut attention = app_with_mcp();
         attention = open_in(attention, Command::Status, SIZE);
         assert!(render(&attention, SIZE).contains("Status"));
@@ -4240,6 +4392,50 @@ mod tests {
         ));
         key(&mut app, Key::Escape, SIZE);
         assert!(matches!(app.modal, Modal::None));
+    }
+
+    #[test]
+    fn settings_rows_explain_each_setting_in_the_description_column() {
+        let (canonical, _) = super::settings_items(&json!({}), "");
+        let (all, _) = super::settings_items(&json!({}), "x");
+        assert_eq!(all.len(), super::SETTINGS.len());
+        for item in canonical.iter().chain(&all) {
+            assert!(
+                item.description
+                    .as_deref()
+                    .is_some_and(|text| !text.is_empty()),
+                "{} explains itself",
+                item.title
+            );
+        }
+        let description = "Spinners, live-row shimmer, breathing gates and intro";
+        for size in [(200, 52), (160, 48), (110, 50)] {
+            let app = opened(Command::Settings, size);
+            let frame = crate::view::frame(&app, size);
+            let line = frame
+                .lines
+                .iter()
+                .find(|line| line.text.contains("Animations"))
+                .unwrap_or_else(|| panic!("{size:?}: the Animations row"));
+            let at = line
+                .text
+                .find(description)
+                .unwrap_or_else(|| panic!("{size:?}: {}", line.text));
+            let column = crate::terminal::cell_width(&line.text[..at]);
+            let label = line.text.find("Animations").unwrap() + "Animations".len();
+            let label = crate::terminal::cell_width(&line.text[..label]);
+            assert!(
+                column >= label + 3 + 2 + 3,
+                "{size:?}: the description follows the value column"
+            );
+            assert_eq!(
+                crate::terminal::cells(line, size.0)[column]
+                    .0
+                    .foreground_color,
+                Some(crate::dialog::SUBDUED),
+                "{size:?}: descriptions are muted"
+            );
+        }
     }
 
     #[test]
@@ -4730,13 +4926,9 @@ mod tests {
             })
             .collect::<Vec<_>>();
         let app = app();
-        let (options, promoted, _) = crate::palette::options(&app, 110);
-        assert!(
-            promoted
-                .iter()
-                .any(|&index| options[index].title == "Open settings")
-        );
-        let view = dialog::View::new(&options, "", &[]);
+        let (options, _) = crate::palette::options(&app);
+        assert!(options.iter().any(|option| option.title == "Open settings"));
+        let view = dialog::View::new(&options, "");
         let titles = [
             "Connect integration",
             "Open settings",

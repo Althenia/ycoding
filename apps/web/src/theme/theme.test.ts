@@ -40,8 +40,8 @@ describe("normalizeThemePreference", () => {
     expect(normalizeThemePreference(value)).toBe(value)
   })
 
-  test.each(["sepia", "", undefined, 2])("falls back to system for %p", (value) => {
-    expect(normalizeThemePreference(value)).toBe("system")
+  test.each(["sepia", "", undefined, 2])("falls back to daylight for %p", (value) => {
+    expect(normalizeThemePreference(value)).toBe("light")
   })
 })
 
@@ -64,10 +64,10 @@ describe("theme preference persistence", () => {
     expect(readThemePreference(storage({ [THEME_STORAGE_KEY]: "dark" }))).toBe("dark")
   })
 
-  test("falls back to system for absent storage, blocked storage, and invalid values", () => {
-    expect(readThemePreference(undefined)).toBe("system")
-    expect(readThemePreference(storage())).toBe("system")
-    expect(readThemePreference(storage({ [THEME_STORAGE_KEY]: "midnight" }))).toBe("system")
+  test("falls back to daylight for absent storage, blocked storage, and invalid values", () => {
+    expect(readThemePreference(undefined)).toBe("light")
+    expect(readThemePreference(storage())).toBe("light")
+    expect(readThemePreference(storage({ [THEME_STORAGE_KEY]: "midnight" }))).toBe("light")
     expect(
       readThemePreference({
         getItem: () => {
@@ -75,7 +75,7 @@ describe("theme preference persistence", () => {
         },
         setItem: () => {},
       }),
-    ).toBe("system")
+    ).toBe("light")
   })
 
   test("writes and reports failure without throwing", () => {

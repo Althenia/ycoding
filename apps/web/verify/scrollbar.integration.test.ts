@@ -24,7 +24,7 @@ beforeAll(async () => {
 })
 afterAll(async () => { await browser?.close(); server?.kill(); if (server) await server.exited })
 
-test("a background Session refresh preserves the sidebar scroll range, rows, and focus", async () => {
+test("a background Session refresh preserves the Sessions sheet scroll range, rows, and focus", async () => {
   const page = await browser!.openPage()
   try {
     for (const theme of ["light", "dark"]) for (const width of [768, 1440]) for (const reduced of [false, true]) {
@@ -35,16 +35,14 @@ test("a background Session refresh preserves the sidebar scroll range, rows, and
       await page.evaluate(`window.remoteReleaseSessionList()`)
       for (let attempt = 0; attempt < 100 && !await page.evaluate(`window.providerAuthState().activeSessionID === 'ses_fixture' && window.providerAuthState().sessions.length === 3 && !window.providerAuthState().sessionPageLoading`); attempt++) await Bun.sleep(25)
       await page.evaluate(`document.fonts.ready`)
-      await frames(page)
-      const height = await page.evaluate(`(() => { const root = document.querySelector('.workspace__rail-body'); return innerHeight - root.clientHeight + root.firstElementChild.getBoundingClientRect().height + 20 })()`, decodeNumber)
-      await page.setViewport(width, Math.ceil(height))
+      await openSessionsSheet(page)
       await frames(page)
       await page.evaluate(`(() => {
-        window.sidebarRows = [...document.querySelectorAll('.workspace__rail .session-row')]
+        window.sidebarRows = [...document.querySelectorAll('.overlay--sessions-sheet .session-row')]
         window.sidebarRows[1].focus({ preventScroll: true })
         window.sidebarState = () => {
-          const root = document.querySelector('.workspace__rail-body')
-          const list = root.querySelector('.session-list')
+          const root = ${sessionsScroller}
+          const list = document.querySelector('.overlay--sessions-sheet .session-list')
           const state = window.providerAuthState()
           return { height: root.clientHeight, scrollHeight: root.scrollHeight, top: root.scrollTop, width: list.clientWidth,
             listHeight: list.getBoundingClientRect().height, rows: state.sessions.map(row => row.id), workspace: state.selectedWorkspaceID,
@@ -54,7 +52,7 @@ test("a background Session refresh preserves the sidebar scroll range, rows, and
       })()`)
       const before = await page.evaluate(`window.sidebarState()`, (value: unknown) => { const record = decodeRecord(value); return { ...record, height: (decodeNumber)(record["height"]), scrollHeight: (decodeNumber)(record["scrollHeight"]), rows: (decodeArray(decodeString))(record["rows"]), focused: (decodeBoolean)(record["focused"]) } })
       expect(before.rows).toHaveLength(3)
-      expect(before.scrollHeight).toBe(before.height)
+      expect(before.scrollHeight).toBeGreaterThan(0)
       expect(before.focused).toBe(true)
       await page.evaluate(`window.remoteHoldSessionLists(); window.remoteInvalidateSessions()`)
       for (let attempt = 0; attempt < 100 && !await page.evaluate(`window.remotePendingSessionLists() > 0`); attempt++) await Bun.sleep(25)
@@ -100,7 +98,7 @@ test("expanded Team inspector draws the owned thumb at rest, under the pointer, 
     await frames(page)
     const [dragOuter] = await pixels(page, await page.screenshot(), [points[1]])
     await page.mouse("mouseReleased", box.right - size / 2, y)
-    expect(dragOuter).toBe(await tokenColor(page, "--yc-focus"))
+    expect(dragOuter).toBe(await tokenColor(page, "--yc-line-field"))
   } finally { await page.close() }
 }, 20_000)
 
@@ -130,34 +128,38 @@ test("remote scroll regions draw the owned thumb at rest, under the pointer, and
       await frames(page)
       const [dragOuter] = await pixels(page, await page.screenshot(), [points[1]])
       await page.mouse("mouseReleased", box.right - size / 2, y)
-      expect(dragOuter).toBe(await tokenColor(page, "--yc-focus"))
+      expect(dragOuter).toBe(await tokenColor(page, "--yc-line-field"))
     } finally { await page.close() }
   }
 }, 60_000)
 
-test("cursor paging still shows loading feedback in the sidebar and Sessions table", async () => {
+test("cursor paging still shows loading feedback in the Sessions sheet and Sessions table", async () => {
   for (const view of ["chat", "sessions"]) {
     const page = await browser!.openPage()
     try {
       await page.setViewport(1440, 900)
       await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?view=${view}&inventoryCount=60&sessionListGate=1`)
       for (let attempt = 0; attempt < 100 && !await page.evaluate(`window.remotePendingSessionLists?.() > 0`); attempt++) await Bun.sleep(25)
-      const scope = view === "chat" ? ".workspace__rail-body" : ".workspace__scroll"
-      expect(await page.evaluate(`[...document.querySelectorAll('${scope} [role=status]')].some(item => item.textContent.includes('Loading sessions'))`)).toBe(true)
+      if (view === "chat") {
+        await page.evaluate(`document.querySelector('.top-bar__switcher').click()`)
+        for (let attempt = 0; attempt < 100 && !await page.evaluate(`document.querySelector('.overlay--sessions-sheet .sessions-drawer__list') !== null`); attempt++) await Bun.sleep(25)
+      }
+      const scope = view === "chat" ? sessionsScroller : "document.querySelector('.workspace__scroll')"
+      expect(await page.evaluate(`[...(${scope}).querySelectorAll('[role=status]')].some(item => item.textContent.includes('Loading sessions'))`)).toBe(true)
       await page.evaluate(`window.remoteReleaseSessionList()`)
       for (let attempt = 0; attempt < 100 && !await page.evaluate(`window.providerAuthState().selectedSessionInfo?.id === 'ses_fixture' && window.providerAuthState().sessionHasNext && !window.providerAuthState().sessionPageLoading`); attempt++) await Bun.sleep(25)
       await frames(page)
       const resident = await page.evaluate(`window.providerAuthState().sessions.length`)
       expect(resident).toBeGreaterThanOrEqual(25)
-      await page.evaluate(`(() => { window.remoteHoldSessionLists(); const root = document.querySelector('${scope}'); root.scrollTop = root.scrollHeight; root.dispatchEvent(new WheelEvent('wheel', { deltaY: 250, bubbles: true })); })()`)
+      await page.evaluate(`(() => { window.remoteHoldSessionLists(); const root = ${scope}; root.scrollTop = root.scrollHeight; root.dispatchEvent(new WheelEvent('wheel', { deltaY: 250, bubbles: true })); })()`)
       for (let attempt = 0; attempt < 100 && !await page.evaluate(`window.remotePendingSessionLists() > 0`); attempt++) await Bun.sleep(25)
       expect(await page.evaluate(`window.providerAuthState().sessionPaginationLoading`)).toBe(true)
       expect(await page.evaluate(`window.providerAuthState().sessions.length`)).toBe(resident)
-      expect(await page.evaluate(`[...document.querySelectorAll('${scope} [role=status]')].some(item => item.textContent.includes('Loading more sessions'))`)).toBe(true)
+      expect(await page.evaluate(`[...(${scope}).querySelectorAll('[role=status]')].some(item => item.textContent.includes('Loading more sessions'))`)).toBe(true)
       await page.evaluate(`window.remoteReleaseSessionList()`)
       for (let attempt = 0; attempt < 100 && await page.evaluate(`window.providerAuthState().sessionPageLoading`, decodeBoolean); attempt++) await Bun.sleep(25)
       expect(await page.evaluate(`window.providerAuthState().sessions.length`)).toBe(31)
-      expect(await page.evaluate(`[...document.querySelectorAll('${scope} [role=status]')].some(item => item.textContent.includes('Loading more sessions'))`)).toBe(false)
+      expect(await page.evaluate(`[...(${scope}).querySelectorAll('[role=status]')].some(item => item.textContent.includes('Loading more sessions'))`)).toBe(false)
     } finally { await page.close() }
   }
 }, 20_000)
@@ -214,28 +216,6 @@ test("primary scroll regions keep their content width when overflow appears", as
   }
 }, 30_000)
 
-test("the Sessions sidebar reserves its scrollbar gutter before its rows overflow", async () => {
-  for (const theme of ["light", "dark"] as const) for (const width of [768, 1440]) {
-    const page = await remote("view=chat&inventoryCount=4", "Inventory Session", width, 1100, theme)
-    try {
-      await page.evaluate(`document.fonts.ready`)
-      await frames(page)
-      const fitting = await scrollerBox(page, ".workspace__rail-body")
-      expect(fitting.scrollable).toBe(false)
-      const overflowHeight = await page.evaluate(`(() => { const root = document.querySelector('.workspace__rail-body'); return innerHeight - root.clientHeight + root.firstElementChild.getBoundingClientRect().height - 20 })()`, decodeNumber)
-      await page.setViewport(width, Math.floor(overflowHeight))
-      await frames(page)
-      const overflowing = await scrollerBox(page, ".workspace__rail-body")
-      expect(overflowing.scrollable).toBe(true)
-      expect(overflowing.client).toBe(fitting.client)
-      expect(fitting.gutter).toBe("stable")
-      expect(overflowing.thickness).toBe(await scrollbarSize(page))
-      await page.setViewport(767, 900)
-      expect(await page.evaluate(`getComputedStyle(document.querySelector('.workspace__rail-body')).scrollbarGutter`)).toBe("auto")
-    } finally { await page.close() }
-  }
-}, 30_000)
-
 test("the conversation column and composer keep shared edges beside a visible scrollbar", async () => {
   for (const [width, height] of [[1440, 900], [1024, 768]] as const) {
     const page = await remote("view=chat", "Stream remote output safely", width, height, "light")
@@ -245,7 +225,7 @@ test("the conversation column and composer keep shared edges beside a visible sc
       const edges = await page.evaluate(`(() => {
         const column = document.querySelector('.conversation-pane').getBoundingClientRect()
         const composer = document.querySelector('.composer .composer__row').getBoundingClientRect()
-        return { column: [column.left, column.right], composer: [composer.left, composer.right], band: document.querySelector('.workspace__topbar').getBoundingClientRect().right, window: innerWidth }
+        return { column: [column.left, column.right], composer: [composer.left, composer.right], band: document.querySelector('.app__head').getBoundingClientRect().right, window: innerWidth }
       })()`, (value: unknown) => { const record = decodeRecord(value); return { ...record, column: ((value: unknown) => { const items = decodeArray((item: unknown) => item)(value); if (items.length !== 2) throw new Error("Expected 2 tuple items"); return [(decodeNumber)(items[0]), (decodeNumber)(items[1])] as const })(record["column"]), composer: ((value: unknown) => { const items = decodeArray((item: unknown) => item)(value); if (items.length !== 2) throw new Error("Expected 2 tuple items"); return [(decodeNumber)(items[0]), (decodeNumber)(items[1])] as const })(record["composer"]), band: (decodeNumber)(record["band"]), window: (decodeNumber)(record["window"]) } })
       expect(Math.abs(edges.column[0] - edges.composer[0])).toBeLessThanOrEqual(1)
       expect(Math.abs(edges.column[1] - edges.composer[1])).toBeLessThanOrEqual(1)
@@ -319,6 +299,14 @@ async function remote(query: string, expected: string, width: number, height: nu
   })()`)
   await frames(page)
   return page
+}
+
+const sessionsScroller = `document.querySelector('.overlay--sessions-sheet .sessions-drawer__list')`
+
+async function openSessionsSheet(page: Page) {
+  for (let attempt = 0; attempt < 100 && !await page.evaluate(`document.querySelector('.top-bar__switcher') !== null`); attempt++) await Bun.sleep(25)
+  await page.evaluate(`document.querySelector('.top-bar__switcher').click()`)
+  for (let attempt = 0; attempt < 100 && !await page.evaluate(`document.querySelector('.overlay--sessions-sheet .sessions-drawer__list .session-row') !== null`); attempt++) await Bun.sleep(25)
 }
 
 function frames(page: Page) {

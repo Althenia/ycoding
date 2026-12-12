@@ -1,16 +1,14 @@
 use crate::style::{Color, ContentStyle};
 use crate::{
     chrome::{ERROR, INFO, SUCCESS},
-    dialog::{
-        self, FOCUSED, FOCUSED_TEXT, INSET_RIGHT, LIST_TOP, PANEL, Panel, SUBDUED, TEXT, row, style,
-    },
+    dialog::{self, INSET_RIGHT, LIST_TOP, PANEL, Panel, SELECTED, SUBDUED, TEXT, row, style},
     terminal::{self, Editor, Key, Line},
 };
 
 const FORMFIELD: Color = Color::Rgb {
-    r: 111,
-    g: 120,
-    b: 133,
+    r: 154,
+    g: 166,
+    b: 190,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -83,6 +81,8 @@ pub(crate) struct Spec<'a> {
     pub filter: bool,
     pub locked: bool,
     pub footer: Vec<(String, ContentStyle)>,
+    /// Draws as a management page's full sheet instead of a centered dialog.
+    pub page: bool,
 }
 
 #[derive(Default)]
@@ -102,6 +102,7 @@ pub(crate) enum Outcome {
 enum Row {
     Pad,
     Blank,
+    Rule,
     Heading(usize),
     Option(usize, usize),
 }
@@ -112,12 +113,16 @@ struct Layout {
     rows: Vec<Row>,
 }
 
-fn width(size: (usize, usize)) -> usize {
-    dialog::palette_geometry(size).2
+fn geometry(spec: &Spec, size: (usize, usize)) -> (usize, usize, usize, usize) {
+    if spec.page {
+        dialog::page_geometry(size)
+    } else {
+        dialog::palette_geometry(size)
+    }
 }
 
-fn details(item: &Item, size: (usize, usize)) -> Vec<String> {
-    let room = width(size).saturating_sub(10).max(1);
+fn details(spec: &Spec, item: &Item, size: (usize, usize)) -> Vec<String> {
+    let room = geometry(spec, size).2.saturating_sub(10).max(1);
     item.details
         .iter()
         .flat_map(|detail| crate::rail::words(detail, room))
@@ -164,7 +169,7 @@ fn layout(spec: &Spec, filter: &str, size: (usize, usize)) -> Layout {
     for (group, items) in members.into_iter().enumerate() {
         if !categories[group].is_empty() {
             if group > 0 {
-                rows.push(Row::Blank);
+                rows.push(Row::Rule);
             }
             rows.push(Row::Heading(group));
             rows.push(Row::Blank);
@@ -173,7 +178,7 @@ fn layout(spec: &Spec, filter: &str, size: (usize, usize)) -> Layout {
             let at = order.len();
             order.push(index);
             rows.push(Row::Option(at, 0));
-            let extra = details(&spec.items[index], size).len();
+            let extra = details(spec, &spec.items[index], size).len();
             rows.extend((1..=extra).map(|line| Row::Option(at, line)));
         }
     }
@@ -186,13 +191,22 @@ fn layout(spec: &Spec, filter: &str, size: (usize, usize)) -> Layout {
 
 fn viewport(spec: &Spec, layout: &Layout, size: (usize, usize)) -> usize {
     let height = size.1;
+    if spec.page {
+        let footer = 3 * usize::from(!spec.footer.is_empty());
+        return layout.rows.len().max(1).min(
+            geometry(spec, size)
+                .3
+                .saturating_sub(top(spec) + 1 + footer)
+                .max(1),
+        );
+    }
     let budget = (height / 2).saturating_sub(6);
     let tallest = layout
         .order
         .iter()
         .map(|&index| {
             let item = &spec.items[index];
-            1 + details(item, size).len() + if item.category.is_empty() { 0 } else { 3 }
+            1 + details(spec, item, size).len() + if item.category.is_empty() { 0 } else { 3 }
         })
         .max()
         .unwrap_or(0);
@@ -281,10 +295,11 @@ impl List {
 pub(crate) fn panel(spec: &Spec, list: &List, size: (usize, usize)) -> Panel {
     let layout = layout(spec, &list.filter.text(), size);
     let view = viewport(spec, &layout, size);
-    let (x, _, width, _) = dialog::palette_geometry(size);
-    let y = 0;
+    let (x, y, width, _) = geometry(spec, size);
+    let y = if spec.page { y } else { 0 };
     let blank = || row(width, Vec::new());
     let content = width.saturating_sub(1);
+    let columns = grid(spec.items, content);
     let mut lines = vec![
         blank(),
         blank(),
@@ -308,8 +323,8 @@ pub(crate) fn panel(spec: &Spec, list: &List, size: (usize, usize)) -> Panel {
             lines.push(row(
                 width,
                 vec![
-                    (6, "S".into(), style(FOCUSED_TEXT, FOCUSED, false)),
-                    (7, "earch".into(), style(SUBDUED, PANEL, false)),
+                    (3, "▌".into(), style(dialog::INFO, PANEL, false)),
+                    (6, "Search".into(), style(SUBDUED, PANEL, false)),
                 ],
             ));
         } else {
@@ -340,18 +355,26 @@ pub(crate) fn panel(spec: &Spec, list: &List, size: (usize, usize)) -> Panel {
                     width,
                     vec![(
                         3,
-                        layout.categories[*group].clone(),
-                        style(INFO, PANEL, true),
+                        crate::chrome::small_caps(&layout.categories[*group]),
+                        style(crate::chrome::LABEL, PANEL, false),
+                    )],
+                ),
+                Some(Row::Rule) => row(
+                    width,
+                    vec![(
+                        3,
+                        "─".repeat(content.saturating_sub(INSET_RIGHT + 3)),
+                        style(crate::chrome::BORDER, PANEL, false),
                     )],
                 ),
                 Some(Row::Option(index, 0)) => option_row(
                     width,
-                    content,
+                    columns,
                     &spec.items[layout.order[*index]],
                     !spec.locked && *index == list.selected,
                 ),
                 Some(Row::Option(index, line)) => {
-                    let text = details(&spec.items[layout.order[*index]], size)
+                    let text = details(spec, &spec.items[layout.order[*index]], size)
                         .get(line - 1)
                         .cloned()
                         .unwrap_or_default();
@@ -376,51 +399,85 @@ pub(crate) fn panel(spec: &Spec, list: &List, size: (usize, usize)) -> Panel {
         lines.push(blank());
     }
     lines.push(blank());
-    lines.truncate(dialog::bounded_height(size.1, size.1));
-    Panel {
+    let panel = Panel {
         x,
         y,
         width,
         lines,
         cursor,
+    };
+    if spec.page {
+        return panel.paged(size);
     }
-    .centered(size)
+    let mut panel = panel;
+    panel.lines.truncate(dialog::bounded_height(size.1, size.1));
+    panel.centered(size)
 }
 
-fn option_row(width: usize, content: usize, item: &Item, active: bool) -> Line {
-    let bg = if active { FOCUSED } else { PANEL };
-    let (title_fg, detail_fg) = if active {
-        (FOCUSED_TEXT, FOCUSED_TEXT)
-    } else {
-        (TEXT, SUBDUED)
-    };
-    let title = dialog::truncate(&item.title, 61);
-    let footer_width = terminal::cell_width(&item.footer);
+/// The page grid shared by every row: the label column, then the value column three cells later
+/// and the description three cells after it, each as wide as its widest entry and clipped so the
+/// grid ends at the right inset.
+#[derive(Clone, Copy)]
+struct Grid {
+    value: usize,
+    description: usize,
+    right: usize,
+}
+
+fn grid(items: &[Item], content: usize) -> Grid {
     let right = content.saturating_sub(INSET_RIGHT);
-    let footer_at = right.saturating_sub(footer_width);
+    let widest = |cells: &dyn Fn(&Item) -> usize| items.iter().map(cells).max().unwrap_or(0);
+    let label = widest(&|item| terminal::cell_width(&item.title)).min(right.saturating_sub(6) / 2);
+    let value = 6 + label + 3;
+    let values =
+        widest(&|item| terminal::cell_width(&item.footer)).min(right.saturating_sub(value) / 2);
+    let description = if values == 0 {
+        value
+    } else {
+        value + values + 3
+    };
+    Grid {
+        value,
+        description,
+        right,
+    }
+}
+
+/// A list row in the page grid: the selected one on the raised band behind a cobalt `▌` with a
+/// bold label, the state glyph, the value in bold ink and the description in muted ink.
+fn option_row(width: usize, grid: Grid, item: &Item, active: bool) -> Line {
+    let bg = if active { SELECTED } else { PANEL };
     let mut cells = Vec::new();
+    if active {
+        cells.push((1, "▌".to_owned(), style(INFO, bg, false)));
+    }
     if let Some(state) = item.state {
         let (symbol, color) = state.symbol();
-        cells.push((
-            3,
-            symbol.to_owned(),
-            style(if active { FOCUSED_TEXT } else { color }, bg, false),
-        ));
+        cells.push((3, symbol.to_owned(), style(color, bg, false)));
     }
-    cells.push((6, title.clone(), style(title_fg, bg, active)));
-    if let Some(description) = &item.description {
-        let start = 6 + terminal::cell_width(&title);
-        let room = footer_at.saturating_sub(start);
-        let text = clip(&format!(" {description}"), room);
-        cells.push((start, text, style(detail_fg, bg, active)));
-    }
+    let label_room = if item.footer.is_empty() {
+        grid.right.saturating_sub(6)
+    } else {
+        grid.value.saturating_sub(9)
+    };
+    cells.push((6, clip(&item.title, label_room), style(TEXT, bg, active)));
     if !item.footer.is_empty() {
-        cells.push((footer_at, item.footer.clone(), style(detail_fg, bg, false)));
+        let room = grid.right.saturating_sub(grid.value);
+        cells.push((grid.value, clip(&item.footer, room), style(TEXT, bg, true)));
+    }
+    if let Some(description) = &item.description {
+        let start = if item.footer.is_empty() {
+            (6 + terminal::cell_width(&item.title) + 3).max(grid.value)
+        } else {
+            (grid.value + terminal::cell_width(&item.footer) + 3).max(grid.description)
+        };
+        let room = grid.right.saturating_sub(start);
+        cells.push((start, clip(description, room), style(SUBDUED, bg, false)));
     }
     let mut line = row(width, cells);
     if active {
         for (span, _) in &mut line.spans {
-            span.background_color = Some(FOCUSED);
+            span.background_color = Some(SELECTED);
         }
     }
     line
@@ -498,8 +555,8 @@ pub(crate) fn prompt(
         row(
             panel,
             vec![
-                (6, "S".into(), style(FOCUSED_TEXT, FOCUSED, false)),
-                (7, "earch".into(), style(SUBDUED, PANEL, false)),
+                (3, "▌".into(), style(dialog::INFO, PANEL, false)),
+                (6, "Search".into(), style(SUBDUED, PANEL, false)),
             ],
         ),
         blank(),
@@ -546,4 +603,78 @@ pub(crate) fn prompt(
             .then(|| (x + 6 + input.cursor_cells().min(room), y + line)),
     }
     .centered(size)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn page_rows_align_values_in_one_column_and_rule_off_their_groups() {
+        let items = [
+            item("Theme").category("Appearance").footer("Dark"),
+            item("Animations").category("Appearance").footer("On"),
+            item("Remote")
+                .category("Services")
+                .footer("Off")
+                .describe("Remote connection"),
+        ];
+        let spec = Spec {
+            title: "Settings",
+            items: &items,
+            filter: false,
+            locked: false,
+            footer: Vec::new(),
+            page: true,
+        };
+        for size in [(200, 52), (160, 48), (110, 50)] {
+            let panel = panel(&spec, &List::default(), size);
+            let rows = panel
+                .lines
+                .iter()
+                .map(|line| terminal::cells(line, panel.width))
+                .collect::<Vec<_>>();
+            let text = |cells: &Vec<(ContentStyle, String)>| {
+                cells
+                    .iter()
+                    .map(|(_, cell)| cell.as_str())
+                    .collect::<String>()
+            };
+            let value = |word: &str| {
+                rows.iter().find_map(|cells| {
+                    let line = text(cells);
+                    let at = line.find(&format!(" {word}"))? + 1;
+                    let column = terminal::cell_width(&line[..at]);
+                    Some((column, cells[column].0))
+                })
+            };
+            let columns = ["Dark", "On", "Off"]
+                .map(|word| value(word).unwrap_or_else(|| panic!("{word} at {size:?}")));
+            assert!(
+                columns.iter().all(|(column, _)| *column == columns[0].0),
+                "{size:?}: values share one column: {columns:?}"
+            );
+            for (_, style) in columns {
+                assert_eq!(style.foreground_color, Some(TEXT));
+                assert!(style.attributes.has(crate::style::Attribute::Bold));
+                assert_ne!(style.background_color, Some(INFO), "never a filled chip");
+            }
+            let rule = rows
+                .iter()
+                .position(|cells| text(cells).trim().starts_with('─'))
+                .expect("a hairline between the groups");
+            let services = rows
+                .iter()
+                .position(|cells| text(cells).contains(&crate::chrome::small_caps("Services")))
+                .expect("the second group's heading");
+            assert!(rule < services, "{size:?}: the rule closes the first group");
+            assert!(
+                rows[rule]
+                    .iter()
+                    .filter(|(_, cell)| cell == "─")
+                    .all(|(style, _)| style.foreground_color == Some(crate::chrome::BORDER)),
+                "{size:?}: the rule is a hairline"
+            );
+        }
+    }
 }

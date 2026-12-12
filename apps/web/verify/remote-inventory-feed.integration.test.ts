@@ -23,13 +23,13 @@ beforeAll(async () => {
     await Bun.sleep(100)
   }
   throw new Error("Inventory fixture server did not start")
-})
+}, 60_000)
 
 afterAll(async () => {
   await browser?.close()
   server?.kill()
   if (server) await server.exited
-})
+}, 30_000)
 
 type InventoryPage = Awaited<ReturnType<NonNullable<typeof browser>["openPage"]>>
 
@@ -139,16 +139,16 @@ describe("remote inventory feed", () => {
     }
   }, 30_000)
 
-  test("keeps sidebar rows enabled on a background read and disables them only for a changed filter", async () => {
+  test("keeps Sessions sheet rows enabled on a background read and disables them only for a changed filter", async () => {
     const page = await browser!.openPage()
     try {
       for (const theme of ["light", "dark"] as const) for (const [width, height] of [[390, 844], [1440, 900]]) for (const reduced of [false, true]) {
-        const scope = width! < 768 ? '.overlay--sessions-sheet[open]' : '.workspace__rail'
+        const scope = '.overlay--sessions-sheet[open]'
         await page.setViewport(width!, height!)
         await page.setColorScheme(theme)
         await page.setReducedMotion(reduced)
         await openInventory(page, `http://127.0.0.1:${port}/verify/remote.html?view=chat&inventoryCount=240&sessionListDelay=900`)
-        if (width! < 768) await page.evaluate(`document.querySelector('.app-header__menu').click()`)
+        await page.evaluate(`document.querySelector('.top-bar:not([inert]) .top-bar__switcher').click()`)
         for (let attempt = 0; attempt < 80 && !await page.evaluate(`window.remoteInventoryReport().listStatus === 'ready' && Number(document.querySelector('${scope} .session-list [aria-setsize]')?.getAttribute('aria-setsize') ?? 0) === window.remoteInventoryReport().rows`); attempt++) await Bun.sleep(50)
         const baseline = await page.evaluate(`(() => { const list = document.querySelector('${scope} .session-list'); return { requests: window.remoteInventoryReport().workspaceRequests, rows: Number(list.querySelector('[aria-setsize]')?.getAttribute('aria-setsize') ?? 0), busy: list.getAttribute('aria-busy') === 'true', enabled: [...list.querySelectorAll('.session-row')].every(row => !row.disabled) }; })()`, (value: unknown) => { const record = decodeRecord(value); return { ...record, requests: (decodeNumber)(record["requests"]), rows: (decodeNumber)(record["rows"]), busy: (decodeBoolean)(record["busy"]), enabled: (decodeBoolean)(record["enabled"]) } })
         expect(baseline, `${width}x${height} ${theme} reduced=${reduced}`).toMatchObject({ requests: 1, rows: 26, busy: false, enabled: true })
@@ -161,10 +161,10 @@ describe("remote inventory feed", () => {
         const residentRows = await page.evaluate(`Number(document.querySelector('${scope} .session-list [aria-setsize]')?.getAttribute('aria-setsize') ?? 0)`, decodeNumber)
         expect(residentRows).toBeGreaterThanOrEqual(baseline.rows)
         await page.evaluate(`(() => { const input = document.querySelector('${scope} input[type=search]'); input.value = 'Inventory Session 0'; input.dispatchEvent(new InputEvent('input', { bubbles:true })); })()`)
-        const pending = await page.evaluate(`(() => { const list = document.querySelector('${scope} .session-list'); return { busy: list.getAttribute('aria-busy') === 'true', disabled: [...list.querySelectorAll('.session-row')].every(row => row.disabled), rows: Number(list.querySelector('[aria-setsize]')?.getAttribute('aria-setsize') ?? 0), title: document.querySelector('.conversation-breadcrumb strong')?.textContent ?? '' }; })()`, (value: unknown) => { const record = decodeRecord(value); return { ...record, busy: (decodeBoolean)(record["busy"]), disabled: (decodeBoolean)(record["disabled"]), rows: (decodeNumber)(record["rows"]), title: (decodeString)(record["title"]) } })
+        const pending = await page.evaluate(`(() => { const list = document.querySelector('${scope} .session-list'); return { busy: list.getAttribute('aria-busy') === 'true', disabled: [...list.querySelectorAll('.session-row')].every(row => row.disabled), rows: Number(list.querySelector('[aria-setsize]')?.getAttribute('aria-setsize') ?? 0), title: document.querySelector('.top-bar__title')?.textContent ?? '' }; })()`, (value: unknown) => { const record = decodeRecord(value); return { ...record, busy: (decodeBoolean)(record["busy"]), disabled: (decodeBoolean)(record["disabled"]), rows: (decodeNumber)(record["rows"]), title: (decodeString)(record["title"]) } })
         expect(pending).toMatchObject({ busy: true, disabled: true, rows: residentRows })
         await page.evaluate(`document.querySelector('${scope} .session-row').click()`)
-        expect(await page.evaluate(`document.querySelector('.conversation-breadcrumb strong')?.textContent ?? ''`)).toBe(pending.title)
+        expect(await page.evaluate(`document.querySelector('.top-bar__title')?.textContent ?? ''`)).toBe(pending.title)
         await Bun.sleep(140)
         expect(await page.evaluate(`document.querySelector('${scope} .session-list').getAttribute('aria-busy') === 'true' && [...document.querySelectorAll('${scope} .session-row')].every(row => row.disabled)`)).toBe(true)
         for (let attempt = 0; attempt < 100 && await page.evaluate(`Number(document.querySelector('${scope} .session-list [aria-setsize]')?.getAttribute('aria-setsize') ?? 0)`) !== 1; attempt++) await Bun.sleep(25)
@@ -236,7 +236,7 @@ describe("remote inventory feed", () => {
     } finally { await page.close() }
   }, 35_000)
 
-  test("scrolls the conversation sidebar and finds a distant Session without loading intervening pages", async () => {
+  test("scrolls the Sessions sheet and finds a distant Session without loading intervening pages", async () => {
     if (!browser) throw new Error("Browser did not start")
     const page = await browser.openPage()
     try {
@@ -245,26 +245,27 @@ describe("remote inventory feed", () => {
         if (await page.evaluate(`window.remoteInventoryReport?.().rows ?? 0`) === 25) break
         await Bun.sleep(100)
       }
+      await page.evaluate(`document.querySelector('.top-bar:not([inert]) .top-bar__switcher').click()`)
       for (let attempt = 0; attempt < 40; attempt += 1) {
-        if (await page.evaluate(`Number(document.querySelector('.workspace__rail .session-list [aria-setsize]')?.getAttribute('aria-setsize') ?? 0)`) === 25) break
+        if (await page.evaluate(`Number(document.querySelector('.overlay--sessions-sheet[open] .session-list [aria-setsize]')?.getAttribute('aria-setsize') ?? 0)`) === 25) break
         await Bun.sleep(50)
       }
-      expect(await page.evaluate(`Number(document.querySelector('.workspace__rail .session-list [aria-setsize]')?.getAttribute('aria-setsize') ?? 0)`)).toBe(25)
-      expect(await page.evaluate(`document.querySelector('.conversation-breadcrumb strong')?.textContent ?? ''`)).toContain("Stream remote output safely")
-      await page.evaluate(`(() => { const root = document.querySelector('.workspace__rail-body'); root.tabIndex = 0; root.focus(); })()`)
+      expect(await page.evaluate(`Number(document.querySelector('.overlay--sessions-sheet[open] .session-list [aria-setsize]')?.getAttribute('aria-setsize') ?? 0)`)).toBe(25)
+      expect(await page.evaluate(`document.querySelector('.top-bar__title')?.textContent ?? ''`)).toContain("Stream remote output safely")
+      await page.evaluate(`(() => { const root = document.querySelector('.overlay--sessions-sheet[open] .sessions-drawer__list'); root.tabIndex = 0; root.focus(); })()`)
       await page.pressKey("End", "End", 35)
       for (let attempt = 0; attempt < 40; attempt += 1) {
         if (await page.evaluate(`window.remoteInventoryReport().workspaceRequests`, decodeNumber) >= 2) break
         await Bun.sleep(50)
       }
       expect(await page.evaluate(`window.remoteInventoryReport().workspaceRequests`)).toBe(2)
-      await page.evaluate(`(() => { const input = document.querySelector('.workspace__rail input[type=search]'); input.value = 'Inventory Session 14000'; input.dispatchEvent(new InputEvent('input', { bubbles: true })); })()`)
+      await page.evaluate(`(() => { const input = document.querySelector('.overlay--sessions-sheet[open] input[type=search]'); input.value = 'Inventory Session 14000'; input.dispatchEvent(new InputEvent('input', { bubbles: true })); })()`)
       for (let attempt = 0; attempt < 40; attempt += 1) {
-        if (await page.evaluate(`document.querySelector('.workspace__rail .session-row')?.textContent?.includes('Inventory Session 14000') ?? false`)) break
+        if (await page.evaluate(`document.querySelector('.overlay--sessions-sheet[open] .session-row')?.textContent?.includes('Inventory Session 14000') ?? false`)) break
         await Bun.sleep(50)
       }
-      expect(await page.evaluate(`Number(document.querySelector('.workspace__rail .session-list [aria-setsize]')?.getAttribute('aria-setsize') ?? 0)`)).toBe(1)
-      expect(await page.evaluate(`document.querySelector('.conversation-breadcrumb strong')?.textContent ?? ''`)).toContain("Stream remote output safely")
+      expect(await page.evaluate(`Number(document.querySelector('.overlay--sessions-sheet[open] .session-list [aria-setsize]')?.getAttribute('aria-setsize') ?? 0)`)).toBe(1)
+      expect(await page.evaluate(`document.querySelector('.top-bar__title')?.textContent ?? ''`)).toContain("Stream remote output safely")
     } finally {
       await page.close()
     }

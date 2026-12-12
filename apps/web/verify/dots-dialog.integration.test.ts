@@ -176,7 +176,7 @@ test("Session selection preserves global ownership while machine replacement rej
   try {
     await open(page, "dotsOutcome=hold&machines=distinct")
     await wait(page, `!document.querySelector('${action}').disabled`)
-    await page.evaluate(`document.querySelector('${action}').click(); document.querySelector('a[href^="/remote/settings"]').click()`)
+    await page.evaluate(`document.querySelector('${action}').click(); history.pushState(null, '', '/remote/settings'); dispatchEvent(new PopStateEvent('popstate'))`)
     await wait(page, `location.pathname === '/remote/settings'`)
     await page.evaluate(`window.dotsFixture.select('ses_child')`)
     await wait(page, `window.providerAuthState().activeSessionID === 'ses_child'`)
@@ -233,7 +233,7 @@ test.each([320, 390, 767, 768, 1440])("keyboard focus, both themes and wrapping 
     for (const scheme of ["light", "dark"] as const) {
       await page.setColorScheme(scheme)
       await page.evaluate(`document.documentElement.dataset.theme = '${scheme}'`)
-      await page.evaluate(`Promise.all(document.querySelector('dialog[aria-label="Dots connection"]').getAnimations({ subtree: true }).filter(animation => animation.effect?.getComputedTiming().iterations !== Infinity).map(animation => animation.finished))`)
+      await page.evaluate(`Promise.all(document.querySelector('dialog[aria-label="Dots connection"]').getAnimations({ subtree: true }).filter(animation => animation.effect?.getComputedTiming().iterations !== Infinity).map(animation => animation.finished.catch(() => {})))`)
       expect(await page.evaluate(`(() => { const dialog = document.querySelector('dialog[aria-label="Dots connection"]'); const button = document.querySelector('${action}'); const box = button.getBoundingClientRect(); return { pageFits: document.documentElement.scrollWidth <= innerWidth, dialogFits: dialog.scrollWidth <= dialog.clientWidth, buttonFits: box.left >= 0 && box.right <= innerWidth, touchTarget: box.height >= 44, oneClose: dialog.querySelectorAll('button[aria-label="Close Dots connection"]').length === 1, focused: document.activeElement === button } })()`)).toEqual({ pageFits: true, dialogFits: true, buttonFits: true, touchTarget: true, oneClose: true, focused: true })
       if (width === 320 || width === 1440) await Bun.write(new URL(`../.artifacts/dots-connection-${width}-${scheme}.png`, import.meta.url), Buffer.from(await page.screenshot(), "base64"))
     }

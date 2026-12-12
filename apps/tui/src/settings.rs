@@ -171,6 +171,10 @@ impl Settings {
         self.value["terminal"]["title"] != false
     }
 
+    pub(crate) fn braille_wires(&self) -> bool {
+        self.value["terminal"]["braille"] != false
+    }
+
     pub(crate) fn animations(&self) -> bool {
         self.value["animations"] != false
     }
@@ -344,7 +348,7 @@ mod tests {
             let raw = json!({"plugins": plugins}).to_string();
             let fixture = Fixture::new(name, Some(&raw));
             let mut app = session(Settings::read(Some(fixture.file())));
-            let (options, _, _) = crate::palette::options(&app, size.0);
+            let (options, _) = crate::palette::options(&app);
             assert_eq!(
                 options.iter().any(|row| row.title == "Open scrap screen"),
                 visible,
@@ -435,10 +439,15 @@ mod tests {
     fn a_hidden_sidebar_setting_starts_the_rail_hidden() {
         let fixture = Fixture::new("hidden", Some("{\"session\":{\"sidebar\":\"hide\"}}"));
         let app = session(Settings::read(Some(fixture.file())));
-        assert!(!crate::rail::visible(&app, 130));
+        assert!(app.rail.hidden);
+        assert!(!crate::rail::visible(&app));
         let fixture = Fixture::new("auto", Some("{}"));
         let app = session(Settings::read(Some(fixture.file())));
-        assert!(crate::rail::visible(&app, 130));
+        assert!(!app.rail.hidden);
+        assert!(
+            !crate::rail::visible(&app),
+            "the rail opens on demand, never on its own"
+        );
     }
 
     #[test]
@@ -452,20 +461,20 @@ mod tests {
         let mut app = session(Settings::read(Some(fixture.file())));
         app.press(Key::Ctrl('x'), (130, 40));
         app.press(Key::Char('b'), (130, 40));
-        assert!(!crate::rail::visible(&app, 130));
-        assert_eq!(
-            fs::read_to_string(fixture.file()).unwrap(),
-            "{\n  // my layout\n  \"session\": {\n    \"sidebar\": \"hide\", // docked\n  },\n}\n"
-        );
-        app.press(Key::Ctrl('x'), (130, 40));
-        app.press(Key::Char('b'), (130, 40));
-        assert!(crate::rail::visible(&app, 130));
+        assert!(crate::rail::visible(&app));
         assert_eq!(
             fs::read_to_string(fixture.file()).unwrap(),
             "{\n  // my layout\n  \"session\": {\n    \"sidebar\": \"auto\", // docked\n  },\n}\n"
         );
+        app.press(Key::Ctrl('x'), (130, 40));
+        app.press(Key::Char('b'), (130, 40));
+        assert!(!crate::rail::visible(&app));
+        assert_eq!(
+            fs::read_to_string(fixture.file()).unwrap(),
+            "{\n  // my layout\n  \"session\": {\n    \"sidebar\": \"hide\", // docked\n  },\n}\n"
+        );
         let reopened = session(Settings::read(Some(fixture.file())));
-        assert!(crate::rail::visible(&reopened, 130));
+        assert!(!crate::rail::visible(&reopened));
     }
 
     #[test]
@@ -474,7 +483,7 @@ mod tests {
         let mut app = session(Settings::read(Some(fixture.file())));
         app.press(Key::Ctrl('x'), (130, 40));
         app.press(Key::Char('b'), (130, 40));
-        assert!(!crate::rail::visible(&app, 130));
+        assert!(crate::rail::visible(&app));
         assert_eq!(
             fs::read_to_string(fixture.file()).unwrap(),
             "{ \"session\": "
@@ -499,7 +508,7 @@ mod tests {
         assert!(matches!(app.modal, Modal::None));
         app.press(Key::Ctrl('k'), size);
         assert!(matches!(app.modal, Modal::Commands(_)));
-        let (options, _, _) = crate::palette::options(&app, size.0);
+        let (options, _) = crate::palette::options(&app);
         let footer = |title: &str| {
             options
                 .iter()
@@ -521,7 +530,10 @@ mod tests {
         assert!(matches!(app.modal, Modal::None));
         app.press(Key::Ctrl('o'), size);
         app.press(Key::Char('b'), size);
-        assert!(crate::rail::visible(&app, 130));
+        assert!(
+            !crate::rail::visible(&app),
+            "the unbound toggle does not open the rail"
+        );
         app.press(Key::Ctrl('o'), size);
         app.press(Key::Char('h'), size);
         assert!(matches!(app.modal, Modal::Help));
@@ -555,7 +567,7 @@ mod tests {
         );
         app.modal = Modal::None;
         app.press(Key::Ctrl('p'), size);
-        let (options, _, _) = crate::palette::options(&app, size.0);
+        let (options, _) = crate::palette::options(&app);
         let footers = options
             .iter()
             .map(|option| (option.title.as_str(), option.footer.as_str()))

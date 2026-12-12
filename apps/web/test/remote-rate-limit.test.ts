@@ -69,6 +69,8 @@ async function harness(count: number, statusGate?: Promise<void>) {
       }
     if (operation === "session.guardrail.status")
       return { data: { rootSessionID: request.sessionID, customRules: 0, approvals: 0, blocked: 0, counters: [], invalidFiles: [], decisions: [] } }
+    if (operation === "session.usageReport")
+      return { data: { group: "model", rows: [], rowCount: 0, scope: "session", total: { logical: 0, physical: 0, helpers: 0, continued: 0, fallback: 0, tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } } } } }
     throw new Error(`Unexpected agent operation ${operation}`)
   }
   const core = await startRelayCore({ answer })

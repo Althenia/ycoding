@@ -6,12 +6,15 @@ pub(crate) const PANEL_WIDTH: usize = 98;
 pub(crate) const INSET_RIGHT: usize = 3;
 const BACKDROP_ALPHA: u16 = 150;
 
-pub(crate) const TEXT: Color = rgb(242, 244, 247);
-pub(crate) const SUBDUED: Color = rgb(152, 162, 179);
-pub(crate) const INFO: Color = rgb(121, 184, 255);
-pub(crate) const PANEL: Color = rgb(29, 33, 40);
-pub(crate) const FOCUSED: Color = rgb(121, 184, 255);
-pub(crate) const FOCUSED_TEXT: Color = rgb(15, 17, 21);
+pub(crate) const TEXT: Color = rgb(242, 239, 233);
+pub(crate) const SUBDUED: Color = rgb(182, 192, 212);
+pub(crate) const INFO: Color = rgb(130, 180, 255);
+pub(crate) const PANEL: Color = rgb(24, 32, 50);
+pub(crate) const FOCUSED: Color = rgb(130, 180, 255);
+pub(crate) const FOCUSED_TEXT: Color = rgb(13, 19, 32);
+/// A selected list row or focused control: the raised band under its own inks. Selection is a
+/// band and a cobalt `▌`, never a filled chip.
+pub(crate) const SELECTED: Color = crate::chrome::RAISED;
 
 const fn rgb(r: u8, g: u8, b: u8) -> Color {
     Color::Rgb { r, g, b }
@@ -35,7 +38,6 @@ pub(crate) struct SelectOption {
     pub category: String,
     pub keywords: String,
     pub footer: String,
-    pub status: bool,
     pub current: bool,
 }
 
@@ -43,6 +45,8 @@ pub(crate) struct SelectOption {
 pub(crate) enum Layout {
     Palette,
     Dialog,
+    /// A management page's sheet, from [`page_geometry`].
+    Page,
 }
 
 #[derive(Clone, Default)]
@@ -75,18 +79,11 @@ pub(crate) struct View {
 }
 
 impl View {
-    pub fn new(options: &[SelectOption], filter: &str, promoted: &[usize]) -> Self {
+    pub fn new(options: &[SelectOption], filter: &str) -> Self {
         let filtered: Vec<(usize, String)> = if filter.is_empty() {
-            let mut list = promoted
-                .iter()
-                .map(|&index| (index, "Suggested".to_owned()))
-                .collect::<Vec<_>>();
-            list.extend(
-                (0..options.len())
-                    .filter(|index| !promoted.contains(index))
-                    .map(|index| (index, options[index].category.clone())),
-            );
-            list
+            (0..options.len())
+                .map(|index| (index, options[index].category.clone()))
+                .collect()
         } else {
             let keys = options
                 .iter()
@@ -281,6 +278,32 @@ pub(crate) struct Panel {
 }
 
 impl Panel {
+    /// Anchors the panel as a management page's sheet: at the sheet's origin, each row widened
+    /// with the panel fill to the sheet's width and the rows extended to its height.
+    pub(crate) fn paged(mut self, size: (usize, usize)) -> Self {
+        let (x, y, width, height) = page_geometry(size);
+        self.cursor = self.cursor.map(|(column, row)| {
+            (
+                x + column.saturating_sub(self.x),
+                y + row.saturating_sub(self.y),
+            )
+        });
+        if width > self.width {
+            let from = self.width;
+            for line in &mut self.lines {
+                let mut cells = terminal::cells(line, from);
+                cells.resize(width, (style(TEXT, PANEL, false), " ".into()));
+                *line = from_cells(line, cells);
+            }
+            self.width = width;
+        }
+        let blank = || row(self.width, Vec::new());
+        self.lines.resize_with(height.max(1), blank);
+        self.x = x;
+        self.y = y;
+        self
+    }
+
     pub(crate) fn centered(mut self, size: (usize, usize)) -> Self {
         let (x, y) = centered_origin(size, self.width, self.lines.len());
         self.cursor = self.cursor.map(|(column, row)| {
@@ -292,6 +315,75 @@ impl Panel {
         self.x = x;
         self.y = y;
         self
+    }
+}
+
+/// A management page's sheet: from the row under the desk row to the padding row over the
+/// status footer, two cells in from each edge. A terminal too small for the page chrome gives
+/// the sheet the palette's near-full-screen frame instead.
+pub(crate) fn page_geometry(size: (usize, usize)) -> (usize, usize, usize, usize) {
+    if size.0 < 60 || size.1 < 20 {
+        return palette_geometry(size);
+    }
+    (2, 2, size.0 - 4, size.1 - 4)
+}
+
+/// The list pane's width on a page sheet `width` cells wide, when the sheet has room for a
+/// detail pane beside the list.
+pub(crate) fn pane(width: usize) -> Option<usize> {
+    (width >= 110).then(|| (width * 2 / 5).clamp(44, 64))
+}
+
+/// One row of a detail pane: cells at columns from the pane's text edge.
+pub(crate) type PaneRow = Vec<(usize, String, ContentStyle)>;
+
+/// Draws a page sheet's detail pane: from row `top` to the sheet's last row, right of the list
+/// pane `left` cells wide, a hairline at the pane's edge and `rows` three cells in from it.
+pub(crate) fn detail_pane(panel: &mut Panel, left: usize, top: usize, rows: Vec<PaneRow>) {
+    let width = panel.width;
+    let fill = style(TEXT, PANEL, false);
+    let mut rows = rows.into_iter();
+    for line in panel.lines.iter_mut().skip(top) {
+        let mut cells = terminal::cells(line, width);
+        for cell in cells.iter_mut().skip(left) {
+            *cell = (fill, " ".into());
+        }
+        if let Some(cell) = cells.get_mut(left) {
+            *cell = (style(crate::chrome::BORDER, PANEL, false), "│".into());
+        }
+        for (column, text, ink) in rows.next().unwrap_or_default() {
+            let mut at = left + 3 + column;
+            for grapheme in
+                unicode_segmentation::UnicodeSegmentation::graphemes(text.as_str(), true)
+            {
+                let wide = terminal::cell_width(grapheme);
+                if at + wide > width.saturating_sub(INSET_RIGHT) {
+                    break;
+                }
+                cells[at] = (ink, grapheme.to_owned());
+                for rest in 1..wide {
+                    cells[at + rest] = (ink, String::new());
+                }
+                at += wide.max(1);
+            }
+        }
+        *line = from_cells(line, cells);
+    }
+}
+
+/// A line rebuilt from its cells, keeping the line's other fields.
+fn from_cells(line: &Line, cells: Vec<(ContentStyle, String)>) -> Line {
+    let mut spans: Vec<(ContentStyle, String)> = Vec::new();
+    for (style, text) in cells.into_iter().filter(|(_, text)| !text.is_empty()) {
+        match spans.last_mut() {
+            Some((last, value)) if *last == style => value.push_str(&text),
+            _ => spans.push((style, text)),
+        }
+    }
+    Line {
+        text: spans.iter().map(|(_, text)| text.as_str()).collect(),
+        spans,
+        ..line.clone()
     }
 }
 
@@ -470,17 +562,11 @@ pub(crate) fn compact_panel(
 }
 
 fn compact_option(width: usize, right: usize, option: &CompactOption, active: bool) -> Line {
-    let (fg, bg) = if active {
-        (FOCUSED_TEXT, FOCUSED)
-    } else {
-        (TEXT, PANEL)
-    };
-    let value = option.value.as_ref().map(|(text, ink)| {
-        (
-            terminal::trim_cells(text, right.saturating_sub(10)),
-            if active { fg } else { *ink },
-        )
-    });
+    let bg = if active { SELECTED } else { PANEL };
+    let value = option
+        .value
+        .as_ref()
+        .map(|(text, ink)| (terminal::trim_cells(text, right.saturating_sub(10)), *ink));
     let end = value.as_ref().map_or(right, |(text, _)| {
         right.saturating_sub(terminal::cell_width(text))
     });
@@ -489,16 +575,15 @@ fn compact_option(width: usize, right: usize, option: &CompactOption, active: bo
     let next = 6 + terminal::cell_width(&title);
     let mut cells = Vec::new();
     if active {
-        cells.push((3, "●".into(), style(fg, bg, false)));
+        cells.push((1, "▌".into(), style(INFO, bg, false)));
     }
-    cells.push((6, title, style(fg, bg, false)));
+    cells.push((6, title, style(TEXT, bg, active)));
     if let Some(description) = &option.description {
-        let ink = if active { fg } else { SUBDUED };
         let desc = clip(
             &format!(" {}", terminal::safe(description)),
             text_end.saturating_sub(next),
         );
-        cells.push((next, desc, style(ink, bg, false)));
+        cells.push((next, desc, style(SUBDUED, bg, false)));
     }
     if let Some((text, ink)) = value {
         cells.push((end, text, style(ink, bg, false)));
@@ -506,7 +591,7 @@ fn compact_option(width: usize, right: usize, option: &CompactOption, active: bo
     let mut line = row(width, cells);
     if active {
         for (style, _) in &mut line.spans {
-            style.background_color = Some(FOCUSED);
+            style.background_color = Some(SELECTED);
         }
     }
     line
@@ -548,10 +633,20 @@ pub(crate) fn dialog_geometry(
     (x, y, width, height)
 }
 
+/// A page sheet's list rows: every row the view has, up to the sheet's height less the list's
+/// header and four rows for the hints under it.
+fn page_viewport(size: (usize, usize), view: &View) -> usize {
+    view.rows()
+        .len()
+        .min(page_geometry(size).3.saturating_sub(LIST_TOP + 5))
+        .max(1)
+}
+
 pub(crate) fn viewport(layout: Layout, size: (usize, usize), view: &View) -> usize {
     match layout {
         Layout::Palette => palette_viewport(size.1),
         Layout::Dialog => dialog_viewport(size, view),
+        Layout::Page => page_viewport(size, view),
     }
 }
 
@@ -563,6 +658,10 @@ pub(crate) fn geometry(
     match layout {
         Layout::Palette => palette_geometry(size),
         Layout::Dialog => dialog_geometry(size, dialog_viewport(size, view)),
+        Layout::Page => {
+            let (x, y, width, _) = page_geometry(size);
+            (x, y, width, LIST_TOP + page_viewport(size, view) + 1)
+        }
     }
 }
 
@@ -588,20 +687,31 @@ pub(crate) fn select_panel(
     lines.push(row(width, header));
     lines.push(blank());
     lines.push(blank());
+    let bar = (3, "▌".to_owned(), style(INFO, PANEL, false));
     let cursor = if select.filter.text().is_empty() {
         lines.push(row(
             width,
-            vec![
-                (6, "S".into(), style(FOCUSED_TEXT, FOCUSED, false)),
-                (7, "earch".into(), style(SUBDUED, PANEL, false)),
-            ],
+            vec![bar, (6, "Search".into(), style(SUBDUED, PANEL, false))],
         ));
         None
     } else {
         let text = terminal::safe(&select.filter.text());
         let room = width.saturating_sub(9);
         let shown = terminal::trim_cells(&text, room);
-        lines.push(row(width, vec![(6, shown, style(TEXT, PANEL, false))]));
+        let mut cells = vec![bar, (6, shown, style(TEXT, PANEL, false))];
+        if !view.order.is_empty() {
+            let count = format!(
+                "{} match{}",
+                view.order.len(),
+                if view.order.len() == 1 { "" } else { "es" }
+            );
+            cells.push((
+                content.saturating_sub(INSET_RIGHT + terminal::cell_width(&count)),
+                count,
+                style(SUBDUED, PANEL, false),
+            ));
+        }
+        lines.push(row(width, cells));
         Some((
             x + 6 + select.filter.cursor_cells().min(room),
             y + lines.len() - 1,
@@ -631,11 +741,21 @@ pub(crate) fn select_panel(
                 ),
                 Some(Row::Heading(group)) => row(
                     width,
-                    vec![(3, view.categories[*group].clone(), style(INFO, PANEL, true))],
+                    vec![(
+                        3,
+                        crate::chrome::small_caps(&view.categories[*group]),
+                        style(crate::chrome::LABEL, PANEL, false),
+                    )],
                 ),
                 Some(Row::Option(index)) => {
                     let option = &options[view.order[*index]];
-                    option_row(width, content, option, *index == select.selected)
+                    option_row(
+                        width,
+                        content,
+                        option,
+                        *index == select.selected,
+                        &select.filter.text(),
+                    )
                 }
                 _ => blank(),
             });
@@ -645,6 +765,23 @@ pub(crate) fn select_panel(
         lines.push(blank());
     }
     lines.truncate(height);
+    if let Some(last) = lines.last_mut()
+        && height > LIST_TOP + viewport
+    {
+        let run = if layout == Layout::Palette {
+            "enter run"
+        } else {
+            "enter select"
+        };
+        *last = row(
+            width,
+            vec![(
+                3,
+                format!("↑↓ move · {run} · esc close"),
+                style(crate::chrome::LABEL, PANEL, false),
+            )],
+        );
+    }
     Panel {
         x,
         y,
@@ -654,18 +791,51 @@ pub(crate) fn select_panel(
     }
 }
 
-fn option_row(width: usize, content: usize, option: &SelectOption, active: bool) -> Line {
-    let bg = if active { FOCUSED } else { PANEL };
-    let (title_fg, detail_fg) = if active {
-        (FOCUSED_TEXT, FOCUSED_TEXT)
-    } else {
-        (TEXT, SUBDUED)
-    };
-    let title_fg = if option.current && !active {
-        INFO
-    } else {
-        title_fg
-    };
+/// The title's cells with the letters a typed query matched, in order, bold cobalt.
+fn matched(
+    title: &str,
+    query: &str,
+    ink: Color,
+    bg: Color,
+    bold: bool,
+) -> Vec<(String, ContentStyle)> {
+    let mut wanted = query
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .flat_map(char::to_lowercase)
+        .peekable();
+    title
+        .chars()
+        .map(|glyph| {
+            let hit = wanted
+                .peek()
+                .is_some_and(|next| glyph.to_lowercase().next() == Some(*next));
+            if hit {
+                wanted.next();
+            }
+            (
+                glyph.to_string(),
+                if hit {
+                    style(INFO, bg, true)
+                } else {
+                    style(ink, bg, bold)
+                },
+            )
+        })
+        .collect()
+}
+
+/// A list row: the selected one on the raised band behind a cobalt `▌`, the title with the typed
+/// letters in bold cobalt, the description in its own column and the key or status at the right.
+fn option_row(
+    width: usize,
+    content: usize,
+    option: &SelectOption,
+    active: bool,
+    query: &str,
+) -> Line {
+    let bg = if active { SELECTED } else { PANEL };
+    let title_fg = if option.current { INFO } else { TEXT };
     let right = content.saturating_sub(INSET_RIGHT);
     let footer = terminal::trim_cells(&terminal::safe(&option.footer), right.saturating_sub(8));
     let footer_at = right.saturating_sub(terminal::cell_width(&footer));
@@ -673,24 +843,34 @@ fn option_row(width: usize, content: usize, option: &SelectOption, active: bool)
         &truncate(&terminal::safe(&option.title), 61),
         footer_at.saturating_sub(6 + usize::from(!footer.is_empty())),
     );
-    let mut cells = vec![(6, title.clone(), style(title_fg, bg, active))];
+    let mut cells = Vec::new();
+    if active {
+        cells.push((1, "▌".to_owned(), style(INFO, bg, false)));
+    }
     if option.current {
-        cells.insert(0, (3, "●".into(), style(title_fg, bg, false)));
+        cells.push((3, "●".into(), style(INFO, bg, false)));
+    }
+    let mut at = 6;
+    for (glyph, ink) in matched(&title, query, title_fg, bg, false) {
+        let cells_wide = terminal::cell_width(&glyph);
+        cells.push((at, glyph, ink));
+        at += cells_wide;
     }
     if let Some(description) = &option.description {
-        let start = 6 + terminal::cell_width(&title);
-        let room = footer_at.saturating_sub(start);
-        let text = clip(&format!(" {}", terminal::safe(description)), room);
-        cells.push((start, text, style(detail_fg, bg, active)));
+        let start = (at + 2).max(content * 2 / 5);
+        let room = footer_at.saturating_sub(start + 1);
+        let text = clip(&terminal::safe(description), room);
+        if !text.is_empty() {
+            cells.push((start, text, style(SUBDUED, bg, false)));
+        }
     }
     if !footer.is_empty() {
-        let fg = if option.status { SUBDUED } else { detail_fg };
-        cells.push((footer_at, footer, style(fg, bg, false)));
+        cells.push((footer_at, footer, style(SUBDUED, bg, false)));
     }
     let mut line = row(width, cells);
     if active {
         for (span, _) in &mut line.spans {
-            span.background_color = Some(FOCUSED);
+            span.background_color = Some(SELECTED);
         }
     }
     line
@@ -831,11 +1011,39 @@ fn chrome_viewport(size: (usize, usize), rows: usize) -> usize {
 }
 
 pub(crate) fn overlay(frame: &mut Frame, panel: Panel) {
+    lay(frame, panel, true);
+}
+
+/// A management page's sheet: the panel over the undimmed page, with half-block caps on the
+/// desk rows just above and below it when they are clear of the top bar and the status footer.
+pub(crate) fn sheet(frame: &mut Frame, panel: Panel) {
+    let height = frame.lines.len();
+    let bottom = panel.y + panel.lines.len();
+    let caps = [
+        (panel.y.checked_sub(1).filter(|row| *row >= 2), false),
+        (Some(bottom).filter(|row| row + 3 <= height), true),
+    ];
+    for (row, below) in caps {
+        let Some(row) = row else {
+            continue;
+        };
+        frame.lines[row] = crate::atelier::overlay(
+            &frame.lines[row],
+            frame.width,
+            panel.x,
+            &crate::atelier::edge(panel.width, below),
+            style(PANEL, crate::chrome::BACKGROUND, false),
+        );
+    }
+    lay(frame, panel, false);
+}
+
+fn lay(frame: &mut Frame, panel: Panel, backdrop: bool) {
     let width = frame.width;
     for (index, line) in frame.lines.iter_mut().enumerate() {
         let mut cells = terminal::cells(line, width)
             .into_iter()
-            .map(|(style, text)| (dim(style), text))
+            .map(|(style, text)| (if backdrop { dim(style) } else { style }, text))
             .collect::<Vec<_>>();
         if let Some(panel_line) = index
             .checked_sub(panel.y)
@@ -944,11 +1152,10 @@ mod tests {
             category: "Session".into(),
             keywords: String::new(),
             footer: "⌃x c".into(),
-            status: false,
             current: false,
         }];
         let select = Select::default();
-        let view = View::new(&options, "", &[]);
+        let view = View::new(&options, "");
         let size = (32, 24);
         let panel = select_panel("Commands", &select, &options, &view, size, Layout::Palette);
         let frame = Frame {
@@ -962,7 +1169,7 @@ mod tests {
             .collect::<String>();
         assert!(row.contains("Open the selec…"), "{row}");
         assert!(row.ends_with("⌃x c      "), "{row}");
-        assert!(buffer.cell((6, 10)).unwrap().bold);
+        assert_eq!(buffer.cell((1, 10)).unwrap().symbol(), "▌");
         assert_eq!(select.hit(&view, 10, palette_viewport(size.1)), Some(0));
         let mut select = select;
         assert!(matches!(
@@ -971,45 +1178,31 @@ mod tests {
         ));
     }
 
-    fn catalog(source: &str, width: usize) -> (Vec<SelectOption>, Vec<usize>) {
-        let options = source
+    fn catalog(source: &str) -> Vec<SelectOption> {
+        source
             .lines()
             .map(|line| {
                 let fields = line.split('\t').collect::<Vec<_>>();
-                let title = if fields[1] == "Hide sidebar" && width < 120 {
-                    "Show sidebar"
-                } else {
-                    fields[1]
-                };
                 SelectOption {
                     category: fields[0].into(),
-                    status: matches!(
-                        fields[1],
-                        "Hide sidebar" | "Keep machine awake" | "Remote connection"
-                    ),
-                    title: title.into(),
+                    title: fields[1].into(),
                     description: (!fields[2].is_empty()).then(|| fields[2].into()),
                     footer: fields[3].into(),
                     keywords: fields[4].into(),
                     current: false,
                 }
             })
-            .collect::<Vec<_>>();
-        let promoted = ["Switch session", "Switch model", "Open settings"]
-            .iter()
-            .filter_map(|title| options.iter().position(|option| option.title == *title))
-            .collect();
-        (options, promoted)
+            .collect::<Vec<_>>()
     }
 
     fn render(source: &str, size: (usize, usize), keys: &[Key]) -> String {
-        let (options, promoted) = catalog(source, size.0);
+        let options = catalog(source);
         let mut select = Select::default();
         for key in keys {
-            let view = View::new(&options, &select.filter.text(), &promoted);
+            let view = View::new(&options, &select.filter.text());
             select.key(key.clone(), &view, palette_viewport(size.1));
         }
-        let view = View::new(&options, &select.filter.text(), &promoted);
+        let view = View::new(&options, &select.filter.text());
         let mut frame = Frame {
             width: size.0,
             lines: (0..size.1).map(|_| Line::new("", Ink::Normal)).collect(),
@@ -1024,27 +1217,57 @@ mod tests {
         text.chars().map(Key::Char).collect()
     }
 
+    fn column(line: &Line, needle: &str) -> Option<usize> {
+        line.text
+            .find(needle)
+            .map(|at| terminal::cell_width(&line.text[..at]))
+    }
+
     #[test]
     fn centered_palette_preserves_backdrop_and_reference_cell_insets() {
         let source = fixture("palette-catalog-session.tsv");
-        let (options, promoted) = catalog(&source, 80);
+        let options = catalog(&source);
         let size = (80, 24);
-        let view = View::new(&options, "", &promoted);
+        let view = View::new(&options, "");
         let mut select = Select::default();
         let panel = select_panel("Commands", &select, &options, &view, size, Layout::Palette);
         assert_eq!(
             (panel.x, panel.y, panel.width, panel.lines.len()),
             (1, 1, 78, 22)
         );
-        assert_eq!(panel.lines[2].text.find("Commands"), Some(3));
+        assert_eq!(column(&panel.lines[2], "Commands"), Some(3));
         assert!(panel.lines[2].text.trim_end().ends_with("esc"));
-        assert_eq!(panel.lines[5].text.find("Search"), Some(6));
-        assert_eq!(panel.lines[8].text.find("Suggested"), Some(3));
-        assert_eq!(panel.lines[10].text.find("Switch session"), Some(6));
+        assert_eq!(column(&panel.lines[5], "▌"), Some(3));
+        assert_eq!(column(&panel.lines[5], "Search"), Some(6));
+        assert!(
+            !panel
+                .lines
+                .iter()
+                .any(|line| line.text.contains("Suggested"))
+        );
+        assert_eq!(
+            column(&panel.lines[8], &crate::chrome::small_caps("View")),
+            Some(3)
+        );
+        assert_eq!(column(&panel.lines[10], "▌"), Some(1));
+        assert_eq!(column(&panel.lines[10], "Board"), Some(6));
         assert!(
             terminal::cells(&panel.lines[10], 78)
                 .iter()
-                .all(|(style, _)| style.background_color == Some(FOCUSED))
+                .all(|(style, _)| style.background_color == Some(SELECTED)),
+            "the selected row is the raised band"
+        );
+        assert!(
+            panel.lines.iter().all(|line| line
+                .spans
+                .iter()
+                .all(|(style, _)| style.background_color != Some(FOCUSED))),
+            "no row or chip is filled cobalt"
+        );
+        assert!(
+            panel.lines[21]
+                .text
+                .contains("↑↓ move · enter run · esc close")
         );
 
         let mut frame = Frame {
@@ -1066,10 +1289,40 @@ mod tests {
         assert!(panel.lines.iter().any(|line| {
             terminal::cells(line, panel.width)
                 .iter()
-                .all(|(style, _)| style.background_color == Some(FOCUSED))
+                .all(|(style, _)| style.background_color == Some(SELECTED))
         }));
         assert_eq!(palette_geometry((204, 50)), (53, 8, 98, 34));
         assert_eq!(palette_geometry((50, 9)), (1, 1, 48, 7));
+    }
+
+    #[test]
+    fn typed_letters_light_up_in_the_matching_titles() {
+        let source = fixture("palette-catalog-session.tsv");
+        let options = catalog(&source);
+        let size = (110, 50);
+        let mut select = Select::default();
+        for key in typed("swse") {
+            let view = View::new(&options, &select.filter.text());
+            select.key(key, &view, palette_viewport(size.1));
+        }
+        let view = View::new(&options, &select.filter.text());
+        let panel = select_panel("Commands", &select, &options, &view, size, Layout::Palette);
+        assert!(panel.lines[5].text.contains("swse"));
+        assert!(panel.lines[5].text.contains("match"));
+        let row = panel
+            .lines
+            .iter()
+            .find(|line| line.text.contains("Switch session"))
+            .expect("the matching command");
+        let lit = row
+            .spans
+            .iter()
+            .filter(|(style, _)| {
+                style.foreground_color == Some(INFO) && style.attributes.has(Attribute::Bold)
+            })
+            .map(|(_, text)| text.as_str())
+            .collect::<String>();
+        assert_eq!(lit.to_lowercase(), "swse");
     }
 
     #[test]

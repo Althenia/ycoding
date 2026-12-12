@@ -23,7 +23,7 @@ When sources disagree, the higher entry wins:
 6. Package-level `AGENTS.md` and `DESIGN.md`.
 7. `plans/`, proposals, release history and upstream material. These never override the entries above.
 
-Treat a user-supplied path, symbol, line number, cause or behavior claim as a hypothesis and check it against the checkout. When a premise is false, say so once with the evidence and continue on the corrected premise. Never present an assumption, a planned command or an unrun test as a result. Preserve unrelated changes in the working tree.
+Use the checkout to locate the owner of the requested behavior. A reported path or diagnosis is a lead, not a requirement to patch that location. For an explanation or review, return the evidence without editing the project. For a change, trace the contract to its consumers, choose the implementation from the evidence and preserve unrelated work. After a failure, inspect its effects and repair the cause or use another permitted approach; finish independent work in the meantime. Compare the observed result to the original condition before calling it fixed. Distinguish assumptions and unrun checks from results.
 
 ## Folder guides
 
@@ -44,7 +44,7 @@ Every crate and each folder with its own rules has an `AGENTS.md` beside its sou
 
 ### Sessions and events
 
-- Each main and subagent Session keeps its own `scratchpad.md` under the YCoding tasks directory. Reopen it on each turn and update it before the next step whenever the scope, an agreement, progress, a blocker, or a todo changes. If filesystem access is unavailable, maintain the same notes in Session context.
+- Keep working state outside the checkout in one `scratchpad.md` per main or worker Session under the YCoding tasks directory. Open it at the start of each turn, including after compaction. Record the objective and first todo, then update changed scope, decisions, owners, results, blockers and next steps before continuing or yielding. Without filesystem access keep the same state in Session context.
 
 - Admit before you execute. Prompt admission is one durable transaction (the admitted event, the pending row and the receipt) that completes before any wake. `resume: false` admits without waking ([trace](./docs/architecture.md#trace-a-prompt)).
 - Reusing a Session ID adopts the Session. Reusing an input ID returns the first admission. An input ID belongs to one Session and one input kind.

@@ -263,7 +263,7 @@ pub(crate) fn overlay(app: &App, frame: &mut Frame, size: (usize, usize)) {
             continue;
         };
         let style = if index == placed.selected {
-            dialog::style(dialog::FOCUSED_TEXT, dialog::FOCUSED, true)
+            dialog::style(dialog::INFO, dialog::SELECTED, true)
         } else {
             dialog::style(dialog::TEXT, dialog::PANEL, false)
         };

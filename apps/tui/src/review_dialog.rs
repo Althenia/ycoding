@@ -3,7 +3,7 @@ use crate::style::{Color, ContentStyle};
 use crate::{
     chrome,
     decision::Choice,
-    dialog::{self, CompactPanel, FOCUSED, FOCUSED_TEXT, PANEL, Panel, SUBDUED, TEXT, style},
+    dialog::{self, CompactPanel, INFO, PANEL, Panel, SUBDUED, TEXT, style},
     dock,
     session::{App, DecisionDraft, DecisionState},
     terminal::{self, Editor, Line},
@@ -16,6 +16,8 @@ const LABEL_COL: usize = 10;
 const VALUE_X: usize = LABEL_COL + 1;
 const ALIGNED_MIN: usize = 44;
 const ACTION_GAP: usize = 3;
+/// The columns before a choice label: the focus bar, a space, the radio mark and a space.
+const MARK: usize = 4;
 
 struct Button {
     columns: Range<usize>,
@@ -24,18 +26,27 @@ struct Button {
     ink: ContentStyle,
 }
 
-fn buttons(actions: &[&str], selected: Option<usize>, width: usize) -> Vec<Vec<Button>> {
+fn buttons(
+    actions: &[&str],
+    keys: &[Option<String>],
+    selected: Option<usize>,
+    width: usize,
+) -> Vec<Vec<Button>> {
     let mut rows = Vec::<Vec<Button>>::new();
     let mut end = 0;
     for (index, action) in actions.iter().enumerate() {
+        let label = match keys.get(index).cloned().flatten() {
+            Some(key) => format!("[{key}] {action}"),
+            None => (*action).to_owned(),
+        };
         let ink = if selected != Some(index) {
             style(TEXT, PANEL, false)
         } else if matches!(*action, "Deny" | "Reject question" | "Stop") {
-            style(chrome::DESTRUCTIVE_TEXT, chrome::ERROR, true)
+            style(chrome::ERROR, PANEL, true)
         } else {
-            style(FOCUSED_TEXT, FOCUSED, true)
+            style(INFO, PANEL, true)
         };
-        let lines = wrap(action, width.max(1));
+        let lines = wrap(&label, width.max(1));
         let inner = lines
             .iter()
             .map(|line| terminal::cell_width(line))
@@ -337,49 +348,55 @@ fn options(choices: &[Choice], focused: Option<usize>, width: usize) -> (Vec<Hit
             (index, choice.selected, label, description)
         })
         .collect::<Vec<_>>();
+    let room = width.saturating_sub(MARK);
     let label_w = listed
         .iter()
         .map(|(_, _, label, _)| terminal::cell_width(label))
         .max()
         .unwrap_or(0)
-        .min(width / 2);
-    let beside = label_w + 3 + 12 <= width;
+        .min(room / 2);
+    let beside = label_w + 3 + 12 <= room;
     let subdued = style(SUBDUED, PANEL, false);
     let mut rows = Vec::new();
     let mut focus = None;
     for (index, selected, label, description) in listed {
-        let ink = if selected {
-            style(FOCUSED_TEXT, FOCUSED, true)
-        } else if focused == Some(index) {
-            style(TEXT, chrome::BAND, true)
-        } else {
-            style(TEXT, PANEL, false)
-        };
-        if focused == Some(index) {
+        let here = focused == Some(index);
+        let ink = style(TEXT, PANEL, selected || here);
+        if here {
             focus = Some(rows.len());
         }
         let hit = focused.map(|_| index);
-        let labels = wrap(&label, if beside { label_w.max(1) } else { width });
+        let labels = wrap(&label, if beside { label_w.max(1) } else { room.max(1) });
         let descriptions = if beside && !description.is_empty() {
-            wrap(&description, width - label_w - 3)
+            wrap(&description, room - label_w - 3)
         } else {
             Vec::new()
         };
         for line in 0..labels.len().max(descriptions.len()) {
             let mut cells = Vec::new();
+            if line == 0 {
+                if here {
+                    cells.push((0, "▌".to_owned(), style(INFO, PANEL, false)));
+                }
+                cells.push((
+                    2,
+                    if selected { "●" } else { "○" }.to_owned(),
+                    style(if selected { TEXT } else { SUBDUED }, PANEL, false),
+                ));
+            }
             if let Some(text) = labels.get(line) {
-                cells.push((0, text.clone(), ink));
+                cells.push((MARK, text.clone(), ink));
             }
             if let Some(text) = descriptions.get(line) {
-                cells.push((label_w + 3, text.clone(), subdued));
+                cells.push((MARK + label_w + 3, text.clone(), subdued));
             }
             rows.push((cells, hit));
         }
         if !beside && !description.is_empty() {
             rows.extend(
-                wrap(&description, width)
+                wrap(&description, room.max(1))
                     .into_iter()
-                    .map(|line| (vec![(0, line, subdued)], hit)),
+                    .map(|line| (vec![(MARK, line, subdued)], hit)),
             );
         }
     }
@@ -537,10 +554,18 @@ pub(crate) fn layout(app: &App, size: (usize, usize)) -> Layout {
             "guardrail" | "permission" | "recovery"
         )
     }) {
-        chrome::WARNING
+        chrome::ERROR
     } else {
         chrome::INFO
     };
+    let gate =
+        draft.is_some_and(|draft| matches!(draft.request.category(), "guardrail" | "permission"));
+    let kind = if gate {
+        format!("◆ {kind}")
+    } else {
+        kind.to_owned()
+    };
+    let kind = kind.as_str();
     let kind_text = terminal::trim_cells(kind, title_room);
     let mut heading = vec![(left, kind_text.clone(), style(accent, PANEL, true))];
     if let Some(context) = &context {
@@ -557,11 +582,7 @@ pub(crate) fn layout(app: &App, size: (usize, usize)) -> Layout {
             terminal::cell_width(&header) + terminal::cell_width(label) + 3 <= title_room
         }) {
             let badge_w = terminal::cell_width(&label);
-            heading.push((
-                esc - badge_w - 2,
-                label,
-                style(badge_fg, chrome::BAND, true),
-            ));
+            heading.push((esc - badge_w - 2, label, style(badge_fg, PANEL, true)));
         }
     }
     if esc > left {
@@ -581,7 +602,24 @@ pub(crate) fn layout(app: &App, size: (usize, usize)) -> Layout {
             &[]
         };
         let selected = editable.then_some(draft.selected).flatten();
-        let button_rows = buttons(actions, selected, content);
+        let keys = actions
+            .iter()
+            .map(|action| {
+                crate::sheet::GATE_BINDINGS
+                    .iter()
+                    .find(|(label, _)| label == action)
+                    .filter(|_| draft.structured.is_none() && !draft.request.plain_answer)
+                    .and_then(|(_, binding)| {
+                        let shown = app.keymap.display(binding);
+                        shown
+                            .split(", ")
+                            .next()
+                            .filter(|key| !key.is_empty())
+                            .map(str::to_owned)
+                    })
+            })
+            .collect::<Vec<_>>();
+        let button_rows = buttons(actions, &keys, selected, content);
         let read_only = match state {
             DecisionState::Settled => Some("Read-only · request settled"),
             DecisionState::Uncertain => Some("Read-only · outcome uncertain"),
@@ -648,10 +686,9 @@ pub(crate) fn layout(app: &App, size: (usize, usize)) -> Layout {
             usize::from(heading_rows > 0 && (need_d > 0 || need_o > 0)),
         );
         let gap_actions = take(&mut free, usize::from(part_need > 0 && choice_need > 0));
-        let gap_hint = take(
-            &mut free,
-            usize::from(hint > 0 && (need_d > 0 || need_o > 0)),
-        );
+        let kept = (need_d - d) + (need_o - o) + usize::from(gate);
+        let hint_gap = hint > 0 && (need_d > 0 || need_o > 0) && (!gate || free > kept);
+        let gap_hint = take(&mut free, usize::from(hint_gap));
         d += take(&mut free, need_d - d);
         o += take(&mut free, need_o - o);
         let top_rule = take(&mut free, 1);
@@ -813,6 +850,11 @@ pub(crate) fn layout(app: &App, size: (usize, usize)) -> Layout {
         lines.resize_with(lines.len() + bottom, blank);
     } else if max_height > 0 {
         lines.push(dialog::row(width, heading));
+    }
+    if width >= 30 && draft.is_some() {
+        for line in &mut lines {
+            line.selectable = terminal::SelectionArea::Text(2..width - 2);
+        }
     }
     let panel = Panel {
         x: 0,

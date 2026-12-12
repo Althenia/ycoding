@@ -6,19 +6,22 @@ use gpui::{
 };
 
 use crate::ui::{self, Intent, PendingDelivery, PendingInputAction, Read};
+mod desk;
 mod project_page;
 mod team_page;
+mod transcript_focus;
 mod transcript_notice;
 mod transcript_selection;
 mod usage_page;
+mod workspace_page;
 pub use crate::view::RailFilter;
 pub use crate::view::RequestKey;
+pub(crate) use desk::segmented;
+pub use transcript_focus::{Folio, focus_sheet, gate_decision, running_tool};
 pub use transcript_selection::TranscriptUi;
 use transcript_selection::{
     Scope, Scoper, TranscriptText, bubble_click, feedback_view, message_overlay, tracker,
 };
-
-pub(crate) const ACTIVITY_RAIL_WIDTH: f32 = 80.;
 
 pub(crate) trait SceneProbe: ParentElement + Sized {
     fn scene_probe(self, _name: &str) -> Self {
@@ -104,7 +107,7 @@ fn action_button_with_context(
         .py_1()
         .rounded_sm()
         .cursor_pointer()
-        .focus_visible(|style| style.underline())
+        .focus_visible(|style| style.shadow(desk::focus_ring()))
         .child(body)
         .on_key_down(move |event, _, cx| {
             if event.keystroke.key == "enter" || event.keystroke.key == "space" {
@@ -116,86 +119,6 @@ fn action_button_with_context(
             activate(cx);
             cx.stop_propagation();
         })
-}
-
-pub fn navigation(state: &ui::State, submit: Rc<dyn Fn(Intent)>) -> Stateful<Div> {
-    navigation_with_palette(
-        state,
-        submit,
-        crate::presentation::shell_palette("dark", true),
-    )
-}
-
-fn navigation_with_palette(
-    state: &ui::State,
-    submit: Rc<dyn Fn(Intent)>,
-    palette: crate::presentation::ShellPalette,
-) -> Stateful<Div> {
-    let mut bar = div()
-        .id("navigation")
-        .scene_probe("activity-rail")
-        .role(Role::Group)
-        .aria_label("Navigation")
-        .flex()
-        .flex_col()
-        .flex_none()
-        .items_center()
-        .w(gpui::px(ACTIVITY_RAIL_WIDTH))
-        .gap_1()
-        .py_2()
-        .border_r_1()
-        .border_color(rgb(palette.subtle))
-        .bg(rgb(palette.chrome));
-    for page in crate::view::ACTIVITY_DESTINATIONS {
-        let name = crate::view::PageLabel::label(page);
-        let navigate = submit.clone();
-        if page == ui::Page::Settings {
-            bar = bar.child(div().flex_1());
-        }
-        let current = state.page == page;
-        bar = bar.child(
-            action_button(
-                format!("navigation-{name}"),
-                name.into(),
-                name.into(),
-                Some(current),
-                Rc::new(move || navigate(Intent::Show(page))),
-            )
-            .debug_selector(|| format!("activity-destination-{name}"))
-            .relative()
-            .flex()
-            .flex_none()
-            .items_center()
-            .justify_center()
-            .w(gpui::px(72.))
-            .min_h(gpui::px(56.))
-            .rounded(gpui::px(6.))
-            .border_2()
-            .border_color(gpui::transparent_black())
-            .text_size(gpui::px(12.))
-            .text_color(rgb(palette.secondary_ink))
-            .when(!current, |button| {
-                button.hover(move |style| style.bg(rgb(palette.hover)).text_color(rgb(palette.ink)))
-            })
-            .focus_visible(move |style| style.border_color(rgb(palette.focus)))
-            .when(current, |button| {
-                button
-                    .bg(rgb(palette.current))
-                    .text_color(rgb(palette.current_ink))
-                    .child(
-                        div()
-                            .absolute()
-                            .left_0()
-                            .top_2()
-                            .bottom_2()
-                            .w(gpui::px(2.))
-                            .rounded_full()
-                            .bg(rgb(palette.current_ink)),
-                    )
-            }),
-        );
-    }
-    bar
 }
 
 pub fn connection_banner(state: &ui::State, submit: Rc<dyn Fn(Intent)>) -> impl IntoElement {
@@ -232,54 +155,9 @@ pub fn connection_banner(state: &ui::State, submit: Rc<dyn Fn(Intent)>) -> impl 
     panel
 }
 
-pub fn workspace_shell(
-    state: &ui::State,
-    focus: &FocusHandle,
-    submit: Rc<dyn Fn(Intent)>,
-    rail: AnyElement,
-    content: AnyElement,
-    palette: crate::presentation::ShellPalette,
-) -> impl IntoElement {
-    div()
-        .track_focus(focus)
-        .flex()
-        .flex_col()
-        .size_full()
-        .on_key_down(|event, window, cx| {
-            if event.keystroke.key == "tab" {
-                if event.keystroke.modifiers.shift {
-                    window.focus_prev(cx);
-                } else {
-                    window.focus_next(cx);
-                }
-                cx.stop_propagation();
-            }
-        })
-        .child(
-            div()
-                .flex()
-                .flex_1()
-                .min_h_0()
-                .child(navigation_with_palette(state, submit.clone(), palette))
-                .child(rail)
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .flex_1()
-                        .min_w_0()
-                        .min_h_0()
-                        .child(connection_banner(state, submit))
-                        .child(content),
-                ),
-        )
-}
-
 pub(crate) const SHELL_INLINE_INSET: f32 = 16.;
 const CONVERSATION_INLINE_GUTTER: f32 = 48.;
 const CONVERSATION_SCROLL_CLEARANCE: f32 = 6.;
-pub(crate) const CONVERSATION_OUTER_MAX: f32 =
-    1024. + 2. * CONVERSATION_INLINE_GUTTER + CONVERSATION_SCROLL_CLEARANCE;
 
 pub(crate) fn conversation_inset() -> Div {
     let inset = CONVERSATION_INLINE_GUTTER - SHELL_INLINE_INSET;
@@ -410,27 +288,30 @@ fn user_bubble_shell(id: &str, palette: crate::presentation::ShellPalette) -> Di
         .gap_1()
         .max_w(px(672.))
         .min_w_0()
-        .px_3()
-        .py_2()
+        .px_4()
+        .py_3()
         .rounded(px(12.))
         .bg(rgb(palette.current))
+        .text_size(px(14.))
+        .line_height(px(22.))
         .text_color(rgb(palette.ink))
 }
 
 pub fn workspace_rows(
     state: &ui::State,
     submit: Rc<dyn Fn(Intent)>,
-    width: gpui::Pixels,
+    _width: gpui::Pixels,
     composer: Option<AnyElement>,
     open_request: Option<Rc<dyn Fn(RequestKey)>>,
     palette: crate::presentation::ShellPalette,
+    animate: bool,
 ) -> AnyElement {
     if state.page == ui::Page::Usage {
         return usage_page::Page {
             state: state.clone(),
             submit,
             palette,
-            width,
+            animate,
         }
         .into_any_element();
     }
@@ -443,78 +324,29 @@ pub fn workspace_rows(
             .child(team_page::Page {
                 state: state.clone(),
                 submit,
-                width,
+                palette,
                 open_request,
             })
             .children(composer)
             .into_any_element();
     }
-    let mut panel = div()
-        .id("workspace-rows")
-        .role(Role::Group)
-        .aria_label("Workspace")
-        .flex()
-        .flex_col()
-        .min_h_0()
-        .gap_2()
-        .overflow_y_scroll();
-    let (rows, actionable_revision) = match &state.workspace {
-        Read::Unavailable => return panel.child("Workspace unavailable.").into_any_element(),
-        Read::Loading => return panel.child("Loading workspace…").into_any_element(),
-        Read::Failed(error) => {
-            return panel
-                .child(crate::view::safe_text(error))
-                .into_any_element();
+    if state.page == ui::Page::Workspaces {
+        return workspace_page::Catalog {
+            state: state.clone(),
+            submit,
+            palette,
         }
-        Read::Ready(_) => match crate::view::displayable_at(&state.workspace, &state.connection) {
-            Some(pair) => pair,
-            None => return panel.child("Workspace unavailable.").into_any_element(),
-        },
-    };
-    if state.page == ui::Page::Projects
-        && let Some((projects, project_rev)) =
-            crate::view::displayable_at(&state.projects, &state.connection)
-        && !projects.is_empty()
-    {
-        panel = panel.child(project_page::boards(state, projects, project_rev, &submit));
-        if rows.is_empty() {
-            return panel.into_any_element();
+        .into_any_element();
+    }
+    if state.page == ui::Page::Projects {
+        return project_page::Page {
+            state: state.clone(),
+            submit,
+            palette,
         }
+        .into_any_element();
     }
-    if rows.is_empty() {
-        return panel
-            .child("Nothing was reported for this view.")
-            .into_any_element();
-    }
-    for (index, row) in rows.iter().enumerate() {
-        let title = crate::view::safe_text(&row.title);
-        panel = panel
-            .child(title.clone())
-            .child(crate::view::display(&row.details));
-        if let Some(id) = &row.session_id {
-            let button_id = format!("workspace-session-{index}");
-            let label = format!("Open Session: {title}");
-            if let Some(revision) = actionable_revision {
-                let session_id = id.clone();
-                let action = submit.clone();
-                panel = panel.child(action_button(
-                    button_id,
-                    "Open Session".into(),
-                    label,
-                    None,
-                    Rc::new(move || {
-                        action(Intent::SelectSession {
-                            revision,
-                            session_id: session_id.clone(),
-                        })
-                    }),
-                ));
-            } else {
-                panel = panel.child(disabled_button(button_id, "Open Session", label));
-            }
-        }
-    }
-    panel.into_any_element()
+    workspace_page::page(state, submit, palette)
 }
 
 pub(crate) fn request_label(request: &ui::PendingRequest) -> String {
@@ -639,13 +471,8 @@ pub(crate) fn dots_origin_badge(
         .id(id)
         .flex_none()
         .self_center()
-        .px_2()
-        .py(px(1.))
-        .rounded_full()
-        .border_1()
-        .border_color(rgb(palette.field_edge))
-        .bg(rgb(palette.raised))
-        .text_size(px(12.))
+        .font_family("Menlo")
+        .text_size(px(11.))
         .text_color(rgb(palette.secondary_ink))
         .child("Dots")
 }
@@ -664,13 +491,8 @@ pub(crate) fn dot_thread_badge(
         .id(owned)
         .flex_none()
         .self_center()
-        .px_2()
-        .py(px(1.))
-        .rounded_full()
-        .border_1()
-        .border_color(rgb(palette.subtle))
-        .bg(rgb(palette.raised))
-        .text_size(px(12.))
+        .font_family("Menlo")
+        .text_size(px(11.))
         .text_color(rgb(palette.secondary_ink))
         .child("Dot")
 }
@@ -681,13 +503,13 @@ pub(crate) fn dot_status_badge(
     palette: crate::presentation::ShellPalette,
 ) -> Stateful<Div> {
     let owned = id.to_owned();
-    let (bg, border, ink) = match status {
-        "Active" => (palette.current, palette.green_graphic, palette.current_ink),
+    let (dot, ink) = match status {
+        "Active" => (palette.success_graphic, palette.success_ink),
         "Waiting on approval" | "Waiting on input" => {
-            (palette.raised, palette.amber_graphic, palette.ink)
+            (palette.accent_graphic, palette.accent_graphic)
         }
-        "Error" => (palette.raised, palette.coral_graphic, palette.ink),
-        _ => (palette.raised, palette.subtle, palette.secondary_ink),
+        "Error" => (palette.danger_graphic, palette.danger_ink),
+        _ => (palette.subtle, palette.secondary_ink),
     };
     div()
         .scene_probe(&owned)
@@ -696,17 +518,17 @@ pub(crate) fn dot_status_badge(
             move || selector.clone()
         })
         .id(owned)
+        .flex()
         .flex_none()
         .self_center()
-        .px_2()
-        .py(px(1.))
-        .rounded_full()
-        .border_1()
-        .border_color(rgb(border))
-        .bg(rgb(bg))
+        .items_center()
+        .gap(px(6.))
+        .font_family("Menlo")
         .text_size(px(12.))
+        .font_weight(gpui::FontWeight::BOLD)
         .text_color(rgb(ink))
-        .child(status.to_owned())
+        .child(div().size(px(6.)).rounded_full().bg(rgb(dot)))
+        .child(status.to_lowercase())
 }
 
 pub fn dot_thread_turns(
@@ -873,8 +695,8 @@ pub fn dot_thread_turns(
                             ),
                             Some(code) => (
                                 format!("Failed · exit {code}"),
-                                palette.coral_graphic,
-                                palette.coral_graphic,
+                                palette.danger_graphic,
+                                palette.danger_graphic,
                             ),
                             None => ("Running".to_owned(), palette.subtle, palette.secondary_ink),
                         };
@@ -893,7 +715,7 @@ pub fn dot_thread_turns(
                                 .px_3()
                                 .py_2()
                                 .rounded(px(6.))
-                                .bg(rgb(palette.raised))
+                                .bg(rgb(palette.sheet))
                                 .border_1()
                                 .border_color(rgb(border_color))
                                 .child(
@@ -954,7 +776,7 @@ pub fn dot_thread_turns(
                             .px_3()
                             .py_2()
                             .rounded(px(6.))
-                            .bg(rgb(palette.raised))
+                            .bg(rgb(palette.sheet))
                             .border_1()
                             .border_color(rgb(palette.subtle))
                             .child(
@@ -1018,7 +840,7 @@ pub fn dot_thread_turns(
                             .px_2()
                             .py(px(3.))
                             .rounded(px(4.))
-                            .bg(rgb(palette.raised))
+                            .bg(rgb(palette.sheet))
                             .text_size(px(12.))
                             .text_color(rgb(palette.secondary_ink));
                         activity = if reasoning {
@@ -1103,475 +925,6 @@ pub fn dot_thread_turns(
         .min_w_0()
         .overflow_y_scroll()
         .child(conversation_inset().child(track))
-}
-
-pub fn dot_threads_rail(
-    state: &ui::State,
-    submit: Rc<dyn Fn(Intent)>,
-    palette: crate::presentation::ShellPalette,
-) -> impl IntoElement {
-    let mut panel = div()
-        .id("dot-threads-rail")
-        .scene_probe("dot-threads-rail")
-        .debug_selector(|| "dot-threads-rail".into())
-        .role(Role::Group)
-        .aria_label("Dot threads")
-        .flex()
-        .flex_col()
-        .gap_2()
-        .min_h_0()
-        .flex_1()
-        .overflow_y_scroll();
-    let actionable_revision = match &state.dot_threads {
-        Read::Unavailable => {
-            let text = if state.connection.revision().is_some() {
-                "Dot threads unavailable. Enable Dots access to browse cloud threads."
-            } else {
-                "Dot threads unavailable."
-            };
-            return panel.child(
-                div()
-                    .text_size(px(12.))
-                    .text_color(rgb(palette.secondary_ink))
-                    .child(text),
-            );
-        }
-        Read::Loading => {
-            return panel.child(
-                div()
-                    .text_size(px(12.))
-                    .text_color(rgb(palette.secondary_ink))
-                    .child("Loading Dot threads…"),
-            );
-        }
-        Read::Failed(error) => {
-            return panel.child(
-                div()
-                    .text_size(px(12.))
-                    .text_color(rgb(palette.coral_graphic))
-                    .child(crate::view::safe_text(error)),
-            );
-        }
-        Read::Ready(_) => {
-            match crate::view::displayable_at(&state.dot_threads, &state.connection) {
-                Some((_, revision)) => revision,
-                None => {
-                    return panel.child(
-                        div()
-                            .text_size(px(12.))
-                            .text_color(rgb(palette.secondary_ink))
-                            .child("Dot threads unavailable."),
-                    );
-                }
-            }
-        }
-    };
-    let groups = crate::view::displayable_grouped_dot_threads(state);
-    if groups.is_empty() {
-        let message = if state.dot_threads_search.trim().is_empty() {
-            "No Dot threads yet."
-        } else {
-            "No Dot threads match your search."
-        };
-        return panel.child(
-            div()
-                .text_size(px(12.))
-                .text_color(rgb(palette.secondary_ink))
-                .child(message),
-        );
-    }
-    let sections: [(&str, &str, &[&ui::DotThreadSummary], bool, bool); 3] = [
-        ("pinned", "Pinned", &groups.pinned, true, false),
-        ("active", "Active", &groups.active, false, false),
-        ("archived", "Archived", &groups.archived, false, true),
-    ];
-    for (section_key, heading, threads, is_pinned, is_archived) in sections {
-        if threads.is_empty() {
-            continue;
-        }
-        let section_id = format!("dot-threads-section-{section_key}");
-        let mut group = div()
-            .id(section_id.clone())
-            .scene_probe(&section_id)
-            .debug_selector({
-                let selector = section_id.clone();
-                move || selector.clone()
-            })
-            .role(Role::Group)
-            .aria_label(format!("{heading} Dot threads"))
-            .flex()
-            .flex_col()
-            .gap_1()
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .px_1()
-                    .text_size(px(12.))
-                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                    .text_color(rgb(palette.secondary_ink))
-                    .child(format!("{heading} ({})", threads.len())),
-            );
-        for thread in threads {
-            let thread_id = thread.thread_id.clone();
-            let selected = state.dot_thread.as_ref().is_some_and(|active| {
-                active.thread_id == thread_id
-                    && actionable_revision.is_none_or(|revision| active.revision == revision)
-            });
-            let title = crate::view::safe_text(thread.title());
-            let status_label = thread.status_label();
-            let label = match status_label {
-                Some(status) => format!("{title}, Dot thread, {status}"),
-                None => format!("{title}, Dot thread"),
-            };
-            let pin_label = crate::view::dot_thread_pin_label(&title, is_pinned);
-            let archive_label = crate::view::dot_thread_archive_label(&title, is_archived);
-            let open_control = if actionable_revision.is_some() {
-                let open = submit.clone();
-                let open_id = thread_id.clone();
-                action_button(
-                    format!("dot-thread-{thread_id}"),
-                    title.clone(),
-                    label,
-                    Some(selected),
-                    Rc::new(move || open(Intent::OpenDotThread(open_id.clone()))),
-                )
-            } else {
-                disabled_button(format!("dot-thread-{thread_id}"), &title, label)
-            };
-            let mut row = div()
-                .scene_probe(&format!("dot-thread-row-{thread_id}"))
-                .flex()
-                .flex_col()
-                .relative()
-                .min_w_0()
-                .gap_1()
-                .px_2()
-                .py_1()
-                .rounded(gpui::px(6.))
-                .when(selected, |row| {
-                    row.bg(rgb(palette.current))
-                        .text_color(rgb(palette.current_ink))
-                        .child(
-                            div()
-                                .absolute()
-                                .left_0()
-                                .top_2()
-                                .bottom_2()
-                                .w(gpui::px(2.))
-                                .rounded_full()
-                                .bg(rgb(palette.current_ink)),
-                        )
-                })
-                .when(!selected, |row| {
-                    row.hover(move |style| style.bg(rgb(palette.hover)))
-                })
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .min_w_0()
-                        .gap_1()
-                        .child(open_control.flex_1().min_w_0())
-                        .child(dot_thread_badge(
-                            &format!("dot-thread-badge-{}", thread.thread_id),
-                            palette,
-                        )),
-                );
-            let mut meta_bar = div().flex().items_center().flex_wrap().gap_1().pl_2();
-            if let Some(status) = status_label {
-                meta_bar = meta_bar.child(dot_status_badge(
-                    &format!("dot-thread-status-{}", thread.thread_id),
-                    status,
-                    palette,
-                ));
-            }
-            let pin_text = if is_pinned { "Unpin" } else { "Pin" };
-            let archive_text = if is_archived { "Unarchive" } else { "Archive" };
-            let pin_control = if actionable_revision.is_some() {
-                let pin_submit = submit.clone();
-                let pin_id = thread_id.clone();
-                action_button(
-                    format!("pin-dot-thread-{}", thread.thread_id),
-                    pin_text.into(),
-                    pin_label,
-                    Some(is_pinned),
-                    Rc::new(move || {
-                        pin_submit(Intent::PinDotThread {
-                            thread_id: pin_id.clone(),
-                            pinned: !is_pinned,
-                        })
-                    }),
-                )
-            } else {
-                disabled_button(
-                    format!("pin-dot-thread-{}", thread.thread_id),
-                    pin_text,
-                    pin_label,
-                )
-            };
-            let archive_control = if actionable_revision.is_some() {
-                let archive_submit = submit.clone();
-                let archive_id = thread_id.clone();
-                action_button(
-                    format!("archive-dot-thread-{}", thread.thread_id),
-                    archive_text.into(),
-                    archive_label,
-                    Some(is_archived),
-                    Rc::new(move || {
-                        archive_submit(Intent::ArchiveDotThread {
-                            thread_id: archive_id.clone(),
-                            archived: !is_archived,
-                        })
-                    }),
-                )
-            } else {
-                disabled_button(
-                    format!("archive-dot-thread-{}", thread.thread_id),
-                    archive_text,
-                    archive_label,
-                )
-            };
-            meta_bar = meta_bar
-                .child(
-                    pin_control
-                        .text_size(px(12.))
-                        .text_color(rgb(palette.secondary_ink)),
-                )
-                .child(
-                    archive_control
-                        .text_size(px(12.))
-                        .text_color(rgb(palette.secondary_ink)),
-                );
-            row = row.child(meta_bar);
-            group = group.child(row);
-        }
-        panel = panel.child(group);
-    }
-    panel
-}
-
-pub fn session_rail(
-    state: &ui::State,
-    searched: bool,
-    filter: RailFilter,
-    submit: Rc<dyn Fn(Intent)>,
-    set_filter: Rc<dyn Fn(RailFilter)>,
-    palette: crate::presentation::ShellPalette,
-) -> impl IntoElement {
-    let mut panel = div()
-        .id("session-rail")
-        .role(Role::Group)
-        .aria_label("Sessions")
-        .flex()
-        .flex_col()
-        .gap_2()
-        .min_h_0()
-        .flex_1()
-        .overflow_y_scroll();
-    let reconnecting = matches!(state.connection.phase, ui::ConnectionPhase::Reconnecting);
-    let (page, actionable_revision) = match &state.sessions {
-        Read::Failed(_) => {
-            if state.connection.revision().is_some() {
-                let new_chat = submit.clone();
-                panel = panel.child(action_button(
-                    "new-chat".into(),
-                    "New Chat".into(),
-                    "New Chat".into(),
-                    None,
-                    Rc::new(move || new_chat(Intent::NewChat)),
-                ));
-            } else if reconnecting {
-                panel = panel.child(disabled_button(
-                    "new-chat".into(),
-                    "New Chat",
-                    "New Chat".into(),
-                ));
-            }
-            return panel.child("Sessions could not be read. Check the connection and refresh.");
-        }
-        Read::Ready(_) => {
-            let pair = crate::view::displayable_at(&state.sessions, &state.connection);
-            if state.connection.revision().is_some() && pair.is_some_and(|(_, rev)| rev.is_some()) {
-                let new_chat = submit.clone();
-                panel = panel.child(action_button(
-                    "new-chat".into(),
-                    "New Chat".into(),
-                    "New Chat".into(),
-                    None,
-                    Rc::new(move || new_chat(Intent::NewChat)),
-                ));
-            } else if state.connection.revision().is_some() || reconnecting {
-                panel = panel.child(disabled_button(
-                    "new-chat".into(),
-                    "New Chat",
-                    "New Chat".into(),
-                ));
-            }
-            match pair {
-                Some(pair) => pair,
-                None => return panel.child("Sessions unavailable."),
-            }
-        }
-        Read::Loading => {
-            if state.connection.revision().is_some() {
-                let new_chat = submit.clone();
-                panel = panel.child(action_button(
-                    "new-chat".into(),
-                    "New Chat".into(),
-                    "New Chat".into(),
-                    None,
-                    Rc::new(move || new_chat(Intent::NewChat)),
-                ));
-            } else if reconnecting {
-                panel = panel.child(disabled_button(
-                    "new-chat".into(),
-                    "New Chat",
-                    "New Chat".into(),
-                ));
-            }
-            return panel.child("Loading Sessions…");
-        }
-        Read::Unavailable => {
-            if state.connection.revision().is_some() {
-                let new_chat = submit.clone();
-                panel = panel.child(action_button(
-                    "new-chat".into(),
-                    "New Chat".into(),
-                    "New Chat".into(),
-                    None,
-                    Rc::new(move || new_chat(Intent::NewChat)),
-                ));
-                return panel.child("Loading Sessions…");
-            }
-            if reconnecting {
-                panel = panel.child(disabled_button(
-                    "new-chat".into(),
-                    "New Chat",
-                    "New Chat".into(),
-                ));
-            }
-            return panel.child("Sessions unavailable.");
-        }
-    };
-    let rail = crate::view::rail(&page.items, searched, filter);
-    let footer = crate::view::rail_footer(rail.counts[0].1, page.next.is_some(), false);
-    let mut filters = div().flex().flex_wrap().gap_1();
-    for button in crate::view::filter_buttons(&rail, filter) {
-        let change = set_filter.clone();
-        filters = filters.child(action_button(
-            format!("session-filter-{}", button.filter.label()),
-            button.text,
-            button.label,
-            Some(button.pressed),
-            Rc::new(move || change(button.filter)),
-        ));
-    }
-    panel = panel.child(filters);
-    if let Some(empty) = rail.empty {
-        panel = panel.child(empty);
-    }
-    for section in rail.sections {
-        panel = panel.child(section.key.label());
-        for entry in section.entries {
-            let session_id = entry.row.id.clone();
-            let selected = state
-                .chat
-                .session
-                .as_ref()
-                .is_some_and(|session| session.id == entry.row.id);
-            let title = crate::view::safe_text(&entry.row.title);
-            let row_label = crate::view::safe_text(&entry.label);
-            let pin_text = if entry.row.pinned { "Unpin" } else { "Pin" };
-            let pin_label = crate::view::safe_text(&crate::view::pin_label(entry.row));
-            let (select_control, pin_control) = if let Some(revision) = actionable_revision {
-                let select = submit.clone();
-                let open_id = session_id.clone();
-                let intent = crate::view::pin_intent(revision, entry.row);
-                let pin = submit.clone();
-                (
-                    action_button(
-                        format!("session-{session_id}"),
-                        title,
-                        row_label,
-                        Some(selected),
-                        Rc::new(move || {
-                            select(Intent::SelectSession {
-                                revision,
-                                session_id: open_id.clone(),
-                            })
-                        }),
-                    ),
-                    action_button(
-                        format!("pin-{}", entry.row.id),
-                        pin_text.into(),
-                        pin_label,
-                        None,
-                        Rc::new(move || pin(intent.clone())),
-                    ),
-                )
-            } else {
-                (
-                    disabled_button(format!("session-{session_id}"), &title, row_label),
-                    disabled_button(format!("pin-{}", entry.row.id), pin_text, pin_label),
-                )
-            };
-            let row = div()
-                .scene_probe(&format!("session-list-row-{session_id}"))
-                .flex()
-                .items_center()
-                .relative()
-                .min_w_0()
-                .gap_2()
-                .when(selected, |row| {
-                    row.rounded(gpui::px(6.))
-                        .bg(rgb(palette.current))
-                        .text_color(rgb(palette.current_ink))
-                        .child(
-                            div()
-                                .absolute()
-                                .left_0()
-                                .top_2()
-                                .bottom_2()
-                                .w(gpui::px(2.))
-                                .rounded_full()
-                                .bg(rgb(palette.current_ink)),
-                        )
-                })
-                .child(select_control.flex_1().min_w_0())
-                .when(
-                    entry.row.origin.as_deref() == Some("dots-executor"),
-                    |row| row.child(dots_origin_badge(&entry.row.id, palette)),
-                )
-                .child(pin_control);
-            panel = panel.child(row);
-        }
-    }
-    if let Some(archived) = rail.archived {
-        panel = panel.child(archived);
-    }
-    if let (Some(cursor), Some((loaded, more))) = (&page.next, footer) {
-        let more_control = if let Some(revision) = actionable_revision {
-            let next = cursor.clone();
-            action_button(
-                "more-sessions".into(),
-                more.into(),
-                "Load more Sessions".into(),
-                None,
-                Rc::new(move || {
-                    submit(Intent::MoreSessions {
-                        revision,
-                        cursor: next.clone(),
-                    })
-                }),
-            )
-        } else {
-            disabled_button("more-sessions".into(), more, "Load more Sessions".into())
-        };
-        panel = panel.child(loaded).child(more_control);
-    }
-    panel
 }
 
 pub fn pending_inputs(
@@ -1664,6 +1017,7 @@ pub fn transcript(
     save_attachment: Rc<dyn Fn(u64, String, String, String)>,
     interaction: &TranscriptUi,
 ) -> impl IntoElement {
+    let bottom_inset = interaction.take_bottom_inset();
     interaction.begin(
         state
             .chat
@@ -1699,7 +1053,8 @@ pub fn transcript(
                     submit,
                     save_attachment,
                     interaction,
-                ))),
+                )))
+                .child(div().flex_none().h(px(bottom_inset))),
         )
         .children(overlay)
         .children(feedback_view(interaction, palette))
@@ -1719,49 +1074,13 @@ fn transcript_rows(
         .debug_selector(|| "conversation-track".into())
         .flex()
         .flex_col()
-        .gap_2()
+        .gap_4()
         .w_full()
-        .min_w_0();
-    let display_phase = matches!(
-        state.connection.phase,
-        ui::ConnectionPhase::Reconnecting | ui::ConnectionPhase::Ready { .. }
-    );
-    if let Some(history) = state.chat.transcript_pages.as_ref().filter(|history| {
-        display_phase
-            && state.chat.selected_session.as_deref() == Some(&history.page.session)
-            && matches!(&state.chat.transcript, Read::Ready(transcript) if transcript.revision == history.revision)
-    }) {
-        let actionable = state.connection.revision() == Some(history.revision)
-            && state.connection.generation == history.generation;
-        if let Some(error) = &history.error {
-            panel = panel.child(crate::view::safe_text(error));
-        }
-        if let Some(cursor) = &history.page.before {
-            if history.loading {
-                panel = panel.child("Reading older history…");
-            } else if actionable {
-                let intent = Intent::MoreTranscript {
-                    revision: history.revision,
-                    session_id: history.page.session.clone(),
-                    cursor: cursor.clone(),
-                };
-                let submit = submit.clone();
-                panel = panel.child(action_button(
-                    "more-transcript".into(),
-                    "Load older messages".into(),
-                    "Load older messages".into(),
-                    None,
-                    Rc::new(move || submit(intent.clone())),
-                ));
-            } else {
-                panel = panel.child(disabled_button(
-                    "more-transcript".into(),
-                    "Load older messages",
-                    "Load older messages".into(),
-                ));
-            }
-        }
-    }
+        .min_w_0()
+        .text_size(px(14.))
+        .line_height(px(22.));
+    let display_phase = transcript_focus::displayed_phase(state);
+    panel = panel.children(transcript_focus::older_history(state, &submit));
     let mut confirmed_ids = std::collections::HashSet::new();
     let messages = match &state.chat.transcript {
         Read::Ready(messages)
@@ -1835,7 +1154,7 @@ fn transcript_rows(
                 .debug_selector(|| selector)
                 .flex()
                 .flex_col()
-                .gap_1()
+                .gap_2()
                 .w_full()
                 .min_w_0()
                 .when(message.from_user, |row| row.items_end());
@@ -1856,58 +1175,14 @@ fn transcript_rows(
                         });
                     }
                 }
-                if let Some(session) = &state.chat.session {
-                    for part in &message.parts {
-                        if let ui::MessagePart::Attachment { name, digest, .. } = part {
-                            if !state.attachment.as_ref().is_some_and(|item| item.pending) {
-                                let label =
-                                    format!("Save attachment: {}", crate::view::safe_text(name));
-                                let button_id = format!("save-{}-{digest}", message.id);
-                                if let Some(revision) = actionable_revision {
-                                    let action = save_attachment.clone();
-                                    let session_id = session.id.clone();
-                                    let message_id = message.id.clone();
-                                    let digest = digest.clone();
-                                    bubble = bubble.child(action_button(
-                                        button_id,
-                                        label.clone(),
-                                        label,
-                                        None,
-                                        Rc::new(move || {
-                                            action(
-                                                revision,
-                                                session_id.clone(),
-                                                message_id.clone(),
-                                                digest.clone(),
-                                            )
-                                        }),
-                                    ));
-                                } else {
-                                    bubble = bubble.child(disabled_button(
-                                        button_id,
-                                        &label,
-                                        label.clone(),
-                                    ));
-                                }
-                            }
-                            if let Some(item) = state.attachment.as_ref().filter(|item| {
-                                item.message_id == message.id && item.digest == *digest
-                            }) {
-                                bubble = bubble.child(item.notice.clone());
-                                if item.pending {
-                                    let cancel = submit.clone();
-                                    bubble = bubble.child(action_button(
-                                        "cancel-attachment".into(),
-                                        "Cancel attachment save".into(),
-                                        "Cancel attachment save".into(),
-                                        None,
-                                        Rc::new(move || cancel(Intent::CancelAttachment)),
-                                    ));
-                                }
-                            }
-                        }
-                    }
-                }
+                bubble = bubble.children(transcript_focus::attachment_controls(
+                    state,
+                    message,
+                    actionable_revision,
+                    &save_attachment,
+                    &submit,
+                    palette,
+                ));
                 row = row
                     .child(
                         bubble
@@ -1921,7 +1196,10 @@ fn transcript_rows(
                         animate,
                     ));
             } else {
-                row = row.child(crate::view::safe_text(&message.author));
+                row = row.child(agent_header(
+                    &crate::view::safe_text(&message.author),
+                    palette,
+                ));
                 for block in crate::view::transcript_blocks(message, presentation) {
                     use crate::view::TranscriptBlock;
                     match block {
@@ -1960,15 +1238,10 @@ fn transcript_rows(
                                 scoper: Some(scoper.nested(&format!("r{index}"))),
                             });
                         }
-                        TranscriptBlock::Tools {
-                            index,
-                            summary,
-                            items,
-                            ..
-                        } => {
+                        TranscriptBlock::Tools { index, items, .. } => {
                             row = row.child(TranscriptDisclosure {
                                 id: format!("tools-{session_key}-{}-{index}", message.id).into(),
-                                summary,
+                                summary: tools_summary(&items),
                                 sections: tool_sections(&items),
                                 reasoning: false,
                                 theme: presentation.theme,
@@ -1979,46 +1252,12 @@ fn transcript_rows(
                     }
                 }
             }
-            if let Some(captured) = captured {
-                for (index, group) in captured
-                    .groups
-                    .iter()
-                    .filter(|group| group.message == message.id)
-                    .enumerate()
-                {
-                    let path = crate::view::safe_text(&group.path);
-                    let summary = format!(
-                        "Captured changes · {path} · {} · +{} −{}",
-                        crate::view::safe_text(&group.status),
-                        group.additions,
-                        group.deletions,
-                    );
-                    let evidence: Vec<String> = group
-                        .files
-                        .iter()
-                        .map(|file| {
-                            let path = crate::view::safe_text(&file.path);
-                            match &file.patch {
-                                Some(patch) => format!("{path}\n{}", crate::view::safe_text(patch)),
-                                None => format!("{path} · patch unavailable"),
-                            }
-                        })
-                        .collect();
-                    row = row.child(TranscriptDisclosure {
-                        id: format!(
-                            "captured-origin-{}-{}-{index}",
-                            captured.owner.session, message.id,
-                        )
-                        .into(),
-                        summary,
-                        sections: evidence.into_iter().map(Section::Plain).collect(),
-                        reasoning: false,
-                        theme: presentation.theme,
-                        initially_open: false,
-                        scoper: Some(scoper.nested(&format!("c{index}"))),
-                    });
-                }
-            }
+            row = row.children(transcript_focus::captured_disclosures(
+                captured,
+                message,
+                presentation.theme,
+                &scoper,
+            ));
             panel = panel.child(
                 row.id(format!("message-{}", message.id))
                     .when(!message.from_user, |row| {
@@ -2096,40 +1335,78 @@ fn transcript_rows(
 
 fn tool_sections(items: &[crate::view::ToolItem]) -> Vec<Section> {
     let json = crate::reasoning_markdown::language_label("json");
-    let mut sections = Vec::new();
-    for item in items {
-        if items.len() > 1 {
-            let mut header = format!("{} ({}) · {}", item.display_name, item.status, item.source);
-            if let Some(duration) = &item.duration {
-                header.push_str(&format!(" · {duration}"));
+    items
+        .iter()
+        .map(|item| {
+            let mut body = Vec::new();
+            if let Some(input) = &item.input {
+                body.push(Section::Plain("Arguments".into()));
+                body.push(Section::Code {
+                    language: json,
+                    text: input.clone(),
+                });
             }
-            sections.push(Section::Plain(header));
-        }
-        if let Some(input) = &item.input {
-            sections.push(Section::Plain("Arguments".into()));
-            sections.push(Section::Code {
-                language: json,
-                text: input.clone(),
-            });
-        }
-        if let Some(output) = &item.output {
-            sections.push(Section::Plain(output.clone()));
-        }
-        if let Some(structured) = &item.structured {
-            sections.push(Section::Plain("Structured result".into()));
-            sections.push(Section::Code {
-                language: json,
-                text: structured.clone(),
-            });
-        }
-        if let Some(error) = &item.error {
-            sections.push(Section::Plain(match &error.kind {
-                Some(kind) => format!("Error ({kind}): {}", error.message),
-                None => format!("Error: {}", error.message),
-            }));
-        }
+            if let Some(output) = &item.output {
+                body.push(Section::Plain(output.clone()));
+            }
+            if let Some(structured) = &item.structured {
+                body.push(Section::Plain("Structured result".into()));
+                body.push(Section::Code {
+                    language: json,
+                    text: structured.clone(),
+                });
+            }
+            if let Some(error) = &item.error {
+                body.push(Section::Plain(match &error.kind {
+                    Some(kind) => format!("Error ({kind}): {}", error.message),
+                    None => format!("Error: {}", error.message),
+                }));
+            }
+            let mut status = format!("{} · {}", item.status, item.source);
+            if let Some(duration) = &item.duration {
+                status.push_str(&format!(" · {duration}"));
+            }
+            Section::Tool {
+                title: item.display_name.clone(),
+                status,
+                failed: item.error.is_some(),
+                body,
+            }
+        })
+        .collect()
+}
+
+fn tools_summary(items: &[crate::view::ToolItem]) -> String {
+    let failed = items.iter().filter(|item| item.error.is_some()).count();
+    let mut summary = format!(
+        "Details · {} step{}",
+        items.len(),
+        if items.len() == 1 { "" } else { "s" }
+    );
+    if failed > 0 {
+        summary.push_str(&format!(" · {failed} failed"));
     }
-    sections
+    summary
+}
+
+/// An attachment as a plain mono text line: no fill, accent ink on hover.
+fn attachment_chip(
+    button: Stateful<Div>,
+    palette: crate::presentation::ShellPalette,
+) -> Stateful<Div> {
+    button
+        .self_start()
+        .px_0()
+        .py(px(2.))
+        .rounded(px(4.))
+        .font_family(desk::MONO)
+        .text_size(px(12.))
+        .text_color(rgb(palette.secondary_ink))
+        .hover(move |style| style.text_color(rgb(palette.accent_graphic)))
+}
+
+fn agent_header(author: &str, palette: crate::presentation::ShellPalette) -> Div {
+    desk::agent_name(author, palette).pt_2()
 }
 
 enum Section {
@@ -2139,6 +1416,200 @@ enum Section {
         language: &'static str,
         text: String,
     },
+    Tool {
+        title: String,
+        status: String,
+        failed: bool,
+        body: Vec<Section>,
+    },
+}
+
+fn section_element(
+    section: Section,
+    id: String,
+    theme: &'static str,
+    scoper: Option<Scoper>,
+) -> AnyElement {
+    match section {
+        Section::Markdown(text) => {
+            scoped_markdown(&id, &text, theme, "Reasoning table", scoper.as_ref())
+                .into_any_element()
+        }
+        Section::Plain(text) => {
+            let (markdown, links) = crate::reasoning_markdown::plain_text_links(&text);
+            TranscriptText {
+                id: id.into(),
+                scope: scoper.map(|scoper| scoper.scope("0", "0", text.clone(), None)),
+                text: text.into(),
+                markdown,
+                links,
+            }
+            .into_any_element()
+        }
+        Section::Code { language, text } => ReasoningCode {
+            id: id.into(),
+            language,
+            theme,
+            scope: scoper.map(|scoper| scoper.scope("0", "0", fenced(language, &text), None)),
+            text: text.into(),
+        }
+        .into_any_element(),
+        Section::Tool {
+            title,
+            status,
+            failed,
+            body,
+        } => ToolWell {
+            id: id.into(),
+            title,
+            status,
+            failed,
+            body,
+            theme,
+            scoper,
+        }
+        .into_any_element(),
+    }
+}
+
+fn window_palette(window: &Window, theme: &'static str) -> crate::presentation::ShellPalette {
+    crate::presentation::shell_palette(
+        theme,
+        matches!(
+            window.appearance(),
+            gpui::WindowAppearance::Dark | gpui::WindowAppearance::VibrantDark
+        ),
+    )
+}
+
+#[derive(IntoElement)]
+struct ToolWell {
+    id: SharedString,
+    title: String,
+    status: String,
+    failed: bool,
+    body: Vec<Section>,
+    theme: &'static str,
+    scoper: Option<Scoper>,
+}
+
+impl RenderOnce for ToolWell {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let palette = window_palette(window, self.theme);
+        let state = window.use_keyed_state(format!("{}-output", self.id), cx, |_, _| false);
+        let open = *state.read(cx);
+        let toggle = state.clone();
+        let keyboard = state.clone();
+        let has_body = !self.body.is_empty();
+        let label = if open { "Hide output" } else { "Load output" };
+        let output_id = format!("{}-output", self.id);
+        let toggle_id = format!("{}-toggle", self.id);
+        let id = self.id.clone();
+        div()
+            .id(self.id.clone())
+            .flex()
+            .flex_col()
+            .min_w_0()
+            .rounded(px(8.))
+            .overflow_hidden()
+            .bg(rgb(palette.recess))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_3()
+                    .px_3()
+                    .h(px(40.))
+                    .bg(rgb(palette.hover))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .min_w_0()
+                            .font_family(desk::MONO)
+                            .text_size(px(13.))
+                            .text_color(rgb(palette.ink))
+                            .child(desk::glyph(desk::Glyph::Terminal, palette.secondary_ink))
+                            .child(div().min_w_0().truncate().child(self.title)),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .font_family(desk::MONO)
+                            .text_size(px(12.))
+                            .text_color(rgb(if self.failed {
+                                palette.danger_ink
+                            } else {
+                                palette.secondary_ink
+                            }))
+                            .child(self.status),
+                    ),
+            )
+            .when(has_body, |well| {
+                well.child(
+                    div()
+                        .id(toggle_id.clone())
+                        .debug_selector(|| toggle_id)
+                        .role(Role::Button)
+                        .aria_label(label)
+                        .aria_expanded(open)
+                        .focusable()
+                        .tab_stop(true)
+                        .cursor_pointer()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .h(px(36.))
+                        .text_size(px(13.))
+                        .text_color(rgb(palette.secondary_ink))
+                        .hover(move |style| style.text_color(rgb(palette.ink)))
+                        .focus_visible(|style| style.shadow(desk::focus_ring()))
+                        .child(label)
+                        .on_key_down(move |event, _, cx| {
+                            if matches!(event.keystroke.key.as_str(), "enter" | "space") {
+                                keyboard.update(cx, |open, cx| {
+                                    *open = !*open;
+                                    cx.notify();
+                                });
+                                cx.stop_propagation();
+                            }
+                        })
+                        .on_click(move |_, _, cx| {
+                            toggle.update(cx, |open, cx| {
+                                *open = !*open;
+                                cx.notify();
+                            });
+                            cx.stop_propagation();
+                        }),
+                )
+            })
+            .when(open, |well| {
+                well.child(
+                    div()
+                        .debug_selector(|| output_id)
+                        .flex()
+                        .flex_col()
+                        .min_w_0()
+                        .gap_2()
+                        .px_3()
+                        .pb_3()
+                        .children(self.body.into_iter().enumerate().map(|(index, section)| {
+                            let scoper = self
+                                .scoper
+                                .as_ref()
+                                .map(|scoper| scoper.nested(&index.to_string()));
+                            section_element(
+                                section,
+                                format!("{id}-body-{index}"),
+                                self.theme,
+                                scoper,
+                            )
+                        })),
+                )
+            })
+    }
 }
 
 #[derive(IntoElement)]
@@ -2154,6 +1625,7 @@ struct TranscriptDisclosure {
 
 impl RenderOnce for TranscriptDisclosure {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let palette = window_palette(window, self.theme);
         let state = window.use_keyed_state(
             format!("{}-{}", self.id, self.initially_open),
             cx,
@@ -2169,7 +1641,7 @@ impl RenderOnce for TranscriptDisclosure {
             .flex()
             .flex_col()
             .min_w_0()
-            .gap_1()
+            .gap_2()
             .child(
                 div()
                     .id("tool-summary")
@@ -2180,17 +1652,25 @@ impl RenderOnce for TranscriptDisclosure {
                     .focusable()
                     .tab_stop(true)
                     .cursor_pointer()
-                    .px_2()
+                    .flex()
+                    .items_center()
+                    .gap_2()
                     .py_1()
-                    .focus_visible(|style| style.underline())
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_1()
-                            .when(self.reasoning, |row| row.child(reasoning_icon()))
-                            .child(format!("{} {}", if open { "▾" } else { "▸" }, self.summary)),
-                    )
+                    .text_size(px(13.))
+                    .line_height(px(20.))
+                    .text_color(rgb(palette.secondary_ink))
+                    .hover(move |style| style.text_color(rgb(palette.ink)))
+                    .focus_visible(|style| style.shadow(desk::focus_ring()))
+                    .child(desk::glyph(
+                        if open {
+                            desk::Glyph::ChevronDown
+                        } else {
+                            desk::Glyph::ChevronRight
+                        },
+                        palette.secondary_ink,
+                    ))
+                    .when(self.reasoning, |row| row.child(reasoning_icon()))
+                    .child(self.summary.clone())
                     .on_key_down(move |event, _, cx| {
                         if matches!(event.keystroke.key.as_str(), "enter" | "space") {
                             keyboard.update(cx, |open, cx| {
@@ -2216,7 +1696,6 @@ impl RenderOnce for TranscriptDisclosure {
                     .flex_col()
                     .min_w_0()
                     .gap_2()
-                    .px_2()
                     .children(
                         self.sections
                             .into_iter()
@@ -2227,40 +1706,7 @@ impl RenderOnce for TranscriptDisclosure {
                                     .scoper
                                     .as_ref()
                                     .map(|scoper| scoper.nested(&index.to_string()));
-                                match section {
-                                    Section::Markdown(text) => scoped_markdown(
-                                        &id,
-                                        &text,
-                                        self.theme,
-                                        "Reasoning table",
-                                        scoper.as_ref(),
-                                    )
-                                    .into_any_element(),
-                                    Section::Plain(text) => {
-                                        let (markdown, links) =
-                                            crate::reasoning_markdown::plain_text_links(&text);
-                                        TranscriptText {
-                                            id: id.into(),
-                                            scope: scoper.map(|scoper| {
-                                                scoper.scope("0", "0", text.clone(), None)
-                                            }),
-                                            text: text.into(),
-                                            markdown,
-                                            links,
-                                        }
-                                        .into_any_element()
-                                    }
-                                    Section::Code { language, text } => ReasoningCode {
-                                        id: id.into(),
-                                        language,
-                                        theme: self.theme,
-                                        scope: scoper.map(|scoper| {
-                                            scoper.scope("0", "0", fenced(language, &text), None)
-                                        }),
-                                        text: text.into(),
-                                    }
-                                    .into_any_element(),
-                                }
+                                section_element(section, id, self.theme, scoper)
                             }),
                     ),
             );
@@ -2553,9 +1999,12 @@ impl RenderOnce for ReasoningCode {
             .flex()
             .flex_col()
             .min_w_0()
-            .gap_1()
+            .gap_2()
+            .p_3()
+            .rounded(px(8.))
+            .bg(rgb(palette.recess))
             .child(
-                div().flex().flex_wrap().items_center().gap_2().child(self.language)
+                div().flex().flex_wrap().items_center().gap_2().font_family(desk::MONO).text_size(px(12.)).text_color(rgb(palette.secondary_ink)).child(self.language)
                     .child(action_button_with_context(
                         format!("{}-wrap", self.id), "Wrap lines", "Wrap lines".into(), Some(wrapped),
                         Rc::new(move |cx| wrap_state.update(cx, |state, cx| {
@@ -2617,7 +2066,7 @@ impl RenderOnce for ReasoningCode {
                         cx.stop_propagation();
                     })
                     .child(
-                        div().font_family("JetBrains Mono")
+                        div().font_family(desk::MONO).text_size(px(12.)).line_height(px(18.))
                             .when(!wrapped, |text| text.flex_none().whitespace_nowrap())
                             .when(wrapped, |text| text.flex_1().min_w_0().whitespace_normal())
                             .child(TranscriptText { id: self.id, scope: self.scope, text: self.text, markdown, links: Vec::new() }),

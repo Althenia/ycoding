@@ -52,7 +52,7 @@ pub(crate) struct Core {
     placed: Option<Option<(u16, u16)>>,
     title: Option<String>,
     mouse: bool,
-    monochrome: bool,
+    depth: crate::ink::Depth,
     multiplexer: Multiplexer,
     active: bool,
     raw: Option<Raw>,
@@ -82,7 +82,7 @@ impl Core {
             placed: None,
             title: None,
             mouse: true,
-            monochrome: std::env::var_os("NO_COLOR").is_some(),
+            depth: crate::ink::depth(),
             multiplexer,
             active: false,
             raw: None,
@@ -239,7 +239,7 @@ impl Core {
         } else {
             self.shown.as_ref()
         };
-        ansi::diff(previous, canvas, self.monochrome, &mut self.frame);
+        ansi::diff(previous, canvas, self.depth, &mut self.frame);
         self.shown = Some(canvas.clone());
         self.repaint = false;
         self.placed = None;
@@ -494,7 +494,8 @@ impl Terminal {
         let input = Input::open()?;
         install_panic_restore();
         let mut state = Core::new(Box::new(io::stdout()));
-        let (images, queue, wake) = Images::new(state.pass(), state.monochrome);
+        let (images, queue, wake) =
+            Images::new(state.pass(), state.depth == crate::ink::Depth::None);
         Images::spawn_workers(&images, queue);
         state.images = Some(images.clone());
         state.set_geometry(geometry());
@@ -889,7 +890,7 @@ mod tests {
         let mut core = Core::new(Box::new(Sink(written.clone())));
         core.active = true;
         core.multiplexer = Multiplexer::None;
-        core.monochrome = false;
+        core.depth = crate::ink::Depth::True;
         (core, written)
     }
 

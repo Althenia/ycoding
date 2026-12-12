@@ -1,0 +1,1212 @@
+//! The Atelier Canvas model: one resident prompt unit composed into role lanes.
+//!
+//! Everything here is derived from the reported transcript, Team children, captured changes
+//! and pending request of the selected Session. Nothing is stored and no value is invented:
+//! a lane or sheet exists only when the Session reported what it shows.
+
+use serde_json::Value;
+
+use crate::{
+    captured_origin::CapturedOrigins,
+    ui::{Message, MessagePart, TeamChild},
+};
+
+pub const SUBAGENTS: usize = 4;
+pub const FILES: usize = 3;
+pub const SHELLS: usize = 2;
+pub const DIFF_LINES: usize = 8;
+pub const WIDE_MIN: f32 = 1280.;
+pub const MEDIUM_MIN: f32 = 768.;
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum View {
+    #[default]
+    Canvas,
+    Focus,
+    Timeline,
+}
+
+impl View {
+    pub const ALL: [Self; 3] = [Self::Canvas, Self::Focus, Self::Timeline];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Canvas => "Board",
+            Self::Focus => "Focus",
+            Self::Timeline => "Timeline",
+        }
+    }
+
+    pub fn next(self, step: isize) -> Self {
+        let index = Self::ALL.iter().position(|view| *view == self).unwrap_or(0) as isize;
+        Self::ALL[(index + step).rem_euclid(Self::ALL.len() as isize) as usize]
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Status {
+    Running,
+    Done,
+    Failed,
+    Interrupted,
+}
+
+impl Status {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Running => "Running",
+            Self::Done => "Done",
+            Self::Failed => "Tool failed",
+            Self::Interrupted => "Interrupted",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Attachment {
+    pub name: String,
+    pub mime: String,
+    pub digest: String,
+    pub bytes: u64,
+}
+
+impl Attachment {
+    pub fn is_image(&self) -> bool {
+        matches!(
+            self.mime.as_str(),
+            "image/png" | "image/jpeg" | "image/gif" | "image/webp"
+        )
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Shell {
+    pub command: String,
+    pub status: String,
+    pub started: Option<u64>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Unit {
+    pub id: String,
+    pub prompt: Option<String>,
+    pub attachments: Vec<Attachment>,
+    pub status: Status,
+    pub steps: usize,
+    pub tools: usize,
+    pub agent: Option<String>,
+    pub answer: Option<String>,
+    pub tool_children: Vec<String>,
+    pub shells: Vec<Shell>,
+    pub message_ids: Vec<String>,
+    pub started: u64,
+    pub ended: Option<u64>,
+}
+
+fn tool_field(input: &str, field: &str) -> Option<String> {
+    serde_json::from_str::<Value>(input)
+        .ok()?
+        .get(field)?
+        .as_str()
+        .map(str::to_owned)
+}
+
+pub(crate) fn child_session(structured: Option<&str>) -> Option<String> {
+    let value = serde_json::from_str::<Value>(structured?).ok()?;
+    value
+        .get("sessionID")
+        .or_else(|| value.pointer("/metadata/sessionID"))?
+        .as_str()
+        .map(str::to_owned)
+}
+
+fn finish(mut unit: Unit, running: bool, latest: bool) -> Unit {
+    unit.status = if running && latest {
+        Status::Running
+    } else if unit.steps == 0 && unit.prompt.is_some() {
+        Status::Interrupted
+    } else if unit.status == Status::Failed {
+        Status::Failed
+    } else {
+        Status::Done
+    };
+    unit
+}
+
+/// Groups the resident messages into prompt units. A unit opens at a user prompt and runs
+/// through the replies before the next one; replies with no resident prompt open a unit of
+/// their own with no prompt text.
+pub fn units(messages: &[Message], running: bool) -> Vec<Unit> {
+    let mut units: Vec<Unit> = Vec::new();
+    for message in messages {
+        if message.from_user {
+            let attachments = message
+                .parts
+                .iter()
+                .filter_map(|part| match part {
+                    MessagePart::Attachment {
+                        name,
+                        mime,
+                        digest,
+                        bytes,
+                    } => Some(Attachment {
+                        name: name.clone(),
+                        mime: mime.clone(),
+                        digest: digest.clone(),
+                        bytes: *bytes,
+                    }),
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            if message.text.trim().is_empty() && attachments.is_empty() {
+                continue;
+            }
+            units.push(Unit {
+                id: message.id.clone(),
+                prompt: Some(message.text.clone()).filter(|text| !text.trim().is_empty()),
+                attachments,
+                status: Status::Done,
+                steps: 0,
+                tools: 0,
+                agent: None,
+                answer: None,
+                tool_children: Vec::new(),
+                shells: Vec::new(),
+                message_ids: vec![message.id.clone()],
+                started: message.created,
+                ended: None,
+            });
+            continue;
+        }
+        if units.is_empty() {
+            units.push(Unit {
+                id: message.id.clone(),
+                prompt: None,
+                attachments: Vec::new(),
+                status: Status::Done,
+                steps: 0,
+                tools: 0,
+                agent: None,
+                answer: None,
+                tool_children: Vec::new(),
+                shells: Vec::new(),
+                message_ids: Vec::new(),
+                started: message.created,
+                ended: None,
+            });
+        }
+        let unit = units.last_mut().expect("a unit opens before its replies");
+        unit.message_ids.push(message.id.clone());
+        unit.steps += 1;
+        unit.agent = Some(message.author.clone()).filter(|author| !author.trim().is_empty());
+        unit.ended = Some(message.created);
+        if !message.text.trim().is_empty() {
+            unit.answer = Some(message.text.clone());
+        }
+        for part in &message.parts {
+            match part {
+                MessagePart::Text(text) if !text.trim().is_empty() => {
+                    unit.answer = Some(text.clone());
+                }
+                MessagePart::Tool {
+                    name,
+                    status,
+                    input,
+                    structured,
+                    error,
+                    time,
+                    ..
+                } => {
+                    unit.tools += 1;
+                    if error.is_some() || status == "failed" || status == "error" {
+                        unit.status = Status::Failed;
+                    }
+                    match name.as_str() {
+                        "subagent" | "task" => {
+                            if let Some(id) = child_session(structured.as_deref())
+                                && !unit.tool_children.contains(&id)
+                            {
+                                unit.tool_children.push(id);
+                            }
+                        }
+                        "shell" | "bash" => unit.shells.push(Shell {
+                            command: tool_field(input, "command").unwrap_or_default(),
+                            status: status.clone(),
+                            started: time.created,
+                        }),
+                        _ => {}
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    let last = units.len().saturating_sub(1);
+    units
+        .into_iter()
+        .enumerate()
+        .map(|(index, unit)| finish(unit, running, index == last))
+        .collect()
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Gate {
+    pub key: String,
+    pub kind: &'static str,
+    pub title: String,
+    pub owner: String,
+}
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum Lane {
+    Prompt,
+    Agents,
+    Artifacts,
+    Gate,
+}
+
+impl Lane {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Prompt => "Prompt",
+            Self::Agents => "Agents",
+            Self::Artifacts => "Artifacts",
+            Self::Gate => "Gate",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DiffKind {
+    Added,
+    Removed,
+    Context,
+    Hunk,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DiffLine {
+    pub kind: DiffKind,
+    pub text: String,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DiffFile {
+    pub path: String,
+    pub additions: u64,
+    pub deletions: u64,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum Sheet {
+    Prompt {
+        ordinal: Option<usize>,
+    },
+    Agent,
+    Subagent(Box<TeamChild>),
+    More(usize),
+    Diff {
+        files: Vec<DiffFile>,
+        hidden: usize,
+        additions: u64,
+        deletions: u64,
+        excerpt: Vec<DiffLine>,
+    },
+    Shells {
+        shells: Vec<Shell>,
+        hidden: usize,
+    },
+    Gate(Gate),
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Placed {
+    pub id: String,
+    pub lane: Lane,
+    pub sheet: Sheet,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Tone {
+    Structure,
+    Pending,
+    Settled,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Link {
+    pub from: String,
+    pub to: String,
+    pub tone: Tone,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum Tick {
+    Older,
+    Unit {
+        index: usize,
+        status: Status,
+        label: String,
+        continues: bool,
+    },
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Canvas {
+    pub index: Option<usize>,
+    pub total: usize,
+    pub latest: bool,
+    pub unit: Option<Unit>,
+    pub ordinal: Option<usize>,
+    pub lanes: Vec<(Lane, Vec<Placed>)>,
+    pub links: Vec<Link>,
+    pub ticks: Vec<Tick>,
+    pub older_history: bool,
+}
+
+pub struct Input<'a> {
+    pub session: Option<&'a str>,
+    pub units: &'a [Unit],
+    pub children: &'a [TeamChild],
+    pub origins: Option<&'a CapturedOrigins>,
+    pub gates: Vec<Gate>,
+    pub older_history: bool,
+    pub picked: Option<usize>,
+}
+
+pub fn clamp_unit(total: usize, picked: Option<usize>) -> Option<usize> {
+    match (total, picked) {
+        (0, _) => None,
+        (total, None) => Some(total - 1),
+        (total, Some(index)) => Some(index.min(total - 1)),
+    }
+}
+
+fn tick_label(unit: &Unit) -> String {
+    let Some(prompt) = unit.prompt.as_deref() else {
+        return "Continued work".into();
+    };
+    let line = prompt.lines().next().unwrap_or_default().trim();
+    let mut label: String = line.chars().take(48).collect();
+    if line.chars().count() > 48 {
+        label.push('…');
+    }
+    label
+}
+
+fn count_patch(patch: &str) -> (u64, u64) {
+    patch.lines().fold((0, 0), |(added, removed), line| {
+        if line.starts_with("+++") || line.starts_with("---") {
+            (added, removed)
+        } else if line.starts_with('+') {
+            (added + 1, removed)
+        } else if line.starts_with('-') {
+            (added, removed + 1)
+        } else {
+            (added, removed)
+        }
+    })
+}
+
+fn excerpt(patch: &str) -> Vec<DiffLine> {
+    patch
+        .lines()
+        .filter(|line| {
+            !(line.starts_with("diff ")
+                || line.starts_with("index ")
+                || line.starts_with("+++")
+                || line.starts_with("---"))
+        })
+        .take(DIFF_LINES)
+        .map(|line| DiffLine {
+            kind: if line.starts_with("@@") {
+                DiffKind::Hunk
+            } else if line.starts_with('+') {
+                DiffKind::Added
+            } else if line.starts_with('-') {
+                DiffKind::Removed
+            } else {
+                DiffKind::Context
+            },
+            text: line.to_owned(),
+        })
+        .collect()
+}
+
+fn diff_sheet(unit: &Unit, origins: Option<&CapturedOrigins>) -> Option<Placed> {
+    let groups = origins?
+        .groups
+        .iter()
+        .filter(|group| unit.message_ids.contains(&group.message))
+        .collect::<Vec<_>>();
+    if groups.is_empty() {
+        return None;
+    }
+    let mut files: Vec<DiffFile> = Vec::new();
+    let mut shown = Vec::new();
+    for group in &groups {
+        if group.files.is_empty() {
+            files.push(DiffFile {
+                path: group.path.clone(),
+                additions: group.additions,
+                deletions: group.deletions,
+            });
+            continue;
+        }
+        for file in &group.files {
+            let (additions, deletions) = file.patch.as_deref().map_or((0, 0), count_patch);
+            files.push(DiffFile {
+                path: file.path.clone(),
+                additions,
+                deletions,
+            });
+            if let Some(patch) = &file.patch {
+                shown.push(patch.as_str());
+            }
+        }
+    }
+    let additions = files.iter().map(|file| file.additions).sum();
+    let deletions = files.iter().map(|file| file.deletions).sum();
+    let hidden = files.len().saturating_sub(FILES);
+    files.truncate(FILES);
+    Some(Placed {
+        id: format!("diff:{}", unit.id),
+        lane: Lane::Artifacts,
+        sheet: Sheet::Diff {
+            files,
+            hidden,
+            additions,
+            deletions,
+            excerpt: shown.first().map_or_else(Vec::new, |patch| excerpt(patch)),
+        },
+    })
+}
+
+/// The Team children that belong to a unit: those its Subagent tool calls name, plus those
+/// created inside its reported time window that no other unit names.
+fn unit_children<'a>(input: &Input<'a>, index: usize) -> Vec<&'a TeamChild> {
+    let unit = &input.units[index];
+    let named_elsewhere =
+        |child: &TeamChild| {
+            input.units.iter().enumerate().any(|(other, unit)| {
+                other != index && unit.tool_children.contains(&child.session_id)
+            })
+        };
+    let until = input
+        .units
+        .get(index + 1)
+        .map_or(u64::MAX, |next| next.started);
+    input
+        .children
+        .iter()
+        .filter(|child| {
+            unit.tool_children.contains(&child.session_id)
+                || (!named_elsewhere(child)
+                    && child
+                        .created
+                        .is_some_and(|created| created >= unit.started && created < until))
+        })
+        .collect()
+}
+
+/// Composes the displayed unit into lanes: the prompt, the root agent with its subagents,
+/// the artifacts it produced and the decision the unit waits on.
+pub fn canvas(input: &Input<'_>) -> Canvas {
+    let total = input.units.len();
+    let index = clamp_unit(total, input.picked);
+    let ticks = input
+        .older_history
+        .then_some(Tick::Older)
+        .into_iter()
+        .chain(
+            input
+                .units
+                .iter()
+                .enumerate()
+                .map(|(position, unit)| Tick::Unit {
+                    index: position,
+                    status: unit.status,
+                    label: tick_label(unit),
+                    continues: position > 0,
+                }),
+        )
+        .collect::<Vec<_>>();
+    let Some(position) = index else {
+        return Canvas {
+            index,
+            total,
+            latest: true,
+            unit: None,
+            ordinal: None,
+            lanes: Vec::new(),
+            links: Vec::new(),
+            ticks,
+            older_history: input.older_history,
+        };
+    };
+    let unit = input.units[position].clone();
+    let latest = position + 1 == total;
+    let ordinal = (!input.older_history).then_some(position + 1);
+    let prompt = Placed {
+        id: format!("prompt:{}", unit.id),
+        lane: Lane::Prompt,
+        sheet: Sheet::Prompt { ordinal },
+    };
+    let settled = unit.status == Status::Done;
+    let mut links = Vec::new();
+    let agent = (unit.steps > 0 || unit.status == Status::Running).then(|| Placed {
+        id: format!("agent:{}", unit.id),
+        lane: Lane::Agents,
+        sheet: Sheet::Agent,
+    });
+    let source = agent.as_ref().unwrap_or(&prompt).id.clone();
+    if let Some(agent) = &agent {
+        links.push(Link {
+            from: prompt.id.clone(),
+            to: agent.id.clone(),
+            tone: if settled {
+                Tone::Settled
+            } else {
+                Tone::Structure
+            },
+        });
+    }
+    let mut agents: Vec<Placed> = agent.into_iter().collect();
+    let children = unit_children(input, position);
+    for child in children.iter().take(SUBAGENTS) {
+        let sheet = Placed {
+            id: format!("subagent:{}", child.session_id),
+            lane: Lane::Agents,
+            sheet: Sheet::Subagent(Box::new((*child).clone())),
+        };
+        links.push(Link {
+            from: source.clone(),
+            to: sheet.id.clone(),
+            tone: if child.status == "completed" {
+                Tone::Settled
+            } else {
+                Tone::Structure
+            },
+        });
+        agents.push(sheet);
+    }
+    if children.len() > SUBAGENTS {
+        agents.push(Placed {
+            id: format!("more:{}", unit.id),
+            lane: Lane::Agents,
+            sheet: Sheet::More(children.len() - SUBAGENTS),
+        });
+    }
+    let mut artifacts = Vec::new();
+    artifacts.extend(diff_sheet(&unit, input.origins));
+    if !unit.shells.is_empty() {
+        artifacts.push(Placed {
+            id: format!("shell:{}", unit.id),
+            lane: Lane::Artifacts,
+            sheet: Sheet::Shells {
+                hidden: unit.shells.len().saturating_sub(SHELLS),
+                shells: unit.shells.iter().take(SHELLS).cloned().collect(),
+            },
+        });
+    }
+    for sheet in &artifacts {
+        links.push(Link {
+            from: source.clone(),
+            to: sheet.id.clone(),
+            tone: if settled {
+                Tone::Settled
+            } else {
+                Tone::Structure
+            },
+        });
+    }
+    let gates = input
+        .gates
+        .iter()
+        .filter(|_| latest)
+        .map(|gate| Placed {
+            id: format!("gate:{}", gate.key),
+            lane: Lane::Gate,
+            sheet: Sheet::Gate(gate.clone()),
+        })
+        .collect::<Vec<_>>();
+    for gate in &gates {
+        let Sheet::Gate(raised) = &gate.sheet else {
+            continue;
+        };
+        let raiser = agents
+            .iter()
+            .find(|sheet| matches!(&sheet.sheet, Sheet::Subagent(child) if child.session_id == raised.owner))
+            .map_or_else(|| source.clone(), |sheet| sheet.id.clone());
+        links.push(Link {
+            from: gate.id.clone(),
+            to: raiser,
+            tone: Tone::Pending,
+        });
+    }
+    let lanes = [
+        (Lane::Prompt, vec![prompt]),
+        (Lane::Agents, agents),
+        (Lane::Artifacts, artifacts),
+        (Lane::Gate, gates),
+    ]
+    .into_iter()
+    .filter(|(_, sheets)| !sheets.is_empty())
+    .collect();
+    Canvas {
+        index,
+        total,
+        latest,
+        unit: Some(unit),
+        ordinal,
+        lanes,
+        links,
+        ticks,
+        older_history: input.older_history,
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Columns {
+    One,
+    Two,
+    Four,
+}
+
+pub fn columns(width: f32) -> Columns {
+    if width >= WIDE_MIN {
+        Columns::Four
+    } else if width >= MEDIUM_MIN {
+        Columns::Two
+    } else {
+        Columns::One
+    }
+}
+
+impl Columns {
+    /// Wires join lanes that sit side by side; reflowed layouts draw none.
+    pub fn wired(self) -> bool {
+        self == Self::Four
+    }
+
+    /// The lanes grouped into rows: one row when wide, pairs when medium with the gate on its
+    /// own full-width row, one lane per row when narrow.
+    pub fn rows(self, canvas: &Canvas) -> Vec<Vec<Lane>> {
+        let lanes = canvas
+            .lanes
+            .iter()
+            .map(|(lane, _)| *lane)
+            .collect::<Vec<_>>();
+        match self {
+            Self::Four => vec![lanes],
+            Self::One => lanes.into_iter().map(|lane| vec![lane]).collect(),
+            Self::Two => {
+                let (gate, rest): (Vec<_>, Vec<_>) =
+                    lanes.into_iter().partition(|lane| *lane == Lane::Gate);
+                rest.chunks(2)
+                    .map(<[Lane]>::to_vec)
+                    .chain(gate.into_iter().map(|lane| vec![lane]))
+                    .collect()
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Direction {
+    Left,
+    Right,
+    Up,
+    Down,
+}
+
+/// Keyboard travel between sheets: left and right change lane keeping the row when it
+/// exists; up and down move inside a lane.
+pub fn neighbor(canvas: &Canvas, id: &str, direction: Direction) -> Option<String> {
+    let lane = canvas
+        .lanes
+        .iter()
+        .position(|(_, sheets)| sheets.iter().any(|sheet| sheet.id == id))?;
+    let row = canvas.lanes[lane]
+        .1
+        .iter()
+        .position(|sheet| sheet.id == id)?;
+    match direction {
+        Direction::Up => canvas.lanes[lane]
+            .1
+            .get(row.checked_sub(1)?)
+            .map(|s| s.id.clone()),
+        Direction::Down => canvas.lanes[lane].1.get(row + 1).map(|s| s.id.clone()),
+        Direction::Left | Direction::Right => {
+            let next = if direction == Direction::Left {
+                lane.checked_sub(1)?
+            } else {
+                lane + 1
+            };
+            let sheets = &canvas.lanes.get(next)?.1;
+            Some(sheets[row.min(sheets.len() - 1)].id.clone())
+        }
+    }
+}
+
+/// The picked index after stepping the pager; stepping onto the newest unit follows it again.
+pub fn step(canvas: &Canvas, delta: isize) -> Option<Option<usize>> {
+    let index = canvas.index? as isize + delta;
+    if index < 0 || index >= canvas.total as isize {
+        return None;
+    }
+    Some((index as usize + 1 < canvas.total).then_some(index as usize))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{captured_origin, ui::DeliveryStatus};
+
+    fn message(id: &str, from_user: bool, text: &str, created: u64) -> Message {
+        Message {
+            id: id.into(),
+            created,
+            streaming: false,
+            author: if from_user { "You" } else { "Agent" }.into(),
+            text: text.into(),
+            from_user,
+            delivery: DeliveryStatus::Sent,
+            parts: Vec::new(),
+        }
+    }
+
+    fn tool(name: &str, status: &str, input: &str, structured: Option<&str>) -> MessagePart {
+        MessagePart::Tool {
+            id: "call".into(),
+            name: name.into(),
+            status: status.into(),
+            input: input.into(),
+            content: Vec::new(),
+            executed: Some(true),
+            time: Default::default(),
+            structured: structured.map(str::to_owned),
+            result: None,
+            error: None,
+        }
+    }
+
+    fn child(id: &str, created: Option<u64>, status: &str) -> TeamChild {
+        TeamChild {
+            session_id: id.into(),
+            title: format!("Child {id}"),
+            status: status.into(),
+            created,
+            ..Default::default()
+        }
+    }
+
+    fn input<'a>(units: &'a [Unit], children: &'a [TeamChild]) -> Input<'a> {
+        Input {
+            session: Some("ses_x"),
+            units,
+            children,
+            origins: None,
+            gates: Vec::new(),
+            older_history: false,
+            picked: None,
+        }
+    }
+
+    fn session() -> Vec<Message> {
+        let mut reply = message("a1", false, "Fixed the parser", 11);
+        reply.parts = vec![
+            tool(
+                "subagent",
+                "completed",
+                "{}",
+                Some(r#"{"sessionID":"ses_child"}"#),
+            ),
+            tool("shell", "completed", r#"{"command":"cargo test"}"#, None),
+        ];
+        vec![
+            message("u1", true, "Fix the parser", 10),
+            reply,
+            message("u2", true, "Now run the suite", 20),
+            message("a2", false, "Suite is green", 21),
+        ]
+    }
+
+    #[test]
+    fn units_open_at_each_prompt_and_read_reported_children_and_shells() {
+        let units = units(&session(), false);
+        assert_eq!(units.len(), 2);
+        assert_eq!(units[0].prompt.as_deref(), Some("Fix the parser"));
+        assert_eq!(units[0].tool_children, ["ses_child"]);
+        assert_eq!(
+            units[0].shells,
+            [Shell {
+                command: "cargo test".into(),
+                status: "completed".into(),
+                started: None
+            }]
+        );
+        assert_eq!(units[0].message_ids, ["u1", "a1"]);
+        assert_eq!(units[1].answer.as_deref(), Some("Suite is green"));
+        assert!(units.iter().all(|unit| unit.status == Status::Done));
+    }
+
+    #[test]
+    fn the_newest_unit_of_a_running_session_runs_and_an_unanswered_prompt_is_interrupted() {
+        let mut messages = session();
+        messages.push(message("u3", true, "And the docs", 30));
+        let units = units(&messages, true);
+        assert_eq!(units[2].status, Status::Running);
+        assert_eq!(units[1].status, Status::Done);
+        let idle = super::units(&messages, false);
+        assert_eq!(idle[2].status, Status::Interrupted);
+    }
+
+    #[test]
+    fn replies_with_no_resident_prompt_open_a_unit_without_inventing_prompt_text() {
+        let units = units(&[message("a0", false, "Earlier answer", 5)], false);
+        assert_eq!(units[0].prompt, None);
+        assert_eq!(tick_label(&units[0]), "Continued work");
+    }
+
+    #[test]
+    fn a_failed_tool_marks_the_unit_failed() {
+        let mut reply = message("a1", false, "", 11);
+        reply.parts = vec![tool("edit", "failed", "{}", None)];
+        let units = units(&[message("u1", true, "Edit", 10), reply], false);
+        assert_eq!(units[0].status, Status::Failed);
+    }
+
+    #[test]
+    fn prompt_attachments_are_kept_and_images_are_recognized() {
+        let mut prompt = message("u1", true, "Look", 1);
+        prompt.parts = vec![
+            MessagePart::Attachment {
+                name: "shot.png".into(),
+                mime: "image/png".into(),
+                digest: "sha256:a".into(),
+                bytes: 4,
+            },
+            MessagePart::Attachment {
+                name: "notes.pdf".into(),
+                mime: "application/pdf".into(),
+                digest: "sha256:b".into(),
+                bytes: 4,
+            },
+        ];
+        let units = units(&[prompt], false);
+        assert_eq!(
+            units[0]
+                .attachments
+                .iter()
+                .map(Attachment::is_image)
+                .collect::<Vec<_>>(),
+            [true, false]
+        );
+    }
+
+    #[test]
+    fn the_canvas_composes_role_lanes_in_order_with_real_links() {
+        let units = units(&session(), false);
+        let children = [child("ses_child", None, "completed")];
+        let origins = CapturedOrigins {
+            owner: crate::companion::Owner {
+                revision: 1,
+                generation: 1,
+                session: "ses_x".into(),
+            },
+            groups: vec![captured_origin::Group {
+                message: "a1".into(),
+                path: "src/a.rs".into(),
+                status: "modified".into(),
+                additions: 1,
+                deletions: 1,
+                files: vec![captured_origin::File {
+                    path: "src/a.rs".into(),
+                    patch: Some("diff --git a b\n--- a\n+++ b\n@@ -1 +1 @@\n-old\n+new".into()),
+                }],
+            }],
+            partial: false,
+        };
+        let gate = Gate {
+            key: "req".into(),
+            kind: "Permission",
+            title: "Permission".into(),
+            owner: "ses_child".into(),
+        };
+        let canvas = canvas(&Input {
+            origins: Some(&origins),
+            gates: vec![gate],
+            picked: Some(0),
+            ..input(&units, &children)
+        });
+        // The gate belongs to the newest unit only.
+        assert_eq!(
+            canvas
+                .lanes
+                .iter()
+                .map(|(lane, _)| *lane)
+                .collect::<Vec<_>>(),
+            [Lane::Prompt, Lane::Agents, Lane::Artifacts]
+        );
+        let latest = super::canvas(&Input {
+            gates: vec![Gate {
+                key: "req".into(),
+                kind: "Permission",
+                title: "Permission".into(),
+                owner: "ses_child".into(),
+            }],
+            ..input(&units, &children)
+        });
+        assert_eq!(latest.lanes.last().map(|(lane, _)| *lane), Some(Lane::Gate));
+        let Some((_, artifacts)) = canvas.lanes.get(2) else {
+            panic!("artifacts lane")
+        };
+        let Sheet::Diff {
+            files,
+            additions,
+            deletions,
+            excerpt,
+            ..
+        } = &artifacts[0].sheet
+        else {
+            panic!("diff sheet first")
+        };
+        assert_eq!((files.len(), *additions, *deletions), (1, 1, 1));
+        assert_eq!(excerpt[0].kind, DiffKind::Hunk);
+        assert!(matches!(artifacts[1].sheet, Sheet::Shells { .. }));
+        assert_eq!(
+            canvas
+                .links
+                .iter()
+                .map(|link| (link.from.as_str(), link.to.as_str(), link.tone))
+                .collect::<Vec<_>>(),
+            [
+                ("prompt:u1", "agent:u1", Tone::Settled),
+                ("agent:u1", "subagent:ses_child", Tone::Settled),
+                ("agent:u1", "diff:u1", Tone::Settled),
+                ("agent:u1", "shell:u1", Tone::Settled),
+            ]
+        );
+        let unattached = latest.links.last().unwrap();
+        assert_eq!(
+            (unattached.from.as_str(), unattached.to.as_str()),
+            ("gate:req", "agent:u2")
+        );
+        let from_root = super::canvas(&Input {
+            gates: vec![Gate {
+                key: "req".into(),
+                kind: "Permission",
+                title: "Permission".into(),
+                owner: "ses_x".into(),
+            }],
+            ..input(&units, &children)
+        });
+        let raised = from_root.links.last().unwrap();
+        assert_eq!(
+            (raised.from.as_str(), raised.to.as_str(), raised.tone),
+            ("gate:req", "agent:u2", Tone::Pending)
+        );
+        let from_child = super::canvas(&Input {
+            gates: vec![Gate {
+                key: "req".into(),
+                kind: "Permission",
+                title: "Permission".into(),
+                owner: "ses_child".into(),
+            }],
+            units: &units[..1],
+            ..input(&units, &children)
+        });
+        let link = from_child.links.last().unwrap();
+        assert_eq!(
+            (link.from.as_str(), link.to.as_str()),
+            ("gate:req", "subagent:ses_child")
+        );
+    }
+
+    #[test]
+    fn every_pending_decision_of_the_turn_gets_a_gate_wired_to_its_raiser() {
+        let units = units(&session(), false);
+        let children = [child("ses_child", Some(15), "running")];
+        let gate = |key: &str, kind, owner: &str| Gate {
+            key: key.into(),
+            kind,
+            title: format!("{kind} {key}"),
+            owner: owner.into(),
+        };
+        let mut gates = vec![
+            gate("perm", "Permission", "ses_x"),
+            gate("guard", "Guardrail", "ses_x"),
+            gate("ask", "Subagent question", "ses_child"),
+        ];
+        let pending = |gates: Vec<Gate>| {
+            let canvas = canvas(&Input {
+                gates,
+                units: &units[..1],
+                ..input(&units, &children)
+            });
+            let lane = canvas
+                .lanes
+                .iter()
+                .find(|(lane, _)| *lane == Lane::Gate)
+                .map(|(_, sheets)| {
+                    sheets
+                        .iter()
+                        .map(|sheet| sheet.id.clone())
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
+            let wires = canvas
+                .links
+                .iter()
+                .filter(|link| link.tone == Tone::Pending)
+                .map(|link| (link.from.clone(), link.to.clone()))
+                .collect::<Vec<_>>();
+            (lane, wires)
+        };
+        let (lane, wires) = pending(gates.clone());
+        assert_eq!(lane, ["gate:perm", "gate:guard", "gate:ask"]);
+        assert_eq!(
+            wires,
+            [
+                ("gate:perm".to_owned(), "agent:u1".to_owned()),
+                ("gate:guard".to_owned(), "agent:u1".to_owned()),
+                ("gate:ask".to_owned(), "subagent:ses_child".to_owned()),
+            ]
+        );
+        gates.remove(1);
+        let (lane, wires) = pending(gates);
+        assert_eq!(lane, ["gate:perm", "gate:ask"]);
+        assert_eq!(wires.len(), 2);
+        assert!(!wires.iter().any(|(from, _)| from == "gate:guard"));
+        assert!(pending(Vec::new()).1.is_empty());
+    }
+
+    #[test]
+    fn children_without_a_tool_call_attach_by_their_reported_creation_time_only() {
+        let units = units(&session(), false);
+        let children = [
+            child("inside", Some(15), "running"),
+            child("later", Some(25), "running"),
+            child("unreported", None, "running"),
+        ];
+        let first = canvas(&Input {
+            picked: Some(0),
+            ..input(&units, &children)
+        });
+        let ids = |canvas: &Canvas| {
+            canvas
+                .lanes
+                .iter()
+                .flat_map(|(_, sheets)| sheets.iter())
+                .filter_map(|sheet| match &sheet.sheet {
+                    Sheet::Subagent(child) => Some(child.session_id.clone()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(ids(&first), ["inside"]);
+        assert_eq!(ids(&canvas(&input(&units, &children))), ["later"]);
+    }
+
+    #[test]
+    fn subagents_are_capped_and_counted() {
+        let units = units(
+            &[message("u1", true, "Go", 1), message("a1", false, "Ok", 2)],
+            false,
+        );
+        let children = (0..SUBAGENTS + 2)
+            .map(|index| child(&format!("c{index}"), Some(3), "running"))
+            .collect::<Vec<_>>();
+        let canvas = canvas(&input(&units, &children));
+        let agents = &canvas.lanes[1].1;
+        assert_eq!(
+            agents
+                .iter()
+                .filter(|sheet| matches!(sheet.sheet, Sheet::Subagent(_)))
+                .count(),
+            SUBAGENTS
+        );
+        assert!(matches!(agents.last().unwrap().sheet, Sheet::More(2)));
+    }
+
+    #[test]
+    fn the_pager_follows_the_newest_unit_and_clamps_a_stale_pick() {
+        let units = units(&session(), false);
+        let at = |picked| {
+            canvas(&Input {
+                picked,
+                ..input(&units, &[])
+            })
+        };
+        assert_eq!(at(None).index, Some(1));
+        assert_eq!(at(Some(9)).index, Some(1));
+        assert_eq!(at(Some(0)).ordinal, Some(1));
+        assert_eq!(step(&at(None), -1), Some(Some(0)));
+        assert_eq!(step(&at(Some(0)), 1), Some(None));
+        assert_eq!(step(&at(None), 1), None);
+        assert_eq!(clamp_unit(0, Some(2)), None);
+        let paged = canvas(&Input {
+            older_history: true,
+            ..input(&units, &[])
+        });
+        assert_eq!(paged.ordinal, None);
+        assert_eq!(paged.ticks[0], Tick::Older);
+    }
+
+    #[test]
+    fn columns_reflow_by_width_and_only_the_wide_layout_draws_wires() {
+        let units = units(&session(), false);
+        let canvas = canvas(&Input {
+            gates: vec![Gate {
+                key: "k".into(),
+                kind: "Permission",
+                title: "Permission".into(),
+                owner: String::new(),
+            }],
+            ..input(&units, &[child("ses_child", None, "running")])
+        });
+        assert_eq!(columns(1440.), Columns::Four);
+        assert_eq!(columns(1024.), Columns::Two);
+        assert_eq!(columns(700.), Columns::One);
+        assert!(Columns::Four.wired() && !Columns::Two.wired() && !Columns::One.wired());
+        assert_eq!(Columns::Four.rows(&canvas).len(), 1);
+        assert_eq!(
+            Columns::Two.rows(&canvas),
+            [vec![Lane::Prompt, Lane::Agents], vec![Lane::Gate]]
+        );
+        assert_eq!(Columns::One.rows(&canvas).len(), canvas.lanes.len());
+    }
+
+    #[test]
+    fn arrow_travel_changes_lane_keeping_the_row_and_moves_inside_a_lane() {
+        let units = units(&session(), false);
+        let children = [
+            child("a", Some(30), "running"),
+            child("b", Some(31), "running"),
+        ];
+        let canvas = canvas(&input(&units, &children));
+        assert_eq!(
+            neighbor(&canvas, "prompt:u2", Direction::Right).as_deref(),
+            Some("agent:u2")
+        );
+        assert_eq!(
+            neighbor(&canvas, "agent:u2", Direction::Down).as_deref(),
+            Some("subagent:a")
+        );
+        assert_eq!(
+            neighbor(&canvas, "subagent:b", Direction::Left).as_deref(),
+            Some("prompt:u2")
+        );
+        assert_eq!(neighbor(&canvas, "prompt:u2", Direction::Left), None);
+        assert_eq!(neighbor(&canvas, "prompt:u2", Direction::Up), None);
+    }
+
+    #[test]
+    fn view_switch_cycles_through_the_three_views() {
+        assert_eq!(View::Canvas.next(1), View::Focus);
+        assert_eq!(View::Canvas.next(-1), View::Timeline);
+        assert_eq!(View::Timeline.next(1), View::Canvas);
+        assert_eq!(View::ALL.map(View::label), ["Board", "Focus", "Timeline"]);
+    }
+}

@@ -22,8 +22,8 @@
 }
 
 .machine-row__item[aria-current="true"] {
-  border-color: var(--yc-green-ink);
-  background: var(--yc-green-tonal);
+  border-color: var(--yc-accent-ink);
+  background: var(--yc-accent-tonal);
 }
 
 @media (min-width: 768px) {
@@ -97,7 +97,7 @@
 .machine-row__edit svg {
   display: block;
   flex: none;
-  color: var(--yc-sky-ink);
+  color: var(--yc-info-ink);
 }
 
 .machine-row__empty,

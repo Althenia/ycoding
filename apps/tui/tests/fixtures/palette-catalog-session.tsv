@@ -1,3 +1,8 @@
+View	Board		⌃x 1	/board
+View	Focus Sheet		⌃x 2	/focus
+View	Timeline		⌃x 3	/units
+View	Toggle Board and Focus Sheet		⌃x f	
+View	Toggle details		⌃x shift+d	/details
 Session	Switch session		⌃x l	/sessions /resume /continue
 Session	Projects			/projects
 Session	New session		⌃x n	/new /clear
@@ -12,10 +17,9 @@ Session	Jump to message		⌃x g	/timeline
 Session	Session skills			
 Session	Fork session			/fork
 Session	Daybreak: off (cycle off→blue→red, /daybreak blue|red|off)			/daybreak
-Session	Goal: off (toggle on)			
 Session	Compact session		⌃x c	/compact /summarize
 Session	Undo previous message		⌃x u	/undo
-Session	Hide sidebar		⌃x b	
+Session	Show sidebar		⌃x b	
 Session	Collapse thinking			/thinking /toggle-thinking
 Session	Toggle session scrollbar			
 Session	Show tool calls individually			
@@ -23,23 +27,33 @@ Session	Jump to last user message		alt+end
 Session	Copy last assistant message		⌃x o	
 Session	Copy session transcript			/copy
 Session	Export session transcript		⌃x x	/export
+Session	Export attachment			
 Session	Inspect Session terminal			
 Session	Toggle subagent picker		↓, ⌃x ↓	
+Session	Swarm		⌃x w	/swarm
 Session	Open editor		⌃x e	/editor
 Session	Open BTW side chat			/btw
 Session	Suggest next message			/suggest
 Session	Generate prompt	Draft a prompt from a rough intent		/prompt
-Session	Set autonomous goal			/goal
-Session	Set approval mode to Always Ask			/always-ask
-Session	Set approval mode to Approve for me			/approve-for-me
-Session	Set approval mode to Auto			/auto
-Session	Toggle deferred reviews			/defer
-Session	Toggle execution sandbox			/sandbox
+Session	Shell output			
+Session	Captured changes			
+Session	Retry captured changes			
+Session	Pending prompts		⌃x q	
+Session	Pending decisions		⌃x r	
 Session	Move session	Move to another project dir		/move
 Session	Connect Chrome			
 Session	Isolated browser			
 Session	Open context breakdown			
 Session	Session memory			
+Autonomy	Goal: off (toggle on)			
+Autonomy	Autonomous			
+Autonomy	Set autonomous goal			/goal
+Autonomy	Set approval mode to Always Ask			/always-ask
+Autonomy	Set approval mode to Approve for me			/approve-for-me
+Autonomy	Set approval mode to Auto			/auto
+Autonomy	Toggle deferred reviews			/defer
+Autonomy	Toggle execution sandbox			/sandbox
+Usage	Usage	tokens, cost and quota	⌃x ⇧u	/usage
 Agent	Switch model		⌃x m	/models /mo
 Agent	Model cycle	Next recently used model	f2	
 Agent	Model cycle reverse	Previous recently used model	shift+f2	

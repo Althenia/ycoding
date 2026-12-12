@@ -476,14 +476,15 @@ mod tests {
     }
 
     #[test]
-    fn landing_screen_shows_the_draft_tray_above_the_composer_rule() {
+    fn landing_screen_shows_the_draft_tray_above_the_composer_sheet() {
         let app = app();
-        let frame = crate::view::landing_frame(&app, (80, 30), &[]);
+        let frame = crate::home::frame(&app, (80, 30), &[]).0;
         let rule = frame
             .lines
             .iter()
-            .position(|line| line.text.starts_with('─'))
-            .unwrap();
+            .position(|line| line.text.contains("look"))
+            .unwrap()
+            - 2;
         let rows = frame
             .lines
             .iter()
@@ -499,7 +500,8 @@ mod tests {
         );
         assert!(frame.lines[rule - 1].text.contains("2 blue.png"));
         assert!(
-            crate::view::landing_frame(&app, (80, 12), &[])
+            crate::home::frame(&app, (80, 12), &[])
+                .0
                 .lines
                 .iter()
                 .all(|line| line.images.is_empty())

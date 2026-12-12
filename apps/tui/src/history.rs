@@ -2,8 +2,8 @@ use crate::style::Color;
 use crate::{
     actions::{self, Variant, toast},
     dialog::{
-        self, FOCUSED, FOCUSED_TEXT, INFO, Layout, Outcome, PANEL, Panel, SUBDUED, Select,
-        SelectOption, TEXT, View, style,
+        self, Layout, Outcome, PANEL, Panel, SELECTED, SUBDUED, Select, SelectOption, TEXT, View,
+        style,
     },
     palette::Command,
     session::App,
@@ -15,19 +15,19 @@ use std::time::Duration;
 use ycoding_client::{Client, Location, Scope};
 
 const SUCCESS: Color = Color::Rgb {
-    r: 103,
-    g: 215,
-    b: 164,
+    r: 110,
+    g: 224,
+    b: 168,
 };
 const QUIET: Color = Color::Rgb {
-    r: 111,
-    g: 120,
-    b: 133,
+    r: 154,
+    g: 166,
+    b: 190,
 };
 const OVERLAY: Color = Color::Rgb {
-    r: 37,
-    g: 42,
-    b: 51,
+    r: 20,
+    g: 27,
+    b: 43,
 };
 
 #[derive(Default)]
@@ -404,7 +404,7 @@ pub(crate) fn followed(
     matches: impl Fn(usize) -> bool,
 ) -> Select {
     let mut select = select.clone();
-    let view = View::new(options, &select.filter.text(), &[]);
+    let view = View::new(options, &select.filter.text());
     let viewport = dialog::viewport(Layout::Dialog, size, &view);
     follow(&mut select, &view, viewport, matches);
     select
@@ -430,7 +430,6 @@ fn option(title: String, description: Option<&str>, footer: String, current: boo
         category: String::new(),
         keywords: String::new(),
         footer,
-        status: false,
         current,
     }
 }
@@ -493,7 +492,6 @@ fn result_options(path: &str) -> Vec<SelectOption> {
             category: "Written to".into(),
             keywords: String::new(),
             footer: String::new(),
-            status: false,
             current: false,
         })
         .collect()
@@ -531,7 +529,7 @@ pub(crate) fn key(app: &mut App, key: Key, size: (usize, usize)) -> Next {
     match dialog {
         Dialog::Timeline(mut select, message) => {
             let (options, targets) = timeline(app, crate::fork::local_offset);
-            let view = View::new(&options, &select.filter.text(), &[]);
+            let view = View::new(&options, &select.filter.text());
             let viewport = dialog::viewport(Layout::Dialog, size, &view);
             follow(&mut select, &view, viewport, |at| {
                 targets[at].as_ref().map(|(id, _)| id.as_str()) == message.as_deref()
@@ -548,7 +546,7 @@ pub(crate) fn key(app: &mut App, key: Key, size: (usize, usize)) -> Next {
                     }
                 },
                 Outcome::None => {
-                    let view = View::new(&options, &select.filter.text(), &[]);
+                    let view = View::new(&options, &select.filter.text());
                     let target = view.order.get(select.selected).map(|at| &targets[*at]);
                     if let Some(Some((id, _))) = target {
                         app.transcript.anchor = Some(crate::transcript::Anchor {
@@ -565,7 +563,7 @@ pub(crate) fn key(app: &mut App, key: Key, size: (usize, usize)) -> Next {
         }
         Dialog::Message(mut select, id, text) => {
             let options = message_options();
-            let view = View::new(&options, &select.filter.text(), &[]);
+            let view = View::new(&options, &select.filter.text());
             let viewport = dialog::viewport(Layout::Dialog, size, &view);
             match select.bound_key(key, &app.keymap, &view, viewport) {
                 Outcome::Close => Next::None,
@@ -625,7 +623,7 @@ pub(crate) fn key(app: &mut App, key: Key, size: (usize, usize)) -> Next {
         }
         Dialog::Result(mut select, path) => {
             let options = result_options(&path);
-            let view = View::new(&options, &select.filter.text(), &[]);
+            let view = View::new(&options, &select.filter.text());
             let viewport = dialog::viewport(Layout::Dialog, size, &view);
             match select.bound_key(key, &app.keymap, &view, viewport) {
                 Outcome::Close => Next::None,
@@ -651,7 +649,7 @@ pub(crate) fn key(app: &mut App, key: Key, size: (usize, usize)) -> Next {
         }
         Dialog::Themes(mut select, fresh) => {
             let options = theme_options(app);
-            let view = View::new(&options, &select.filter.text(), &[]);
+            let view = View::new(&options, &select.filter.text());
             let viewport = dialog::viewport(Layout::Dialog, size, &view);
             if fresh {
                 select.offset = centered(select.selected, options.len(), viewport);
@@ -685,7 +683,7 @@ pub(crate) fn key(app: &mut App, key: Key, size: (usize, usize)) -> Next {
                     Next::None
                 }
                 Outcome::None => {
-                    let view = View::new(&options, &select.filter.text(), &[]);
+                    let view = View::new(&options, &select.filter.text());
                     app.history.preview = if select.filter.text() != before {
                         (!select.filter.text().is_empty())
                             .then(|| view.order.first().map(|at| options[*at].title.clone()))
@@ -717,7 +715,7 @@ pub(crate) fn key(app: &mut App, key: Key, size: (usize, usize)) -> Next {
                 crate::cycle::variant(app);
                 return Next::None;
             }
-            let view = View::new(&options, &select.filter.text(), &[]);
+            let view = View::new(&options, &select.filter.text());
             let viewport = variant_viewport(size, &view);
             match select.bound_key(key, &app.keymap, &view, viewport) {
                 Outcome::Close => {}
@@ -963,7 +961,7 @@ pub(crate) fn overlay(app: &App, frame: &mut Frame, size: (usize, usize)) {
             let options = theme_options(app);
             let mut select = select.clone();
             if *fresh {
-                let view = View::new(&options, &select.filter.text(), &[]);
+                let view = View::new(&options, &select.filter.text());
                 select.offset = centered(
                     select.selected,
                     options.len(),
@@ -987,7 +985,7 @@ pub(crate) fn overlay(app: &App, frame: &mut Frame, size: (usize, usize)) {
                 .into_iter()
                 .collect::<Vec<_>>();
             let options = variant_options(app);
-            let view = View::new(&options, &select.filter.text(), &[]);
+            let view = View::new(&options, &select.filter.text());
             variant_panel(
                 select,
                 &options,
@@ -1032,7 +1030,7 @@ pub(crate) fn panel(
     connected: &[usize],
     hints: &[(&str, &str)],
 ) -> Panel {
-    let view = View::new(options, &select.filter.text(), &[]);
+    let view = View::new(options, &select.filter.text());
     let mut panel = dialog::select_panel(title, select, options, &view, size, Layout::Dialog);
     let viewport = dialog::viewport(Layout::Dialog, size, &view);
     if !view.order.is_empty() && !connected.is_empty() {
@@ -1046,8 +1044,8 @@ pub(crate) fn panel(
                 continue;
             };
             let active = view.order.get(select.selected) == Some(index);
-            let fg = if active { FOCUSED_TEXT } else { SUCCESS };
-            let bg = if active { FOCUSED } else { PANEL };
+            let fg = SUCCESS;
+            let bg = if active { SELECTED } else { PANEL };
             let mut cells = terminal::cells(line, panel.width);
             if let Some(cell) = cells.get_mut(3) {
                 *cell = (style(fg, bg, false), "✓".into());
@@ -1123,7 +1121,7 @@ pub(crate) fn variant_panel(
                 style(
                     SUCCESS,
                     if focused == Some(index) {
-                        FOCUSED
+                        SELECTED
                     } else {
                         PANEL
                     },
@@ -1213,7 +1211,11 @@ fn export_panel(export: &Export, size: (usize, usize)) -> Panel {
     let panel = dialog::bounded_width(size.0, dialog::PANEL_WIDTH);
     let blank = || dialog::row(panel, Vec::new());
     let field = |active: bool, selected: bool| {
-        if active || selected { INFO } else { QUIET }
+        if active || selected {
+            dialog::INFO
+        } else {
+            QUIET
+        }
     };
     let format = |json: bool, at: usize| {
         let fg = field(
@@ -1273,7 +1275,7 @@ fn export_panel(export: &Export, size: (usize, usize)) -> Panel {
                     export_at,
                     "    Export    ".into(),
                     if primary {
-                        style(FOCUSED_TEXT, FOCUSED, false)
+                        style(dialog::INFO, SELECTED, false)
                     } else {
                         style(TEXT, PANEL, false)
                     },
@@ -1360,8 +1362,7 @@ mod tests {
     }
 
     fn render(app: &App, size: (usize, usize)) -> String {
-        let hints = [("⌃x ⇧u", "usage"), ("⌃p", "commands")];
-        let mut frame = view::session_frame(app, size, "local", None, &hints, 0);
+        let mut frame = view::session_frame(app, size, "local", None, 0);
         match timeline_panel(app, size, |_| 0) {
             Some(panel) => dialog::overlay(&mut frame, panel),
             None => overlay(app, &mut frame, size),
@@ -1496,7 +1497,7 @@ mod tests {
         );
         let text = render(&timeline, wide);
         assert!(text.contains("|         Session timeline · loaded history"));
-        assert!(text.contains("|            ship"));
+        assert!(text.contains("|         ▌  ship"), "{text}");
         let mut themed = plain();
         slash(&mut themed, "themes", wide);
         themed.press(Key::Down, wide);
@@ -1566,7 +1567,7 @@ mod tests {
     fn palette_rows_follow_the_bun_catalog() {
         let bun = fixture("palette-catalog-session.tsv");
         let app = app(json!([{"id": "low"}]), json!({}));
-        let (options, _, commands) = crate::palette::options(&app, 110);
+        let (options, commands) = crate::palette::options(&app);
         for command in [
             Command::Timeline,
             Command::Daybreak,
@@ -1588,7 +1589,7 @@ mod tests {
             assert_eq!(row[4], option.keywords, "{}", option.title);
         }
         assert!(commands.contains(&Command::Variants));
-        let (_, _, commands) = crate::palette::options(&plain(), 110);
+        let (_, commands) = crate::palette::options(&plain());
         assert!(!commands.contains(&Command::Variants));
         assert_eq!(
             crate::palette::slash(&plain(), "toggle-thinking"),
@@ -1610,7 +1611,7 @@ mod tests {
         let mut app = plain();
         app.apply_settings(crate::settings::Settings::read(Some(file.clone())));
         assert_eq!(
-            crate::palette::options(&app, 110)
+            crate::palette::options(&app)
                 .0
                 .iter()
                 .filter(|option| option.title == "Collapse thinking")
@@ -1641,9 +1642,9 @@ mod tests {
         assert_eq!(reopened.theme_name(), "one-dark-pro");
         let frame = view::frame(&app, size);
         let ycoding = Some(Color::Rgb {
-            r: 21,
-            g: 24,
-            b: 29,
+            r: 17,
+            g: 22,
+            b: 34,
         });
         assert!(frame.lines.iter().all(|line| {
             line.spans
@@ -1804,7 +1805,10 @@ mod tests {
         assert!(written.contains("\"messages\""));
         let text = render(&app, size);
         assert!(text.contains("Export complete"));
-        assert!(text.contains("Written to"));
+        assert!(
+            text.contains(&crate::chrome::small_caps("Written to")),
+            "{text}"
+        );
         assert!(text.contains("Copy path"));
         app.press(Key::Down, size);
         app.press(Key::Down, size);

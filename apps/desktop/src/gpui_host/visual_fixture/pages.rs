@@ -1,0 +1,510 @@
+use super::*;
+use crate::usage;
+
+fn session(
+    id: &str,
+    title: &str,
+    directory: &str,
+    activity: u64,
+    pinned: bool,
+    running: bool,
+    waiting: bool,
+) -> ui::SessionRow {
+    ui::SessionRow {
+        id: id.into(),
+        title: title.into(),
+        directory: Some(directory.into()),
+        parent_id: None,
+        origin: None,
+        activity,
+        archived: false,
+        pinned,
+        ordinary: true,
+        status_known: true,
+        running,
+        waiting,
+    }
+}
+
+pub(super) fn rows() -> Vec<ui::SessionRow> {
+    vec![
+        session(
+            "ses_relay",
+            "Harden relay reconnect backoff",
+            "/workspace/ycoding",
+            9,
+            false,
+            true,
+            false,
+        ),
+        session(
+            super::SESSION_ID,
+            super::SESSION_TITLE,
+            super::DIRECTORY,
+            8,
+            false,
+            true,
+            true,
+        ),
+        session(
+            "ses_carrier",
+            "Audit MoQ carrier fault isolation",
+            "/workspace/ycoding",
+            7,
+            true,
+            false,
+            false,
+        ),
+        session(
+            "ses_notes",
+            "Summarize v0.16 release notes",
+            "/workspace/docs",
+            6,
+            false,
+            false,
+            false,
+        ),
+        session(
+            "ses_guide",
+            "Draft the migration guide",
+            "/workspace/docs",
+            5,
+            false,
+            false,
+            false,
+        ),
+        {
+            let mut dots = session(
+                "ses_dots",
+                "Reconcile the invoice export",
+                "/workspace/docs",
+                4,
+                false,
+                true,
+                false,
+            );
+            dots.origin = Some("dots-executor".into());
+            dots
+        },
+    ]
+}
+
+pub(super) fn connected(page: Page) -> State {
+    let mut state = State {
+        page,
+        ..Default::default()
+    };
+    state.connection.phase = ui::ConnectionPhase::Ready {
+        revision: 1,
+        version: "synthetic fixture".into(),
+        pid: 101,
+    };
+    state.sessions = Read::Ready(ui::AtRevision {
+        revision: 1,
+        value: ui::SessionPage {
+            items: rows(),
+            next: None,
+        },
+    });
+    state.chat.directories = Read::Ready(ui::AtRevision {
+        revision: 1,
+        value: vec![
+            ui::Directory {
+                path: "/workspace/ycoding".into(),
+                name: "YCoding".into(),
+            },
+            ui::Directory {
+                path: "/workspace/docs".into(),
+                name: "Documentation".into(),
+            },
+        ],
+    });
+    state.models = models(ui::ModelSource::Directory(None));
+    state
+}
+
+/// A synthetic one-model catalog whose current choice carries an effort and a fast route, so
+/// the status footer has a reported model to show.
+pub(super) fn models(source: ui::ModelSource) -> Read<ui::AtRevision<ui::ModelCatalog>> {
+    let identity = ui::ModelIdentity {
+        id: "fixture-model".into(),
+        provider_id: "fixture".into(),
+    };
+    Read::Ready(ui::AtRevision {
+        revision: 1,
+        value: ui::ModelCatalog {
+            source,
+            items: vec![ui::ModelItem {
+                identity: identity.clone(),
+                name: "Fixture model".into(),
+                enabled: true,
+                context_limit: 200_000,
+                variants: vec!["high".into()],
+                profiles: Vec::new(),
+                speed: Some(ui::ModelSpeed {
+                    base: "fixture-model".into(),
+                    tier: ui::SpeedTier::Fast,
+                }),
+            }],
+            current: Some(ui::ModelChoice {
+                identity,
+                profile: None,
+                variant: Some("high".into()),
+            }),
+            default: None,
+            running: false,
+        },
+    })
+}
+
+pub(super) fn sessions() -> State {
+    let mut state = connected(Page::Sessions);
+    let mut items = rows();
+    let mut unknown = session(
+        "ses_unknown",
+        "Investigate the flaky release job",
+        "/workspace/other",
+        3,
+        false,
+        false,
+        false,
+    );
+    unknown.status_known = false;
+    let mut archived = session(
+        "ses_archived",
+        "Prototype the keyboard overlay",
+        "/workspace/ycoding",
+        2,
+        false,
+        false,
+        false,
+    );
+    archived.archived = true;
+    items.extend([unknown, archived]);
+    state.sessions = Read::Ready(ui::AtRevision {
+        revision: 1,
+        value: ui::SessionPage { items, next: None },
+    });
+    state
+}
+
+pub(super) fn dots() -> State {
+    let mut state = connected(Page::DotThreads);
+    let thread = |id: &str, name: &str, preview: Option<&str>, status: &str, updated: u64| {
+        crate::ui::DotThreadSummary {
+            thread_id: id.into(),
+            kind: "task".into(),
+            name: Some(name.into()),
+            preview: preview.map(str::to_owned),
+            status: Some(status.into()),
+            updated_at: Some(updated),
+        }
+    };
+    state.dot_threads = Read::Ready(ui::AtRevision {
+        revision: 1,
+        value: vec![
+            thread(
+                "thr_smoke",
+                "Fresh V native smoke test",
+                Some("Run smoke check"),
+                "active",
+                1796400500,
+            ),
+            thread(
+                "thr_renewal",
+                "Renewal notice report summary design",
+                None,
+                "idle",
+                1796400400,
+            ),
+            thread(
+                "thr_invoice",
+                "Invoice export reconciliation",
+                Some("Waiting for approval"),
+                "waitingOnApproval",
+                1796400300,
+            ),
+            thread("thr_old", "Archived cleanup", None, "idle", 1796400100),
+        ],
+    });
+    state.pinned_dot_threads = vec!["thr_renewal".into()];
+    state.archived_dot_threads = vec!["thr_old".into()];
+    state
+}
+
+pub(super) fn workspaces() -> State {
+    let mut state = connected(Page::Workspaces);
+    let entry = |name: &str, project: &str, directory: &str, root: &str, available, sessions| {
+        ui::DisplayRow {
+            title: name.into(),
+            details: ui::DisplayValue::Fields(
+                [
+                    ("projectID", ui::DisplayValue::Text(project.into())),
+                    ("directory", ui::DisplayValue::Text(directory.into())),
+                    ("worktree", ui::DisplayValue::Text(root.into())),
+                    ("available", ui::DisplayValue::Flag(available)),
+                    ("sessions", ui::DisplayValue::Number(sessions)),
+                ]
+                .into_iter()
+                .map(|(key, value)| (key.to_owned(), value))
+                .collect(),
+            ),
+            session_id: None,
+        }
+    };
+    state.workspace = Read::Ready(ui::AtRevision {
+        revision: 1,
+        value: vec![
+            entry(
+                "YCoding",
+                "prj_ycoding",
+                "/workspace/ycoding",
+                "/workspace/ycoding",
+                true,
+                4.,
+            ),
+            entry(
+                "Documentation",
+                "prj_docs",
+                "/workspace/docs",
+                "/workspace/docs",
+                true,
+                1.,
+            ),
+            entry(
+                "YCoding release notes",
+                "prj_ycoding",
+                "/workspace/ycoding-worktrees/release-notes",
+                "/workspace/ycoding",
+                true,
+                2.,
+            ),
+            entry(
+                "Other repository",
+                "prj_other",
+                "/workspace/other",
+                "/workspace/other",
+                false,
+                0.,
+            ),
+        ],
+    });
+    state
+}
+
+pub(super) fn projects() -> State {
+    let mut state = workspaces();
+    state.page = Page::Projects;
+    let participant = |id: &str, title: &str, directory: &str, status: &str| ui::Participant {
+        session_id: id.into(),
+        title: title.into(),
+        directory: directory.into(),
+        state: status.into(),
+    };
+    state.projects = Read::Ready(ui::AtRevision {
+        revision: 1,
+        value: vec![
+            ui::ProjectGroup {
+                id: "prj_release".into(),
+                name: "Release train".into(),
+                revision: 3,
+                active: true,
+                master: participant(
+                    "ses_lead",
+                    "Coordinate the v0.16 release",
+                    "/workspace/ycoding",
+                    "running",
+                ),
+                members: vec![
+                    participant(
+                        "ses_relay",
+                        "Harden relay reconnect backoff",
+                        "/workspace/ycoding",
+                        "waiting",
+                    ),
+                    participant(
+                        "ses_carrier",
+                        "Audit MoQ carrier fault isolation",
+                        "/workspace/ycoding",
+                        "running",
+                    ),
+                    participant(
+                        "ses_notes",
+                        "Summarize v0.16 release notes",
+                        "/workspace/docs",
+                        "idle",
+                    ),
+                    participant(
+                        "ses_bundle",
+                        "Verify the signed bundle",
+                        "/workspace/ycoding",
+                        "failed",
+                    ),
+                ],
+            },
+            ui::ProjectGroup {
+                id: "prj_docs".into(),
+                name: "Docs sweep".into(),
+                revision: 1,
+                active: false,
+                master: participant(
+                    "ses_spare",
+                    "Sweep stale documentation",
+                    "/workspace/docs",
+                    "idle",
+                ),
+                members: vec![participant(
+                    "ses_guide",
+                    "Draft the migration guide",
+                    "/workspace/docs",
+                    "idle",
+                )],
+            },
+        ],
+    });
+    state
+}
+
+pub(super) fn settings() -> State {
+    let mut state = connected(Page::Settings);
+    state.settings = ui::Settings {
+        mode: Mode::Own,
+        shared_endpoint: None,
+    };
+    state.backend_settings = Read::Ready(ui::AtRevision {
+        revision: 1,
+        value: ui::BackendSettings {
+            source: ui::ModelSource::Directory(None),
+            keep_awake: Read::Ready(ui::KeepAwake {
+                state: "off".into(),
+                manual: Some(false),
+                defer_hold: Some(false),
+                message: None,
+            }),
+            telemetry: Read::Ready(Some(true)),
+            samples: Read::Ready(vec![
+                ui::LatencySample {
+                    kind: "session.snapshot".into(),
+                    duration_ms: Some(41.0),
+                },
+                ui::LatencySample {
+                    kind: "session.list".into(),
+                    duration_ms: Some(18.0),
+                },
+            ]),
+            monitoring: Read::Ready(vec![
+                "Runtime healthy · 0 stalled cores".into(),
+                "Store 41 MiB · no compaction due".into(),
+            ]),
+            saved_permissions: Read::Ready(vec![
+                ui::SavedPermission {
+                    id: "perm_a".into(),
+                    action: "shell".into(),
+                    resource: "cargo test *".into(),
+                },
+                ui::SavedPermission {
+                    id: "perm_b".into(),
+                    action: "edit".into(),
+                    resource: "apps/desktop/**".into(),
+                },
+            ]),
+        },
+    });
+    state
+}
+
+pub(super) fn usage() -> State {
+    const NOW: u64 = 1_800_000_000_000;
+    const DAY: u64 = 86_400_000;
+    let mut state = connected(Page::Usage);
+    let window = |label: &str, detail: &str, percent: f64| usage::QuotaWindow {
+        label: label.into(),
+        group: None,
+        details: vec![detail.into()],
+        percent: Some(percent),
+    };
+    let tokens = |input: u64, output: u64| serde_json::json!({"input":input,"output":output,"reasoning":0,"cache":{"read":0,"write":0}});
+    let metrics = |logical: u64, input: u64, output: u64, cost: f64, unpriced: u64| {
+        serde_json::json!({
+            "logical":logical,"usageReportedRequests":logical,"tokens":tokens(input, output),
+            "cost":cost,"costCoverage":{"pricedRequests":logical - unpriced,"unpricedRequests":unpriced}
+        })
+    };
+    let days = [0.42, 0.78, 1.16, 0.64, 0.92, 0.54, 0.40]
+        .into_iter()
+        .enumerate()
+        .map(|(index, cost)| {
+            let date = crate::usage::utc_timestamp((NOW / DAY - 6 + index as u64) * DAY);
+            let mut row = metrics(26, 200_000, 14_000, cost, u64::from(index == 2));
+            row["key"] = serde_json::json!(&date[..10]);
+            row["label"] = row["key"].clone();
+            row
+        })
+        .collect::<Vec<_>>();
+    let models = [
+        ("openai", "gpt-5.4-codex", 94, 780_000, 54_000, 2.84, 0),
+        (
+            "anthropic",
+            "claude-sonnet-4.6",
+            62,
+            440_000,
+            31_000,
+            1.48,
+            2,
+        ),
+        ("openai", "gpt-5.4-mini", 30, 180_000, 13_000, 0.54, 0),
+    ]
+    .map(|(provider, id, logical, input, output, cost, unpriced)| {
+        let mut row = metrics(logical, input, output, cost, unpriced);
+        row["key"] = serde_json::json!(id);
+        row["label"] = serde_json::json!(id);
+        row["model"] = serde_json::json!({"providerID":provider,"id":id});
+        row
+    });
+    let value = serde_json::json!({
+        "status":"ready",
+        "live":{"active":0,"streaming":0,"models":[],"history":[]},
+        "quota":{"status":"preparing"},
+        "daily":{"rows":days,"total":metrics(186, 1_400_000, 98_000, 4.86, 2)},
+        "breakdown":{"rows":models,"total":metrics(186, 1_400_000, 98_000, 4.86, 2)},
+    });
+    let mut report = usage::present(&usage::Query::default(), &value, NOW);
+    let mut rows = Vec::new();
+    for (provider, account, windows) in [
+        (
+            "OpenAI",
+            "Pro",
+            vec![
+                window("5 hours", "Resets in 2 h 10 m", 42.0),
+                window("Weekly", "Resets in 3 d", 68.0),
+            ],
+        ),
+        (
+            "Claude",
+            "Max",
+            vec![
+                window("5 hours", "Resets in 4 h 40 m", 91.0),
+                window("Weekly", "Resets in 5 d", 37.0),
+            ],
+        ),
+    ] {
+        rows.push(usage::Row {
+            label: provider.into(),
+            lines: Vec::new(),
+            incident: None,
+            quota: Some(usage::QuotaProvider {
+                account: Some(account.into()),
+                status: None,
+                windows,
+            }),
+            accounting: None,
+            detail: None,
+        });
+    }
+    report.rows.extend(rows);
+    state.usage = Read::Ready(ui::AtRevision {
+        revision: 1,
+        value: report,
+    });
+    state
+}

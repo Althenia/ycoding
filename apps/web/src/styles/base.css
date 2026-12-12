@@ -171,7 +171,7 @@ select::picker(select) {
   padding: var(--yc-space-1);
   border: 1px solid var(--yc-line-field);
   border-radius: var(--yc-radius-card);
-  background: var(--yc-plane-raised);
+  background: var(--yc-plane-recess);
   color: var(--yc-ink);
 }
 
@@ -187,12 +187,12 @@ progress::-webkit-progress-bar {
 
 progress::-webkit-progress-value {
   border-radius: var(--yc-radius-pill);
-  background: var(--yc-green-ink);
+  background: var(--yc-accent-ink);
 }
 
 progress::-moz-progress-bar {
   border-radius: var(--yc-radius-pill);
-  background: var(--yc-green-ink);
+  background: var(--yc-accent-ink);
 }
 
 h1 {
@@ -234,7 +234,7 @@ kbd {
 }
 
 ::selection {
-  background: var(--yc-green-tonal);
+  background: var(--yc-accent-tonal);
   color: var(--yc-ink);
 }
 
@@ -275,8 +275,8 @@ kbd {
 @media (hover: hover) { ::-webkit-scrollbar-thumb:hover { border-width: calc(var(--yc-space-1) / 2); background-color: var(--yc-line-field); } }
 
 ::-webkit-scrollbar-thumb:active {
-  border-width: calc(var(--yc-space-1) / 2);
-  background-color: var(--yc-focus);
+  border-width: 0;
+  background-color: var(--yc-line-field);
 }
 
 @supports selector(::-webkit-scrollbar) {
@@ -330,7 +330,7 @@ kbd {
   translate: -50% -120%;
   z-index: var(--yc-z-toast);
   padding: var(--yc-space-2) var(--yc-space-4);
-  background: var(--yc-plane-raised);
+  background: var(--yc-plane-recess);
   border: var(--yc-border-width) solid var(--yc-line-field);
   border-radius: var(--yc-radius-card);
   font-size: var(--yc-size-sm);
@@ -396,23 +396,22 @@ kbd {
   /* A link that lays out as a box is a control, so it carries a 44px target rather
      than claiming the inline-text exception. */
   min-block-size: var(--yc-hit-min);
-  color: var(--yc-green-ink);
+  color: var(--yc-accent-ink);
   font-weight: var(--yc-weight-semibold);
   text-decoration: underline;
   text-underline-offset: 3px;
 }
 
-/* --- chips, tags, status ------------------------------------------------ */
+/* --- state labels ---------------------------------------------------------- */
 
+/* A state or metadata label is plain text in its role tone, never a filled or outlined chip (root DESIGN.md R16). */
 .chip {
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  min-block-size: 26px;
-  padding: 0 10px;
-  border: var(--yc-border-width) solid var(--yc-line-field);
-  border-radius: var(--yc-radius-pill);
-  background: var(--yc-plane-raised);
+  padding: 0;
+  border: 0;
+  background: transparent;
   color: var(--yc-ink-secondary);
   font-size: var(--yc-size-2xs);
   font-weight: var(--yc-weight-medium);
@@ -421,21 +420,15 @@ kbd {
 }
 
 .chip--success {
-  border-color: color-mix(in srgb, var(--yc-green-ink) 40%, transparent);
-  background: var(--yc-green-tonal);
-  color: var(--yc-green-ink);
+  color: var(--yc-success-ink);
 }
 
 .chip--attention {
-  border-color: color-mix(in srgb, var(--yc-amber-ink) 40%, transparent);
-  background: var(--yc-amber-tonal);
-  color: var(--yc-amber-ink);
+  color: var(--yc-warning-ink);
 }
 
 .chip--danger {
-  border-color: color-mix(in srgb, var(--yc-coral-ink) 40%, transparent);
-  background: var(--yc-coral-tonal);
-  color: var(--yc-coral-ink);
+  color: var(--yc-danger-ink);
 }
 
 .status-dot {
@@ -448,11 +441,11 @@ kbd {
 }
 
 .status-dot--online {
-  background: var(--yc-green-ink);
+  background: var(--yc-accent-ink);
 }
 
 .status-dot--pending {
-  background: var(--yc-amber-ink);
+  background: var(--yc-warning-ink);
 }
 
 .status-dot--offline {
@@ -460,35 +453,25 @@ kbd {
 }
 
 .status-dot--attention {
-  background: var(--yc-coral-ink);
+  background: var(--yc-danger-ink);
 }
 
+/* A change kind reads as coloured mono text, never a filled chip (root R16). */
 .tag {
   display: inline-flex;
   align-items: center;
   min-block-size: 24px;
-  padding: 0 8px;
-  border-radius: var(--yc-radius-control);
-  font-size: var(--yc-size-2xs);
-  font-weight: var(--yc-weight-semibold);
+  padding: 0;
+  border-radius: 0;
+  background: transparent;
+  font: var(--yc-weight-semibold) var(--yc-size-2xs)/var(--yc-leading-2xs) var(--yc-font-mono);
   letter-spacing: var(--yc-tracking-wide);
   text-transform: uppercase;
 }
 
-.tag--added {
-  background: var(--yc-green-tonal);
-  color: var(--yc-green-ink);
-}
-
-.tag--changed {
-  background: var(--yc-amber-tonal);
-  color: var(--yc-amber-ink);
-}
-
-.tag--fixed {
-  background: var(--yc-plane-hover);
-  color: var(--yc-ink-secondary);
-}
+.tag--added { color: var(--yc-accent-ink); }
+.tag--changed { color: var(--yc-warning-ink); }
+.tag--fixed { color: var(--yc-success-ink); }
 
 /* --- form controls ------------------------------------------------------ */
 
@@ -510,7 +493,7 @@ kbd {
 
 .field__error {
   font-size: var(--yc-size-2xs);
-  color: var(--yc-coral-ink);
+  color: var(--yc-danger-ink);
 }
 
 .input,
@@ -519,7 +502,7 @@ kbd {
   inline-size: 100%;
   min-block-size: var(--yc-control-h);
   padding: 0 var(--yc-space-3);
-  background: var(--yc-plane-raised);
+  background: var(--yc-plane-recess);
   color: var(--yc-ink);
   border: var(--yc-border-width) solid var(--yc-line-field);
   border-radius: var(--yc-radius-card);
@@ -561,7 +544,7 @@ kbd {
 
 .input[aria-invalid="true"],
 .textarea[aria-invalid="true"] {
-  border-color: var(--yc-coral-ink);
+  border-color: var(--yc-danger-ink);
 }
 
 .input[disabled],
@@ -598,7 +581,7 @@ kbd {
   margin-block-start: 2px;
   border: 1.5px solid var(--yc-line-field);
   border-radius: 4px;
-  background: var(--yc-plane-raised);
+  background: var(--yc-plane-recess);
   display: grid;
   place-content: center;
 }
@@ -613,7 +596,7 @@ kbd {
   inline-size: 10px;
   block-size: 10px;
   scale: 0;
-  background: var(--yc-green-solid);
+  background: var(--yc-accent-solid);
   border-radius: 2px;
 }
 
@@ -624,7 +607,7 @@ kbd {
 }
 
 .check input:checked {
-  border-color: var(--yc-green-solid);
+  border-color: var(--yc-accent-solid);
 }
 
 .check input:checked::after {
@@ -669,25 +652,55 @@ kbd {
   inline-size: 20px;
   block-size: 20px;
   border-radius: 50%;
-  background: var(--yc-plane-raised);
+  background: var(--yc-plane-recess);
   transition: translate var(--yc-dur-quick) var(--yc-ease-standard);
 }
 
 .switch input:checked {
-  background: var(--yc-green-solid);
+  background: var(--yc-accent-solid);
 }
 
 .switch input:checked::after {
   translate: 16px 0;
-  background: var(--yc-on-green);
+  background: var(--yc-on-accent);
 }
 
 /* --- surfaces ----------------------------------------------------------- */
 
+/* Atelier: a linen desk with a dot grid, paper sheets for real entities and
+   recess wells for code, diffs and tool output inside a sheet. */
+.desk {
+  background-color: var(--yc-plane-canvas);
+  background-image: radial-gradient(circle at center, var(--yc-line-dot) 1px, transparent 1.5px);
+  background-size: var(--yc-space-6) var(--yc-space-6);
+}
+
+.sheet,
 .card {
-  background: var(--yc-plane-raised);
-  border-radius: var(--yc-radius-card);
+  background: var(--yc-plane-sheet);
+  border: var(--yc-border-width) solid var(--yc-line-divider);
+  border-radius: var(--yc-radius-sheet);
+  box-shadow: var(--yc-elevation-sheet);
+}
+
+.card {
   padding: var(--yc-space-5);
+}
+
+.recess {
+  background: var(--yc-plane-recess);
+  border-radius: var(--yc-radius-control);
+}
+
+.sheet__title {
+  font-family: var(--yc-font-serif);
+  font-weight: var(--yc-weight-medium);
+  letter-spacing: 0;
+}
+
+@media (forced-colors: active) {
+  .desk { background-image: none; }
+  .sheet, .card { border-color: CanvasText; box-shadow: none; }
 }
 
 .card--quiet {
@@ -695,8 +708,9 @@ kbd {
 }
 
 .card__title {
-  font-size: var(--yc-size-md);
-  font-weight: var(--yc-weight-semibold);
+  font-family: var(--yc-font-serif);
+  font-size: var(--yc-size-lg);
+  font-weight: var(--yc-weight-medium);
 }
 
 .card__meta {
@@ -735,7 +749,7 @@ kbd {
   gap: var(--yc-space-2);
   padding: var(--yc-space-6);
   border-radius: var(--yc-radius-card);
-  background: var(--yc-plane-raised);
+  background: var(--yc-plane-recess);
   max-inline-size: var(--yc-measure-narrow);
 }
 
@@ -985,8 +999,8 @@ kbd {
   justify-content: center;
   gap: var(--yc-space-2);
   padding: var(--yc-space-2) var(--yc-space-4);
-  background: var(--yc-amber-tonal);
-  color: var(--yc-amber-ink);
+  background: var(--yc-warning-tonal);
+  color: var(--yc-warning-ink);
   font-size: var(--yc-size-sm);
   font-weight: var(--yc-weight-semibold);
   text-align: center;
@@ -1000,13 +1014,13 @@ kbd {
   gap: var(--yc-space-3);
   padding: var(--yc-space-3) var(--yc-space-4);
   border-radius: var(--yc-radius-card);
-  background: var(--yc-plane-raised);
+  background: var(--yc-plane-recess);
   font-size: var(--yc-size-xs);
 }
 
 .notice-strip--warning {
-  background: var(--yc-amber-tonal);
-  color: var(--yc-amber-ink);
+  background: var(--yc-warning-tonal);
+  color: var(--yc-warning-ink);
 }
 
 .notice-strip__body {
@@ -1085,7 +1099,7 @@ kbd {
   }
 
   to {
-    background-color: var(--yc-green-tonal);
+    background-color: var(--yc-accent-tonal);
   }
 }
 

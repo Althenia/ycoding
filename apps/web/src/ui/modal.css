@@ -42,7 +42,7 @@
 
 .overlay__surface {
   position: fixed;
-  background: var(--yc-plane-raised);
+  background: var(--yc-plane-sheet);
   color: var(--yc-ink);
   box-shadow: var(--yc-elevation-float);
   display: grid;

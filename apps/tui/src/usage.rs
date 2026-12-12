@@ -1,6 +1,6 @@
 use crate::style::{Attribute, Color, ContentStyle};
 use crate::{
-    dialog::{FOCUSED, FOCUSED_TEXT, PANEL, Panel, Select, SelectOption},
+    dialog::{PANEL, Panel, SELECTED, Select, SelectOption},
     keymap::{DIALOG_PROMPT_SUBMIT, Keymap, SelectAction},
     terminal::{Editor, Frame, Ink, Key, Line, cell_width},
     wire,
@@ -20,21 +20,22 @@ const fn rgb(r: u8, g: u8, b: u8) -> Color {
     Color::Rgb { r, g, b }
 }
 
-const CHROME: Color = rgb(0x0f, 0x11, 0x15);
-const BACKGROUND: Color = rgb(0x15, 0x18, 0x1d);
-const OFFSET: Color = rgb(0x1d, 0x21, 0x28);
+/// The leading rows the Usage page hides under the top bar: the blank row and the title row.
+pub(crate) const PAGE_SKIP: usize = 2;
+const BACKGROUND: Color = rgb(0x11, 0x16, 0x22);
+const OFFSET: Color = rgb(0x18, 0x20, 0x32);
 const PLAIN: Color = rgb(0xff, 0xff, 0xff);
-const TEXT: Color = rgb(0xf2, 0xf4, 0xf7);
-const SUBDUED: Color = rgb(0x98, 0xa2, 0xb3);
-const BORDER: Color = rgb(0x3b, 0x42, 0x4d);
-const LABEL: Color = rgb(0x6f, 0x78, 0x85);
-const INFO: Color = rgb(0x79, 0xb8, 0xff);
+const TEXT: Color = rgb(0xf2, 0xef, 0xe9);
+const SUBDUED: Color = rgb(0xb6, 0xc0, 0xd4);
+const BORDER: Color = rgb(0x2c, 0x3a, 0x54);
+const LABEL: Color = rgb(0x9a, 0xa6, 0xbe);
+const INFO: Color = rgb(0x82, 0xb4, 0xff);
 const INFO_SUBDUED: Color = rgb(0x5d, 0x8e, 0xc2);
-const SUCCESS: Color = rgb(0x67, 0xd7, 0xa4);
+const SUCCESS: Color = rgb(0x6e, 0xe0, 0xa8);
 const SUCCESS_SUBDUED: Color = rgb(0x4f, 0xa8, 0x84);
-const WARNING: Color = rgb(0xf0, 0xbe, 0x62);
+const WARNING: Color = rgb(0xf6, 0xc3, 0x6b);
 const WARNING_SUBDUED: Color = rgb(0xb4, 0x8f, 0x4a);
-const ERROR: Color = rgb(0xef, 0x7d, 0x84);
+const ERROR: Color = rgb(0xff, 0x87, 0x6b);
 
 const NAV_CELL: usize = 12;
 const DAY: f64 = 86_400_000.0;
@@ -1096,7 +1097,7 @@ impl Usage {
         let options = self.group_options();
         match &mut self.dialog {
             Some(Dialog::Group(select)) => {
-                let list = crate::dialog::View::new(&options, &select.filter.text(), &[]);
+                let list = crate::dialog::View::new(&options, &select.filter.text());
                 let viewport = crate::dialog::dialog_viewport(size, &list);
                 let Some(index) = select.hit(&list, at, viewport) else {
                     return Vec::new();
@@ -1249,7 +1250,7 @@ impl Usage {
         match dialog {
             Dialog::Group(mut select) => {
                 let options = self.group_options();
-                let list = crate::dialog::View::new(&options, &select.filter.text(), &[]);
+                let list = crate::dialog::View::new(&options, &select.filter.text());
                 let viewport = crate::dialog::dialog_viewport(self.size.get(), &list);
                 match select.bound_key_in_scope(key, keymap, &list, viewport, prefixed) {
                     crate::dialog::Outcome::Close => Vec::new(),
@@ -1409,7 +1410,6 @@ impl Usage {
                 category: String::new(),
                 keywords: String::new(),
                 footer: String::new(),
-                status: false,
                 current: index == current,
             })
             .collect()
@@ -1421,7 +1421,7 @@ impl Usage {
             .iter()
             .position(|option| option.current)
             .unwrap_or(0);
-        let list = crate::dialog::View::new(&options, "", &[]);
+        let list = crate::dialog::View::new(&options, "");
         let viewport = crate::dialog::dialog_viewport(self.size.get(), &list);
         self.dialog = Some(Dialog::Group(Select {
             selected,
@@ -1682,7 +1682,7 @@ impl Usage {
         let title = match dialog {
             Dialog::Group(select) => {
                 let options = self.group_options();
-                let list = crate::dialog::View::new(&options, &select.filter.text(), &[]);
+                let list = crate::dialog::View::new(&options, &select.filter.text());
                 let title = if self.incidents.is_some() {
                     "Incident grouping"
                 } else {
@@ -1710,8 +1710,8 @@ impl Usage {
         ]);
         let search = || {
             vec![
-                (6, span("S", FOCUSED_TEXT), Some(FOCUSED)),
-                (7, span("earch", SUBDUED), None),
+                (3, span("▌", INFO), None),
+                (6, span("Search", SUBDUED), None),
             ]
         };
         let mut cursor = None;
@@ -1719,19 +1719,13 @@ impl Usage {
                       title: &str,
                       active: bool,
                       current: bool| {
-            let fg = if active {
-                FOCUSED_TEXT
-            } else if current {
-                INFO
-            } else {
-                TEXT
-            };
+            let fg = if current { INFO } else { TEXT };
             let mut row = vec![(6, styled(title, fg, active), None)];
             if current {
                 row.push((3, span("●", fg), None));
             }
             if active {
-                row.push((0, span("", fg), Some(FOCUSED)));
+                row.push((0, span("", fg), Some(SELECTED)));
             }
             rows.push(row);
         };
@@ -1841,10 +1835,10 @@ impl Usage {
         if width == 0 || height == 0 {
             return canvas.frame();
         }
-        for y in 0..height.min(3) {
-            canvas.fill(y, CHROME);
+        for y in 0..height {
+            canvas.fill(y, BACKGROUND);
         }
-        canvas.draw(3, 1, width, &[span("▌▐", SUCCESS), span(" Usage", PLAIN)]);
+        canvas.draw(3, 1, width, &[span("Usage", PLAIN)]);
         let actions = "r refresh  escape back";
         canvas.draw(
             width.saturating_sub(3 + cell_width(actions)),
@@ -1862,12 +1856,6 @@ impl Usage {
         self.hit(1, right.saturating_sub(11), right, Click::Back);
         let (footer, footer_lines) = self.footer(width);
         let footer_top = height.saturating_sub(footer.max(3));
-        for y in 3..footer_top {
-            canvas.fill(y, BACKGROUND);
-        }
-        for y in footer_top..height {
-            canvas.fill(y, CHROME);
-        }
         for (y, line) in footer_lines.iter().enumerate() {
             canvas.place(footer_top + (footer.max(3) - footer) / 2 + y, line);
         }
@@ -1939,22 +1927,16 @@ impl Usage {
         let mut x = 3;
         for (index, view) in (start..VIEWS.len().min(start + count)).enumerate() {
             if index > 0 {
-                canvas.draw(x, 4, canvas.width - 3, &[span("│", BORDER)]);
                 x += 1;
             }
             let label = view_label(view);
-            let offset = NAV_CELL.saturating_sub(label.len()) / 2;
-            let style = if view == self.view {
-                bold(&label, INFO)
+            let end = (x + NAV_CELL).min(canvas.width - 3);
+            if view == self.view {
+                canvas.draw(x, 4, end, &[bold(&label, INFO)]);
+                canvas.draw(x, 5, end, &[span(&"▔".repeat(label.len()), INFO)]);
             } else {
-                span(&label, SUBDUED)
-            };
-            canvas.draw(
-                x + offset,
-                4,
-                (x + NAV_CELL).min(canvas.width - 3),
-                &[style],
-            );
+                canvas.draw(x, 4, end, &[span(&label, SUBDUED)]);
+            }
             self.hit(4, x, x + NAV_CELL, Click::View(view));
             x += NAV_CELL;
         }
@@ -3612,7 +3594,7 @@ const MONTHS: [&str; 12] = [
     "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
 ];
 const PALETTE: [Color; 5] = [
-    rgb(0x15, 0x18, 0x1d),
+    rgb(0x11, 0x16, 0x22),
     rgb(0x00, 0x30, 0x0f),
     rgb(0x29, 0x63, 0x36),
     rgb(0x53, 0x9c, 0x61),
@@ -5394,8 +5376,8 @@ mod tests {
         serve("app", exchanges, &mut used, usage, requests);
         let actual = encode(&crate::view::frame(&app, size), (0, 0, 110, 40));
         if let Some(failure) = compare(
-            "usage-overview-110x40",
-            &fixture("usage-overview-110x40.panel"),
+            "screen-usage-overview-110x40",
+            &fixture("screen-usage-overview-110x40.panel"),
             &actual,
         ) {
             panic!("{failure}");

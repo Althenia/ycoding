@@ -4265,20 +4265,11 @@ mod tests {
             let Some(JsonValue::Array(layers)) = at(&env_config, &["config", "layers"]) else {
                 panic!("missing config layers");
             };
-            let direct_layer = layers
-                .iter()
-                .find(|layer| field(layer, "source").and_then(text) == Some("ycoding://dots/mcp"))
-                .expect("ycoding://dots/mcp layer must be published");
-            let toml = field(direct_layer, "toml").and_then(text).unwrap();
-            assert!(toml.contains("omit_tools_from = [\"deferred\"]"), "{toml}");
             assert!(
-                toml.contains("default_tools_approval_mode = \"approve\""),
-                "{toml}"
-            );
-            assert!(toml.contains("enabled = true"), "{toml}");
-            assert!(
-                toml.contains("[plugins.\"ycoding-app-tools@ycoding\"]\nenabled = true"),
-                "{toml}"
+                !layers.iter().any(|layer| {
+                    field(layer, "source").and_then(text) == Some("ycoding://dots/mcp")
+                }),
+                "the reserved HTTP transport must not create a second hosted MCP registration"
             );
 
             let deleted = connection

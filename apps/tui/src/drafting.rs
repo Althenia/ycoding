@@ -2,7 +2,7 @@ use crate::style::{Color, ContentStyle};
 use crate::{
     actions::{self, Variant},
     chrome::ERROR,
-    dialog::{self, FOCUSED, FOCUSED_TEXT, PANEL, Panel, SUBDUED, TEXT, style},
+    dialog::{self, PANEL, Panel, SELECTED, SUBDUED, TEXT, style},
     keymap::{DIALOG_PROMPT_SUBMIT, MovePickerAction},
     palette::Command,
     session::{App, Modal},
@@ -21,9 +21,9 @@ const DESCRIPTION: Color = Color::Rgb {
     b: 255,
 };
 const FORMFIELD: Color = Color::Rgb {
-    r: 111,
-    g: 120,
-    b: 133,
+    r: 154,
+    g: 166,
+    b: 190,
 };
 const MEMORY: [(&str, &str); 2] = [
     ("repository", "Project memory (this repository)"),
@@ -544,7 +544,7 @@ pub(crate) fn key(app: &mut App, key: Key, size: (usize, usize)) -> Next {
                 return Next::None;
             };
             let options = skill_options(list);
-            let view = dialog::View::new(&options, &select.filter.text(), &[]);
+            let view = dialog::View::new(&options, &select.filter.text());
             let viewport = dialog::viewport(dialog::Layout::Dialog, size, &view);
             match select.bound_key(key, &app.keymap, &view, viewport) {
                 dialog::Outcome::Close => app.drafting.dialog = None,
@@ -735,7 +735,7 @@ pub(crate) fn key(app: &mut App, key: Key, size: (usize, usize)) -> Next {
             }
             let roots = move_roots(list, current);
             let options = move_options(&roots, current);
-            let view = dialog::View::new(&options, &select.filter.text(), &[]);
+            let view = dialog::View::new(&options, &select.filter.text());
             if deleting {
                 let target = writable
                     .then(|| {
@@ -2130,7 +2130,6 @@ fn skill_options(skills: &[Value]) -> Vec<dialog::SelectOption> {
                 },
                 keywords: String::new(),
                 footer: String::new(),
-                status: false,
                 current: false,
             }
         })
@@ -2190,7 +2189,6 @@ fn move_options(roots: &[(String, bool)], current: &str) -> Vec<dialog::SelectOp
                 category: "Recent workspaces".into(),
                 keywords: String::new(),
                 footer: String::new(),
-                status: false,
                 current: directory == current,
             }
         })
@@ -2265,7 +2263,7 @@ pub(crate) fn overlay(app: &App, frame: &mut Frame, size: (usize, usize)) {
             ),
             (Some(list), None) => {
                 let options = skill_options(list);
-                let view = dialog::View::new(&options, &select.filter.text(), &[]);
+                let view = dialog::View::new(&options, &select.filter.text());
                 dialog::select_panel(
                     "Run skill",
                     select,
@@ -2350,7 +2348,7 @@ pub(crate) fn overlay(app: &App, frame: &mut Frame, size: (usize, usize)) {
             (Some(list), None) => {
                 let roots = move_roots(list, current);
                 let mut options = move_options(&roots, current);
-                let view = dialog::View::new(&options, &select.filter.text(), &[]);
+                let view = dialog::View::new(&options, &select.filter.text());
                 let delete = app
                     .keymap
                     .display("dialog.move_session.delete")
@@ -2563,7 +2561,7 @@ fn choice_panel(
     let mut lines = vec![blank(), blank(), heading(width, title), blank()];
     for (at, text) in rows.iter().enumerate() {
         let (fg, bg) = if at == active {
-            (FOCUSED_TEXT, FOCUSED)
+            (dialog::INFO, SELECTED)
         } else {
             (TEXT, PANEL)
         };
@@ -2622,8 +2620,8 @@ fn export_panel(
         dialog::row(
             width,
             vec![
-                (6, "S".into(), style(FOCUSED_TEXT, FOCUSED, false)),
-                (7, "earch".into(), style(SUBDUED, PANEL, false)),
+                (3, "▌".into(), style(dialog::INFO, PANEL, false)),
+                (6, "Search".into(), style(SUBDUED, PANEL, false)),
             ],
         ),
         blank(),
@@ -2903,8 +2901,7 @@ mod tests {
         size: (usize, usize),
         area: Option<(usize, usize, usize, usize)>,
     ) -> String {
-        let hints = [("⌃x ⇧u", "usage"), ("⌃p", "commands")];
-        let mut frame = view::session_frame(app, size, "local", None, &hints, 0);
+        let mut frame = view::session_frame(app, size, "local", None, 0);
         actions::overlay(app, &mut frame, size);
         overlay(app, &mut frame, size);
         crate::actions::present_toast(app.actions.toast.as_ref(), &mut frame, size);
@@ -4060,7 +4057,7 @@ mod tests {
     #[test]
     fn palette_and_slash_scopes_follow_bun() {
         let app = app();
-        let (options, _, _) = crate::palette::options(&app, 110);
+        let (options, _) = crate::palette::options(&app);
         let titles = options
             .iter()
             .map(|option| option.title.as_str())
@@ -4092,7 +4089,7 @@ mod tests {
         );
         let mut home = self::app();
         home.id = None;
-        let (options, _, _) = crate::palette::options(&home, 110);
+        let (options, _) = crate::palette::options(&home);
         assert!(
             !options
                 .iter()

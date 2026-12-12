@@ -1,7 +1,7 @@
 /**
  * YCoding design tokens.
  *
- * The executable Instrument design-system tokens. `src/theme/schemes.ts` owns the
+ * The executable Atelier design-system tokens. `src/theme/schemes.ts` owns the
  * alternate scheme palettes for the same color roles.
  *
  * Two layers, deliberately kept apart:
@@ -35,6 +35,14 @@
 }
 
 @font-face {
+  font-family: "Newsreader";
+  font-style: normal;
+  font-weight: 200 800;
+  font-display: swap;
+  src: url("../assets/fonts/Newsreader.woff2") format("woff2");
+}
+
+@font-face {
   font-family: "JetBrains Mono";
   font-style: normal;
   font-weight: 100 800;
@@ -53,99 +61,111 @@
 :root {
   color-scheme: light;
 
-  --yc-plane-chrome: #f3eee1;
-  --yc-plane-canvas: #fffaf0;
-  --yc-plane-raised: #e8dfce;
-  --yc-plane-hover: #eee6d8;
-  --yc-plane-selected: #ded4c1;
-  --yc-plane-inverse: #151618;
-  --yc-line-divider: #c4c9d1;
-  --yc-line-subtle: #777664;
-  --yc-line-field: #6a6c5a;
-  --yc-ink: #23251c;
-  --yc-ink-secondary: #414639;
-  --yc-ink-tertiary: #535949;
-  --yc-ink-inverse: #f3f6fb;
-  --yc-focus: #526d4e;
-  --yc-scrim: rgba(243, 246, 251, 0.5);
-  --yc-selection: rgba(47, 112, 242, 0.32);
-  --yc-green-tonal: #e4efe8;
-  --yc-green-tonal-hover: #d6e7dc;
-  --yc-green-line: #85bd9c;
-  --yc-green-graphic: #088955;
-  --yc-green-solid: #007547;
-  --yc-green-solid-hover: #00653d;
-  --yc-green-ink: #045e39;
-  --yc-on-green: #fbfcfb;
-  --yc-mint-tonal: #d1f8e1;
-  --yc-mint-tonal-hover: #bef1d4;
-  --yc-mint-line: #5fc995;
-  --yc-mint-graphic: #06915f;
-  --yc-mint-solid: #027d51;
-  --yc-mint-solid-hover: #046c46;
-  --yc-mint-ink: #026641;
-  --yc-on-mint: #fafcfe;
-  --yc-violet-tonal: #eee9fe;
-  --yc-violet-tonal-hover: #e5ddff;
-  --yc-violet-line: #b99efe;
-  --yc-violet-graphic: #8759dd;
-  --yc-violet-solid: #7743cc;
-  --yc-violet-solid-hover: #6932bb;
-  --yc-violet-ink: #642bb4;
-  --yc-on-violet: #fafcfe;
-  --yc-teal-tonal: #d2f5f5;
-  --yc-teal-tonal-hover: #bfeeed;
-  --yc-teal-line: #63c3c4;
-  --yc-teal-graphic: #0b8c8d;
-  --yc-teal-solid: #037879;
-  --yc-teal-solid-hover: #006869;
-  --yc-teal-ink: #026263;
-  --yc-on-teal: #fafcfe;
-  --yc-sky-tonal: #dbf1ff;
-  --yc-sky-tonal-hover: #c7e8fe;
-  --yc-sky-line: #69bbeb;
-  --yc-sky-graphic: #0484b9;
-  --yc-sky-solid: #0071a0;
-  --yc-sky-solid-hover: #03628b;
-  --yc-sky-ink: #025c83;
-  --yc-on-sky: #fafcfe;
-  --yc-amber-tonal: #ffe9ce;
-  --yc-amber-tonal-hover: #ffddb1;
-  --yc-amber-line: #e2a449;
-  --yc-amber-graphic: #a56d00;
-  --yc-amber-solid: #f9a80a;
-  --yc-amber-solid-hover: #e49905;
-  --yc-amber-ink: #744c00;
-  --yc-on-amber: #151618;
-  --yc-coral-tonal: #ffe6e4;
-  --yc-coral-tonal-hover: #fed9d5;
-  --yc-coral-line: #ff8a84;
-  --yc-coral-graphic: #d03f41;
-  --yc-coral-solid: #be222d;
-  --yc-coral-solid-hover: #ac001e;
-  --yc-coral-ink: #a2001b;
-  --yc-on-coral: #fafcfe;
+  --yc-plane-chrome: #f1ece2;
+  --yc-plane-canvas: #f6f3ec;
+  --yc-plane-sheet: #fdfbf7;
+  --yc-plane-recess: #efeae0;
+  --yc-plane-hover: #e9e3d7;
+  --yc-plane-selected: #e1d9ca;
+  --yc-plane-inverse: #181613;
+  --yc-line-dot: #cfc8bc;
+  --yc-line-divider: #d8d1c4;
+  --yc-line-subtle: #857d70;
+  --yc-line-field: #7a7265;
+  --yc-ink: #181613;
+  --yc-ink-secondary: #524d45;
+  --yc-ink-tertiary: #645e55;
+  --yc-ink-inverse: #fdfbf7;
+  --yc-focus: #1e4fd6;
+  --yc-scrim: rgba(24, 22, 19, 0.48);
+  --yc-selection: rgba(30, 79, 214, 0.24);
+  --yc-accent-tonal: #e5ecfb;
+  --yc-accent-tonal-hover: #d7e2f8;
+  --yc-accent-line: #8da6ea;
+  --yc-accent-graphic: #1e4fd6;
+  --yc-accent-solid: #1e4fd6;
+  --yc-accent-solid-hover: #1a43b5;
+  --yc-accent-ink: #1e4fd6;
+  --yc-on-accent: #fdfbf7;
+  --yc-success-tonal: #e4f2ea;
+  --yc-success-tonal-hover: #d4e9dc;
+  --yc-success-line: #86b79a;
+  --yc-success-graphic: #2e7650;
+  --yc-success-solid: #245c3e;
+  --yc-success-solid-hover: #1c4a31;
+  --yc-success-ink: #245c3e;
+  --yc-on-success: #fdfbf7;
+  --yc-note-tonal: #eee8f5;
+  --yc-note-tonal-hover: #e3daef;
+  --yc-note-line: #b39cd0;
+  --yc-note-graphic: #6e4f98;
+  --yc-note-solid: #5d4384;
+  --yc-note-solid-hover: #4d376e;
+  --yc-note-ink: #5d4384;
+  --yc-on-note: #fdfbf7;
+  --yc-tool-tonal: #e1efec;
+  --yc-tool-tonal-hover: #d1e6e2;
+  --yc-tool-line: #7fb5ad;
+  --yc-tool-graphic: #2a6f68;
+  --yc-tool-solid: #1f6059;
+  --yc-tool-solid-hover: #194f49;
+  --yc-tool-ink: #1f6059;
+  --yc-on-tool: #fdfbf7;
+  --yc-info-tonal: #e5edf4;
+  --yc-info-tonal-hover: #d6e3ee;
+  --yc-info-line: #8eafcb;
+  --yc-info-graphic: #3a6a92;
+  --yc-info-solid: #2b5a84;
+  --yc-info-solid-hover: #234b6e;
+  --yc-info-ink: #2b5a84;
+  --yc-on-info: #fdfbf7;
+  --yc-warning-tonal: #fbf1db;
+  --yc-warning-tonal-hover: #f5e5c1;
+  --yc-warning-line: #d7a65a;
+  --yc-warning-graphic: #9a520c;
+  --yc-warning-solid: #92400e;
+  --yc-warning-solid-hover: #7a350b;
+  --yc-warning-ink: #92400e;
+  --yc-on-warning: #fdfbf7;
+  --yc-danger-tonal: #fceae4;
+  --yc-danger-tonal-hover: #f8dcd2;
+  --yc-danger-line: #e0957f;
+  --yc-danger-graphic: #b83816;
+  --yc-danger-solid: #b83816;
+  --yc-danger-solid-hover: #9c2e11;
+  --yc-danger-ink: #a1300f;
+  --yc-on-danger: #fdfbf7;
 
   /* the ink used on the terminal plates, identical in both themes */
-  --yc-terminal-bg: #0c1413;
-  --yc-terminal-fg: #d8e6de;
-  --yc-terminal-dim: #8fa79b;
-  --yc-terminal-accent: #5fe3a1;
+  --yc-terminal-bg: #182032;
+  --yc-terminal-fg: #f2efe9;
+  --yc-terminal-dim: #a9b4ca;
+  --yc-terminal-accent: #82b4ff;
+
+  /* the processing glow hues (root DESIGN.md glow set), identical in both themes */
+  --yc-glow-pink: #ff5fa2;
+  --yc-glow-orange: #ff9f43;
+  --yc-glow-yellow: #ffd66b;
+  --yc-glow-mint: #5ef0b5;
+  --yc-glow-sky: #6fb7ff;
+  --yc-glow-violet: #a98bff;
 
   /* syntax colors for fenced code on the raised and hover planes */
-  --yc-code-ink: #151618;
-  --yc-code-keyword: #642bb4;
-  --yc-code-string: #045e39;
-  --yc-code-number: #a2001b;
-  --yc-code-comment: #565b62;
-  --yc-code-function: #025c83;
-  --yc-code-type: #744c00;
-  --yc-code-property: #026263;
-  --yc-code-meta: #404449;
+  --yc-code-ink: #181613;
+  --yc-code-keyword: #5d4384;
+  --yc-code-string: #245c3e;
+  --yc-code-number: #a1300f;
+  --yc-code-comment: #645e55;
+  --yc-code-function: #2b5a84;
+  --yc-code-type: #92400e;
+  --yc-code-property: #1f6059;
+  --yc-code-meta: #524d45;
 
   /* type scale — fixed sizes, fixed line heights */
   --yc-font-sans: "Geist", system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", sans-serif;
   --yc-font-mono: "JetBrains Mono", ui-monospace, "SFMono-Regular", Menlo, monospace;
+  /* sheet titles and display headings only */
+  --yc-font-serif: "Newsreader", "Iowan Old Style", Charter, Georgia, serif;
 
   --yc-cursor-surface: default;
   --yc-cursor-action: pointer;
@@ -209,9 +229,17 @@
   --yc-radius-control: 6px;
   --yc-radius-card: 8px;
   --yc-radius-composer: 12px;
+  --yc-radius-sheet: 8px;
   --yc-radius-pill: 999px;
 
-  --yc-elevation-float: 0 1px 2px rgba(0, 0, 0, 0.08), 0 12px 32px -8px rgba(0, 0, 0, 0.12);
+  --yc-elevation-float: 0 1px 2px rgba(24, 22, 19, 0.08), 0 12px 32px -8px rgba(24, 22, 19, 0.16);
+  --yc-elevation-sheet: 0 1px 2px rgba(24, 22, 19, 0.08), 0 8px 24px rgba(24, 22, 19, 0.08);
+  --yc-elevation-raised: 0 1px 1px rgba(24, 22, 19, 0.06), 0 2px 6px rgba(24, 22, 19, 0.08), 0 14px 30px -14px rgba(24, 22, 19, 0.2), inset 0 1px 0 rgba(255, 255, 255, 0.72);
+  --yc-elevation-lifted: 0 1px 1px rgba(24, 22, 19, 0.08), 0 4px 10px rgba(24, 22, 19, 0.1), 0 22px 40px -16px rgba(24, 22, 19, 0.28), inset 0 1px 0 rgba(255, 255, 255, 0.85);
+  --yc-elevation-glass: 0 1px 1px rgba(24, 22, 19, 0.05), 0 10px 28px -8px rgba(24, 22, 19, 0.18), 0 28px 56px -24px rgba(24, 22, 19, 0.3), inset 0 1px 0 rgba(255, 255, 255, 0.7);
+  --yc-elevation-gate-glow: 0 0 0 1px color-mix(in srgb, var(--yc-danger-graphic) 85%, transparent), 0 0 12px 1px color-mix(in srgb, var(--yc-danger-graphic) 58%, transparent), 0 0 28px 4px color-mix(in srgb, var(--yc-danger-graphic) 36%, transparent);
+  --yc-elevation-gate-glow-peak: 0 0 0 1px color-mix(in srgb, var(--yc-danger-graphic) 100%, transparent), 0 0 12px 1px color-mix(in srgb, var(--yc-danger-graphic) 74%, transparent), 0 0 28px 4px color-mix(in srgb, var(--yc-danger-graphic) 50%, transparent);
+  --yc-elevation-gate-glow-low: 0 0 0 1px color-mix(in srgb, var(--yc-danger-graphic) 60%, transparent), 0 0 12px 1px color-mix(in srgb, var(--yc-danger-graphic) 40%, transparent), 0 0 28px 4px color-mix(in srgb, var(--yc-danger-graphic) 22%, transparent);
 
   /* control geometry — invariant across viewports; dense only for a fine pointer */
   --yc-control-h: 44px;
@@ -219,6 +247,7 @@
   --yc-hit-min: 44px;
   --yc-control-pad-x: 16px;
   --yc-focus-ring: 0 0 0 2px var(--yc-plane-canvas), 0 0 0 4px var(--yc-focus);
+  --yc-focus-glow: 0 0 0 1px var(--yc-focus), 0 0 0 4px color-mix(in srgb, var(--yc-focus) 22%, transparent), 0 0 18px 2px color-mix(in srgb, var(--yc-focus) 30%, transparent);
   --yc-border-width: 1px;
   --yc-scrollbar-size: 12px;
   --yc-icon-xs: 14px;
@@ -229,19 +258,17 @@
      compresses the controls inside it */
   --yc-header-h: 60px;
   --yc-header-public-h: 56px;
-  --yc-header-session-h: 44px;
-  --yc-bottom-nav-h: 56px;
   --yc-content-max: 1200px;
   --yc-public-max: 1440px;
   --yc-rail-w: 256px;
   --yc-rail-min-w: 232px;
   --yc-rail-max-w: 360px;
-  --yc-activity-w: 80px;
   --yc-companion-w: 448px;
   --yc-docs-nav-w: 248px;
   --yc-docs-toc-w: 200px;
   --yc-device-max: 180px;
   --yc-gutter: 16px;
+  --yc-timeline-h: 40px;
 
   /* motion */
   --yc-dur-instant: 80ms;
@@ -249,11 +276,20 @@
   --yc-dur-base: 220ms;
   --yc-dur-trace: 1760ms;
   --yc-dur-spin: 660ms;
+  --yc-dur-breathe: 2400ms;
+  --yc-dur-flow: 1600ms;
+  --yc-dur-spatial-slow: 420ms;
+  --yc-dur-stagger: 30ms;
+  --yc-dur-cycle: 12000ms;
+  --yc-dur-drift: 26000ms;
   --yc-ease-standard: cubic-bezier(0.2, 0, 0, 1);
   --yc-ease-entrance: cubic-bezier(0, 0, 0.2, 1);
   --yc-ease-exit: cubic-bezier(0.4, 0, 1, 1);
   --yc-ease-linear: linear;
   --yc-ease-caret: steps(2, jump-none);
+  --yc-ease-expo-out: cubic-bezier(0.16, 1, 0.3, 1);
+  --yc-ease-quint-out: cubic-bezier(0.22, 1, 0.36, 1);
+  --yc-ease-settle: cubic-bezier(0.34, 1.18, 0.64, 1);
   --yc-motion-spatial-dur: var(--yc-dur-base);
   --yc-motion-effect-dur: var(--yc-dur-quick);
   --yc-motion-exit-dur: var(--yc-dur-quick);
@@ -272,90 +308,99 @@
 [data-theme="dark"] {
   color-scheme: dark;
 
-  --yc-plane-chrome: #111611;
-  --yc-plane-canvas: #191f19;
-  --yc-plane-raised: #222b21;
-  --yc-plane-hover: #2a3528;
-  --yc-plane-selected: #303b2e;
-  --yc-plane-inverse: #f1f4f8;
-  --yc-line-divider: #363c44;
-  --yc-line-subtle: #818e7b;
-  --yc-line-field: #9da895;
-  --yc-ink: #f3f5e9;
-  --yc-ink-secondary: #c2ccbb;
-  --yc-ink-tertiary: #a4b09e;
-  --yc-ink-inverse: #0e1116;
-  --yc-focus: #80b58b;
-  --yc-scrim: rgba(14, 17, 22, 0.72);
-  --yc-selection: rgba(93, 148, 255, 0.32);
-  --yc-green-tonal: #143021;
-  --yc-green-tonal-hover: #163b28;
-  --yc-green-line: #226f49;
-  --yc-green-graphic: #55a67a;
-  --yc-green-solid: #027e4d;
-  --yc-green-solid-hover: #056b41;
-  --yc-green-ink: #9ac8ac;
-  --yc-on-green: #f2f4f3;
-  --yc-mint-tonal: #0b3421;
-  --yc-mint-tonal-hover: #094029;
-  --yc-mint-line: #00764c;
-  --yc-mint-graphic: #0cb477;
-  --yc-mint-solid: #23d08c;
-  --yc-mint-solid-hover: #40dd99;
-  --yc-mint-ink: #4fdb9b;
-  --yc-on-mint: #0e1116;
-  --yc-violet-tonal: #2f2349;
-  --yc-violet-tonal-hover: #3a2a5b;
-  --yc-violet-line: #6c4dab;
-  --yc-violet-graphic: #a47bfb;
-  --yc-violet-solid: #b99efe;
-  --yc-violet-solid-hover: #c4afff;
-  --yc-violet-ink: #c4afff;
-  --yc-on-violet: #0e1116;
-  --yc-teal-tonal: #0d3232;
-  --yc-teal-tonal-hover: #0c3d3e;
-  --yc-teal-line: #057273;
-  --yc-teal-graphic: #21adae;
-  --yc-teal-solid: #31c8ca;
-  --yc-teal-solid-hover: #48d5d6;
-  --yc-teal-ink: #56d4d5;
-  --yc-on-teal: #0e1116;
-  --yc-sky-tonal: #102f40;
-  --yc-sky-tonal-hover: #113a4f;
-  --yc-sky-line: #136b95;
-  --yc-sky-graphic: #33a3dd;
-  --yc-sky-solid: #43befd;
-  --yc-sky-solid-hover: #6cc9ff;
-  --yc-sky-ink: #6cc9ff;
-  --yc-on-sky: #0e1116;
-  --yc-amber-tonal: #3c2603;
-  --yc-amber-tonal-hover: #4a2f01;
-  --yc-amber-line: #875800;
-  --yc-amber-graphic: #cc8801;
-  --yc-amber-solid: #ec9f07;
-  --yc-amber-solid-hover: #fcab11;
-  --yc-amber-ink: #f9ac30;
-  --yc-on-amber: #0e1116;
-  --yc-coral-tonal: #461c1b;
-  --yc-coral-tonal-hover: #572220;
-  --yc-coral-line: #a33c3b;
-  --yc-coral-graphic: #f16461;
-  --yc-coral-solid: #ff8a84;
-  --yc-coral-solid-hover: #ffa09a;
-  --yc-coral-ink: #fea09a;
-  --yc-on-coral: #0e1116;
+  --yc-plane-chrome: #0d121c;
+  --yc-plane-canvas: #111622;
+  --yc-plane-sheet: #182032;
+  --yc-plane-recess: #141b2b;
+  --yc-plane-hover: #1f2940;
+  --yc-plane-selected: #26324c;
+  --yc-plane-inverse: #f2efe9;
+  --yc-line-dot: #26334d;
+  --yc-line-divider: #2c3a54;
+  --yc-line-subtle: #63769b;
+  --yc-line-field: #6f84ad;
+  --yc-ink: #f2efe9;
+  --yc-ink-secondary: #b6c0d4;
+  --yc-ink-tertiary: #9aa6be;
+  --yc-ink-inverse: #111622;
+  --yc-focus: #82b4ff;
+  --yc-scrim: rgba(5, 8, 16, 0.68);
+  --yc-selection: rgba(130, 180, 255, 0.32);
+  --yc-accent-tonal: #1e2e4d;
+  --yc-accent-tonal-hover: #243760;
+  --yc-accent-line: #3f5f9e;
+  --yc-accent-graphic: #82b4ff;
+  --yc-accent-solid: #82b4ff;
+  --yc-accent-solid-hover: #a3c7ff;
+  --yc-accent-ink: #9ec5ff;
+  --yc-on-accent: #0d1320;
+  --yc-success-tonal: #173327;
+  --yc-success-tonal-hover: #1d3e30;
+  --yc-success-line: #2f6b4f;
+  --yc-success-graphic: #6ee0a8;
+  --yc-success-solid: #6ee0a8;
+  --yc-success-solid-hover: #8de8bb;
+  --yc-success-ink: #7fe5b3;
+  --yc-on-success: #0d1320;
+  --yc-note-tonal: #2a2140;
+  --yc-note-tonal-hover: #34294f;
+  --yc-note-line: #614e89;
+  --yc-note-graphic: #c4a8f2;
+  --yc-note-solid: #c4a8f2;
+  --yc-note-solid-hover: #d3bef6;
+  --yc-note-ink: #cdb5f4;
+  --yc-on-note: #0d1320;
+  --yc-tool-tonal: #15302f;
+  --yc-tool-tonal-hover: #1b3b39;
+  --yc-tool-line: #2f6b65;
+  --yc-tool-graphic: #7fd3c8;
+  --yc-tool-solid: #7fd3c8;
+  --yc-tool-solid-hover: #9addd4;
+  --yc-tool-ink: #8adad0;
+  --yc-on-tool: #0d1320;
+  --yc-info-tonal: #1a2b3f;
+  --yc-info-tonal-hover: #21354c;
+  --yc-info-line: #3d6185;
+  --yc-info-graphic: #8dbbe3;
+  --yc-info-solid: #8dbbe3;
+  --yc-info-solid-hover: #a8cbeb;
+  --yc-info-ink: #9cc5e8;
+  --yc-on-info: #0d1320;
+  --yc-warning-tonal: #382b14;
+  --yc-warning-tonal-hover: #45351a;
+  --yc-warning-line: #7f6228;
+  --yc-warning-graphic: #f6c36b;
+  --yc-warning-solid: #f6c36b;
+  --yc-warning-solid-hover: #f8d28f;
+  --yc-warning-ink: #f6c36b;
+  --yc-on-warning: #0d1320;
+  --yc-danger-tonal: #3d201a;
+  --yc-danger-tonal-hover: #4a2820;
+  --yc-danger-line: #8f4836;
+  --yc-danger-graphic: #ff876b;
+  --yc-danger-solid: #ff876b;
+  --yc-danger-solid-hover: #ffa28c;
+  --yc-danger-ink: #ff9a82;
+  --yc-on-danger: #0d1320;
 
-  --yc-code-ink: #f1f4f8;
-  --yc-code-keyword: #c4afff;
-  --yc-code-string: #9ac8ac;
-  --yc-code-number: #fea09a;
-  --yc-code-comment: #a1a8b2;
-  --yc-code-function: #6cc9ff;
-  --yc-code-type: #f9ac30;
-  --yc-code-property: #56d4d5;
-  --yc-code-meta: #bfc5cd;
+  --yc-code-ink: #f2efe9;
+  --yc-code-keyword: #cdb5f4;
+  --yc-code-string: #7fe5b3;
+  --yc-code-number: #ff9a82;
+  --yc-code-comment: #9aa6be;
+  --yc-code-function: #9ec5ff;
+  --yc-code-type: #f6c36b;
+  --yc-code-property: #8adad0;
+  --yc-code-meta: #b6c0d4;
 
-  --yc-elevation-float: 0 1px 2px rgba(0, 0, 0, 0.35), 0 12px 32px -8px rgba(0, 0, 0, 0.5);
+  --yc-elevation-float: 0 1px 2px rgba(5, 8, 16, 0.38), 0 12px 32px -8px rgba(5, 8, 16, 0.56);
+  --yc-elevation-sheet: 0 1px 2px rgba(5, 8, 16, 0.38), 0 8px 24px rgba(5, 8, 16, 0.38);
+  --yc-elevation-raised: 0 1px 1px rgba(5, 8, 16, 0.5), 0 2px 6px rgba(5, 8, 16, 0.42), 0 14px 30px -12px rgba(5, 8, 16, 0.68), inset 0 1px 0 rgba(255, 255, 255, 0.06);
+  --yc-elevation-lifted: 0 1px 1px rgba(5, 8, 16, 0.55), 0 4px 10px rgba(5, 8, 16, 0.5), 0 22px 40px -14px rgba(5, 8, 16, 0.78), inset 0 1px 0 rgba(255, 255, 255, 0.1);
+  --yc-elevation-glass: 0 1px 1px rgba(5, 8, 16, 0.5), 0 12px 32px -8px rgba(5, 8, 16, 0.6), 0 32px 64px -24px rgba(5, 8, 16, 0.8), inset 0 1px 0 rgba(255, 255, 255, 0.08);
+  --yc-elevation-gate-glow: 0 0 0 1px color-mix(in srgb, var(--yc-danger-graphic) 75%, transparent), 0 0 12px 1px color-mix(in srgb, var(--yc-danger-graphic) 48%, transparent), 0 0 28px 4px color-mix(in srgb, var(--yc-danger-graphic) 28%, transparent);
+  --yc-elevation-gate-glow-peak: 0 0 0 1px color-mix(in srgb, var(--yc-danger-graphic) 100%, transparent), 0 0 12px 1px color-mix(in srgb, var(--yc-danger-graphic) 64%, transparent), 0 0 28px 4px color-mix(in srgb, var(--yc-danger-graphic) 40%, transparent);
+  --yc-elevation-gate-glow-low: 0 0 0 1px color-mix(in srgb, var(--yc-danger-graphic) 50%, transparent), 0 0 12px 1px color-mix(in srgb, var(--yc-danger-graphic) 30%, transparent), 0 0 28px 4px color-mix(in srgb, var(--yc-danger-graphic) 16%, transparent);
 }
 
 /* Gutter steps: the smallest margin that keeps a 44px control inside the thumb arc

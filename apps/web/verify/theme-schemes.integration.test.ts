@@ -69,7 +69,7 @@ describe("web color schemes", () => {
 
       await selectScheme(page, "High contrast")
       await waitFor(page, `document.documentElement.dataset.scheme === 'high-contrast'`)
-      expect(await page.evaluate(`getComputedStyle(document.documentElement).getPropertyValue('--yc-green-ink').trim()`)).toBe("#024428")
+      expect(await page.evaluate(`getComputedStyle(document.documentElement).getPropertyValue('--yc-accent-ink').trim()`)).toBe("#024428")
     } finally {
       await page.close()
     }
@@ -141,7 +141,7 @@ describe("web color schemes", () => {
       await waitFor(page, `document.documentElement.dataset.scheme === 'high-contrast' && document.documentElement.dataset.theme === 'light'`)
       expect(await page.evaluate(`({
         background: getComputedStyle(document.documentElement).getPropertyValue('--yc-plane-canvas').trim(),
-        accent: getComputedStyle(document.documentElement).getPropertyValue('--yc-green-ink').trim(),
+        accent: getComputedStyle(document.documentElement).getPropertyValue('--yc-accent-ink').trim(),
         preference: document.documentElement.dataset.themePreference ?? '',
       })`)).toEqual({ background: "#fefeff", accent: "#024428", preference: "system" })
 
@@ -154,7 +154,7 @@ describe("web color schemes", () => {
       await selectScheme(page, "Default")
       await page.evaluate(`[...document.querySelectorAll('section[aria-labelledby="appearance-settings"] [role="radio"]')].find(option => option.textContent?.trim() === 'Light')?.click()`)
       await waitFor(page, `document.documentElement.dataset.scheme === 'default' && document.documentElement.dataset.themePreference === 'light'`)
-      expect(await page.evaluate(`getComputedStyle(document.documentElement).getPropertyValue('--yc-green-ink').trim()`)).toBe("#045e39")
+      expect(await page.evaluate(`getComputedStyle(document.documentElement).getPropertyValue('--yc-accent-ink').trim()`)).toBe("#045e39")
     } finally {
       await page.close()
     }

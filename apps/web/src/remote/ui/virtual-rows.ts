@@ -142,6 +142,7 @@ export function createRowVirtualizer(input: RowVirtualizerInput) {
     scrollPaddingStart: input.scrollPaddingStart ?? 0,
     get scrollEndThreshold() { return !frozen() && input.compensate?.() === false ? input.scrollEndThreshold ?? 1 : -1 },
     anchorTo: "end",
+    useAnimationFrameWithResizeObserver: true,
     get rangeExtractor() {
       const selected = selectionPinned()
       return (range: Range) => withPinnedIndexes(range, pinnedIndexes(selected))

@@ -131,7 +131,7 @@ pub(crate) struct App {
     pub transcript: Transcript,
     pub(crate) session_preview: Option<Value>,
     pub(crate) transcript_layout: std::cell::RefCell<view::TranscriptCache>,
-    presentation_time: Option<u64>,
+    pub(crate) presentation_time: Option<u64>,
     quit_confirmation: Option<(Instant, bool)>,
     pub recall: crate::recall::Recall,
     editor_selection: Option<Value>,
@@ -179,6 +179,7 @@ pub(crate) struct App {
     pub commands: Vec<Value>,
     pub skill_catalog: Vec<Value>,
     pub branch: Option<String>,
+    pub cost_ease: std::cell::Cell<Option<(f64, f64, u64)>>,
     pub subagents: usize,
     pub mcp: Vec<Value>,
     pub todos: Vec<Value>,
@@ -276,6 +277,11 @@ pub(crate) struct App {
     inline_project_epoch: u64,
     pub switcher: crate::switcher::State,
     pub dot_thread: Option<crate::dot_thread::State>,
+    pub(crate) sheets: crate::sheet::State,
+    hot_press: Option<crate::atelier::Intent>,
+    hot_dragged: bool,
+    pub(crate) home_focus: Option<usize>,
+    pub(crate) home_intro: crate::intro::Intro,
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -2336,6 +2342,7 @@ impl App {
             commands: Vec::new(),
             skill_catalog: Vec::new(),
             branch: None,
+            cost_ease: std::cell::Cell::new(None),
             subagents: 0,
             mcp: Vec::new(),
             todos: Vec::new(),
@@ -2433,6 +2440,11 @@ impl App {
             inline_project_epoch: 0,
             switcher: crate::switcher::State::default(),
             dot_thread: None,
+            sheets: crate::sheet::State::default(),
+            hot_press: None,
+            hot_dragged: false,
+            home_focus: None,
+            home_intro: crate::intro::Intro::default(),
         }
     }
 
@@ -2593,12 +2605,12 @@ impl App {
         }
     }
 
-    fn connect_from_models(&mut self, width: usize) -> Action {
+    fn connect_from_models(&mut self) -> Action {
         self.model_dialog_serial = self.model_dialog_serial.wrapping_add(1);
         self.model_dialog_source =
             Some((self.epoch.clone(), self.location.clone(), self.id.clone()));
         self.model_dialog_return = Some(Box::new(std::mem::take(&mut self.modal)));
-        let action = self.run(Command::Connect, width);
+        let action = self.run(Command::Connect);
         if let Modal::Service(dialog) = &mut self.modal
             && let crate::services::Dialog::Connect(connect) = dialog.as_mut()
         {
@@ -2651,7 +2663,6 @@ impl App {
                     category: String::new(),
                     keywords: String::new(),
                     footer: String::new(),
-                    status: false,
                     current: current.as_deref() == Some(id),
                 })
             })
@@ -3118,6 +3129,7 @@ impl App {
         self.services.clear_browser_start_cancel();
         self.drafting.creating = false;
         self.frontend_route = None;
+        self.home_intro = crate::intro::Intro::default();
         self.home_copy_prompt = None;
         crate::drafting::clear_home_copy(self);
         crate::drafting::cancel_copy(self);
@@ -3350,15 +3362,35 @@ impl App {
         self.presentation_time.unwrap_or_else(epoch_millis)
     }
 
+    /// The hour of the local clock at the presentation time. Tests read the evening so rendered
+    /// fixtures do not depend on the machine's clock or zone.
+    pub(crate) fn local_hour(&self) -> u64 {
+        #[cfg(test)]
+        return 18;
+        #[cfg(not(test))]
+        {
+            let ms = self.presentation_time() as i64;
+            crate::intro::hour_at(ms, crate::fork::local_offset(ms))
+        }
+    }
+
     pub(crate) fn project_membership_read(&self) -> bool {
         self.attention.masters.is_some()
     }
 
     fn swarm_key(&mut self, key: &Key, size: (usize, usize)) -> Action {
+        let key = match *key {
+            Key::Click { row, col } => match crate::atelier::page_row(row, size, 0) {
+                Some(row) => Key::Click { row, col },
+                None => return Action::None,
+            },
+            ref key => key.clone(),
+        };
+        let size = crate::atelier::page_body(size, 0);
         let Modal::Swarm(mut page) = std::mem::replace(&mut self.modal, Modal::None) else {
             return Action::None;
         };
-        match page.key(self, key, size) {
+        match page.key(self, &key, size) {
             crate::swarm::Outcome::Close => return Action::None,
             crate::swarm::Outcome::Open(id) => {
                 self.modal = Modal::Swarm(page);
@@ -3498,6 +3530,39 @@ impl App {
             }
             key => key,
         };
+        if self.id.is_some()
+            && matches!(self.modal, Modal::None)
+            && self.completion.is_none()
+            && self.slash.is_none()
+            && let Some(action) = self.view_key(&key)
+        {
+            return action;
+        }
+        if self.id.is_none()
+            && matches!(self.modal, Modal::None)
+            && self.leader.is_none()
+            && self.completion.is_none()
+            && self.slash.is_none()
+            && let Some(action) = self.home_key(&key, dimensions)
+        {
+            return action;
+        }
+        if matches!(
+            key,
+            Key::MouseDown { .. } | Key::MouseDrag { .. } | Key::Click { .. } | Key::Wheel { .. }
+        ) && let Some(action) = self.pointer_hotspot(&key, dimensions)
+        {
+            return action;
+        }
+        if self.id.is_some()
+            && matches!(self.modal, Modal::None)
+            && self.leader.is_none()
+            && self.completion.is_none()
+            && self.slash.is_none()
+            && let Some(action) = self.sheet_key(&key, dimensions)
+        {
+            return action;
+        }
         if key == Key::Enter
             && matches!(self.modal, Modal::None)
             && self.leader.is_none()
@@ -3559,6 +3624,9 @@ impl App {
             || crate::history::engaged(self)
             || crate::navigate::engaged(self)
             || crate::skills::engaged(self);
+        if !dialog && self.id.is_some() && self.sheets.view != crate::sheet::View::Focus {
+            return PointerTarget::None;
+        }
         if !dialog
             && let Some(area) = view::composer_area(self, size)
             && let Some((relative_row, relative_col)) = area.hit(row, col)
@@ -3570,6 +3638,7 @@ impl App {
             self.draft.clear_selection();
             return PointerTarget::Draft(area, pointer);
         }
+        let docked = dock.is_some();
         let (rows, columns, chrome) = if let Some(dock) = dock {
             (dock.top..dock.top + dock.height, 0..dock.width, false)
         } else if dialog {
@@ -3592,7 +3661,10 @@ impl App {
         self.text_selection = Some(if chrome {
             crate::text_selection::Selection::chrome(frame, row, col, columns.clone())
         } else {
-            crate::text_selection::Selection::within(frame, row, col, dialog, columns.clone())
+            let mut selection =
+                crate::text_selection::Selection::within(frame, row, col, dialog, columns.clone());
+            selection.bounded = docked;
+            selection
         });
         PointerTarget::Text(rows, columns)
     }
@@ -4376,7 +4448,13 @@ impl App {
                 }
                 if up { Key::Up } else { Key::Down }
             }
-            Key::Click { .. } if matches!(self.modal, Modal::Usage(_) | Modal::Swarm(_)) => key,
+            Key::Click { row, col } if matches!(self.modal, Modal::Usage(_)) => {
+                match crate::atelier::page_row(row, dimensions, crate::usage::PAGE_SKIP) {
+                    Some(row) => Key::Click { row, col },
+                    None => return Action::None,
+                }
+            }
+            Key::Click { .. } if matches!(self.modal, Modal::Swarm(_)) => key,
             Key::Click { .. } if crate::connect::clickable(self) => key,
             Key::Click { .. } if crate::services::clickable(self) => key,
             Key::Click { row, col } => {
@@ -4385,22 +4463,9 @@ impl App {
                 }
                 if matches!(self.modal, Modal::None) {
                     use crate::terminal::Hit;
-                    if view::project_identity_hit(self, dimensions, row, col)
-                        && let Some((_, master)) = crate::composer::project_identity(self)
-                    {
-                        return master.map_or_else(
-                            || self.run(Command::Projects, dimensions.0),
-                            Action::Switch,
-                        );
-                    }
                     if let Some(index) = view::attachment_tray_hit(self, dimensions, row, col) {
                         crate::image_view::open_draft(self, index);
                         return Action::None;
-                    }
-                    if view::btw_back_hit(self, dimensions, row, col)
-                        && let Some(parent) = wire::field(&self.transcript.info, "parentID")
-                    {
-                        return Action::Switch(parent.to_owned());
                     }
                     if let Some((draft_row, draft_col, width, height)) =
                         view::composer_hit(self, dimensions, row, col)
@@ -4557,16 +4622,6 @@ impl App {
                                 }
                             }
                         }
-                    } else if self.id.is_none()
-                        && let Some(text) = frame.lines.get(row).map(|line| line.text.as_str())
-                    {
-                        if text.contains("goal off") && (21..35).contains(&col) {
-                            return self.open_approval();
-                        }
-                        if text.contains("⌃p commands") && col >= dimensions.0.saturating_sub(14)
-                        {
-                            self.modal = Modal::Commands(crate::dialog::Select::default());
-                        }
                     }
                     return Action::None;
                 }
@@ -4587,8 +4642,8 @@ impl App {
                     if !(x..x + width).contains(&col) || row < y {
                         return Action::None;
                     }
-                    let (options, promoted, _) = crate::palette::options(self, dimensions.0);
-                    let view = crate::dialog::View::new(&options, &select.filter.text(), &promoted);
+                    let (options, _) = crate::palette::options(self);
+                    let view = crate::dialog::View::new(&options, &select.filter.text());
                     let viewport = crate::dialog::palette_viewport(dimensions.1);
                     let Some(index) = select.hit(&view, row - y, viewport) else {
                         return Action::None;
@@ -4700,13 +4755,13 @@ impl App {
                     return Action::None;
                 }
                 if commands.contains(&"session_list") {
-                    return self.run(Command::Sessions, dimensions.0);
+                    return self.run(Command::Sessions);
                 }
                 if commands.contains(&"dot_thread_list") {
-                    return self.run(Command::DotThreads, dimensions.0);
+                    return self.run(Command::DotThreads);
                 }
                 if commands.contains(&"sidebar_toggle") {
-                    crate::rail::toggle(self, dimensions.0);
+                    crate::rail::toggle(self);
                     return Action::None;
                 }
                 return match crate::dot_thread::key(self, key, dimensions) {
@@ -4718,7 +4773,7 @@ impl App {
                     }
                 };
             }
-            if let Some(action) = self.autocomplete_key(&commands, dimensions.0) {
+            if let Some(action) = self.autocomplete_key(&commands) {
                 return action;
             }
             if commands.contains(&"prompt.prediction.accept") && self.accept_prediction(dimensions)
@@ -4743,7 +4798,7 @@ impl App {
                 && self.slash.is_none()
                 && (commands.contains(&"input_submit") || commands.contains(&"prompt_submit"))
             {
-                return self.submit_prompt(dimensions.0);
+                return self.submit_prompt();
             }
             if matches!(self.modal, Modal::None)
                 && commands.contains(&crate::composer::ANSWER)
@@ -4787,10 +4842,10 @@ impl App {
                 return Action::None;
             }
             if commands.contains(&"session_list") {
-                return self.run(Command::Sessions, dimensions.0);
+                return self.run(Command::Sessions);
             }
             if commands.contains(&"dot_thread_list") {
-                return self.run(Command::DotThreads, dimensions.0);
+                return self.run(Command::DotThreads);
             }
             return match crate::dot_thread::key(self, key, dimensions) {
                 crate::dot_thread::Next::None => Action::None,
@@ -4801,7 +4856,7 @@ impl App {
                 }
             };
         }
-        if let Some(action) = self.autocomplete_key(&commands, dimensions.0) {
+        if let Some(action) = self.autocomplete_key(&commands) {
             return action;
         }
         if self.prediction_eligible() {
@@ -4949,7 +5004,7 @@ impl App {
             let Modal::Agents(select) = &mut self.modal else {
                 unreachable!()
             };
-            let view = crate::dialog::View::new(&options, &select.filter.text(), &[]);
+            let view = crate::dialog::View::new(&options, &select.filter.text());
             let viewport =
                 crate::dialog::viewport(crate::dialog::Layout::Dialog, dimensions, &view);
             match select.bound_key(key, &self.keymap, &view, viewport) {
@@ -4982,17 +5037,22 @@ impl App {
             return self.service(next);
         }
         if matches!(self.modal, Modal::Commands(_)) {
-            let (options, promoted, commands) = crate::palette::options(self, dimensions.0);
+            let (options, commands) = crate::palette::options(self);
             let Modal::Commands(select) = &mut self.modal else {
                 unreachable!()
             };
-            let view = crate::dialog::View::new(&options, &select.filter.text(), &promoted);
+            let view = crate::dialog::View::new(&options, &select.filter.text());
             let viewport = crate::dialog::palette_viewport(dimensions.1);
             match select.bound_key(key, &self.keymap, &view, viewport) {
                 crate::dialog::Outcome::Close => self.modal = Modal::None,
                 crate::dialog::Outcome::Submit(index) => {
                     self.modal = Modal::None;
-                    return self.run(commands[index], dimensions.0);
+                    if let Some(label) = crate::palette::gate_label(commands[index])
+                        && let Some((id, _)) = crate::palette::pending_gate(self)
+                    {
+                        return self.gate_decide(&id, label, dimensions);
+                    }
+                    return self.run(commands[index]);
                 }
                 crate::dialog::Outcome::None => {}
             }
@@ -5141,7 +5201,7 @@ impl App {
                         .commands(false, &key)
                         .contains(&"model_provider_list") =>
                     {
-                        return self.connect_from_models(dimensions.0);
+                        return self.connect_from_models();
                     }
                     key if matches!(
                         stage,
@@ -5592,7 +5652,7 @@ impl App {
             _ if self.slash.is_none()
                 && (commands.contains(&"input_submit") || commands.contains(&"prompt_submit")) =>
             {
-                self.submit_prompt(dimensions.0)
+                self.submit_prompt()
             }
             Key::Ctrl('q') if crate::composer::worker(self) => Action::None,
             Key::Ctrl('q') => self.send(Delivery::Queue),
@@ -5673,31 +5733,27 @@ impl App {
             let action = match *name {
                 "model_list" => self.open_models(),
                 "agent_list" => self.open_agents(),
-                "session_list" => self.run(Command::Sessions, dimensions.0),
-                "dot_thread_list" => self.run(Command::DotThreads, dimensions.0),
-                "help_show" => self.run(Command::Help, dimensions.0),
-                "status_view" if idle || leader => self.run(Command::Status, dimensions.0),
+                "session_list" => self.run(Command::Sessions),
+                "dot_thread_list" => self.run(Command::DotThreads),
+                "help_show" => self.run(Command::Help),
+                "status_view" if idle || leader => self.run(Command::Status),
                 "session_new" if idle => Action::Landing,
-                "session_queued_prompts" if session => self.run(Command::Pending, dimensions.0),
+                "session_queued_prompts" if session => self.run(Command::Pending),
                 "app_exit" if leader && idle => Action::Quit,
                 "messages_redo" if idle && crate::actions::reverted(self) => {
-                    self.run(Command::Redo, dimensions.0)
+                    self.run(Command::Redo)
                 }
-                "session_compact" if session && idle => self.run(Command::Compact, dimensions.0),
-                "messages_undo" if session && idle => self.run(Command::Undo, dimensions.0),
-                "sidebar_toggle" if session && idle => self.run(Command::Sidebar, dimensions.0),
-                "session_child_first" if leader && idle => {
-                    self.run(Command::Subagents, dimensions.0)
-                }
+                "session_compact" if session && idle => self.run(Command::Compact),
+                "messages_undo" if session && idle => self.run(Command::Undo),
+                "sidebar_toggle" if session && idle => self.run(Command::Sidebar),
+                "session_child_first" if leader && idle => self.run(Command::Subagents),
                 "session_interrupt" if leader && idle && self.transcript.running => {
                     self.interrupt_session()
                 }
                 "session_skill_conflict_resolve" if session && idle && self.fresh => {
                     crate::skills::open_conflict(self).map_or(Action::None, Action::Skills)
                 }
-                "session_rename" if session && idle && self.fresh => {
-                    self.run(Command::Rename, dimensions.0)
-                }
+                "session_rename" if session && idle && self.fresh => self.run(Command::Rename),
                 "prompt_steer" if idle => self.send(Delivery::Steer),
                 "command_list" if idle => {
                     self.modal = Modal::Commands(crate::dialog::Select::default());
@@ -5707,7 +5763,7 @@ impl App {
                     if session && idle && self.draft.text().is_empty() =>
                 {
                     match crate::keymap::command(name) {
-                        Some(command) => self.run(command, dimensions.0),
+                        Some(command) => self.run(command),
                         None => continue,
                     }
                 }
@@ -5715,19 +5771,15 @@ impl App {
                     if idle && (self.draft.text().is_empty() || crate::composer::worker(self)) =>
                 {
                     match crate::keymap::command(name) {
-                        Some(command)
-                            if crate::palette::options(self, dimensions.0)
-                                .2
-                                .contains(&command) =>
-                        {
-                            self.run(command, dimensions.0)
+                        Some(command) if crate::palette::options(self).1.contains(&command) => {
+                            self.run(command)
                         }
                         _ => continue,
                     }
                 }
                 name if idle && name.starts_with("session_quick_switch_") => {
                     match crate::keymap::command(name) {
-                        Some(command) => self.run(command, dimensions.0),
+                        Some(command) => self.run(command),
                         None => continue,
                     }
                 }
@@ -5773,12 +5825,8 @@ impl App {
                 | "session_child_first"
                 | "session_rename" => continue,
                 name if idle => match crate::keymap::command(name) {
-                    Some(command)
-                        if crate::palette::options(self, dimensions.0)
-                            .2
-                            .contains(&command) =>
-                    {
-                        self.run(command, dimensions.0)
+                    Some(command) if crate::palette::options(self).1.contains(&command) => {
+                        self.run(command)
                     }
                     _ => continue,
                 },
@@ -6024,7 +6072,7 @@ impl App {
         true
     }
 
-    fn submit_prompt(&mut self, width: usize) -> Action {
+    fn submit_prompt(&mut self) -> Action {
         if crate::composer::worker(self) {
             return Action::None;
         }
@@ -6046,7 +6094,7 @@ impl App {
                 .and_then(|name| crate::palette::slash(self, name))
             {
                 self.draft.clear();
-                return self.run(command, width);
+                return self.run(command);
             }
             match self.draft.text().trim() {
                 "/autonomous" => {
@@ -6071,13 +6119,13 @@ impl App {
                     if self.can_retry_send() {
                         self.draft.clear();
                     }
-                    return self.run(Command::RetrySend, width);
+                    return self.run(Command::RetrySend);
                 }
                 "/discard-send" => {
                     if self.has_send_recovery() {
                         self.draft.clear();
                     }
-                    return self.run(Command::DiscardSend, width);
+                    return self.run(Command::DiscardSend);
                 }
                 _ => {}
             }
@@ -6085,7 +6133,7 @@ impl App {
         self.send(Delivery::Steer)
     }
 
-    fn autocomplete_key(&mut self, commands: &[&str], width: usize) -> Option<Action> {
+    fn autocomplete_key(&mut self, commands: &[&str]) -> Option<Action> {
         if matches!(self.modal, Modal::None) && self.completion.is_some() {
             if commands.contains(&"prompt.autocomplete.hide") {
                 self.completion = None;
@@ -6169,7 +6217,7 @@ impl App {
             Some(command)
                 if !crate::drafting::arguments(command) && !crate::history::arguments(command) =>
             {
-                self.run(command, width)
+                self.run(command)
             }
             _ => {
                 self.draft.clear();
@@ -6264,7 +6312,7 @@ impl App {
         }
     }
 
-    fn run(&mut self, command: Command, width: usize) -> Action {
+    fn run(&mut self, command: Command) -> Action {
         if !crate::palette::route_enabled(self, command) {
             return Action::None;
         }
@@ -6325,6 +6373,12 @@ impl App {
                 Action::None
             }
             Command::Approval => self.open_approval(),
+            Command::Usage => {
+                let (usage, requests) = crate::usage::Usage::open();
+                self.modal = Modal::Usage(Box::new(usage));
+                Action::Usage(requests)
+            }
+            Command::GateAllowOnce | Command::GateAllowSession | Command::GateDeny => Action::None,
             Command::ApprovalManual | Command::ApprovalApproveForMe | Command::ApprovalAuto => {
                 let mode = match command {
                     Command::ApprovalManual => "manual",
@@ -6364,6 +6418,31 @@ impl App {
                 self.modal = Modal::Swarm(crate::swarm::Page::default());
                 Action::None
             }
+            Command::Board => {
+                self.switch_view(crate::sheet::View::Board);
+                Action::None
+            }
+            Command::FocusSheet => {
+                self.switch_view(crate::sheet::View::Focus);
+                Action::None
+            }
+            Command::UnitTimeline => {
+                self.switch_view(crate::sheet::View::Timeline);
+                Action::None
+            }
+            Command::BoardToggle => {
+                self.sheets.chosen = true;
+                if self.sheets.view == crate::sheet::View::Focus {
+                    self.sheets.view = crate::sheet::View::Board;
+                } else {
+                    self.open_focus_sheet();
+                }
+                Action::None
+            }
+            Command::Details => {
+                self.sheets.details = !self.sheets.details;
+                Action::None
+            }
             Command::AgentCycle => self.cycle_agent(true),
             Command::AgentCycleReverse => self.cycle_agent(false),
             Command::Terminals => {
@@ -6390,7 +6469,7 @@ impl App {
             }
             Command::Refresh => Action::Refresh,
             Command::Sidebar => {
-                crate::rail::toggle(self, width);
+                crate::rail::toggle(self);
                 Action::None
             }
             Command::Help => {
@@ -6757,6 +6836,17 @@ impl App {
         self.decisions.iter().filter(|request| !request.is_review())
     }
 
+    pub(crate) fn decisions_by_arrival(&self) -> Vec<&decision::Pending> {
+        let mut requests = self.live_decisions().collect::<Vec<_>>();
+        requests.sort_by_key(|request| {
+            self.decision_order
+                .get(&request.identity)
+                .copied()
+                .unwrap_or(u64::MAX)
+        });
+        requests
+    }
+
     pub(crate) fn dockable(&self) -> Vec<&decision::Pending> {
         let mut requests = self
             .decisions
@@ -6784,6 +6874,481 @@ impl App {
             .find(|request| request.identity == *identity)
     }
 
+    fn open_focus_sheet(&mut self) {
+        self.sheets.view = crate::sheet::View::Focus;
+        self.sheets.from_board = false;
+        self.dock_live_decision();
+    }
+
+    fn open_unit(&mut self, unit: &str) {
+        let latest = crate::sheet::spans(&self.transcript.messages.iter().collect::<Vec<_>>())
+            .last()
+            .is_some_and(|span| span.id == unit);
+        self.transcript.anchor = (!latest).then(|| crate::transcript::Anchor {
+            id: unit.to_owned(),
+            line: 0,
+        });
+        self.navigation.aligned = None;
+        self.sheets.view = crate::sheet::View::Focus;
+        self.sheets.from_board = true;
+        self.dock_live_decision();
+    }
+
+    /// Opens the Focus Sheet at one resident message: a Timeline node or a folio-map unit.
+    fn open_event(&mut self, message: &str) {
+        let latest = crate::sheet::spans(&self.transcript.messages.iter().collect::<Vec<_>>())
+            .last()
+            .is_some_and(|span| span.id == message);
+        self.transcript.anchor = (!latest).then(|| crate::transcript::Anchor {
+            id: message.to_owned(),
+            line: 0,
+        });
+        self.navigation.aligned = None;
+        self.sheets.view = crate::sheet::View::Focus;
+        self.sheets.from_board = true;
+        self.dock_live_decision();
+    }
+
+    fn sheet_focus(&mut self, key: crate::sheet::Key, board: &crate::sheet::Board) {
+        let last = board.columns.len().checked_sub(1);
+        self.sheets.pinned = key == crate::sheet::Key::Folio || board.column_of(&key) != last;
+        if let Some(unit) = key.unit() {
+            self.sheets.unit = Some(unit.to_owned());
+        }
+        self.sheets.focus = Some(key);
+    }
+
+    fn open_sheet(
+        &mut self,
+        focus: Option<crate::sheet::Key>,
+        board: &crate::sheet::Board,
+    ) -> Action {
+        use crate::sheet::Key as Sheet;
+        match focus {
+            Some(Sheet::Folio) if self.transcript.before.is_some() && !self.paging => Action::Older,
+            Some(Sheet::Folio) => {
+                if let Some(first) = board.units.first() {
+                    self.sheet_focus(Sheet::Prompt(first.id.clone()), board);
+                }
+                Action::None
+            }
+            Some(Sheet::Gate(id)) => {
+                let request = self
+                    .decisions
+                    .iter()
+                    .find(|request| request.identity.id() == id && !request.is_review())
+                    .cloned();
+                self.open_focus_sheet();
+                if let Some(request) = request {
+                    self.collapsed_decision = None;
+                    self.open_decision(request);
+                }
+                Action::None
+            }
+            Some(key) => {
+                if let Some(unit) = key.unit() {
+                    let unit = unit.to_owned();
+                    self.open_unit(&unit);
+                }
+                Action::None
+            }
+            None => Action::None,
+        }
+    }
+
+    fn pointer_overlays(&mut self) -> bool {
+        !matches!(self.modal, Modal::None)
+            || self.slash.is_some()
+            || self.completion.is_some()
+            || self.message_menu.is_some()
+            || self.dot_thread.is_some()
+            || self.frontend_route().is_some()
+            || crate::actions::engaged(self)
+            || crate::drafting::engaged(self)
+            || crate::history::engaged(self)
+            || crate::navigate::engaged(self)
+            || crate::skills::engaged(self)
+    }
+
+    fn pointer_hotspot(&mut self, key: &Key, size: (usize, usize)) -> Option<Action> {
+        if self.pointer_overlays() {
+            return None;
+        }
+        match key {
+            Key::MouseDown { row, col } => {
+                let spots = view::hotspots(self, size);
+                self.hot_press = crate::atelier::at(&spots, *row, *col).cloned();
+                self.hot_dragged = false;
+                None
+            }
+            Key::MouseDrag { .. } => {
+                self.hot_dragged = true;
+                None
+            }
+            Key::Click { row, col } => {
+                let pressed = self.hot_press.take();
+                if std::mem::take(&mut self.hot_dragged) {
+                    return None;
+                }
+                let spots = view::hotspots(self, size);
+                let intent = crate::atelier::at(&spots, *row, *col)?.clone();
+                pressed
+                    .is_none_or(|pressed| pressed == intent)
+                    .then(|| self.perform_intent(intent, size))
+            }
+            Key::Wheel { up, row, col } if self.id.is_some() => {
+                if self.sheets.view == crate::sheet::View::Focus {
+                    return None;
+                }
+                let _ = col;
+                Some(if view::board_rows(size.1).contains(row) {
+                    self.pan_view(*up)
+                } else {
+                    Action::None
+                })
+            }
+            _ => None,
+        }
+    }
+
+    fn pan_view(&mut self, up: bool) -> Action {
+        use crate::sheet::Key as Sheet;
+        let board = crate::sheet_view::model(self);
+        let focus = crate::sheet_view::focus(self, &board);
+        let at = focus
+            .as_ref()
+            .and_then(|key| board.column_of(key))
+            .or_else(|| board.units.len().checked_sub(1));
+        let Some(at) = at else {
+            return Action::None;
+        };
+        let target = if up { at.checked_sub(1) } else { Some(at + 1) }
+            .and_then(|index| board.units.get(index));
+        match target {
+            Some(unit) => {
+                self.sheet_focus(Sheet::Prompt(unit.id.clone()), &board);
+                Action::None
+            }
+            None if up && self.transcript.before.is_some() && !self.paging => Action::Older,
+            None => Action::None,
+        }
+    }
+
+    /// Landing keys: with an empty draft, Right and Left walk the suggestion chips and recent
+    /// Session cards, Enter runs the selected one and Escape or any other key drops the selection.
+    fn home_key(&mut self, key: &Key, size: (usize, usize)) -> Option<Action> {
+        if !matches!(
+            key,
+            Key::MouseDown { .. } | Key::MouseDrag { .. } | Key::Click { .. } | Key::Wheel { .. }
+        ) {
+            self.home_intro.stop();
+        }
+        let items = crate::home::items(self);
+        let selected = self.home_focus.filter(|at| *at < items.len());
+        if selected.is_none() {
+            self.home_focus = None;
+        }
+        let browsing = !items.is_empty()
+            && self.draft.text().is_empty()
+            && !matches!(
+                key,
+                Key::MouseDown { .. }
+                    | Key::MouseDrag { .. }
+                    | Key::Click { .. }
+                    | Key::Wheel { .. }
+            );
+        if !browsing {
+            return None;
+        }
+        match (key, selected) {
+            (Key::Right, None) => {
+                self.home_focus = Some(0);
+                Some(Action::None)
+            }
+            (Key::Right, Some(at)) => {
+                self.home_focus = Some((at + 1) % items.len());
+                Some(Action::None)
+            }
+            (Key::Left, Some(at)) => {
+                self.home_focus = Some((at + items.len() - 1) % items.len());
+                Some(Action::None)
+            }
+            (Key::Enter, Some(at)) => {
+                self.home_focus = None;
+                Some(self.perform_intent(items[at].intent.clone(), size))
+            }
+            (Key::Escape, Some(_)) => {
+                self.home_focus = None;
+                Some(Action::None)
+            }
+            (_, Some(_)) => {
+                self.home_focus = None;
+                None
+            }
+            _ => None,
+        }
+    }
+
+    fn perform_intent(&mut self, intent: crate::atelier::Intent, size: (usize, usize)) -> Action {
+        use crate::atelier::Intent;
+        use crate::sheet::Key as Sheet;
+        match intent {
+            Intent::View(view) => {
+                self.switch_view(view);
+                Action::None
+            }
+            Intent::Sheet(key) => {
+                let board = crate::sheet_view::model(self);
+                let focus = crate::sheet_view::focus(self, &board);
+                if focus.as_ref() == Some(&key) {
+                    self.open_sheet(focus, &board)
+                } else {
+                    self.sheet_focus(key, &board);
+                    Action::None
+                }
+            }
+            Intent::Unit(id) => {
+                let board = crate::sheet_view::model(self);
+                self.sheet_focus(Sheet::Prompt(id), &board);
+                Action::None
+            }
+            Intent::Tick(id) => {
+                let board = crate::sheet_view::model(self);
+                let focus = crate::sheet_view::focus(self, &board);
+                if focus.as_ref().and_then(Sheet::unit) == Some(id.as_str()) {
+                    self.open_unit(&id);
+                } else {
+                    self.sheet_focus(Sheet::Prompt(id), &board);
+                }
+                Action::None
+            }
+            Intent::Event(message) => {
+                self.open_event(&message);
+                Action::None
+            }
+            Intent::Gate(id, label) => self.gate_decide(&id, &label, size),
+            Intent::Run(command) => self.run(command),
+            Intent::Keys(keys) => {
+                for key in keys {
+                    let action = self.edit(key, size);
+                    if !matches!(action, Action::None) {
+                        return action;
+                    }
+                }
+                Action::None
+            }
+            Intent::Send => self.submit_prompt(),
+            Intent::Reviews => {
+                let next = crate::composer::open_reviews(self);
+                self.compose(next)
+            }
+            Intent::Older if self.transcript.before.is_some() && !self.paging => Action::Older,
+            Intent::Older => Action::None,
+            Intent::Switch(id) => Action::Switch(id),
+            Intent::Prefill(text) => {
+                self.home_focus = None;
+                self.draft.clear();
+                self.draft.insert(&text);
+                Action::None
+            }
+        }
+    }
+
+    /// Switches the visible view. Leaving Board or Timeline for Focus opens the focused unit.
+    pub(crate) fn switch_view(&mut self, target: crate::sheet::View) {
+        use crate::sheet::{Key as Sheet, View};
+        self.sheets.chosen = true;
+        if target == self.sheets.view {
+            return;
+        }
+        if target != View::Focus {
+            self.sheets.view = target;
+            return;
+        }
+        let board = crate::sheet_view::model(self);
+        let focus = crate::sheet_view::focus(self, &board);
+        match focus.as_ref().and_then(Sheet::unit) {
+            Some(unit) => {
+                let unit = unit.to_owned();
+                self.open_unit(&unit);
+            }
+            None => self.open_focus_sheet(),
+        }
+    }
+
+    /// View switches by key: `view_board`, `view_focus`, `view_timeline`, `view_next` and
+    /// `view_previous`. A bare printable stroke types into the draft on the Focus Sheet.
+    fn view_key(&mut self, key: &Key) -> Option<Action> {
+        use crate::sheet::View;
+        let leader = self
+            .leader
+            .is_some_and(|when| when.elapsed() <= self.settings.leader_timeout());
+        if leader && self.keymap.leader(key) {
+            return None;
+        }
+        if !leader && self.sheets.view == View::Focus && matches!(key, Key::Char(_)) {
+            return None;
+        }
+        let commands = self.keymap.commands(leader, key);
+        let has = |name: &str| commands.contains(&name);
+        let order = [View::Board, View::Focus, View::Timeline];
+        let at = order.iter().position(|view| *view == self.sheets.view)?;
+        let target = if has("view_board") {
+            View::Board
+        } else if has("view_focus") {
+            View::Focus
+        } else if has("view_timeline") {
+            View::Timeline
+        } else if has("view_next") {
+            order[(at + 1) % order.len()]
+        } else if has("view_previous") {
+            order[(at + order.len() - 1) % order.len()]
+        } else {
+            return None;
+        };
+        self.leader = None;
+        self.switch_view(target);
+        Some(Action::None)
+    }
+
+    /// Board, Timeline and Focus-return keys. The composer is not focused on the Board or
+    /// Timeline, so their single-key bindings never reach the draft.
+    fn sheet_key(&mut self, key: &Key, size: (usize, usize)) -> Option<Action> {
+        use crate::sheet::{Direction, Key as Sheet, View};
+        let commands = self.keymap.commands(false, key);
+        let has = |name: &str| commands.contains(&name);
+        if self.sheets.view == View::Focus {
+            if self.sheets.from_board
+                && has("board_back")
+                && !self.transcript.running
+                && self.text_selection.is_none()
+                && self.message_menu.is_none()
+                && self.activity_focus.is_none()
+                && !crate::find::engaged(self)
+                && crate::composer::visible(self).is_none()
+            {
+                self.sheets.view = View::Board;
+                self.sheets.from_board = false;
+                self.transcript.anchor = None;
+                return Some(Action::None);
+            }
+            return None;
+        }
+        let board = crate::sheet_view::model(self);
+        let focus = crate::sheet_view::focus(self, &board);
+        let geometry = crate::sheet_view::geometry(
+            &board,
+            focus.as_ref(),
+            self.sheets.unit.as_deref(),
+            size.0,
+        );
+        if self.sheets.view == View::Board
+            && let Some(Sheet::Gate(id)) = &focus
+            && let Some(gate) = board.gate(id)
+            && let Some((_, label)) = crate::sheet::gate_keys(&gate.input.actions)
+                .into_iter()
+                .find(|(binding, _)| has(binding))
+        {
+            return Some(self.gate_decide(id, &label, size));
+        }
+        let timeline = self.sheets.view == View::Timeline;
+        let direction = [
+            ("board_left", Direction::Left),
+            ("board_right", Direction::Right),
+            ("board_up", Direction::Up),
+            ("board_down", Direction::Down),
+            ("board_next", Direction::Next),
+            ("board_previous", Direction::Previous),
+        ]
+        .into_iter()
+        .find(|(name, _)| has(name))
+        .map(|(_, direction)| direction);
+        if let Some(direction) = direction {
+            let next = if timeline {
+                let unit = focus
+                    .as_ref()
+                    .and_then(|key| board.column_of(key))
+                    .or_else(|| board.units.len().checked_sub(1));
+                unit.and_then(|unit| match direction {
+                    Direction::Left | Direction::Up | Direction::Previous => unit.checked_sub(1),
+                    Direction::Right | Direction::Down | Direction::Next => {
+                        (unit + 1 < board.units.len()).then_some(unit + 1)
+                    }
+                })
+                .map(|unit| Sheet::Prompt(board.units[unit].id.clone()))
+            } else {
+                focus
+                    .as_ref()
+                    .and_then(|key| board.step(key, direction, geometry.unit))
+            };
+            if let Some(next) = next {
+                self.sheet_focus(next, &board);
+            } else if (direction == Direction::Left
+                || timeline && matches!(direction, Direction::Up | Direction::Previous))
+                && geometry.unit == 0
+                && self.transcript.before.is_some()
+                && !self.paging
+            {
+                return Some(Action::Older);
+            }
+            return Some(Action::None);
+        }
+        if has("board_open") {
+            return Some(self.open_sheet(focus, &board));
+        }
+        if has("board_back") && timeline {
+            self.sheets.view = View::Board;
+            return Some(Action::None);
+        }
+        if has("board_follow") {
+            self.sheets.pinned = false;
+            self.sheets.focus = None;
+            self.sheets.unit = None;
+            return Some(Action::None);
+        }
+        if has("board_details")
+            && let Some(unit) = focus.as_ref().and_then(Sheet::unit)
+        {
+            let hit = crate::sheet::details_hit(unit);
+            if !self.expanded_changes.remove(&hit) {
+                self.expanded_changes.insert(hit);
+            }
+            return Some(Action::None);
+        }
+        match key {
+            Key::Char(_)
+            | Key::Paste(_)
+            | Key::Backspace
+            | Key::Delete
+            | Key::Enter
+            | Key::Wheel { .. } => Some(Action::None),
+            _ => None,
+        }
+    }
+
+    fn gate_decide(&mut self, id: &str, label: &str, size: (usize, usize)) -> Action {
+        let Some(request) = self
+            .decisions
+            .iter()
+            .find(|request| request.identity.id() == id && !request.is_review())
+            .cloned()
+        else {
+            return Action::None;
+        };
+        let Some(index) = request.actions.iter().position(|action| *action == label) else {
+            return Action::None;
+        };
+        self.open_decision(request);
+        if let Some(draft) = self.decision_draft.as_mut() {
+            draft.selected = Some(index);
+        }
+        let action = self.edit_decision(Key::Enter, size);
+        if matches!(self.modal, Modal::Decision) {
+            self.modal = Modal::None;
+        }
+        action
+    }
+
     fn dock_live_decision(&mut self) {
         if self.id.is_none() {
             return;
@@ -6792,6 +7357,7 @@ impl App {
             self.collapsed_decision = None;
         }
         if self.collapsed_decision.is_some()
+            || self.sheets.view != crate::sheet::View::Focus
             || !self.online
             || !matches!(self.modal, Modal::None)
             || self.pointer.is_some()
@@ -6955,6 +7521,24 @@ impl App {
             self.modal = Modal::None;
             return Action::None;
         };
+        if matches!(key, Key::Char(_)) && draft.structured.is_none() && !draft.request.plain_answer
+        {
+            let commands = self.keymap.commands(false, &key);
+            if let Some(index) = crate::sheet::GATE_BINDINGS
+                .iter()
+                .filter(|(_, binding)| commands.contains(binding))
+                .find_map(|(label, _)| {
+                    draft
+                        .request
+                        .actions
+                        .iter()
+                        .position(|action| action == label)
+                })
+            {
+                draft.selected = Some(index);
+                return self.edit_decision(Key::Enter, size);
+            }
+        }
         match key {
             Key::Escape => {
                 let identity = draft.request.identity.clone();
@@ -7047,6 +7631,13 @@ impl App {
                     draft
                         .answer
                         .edit(if key == Key::Enter { Key::Newline } else { key });
+                } else if matches!(key, Key::Char(_) | Key::Paste(_)) {
+                    let identity = draft.request.identity.clone();
+                    if crate::composer::visible(self).is_none() {
+                        self.collapsed_decision = Some(identity);
+                    }
+                    self.modal = Modal::None;
+                    return self.edit(key, size);
                 }
             }
         }
@@ -8149,12 +8740,18 @@ fn present(
     size: (usize, usize),
     measure: bool,
 ) -> io::Result<Option<Duration>> {
+    if let Some(id) = app.id.clone() {
+        app.sheets.adapt(&id, size.0);
+    }
     let geometry = terminal.geometry();
     app.pictures.cell_px = (geometry.cell_width, geometry.cell_height);
     terminal.mouse(app.settings.mouse())?;
     terminal.title(crate::system::terminal_title(app).as_deref())?;
     if terminal.paint_due() {
         let started = measure.then(Instant::now);
+        if app.id.is_none() {
+            app.home_intro.begin(app.presentation_time());
+        }
         terminal.draw(view::frame(app, size))?;
         app.presentation_time = None;
         return Ok(started.map(|started| started.elapsed()));
@@ -11517,6 +12114,9 @@ mod review_dialog_tests;
 mod decision_dock_design_tests;
 
 #[cfg(test)]
+mod sheet_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -11595,6 +12195,13 @@ mod tests {
             .join("\n")
     }
 
+    fn image_body(app: &App) -> String {
+        crate::testing::grid(&view::frame(app, (110, 30)))
+            .rows()
+            .split_off(3)
+            .join("\n")
+    }
+
     fn image_wire(call: Call) -> Value {
         use ycoding_protocol::{OPERATIONS, domain_json, limits};
         let descriptor = OPERATIONS
@@ -11661,7 +12268,7 @@ mod tests {
             format!("ycoding-attachment://sha256/{}", "a".repeat(64))
         );
         app.receipt.as_mut().unwrap().state = SendState::Waking;
-        assert_eq!(image_frame(&app).matches("[Image 1]").count(), 1);
+        assert_eq!(image_body(&app).matches("[Image 1]").count(), 1);
         assert!(app.settle_prompt(true, Err(Settlement::Unknown)));
         assert!(app.retry_receipt().is_none());
         app.draft.insert("unrelated new draft");
@@ -11675,7 +12282,7 @@ mod tests {
         app.reconcile_receipt(true);
         assert!(app.receipt.is_none());
         assert!(app.retry_receipt().is_none());
-        let frame = image_frame(&app);
+        let frame = image_body(&app);
         assert_eq!(frame.matches("[Image 1]").count(), 1);
         assert!(frame.contains("clipboard.png"));
         assert!(frame.contains("unrelated new draft"));
@@ -11684,7 +12291,7 @@ mod tests {
             .transcript
             .latest("ses_test", &app.epoch, snapshot)
             .unwrap();
-        let frame = image_frame(&reopened);
+        let frame = image_body(&reopened);
         assert_eq!(frame.matches("[Image 1]").count(), 1);
         assert!(frame.contains("clipboard.png"));
     }
@@ -11993,7 +12600,7 @@ mod tests {
             assert!(app.has_send_recovery());
             assert!(!app.can_retry_send());
             app.draft.insert("another draft");
-            assert!(matches!(app.run(Command::DiscardSend, 110), Action::None));
+            assert!(matches!(app.run(Command::DiscardSend), Action::None));
             assert_eq!(app.draft.text(), "another draft");
             assert!(app.receipt.is_none());
             assert!(app.busy.is_none());
@@ -12092,12 +12699,9 @@ mod tests {
                 .is_none()
         );
         app.draft.insert("new independent draft");
-        let (_, _, commands) = crate::palette::options(&app, 110);
+        let (_, commands) = crate::palette::options(&app);
         assert!(commands.contains(&Command::RetrySend));
-        assert!(matches!(
-            app.run(Command::RetrySend, 110),
-            Action::RetrySend
-        ));
+        assert!(matches!(app.run(Command::RetrySend), Action::RetrySend));
         let receipt = app.retry_receipt().unwrap();
         assert_eq!(receipt.id, "msg_image");
         assert_eq!(receipt.text(), "Review [Image 1] ");
@@ -12410,6 +13014,7 @@ mod tests {
             .lines
             .iter()
             .flat_map(|line| line.text.split_whitespace())
+            .filter(|word| !matches!(*word, "│" | "▌"))
             .collect::<Vec<_>>()
             .join(" ");
         assert!(compact.contains(text), "{compact}");
@@ -12481,8 +13086,7 @@ mod tests {
         app.apply_settings(crate::settings::Settings::with(json!({
             "keybinds":{"dialog.move_session.new":"f8"}
         })));
-        let Action::Drafting(Op::Directories { generation, .. }) = app.run(Command::Move, size.0)
-        else {
+        let Action::Drafting(Op::Directories { generation, .. }) = app.run(Command::Move) else {
             panic!("Move did not request directories");
         };
         crate::drafting::apply(
@@ -12642,8 +13246,8 @@ mod tests {
             PromptAction::Editor(_, _)
         ));
         assert!(
-            crate::palette::options(&app, size.0)
-                .2
+            crate::palette::options(&app)
+                .1
                 .contains(&Command::ClearEditorSelection)
         );
         app.busy = Some(Mutation::EditorContext(selection.clone()));
@@ -12668,8 +13272,8 @@ mod tests {
         assert!(!app.editor_selection_uncertain());
         assert!(app.offered_editor_selection().is_none());
         assert!(
-            !crate::palette::options(&app, size.0)
-                .2
+            !crate::palette::options(&app)
+                .1
                 .contains(&Command::ClearEditorSelection)
         );
         app.update_editor_selection(None);
@@ -12715,6 +13319,7 @@ mod tests {
             },
             Selection::Exact("ses_test".into()),
         );
+        app.sheets.details = true;
         let png = crate::terminal::base64(&png_bytes(&solid(64, 32, [9, 120, 200, 255])));
         let text = format!(
             "Results\n\n| Name | Score |\n| --- | ---: |\n| a\\|b | 1 |\n\n![chart](data:image/png;base64,{png})"
@@ -12841,7 +13446,8 @@ mod tests {
             "Message actions: Copy (1 of 5) · ↑↓ choose · Enter run · Esc close"
         );
         let header = |app: &App| {
-            view::frame(app, size).lines[..3]
+            let lines = view::frame(app, size).lines;
+            lines[lines.len() - 2..]
                 .iter()
                 .map(|line| line.text.clone())
                 .collect::<String>()
@@ -13416,6 +14022,7 @@ mod tests {
             },
             Selection::Exact("ses_test".into()),
         );
+        app.sheets.details = true;
         app.apply_settings(crate::settings::Settings::with(
             json!({"session":{"thinking":"hide"}}),
         ));
@@ -13504,6 +14111,7 @@ mod tests {
             },
             Selection::Exact("ses_links".into()),
         );
+        app.sheets.details = true;
         app.id = Some("ses_links".into());
         app.online = true;
         app.transcript.messages = vec![
@@ -13529,6 +14137,7 @@ mod tests {
                 .lines
                 .iter()
                 .enumerate()
+                .skip(3)
                 .find_map(|(row, line)| {
                     let byte = line.text.find(needle)?;
                     let col = unicode_width::UnicodeWidthStr::width(&line.text[..byte]);
@@ -13652,6 +14261,7 @@ mod tests {
         app.id = Some(id.into());
         app.online = true;
         app.fresh = true;
+        app.sheets.details = true;
         app.transcript.messages = messages;
         app
     }
@@ -13661,6 +14271,7 @@ mod tests {
             .lines
             .iter()
             .enumerate()
+            .skip(3)
             .find_map(|(row, line)| {
                 let byte = line.text.find(needle)?;
                 Some((row, terminal::cell_width(&line.text[..byte])))
@@ -13727,10 +14338,19 @@ mod tests {
                 })
                 .collect::<Vec<_>>();
             assert_eq!(icons.len(), 2);
-            let bubble_left = rows[icons[0].0 - 1]
-                .find('╰')
-                .map(|byte| terminal::cell_width(&rows[icons[0].0 - 1][..byte]));
-            assert_eq!(Some(icons[0].1), bubble_left);
+            let prompt = &rows[icons[0].0];
+            if let Some(quote) = prompt.find("▌ Prompt") {
+                assert!(
+                    icons[0].1 > terminal::cell_width(&prompt[..quote]) + user.len(),
+                    "a pull-quote carries its copy icon right-aligned on its first row: {prompt}"
+                );
+            } else {
+                let above = &rows[icons[0].0 - 1];
+                let bubble_left = above
+                    .find('╰')
+                    .map(|byte| terminal::cell_width(&above[..byte]));
+                assert_eq!(Some(icons[0].1), bubble_left);
+            }
             assert!(rows[icons[0].0].contains("✓✓"));
             assert!(rows[icons[1].0].contains("YCODING ⧉"));
             for ((row, col), expected) in icons.into_iter().zip([user, reply]) {
@@ -14072,12 +14692,16 @@ mod tests {
             app.edit(
                 Key::Click {
                     row,
-                    col: size.0 - 2
+                    col: col + "Back to main".len() + 1
                 },
                 size
             ),
             Action::None
         ));
+        assert!(
+            matches!(app.modal, Modal::None),
+            "a click between footer items opens nothing"
+        );
         assert!(matches!(
             app.edit(Key::Click { row: 3, col: 3 }, (110, 5)),
             Action::None
@@ -14145,139 +14769,188 @@ mod tests {
         lines[row].chars().nth(col).unwrap_or(' ')
     }
 
-    fn swarm_at(lines: &[String], title: &str) -> (usize, usize) {
-        lines
-            .iter()
-            .enumerate()
-            .find_map(|(row, line)| {
-                line.find(title)
-                    .map(|byte| (row, line[..byte].chars().count()))
+    /// The row and column of `title` in the Team page's list pane.
+    fn swarm_at(lines: &[String], title: &str, width: usize) -> (usize, usize) {
+        (0..lines.len())
+            .find_map(|row| {
+                let list = swarm_list(lines, row, width);
+                list.find(title)
+                    .map(|byte| (row, list[..byte].chars().count()))
             })
             .unwrap_or_else(|| panic!("{title} is not drawn:\n{}", lines.join("\n")))
     }
 
-    #[test]
-    fn swarm_page_draws_the_org_chart_at_normal_and_narrow_widths() {
-        for size in [(120, 30), (80, 24)] {
-            let mut app = swarm_app();
-            app.run(Command::Swarm, size.0);
-            let lines = swarm_lines(&app, size);
-            let page = lines.join("\n");
-            assert!(lines[0].starts_with("   Swarm"), "{page}");
-            assert!(
-                lines[0].contains("8 sessions") && lines[0].contains("1 waiting"),
-                "{page}"
-            );
-            let lead = swarm_at(&lines, "Lead");
-            let scout = swarm_at(&lines, "Scout");
-            let supervisor = swarm_at(&lines, "Supervisor");
-            let api = swarm_at(&lines, "API member");
-            let ui = swarm_at(&lines, "UI member");
-            let tests = swarm_at(&lines, "Test runner");
-            let lint = swarm_at(&lines, "Lint");
-            let docs = swarm_at(&lines, "Docs");
-            let reviewer = swarm_at(&lines, "Reviewer");
-            assert_eq!(lead.0, 2, "{page}");
-            assert_eq!((scout.0, supervisor.0), (lead.0 + 5, lead.0 + 5), "{page}");
-            assert!(scout.1 < lead.1 && lead.1 < supervisor.1, "{page}");
-            assert_eq!(
-                (api.0, ui.0),
-                (supervisor.0 + 5, supervisor.0 + 5),
-                "{page}"
-            );
-            assert!(api.1 < supervisor.1 && supervisor.1 < ui.1, "{page}");
-            assert_eq!((tests.0, lint.0), (api.0 + 3, api.0 + 5), "{page}");
-            assert_eq!((tests.1, lint.1), (api.1 + 3, api.1 + 3), "{page}");
-            assert_eq!((docs.0, reviewer.0), (ui.0 + 3, ui.0 + 5), "{page}");
-            assert_eq!((docs.1, reviewer.1), (ui.1 + 3, ui.1 + 3), "{page}");
-            assert_eq!(swarm_cell(&lines, lead.0 + 2, lead.1 - 2), '│', "{page}");
-            assert_eq!(swarm_cell(&lines, lead.0 + 3, lead.1 - 2), '┴', "{page}");
-            assert_eq!(swarm_cell(&lines, lead.0 + 3, scout.1 - 5), '┌', "{page}");
-            assert_eq!(
-                swarm_cell(&lines, lead.0 + 3, supervisor.1 - 2),
-                '┐',
-                "{page}"
-            );
-            assert_eq!(swarm_cell(&lines, scout.0, scout.1 - 5), '└', "{page}");
-            assert_eq!(swarm_cell(&lines, api.0 - 2, api.1 - 2), '┌', "{page}");
-            assert_eq!(
-                swarm_cell(&lines, api.0 - 2, supervisor.1 - 2),
-                '┴',
-                "{page}"
-            );
-            assert_eq!(swarm_cell(&lines, api.0 - 2, ui.1 - 2), '┐', "{page}");
-            assert_eq!(swarm_cell(&lines, tests.0, tests.1 - 5), '├', "{page}");
-            assert_eq!(swarm_cell(&lines, lint.0, lint.1 - 5), '└', "{page}");
-            assert!(lines[lead.0 + 1].contains("master · running"), "{page}");
-            assert!(lines[api.0 + 1].contains("member · running"), "{page}");
-            assert!(lines[ui.0 + 1].contains("member · waiting"), "{page}");
-            assert!(lines[lint.0 + 1].contains("failed"), "{page}");
-            assert!(lines[reviewer.0 + 1].contains("blocked"), "{page}");
-            let wide = size.0 >= 120;
-            assert_eq!(
-                lines[supervisor.0 + 1].contains("supervisor · supervising"),
-                wide,
-                "{page}"
-            );
-            assert!(lines[supervisor.0 + 1].contains("supervising"), "{page}");
-            assert_eq!(
-                lines[tests.0 + 1].contains("subagent · completed"),
-                wide,
-                "{page}"
-            );
-            assert!(lines[tests.0 + 1].contains("completed"), "{page}");
-            assert!(page.contains("▸ Lead"), "{page}");
-            assert!(
-                page.contains("master · running · current Session"),
-                "{page}"
-            );
-            assert!(lines[size.1 - 1].contains("esc back"), "{page}");
-            assert!(lines[size.1 - 1].contains("enter open"), "{page}");
-        }
+    /// The cells of a Team page row left of the list pane's right edge, where each entry's
+    /// state word ends.
+    fn swarm_list(lines: &[String], row: usize, width: usize) -> String {
+        let edge = if width >= 110 {
+            (width - 6) / 2
+        } else {
+            width - 4
+        };
+        lines[row]
+            .chars()
+            .take(edge)
+            .collect::<String>()
+            .trim_end()
+            .to_owned()
     }
 
     #[test]
-    fn swarm_page_outline_keeps_hierarchy_below_the_column_minimum() {
+    fn swarm_page_lists_the_family_as_an_indented_tree_at_wide_and_narrow_widths() {
+        let order = [
+            ("Lead", 0, "running"),
+            ("Scout", 1, "running"),
+            ("Supervisor", 1, "supervising"),
+            ("API member", 2, "running"),
+            ("Test runner", 3, "completed"),
+            ("Lint", 3, "failed"),
+            ("UI member", 2, "waiting"),
+            ("Docs", 3, "idle"),
+            ("Reviewer", 3, "blocked"),
+        ];
+        let twigs = [
+            ("Scout", '├'),
+            ("Supervisor", '└'),
+            ("API member", '├'),
+            ("Test runner", '├'),
+            ("Lint", '└'),
+            ("UI member", '└'),
+            ("Docs", '├'),
+            ("Reviewer", '└'),
+        ];
+        for size in [(200, 52), (120, 40), (80, 40)] {
+            let mut app = swarm_app();
+            app.run(Command::Swarm);
+            let frame = view::frame(&app, size);
+            let lines = swarm_lines(&app, size);
+            let page = lines.join("\n");
+            assert!(
+                lines[0].starts_with(" ◆ ycoding") && lines[0].contains("Team"),
+                "the page bar names the page: {page}"
+            );
+            assert!(
+                !lines[0].contains("FOCUS"),
+                "a page shows no view tabs: {page}"
+            );
+            assert!(lines[2].starts_with("   Team"), "{page}");
+            assert!(
+                lines[2].contains("8 sessions") && lines[2].contains("1 waiting"),
+                "{page}"
+            );
+            assert!(
+                swarm_list(&lines, 4, size.0).contains(&crate::chrome::small_caps("sessions")),
+                "the list pane opens with its small-caps heading: {page}"
+            );
+            assert!(
+                swarm_list(&lines, 5, size.0).contains("────"),
+                "a hairline rules off the heading: {page}"
+            );
+            let lead = swarm_at(&lines, "Lead", size.0);
+            assert_eq!(lead, (6, 6), "{size:?}\n{page}");
+            let mut previous = None;
+            for (title, depth, state) in order {
+                let at = swarm_at(&lines, title, size.0);
+                assert_eq!(
+                    at.1,
+                    lead.1 + 3 * depth,
+                    "{size:?}: {title} indents three cells per level\n{page}"
+                );
+                assert!(
+                    previous.is_none_or(|row| at.0 > row),
+                    "{size:?}: {title} follows in reading order\n{page}"
+                );
+                previous = Some(at.0);
+                assert!(
+                    swarm_list(&lines, at.0, size.0).ends_with(state),
+                    "{size:?}: {title} ends its row on its state word\n{page}"
+                );
+            }
+            for (title, twig) in twigs {
+                let at = swarm_at(&lines, title, size.0);
+                assert_eq!(swarm_cell(&lines, at.0, at.1 - 5), twig, "{title}\n{page}");
+                assert_eq!(swarm_cell(&lines, at.0, at.1 - 4), '─', "{title}\n{page}");
+            }
+            let scout = swarm_at(&lines, "Scout", size.0);
+            assert_eq!(
+                swarm_cell(&lines, scout.0 + 1, lead.1 - 2),
+                '│',
+                "the rail runs on under the parent's glyph\n{page}"
+            );
+            assert!(
+                lines[lead.0 + 1].contains("master · current Session"),
+                "{page}"
+            );
+            assert!(lines[scout.0 + 1].contains("subagent"), "{page}");
+            let ui = swarm_at(&lines, "UI member", size.0);
+            assert!(lines[ui.0 + 2].contains("Which layout?"), "{page}");
+            let reviewer = swarm_at(&lines, "Reviewer", size.0);
+            assert!(
+                lines[reviewer.0 + 2].contains("concurrency-ceiling · Slots full"),
+                "{page}"
+            );
+            let cells = crate::terminal::cells(&frame.lines[lead.0], size.0);
+            assert_eq!(cells[2].1, "▌", "{page}");
+            assert_eq!(cells[2].0.foreground_color, Some(crate::projects::INFO));
+            assert!(
+                cells[2..lead.1]
+                    .iter()
+                    .all(|cell| cell.0.background_color == Some(crate::projects::SELECTED)),
+                "the selected entry sits on the raised band"
+            );
+            let scout_cells = crate::terminal::cells(&frame.lines[scout.0], size.0);
+            assert_ne!(
+                scout_cells[2].0.background_color,
+                Some(crate::projects::SELECTED),
+                "only the selected entry is banded"
+            );
+            if size.0 >= 110 {
+                let edge = (size.0 - 6) / 2;
+                let heading = lines[4].chars().skip(edge).collect::<String>();
+                assert!(
+                    heading.contains("Lead") && heading.contains("running"),
+                    "the detail pane names the selected Session beside the list: {page}"
+                );
+                assert!(
+                    lines.iter().any(|line| line
+                        .chars()
+                        .skip(edge)
+                        .collect::<String>()
+                        .contains(&crate::chrome::small_caps("role"))),
+                    "{page}"
+                );
+                assert!(
+                    !page.contains("▸ Lead"),
+                    "no detail rows under the list: {page}"
+                );
+            } else {
+                assert!(lines[size.1 - 5].contains("▸ Lead"), "{page}");
+                assert!(
+                    lines[size.1 - 4].contains("master · running · current Session"),
+                    "{page}"
+                );
+            }
+            assert!(lines[size.1 - 3].contains("esc back"), "{page}");
+            assert!(lines[size.1 - 3].contains("enter open"), "{page}");
+        }
         let size = (48, 24);
         let mut app = swarm_app();
-        app.run(Command::Swarm, size.0);
+        app.run(Command::Swarm);
         let lines = swarm_lines(&app, size);
         let page = lines.join("\n");
-        let order = [
-            ("Lead", 0),
-            ("Scout", 1),
-            ("Supervisor", 1),
-            ("API member", 2),
-            ("Test runner", 3),
-            ("Lint", 3),
-            ("UI member", 2),
-            ("Docs", 3),
-            ("Reviewer", 3),
-        ];
-        let lead = swarm_at(&lines, "Lead");
-        assert_eq!(lead.0, 2, "{page}");
-        for (index, (title, depth)) in order.into_iter().enumerate() {
-            let at = swarm_at(&lines, title);
-            assert_eq!(at, (lead.0 + index, lead.1 + 3 * depth), "{title}\n{page}");
-        }
-        let scout = swarm_at(&lines, "Scout");
-        assert_eq!(swarm_cell(&lines, scout.0, scout.1 - 5), '├', "{page}");
-        let supervisor = swarm_at(&lines, "Supervisor");
+        let lead = swarm_at(&lines, "Lead", size.0);
         assert_eq!(
-            swarm_cell(&lines, supervisor.0, supervisor.1 - 5),
-            '└',
-            "{page}"
+            lead,
+            (5, 6),
+            "a terminal under 60 columns keeps only the top bar: {page}"
         );
-        assert!(lines[lead.0].ends_with("master · running"), "{page}");
-        assert!(
-            lines[swarm_at(&lines, "Reviewer").0].ends_with("blocked"),
-            "{page}"
-        );
-        assert!(
-            lines[swarm_at(&lines, "UI member").0].ends_with("waiting"),
-            "{page}"
-        );
-        assert!(lines[size.1 - 1].contains("esc back"), "{page}");
+        for (title, depth, _) in &order[..5] {
+            assert_eq!(
+                swarm_at(&lines, title, size.0).1,
+                lead.1 + 3 * depth,
+                "{title}\n{page}"
+            );
+        }
     }
 
     #[test]
@@ -14286,7 +14959,7 @@ mod tests {
         let mut app = swarm_app();
         app.rail_swarm = None;
         app.attention.masters = None;
-        app.run(Command::Swarm, size.0);
+        app.run(Command::Swarm);
         let page = swarm_lines(&app, size).join("\n");
         assert!(page.contains("Loading swarm…"), "{page}");
         assert!(
@@ -14321,13 +14994,13 @@ mod tests {
             !page.contains("sessions") && !page.contains("0 running"),
             "{page}"
         );
-        assert!(lines[size.1 - 1].contains("r retry"), "{page}");
+        assert!(lines[size.1 - 3].contains("r retry"), "{page}");
         app.edit(Key::Char('r'), size);
         assert!(app.rail_swarm.as_ref().unwrap().dirty);
         let page = swarm_lines(&app, size).join("\n");
         assert!(page.contains("Loading swarm…"), "{page}");
         let mut app = swarm_app();
-        app.run(Command::Swarm, size.0);
+        app.run(Command::Swarm);
         app.online = false;
         let page = swarm_lines(&app, size).join("\n");
         assert!(page.contains("Swarm unavailable"), "{page}");
@@ -14336,17 +15009,21 @@ mod tests {
     }
 
     #[test]
-    fn swarm_connectors_pulse_on_the_step_clock_and_settle_when_still() {
-        let size = (120, 30);
+    fn swarm_spinners_step_on_the_motion_clock_and_settle_when_still() {
+        let size = (120, 40);
         let mut app = swarm_app();
-        app.run(Command::Swarm, size.0);
+        app.run(Command::Swarm);
         let at = |app: &mut App, time: u64| {
             app.presentation_time = Some(time);
             view::frame(app, size)
         };
         let first = at(&mut app, 1_000);
         assert_eq!(first, at(&mut app, 1_100));
-        assert_ne!(first, at(&mut app, 1_160));
+        assert_ne!(
+            first,
+            at(&mut app, 1_160),
+            "running Sessions spin on the step"
+        );
         app.apply_settings(crate::settings::Settings::with(
             json!({"animations": false}),
         ));
@@ -14358,21 +15035,20 @@ mod tests {
             .iter()
             .map(|line| line.text.trim_end().to_owned())
             .collect::<Vec<_>>();
-        let ink = |row: usize, col: usize| {
-            crate::terminal::cells(&still.lines[row], size.0)[col]
-                .0
-                .foreground_color
-        };
-        let scout = swarm_at(&lines, "Scout");
-        let ui = swarm_at(&lines, "UI member");
-        assert_eq!(swarm_cell(&lines, scout.0 - 1, scout.1 - 5), '│');
+        let scout = swarm_at(&lines, "Scout", size.0);
+        assert_eq!(swarm_cell(&lines, scout.0, scout.1 - 2), '●');
         assert_eq!(
-            ink(scout.0 - 1, scout.1 - 5),
+            crate::terminal::cells(&still.lines[scout.0], size.0)[scout.1 - 2]
+                .0
+                .foreground_color,
             Some(crate::projects::SUCCESS)
         );
-        assert_eq!(swarm_cell(&lines, ui.0 - 1, ui.1 - 2), '│');
-        assert_eq!(ink(ui.0 - 1, ui.1 - 2), Some(crate::projects::BORDER));
-        assert!(still.lines[scout.0].text.contains('●'));
+        assert!(
+            !lines
+                .iter()
+                .any(|line| line.contains('┴') || line.contains('┬')),
+            "no org-chart connectors"
+        );
         app.apply_settings(crate::settings::Settings::with(json!({})));
         let swarm = app.rail_swarm.as_mut().unwrap();
         swarm.settle(Ok(json!({"groupID":"proj_swarm","nodes":[
@@ -14387,37 +15063,61 @@ mod tests {
 
     #[test]
     fn swarm_page_opens_from_the_palette_and_navigates_sessions() {
-        let size = (120, 30);
+        let size = (120, 40);
+        let edge = (size.0 - 6) / 2;
         let mut app = swarm_app();
         app.draft.insert("keep the draft");
         let background = view::frame(&app, size);
         assert_eq!(crate::palette::slash(&app, "swarm"), Some(Command::Swarm));
-        assert!(matches!(app.run(Command::Swarm, size.0), Action::None));
-        let details = |app: &App| swarm_lines(app, size)[size.1 - 3].clone();
-        assert!(swarm_lines(&app, size)[0].starts_with("   Swarm"));
-        assert!(details(&app).contains("▸ Lead"));
+        assert!(matches!(app.run(Command::Swarm), Action::None));
+        let details = |app: &App| {
+            swarm_lines(app, size)[4]
+                .chars()
+                .skip(edge)
+                .collect::<String>()
+        };
+        assert!(swarm_lines(&app, size)[0].contains("Team"));
+        assert!(swarm_lines(&app, size)[2].starts_with("   Team"));
+        assert!(details(&app).contains("Lead"));
+        assert!(
+            !details(&app).contains("Open Session"),
+            "the current Session is already open"
+        );
         app.edit(Key::Down, size);
-        assert!(details(&app).contains("▸ Scout"));
+        assert!(details(&app).contains("Scout"));
+        assert!(details(&app).contains("Open Session"));
         assert!(matches!(app.edit(Key::Enter, size), Action::Switch(id) if id == "ses_scout"));
+        let lines = swarm_lines(&app, size);
+        let byte = lines[4].find("Open Session").expect("the open action");
+        let col = lines[4][..byte].chars().count();
+        assert!(
+            matches!(app.edit(Key::Click { row: 4, col }, size), Action::Switch(id) if id == "ses_scout"),
+            "clicking Open Session opens the selected Session"
+        );
         app.edit(Key::Left, size);
-        assert!(details(&app).contains("▸ Lead"));
+        assert!(details(&app).contains("Lead"));
         app.edit(Key::Right, size);
-        assert!(details(&app).contains("▸ Scout"));
+        assert!(details(&app).contains("Scout"));
         app.edit(Key::End, size);
-        assert!(details(&app).contains("▸ Reviewer"));
+        assert!(details(&app).contains("Reviewer"));
+        assert!(
+            !details(&app).contains("Open Session"),
+            "a blocked request cannot open"
+        );
         let page = swarm_lines(&app, size).join("\n");
         assert!(page.contains("concurrency-ceiling · Slots full"), "{page}");
-        assert!(!swarm_lines(&app, size)[size.1 - 1].contains("enter open"));
+        assert!(!swarm_lines(&app, size)[size.1 - 3].contains("enter open"));
         assert!(matches!(app.edit(Key::Enter, size), Action::None));
         let lines = swarm_lines(&app, size);
-        let (row, col) = swarm_at(&lines, "API member");
+        let (row, col) = swarm_at(&lines, "API member", size.0);
         assert!(matches!(
             app.edit(Key::Click { row, col }, size),
             Action::None
         ));
-        assert!(details(&app).contains("▸ API member"));
+        assert!(details(&app).contains("API member"));
         assert!(
-            matches!(app.edit(Key::Click { row, col }, size), Action::Switch(id) if id == "ses_api")
+            matches!(app.edit(Key::Click { row: row + 1, col }, size), Action::Switch(id) if id == "ses_api"),
+            "any row of the selected entry opens it"
         );
         app.edit(Key::Escape, size);
         assert!(matches!(app.modal, Modal::None));
@@ -14461,6 +15161,7 @@ mod tests {
             },
             Selection::Exact("ses_test".into()),
         );
+        app.sheets.details = true;
         app.transcript.messages.push(json!({
             "id": "prompt", "type": "user", "text": "Review the guide", "time": { "created": 0 }
         }));
@@ -14502,6 +15203,7 @@ mod tests {
             },
             Selection::Exact("ses_test".into()),
         );
+        app.sheets.details = true;
         app.transcript.messages.push(json!({
             "id": "prompt", "type": "user", "text": "Review the guide", "time": { "created": 0 }
         }));
@@ -14680,7 +15382,7 @@ mod tests {
         })));
         assert_eq!(sections(&app), [Section::Session, Section::Todo]);
         assert_eq!(crate::palette::slash(&app, "diff"), None);
-        let (_, _, commands) = crate::palette::options(&app, size.0);
+        let (_, commands) = crate::palette::options(&app);
         assert!(!commands.contains(&Command::Diff));
         assert!(commands.contains(&Command::Mcp));
         app.edit(Key::Function(4, false), size);
@@ -14732,13 +15434,13 @@ mod tests {
         assert!(app.frontend_manifests().is_empty());
         app.accept_frontend_manifest(&location, fixture("fixture.startup"));
 
-        let (options, _, commands) = crate::palette::options(&app, size.0);
+        let (options, commands) = crate::palette::options(&app);
         let index = commands
             .iter()
             .position(|command| *command == Command::FrontendRoute(0, 0))
             .unwrap();
         assert_eq!(options[index].category, "Extensions");
-        app.run(commands[index], size.0);
+        app.run(commands[index]);
         assert!(app.frontend_route().is_some());
         app.accept_frontend_manifest(&location, fixture("fixture.startup"));
         app.accept_frontend_manifest(&location, fixture("fixture.other"));
@@ -14880,7 +15582,7 @@ mod tests {
             app.edit_at(Key::CtrlCPress, size, later),
             Action::Quit
         ));
-        assert!(matches!(app.run(Command::Exit, size.0), Action::Quit));
+        assert!(matches!(app.run(Command::Exit), Action::Quit));
         assert!(matches!(app.edit(Key::Ctrl('d'), size), Action::Quit));
     }
 
@@ -14915,10 +15617,7 @@ mod tests {
         app.keymap = crate::keymap::Keymap::new(&json!({"session_interrupt":"ctrl+g"}));
         app.autonomy = json!({"effective":{"answers":"auto"},"goal":{"status":"active"}});
         assert!(matches!(app.edit(Key::Ctrl('g'), size), Action::None));
-        assert!(matches!(
-            app.run(Command::Interrupt, size.0),
-            Action::Control(..)
-        ));
+        assert!(matches!(app.run(Command::Interrupt), Action::Control(..)));
 
         app.transcript.running = true;
         app.keymap = crate::keymap::Keymap::new(&json!({"session_interrupt":"escape"}));
@@ -15360,7 +16059,9 @@ mod tests {
             .iter()
             .position(|line| line.text.contains("one 世界"))
             .unwrap();
-        let col = 3 + 4;
+        let col = terminal::cell_width(
+            &frame.lines[row].text[..frame.lines[row].text.find("one 世界").unwrap()],
+        ) + 4;
         let click = format!(
             "\x1b[<0;{};{}M\x1b[<0;{};{}m",
             col + 1,
@@ -15379,6 +16080,7 @@ mod tests {
     fn session_mouse_drag_copies_chrome_without_invoking_controls() {
         let size = (120, 36);
         let mut app = crate::browse::sample();
+        app.rail.open = true;
         app.draft.insert("retain draft");
         let expanded = app.rail.expanded.clone();
         for (text, mut rows) in [
@@ -15409,6 +16111,7 @@ mod tests {
     fn sidebar_divider_is_not_selectable() {
         let size = (120, 36);
         let mut app = crate::browse::sample();
+        app.rail.open = true;
         let placement = crate::rail::placement(&app, size.0).unwrap();
         let divider = size.0 - crate::rail::columns(placement, size.0);
         let row = 10;
@@ -15436,10 +16139,10 @@ mod tests {
 
     #[test]
     fn sidebar_selection_excludes_border_and_gutter() {
-        for (width, overlay) in [(120, false), (100, true)] {
+        for width in [120, 100] {
             let size = (width, 36);
             let mut app = crate::browse::sample();
-            app.rail.open = overlay;
+            app.rail.open = true;
             let placement = crate::rail::placement(&app, size.0).unwrap();
             let divider = size.0 - crate::rail::columns(placement, size.0);
             let frame = view::frame(&app, size);
@@ -15525,17 +16228,43 @@ mod tests {
             .iter()
             .position(|line| line.text.contains("next"))
             .unwrap();
+        let start = |row: usize, needle: &str| {
+            let text = &frame.lines[row].text;
+            terminal::cell_width(&text[..text.find(needle).unwrap()])
+        };
+        let (next_left, wide_left) = (start(next, "next"), start(row, "界Z"));
         let drag = |app: &mut App| {
-            app.edit(Key::MouseDown { row: next, col: 4 }, size);
-            app.edit(Key::MouseDrag { row, col: 5 }, size);
+            app.edit(
+                Key::MouseDown {
+                    row: next,
+                    col: next_left + 1,
+                },
+                size,
+            );
+            app.edit(
+                Key::MouseDrag {
+                    row,
+                    col: wide_left,
+                },
+                size,
+            );
             assert!(matches!(
-                app.edit(Key::Click { row, col: 5 }, size),
+                app.edit(
+                    Key::Click {
+                        row,
+                        col: wide_left
+                    },
+                    size
+                ),
                 Action::None
             ));
         };
         let files = app.draft.attachments();
         drag(&mut app);
-        assert!(matches!(app.edit(Key::Ctrl('c'), size), Action::Copy(text) if text == "界Z\nne"));
+        let Action::Copy(copied) = app.edit(Key::Ctrl('c'), size) else {
+            panic!("the drag selects draft text");
+        };
+        assert_eq!(copied, "界Z\nne");
         drag(&mut app);
         app.edit(Key::Char('X'), size);
         assert!(app.draft.text().contains("BXxt"));
@@ -15628,8 +16357,8 @@ mod tests {
             .enumerate()
             .find(|(_, line)| line.text.contains("line06"))
             .unwrap();
-        assert!(line.text.contains("line06"));
-        let click = format!("\x1b[<0;6;{}M\x1b[<0;6;{}m", row + 1, row + 1);
+        let col = terminal::cell_width(&line.text[..line.text.find("line06").unwrap()]) + 3;
+        let click = format!("\x1b[<0;{col};{}M\x1b[<0;{col};{}m", row + 1, row + 1);
         for key in crate::terminal::decode_input(click.as_bytes()) {
             app.edit(key, size);
         }
@@ -15775,7 +16504,8 @@ mod tests {
             .iter()
             .position(|line| line.text.contains("B界Z"))
             .unwrap();
-        let col = 4;
+        let text = &frame.lines[row].text;
+        let col = terminal::cell_width(&text[..text.find("B界Z").unwrap()]) + 1;
         let click = format!(
             "\x1b[<0;{};{}M\x1b[<0;{};{}m",
             col + 1,
@@ -15833,6 +16563,7 @@ mod tests {
             },
             Selection::Exact("ses_test".into()),
         );
+        app.rail.open = true;
         app.transcript.info = json!({"title":"Synthetic session"});
         app.transcript.messages = (0..40)
             .map(|i| json!({"id":format!("msg_{i}"),"type":"user","text":format!("message {i}")}))
@@ -15898,6 +16629,7 @@ mod tests {
             },
             Selection::Exact("ses_parent".into()),
         );
+        app.rail.open = true;
         app.transcript.info = json!({"id":"ses_parent","title":"Parent"});
         app.draft.insert("keep the ordinary draft");
         app.rail.toggle_section(crate::rail::Section::Subagents);
@@ -16307,7 +17039,7 @@ mod tests {
             },
             Selection::Home,
         );
-        let size = (14, 24);
+        let size = (16, 24);
         let press = |app: &mut App, bytes: &[u8]| {
             for key in crate::terminal::decode_input(bytes) {
                 app.edit(key, size);
@@ -16580,7 +17312,7 @@ mod tests {
             },
             Selection::Home,
         );
-        let size = (14, 24);
+        let size = (16, 24);
         app.draft.insert("abcdefghijklmnopq");
         app.edit(Key::Home, size);
         for key in crate::terminal::decode_input(b"\x1be") {
@@ -16756,16 +17488,19 @@ mod tests {
         let lines = text.lines().collect::<Vec<_>>();
         let favorites = lines
             .iter()
-            .position(|line| line.trim() == "Favorites")
+            .position(|line| line.trim() == crate::chrome::small_caps("Favorites"))
             .unwrap();
         let favorite = lines
             .iter()
             .position(|line| line.contains("other/Two"))
             .unwrap();
-        let provider = lines.iter().position(|line| line.trim() == "acme").unwrap();
+        let provider = lines
+            .iter()
+            .position(|line| line.trim() == crate::chrome::small_caps("acme"))
+            .unwrap();
         let model = lines
             .iter()
-            .position(|line| line.split_whitespace().next() == Some("One"))
+            .position(|line| line.split_whitespace().find(|word| *word != "▌") == Some("One"))
             .unwrap_or_else(|| panic!("missing model row in picker: {text}"));
         assert!(
             favorites < favorite && favorite < provider && provider < model,
@@ -17817,17 +18552,17 @@ mod tests {
         assert_eq!(
             style.background_color,
             Some(crate::style::Color::Rgb {
-                r: 255,
-                g: 255,
-                b: 255
+                r: 0xf6,
+                g: 0xf3,
+                b: 0xec
             })
         );
         assert_eq!(
             style.foreground_color,
             Some(crate::style::Color::Rgb {
-                r: 26,
-                g: 26,
-                b: 26
+                r: 0x18,
+                g: 0x16,
+                b: 0x13
             })
         );
     }
@@ -17928,7 +18663,7 @@ mod tests {
         app.diagnostics = Some(
             json!({"model":{"providerID":"p","id":"m"},"context":{"total":120,"limit":1000,"percent":12},"contextBreakdown":{"system":20,"tools":30,"user":70,"assistant":0,"reasoning":0,"toolCalls":0,"other":0}}),
         );
-        app.run(Command::Context, 100);
+        app.run(Command::Context);
         let frame = view::frame(&app, (100, 40));
         let text = frame
             .lines
@@ -18026,7 +18761,7 @@ mod tests {
         app.usage = Some(
             json!({"scope":"session","logical":1,"tokens":{"input":100,"output":20,"reasoning":0,"cache":{"read":0,"write":0}}}),
         );
-        app.run(Command::Context, 100);
+        app.run(Command::Context);
         let render = |app: &App| {
             view::frame(app, (100, 40))
                 .lines
@@ -18094,7 +18829,7 @@ mod tests {
                     .map(|line| line.text)
                     .collect::<Vec<_>>()
             };
-            app.run(Command::SessionMemory, size.0);
+            app.run(Command::SessionMemory);
             let before = rows(&app);
             let bounds = panel(&app);
             let body = bounds.y + 3;
@@ -18132,7 +18867,7 @@ mod tests {
                 size,
             );
             assert!(matches!(app.modal, Modal::None));
-            app.run(Command::SessionMemory, size.0);
+            app.run(Command::SessionMemory);
             app.edit(
                 Key::Click {
                     row: body,
@@ -18154,8 +18889,8 @@ mod tests {
         let size = (110, 40);
         let home = App::new(location.clone(), Selection::Home);
         assert!(
-            !crate::palette::options(&home, size.0)
-                .2
+            !crate::palette::options(&home)
+                .1
                 .contains(&Command::SessionMemory)
         );
         let mut app = App::new(location, Selection::Exact("ses_memory".into()));
@@ -18198,7 +18933,7 @@ mod tests {
         assert!(matches!(app.modal, Modal::None));
         assert_eq!(app.draft.text(), "keep this draft");
         assert!(view::frame(&app, size).cursor.is_some());
-        app.run(Command::SessionMemory, size.0);
+        app.run(Command::SessionMemory);
         app.edit(Key::Escape, size);
         assert!(matches!(app.modal, Modal::None));
     }
@@ -18254,7 +18989,7 @@ mod tests {
             json!({"type":"user","files":[{"name":"chart.png","content":{"digest":"abc123"}}]}),
             json!({"type":"assistant","files":[{"name":"other","content":{"digest":"ignored"}}]}),
         ];
-        app.run(Command::ExportAttachment, 100);
+        app.run(Command::ExportAttachment);
         let text = view::frame(&app, (100, 30))
             .lines
             .into_iter()
@@ -18524,7 +19259,7 @@ mod tests {
         home.edit(Key::Escape, size);
 
         assert!(matches!(
-            home.run(Command::ApprovalApproveForMe, size.0),
+            home.run(Command::ApprovalApproveForMe),
             Action::None
         ));
         assert_eq!(
@@ -18568,7 +19303,7 @@ mod tests {
                 "execution": "sandboxed"
             }
         });
-        let Action::Control(_, call, _) = session.run(Command::ApprovalApproveForMe, size.0) else {
+        let Action::Control(_, call, _) = session.run(Command::ApprovalApproveForMe) else {
             panic!("expected session.autonomy.set for /approve-for-me");
         };
         assert_eq!(call.operation, "session.autonomy.set");
@@ -18596,7 +19331,7 @@ mod tests {
             session_frame
                 .lines
                 .iter()
-                .any(|line| line.text.contains("Approval: Approve for me"))
+                .any(|line| line.text.contains("Approve for me"))
         );
 
         session.open_approval();
@@ -18841,7 +19576,7 @@ mod tests {
         app.edit(Key::Enter, size);
         assert!(matches!(app.modal, Modal::None), "already Auto is a no-op");
         assert!(
-            crate::palette::options(&app, size.0)
+            crate::palette::options(&app)
                 .0
                 .iter()
                 .all(|option| !option.title.to_lowercase().contains("yolo"))
@@ -19030,7 +19765,7 @@ mod tests {
     }
 
     #[test]
-    fn landing_cells_follow_bun_screen_fixtures_after_resize() {
+    fn landing_follows_the_atelier_layout_after_resize() {
         let app = App::new(
             Location {
                 directory: "/landing".into(),
@@ -19038,38 +19773,19 @@ mod tests {
             },
             Selection::Home,
         );
-        // The fixture spans every cell between the three-row header and footer.
-        for (width, height, expected_body) in [
-            (189, 69, crate::testing::fixture("landing-body-189x69.txt")),
-            (220, 69, crate::testing::fixture("landing-body-220x69.txt")),
-            (80, 24, crate::testing::fixture("landing-body-80x24.txt")),
-        ] {
+        for (width, height) in [(189, 69), (220, 69), (80, 24), (60, 16)] {
             let frame = view::frame(&app, (width, height));
             let rows = &frame.lines;
-            let actual_body = rows[3..height - 3]
-                .iter()
-                .map(|row| format!("|{}", row.text.trim_end()))
-                .collect::<Vec<_>>()
-                .join("\n")
-                + "\n";
-            assert_eq!(actual_body, expected_body, "{width}x{height}");
-            let index = |needle: &str| {
-                rows.iter()
-                    .position(|line| line.text.contains(needle))
-                    .unwrap()
-            };
-            let mark = index("██        ██");
-            let heading = index("What should we build?");
-            assert_eq!(rows.len(), height);
-            assert_eq!(heading, mark + 8);
-            assert_eq!(rows[mark].ink, crate::terminal::Ink::Mint);
-            assert_eq!(index("Describe a goal"), heading + 3);
-            let rule = index("────");
-            assert_eq!(rows[rule].text, "─".repeat(width));
-            assert_eq!(index("Message YCoding…"), rule + 2);
-            assert!(index("goal off") > rule + 2);
-            assert_eq!(rows[index("goal off")].text.find("main"), Some(3));
-            assert!(!rows.iter().any(|line| line.text.contains("Enter send")));
+            assert_eq!(rows.len(), height, "{width}x{height}");
+            assert!(rows[0].text.starts_with(" ◆ ycoding"), "{width}x{height}");
+            let index = |needle: &str| rows.iter().position(|line| line.text.contains(needle));
+            let hero = index("Good evening.").expect("hero");
+            let sheet = index("Message YCoding…").expect("composer card");
+            assert!(hero < sheet, "{width}x{height}: hero above the composer");
+            assert!(
+                index("What should we build?").is_none() && index("██        ██").is_none(),
+                "the legacy landing is gone"
+            );
             assert!(
                 rows.iter()
                     .all(|line| crate::terminal::cell_width(&line.text) <= width)
@@ -19079,8 +19795,7 @@ mod tests {
 
     #[test]
     fn agent_selection_cells_match_the_bun_oracle() {
-        use crate::testing::{compare, compare_relocated_dialog, encode, fixture};
-        let hints = [("⌃x ⇧u", "usage"), ("⌃p", "commands")];
+        use crate::testing::{compare, encode, fixture};
         let agent = |id: &str, name: &str, extra: Value| {
             let mut value = json!({"id": id, "name": name, "mode": "primary", "hidden": false});
             for (key, field) in extra.as_object().into_iter().flatten() {
@@ -19195,7 +19910,7 @@ mod tests {
                 app.edit(key, size);
             }
             app.leader = None;
-            let mut frame = view::session_frame(&app, size, "local", None, &hints, 0);
+            let mut frame = view::session_frame(&app, size, "local", None, 0);
             match &app.modal {
                 Modal::Agents(select) => {
                     crate::dialog::overlay(&mut frame, view::agents_panel(&app, select, size))
@@ -19215,7 +19930,7 @@ mod tests {
             };
             let expected = fixture(&format!("{name}.panel"));
             if matches!(app.modal, Modal::Agents(_)) {
-                failures.extend(compare_relocated_dialog(name, &expected, &actual));
+                failures.extend(compare(name, &expected, &actual));
             } else {
                 failures.extend(compare(name, &tail(&expected), &tail(&actual)));
             }
@@ -19328,11 +20043,11 @@ mod tests {
             Selection::Exact("ses_active".into()),
         );
         let size = (80, 24);
-        let (_, _, available) = crate::palette::options(&app, size.0);
+        let (_, available) = crate::palette::options(&app);
         assert!(!available.contains(&Command::Interrupt));
         assert!(!available.contains(&Command::Steer));
         app.autonomy = json!({"goal":{"status":"active"}});
-        let (_, _, available) = crate::palette::options(&app, size.0);
+        let (_, available) = crate::palette::options(&app);
         assert!(available.contains(&Command::Interrupt));
         assert!(!available.contains(&Command::Steer));
         app.autonomy =
@@ -19343,7 +20058,7 @@ mod tests {
         app.fresh = true;
         app.transcript.running = true;
         app.draft.insert("keep this draft");
-        let (_, _, available) = crate::palette::options(&app, size.0);
+        let (_, available) = crate::palette::options(&app);
         assert!(available.contains(&Command::Steer));
         app.edit(Key::Ctrl('p'), size);
         for c in "Interrupt session".chars() {
@@ -19713,25 +20428,33 @@ mod tests {
             app.edit(Key::Char(c), size);
         }
         let frame = view::frame(&app, size);
-        assert_eq!(frame.lines[6].text.trim(), "switch");
+        let search = frame.lines[6].text.trim();
+        assert!(
+            search.starts_with("▌  switch") && search.ends_with("5 matches"),
+            "{search}"
+        );
         for title in ["Switch agent", "Switch model", "Switch theme"] {
             assert!(
                 frame
                     .lines
                     .iter()
-                    .any(|line| line.text.trim().starts_with(title)),
+                    .any(|line| line.text.trim_start_matches([' ', '▌']).starts_with(title)),
                 "{title} should match the palette filter"
             );
         }
         let heading = frame
             .lines
             .iter()
-            .position(|line| line.text.trim() == "Session")
+            .position(|line| line.text.trim() == crate::chrome::small_caps("Session"))
             .unwrap();
         let target = frame
             .lines
             .iter()
-            .position(|line| line.text.trim().starts_with("Switch session"))
+            .position(|line| {
+                line.text
+                    .trim_start_matches([' ', '▌'])
+                    .starts_with("Switch session")
+            })
             .unwrap();
         assert!(frame.lines[target].text.trim().ends_with("⌃x l"));
         assert_eq!(frame.cursor, Some((13, 6)));
@@ -20156,16 +20879,22 @@ mod tests {
             }])
         };
         let event = |kind: &str| json!({"type": kind, "sourceEpoch": "epoch_a", "data": {"id": "sh_1", "status": "exited"}});
-        let footer = |app: &App, width: usize, text: &str| {
+        let chip = |app: &App, width: usize| {
             crate::view::frame(app, (width, 30))
                 .lines
                 .iter()
-                .any(|line| line.text.contains(text))
+                .find_map(|line| {
+                    let words = line.text.split_whitespace().collect::<Vec<_>>();
+                    words.windows(2).find_map(|pair| {
+                        (pair[0] == "shells")
+                            .then(|| pair[1].parse::<usize>().ok())
+                            .flatten()
+                    })
+                })
         };
         let shows = |app: &App, count: usize| {
-            footer(app, 120, &format!("shells {count}"))
-                && footer(app, 60, &format!("sh{count}"))
-                && !footer(app, 120, &format!("shells {}", count + 1))
+            let expected = (count > 0).then_some(count);
+            chip(app, 120) == expected && chip(app, 90) == expected
         };
         sync(&mut app);
         let hydrate = app
@@ -20469,7 +21198,7 @@ mod tests {
         app.edit(Key::Escape, size);
         assert!(app.composer.tab.is_none());
         assert_eq!(app.draft.text(), "Keep my Project draft");
-        app.run(Command::ProjectMembers, size.0);
+        app.run(Command::ProjectMembers);
         let click_action = |app: &mut App, label| {
             let frame = view::frame(app, size);
             let (row, col) = frame
@@ -20524,7 +21253,7 @@ mod tests {
         app.transcript.info =
             json!({"id":"ses_supervisor","parentID":"ses_master","title":"Supervisor"});
         app.apply_inline_projects(&snapshot(Some("ses_supervisor")));
-        app.run(Command::ProjectMembers, size.0);
+        app.run(Command::ProjectMembers);
         assert_eq!(
             crate::composer::visible(&app),
             Some(crate::composer::Tab::Projects)
@@ -20682,7 +21411,7 @@ mod tests {
     fn swarm_page_follows_feed_events_and_rereads_after_resubscription() {
         let size = (120, 30);
         let mut app = swarm_app();
-        app.run(Command::Swarm, size.0);
+        app.run(Command::Swarm);
         let page = swarm_lines(&app, size).join("\n");
         assert!(page.contains("4 running"), "{page}");
         let settled = json!({
@@ -21418,8 +22147,8 @@ mod tests {
         assert_eq!(
             consumed.color,
             crate::style::Color::Rgb {
-                r: 121,
-                g: 184,
+                r: 130,
+                g: 180,
                 b: 255
             }
         );
@@ -22264,7 +22993,7 @@ mod tests {
         app.session_preview = Some(child_preview);
         assert!(app.composer.page.is_some());
         assert!(crate::composer::siblings(&app, 110).is_some());
-        let child_identity = view::session_identity(&app, "local", None);
+        let child_identity = view::session_identity(&app);
         assert_eq!(
             child_identity.agent.as_ref().map(|(name, _)| name.as_str()),
             Some("Explore")
@@ -22285,7 +23014,7 @@ mod tests {
         app.session_preview = Some(parent_preview);
         assert!(app.composer.page.is_some());
         assert_eq!(app.subagents, 2);
-        let parent_identity = view::session_identity(&app, "local", None);
+        let parent_identity = view::session_identity(&app);
         assert_eq!(
             parent_identity
                 .agent

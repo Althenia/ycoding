@@ -15,14 +15,15 @@ const base = (sheet: Stylesheet, selector: string) =>
   declarationsWhere(sheet, (rule) => rule.header === selector && rule.conditions.length === 0)
 
 describe("command palette stylesheet", () => {
-  test("rows are at least the touch hit area and the active row pairs the green fill with its edge", async () => {
+  test("rows are at least the touch hit area and the active row pairs a quiet fill with its cobalt bar", async () => {
     const { sheet } = await readPalette()
     expect(base(sheet, ".command-palette__option")["min-block-size"]).toBe("var(--yc-hit-min)")
     expect(base(sheet, ".command-palette__search")["min-block-size"]).toBe("var(--yc-hit-min)")
     expect(base(sheet, ".command-palette__option[data-active]")).toMatchObject({
-      background: "var(--yc-green-tonal)",
-      "border-inline-start-color": "var(--yc-green-ink)",
+      background: "var(--yc-plane-hover)",
+      "border-inline-start-color": "var(--yc-accent-graphic)",
     })
+    expect(base(sheet, ".command-palette__option")["border-radius"]).toBe("0")
   })
 
   test("the list is the only scroller and the search field stays above it", async () => {
@@ -34,8 +35,8 @@ describe("command palette stylesheet", () => {
   test("from 768px the palette is a bounded dialog with a fixed height", async () => {
     const { sheet } = await readPalette()
     const dialog = inCondition(sheet, ".overlay--command-palette .overlay__surface", "@media (min-width: 768px)")
-    expect(dialog["inline-size"]).toBe("min(640px, calc(100vw - 2 * var(--yc-gutter)))")
-    expect(dialog["block-size"]).toBe("min(520px, 80vh)")
+    expect(dialog["inline-size"]).toBe("min(720px, calc(100vw - 2 * var(--yc-gutter)))")
+    expect(dialog["block-size"]).toBe("min(560px, 80vh)")
   })
 
   test("on the phone layout the palette is a content-sized sheet capped by the visual viewport", async () => {
@@ -58,12 +59,11 @@ describe("command palette stylesheet", () => {
     expect(inCondition(sheet, ".command-palette__description", PHONE_LAYOUT_QUERY)).toMatchObject({ "flex-basis": "100%", "white-space": "normal" })
   })
 
-  test("the header trigger outranks the narrow-phone rule that hides secondary header controls", async () => {
-    const { sheet } = await readPalette()
-    const remote = await readStylesheet("remote.css")
-    const hides = remote.rules.find((rule) => rule.header === ".app .app-header__end > :not(.yc-notification-center, .app-header__team)" && rule.conditions.includes("@media (max-width: 479px)"))
-    expect(hides?.declarations.display).toBe("none")
-    expect(inCondition(sheet, ".app .app-header__end > button.app-header__palette", "@media (max-width: 479px)").display).toBe("inline-flex")
+  test("the narrow top bar never hides the execution mode or an icon button", async () => {
+    const top = parseStylesheet("top-bar.css", await Bun.file(new URL("../remote/ui/top-bar.css", import.meta.url)).text())
+    const hidden = top.rules.filter((rule) => rule.conditions.includes("@media (max-width: 767px)") && rule.declarations.display === "none").flatMap((rule) => rule.header.split(",").map((part) => part.trim()))
+    expect(hidden).not.toContain(".top-bar__mode")
+    expect(hidden.filter((selector) => /palette|button--icon/.test(selector))).toEqual([])
   })
 
   test("palette, provider profiles and workspace identity group content without decorative rules", async () => {

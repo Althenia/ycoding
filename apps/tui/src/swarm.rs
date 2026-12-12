@@ -1,25 +1,20 @@
 use crate::style::Color;
 use crate::{
     board::{RailRow, SWARM_BUCKETS, rail_rows},
+    chrome::{LABEL, small_caps},
     projects::{
-        BORDER, Canvas, ERROR, FOCUSED, FOCUSED_TEXT, INFO, QUIET, SPINNER, SUCCESS, TEXT, WARNING,
-        truncate,
+        BORDER, Canvas, ERROR, INFO, QUIET, SELECTED, SPINNER, SUCCESS, TEXT, WARNING, truncate,
     },
     session::App,
     terminal::{Frame, Key},
 };
-use std::collections::BTreeMap;
 use unicode_width::UnicodeWidthStr;
 
 const STEP_MS: u64 = 160;
-const GAP: usize = 2;
-const MAX_COLUMN: usize = 30;
-const MIN_COLUMN: usize = 16;
 const TOP: usize = 2;
-const UP: u8 = 1;
-const DOWN: u8 = 2;
-const LEFT: u8 = 4;
-const RIGHT: u8 = 8;
+/// The first width at which the selected Session's detail pane sits beside the list.
+const SPLIT: usize = 110;
+const OPEN: &str = "Open Session";
 
 #[derive(Default)]
 pub(crate) struct Page {
@@ -47,18 +42,17 @@ struct Node<'a> {
     children: Vec<usize>,
 }
 
-struct Card {
-    x: usize,
-    y: usize,
-    width: usize,
+/// The page's panes: the list's and the detail pane's left column and width, and the row the
+/// panes end above.
+struct Panes {
+    list: (usize, usize),
+    detail: Option<(usize, usize)>,
+    bottom: usize,
 }
 
-struct Layout {
-    outline: bool,
-    cards: Vec<Card>,
-    grid: BTreeMap<(usize, usize), u8>,
-    edges: Vec<(usize, Vec<(usize, usize)>)>,
-    height: usize,
+enum Hit {
+    Entry(usize),
+    Open,
 }
 
 impl Page {
@@ -87,15 +81,12 @@ impl Page {
                 .unwrap_or(selected),
             Key::Home => 0,
             Key::End => nodes.len() - 1,
-            Key::Click { row, col } => {
-                let Some(hit) = hit(&nodes, selected, size, *row, *col) else {
-                    return Outcome::None;
-                };
-                if hit == selected {
-                    return open(app, &nodes[selected]);
-                }
-                hit
-            }
+            Key::Click { row, col } => match hit(app, &nodes, selected, size, *row, *col) {
+                Some(Hit::Open) => return open(app, &nodes[selected]),
+                Some(Hit::Entry(hit)) if hit == selected => return open(app, &nodes[selected]),
+                Some(Hit::Entry(hit)) => hit,
+                None => return Outcome::None,
+            },
             _ => return Outcome::None,
         };
         self.selected = Some(nodes[next].row.id.to_owned());
@@ -116,7 +107,7 @@ pub(crate) fn render(app: &App, page: &Page, size: (usize, usize), now: u64) -> 
     let mut canvas = Canvas::new(size);
     let right = width.saturating_sub(3);
     if width < 24 || height < 8 {
-        canvas.text(3.min(width), 0, width, "Swarm", TEXT, true);
+        canvas.text(3.min(width), 0, width, "Team", TEXT, true);
         canvas.text(
             3.min(width),
             1,
@@ -130,7 +121,7 @@ pub(crate) fn render(app: &App, page: &Page, size: (usize, usize), now: u64) -> 
         );
         return canvas.frame(None);
     }
-    let at = canvas.text(3, 0, right, "Swarm", TEXT, true);
+    let at = canvas.text(3, 0, right, "Team", TEXT, true);
     let footer = height - 1;
     let state = |canvas: &mut Canvas, lines: &[(&str, Color, bool)], hint: &str| {
         for (row, (text, color, bold)) in lines.iter().enumerate() {
@@ -180,142 +171,35 @@ pub(crate) fn render(app: &App, page: &Page, size: (usize, usize), now: u64) -> 
     };
     canvas.text(at, 0, right, &summary(&nodes, right - at), QUIET, false);
     let selected = page.index(app, &nodes);
-    let layout = layout(&nodes, width);
-    let viewport = height - 4 - TOP;
-    let scroll = scroll(&layout, selected, viewport);
-    let animated = app.settings.animations();
-    let tick = (now / STEP_MS) as usize;
-    let live = layout
-        .edges
-        .iter()
-        .filter(|(child, _)| nodes[*child].row.bucket == "running")
-        .flat_map(|(_, cells)| {
-            let pulse = tick % (cells.len() + 3);
-            cells.iter().enumerate().filter_map(move |(index, cell)| {
-                (!animated || index == pulse || index + 1 == pulse).then_some(*cell)
-            })
-        })
-        .collect::<std::collections::BTreeSet<_>>();
-    let visible = |y: usize| (scroll..scroll + viewport).contains(&y);
-    for (&(x, y), &mask) in &layout.grid {
-        if visible(y) {
-            let ink = if live.contains(&(x, y)) {
-                SUCCESS
-            } else {
-                BORDER
-            };
-            canvas.text(x, TOP + y - scroll, width, glyph(mask), ink, false);
-        }
-    }
-    for (index, (node, card)) in nodes.iter().zip(&layout.cards).enumerate() {
-        let rows = if layout.outline { 1 } else { 2 };
-        let chosen = index == selected;
-        let limit = (card.x + card.width).min(right);
-        for offset in 0..rows {
-            if chosen && visible(card.y + offset) {
-                canvas.band(
-                    card.x,
-                    TOP + card.y + offset - scroll,
-                    limit - card.x,
-                    FOCUSED,
-                );
-            }
-        }
-        if !visible(card.y) {
-            continue;
-        }
-        let y = TOP + card.y - scroll;
-        let (symbol, color) = state_glyph(&node.row, animated.then_some(tick));
-        let ink = |color| if chosen { FOCUSED_TEXT } else { color };
-        if chosen {
-            canvas.text(card.x, y, limit, "▸", FOCUSED_TEXT, false);
-        }
-        canvas.text(card.x + 1, y, limit, symbol, ink(color), false);
-        let current = app.id.as_deref() == Some(node.row.id);
+    let panes = panes(size);
+    let tick = app
+        .settings
+        .animations()
+        .then_some((now / STEP_MS) as usize);
+    list(&mut canvas, app, &nodes, selected, &panes, tick);
+    let node = &nodes[selected];
+    let current = app.id.as_deref() == Some(node.row.id);
+    let alert = alert(&node.row);
+    if let Some(pane) = panes.detail {
+        detail(&mut canvas, app, &nodes, selected, pane, panes.bottom, tick);
+    } else {
         let title = crate::terminal::safe(node.row.title);
-        let meta = format!("{} · {}", node.row.role, node.row.state);
-        if layout.outline {
-            let room = limit.saturating_sub(card.x + 3);
-            let fits = |least: usize| {
-                [meta.as_str(), node.row.state]
-                    .into_iter()
-                    .find(|tail| tail.width() + 1 + least <= room)
-            };
-            let tail = fits(title.width()).or_else(|| fits(8)).unwrap_or("");
-            let end = limit.saturating_sub(tail.width() + usize::from(!tail.is_empty()));
-            canvas.text(
-                card.x + 3,
-                y,
-                end,
-                &truncate(&title, end - card.x - 3),
-                ink(TEXT),
-                current,
-            );
-            canvas.text(limit - tail.width(), y, limit, tail, ink(QUIET), false);
-            continue;
+        let mut meta = format!("{} · {}", node.row.role, node.row.state);
+        if current {
+            meta.push_str(" · current Session");
         }
-        canvas.text(
-            card.x + 3,
-            y,
-            limit,
-            &truncate(&title, limit - card.x - 3),
-            ink(TEXT),
-            current,
-        );
-        if visible(card.y + 1) {
-            let room = limit - card.x - 3;
-            let meta = if meta.width() <= room {
-                meta.as_str()
-            } else {
-                node.row.state
-            };
+        canvas.text(3, height - 3, right, &format!("▸ {title}"), TEXT, true);
+        let at = canvas.text(3, height - 2, right, &meta, QUIET, false);
+        if let Some(text) = node.row.detail {
             canvas.text(
-                card.x + 3,
-                y + 1,
-                limit,
-                &truncate(meta, room),
-                ink(QUIET),
+                at,
+                height - 2,
+                right,
+                &format!(" · {}", crate::terminal::safe(text)),
+                alert,
                 false,
             );
         }
-    }
-    if nodes.len() == 1 {
-        canvas.text(
-            3,
-            TOP + 3,
-            right,
-            "No subagents, supervisors or members yet",
-            QUIET,
-            false,
-        );
-    }
-    let node = &nodes[selected];
-    canvas.text(
-        3,
-        height - 3,
-        right,
-        &format!("▸ {}", crate::terminal::safe(node.row.title)),
-        TEXT,
-        true,
-    );
-    let mut detail = format!("{} · {}", node.row.role, node.row.state);
-    if app.id.as_deref() == Some(node.row.id) {
-        detail.push_str(" · current Session");
-    }
-    let at = canvas.text(3, height - 2, right, &detail, QUIET, false);
-    if let Some(text) = node.row.detail {
-        canvas.text(
-            at,
-            height - 2,
-            right,
-            &format!(" · {}", crate::terminal::safe(text)),
-            if matches!(node.row.bucket, "waiting" | "failed" | "blocked") {
-                WARNING
-            } else {
-                QUIET
-            },
-            false,
-        );
     }
     let openable = node.row.bucket != "blocked";
     let hint = [
@@ -336,6 +220,342 @@ pub(crate) fn render(app: &App, page: &Page, size: (usize, usize), now: u64) -> 
     .unwrap_or_default();
     canvas.text(3, footer, right, &hint, QUIET, false);
     canvas.frame(None)
+}
+
+fn panes((width, height): (usize, usize)) -> Panes {
+    if width >= SPLIT {
+        let list = (width - 6) / 2;
+        let x = 2 + list + 2;
+        Panes {
+            list: (2, list),
+            detail: Some((x, width - 2 - x)),
+            bottom: height - 1,
+        }
+    } else {
+        Panes {
+            list: (2, width - 4),
+            detail: None,
+            bottom: height - 3,
+        }
+    }
+}
+
+/// Each node's first row below the list heading and its height: the title row, the role row and
+/// the reported question or blocker, with one blank row after it.
+fn entries(nodes: &[Node<'_>]) -> Vec<(usize, usize)> {
+    let mut at = 0;
+    nodes
+        .iter()
+        .map(|node| {
+            let rows = 2 + usize::from(node.row.detail.is_some());
+            let entry = (at, rows);
+            at += rows + 1;
+            entry
+        })
+        .collect()
+}
+
+fn scroll(entries: &[(usize, usize)], selected: usize, viewport: usize) -> usize {
+    let (top, rows) = entries[selected];
+    (top + rows).saturating_sub(viewport).min(top)
+}
+
+/// The column of a node's state glyph: three cells further in per level, up to the depth that
+/// still leaves its title room.
+fn glyph_column(left: usize, room: usize, depth: usize) -> usize {
+    left + 3 * depth.min(room.saturating_sub(14) / 3)
+}
+
+fn alert(row: &RailRow<'_>) -> Color {
+    if matches!(row.bucket, "waiting" | "failed" | "blocked") {
+        WARNING
+    } else {
+        QUIET
+    }
+}
+
+/// The open action the detail pane offers for a node: none for the current Session or a blocked
+/// request.
+fn action(app: &App, node: &Node<'_>) -> Option<&'static str> {
+    (node.row.bucket != "blocked" && app.id.as_deref() != Some(node.row.id)).then_some(OPEN)
+}
+
+/// Draws the Session list: a `panel` sheet whose small-caps heading sits over a hairline, then
+/// one entry per node in reading order, indented by depth on `├─`/`└─` twigs and a `│` rail,
+/// with the selected entry on the raised band behind a cobalt `▌`.
+fn list(
+    canvas: &mut Canvas,
+    app: &App,
+    nodes: &[Node<'_>],
+    selected: usize,
+    panes: &Panes,
+    tick: Option<usize>,
+) {
+    let (x, width) = panes.list;
+    let (left, right) = (x + 2, x + width - 2);
+    canvas.sheet((x, TOP, width, panes.bottom - TOP), ("", TEXT));
+    canvas.text(left, TOP, right, &small_caps("sessions"), LABEL, false);
+    canvas.text(
+        left,
+        TOP + 1,
+        right,
+        &"─".repeat(right - left),
+        BORDER,
+        false,
+    );
+    let top = TOP + 2;
+    let viewport = panes.bottom.saturating_sub(top);
+    let entries = entries(nodes);
+    let scroll = scroll(&entries, selected, viewport);
+    let shown = |offset: usize| (scroll..scroll + viewport).contains(&offset);
+    let column = |index: usize| glyph_column(left, right - left, nodes[index].row.depth);
+    let (start, rows) = entries[selected];
+    for offset in start..start + rows {
+        if shown(offset) {
+            canvas.band(x, top + offset - scroll, width, SELECTED);
+            canvas.text(x, top + offset - scroll, right, "▌", INFO, false);
+        }
+    }
+    for (index, node) in nodes.iter().enumerate() {
+        let Some(parent) = node.parent else {
+            continue;
+        };
+        let rail = column(parent);
+        let siblings = &nodes[parent].children;
+        let at = siblings
+            .iter()
+            .position(|child| *child == index)
+            .unwrap_or(0);
+        let from = at
+            .checked_sub(1)
+            .map_or(entries[parent].0, |before| entries[siblings[before]].0);
+        for offset in from + 1..entries[index].0 {
+            if shown(offset) {
+                canvas.text(rail, top + offset - scroll, right, "│", BORDER, false);
+            }
+        }
+        if shown(entries[index].0) {
+            let twig = if at + 1 == siblings.len() {
+                "└─"
+            } else {
+                "├─"
+            };
+            canvas.text(
+                rail,
+                top + entries[index].0 - scroll,
+                right,
+                twig,
+                BORDER,
+                false,
+            );
+        }
+    }
+    for (index, node) in nodes.iter().enumerate() {
+        let (offset, rows) = entries[index];
+        let glyph = column(index);
+        let text = glyph + 2;
+        let (symbol, ink) = state_glyph(&node.row, tick);
+        let current = app.id.as_deref() == Some(node.row.id);
+        if shown(offset) {
+            let y = top + offset - scroll;
+            canvas.text(glyph, y, right, symbol, ink, false);
+            let word = node.row.state;
+            let room = right.saturating_sub(text);
+            let keeps = room >= word.width() + 1 + 8;
+            let end = if keeps {
+                right - word.width() - 1
+            } else {
+                right
+            };
+            let title = crate::terminal::safe(node.row.title);
+            canvas.text(text, y, end, &truncate(&title, end - text), TEXT, current);
+            if keeps {
+                canvas.text(right - word.width(), y, right, word, ink, false);
+            }
+        }
+        if shown(offset + 1) {
+            let mut meta = node.row.role.to_owned();
+            if current {
+                meta.push_str(" · current Session");
+            }
+            canvas.text(
+                text,
+                top + offset + 1 - scroll,
+                right,
+                &truncate(&meta, right.saturating_sub(text)),
+                QUIET,
+                false,
+            );
+        }
+        if let Some(detail) = node.row.detail.filter(|_| rows > 2 && shown(offset + 2)) {
+            canvas.text(
+                text,
+                top + offset + 2 - scroll,
+                right,
+                &truncate(&crate::terminal::safe(detail), right.saturating_sub(text)),
+                alert(&node.row),
+                false,
+            );
+        }
+    }
+    if nodes.len() == 1 && shown(3) {
+        canvas.text(
+            left,
+            top + 3 - scroll,
+            right,
+            "No subagents, supervisors or members yet",
+            QUIET,
+            false,
+        );
+    }
+}
+
+/// Draws the selected Session's detail pane: its glyph, bold title and state word over a
+/// hairline with the open action at the right, its labelled role, state and parent, the reported
+/// question or blocker, and the Sessions beneath it.
+fn detail(
+    canvas: &mut Canvas,
+    app: &App,
+    nodes: &[Node<'_>],
+    selected: usize,
+    (x, width): (usize, usize),
+    bottom: usize,
+    tick: Option<usize>,
+) {
+    let (left, right) = (x + 2, x + width - 2);
+    canvas.sheet((x, TOP, width, bottom - TOP), ("", TEXT));
+    let node = &nodes[selected];
+    let (symbol, ink) = state_glyph(&node.row, tick);
+    let current = app.id.as_deref() == Some(node.row.id);
+    let tail = action(app, node).or(current.then_some("current Session"));
+    let end = tail.map_or(right, |tail| right.saturating_sub(tail.width() + 2));
+    canvas.text(left, TOP, end, symbol, ink, false);
+    let title = crate::terminal::safe(node.row.title);
+    let word = format!("  {}", node.row.state);
+    let at = canvas.text(
+        left + 2,
+        TOP,
+        end,
+        &truncate(&title, end.saturating_sub(left + 2 + word.width())),
+        TEXT,
+        true,
+    );
+    canvas.text(at, TOP, end, &word, ink, false);
+    match tail {
+        Some(OPEN) => {
+            canvas.text(right - OPEN.width(), TOP, right, OPEN, INFO, true);
+        }
+        Some(tail) => {
+            canvas.text(right - tail.width(), TOP, right, tail, QUIET, false);
+        }
+        None => {}
+    }
+    canvas.text(
+        left,
+        TOP + 1,
+        right,
+        &"─".repeat(right - left),
+        BORDER,
+        false,
+    );
+    let parent = node
+        .parent
+        .map(|parent| crate::terminal::safe(nodes[parent].row.title));
+    let mut at = left;
+    for (label, value) in [
+        ("role", Some(node.row.role.to_owned())),
+        ("state", Some(node.row.state.to_owned())),
+        ("parent", parent),
+    ] {
+        let Some(value) = value.filter(|value| !value.is_empty()) else {
+            continue;
+        };
+        let label = small_caps(label);
+        if at + label.width() + 2 + value.width() > right {
+            break;
+        }
+        let next = canvas.text(at, TOP + 3, right, &label, LABEL, false);
+        at = canvas.text(next + 2, TOP + 3, right, &value, TEXT, false) + 3;
+    }
+    let mut row = TOP + 5;
+    if let Some(text) = node.row.detail {
+        let label = match node.row.bucket {
+            "waiting" => "pending question",
+            "blocked" => "blocked request",
+            _ => "detail",
+        };
+        canvas.text(left, row, right, &small_caps(label), LABEL, false);
+        for line in crate::rail::words(&crate::terminal::safe(text), right - left)
+            .iter()
+            .take(4)
+        {
+            row += 1;
+            canvas.text(left, row, right, line, alert(&node.row), false);
+        }
+        row += 2;
+    }
+    if row >= bottom {
+        return;
+    }
+    canvas.text(left, row, right, &small_caps("beneath"), LABEL, false);
+    if node.children.is_empty() {
+        canvas.text(left, row + 1, right, "No Sessions beneath it", QUIET, false);
+        return;
+    }
+    for (index, child) in node.children.iter().enumerate() {
+        let y = row + 1 + index;
+        if y >= bottom {
+            break;
+        }
+        let child = &nodes[*child].row;
+        let (symbol, ink) = state_glyph(child, tick);
+        canvas.text(left, y, right, symbol, ink, false);
+        let word = child.state;
+        let end = right.saturating_sub(word.width() + 1);
+        let title = crate::terminal::safe(child.title);
+        canvas.text(
+            left + 2,
+            y,
+            end,
+            &truncate(&title, end - left - 2),
+            TEXT,
+            false,
+        );
+        canvas.text(right - word.width(), y, right, word, ink, false);
+    }
+}
+
+fn hit(
+    app: &App,
+    nodes: &[Node<'_>],
+    selected: usize,
+    size: (usize, usize),
+    row: usize,
+    col: usize,
+) -> Option<Hit> {
+    if size.0 < 24 || size.1 < 8 {
+        return None;
+    }
+    let panes = panes(size);
+    if let Some((x, width)) = panes.detail
+        && let Some(action) = action(app, &nodes[selected])
+    {
+        let right = x + width - 2;
+        if row == TOP && (right - action.width()..right).contains(&col) {
+            return Some(Hit::Open);
+        }
+    }
+    let (x, width) = panes.list;
+    let top = TOP + 2;
+    if !(top..panes.bottom).contains(&row) || !(x..x + width).contains(&col) {
+        return None;
+    }
+    let entries = entries(nodes);
+    let offset = row - top + scroll(&entries, selected, panes.bottom - top);
+    entries
+        .iter()
+        .position(|(start, rows)| (*start..start + rows).contains(&offset))
+        .map(Hit::Entry)
 }
 
 fn source(app: &App) -> Source<'_> {
@@ -433,237 +653,5 @@ fn state_glyph(row: &RailRow<'_>, tick: Option<usize>) -> (&'static str, Color) 
         "completed" => ("✓", SUCCESS),
         "failed" | "lost" | "blocked" => (if row.state == "blocked" { "!" } else { "✗" }, ERROR),
         _ => ("○", QUIET),
-    }
-}
-
-fn glyph(mask: u8) -> &'static str {
-    match mask {
-        m if m == UP | DOWN | LEFT | RIGHT => "┼",
-        m if m == UP | DOWN | RIGHT => "├",
-        m if m == UP | DOWN | LEFT => "┤",
-        m if m == DOWN | LEFT | RIGHT => "┬",
-        m if m == UP | LEFT | RIGHT => "┴",
-        m if m == DOWN | RIGHT => "┌",
-        m if m == DOWN | LEFT => "┐",
-        m if m == UP | RIGHT => "└",
-        m if m == UP | LEFT => "┘",
-        m if m & (LEFT | RIGHT) != 0 && m & (UP | DOWN) == 0 => "─",
-        _ => "│",
-    }
-}
-
-fn scroll(layout: &Layout, selected: usize, viewport: usize) -> usize {
-    let card = &layout.cards[selected];
-    let bottom = card.y + if layout.outline { 1 } else { 2 };
-    bottom
-        .saturating_sub(viewport)
-        .min(layout.height.saturating_sub(viewport))
-}
-
-fn hit(
-    nodes: &[Node<'_>],
-    selected: usize,
-    (width, height): (usize, usize),
-    row: usize,
-    col: usize,
-) -> Option<usize> {
-    if width < 24 || height < 8 || row < TOP || row >= height - 4 {
-        return None;
-    }
-    let layout = layout(nodes, width);
-    let y = row - TOP + scroll(&layout, selected, height - 4 - TOP);
-    let rows = if layout.outline { 1 } else { 2 };
-    layout.cards.iter().position(|card| {
-        (card.y..card.y + rows).contains(&y) && (card.x..card.x + card.width).contains(&col)
-    })
-}
-
-fn layout(nodes: &[Node<'_>], width: usize) -> Layout {
-    let roots = (0..nodes.len())
-        .filter(|index| nodes[*index].parent.is_none())
-        .collect::<Vec<_>>();
-    let total = roots
-        .iter()
-        .map(|root| columns(nodes, *root))
-        .sum::<usize>();
-    let column = ((width - 4) / total).saturating_sub(GAP).min(MAX_COLUMN);
-    let mut layout = Layout {
-        outline: column < MIN_COLUMN,
-        cards: (0..nodes.len())
-            .map(|_| Card {
-                x: 0,
-                y: 0,
-                width: 0,
-            })
-            .collect(),
-        grid: BTreeMap::new(),
-        edges: Vec::new(),
-        height: 0,
-    };
-    if layout.outline {
-        let deepest = width.saturating_sub(17) / 3;
-        for (index, node) in nodes.iter().enumerate() {
-            let x = 3 + 3 * node.row.depth.min(deepest);
-            layout.cards[index] = Card {
-                x,
-                y: index,
-                width: width - 3 - x,
-            };
-            if let Some(parent) = node.parent {
-                let rail = layout.cards[parent].x + 1;
-                layout.edge(
-                    index,
-                    &[(rail, parent + 1), (rail, index), (rail + 1, index)],
-                );
-            }
-        }
-        layout.height = nodes.len();
-        return layout;
-    }
-    let chart = total * (column + GAP) - GAP;
-    let mut start = 3 + (width - 6 - chart) / 2;
-    for root in roots {
-        place(nodes, root, start, 0, column, &mut layout);
-        start += columns(nodes, root) * (column + GAP);
-    }
-    layout
-}
-
-fn columns(nodes: &[Node<'_>], index: usize) -> usize {
-    let children = &nodes[index].children;
-    let branches = children
-        .iter()
-        .filter(|child| !nodes[**child].children.is_empty())
-        .map(|child| columns(nodes, *child))
-        .sum::<usize>();
-    if branches == 0 {
-        return 1;
-    }
-    branches
-        + usize::from(
-            children
-                .iter()
-                .any(|child| nodes[*child].children.is_empty()),
-        )
-}
-
-fn place(
-    nodes: &[Node<'_>],
-    index: usize,
-    left: usize,
-    y: usize,
-    column: usize,
-    layout: &mut Layout,
-) {
-    let span = columns(nodes, index) * (column + GAP) - GAP;
-    let children = &nodes[index].children;
-    let (leaves, branches): (Vec<usize>, Vec<usize>) = children
-        .iter()
-        .partition(|child| nodes[**child].children.is_empty());
-    let x = if branches.is_empty() {
-        left
-    } else {
-        left + (span - column) / 2
-    };
-    layout.cards[index] = Card {
-        x,
-        y,
-        width: column,
-    };
-    layout.height = layout.height.max(y + 2);
-    let anchor = x + 1;
-    if branches.is_empty() {
-        stack(&leaves, anchor, y + 2, &[(anchor, y + 2)], column, layout);
-        return;
-    }
-    let bus = y + 3;
-    let mut at = left;
-    if !leaves.is_empty() {
-        let rail = at + 1;
-        stack(
-            &leaves,
-            rail,
-            y + 4,
-            &[(anchor, y + 2), (anchor, bus), (rail, bus)],
-            column,
-            layout,
-        );
-        at += column + GAP;
-    }
-    for child in branches {
-        place(nodes, child, at, y + 5, column, layout);
-        let drop = layout.cards[child].x + 1;
-        layout.edge(
-            child,
-            &[(anchor, y + 2), (anchor, bus), (drop, bus), (drop, y + 4)],
-        );
-        at += columns(nodes, child) * (column + GAP);
-    }
-}
-
-fn stack(
-    leaves: &[usize],
-    rail: usize,
-    top: usize,
-    lead: &[(usize, usize)],
-    column: usize,
-    layout: &mut Layout,
-) {
-    for (offset, leaf) in leaves.iter().enumerate() {
-        let y = top + 1 + 2 * offset;
-        layout.cards[*leaf] = Card {
-            x: rail + 2,
-            y,
-            width: column - 3,
-        };
-        layout.height = layout.height.max(y + 2);
-        let points = lead
-            .iter()
-            .copied()
-            .chain([(rail, top), (rail, y), (rail + 1, y)])
-            .collect::<Vec<_>>();
-        layout.edge(*leaf, &points);
-    }
-}
-
-impl Layout {
-    fn edge(&mut self, child: usize, points: &[(usize, usize)]) {
-        let mut cells: Vec<(usize, usize)> = Vec::new();
-        for pair in points.windows(2) {
-            let ((x0, y0), (x1, y1)) = (pair[0], pair[1]);
-            let segment: Vec<(usize, usize)> = if x0 == x1 {
-                range(y0, y1).map(|y| (x0, y)).collect()
-            } else {
-                range(x0, x1).map(|x| (x, y0)).collect()
-            };
-            for cell in segment {
-                if cells.last() != Some(&cell) {
-                    cells.push(cell);
-                }
-            }
-        }
-        if let Some(first) = cells.first() {
-            *self.grid.entry(*first).or_default() |= UP;
-        }
-        for pair in cells.windows(2) {
-            let ((x0, y0), (x1, y1)) = (pair[0], pair[1]);
-            let (from, to) = match (x1.cmp(&x0), y1.cmp(&y0)) {
-                (std::cmp::Ordering::Greater, _) => (RIGHT, LEFT),
-                (std::cmp::Ordering::Less, _) => (LEFT, RIGHT),
-                (_, std::cmp::Ordering::Greater) => (DOWN, UP),
-                _ => (UP, DOWN),
-            };
-            *self.grid.entry(pair[0]).or_default() |= from;
-            *self.grid.entry(pair[1]).or_default() |= to;
-        }
-        self.edges.push((child, cells));
-    }
-}
-
-fn range(from: usize, to: usize) -> Box<dyn Iterator<Item = usize>> {
-    if from <= to {
-        Box::new(from..=to)
-    } else {
-        Box::new((to..=from).rev())
     }
 }

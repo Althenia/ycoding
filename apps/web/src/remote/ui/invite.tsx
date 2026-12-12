@@ -27,13 +27,14 @@ export function InvitePage(): JSX.Element {
     setPhase("revealed")
   }
   return (
-    <main id="remote-main" class="sign-in">
+    <main id="remote-main" class="sign-in desk">
       <header class="sign-in__bar">
         <Link to="/" class="brand" data-tooltip="YCoding home"><BrandMark compact /></Link>
         <ThemeToggle />
       </header>
       <div class="sign-in__panel">
         <div class="sign-in__head">
+          <p class="sign-in__kicker">Remote access · Invitation</p>
           <h1 class="sign-in__title">{view().title}</h1>
           <Show when={!view().showKey}><p class="sign-in__lede">Accept to create your remote account and its access key.</p></Show>
         </div>

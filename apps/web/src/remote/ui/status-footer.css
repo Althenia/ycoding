@@ -1,0 +1,78 @@
+/* The status footer (root DESIGN.md R23): one mono row of plain-text items at the bottom of the
+   workspace. No item is a chip; tone is text color and weight only. Items drop from the left-hand
+   tail first when the row is narrow, and the gaps never shrink. The Team trigger never drops: it is
+   the only footer route to the companion. */
+
+.status-footer,
+.composer .composer-toolbar__items {
+  --status-footer-gap: var(--yc-space-5);
+}
+@media (max-width: 767px) {
+  .status-footer,
+  .composer .composer-toolbar__items { --status-footer-gap: var(--yc-space-3); }
+}
+
+.status-footer {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: var(--status-footer-gap);
+  min-block-size: var(--yc-control-h-dense);
+  padding: 0 var(--yc-gutter) env(safe-area-inset-bottom);
+  border-block-start: var(--yc-border-width) solid var(--yc-line-divider);
+  background: var(--yc-plane-chrome);
+  overflow: hidden;
+  container: status-footer / inline-size;
+}
+
+:is(.status-footer, .composer) .status-footer__item {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: var(--yc-space-1);
+  min-block-size: var(--yc-control-h-dense);
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  color: var(--yc-ink-tertiary);
+  font: var(--yc-weight-regular) var(--yc-size-2xs)/var(--yc-leading-2xs) var(--yc-font-mono);
+  font-variant-numeric: tabular-nums;
+  letter-spacing: 0.02em;
+  white-space: nowrap;
+}
+.status-footer__item[data-tone="lead"] { color: var(--yc-ink); font-weight: var(--yc-weight-semibold); }
+.status-footer__item[data-tone="accent"] { color: var(--yc-accent-ink); }
+.status-footer__item[data-tone="success"] { color: var(--yc-success-ink); }
+.status-footer__item[data-tone="warning"] { color: var(--yc-warning-ink); }
+.status-footer__item[data-tone="danger"] { color: var(--yc-danger-ink); }
+.status-footer__item[data-key="execution"][data-tone="success"] { color: var(--yc-success-ink); }
+.status-footer__item > span[data-key] + span[data-key] { margin-inline-start: var(--status-footer-gap); }
+.status-footer__bolt { color: var(--yc-accent-graphic); }
+.status-footer__bolt[data-tier="fast"] { color: var(--yc-warning-graphic); }
+.status-footer__bolt[data-tier="ultrafast"] { color: var(--yc-danger-graphic); }
+.status-footer__spacer { flex: 1 1 0; min-inline-size: 0; }
+.status-footer__action { transition: color var(--yc-motion-feedback-dur) var(--yc-motion-ease); }
+.status-footer__action:focus-visible { outline: 2px solid var(--yc-focus); outline-offset: 2px; border-radius: var(--yc-radius-detail); }
+@media (hover: hover) { .status-footer__action:hover { color: var(--yc-ink); } }
+.status-footer__action[aria-expanded="true"] { color: var(--yc-accent-ink); }
+
+@container status-footer (max-width: 1100px) {
+  .status-footer__item:is([data-key="subagents"], [data-key="shells"]) { display: none; }
+  .status-footer__item[data-key="team"] > span[data-key="shells"] { display: none; }
+}
+@container status-footer (max-width: 880px) {
+  .status-footer__item:is([data-key="defer"], [data-key="goal"]) { display: none; }
+}
+@container status-footer (max-width: 680px) {
+  .status-footer__item:is([data-key="approval"], [data-key="execution"], [data-key="cache"], [data-key="usage"]) { display: none; }
+}
+
+@media (pointer: coarse) {
+  .status-footer__action { justify-content: center; min-inline-size: var(--yc-hit-min); min-block-size: var(--yc-hit-min); }
+}
+
+@media (forced-colors: active) {
+  .status-footer { border-block-start-color: CanvasText; }
+  .status-footer__action { color: LinkText; }
+}

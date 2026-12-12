@@ -2,6 +2,7 @@ import { SCHEMES, SCHEME_IDS, type SchemeID } from "../../theme/schemes"
 import { themePreferenceLabel, type ThemePreference } from "../../theme/theme"
 import { executionModeWord, nextExecutionMode, type AutonomyMode, type ExecutionMode } from "../autonomy"
 import { approvalActions, submission } from "./composer-logic"
+import { ATELIER_NEXT_SHORTCUT, ATELIER_PREVIOUS_SHORTCUT, ATELIER_VIEWS, nextAtelierView, type AtelierView } from "./atelier-view"
 import type { RemoteView } from "./shell-model"
 import type { ModelOption } from "../catalog"
 import type { ModelRefView } from "../projection"
@@ -33,6 +34,7 @@ export type PaletteIntent =
   | { readonly type: "go"; readonly view: "new" | "sessions" | "session" | "projects" | "usage" | "settings" }
   | { readonly type: "openSession"; readonly sessionID: string }
   | { readonly type: "team" }
+  | { readonly type: "atelierView"; readonly view: AtelierView }
   | { readonly type: "device"; readonly deviceID: string }
   | { readonly type: "workspace"; readonly workspaceID: string }
   | { readonly type: "theme"; readonly preference: ThemePreference }
@@ -50,6 +52,8 @@ export type PaletteAction = {
   readonly group: PaletteGroup
   /** Extra search terms: slash names, aliases, and nouns the title does not contain. */
   readonly keywords: string
+  /** A key chord shown at the end of the row. */
+  readonly hint?: string
   readonly intent: PaletteIntent
 }
 
@@ -82,6 +86,8 @@ export type PaletteContext = {
   readonly unreadNotifications: number
   readonly canReconnect: boolean
   readonly hasTeam: boolean
+  /** Present only while the Session view tabs are shown. */
+  readonly atelierView?: AtelierView
   readonly signedIn: boolean
 }
 
@@ -177,9 +183,20 @@ function skillActions(context: PaletteContext): readonly PaletteAction[] {
   }))
 }
 
+function atelierViewActions(current: AtelierView): readonly PaletteAction[] {
+  const keywords = "view tab canvas focus sheet timeline switch"
+  const to = (id: string, title: string, description: string, hint: string, view: AtelierView): PaletteAction => ({ id, title, description, hint, group: "Navigation", keywords, intent: { type: "atelierView", view } })
+  return [
+    ...ATELIER_VIEWS.filter((entry) => entry.id !== current).map((entry) => to(`view.${entry.id}`, `Show ${entry.label}`, "Session view", entry.shortcut, entry.id)),
+    to("view.next", "Next Session view", "Step forward, wrapping", ATELIER_NEXT_SHORTCUT, nextAtelierView(current, 1)),
+    to("view.previous", "Previous Session view", "Step back, wrapping", ATELIER_PREVIOUS_SHORTCUT, nextAtelierView(current, -1)),
+  ]
+}
+
 function navigationActions(context: PaletteContext): readonly PaletteAction[] {
   const go = (view: "new" | "sessions" | "session" | "projects" | "usage" | "settings"): PaletteIntent => ({ type: "go", view })
   return [
+    ...(context.atelierView === undefined ? [] : atelierViewActions(context.atelierView)),
     ...(context.canCreateSession && context.view !== "/remote"
       ? [{ id: "nav.new", title: "New chat", description: "Start a conversation on this machine", group: "Navigation" as const, keywords: "create conversation chat", intent: go("new") }]
       : []),
@@ -285,6 +302,31 @@ export function filterPaletteActions(actions: readonly PaletteAction[], query: s
     .filter((entry): entry is { action: PaletteAction; index: number; score: number } => entry.score !== undefined)
     .toSorted((left, right) => right.score - left.score || left.index - right.index)
     .map((entry) => entry.action)
+}
+
+/** The title split into runs, marking what the query matched: whole terms where they occur, otherwise their letters in order. */
+export function highlightSegments(text: string, query: string): readonly { readonly text: string; readonly match: boolean }[] {
+  const lower = text.toLowerCase()
+  const marked = new Set<number>()
+  for (const term of query.toLowerCase().split(/\s+/).map((part) => part.replace(/^[/$]/, "")).filter((part) => part.length > 0)) {
+    const at = lower.indexOf(term)
+    if (at >= 0) {
+      for (let index = at; index < at + term.length; index += 1) marked.add(index)
+      continue
+    }
+    const letters: number[] = []
+    let next = 0
+    for (let index = 0; index < lower.length && next < term.length; index += 1) if (lower[index] === term[next]) { letters.push(index); next += 1 }
+    if (next === term.length) letters.forEach((index) => marked.add(index))
+  }
+  const runs: { text: string; match: boolean }[] = []
+  for (let index = 0; index < text.length; index += 1) {
+    const match = marked.has(index)
+    const last = runs.at(-1)
+    if (last?.match === match) last.text += text.charAt(index)
+    else runs.push({ text: text.charAt(index), match })
+  }
+  return runs
 }
 
 function rank(action: PaletteAction, terms: readonly string[]): number | undefined {

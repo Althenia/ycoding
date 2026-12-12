@@ -237,7 +237,7 @@ impl Memory {
     }
 
     pub(crate) fn panel(&self, size: (usize, usize)) -> Panel {
-        let (x, _, width, _) = dialog::palette_geometry(size);
+        let (x, _, width, _) = dialog::page_geometry(size);
         let body = self.body();
         let viewport = viewport(size);
         let scroll = self.scroll.min(body.len().saturating_sub(viewport));
@@ -282,7 +282,7 @@ impl Memory {
             )],
         ));
         lines.push(row(width, Vec::new()));
-        lines.truncate(dialog::bounded_height(size.1, size.1));
+        lines.truncate(dialog::page_geometry(size).3);
         Panel {
             x,
             y: 0,
@@ -290,7 +290,7 @@ impl Memory {
             lines,
             cursor: None,
         }
-        .centered(size)
+        .paged(size)
     }
 }
 
@@ -298,10 +298,9 @@ fn close_column(width: usize) -> usize {
     width.saturating_sub(CLOSE_RIGHT_INSET + CLOSE_HINT.len())
 }
 
+/// The body rows the page sheet shows under its title rows, above the key hint.
 fn viewport(size: (usize, usize)) -> usize {
-    dialog::bounded_height(size.1, size.1)
-        .saturating_sub(5)
-        .min(20)
+    dialog::page_geometry(size).3.saturating_sub(4).min(20)
 }
 
 fn format_bytes(bytes: usize) -> String {

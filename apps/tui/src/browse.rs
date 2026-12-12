@@ -279,10 +279,11 @@ pub(crate) fn palette(app: &mut App, title: &str, size: (usize, usize)) {
 
 #[cfg(test)]
 pub(crate) fn check(name: &str, app: &App, size: (usize, usize)) -> Option<String> {
-    const HINTS: [(&str, &str); 2] = [("⌃x ⇧u", "usage"), ("⌃p", "commands")];
-    let mut frame = crate::view::session_frame(app, size, "local", None, &HINTS, 0);
+    let mut frame = crate::view::session_frame(app, size, "local", None, 0);
     crate::actions::overlay(app, &mut frame, size);
-    crate::skills::overlay(app, &mut frame, size);
+    if let Some(panel) = crate::skills::panel_for(app, size) {
+        crate::dialog::overlay(&mut frame, panel);
+    }
     crate::actions::present_toast(app.actions.toast.as_ref(), &mut frame, size);
     let label = format!("commands-{name}-{}x{}", size.0, size.1);
     crate::testing::compare(
@@ -337,7 +338,7 @@ mod tests {
         app.press(Key::Ctrl('x'), size);
         assert_eq!(app.probe(Key::Char('o'), size), "clip");
         let titles = |app: &App| {
-            crate::palette::options(app, 110)
+            crate::palette::options(app)
                 .0
                 .into_iter()
                 .map(|option| option.title)
@@ -444,7 +445,7 @@ mod tests {
         let size = (110, 50);
         let mut app = sample();
         let titles = |app: &App| {
-            crate::palette::options(app, 110)
+            crate::palette::options(app)
                 .0
                 .into_iter()
                 .map(|option| option.title)

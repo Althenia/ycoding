@@ -10,13 +10,13 @@
 .swarm-board__eyebrow, .swarm-board__meta, .swarm-board__item p, .swarm-board__state { color: var(--yc-ink-secondary); font-size: var(--yc-size-xs); }
 .swarm-board__eyebrow { font-weight: var(--yc-weight-semibold); text-transform: capitalize; }
 .swarm-board__row { display: flex; flex-wrap: wrap; justify-content: space-between; gap: var(--yc-space-2); }
-.swarm-board button { justify-self: start; min-block-size: var(--yc-control-h-dense); padding-inline: var(--yc-space-3); border: var(--yc-border-width) solid var(--yc-line-field); border-radius: var(--yc-radius-control); background: var(--yc-plane-raised); color: var(--yc-ink); font: var(--yc-weight-medium) var(--yc-size-xs)/var(--yc-leading-xs) var(--yc-font-sans); }
+.swarm-board button { justify-self: start; min-block-size: var(--yc-control-h-dense); padding-inline: var(--yc-space-3); border: var(--yc-border-width) solid var(--yc-line-field); border-radius: var(--yc-radius-control); background: var(--yc-plane-recess); color: var(--yc-ink); font: var(--yc-weight-medium) var(--yc-size-xs)/var(--yc-leading-xs) var(--yc-font-sans); }
 .swarm-board button:focus-visible { outline: 2px solid var(--yc-focus); outline-offset: 2px; }
 @media (hover: hover) { .swarm-board button:hover { background: var(--yc-plane-selected); } }
 @media (max-width: 767px), (pointer: coarse) { .swarm-board button { min-block-size: var(--yc-hit-min); } .swarm-board__participant { grid-template-columns: minmax(0, 1fr); } }
 .swarm-board__summary { color: var(--yc-ink-secondary); font: var(--yc-size-xs)/var(--yc-leading-xs) var(--yc-font-mono); font-variant-numeric: tabular-nums; margin-block-end: var(--yc-space-2); }
 .swarm-board__status::before { content: ""; display: inline-block; inline-size: 8px; block-size: 8px; margin-inline-end: var(--yc-space-2); border-radius: 50%; background: var(--yc-ink-tertiary); }
-.swarm-board__node[data-state="running"] > .swarm-board__participant .swarm-board__status::before, .swarm-board__node[data-state="starting"] > .swarm-board__participant .swarm-board__status::before, .swarm-board__node[data-state="supervising"] > .swarm-board__participant .swarm-board__status::before { background: var(--yc-sky-ink); }
-.swarm-board__node[data-state="waiting"] > .swarm-board__participant .swarm-board__status::before, .swarm-board__node[data-state="blocked"] > .swarm-board__participant .swarm-board__status::before { background: var(--yc-amber-ink); }
-.swarm-board__node[data-state="failed"] > .swarm-board__participant .swarm-board__status::before, .swarm-board__node[data-state="lost"] > .swarm-board__participant .swarm-board__status::before { background: var(--yc-coral-ink); }
-.swarm-board__reason { color: var(--yc-amber-ink); font-size: var(--yc-size-xs); }
+.swarm-board__node[data-state="running"] > .swarm-board__participant .swarm-board__status::before, .swarm-board__node[data-state="starting"] > .swarm-board__participant .swarm-board__status::before, .swarm-board__node[data-state="supervising"] > .swarm-board__participant .swarm-board__status::before { background: var(--yc-info-ink); }
+.swarm-board__node[data-state="waiting"] > .swarm-board__participant .swarm-board__status::before, .swarm-board__node[data-state="blocked"] > .swarm-board__participant .swarm-board__status::before { background: var(--yc-warning-ink); }
+.swarm-board__node[data-state="failed"] > .swarm-board__participant .swarm-board__status::before, .swarm-board__node[data-state="lost"] > .swarm-board__participant .swarm-board__status::before { background: var(--yc-danger-ink); }
+.swarm-board__reason { color: var(--yc-warning-ink); font-size: var(--yc-size-xs); }

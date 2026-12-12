@@ -3,7 +3,7 @@ use crate::{
     chrome,
     dialog::style,
     session::App,
-    terminal::{self, Hit, Ink, Line},
+    terminal::{self, Hit, Ink, Line, Node},
     wire::field,
 };
 use serde_json::Value;
@@ -15,15 +15,15 @@ const fn rgb(r: u8, g: u8, b: u8) -> Color {
     Color::Rgb { r, g, b }
 }
 
-const BACKGROUND: Color = rgb(21, 24, 29);
-const SURFACE: Color = rgb(29, 33, 40);
+const BACKGROUND: Color = rgb(17, 22, 34);
+const SURFACE: Color = rgb(24, 32, 50);
 const TEXT: Color = chrome::BACKGROUND_TEXT;
-const SUBDUED: Color = rgb(152, 162, 179);
-const INFO: Color = rgb(121, 184, 255);
-const SUCCESS: Color = rgb(103, 215, 164);
-const ERROR: Color = rgb(239, 125, 132);
-const WARNING: Color = rgb(240, 190, 98);
-const BORDER: Color = rgb(59, 66, 77);
+const SUBDUED: Color = rgb(182, 192, 212);
+const INFO: Color = rgb(130, 180, 255);
+const SUCCESS: Color = rgb(110, 224, 168);
+const ERROR: Color = rgb(255, 135, 107);
+const WARNING: Color = rgb(246, 195, 107);
+const BORDER: Color = rgb(44, 58, 84);
 const HEADING: Color = crate::theme::semantic(9);
 const STRONG: Color = crate::theme::semantic(10);
 const CODE: Color = crate::theme::semantic(14);
@@ -34,15 +34,28 @@ const URL: Color = crate::theme::semantic(15);
 const CODE_BLOCK: Color = crate::theme::semantic(17);
 const RULE: Color = crate::theme::semantic(18);
 
-pub(crate) fn activity_border(width: usize) -> Line {
+pub(crate) fn activity_border(width: usize, closing: bool) -> Line {
     let mut canvas = Canvas::new(width);
     canvas.put(
         0,
-        &"─".repeat(width.saturating_sub(ORIGIN + 2)),
+        &well_edge(width.saturating_sub(ORIGIN + 2), closing),
         BORDER,
         false,
     );
     canvas.line()
+}
+
+fn well_edge(width: usize, closing: bool) -> String {
+    let (left, right) = if closing {
+        ("╰", "╯")
+    } else {
+        ("╭", "╮")
+    };
+    match width {
+        0 => String::new(),
+        1 => left.into(),
+        _ => format!("{left}{}{right}", "─".repeat(width - 2)),
+    }
 }
 
 type Glyph = (String, Color, bool);
@@ -112,13 +125,13 @@ impl MarkdownCache {
 const ORIGIN: usize = 3;
 const SPINNER: [&str; 6] = ["⠋", "⠙", "⠸", "⠴", "⠦", "⠇"];
 const WHITE: Color = rgb(255, 255, 255);
-const ADDED: Color = rgb(103, 215, 164);
-const HINT: Color = rgb(93, 102, 115);
-const GUTTER: Color = rgb(15, 17, 21);
+const ADDED: Color = rgb(110, 224, 168);
+const HINT: Color = rgb(143, 155, 180);
+const GUTTER: Color = rgb(13, 19, 32);
 const ADDED_ROW: Color = rgb(29, 43, 43);
-const ADDED_GUTTER: Color = rgb(27, 43, 52);
+pub(crate) const ADDED_GUTTER: Color = rgb(23, 51, 39);
 const REMOVED_ROW: Color = rgb(43, 34, 40);
-const REMOVED_GUTTER: Color = rgb(45, 31, 38);
+pub(crate) const REMOVED_GUTTER: Color = rgb(61, 32, 26);
 
 struct Canvas {
     cells: Vec<(Cow<'static, str>, Color, Color, bool)>,
@@ -616,7 +629,7 @@ fn picture_box(picture: &crate::graphics::Picture, room: usize) -> (usize, usize
     )
 }
 
-fn rgb_of(color: Color) -> [u8; 3] {
+pub(crate) fn rgb_of(color: Color) -> [u8; 3] {
     match color {
         Color::Rgb { r, g, b } => [r, g, b],
         _ => [0, 0, 0],
@@ -1859,7 +1872,6 @@ struct Frame<'a> {
     lines: Vec<Line>,
     now: u64,
     still: bool,
-    badge: Option<Color>,
     message: &'a str,
     toggled: &'a BTreeSet<Hit>,
     shells: &'a [crate::shell::Shell],
@@ -1960,15 +1972,13 @@ impl Frame<'_> {
     }
 
     fn activity(&mut self, marker: (&str, Color), label: &[Glyph], status: &[Glyph]) {
-        if self.fill.is_none() {
-            self.lines.push(activity_border(self.width + 4));
-        } else {
-            let mut border = self.canvas();
-            border.put(0, &"─".repeat(self.span()), BORDER, false);
-            self.lines.push(border.line());
-        }
         let mut row = self.canvas();
-        row.put(0, marker.0, marker.1, false);
+        row.put(
+            0,
+            if marker.0 == "ok" { "✓" } else { marker.0 },
+            marker.1,
+            false,
+        );
         if marker.0 == ".." {
             let frame = if self.still {
                 "⋯"
@@ -1993,9 +2003,9 @@ impl Frame<'_> {
         let status_width = glyph_width(status);
         let room = self
             .width
-            .saturating_sub(9 + status_width)
+            .saturating_sub(7 + status_width)
             .max(1)
-            .min(self.span().saturating_sub(7 + status_width));
+            .min(self.span().saturating_sub(6 + status_width));
         let label = if glyph_width(label) > room {
             let mut kept = Vec::new();
             for glyph in label {
@@ -2009,16 +2019,19 @@ impl Frame<'_> {
         } else {
             label.to_vec()
         };
-        row.glyphs(7, &label);
-        let start = self.span().saturating_sub(status_width);
-        if let Some(bg) = self.badge {
-            row.fill(start, start + status_width, bg);
-        }
-        row.glyphs(start, status);
+        row.glyphs(4, &label);
+        let ink = status.first().map_or(SUBDUED, |glyph| glyph.1);
+        let status = [(" ".to_owned(), ink, false)]
+            .into_iter()
+            .chain(status.iter().cloned())
+            .chain([(" ".to_owned(), ink, false)])
+            .collect::<Vec<_>>();
+        let start = self.span().saturating_sub(status_width + 2);
+        row.glyphs(start, &status);
         self.lines.push(row.line());
         for line in extra {
             let mut row = self.canvas();
-            row.glyphs(7, &line);
+            row.glyphs(4, &line);
             self.lines.push(row.line());
         }
     }
@@ -2090,7 +2103,6 @@ pub(crate) fn dot_assistant(
         lines: Vec::new(),
         now: 0,
         still: true,
-        badge: None,
         message: "",
         toggled: &none,
         shells: &[],
@@ -2129,7 +2141,6 @@ pub(crate) fn dot_activity(
         lines: Vec::new(),
         now,
         still,
-        badge: None,
         message: "",
         toggled: &none,
         shells: &[],
@@ -2154,7 +2165,29 @@ pub(crate) fn user(
     files: &[Value],
     skills: &[Value],
     receipt: &Receipt,
-    root: bool,
+    width: usize,
+    theme: &str,
+    now: u64,
+    still: bool,
+) -> Vec<Line> {
+    user_as(
+        false, message_id, text, files, skills, receipt, width, theme, now, still,
+    )
+}
+
+/// From this width the Focus Sheet sets a prompt as a pull-quote instead of a bubble.
+pub(crate) const QUOTE_MIN_WIDTH: usize = 90;
+
+#[allow(clippy::too_many_arguments)]
+/// The prompt of a unit. As a quote it is left aligned behind a cobalt `▌` accent bar in bold
+/// ink, with no box, and its receipt sits under it; otherwise it is the right-aligned bubble.
+pub(crate) fn user_as(
+    quote: bool,
+    message_id: Option<&str>,
+    text: &str,
+    files: &[Value],
+    skills: &[Value],
+    receipt: &Receipt,
     width: usize,
     theme: &str,
     now: u64,
@@ -2166,7 +2199,6 @@ pub(crate) fn user(
         lines: Vec::new(),
         now,
         still,
-        badge: None,
         message: "",
         toggled: &none,
         shells: &[],
@@ -2178,7 +2210,15 @@ pub(crate) fn user(
         return frame.lines;
     }
     frame.blank();
-    let cap = ((width * 515 / 1000).saturating_sub(4)).max(20);
+    if quote {
+        frame.blank();
+        frame.blank();
+    }
+    let cap = if quote {
+        width.saturating_sub(10).clamp(20, 100)
+    } else {
+        ((width * 6 / 10).saturating_sub(4)).max(20)
+    };
     let chips = files
         .iter()
         .map(|file| {
@@ -2316,20 +2356,75 @@ pub(crate) fn user(
         })
         .collect::<Vec<_>>();
     let right = frame.span().saturating_sub(1);
-    let left = (right + 1).saturating_sub(inner + 4);
+    let left = if quote {
+        0
+    } else {
+        (right + 1).saturating_sub(inner + 4)
+    };
     let edge = |canvas: &mut Canvas, open: &str, close: &str| {
+        if quote {
+            canvas.put(0, "▌", INFO, true);
+            return;
+        }
         canvas.fill(left, right + 1, SURFACE);
         canvas.put(left, open, SURFACE, false);
         canvas.put(right, close, SURFACE, false);
     };
-    let mut top = frame.canvas();
-    edge(&mut top, "╭", "╮");
-    top.put(left + 1, &"─".repeat(inner + 2), SURFACE, false);
-    let mut top = top.line();
-    top.selectable = terminal::SelectionArea::None;
-    frame.lines.push(top);
+    if !quote {
+        let mut top = frame.canvas();
+        edge(&mut top, "╭", "╮");
+        top.put(left + 1, &"─".repeat(inner + 2), SURFACE, false);
+        let mut top = top.line();
+        top.selectable = terminal::SelectionArea::None;
+        frame.lines.push(top);
+    }
+    let action = if receipt.retry { " · Retry send" } else { "" };
+    let full = terminal::safe(&receipt.label);
+    let tail = terminal::cell_width(&full) + terminal::cell_width(action);
+    let inline = quote
+        && rows
+            .first()
+            .is_some_and(|row| 2 + glyph_width(&row.glyphs) + 4 + tail <= right + 1);
+    let (label, label_start, action_start) = if inline {
+        let action_start = (right + 1).saturating_sub(terminal::cell_width(action));
+        let label_start = action_start.saturating_sub(terminal::cell_width(&full));
+        (full, label_start, action_start)
+    } else if quote {
+        let room = inner.saturating_sub(terminal::cell_width(action));
+        let label = terminal::trim_cells(&full, room);
+        let start = 2;
+        let after = start + terminal::cell_width(&label);
+        (label, start, after)
+    } else {
+        let action_start = (right + 1).saturating_sub(terminal::cell_width(action));
+        let label = terminal::trim_cells(&full, action_start);
+        let label_start = action_start.saturating_sub(terminal::cell_width(&label));
+        (label, label_start, action_start)
+    };
+    let copy_col = message_id
+        .filter(|_| !text.trim().is_empty())
+        .and_then(|_| {
+            label_start
+                .checked_sub(2)
+                .map(|max| if inline { max } else { left.min(max) })
+        });
+    let status = |canvas: &mut Canvas| {
+        if let Some(col) = copy_col {
+            canvas.put(col, crate::message_menu::COPY_ICON, SUBDUED, false);
+        }
+        canvas.put(label_start, &label, receipt.color, false);
+        if receipt.retry {
+            canvas.put(action_start, action, INFO, false);
+        }
+    };
+    let copy_hit = || {
+        copy_col.map(|col| Hit::CopyMessage {
+            message: message_id.unwrap_or_default().to_owned(),
+            col: col + ORIGIN,
+        })
+    };
     let mut in_skill = false;
-    for row in rows {
+    for (index, row) in rows.into_iter().enumerate() {
         let mut canvas = frame.canvas();
         edge(&mut canvas, "│", "│");
         let mut x = left + 2 + ORIGIN;
@@ -2346,17 +2441,32 @@ pub(crate) fn user(
             }
             let end = x + terminal::cell_width(&text);
             if in_skill {
-                canvas.paint(x, end, BACKGROUND);
+                canvas.paint(
+                    x,
+                    end,
+                    if quote {
+                        crate::chrome::BAND
+                    } else {
+                        BACKGROUND
+                    },
+                );
                 if text == "$" {
                     ranges.push((x..end, true));
                 }
             }
             x = end;
-            visible.push((text, color, bold));
+            visible.push((text, color, bold || quote));
         }
         canvas.glyphs(left + 2, &visible);
         canvas.add_links(left + 2, &row.links);
+        let header = inline && index == 0;
+        if header {
+            status(&mut canvas);
+        }
         let mut line = canvas.line();
+        if header {
+            line.hit = copy_hit();
+        }
         let start = left + 2 + ORIGIN;
         line.selectable = if row.decoration {
             terminal::SelectionArea::None
@@ -2422,12 +2532,10 @@ pub(crate) fn user(
             }
             let kind_width =
                 terminal::cell_width(&terminal::safe(&kind)).min(inner.saturating_sub(x));
-            canvas.fill(left + 2 + x, left + 2 + x + kind_width, INFO);
-            canvas.put(left + 2 + x, &kind, BACKGROUND, true);
+            canvas.put(left + 2 + x, &kind, INFO, true);
             x += kind_width;
             let name_width =
                 terminal::cell_width(&terminal::safe(&name)).min(inner.saturating_sub(x));
-            canvas.fill(left + 2 + x, left + 2 + x + name_width, BACKGROUND);
             let available = name_width;
             let name = terminal::safe(&name)
                 .graphemes(true)
@@ -2447,42 +2555,26 @@ pub(crate) fn user(
         chip.selectable = terminal::SelectionArea::None;
         frame.lines.push(chip);
     }
-    let mut bottom = frame.canvas();
-    edge(&mut bottom, "╰", "╯");
-    bottom.put(left + 1, &"─".repeat(inner + 2), SURFACE, false);
-    let mut bottom = bottom.line();
-    bottom.selectable = terminal::SelectionArea::None;
-    frame.lines.push(bottom);
-    let mut status = frame.canvas();
-    let action = if receipt.retry { " · Retry send" } else { "" };
-    let action_start = (right + 1).saturating_sub(terminal::cell_width(action));
-    let label = terminal::trim_cells(&terminal::safe(&receipt.label), action_start);
-    let label_start = action_start.saturating_sub(terminal::cell_width(&label));
-    let copy_col = message_id
-        .filter(|_| !text.trim().is_empty())
-        .and_then(|_| label_start.checked_sub(2).map(|max| left.min(max)));
-    if let Some(col) = copy_col {
-        status.put(col, crate::message_menu::COPY_ICON, SUBDUED, false);
+    if !quote {
+        let mut bottom = frame.canvas();
+        edge(&mut bottom, "╰", "╯");
+        bottom.put(left + 1, &"─".repeat(inner + 2), SURFACE, false);
+        let mut bottom = bottom.line();
+        bottom.selectable = terminal::SelectionArea::None;
+        frame.lines.push(bottom);
     }
-    status.put(label_start, &label, receipt.color, false);
-    if receipt.retry {
-        status.put(action_start, action, INFO, false);
-    }
-    let mut status = status.line();
-    status.hit = copy_col.map(|col| Hit::CopyMessage {
-        message: message_id.unwrap_or_default().to_owned(),
-        col: col + ORIGIN,
-    });
-    status.selectable = terminal::SelectionArea::None;
-    frame.lines.push(status);
-    if root {
-        frame.blank();
-        frame.blank();
+    if !inline {
+        let mut canvas = frame.canvas();
+        status(&mut canvas);
+        let mut line = canvas.line();
+        line.hit = copy_hit();
+        line.selectable = terminal::SelectionArea::None;
+        frame.lines.push(line);
     }
     frame.lines
 }
 
-fn duration(ms: u64) -> String {
+pub(crate) fn duration(ms: u64) -> String {
     match ms {
         0..1_000 => format!("{ms}ms"),
         1_000..60_000 => format!("{}s", ms / 1_000),
@@ -2610,7 +2702,11 @@ impl Lifecycle {
     fn status(&self) -> Vec<Glyph> {
         glyphs(
             &self.status,
-            if self.errored() { self.color } else { SUBDUED },
+            if self.errored() {
+                self.color
+            } else {
+                crate::chrome::LABEL
+            },
             false,
         )
     }
@@ -2744,7 +2840,7 @@ fn input_of(part: &Value) -> Value {
     }
 }
 
-fn output_of(part: &Value) -> Option<String> {
+pub(crate) fn output_of(part: &Value) -> Option<String> {
     let state = &part["state"];
     match field(state, "status") {
         Some("streaming") => None,
@@ -2953,7 +3049,7 @@ fn worktree_name(after_marker: &str) -> Option<&str> {
     (matches!(end, 1..=63) && tail.as_bytes().first() != Some(&b'-')).then(|| &tail[..end])
 }
 
-fn worktree_summary(text: &str) -> String {
+pub(crate) fn worktree_summary(text: &str) -> String {
     let mut result = String::new();
     let mut cursor = 0;
     let boundary = |ch: char| {
@@ -3057,7 +3153,7 @@ fn format_path(input: &str, base: &str) -> String {
     absolute
 }
 
-fn display(name: &str) -> &'static str {
+pub(crate) fn display(name: &str) -> &'static str {
     match name {
         "bash" | "shell" => "shell",
         "task" | "subagent" => "subagent",
@@ -3745,8 +3841,19 @@ fn block_tool(frame: &mut Frame, label: &str, path: &str, part: &Value, body: &[
         canvas.at(2, &glyphs("┃", SURFACE, false));
         canvas
     };
-    let blank = block(frame);
-    frame.lines.push(blank.line());
+    let cap = |frame: &Frame, below: bool| {
+        let mut canvas = frame.canvas();
+        canvas.at(
+            2,
+            &glyphs(
+                &crate::atelier::edge((ORIGIN + right).saturating_sub(2), below),
+                SURFACE,
+                false,
+            ),
+        );
+        canvas.line()
+    };
+    frame.lines.push(cap(frame, false));
     let mut header = block(frame);
     let next = header.put(2, label, SUBDUED, false);
     header.put(next + 1, path, SUBDUED, false);
@@ -3768,7 +3875,7 @@ fn block_tool(frame: &mut Frame, label: &str, path: &str, part: &Value, body: &[
         row.put(2, &message, ERROR, false);
         frame.lines.push(row.line());
     }
-    frame.lines.push(block(frame).line());
+    frame.lines.push(cap(frame, true));
 }
 
 fn tool_output(frame: &mut Frame, output: &str, error: bool, part: &str) {
@@ -3907,7 +4014,14 @@ fn tool(frame: &mut Frame, part: &Value, base: &str) {
                 &lifecycle.status(),
             );
         }
-        "edit" if path.is_empty() => block_tool(frame, "# Preparing edit...", "", part, &[]),
+        "edit" if path.is_empty() => {
+            let lifecycle = part_lifecycle(part, None, frame.now);
+            frame.activity(
+                (lifecycle.marker(), lifecycle.color),
+                &glyphs("Preparing edit…", TEXT, false),
+                &lifecycle.status(),
+            );
+        }
         "edit" => block_tool(frame, "← Edit", &path, part, &[]),
         "patch" => {
             let applied = state["structured"]["applied"]
@@ -4135,20 +4249,23 @@ fn tool_details(frame: &mut Frame, part: &Value, start: usize) {
         return;
     };
     let Some(id) = field(part, "id") else { return };
-    let Some(index) = (start..frame.lines.len().saturating_sub(1))
-        .find(|&index| frame.lines[index].text.trim_start().starts_with('─'))
-    else {
+    let Some(row) = frame.lines.get(start).filter(|row| {
+        let text = row.text.trim_start();
+        ["✓", "!!", ".."]
+            .iter()
+            .any(|marker| text.starts_with(marker))
+    }) else {
         return;
     };
-    if frame.lines[index + 1].hit.is_some() {
+    if row.hit.is_some() {
         return;
     }
     let expanded = frame.toggled(id, "tool-detail");
     let hit = frame.hit(id, "tool-detail");
-    let row = &mut frame.lines[index + 1];
+    let row = &mut frame.lines[start];
     if expanded || field(part, "name") == Some("skill") {
         let mut cells = terminal::cells(row, terminal::cell_width(&row.text));
-        if let Some(cell) = cells.get_mut(ORIGIN + 4) {
+        if let Some(cell) = cells.get_mut(ORIGIN + 2) {
             cell.1 = if expanded { "-" } else { "+" }.into();
         }
         row.text = cells.iter().map(|(_, text)| text.as_str()).collect();
@@ -4157,8 +4274,8 @@ fn tool_details(frame: &mut Frame, part: &Value, start: usize) {
     row.hit = Some(hit);
     if expanded {
         frame.blank();
-        for row in wrap_text(&output, SUBDUED, false, frame.span().saturating_sub(7)) {
-            frame.row(7, &row);
+        for row in wrap_text(&output, SUBDUED, false, frame.span().saturating_sub(4)) {
+            frame.row(4, &row);
         }
     }
 }
@@ -4583,6 +4700,14 @@ fn footer(frame: &mut Frame, app: &App, message: &Value) {
     }
 }
 
+/// A root subagent call shows as a side twig on the Focus spine once the Session has a child,
+/// from the width where the spine is drawn.
+fn twig(part: &Value, width: usize, root: bool) -> bool {
+    root && width >= QUOTE_MIN_WIDTH
+        && display(field(part, "name").unwrap_or_default()) == "subagent"
+        && field(&part["state"]["structured"], "sessionID").is_some()
+}
+
 pub(crate) fn tool_visible(part: &Value, root: bool) -> bool {
     let name = field(part, "name").unwrap_or_default();
     if root && display(name) == "subagent" {
@@ -4708,7 +4833,6 @@ pub(crate) fn assistant(context: &mut Assistant, message: &Value, width: usize) 
         lines: Vec::new(),
         now: context.now,
         still: context.still,
-        badge: None,
         message: field(message, "id").unwrap_or_default(),
         toggled: &context.app.expanded_changes,
         shells: &context.app.shells,
@@ -4773,6 +4897,13 @@ pub(crate) fn assistant(context: &mut Assistant, message: &Value, width: usize) 
     let base = context.app.location.directory.as_str();
     let mut headed = false;
     for (row_index, row) in rows.into_iter().enumerate() {
+        let before = frame.lines.len();
+        let node = match &row {
+            Row::Text(..) => Some(Node::Reply),
+            Row::Reasoning(_) => None,
+            Row::Explore(..) => Some(Node::Tool),
+            Row::Tool(part) => Some(tool_node(part)),
+        };
         match row {
             Row::Text(part, index) => {
                 frame.blank();
@@ -4818,7 +4949,9 @@ pub(crate) fn assistant(context: &mut Assistant, message: &Value, width: usize) 
                 for row in context.markdown_cache.rows(
                     index,
                     field(part, "text").unwrap_or_default(),
-                    frame.span(),
+                    frame
+                        .span()
+                        .min(crate::folio::prose(context.app, frame.width)),
                     crate::history::theme(context.app),
                 ) {
                     frame.linked_row(0, row);
@@ -4862,7 +4995,7 @@ pub(crate) fn assistant(context: &mut Assistant, message: &Value, width: usize) 
                 explored(&mut frame, &visible, completed, ungrouped);
             }
             Row::Tool(part) => {
-                if !tool_visible(part, context.root) {
+                if !tool_visible(part, context.root) && !twig(part, frame.width, context.root) {
                     continue;
                 }
                 if completed_todo(part)
@@ -4880,12 +5013,34 @@ pub(crate) fn assistant(context: &mut Assistant, message: &Value, width: usize) 
                 tool_images(&mut frame, part);
             }
         }
+        if let Some(node) = node {
+            terminal::mark(&mut frame.lines, before, node);
+        }
     }
     if footer_row {
         frame.blank();
+        let before = frame.lines.len();
         footer(&mut frame, context.app, message);
+        if !message["error"].is_null()
+            && field(&message["error"], "message") != Some("Step interrupted")
+        {
+            terminal::mark(&mut frame.lines, before, Node::Error);
+        }
     }
     frame.lines
+}
+
+fn tool_node(part: &Value) -> Node {
+    let status = field(&part["state"], "status").unwrap_or("completed");
+    match display(field(part, "name").unwrap_or_default()) {
+        _ if status == "error" => Node::Error,
+        "subagent" => Node::Subagent(
+            field(&part["state"]["structured"], "sessionID")
+                .map_or(0, |session| crate::ink::hue_index(session) as u8),
+        ),
+        "question" if !matches!(status, "completed" | "error") => Node::Gate,
+        _ => Node::Tool,
+    }
 }
 
 pub(crate) fn history(label: &str, width: usize) -> Line {
@@ -5088,7 +5243,6 @@ pub(crate) fn other(context: &Assistant, message: &Value, width: usize) -> Vec<L
         lines: Vec::new(),
         now: context.now,
         still: context.still,
-        badge: None,
         message: field(message, "id").unwrap_or_default(),
         toggled: &context.app.expanded_changes,
         shells: &context.app.shells,
@@ -5387,7 +5541,6 @@ mod tests {
             &[],
             &skills,
             &receipt,
-            true,
             100,
             "ycoding",
             0,
@@ -5424,7 +5577,6 @@ mod tests {
             &[],
             &[],
             &receipt,
-            true,
             100,
             "ycoding",
             0,
@@ -5453,7 +5605,6 @@ mod tests {
                 &[],
                 &[json!({"id":"daedalus", "name":"daedalus"})],
                 &receipt,
-                true,
                 70,
                 "ycoding",
                 0,
@@ -5527,12 +5678,11 @@ mod tests {
             json!({"providerID":"anthropic", "id":"claude-sonnet-5-5", "name":"Claude Sonnet 5.5"}),
         ];
         app.transcript.info["model"] = model.clone();
-        let identity = crate::view::session_identity(&app, "test", None);
+        let identity = crate::view::session_identity(&app);
         assert_eq!(
             identity.model.as_deref(),
             Some("Anthropic/Claude Sonnet 5.5")
         );
-        assert_eq!(identity.profile, Some("work"));
         assert_eq!(identity.variant, Some("high"));
         let mut cache = super::MarkdownCache::default();
         let mut context = super::Assistant {
@@ -5577,7 +5727,6 @@ mod tests {
             &files,
             &[],
             &receipt,
-            true,
             100,
             "ycoding",
             0,
@@ -5637,7 +5786,6 @@ mod tests {
                 &files,
                 &[],
                 &receipt,
-                true,
                 50,
                 "ycoding",
                 0,
@@ -5661,20 +5809,8 @@ mod tests {
             color: super::INFO,
             retry: false,
         };
-        let render = |id, text, width| {
-            super::user(
-                id,
-                text,
-                &[],
-                &[],
-                &receipt,
-                true,
-                width,
-                "ycoding",
-                0,
-                true,
-            )
-        };
+        let render =
+            |id, text, width| super::user(id, text, &[], &[], &receipt, width, "ycoding", 0, true);
         let rows = render(Some("user-id"), "hello", 80);
         let row = rows
             .iter()
@@ -5759,7 +5895,6 @@ mod tests {
                 lines: vec![],
                 now: 10,
                 still: true,
-                badge: None,
                 message: "msg",
                 toggled: &toggled,
                 shells: &[],
@@ -5812,7 +5947,6 @@ mod tests {
             lines: vec![],
             now: 10,
             still: true,
-            badge: None,
             message: "msg",
             toggled: &toggled,
             shells: &[],
@@ -5873,7 +6007,6 @@ mod tests {
             lines: vec![],
             now: 10,
             still: true,
-            badge: None,
             message: "msg",
             toggled: &toggled,
             shells: &[],
@@ -5924,7 +6057,6 @@ mod tests {
             lines: vec![],
             now: 10,
             still: true,
-            badge: None,
             message: "msg",
             toggled: &expanded,
             shells: &[],
@@ -6048,7 +6180,7 @@ mod tests {
         streaming.transcript.running = true;
         let settled = snapshot(messages);
         for app in [&streaming, &settled] {
-            let frame = view::session_frame(app, (100, 40), "local", None, &[], 0);
+            let frame = view::session_frame(app, (100, 40), "local", None, 0);
             let text = screen_text(&frame, 100, 40);
             assert!(
                 text.contains("Heading")
@@ -6424,19 +6556,19 @@ mod tests {
             (
                 " -",
                 palette(226, 106, 117),
-                palette(45, 31, 38),
+                super::REMOVED_GUTTER,
                 palette(43, 34, 40),
                 "'old'",
             ),
             (
                 " +",
                 palette(184, 219, 135),
-                palette(27, 43, 52),
+                super::ADDED_GUTTER,
                 palette(29, 43, 43),
                 "'new'",
             ),
         ] {
-            assert_cell("1", palette(93, 102, 115), gutter, false);
+            assert_cell("1", super::HINT, gutter, false);
             assert_cell(sign, sign_ink, gutter, false);
             assert_cell("export", palette(157, 124, 216), body, false);
             assert_cell("const", palette(157, 124, 216), body, true);
@@ -6990,6 +7122,7 @@ width boundary|t14
             "model": {"providerID": "test", "id": "test-model"},
         });
         app.transcript.messages = messages.as_array().cloned().unwrap_or_default();
+        app.sheets.details = true;
         app.models = vec![json!({"providerID": "test", "id": "test-model", "name": "Test Model"})];
         app.agents =
             vec![json!({"id": "build", "name": "Build", "mode": "primary", "hidden": false})];
@@ -7283,7 +7416,7 @@ width boundary|t14
                 "content": [{"type": "text", "text": partial}],
                 "error": {"type": "provider.invalid-output", "message": cause}, "finish": "error", "time": {"created": 2, "completed": 3}},
         ]));
-        let frame = view::session_frame(&app, (110, 50), "local", None, &[], 0);
+        let frame = view::session_frame(&app, (110, 50), "local", None, 0);
         assert!(frame.lines.iter().any(|line| line.text.contains(partial)));
         assert!(frame.lines.iter().any(|line| line.text.contains(cause)));
     }
@@ -7395,9 +7528,8 @@ width boundary|t14
     }
 
     fn matches(app: &App, name: &str, failures: &mut Vec<String>) {
-        let hints = [("⌃x ⇧u", "usage"), ("⌃p", "commands")];
         for size in [(110, 50), (80, 24)] {
-            let frame = view::session_frame(app, size, "local", None, &hints, 0);
+            let frame = view::session_frame(app, size, "local", None, 0);
             let label = format!("transcript-{name}-{}x{}", size.0, size.1);
             failures.extend(compare(
                 &label,
@@ -7437,8 +7569,7 @@ width boundary|t14
                         .unwrap_or_else(|| panic!("{name} {size:?}: {label}"));
                     app.press(Key::Click { row, col: 12 }, size);
                 }
-                let hints = [("⌃x ⇧u", "usage"), ("⌃p", "commands")];
-                let frame = view::session_frame(&app, size, "local", None, &hints, 0);
+                let frame = view::session_frame(&app, size, "local", None, 0);
                 let label = format!("transcript-{name}-{}x{}", size.0, size.1);
                 failures.extend(compare(
                     &label,
@@ -7521,7 +7652,7 @@ width boundary|t14
         let mut symbols = Vec::new();
         for now in (0..800).step_by(80) {
             app.transcript.clock = Some(now);
-            let frame = view::session_frame(&app, (110, 50), "local", None, &[], 0);
+            let frame = view::session_frame(&app, (110, 50), "local", None, 0);
             let row = frame
                 .lines
                 .iter()
@@ -7533,7 +7664,7 @@ width boundary|t14
         }
         assert!(symbols.windows(2).all(|pair| pair[0] != pair[1]));
         app.transcript.still = true;
-        let frame = view::session_frame(&app, (110, 50), "local", None, &[], 0);
+        let frame = view::session_frame(&app, (110, 50), "local", None, 0);
         let row = frame
             .lines
             .iter()
@@ -7545,7 +7676,7 @@ width boundary|t14
             .update(&["animations"], serde_json::json!(false))
             .unwrap();
         app.transcript.clock = Some(160);
-        let frame = view::session_frame(&app, (110, 50), "local", None, &[], 1);
+        let frame = view::session_frame(&app, (110, 50), "local", None, 1);
         let row = frame
             .lines
             .iter()
@@ -7559,7 +7690,7 @@ width boundary|t14
         let mut app = app(running());
         app.transcript.clock = None;
         let spinner = |app: &App| {
-            let frame = view::session_frame(app, (110, 50), "local", None, &[], 0);
+            let frame = view::session_frame(app, (110, 50), "local", None, 0);
             let line = frame
                 .lines
                 .iter()
@@ -7597,12 +7728,11 @@ width boundary|t14
 
     #[test]
     fn history_label_matches_the_bun_oracle() {
-        let hints = [("⌃x ⇧u", "usage"), ("⌃p", "commands")];
         let mut failures = Vec::new();
         for size in [(110, 50), (80, 24)] {
             let mut app = app(chat());
             app.transcript.before = Some("cursor_older".into());
-            let frame = view::session_frame(&app, size, "local", None, &hints, 0);
+            let frame = view::session_frame(&app, size, "local", None, 0);
             let label = format!("transcript-history-{}x{}", size.0, size.1);
             failures.extend(compare(
                 &label,
@@ -7617,19 +7747,18 @@ width boundary|t14
     fn running_rows_animate_with_the_injected_clock() {
         let mut app = app(running());
         app.transcript.clock = Some(CLOCK + 160);
-        let frame = view::session_frame(&app, (110, 50), "local", None, &[], 0);
+        let frame = view::session_frame(&app, (110, 50), "local", None, 0);
         let row = frame
             .lines
             .iter()
             .find(|line| line.text.contains("project_audit"))
             .unwrap();
-        assert!(row.text.starts_with("   ..⠦    project_audit"));
+        assert!(row.text.starts_with(" ◦ ..⠦ project_audit"));
         assert!(row.text.trim_end().ends_with("running · 2h 30m"));
     }
 
     #[test]
     fn hidden_thinking_collapses_reasoning_like_the_bun_oracle() {
-        let hints = [("⌃x ⇧u", "usage"), ("⌃p", "commands")];
         let mut failures = Vec::new();
         for (name, messages) in [("reasoning-hidden", reasoning()), ("edges-hidden", edges())] {
             for size in [(110, 50), (80, 24)] {
@@ -7639,7 +7768,7 @@ width boundary|t14
                     .unwrap();
                 app.transcript.clock = Some(CLOCK);
                 app.transcript.still = true;
-                let frame = view::session_frame(&app, size, "local", None, &hints, 0);
+                let frame = view::session_frame(&app, size, "local", None, 0);
                 let label = format!("transcript-{name}-{}x{}", size.0, size.1);
                 failures.extend(compare(
                     &label,
@@ -7653,7 +7782,6 @@ width boundary|t14
 
     #[test]
     fn transcript_cells_match_the_bun_oracle() {
-        let hints = [("⌃x ⇧u", "usage"), ("⌃p", "commands")];
         let mut failures = Vec::new();
         for (name, messages) in [
             ("chat", chat()),
@@ -7675,7 +7803,7 @@ width boundary|t14
                 let mut app = app(messages.clone());
                 app.transcript.clock = Some(CLOCK);
                 app.transcript.still = true;
-                let frame = view::session_frame(&app, size, "local", None, &hints, 0);
+                let frame = view::session_frame(&app, size, "local", None, 0);
                 let label = format!("transcript-{name}-{}x{}", size.0, size.1);
                 failures.extend(compare(
                     &label,
@@ -7689,7 +7817,6 @@ width boundary|t14
 
     #[test]
     fn ungrouped_tools_match_the_bun_oracle() {
-        let hints = [("⌃x ⇧u", "usage"), ("⌃p", "commands")];
         let mut app = app(exploring());
         app.apply_settings(crate::settings::Settings::with(
             json!({"session": {"grouping": "none"}}),
@@ -7697,7 +7824,7 @@ width boundary|t14
         app.transcript.clock = Some(CLOCK);
         app.transcript.still = true;
         let size = (110, 50);
-        let frame = view::session_frame(&app, size, "local", None, &hints, 0);
+        let frame = view::session_frame(&app, size, "local", None, 0);
         let label = "transcript-ungrouped-110x50";
         let failure = compare(
             label,
@@ -7708,8 +7835,101 @@ width boundary|t14
     }
 
     #[test]
+    fn timed_out_questions_read_timed_out_in_warning_ink_and_never_an_answer() {
+        let messages = json!([
+            {"id": "msg_user_1", "type": "user", "text": "Ask", "time": {"created": 1, "consumed": 2}},
+            {"id": "msg_assistant_1", "type": "assistant", "agent": "build", "model": model(),
+                "content": [tool("call_question", "question", json!({"questions": [
+                    {"question": "Which cache layer?", "header": "Cache", "options": [{"label": "Warm"}, {"label": "Cold"}]},
+                    {"question": "Which region?", "header": "Region", "options": [{"label": "East"}]},
+                ]}), json!({"structured": {"answers": [["Warm"], []], "timedOutAfterSeconds": 300}}), 2000)],
+                "finish": "stop", "time": {"created": 2000, "completed": 4000}},
+        ]);
+        for size in [(110, 50), (80, 24)] {
+            let mut app = app(messages.clone());
+            app.transcript.clock = Some(CLOCK);
+            app.transcript.still = true;
+            let frame = view::session_frame(&app, size, "local", None, 0);
+            let text = frame
+                .lines
+                .iter()
+                .map(|line| line.text.as_str())
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert!(!text.contains("(no answer)"), "{size:?}:\n{text}");
+            assert!(
+                !text.contains("Warm\n") && !text.contains("Warm, "),
+                "{size:?}:\n{text}"
+            );
+            let lines = frame
+                .lines
+                .iter()
+                .filter(|line| line.text.contains("(timed out)"))
+                .collect::<Vec<_>>();
+            assert_eq!(lines.len(), 2, "every question reads timed out:\n{text}");
+            for line in lines {
+                let at = crate::terminal::cell_width(
+                    &line.text[..line.text.find("(timed out)").unwrap()],
+                );
+                assert_eq!(
+                    crate::terminal::cells(line, size.0)[at].0.foreground_color,
+                    Some(crate::chrome::WARNING)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_model_switch_reads_one_warning_line_above_the_agent_line() {
+        let messages = json!([
+            {"id": "msg_user_1", "type": "user", "text": "Ask", "time": {"created": 1, "consumed": 2}},
+            {"id": "msg_assistant_1", "type": "assistant", "agent": "build", "model": model(),
+                "reroutes": [{"from": {"providerID": "test", "id": "first-model"}, "model": model(),
+                    "error": {"type": "provider.rate-limit"}}],
+                "content": [{"type": "text", "text": "Done"}],
+                "finish": "stop", "time": {"created": 2000, "completed": 4000}},
+        ]);
+        for size in [(110, 50), (80, 24)] {
+            let mut app = app(messages.clone());
+            app.transcript.clock = Some(CLOCK);
+            app.transcript.still = true;
+            let frame = view::session_frame(&app, size, "local", None, 0);
+            let switch = frame
+                .lines
+                .iter()
+                .position(|line| line.text.contains("↪ Switched from"))
+                .unwrap_or_else(|| panic!("{size:?}: no switch line"));
+            let line = &frame.lines[switch];
+            let entry = frame.lines[switch..switch + 2]
+                .iter()
+                .flat_map(|line| line.text.split_whitespace())
+                .collect::<Vec<_>>()
+                .join(" ");
+            assert!(
+                entry.starts_with(
+                    "↪ Switched from test/First Model to test/Test Model: The provider rate limit was reached."
+                ),
+                "{entry}"
+            );
+            let at = crate::terminal::cell_width(&line.text[..line.text.find('↪').unwrap()]);
+            assert_eq!(
+                crate::terminal::cells(line, size.0)[at].0.foreground_color,
+                Some(crate::chrome::WARNING)
+            );
+            let agent = frame
+                .lines
+                .iter()
+                .position(|line| line.text.contains("Build · "))
+                .unwrap_or_else(|| panic!("{size:?}: no agent line"));
+            assert!(
+                switch < agent,
+                "{size:?}: the switch sits above the agent line"
+            );
+        }
+    }
+
+    #[test]
     fn settled_questions_show_question_and_answer_without_provenance() {
-        let hints = [("⌃x ⇧u", "usage"), ("⌃p", "commands")];
         let sources = [
             json!({"automatic": true}),
             json!({}),
@@ -7737,7 +7957,7 @@ width boundary|t14
                 let mut app = app(messages.clone());
                 app.transcript.clock = Some(CLOCK);
                 app.transcript.still = true;
-                let frame = view::session_frame(&app, size, "local", None, &hints, 0);
+                let frame = view::session_frame(&app, size, "local", None, 0);
                 let text = frame
                     .lines
                     .iter()
@@ -7784,7 +8004,7 @@ width boundary|t14
         let mut app = app(messages);
         app.transcript.clock = Some(CLOCK);
         app.transcript.still = true;
-        let frame = view::session_frame(&app, (110, 50), "local", None, &hints, 0);
+        let frame = view::session_frame(&app, (110, 50), "local", None, 0);
         let cue = frame
             .lines
             .iter()
@@ -7800,7 +8020,6 @@ width boundary|t14
 
     #[test]
     fn lsp_calls_show_action_path_and_result_count() {
-        let hints = [("⌃x ⇧u", "usage"), ("⌃p", "commands")];
         let root = "/tmp/ycoding/palette-keyboard";
         let messages = json!([
             {"id": "msg_user_1", "type": "user", "text": "Find users", "time": {"created": 1, "consumed": 2}},
@@ -7819,7 +8038,7 @@ width boundary|t14
         let mut app = app(messages);
         app.transcript.clock = Some(CLOCK);
         app.transcript.still = true;
-        let frame = view::session_frame(&app, (110, 50), "local", None, &hints, 0);
+        let frame = view::session_frame(&app, (110, 50), "local", None, 0);
         let text = frame
             .lines
             .iter()

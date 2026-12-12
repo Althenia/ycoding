@@ -50,7 +50,10 @@ async fn returns_generated_text_for_an_idle_session_and_records_prompt_usage_wit
             .await;
         assert_eq!(result.as_deref(), Some(DRAFT));
         assert_eq!(f.provider.seen().len(), 1);
-        assert!(f.helper_system(0).contains("Output only the prompt text"));
+        assert!(
+            f.helper_system(0)
+                .contains(ycoding_core::resources::agent::prompts::PROMPT.trim())
+        );
         let message = f.helper_message(0);
         assert_eq!(text(&field(&message, "mode")), "start");
         assert_eq!(text(&field(&message, "intent")), "Cover the regression");

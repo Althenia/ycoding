@@ -40,9 +40,14 @@ async function click(page: Page, selector: string) {
 async function type(page: Page, text: string) {
   for (const character of text) await page.pressKey(character, "Key", character.charCodeAt(0), character)
 }
-const greenDominant = (color: string) => {
+const cobaltDominant = (color: string) => {
   const [red, green, blue] = (color.match(/[\d.]+/g) ?? []).slice(0, 3).map(Number)
-  return green! > red! && green! > blue!
+  return blue! > red! && blue! > green!
+}
+const openSessionsSheet = async (page: Page) => {
+  await wait(page, `document.querySelector('.top-bar__switcher') !== null`)
+  await click(page, ".top-bar__switcher")
+  await wait(page, `document.querySelector('.overlay--sessions-sheet .destinations__item') !== null`)
 }
 const luminance = (color: string) => {
   const [red, green, blue] = (color.match(/[\d.]+/g) ?? []).slice(0, 3).map((value) => Number(value) / 255).map((value) => value <= 0.04045 ? value / 12.92 : ((value + 0.055) / 1.055) ** 2.4)
@@ -94,6 +99,10 @@ describe("composer", () => {
       await page.pressKey("ArrowDown", "ArrowDown", 40)
       expect(await page.evaluate(`document.activeElement.textContent`)).not.toEqual(first)
       await page.pressKey("Tab", "Tab", 9)
+      await wait(page, `document.querySelector('[role="tooltip"]') !== null`)
+      await page.pressEscape()
+      await wait(page, `document.querySelector('[role="tooltip"]') === null`)
+      expect(await page.evaluate(`document.activeElement !== ${toggle} && ${toggle}.getAttribute('aria-expanded') === 'true' && document.getElementById(${toggle}.getAttribute('aria-controls')).contains(document.activeElement)`)).toBe(true)
       await page.pressEscape()
       expect(await page.evaluate(`document.activeElement === ${toggle} && ${toggle}.getAttribute('aria-expanded') === 'false'`)).toBe(true)
       await page.setCoarsePointer(false)
@@ -209,7 +218,7 @@ describe("composer", () => {
     } finally { await page.close() }
   }, 30_000)
 
-  test("send, composer focus, user bubble, working dots and active Chat pill use the green accent", async () => {
+  test("send, composer focus, user bubble, working dots and the current view use the cobalt accent", async () => {
     const page = await browser!.openPage()
     try {
       for (const scheme of ["dark", "light"] as const) {
@@ -220,16 +229,19 @@ describe("composer", () => {
         await page.evaluate(`document.documentElement.dataset.theme = ${JSON.stringify(scheme)}; window.composerSetStatus('running'); window.composerSetMessages([{ kind: "user", id: "msg_manual", text: "Manual question", state: "consumed", delivery: "steer", created: 1 }])`)
         await wait(page, `document.querySelector('.transcript-message__bubble') !== null`)
         await click(page, ".mini-composer__mount .composer__input")
-        const colors = decodeRecord(await page.evaluate(`(() => { const style = (selector, property) => { const node = document.querySelector(selector); return node ? getComputedStyle(node)[property] : '' }; const typing = document.querySelector('.transcript-activity__typing span'); return { send: style('.mini-composer__send', 'backgroundColor'), bubble: style('.transcript-message__bubble', 'backgroundColor'), focus: style('.mini-composer__mount .composer__row', 'borderTopColor'), attach: style('.mini-composer__mount .composer__attach', 'color'), typing: typing ? getComputedStyle(typing).backgroundColor : '' } })()`))
-        for (const key of ["send", "bubble", "focus", "attach"]) expect(greenDominant(decodeString(colors[key])), `${scheme} ${key} ${colors[key]}`).toBe(true)
-        if (decodeString(colors["typing"]) !== "") expect(greenDominant(decodeString(colors["typing"])), `${scheme} working dots`).toBe(true)
+        await type(page, "Draft")
+        await wait(page, `document.querySelector('.mini-composer__send:not(:disabled)') !== null`)
+        const colors = decodeRecord(await page.evaluate(`(() => { const style = (selector, property, pseudo) => { const node = document.querySelector(selector); return node ? getComputedStyle(node, pseudo)[property] : '' }; const typing = document.querySelector('.transcript-activity__typing span'); return { send: style('.mini-composer__send', 'color'), fill: style('.mini-composer__send', 'backgroundColor'), bubble: style('.transcript-message__bubble', 'backgroundColor'), focus: style('.mini-composer__mount .composer__body', 'borderTopColor'), bar: style('.mini-composer__mount .composer__body', 'backgroundColor', '::before'), typing: typing ? getComputedStyle(typing).backgroundColor : '' } })()`))
+        expect(decodeString(colors["fill"]), `${scheme} send stays plain text`).toBe("rgba(0, 0, 0, 0)")
+        for (const key of ["send", "bubble", "focus", "bar"]) expect(cobaltDominant(decodeString(colors[key])), `${scheme} ${key} ${colors[key]}`).toBe(true)
+        if (decodeString(colors["typing"]) !== "") expect(cobaltDominant(decodeString(colors["typing"])), `${scheme} working dots`).toBe(true)
         await page.navigate(shell(`&theme=${scheme}`))
-        await wait(page, `document.querySelector('.activity-bar__item[aria-current="page"]') !== null`)
-        const pill = decodeRecord(await page.evaluate(`(() => { const active = document.querySelector('.activity-bar__item[aria-current="page"]'); const style = getComputedStyle(active); const inset = getComputedStyle(active, '::before'); return { background: style.backgroundColor, color: style.color, insetWidth: inset.inlineSize, insetColor: inset.backgroundColor } })()`))
-        expect(greenDominant(decodeString(pill["background"])), `${scheme} chat pill ${pill["background"]}`).toBe(true)
-        expect(greenDominant(decodeString(pill["color"])), `${scheme} chat pill text ${pill["color"]}`).toBe(true)
-        expect(pill["insetWidth"]).toBe("2px")
-        expect(greenDominant(decodeString(pill["insetColor"])), `${scheme} leading current marker`).toBe(true)
+        await wait(page, `document.querySelector('.atelier-tabs__tab[aria-selected="true"]') !== null`)
+        await wait(page, `document.querySelector('.atelier-tabs__indicator--ready') !== null && document.querySelector('.atelier-tabs__indicator').getAnimations().length === 0`)
+        const current = decodeRecord(await page.evaluate(`(() => { const tab = document.querySelector('.atelier-tabs__tab[aria-selected="true"]'), indicator = document.querySelector('.atelier-tabs__indicator'), t = tab.getBoundingClientRect(), i = indicator.getBoundingClientRect(); return { color: getComputedStyle(tab).color, underline: getComputedStyle(indicator).backgroundColor, under: Math.abs(i.left - t.left) <= 1 && Math.abs(i.width - t.width) <= 1 && i.height >= 1.5 } })()`))
+        expect(cobaltDominant(decodeString(current["color"])), `${scheme} current view text ${current["color"]}`).toBe(true)
+        expect(decodeBoolean(current["under"]), `${scheme} current view underline sits under the selected tab`).toBe(true)
+        expect(cobaltDominant(decodeString(current["underline"])), `${scheme} current view underline ${current["underline"]}`).toBe(true)
       }
     } finally { await page.close() }
   }, 60_000)
@@ -275,7 +287,7 @@ describe("composer", () => {
       expect(decodeNumber(picker["groups"])).toBeGreaterThanOrEqual(2)
       expect(decodeString(picker["overflow"])).toBe("auto")
       expect(decodeString(picker["ringStyle"])).toBe("solid")
-      expect(greenDominant(decodeString(picker["ring"])), decodeString(picker["ring"])).toBe(true)
+      expect(cobaltDominant(decodeString(picker["ring"])), decodeString(picker["ring"])).toBe(true)
       expect(decodeNumber(picker["top"])).toBeGreaterThanOrEqual(0)
       expect(decodeNumber(picker["bottom"])).toBeLessThanOrEqual(900)
     } finally { await page.close() }
@@ -354,7 +366,7 @@ describe("transcript", () => {
       expect(decodeString(read["state"])).toBe("read")
       expect(decodeBoolean(read["double"])).toBe(true)
       expect(decodeString(read["label"])).toBe("Read by YCoding")
-      expect(greenDominant(decodeString(read["color"]))).toBe(true)
+      expect(cobaltDominant(decodeString(read["color"]))).toBe(true)
       expect(contrast(decodeString(read["color"]), decodeString(done["canvas"]))).toBeGreaterThanOrEqual(3)
       expect(decodeString(read["hint"])).toMatch(/Read by YCoding · .*\d/)
       expect(decodeBoolean(done["visibleTime"])).toBe(false)
@@ -412,31 +424,33 @@ describe("workspace shell", () => {
     } finally { await page.close() }
   }, 30_000)
 
-  test("rail items stay legible on hover in both themes", async () => {
+  test("workspace destinations in the Sessions sheet stay legible on hover in both themes", async () => {
     const page = await browser!.openPage()
     try {
       for (const scheme of ["dark", "light"] as const) {
         await page.setColorScheme(scheme)
         await page.setViewport(1440, 900)
         await page.navigate(shell(`&theme=${scheme}`))
-        await wait(page, `document.querySelectorAll('.activity-bar__item').length >= 5`)
-        const ids = decodeArray(decodeString)(await page.evaluate(`[...document.querySelectorAll('.activity-bar__item')].map((item) => item.dataset.destination)`))
+        await openSessionsSheet(page)
+        await wait(page, `document.querySelectorAll('.overlay--sessions-sheet .destinations__item').length >= 5`)
+        const ids = decodeArray(decodeString)(await page.evaluate(`[...document.querySelectorAll('.overlay--sessions-sheet .destinations__item')].map((item) => item.dataset.destination)`))
         for (const id of ids) {
-          const selector = `.activity-bar__item[data-destination="${id}"]`
+          const selector = `.overlay--sessions-sheet .destinations__item[data-destination="${id}"]`
           const at = await point(page, selector)
           await page.mouse("mouseMoved", decodeNumber(at["x"]), decodeNumber(at["y"]))
           await Bun.sleep(300)
           const measured = decodeRecord(await page.evaluate(`(() => {
-            const item = document.querySelector(${JSON.stringify(selector)}), label = item.querySelector('.activity-bar__label'), badge = item.querySelector('.activity-bar__badge');
-            const box = label.getBoundingClientRect(), icon = item.querySelector('.activity-bar__glyph svg').getBoundingClientRect(), outer = item.getBoundingClientRect();
-            const center = rect => (rect.left + rect.right) / 2;
-            return { hovered: item.matches(':hover'), background: getComputedStyle(item).backgroundColor, label: getComputedStyle(label).color, badge: badge ? [getComputedStyle(badge).color, getComputedStyle(badge).backgroundColor] : null, inside: box.left >= outer.left - 1 && box.right <= outer.right + 1 && box.top >= outer.top - 1 && box.bottom <= outer.bottom + 1, badgeInside: badge ? badge.getBoundingClientRect().right <= outer.right + 1 : true, aligned: Math.abs(center(box) - center(icon)) <= 0.5 && box.top >= icon.bottom };
+            const item = document.querySelector(${JSON.stringify(selector)}), label = item.querySelector('.destinations__label'), badge = item.querySelector('.destinations__badge');
+            const box = label.getBoundingClientRect(), icon = item.querySelector(':scope > svg').getBoundingClientRect(), outer = item.getBoundingClientRect();
+            const middle = rect => (rect.top + rect.bottom) / 2;
+            const backdrop = (node) => { for (let current = node; current; current = current.parentElement) { const color = getComputedStyle(current).backgroundColor; if (!/^rgba\\(.*, 0\\)$/.test(color) && color !== 'transparent') return color } return getComputedStyle(document.documentElement).backgroundColor };
+            return { hovered: item.matches(':hover'), background: backdrop(item), label: getComputedStyle(label).color, badge: badge ? [getComputedStyle(badge).color, backdrop(badge)] : null, inside: box.left >= outer.left - 1 && box.right <= outer.right + 1 && box.top >= outer.top - 1 && box.bottom <= outer.bottom + 1, badgeInside: badge ? badge.getBoundingClientRect().right <= outer.right + 1 : true, aligned: icon.width === 0 && icon.height === 0 && middle(box) > outer.top && middle(box) < outer.bottom };
           })()`))
           expect(decodeBoolean(measured["hovered"])).toBe(true)
           expect(contrast(decodeString(measured["label"]), decodeString(measured["background"])), `${scheme} ${id} label`).toBeGreaterThanOrEqual(4.5)
           expect(decodeBoolean(measured["inside"]), `${scheme} ${id} label inside`).toBe(true)
           expect(decodeBoolean(measured["badgeInside"]), `${scheme} ${id} badge inside`).toBe(true)
-          expect(decodeBoolean(measured["aligned"]), `${scheme} ${id} icon and label share a column`).toBe(true)
+          expect(decodeBoolean(measured["aligned"]), `${scheme} ${id} reads as a text-only destination with its label centered in the row`).toBe(true)
           if (measured["badge"] !== null) {
             const [color, background] = decodeArray(decodeString)(measured["badge"])
             expect(contrast(color!, background!), `${scheme} ${id} badge`).toBeGreaterThanOrEqual(4.5)
@@ -446,50 +460,23 @@ describe("workspace shell", () => {
     } finally { await page.close() }
   }, 60_000)
 
-  test("session rows and rail items activate on the first real click, even with the search field focused", async () => {
+  test("session rows and workspace destinations activate on the first real click, even with the search field focused", async () => {
     const page = await browser!.openPage()
     try {
       await page.setViewport(1440, 900)
       await page.navigate(shell())
-      await wait(page, `document.querySelector('.workspace__rail [data-session-id="ses_running"]') !== null`)
-      await click(page, '.workspace__rail input[aria-label="Search sessions"]')
+      await openSessionsSheet(page)
+      await wait(page, `document.querySelector('.overlay--sessions-sheet [data-session-id="ses_running"]') !== null`)
+      await click(page, '.overlay--sessions-sheet input[aria-label="Search sessions"]')
       expect(decodeString(await page.evaluate(`document.activeElement.getAttribute('aria-label')`))).toBe("Search sessions")
-      await click(page, '.workspace__rail [data-session-id="ses_running"]')
-      await wait(page, `document.querySelector('.session-row--active')?.dataset.sessionId === 'ses_running'`)
-      expect(decodeString(await page.evaluate(`location.search`))).toContain("ses_running")
-      await click(page, '.activity-bar__item[data-destination="projects"]')
+      await click(page, '.overlay--sessions-sheet [data-session-id="ses_running"]')
+      await wait(page, `document.querySelector('.overlay--sessions-sheet') === null && location.search.includes('ses_running')`)
+      await openSessionsSheet(page)
+      await click(page, '.overlay--sessions-sheet .destinations__item[data-destination="projects"]')
       await wait(page, `location.pathname === '/remote/projects'`)
-      await click(page, '.activity-bar__item[data-destination="sessions"]')
+      await openSessionsSheet(page)
+      await click(page, '.overlay--sessions-sheet .destinations__item[data-destination="sessions"]')
       await wait(page, `location.pathname === '/remote/sessions'`)
-    } finally { await page.close() }
-  }, 30_000)
-
-  test("the session-list toggle in the header collapses the list to full width, reopens it and persists across reloads", async () => {
-    const page = await browser!.openPage()
-    try {
-      await page.setViewport(1440, 900)
-      await page.navigate(shell())
-      await page.evaluate(`localStorage.removeItem('ycoding.remote.desktopRailCollapsed')`)
-      await page.navigate(shell())
-      await wait(page, `document.querySelector('.workspace__topbar .session-list-toggle') !== null`)
-      const toggle = ".workspace__topbar .session-list-toggle"
-      const read = async () => decodeRecord(await page.evaluate(`(() => { const button = document.querySelector(${JSON.stringify(toggle)}); const rail = document.querySelector('.workspace__rail'); const railStyle = getComputedStyle(rail); return { label: button.getAttribute('aria-label'), expanded: button.getAttribute('aria-expanded'), controls: button.getAttribute('aria-controls'), railWidth: rail.getBoundingClientRect().width, railHidden: rail.getAttribute('aria-hidden') === 'true', railInert: rail.inert, railOpacity: Number(railStyle.opacity), mainWidth: document.querySelector('.workspace__main').getBoundingClientRect().width, toggleVisible: button.getBoundingClientRect().width >= 44, controlled: document.getElementById(button.getAttribute('aria-controls')) !== null } })()`))
-      const open = await read()
-      expect(open).toMatchObject({ label: "Hide session list", expanded: "true", controls: "session-rail", railHidden: false, railInert: false, railOpacity: 1, toggleVisible: true, controlled: true })
-      expect(decodeNumber(open["railWidth"])).toBeGreaterThan(200)
-      await click(page, toggle)
-      await wait(page, `document.querySelector('.app--rail-collapsed') !== null && Number(getComputedStyle(document.querySelector('.workspace__rail')).opacity) === 0`)
-      const closed = await read()
-      expect(closed).toMatchObject({ label: "Show session list", expanded: "false", railHidden: true, railInert: true, railOpacity: 0, toggleVisible: true })
-      expect(decodeNumber(closed["mainWidth"])).toBe(decodeNumber(open["mainWidth"]))
-      await page.navigate(shell())
-      await wait(page, `document.querySelector('.workspace__topbar .session-list-toggle') !== null`)
-      expect(await read()).toMatchObject({ label: "Show session list", railHidden: true, railInert: true, railOpacity: 0 })
-      await click(page, toggle)
-      await wait(page, `document.querySelector('.app--rail-collapsed') === null && Number(getComputedStyle(document.querySelector('.workspace__rail')).opacity) === 1`)
-      const reopened = await read()
-      expect(reopened).toMatchObject({ label: "Hide session list", expanded: "true", railHidden: false, railInert: false, railOpacity: 1 })
-      expect(decodeNumber(reopened["railWidth"])).toBeGreaterThan(200)
     } finally { await page.close() }
   }, 30_000)
 })
@@ -575,8 +562,8 @@ describe("pending tray", () => {
       await page.evaluate(`window.remoteSetPendingInputs(${JSON.stringify(rows)}); void 0`)
       await wait(page, `document.querySelector('.pending-tray__toggle') !== null`)
       const collapsed = decodeRecord(await page.evaluate(`(() => {
-        const tray = document.querySelector('.pending-tray'), toggle = tray.querySelector('.pending-tray__toggle'), input = document.querySelector('.composer-resident .composer__input')
-        const t = tray.getBoundingClientRect(), i = input.getBoundingClientRect()
+        const tray = document.querySelector('.pending-tray'), toggle = tray.querySelector('.pending-tray__toggle'), card = document.querySelector('.composer-resident .mini-composer__input-wrap')
+        const t = tray.getBoundingClientRect(), i = card.getBoundingClientRect()
         return { expanded: toggle.getAttribute('aria-expanded'), text: toggle.innerText, list: tray.querySelector('.pending-tray__list') !== null, gap: i.top - t.bottom, trayWidth: t.width, inputWidth: i.width, shadow: getComputedStyle(tray).boxShadow, preview: getComputedStyle(tray.querySelector('.pending-tray__preview')).textOverflow, label: tray.getAttribute('aria-label') }
       })()`))
       expect(collapsed).toMatchObject({ expanded: "false", list: false, preview: "clip", label: "Pending messages" })
@@ -763,7 +750,7 @@ describe("markdown", () => {
         await page.evaluate(`document.documentElement.dataset.theme = ${JSON.stringify(scheme)}`)
         await page.evaluate(`window.composerSetMessages([${JSON.stringify(assistant)}])`)
         await wait(page, `document.querySelectorAll('.transcript-md__code').length === 3`)
-        expect(decodeString(await page.evaluate(`getComputedStyle(document.documentElement).getPropertyValue('--yc-plane-canvas').trim()`))).toBe(scheme === "dark" ? "#191f19" : "#fffaf0")
+        expect(decodeString(await page.evaluate(`getComputedStyle(document.documentElement).getPropertyValue('--yc-plane-canvas').trim()`))).toBe(scheme === "dark" ? "#111622" : "#f6f3ec")
         const colors = decodeRecord(await page.evaluate(`(() => {
           const card = document.querySelector('.transcript-md__code'), head = card.querySelector('.transcript-md__code-head')
           const spans = {}

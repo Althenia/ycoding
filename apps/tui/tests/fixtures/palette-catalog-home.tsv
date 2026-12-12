@@ -4,15 +4,16 @@ Session	New session		⌃x n	/new /clear
 Session	Manage workspaces			/workspaces
 Session	Open editor		⌃x e	/editor
 Session	Generate prompt	Draft a prompt from a rough intent		/prompt
-Session	Set autonomous goal			/goal
-Session	Set approval mode to Always Ask			/always-ask
-Session	Set approval mode to Approve for me			/approve-for-me
-Session	Set approval mode to Auto			/auto
-Session	Toggle deferred reviews			/defer
-Session	Toggle execution sandbox			/sandbox
 Session	Daybreak: off (cycle off→blue→red, /daybreak blue|red|off)			/daybreak
 Session	Move session	Move to another project dir		/move
 Session	Connect Chrome			
+Autonomy	Set autonomous goal			/goal
+Autonomy	Set approval mode to Always Ask			/always-ask
+Autonomy	Set approval mode to Approve for me			/approve-for-me
+Autonomy	Set approval mode to Auto			/auto
+Autonomy	Toggle deferred reviews			/defer
+Autonomy	Toggle execution sandbox			/sandbox
+Usage	Usage	tokens, cost and quota	⌃x ⇧u	/usage
 Agent	Switch model		⌃x m	/models /mo
 Agent	Model cycle	Next recently used model	f2	
 Agent	Model cycle reverse	Previous recently used model	shift+f2	

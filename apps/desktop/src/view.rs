@@ -25,15 +25,6 @@ pub trait PageLabel {
     fn label(self) -> &'static str;
 }
 
-pub const ACTIVITY_DESTINATIONS: [Page; 6] = [
-    Page::Chat,
-    Page::Team,
-    Page::Projects,
-    Page::Workspaces,
-    Page::Usage,
-    Page::Settings,
-];
-
 #[derive(Default)]
 pub struct ConnectionEditor {
     pub mode: Mode,
@@ -1968,14 +1959,6 @@ pub fn rail_status(
     match read {
         Read::Failed(_) => Err("Sessions could not be read. Check the connection and refresh."),
         _ => visible(read, revision).ok_or("Loading Sessions…"),
-    }
-}
-
-pub fn rail_toggle_label(collapsed: bool) -> &'static str {
-    if collapsed {
-        "Show session list"
-    } else {
-        "Hide session list"
     }
 }
 

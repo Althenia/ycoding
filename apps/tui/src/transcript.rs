@@ -1776,7 +1776,10 @@ mod tests {
         sync(&mut view, 14, &["msg_latest", "msg_new"]);
         assert!(view.find("msg_paged").is_some());
         assert!(view.before.is_none());
-        assert!(view.find("msg_aged_out").is_none());
+        assert!(
+            view.find("msg_aged_out").is_some(),
+            "a contiguous resident prefix stays as older history"
+        );
         assert_eq!(view.find("msg_promoted").unwrap()["text"], "admitted text");
         assert!(view.pending("msg_promoted").is_none());
         assert!(view.find("msg_deleted").is_some());
@@ -1792,8 +1795,21 @@ mod tests {
         );
         assert!(view.find("msg_deleted").is_none());
         sync(&mut view, 16, &["msg_after"]);
-        assert!(view.find("msg_promoted").is_none());
-        assert!(view.find("msg_paged").is_some());
+        assert_eq!(
+            view.messages
+                .iter()
+                .filter_map(|message| field(message, "id"))
+                .collect::<Vec<_>>(),
+            [
+                "msg_paged",
+                "msg_aged_out",
+                "msg_latest",
+                "msg_new",
+                "msg_promoted",
+                "msg_after"
+            ],
+            "a contiguous refresh keeps the resident prefix once and drops the deleted input"
+        );
     }
 
     #[test]

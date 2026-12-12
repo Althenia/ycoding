@@ -3,15 +3,16 @@ import { declarationsWhere, parseStylesheet } from "../../styles/css-rules"
 
 const composer = await Bun.file(new URL("./composer.css", import.meta.url)).text().then((source) => parseStylesheet("composer.css", source))
 const base = (header: string) => declarationsWhere(composer, (rule) => rule.header === header && rule.conditions.length === 0)
+const toolbarSource = await Bun.file(new URL("./composer-toolbar.tsx", import.meta.url)).text()
 const wide = (header: string) => declarationsWhere(composer, (rule) => rule.header === header && rule.conditions.includes("@media (min-width: 768px)"))
-const fine = (header: string) => declarationsWhere(composer, (rule) => rule.header === header && rule.conditions.includes("@media (min-width: 768px) and (pointer: fine)"))
 
-test("composer actions have a single in-flow line and overflow does not add a row", async () => {
-  const toolbar = await Bun.file(new URL("./composer-toolbar.css", import.meta.url)).text().then(source => parseStylesheet("composer-toolbar.css", source))
-  const rule = (header: string) => declarationsWhere(toolbar, rule => rule.header === header && rule.conditions.length === 0)
-  expect(rule(".composer-toolbar")).toMatchObject({ display: "flex", "min-inline-size": "0" })
-  expect(rule(".composer-toolbar__trailing")["margin-inline-start"]).toBe("auto")
-  expect(rule('.composer-toolbar[data-overflow="true"] > .composer-toolbar__secondary')).toMatchObject({ position: "absolute", "max-inline-size": "100%" })
+test("the status footer row is one in-flow line whose wrappers flatten into it", () => {
+  expect(base(".composer-toolbar")).toMatchObject({ display: "flex", "min-inline-size": "0" })
+  expect(base(".composer-toolbar__items")).toMatchObject({ display: "flex", "flex-wrap": "nowrap", overflow: "hidden" })
+  expect(base(".composer .composer-toolbar__items :is(.composer__control-set, .composer__summary, .composer__footer-tail, .session-status), .composer .composer-toolbar__items .session-status__modes").display).toBe("contents")
+  expect(base(".composer.composer--footer .composer__controls")).toMatchObject({ "border-block-start": "var(--yc-border-width) solid var(--yc-line-divider)", background: "var(--yc-plane-chrome)" })
+  expect(toolbarSource).toContain('class="composer-toolbar" role="group" aria-label="Session controls"')
+  expect(source).toContain("controls={<ComposerToolbar ")
 })
 
 test("explicit motion off stops reasoning sparkles", () => {
@@ -31,9 +32,10 @@ test("the speed trend uses the wide layout breakpoint", () => {
   expect(declarationsWhere(composer, rule => rule.header === ".composer__speed-trend" && rule.conditions.includes("@media (min-width:1280px)")).display).toBe("inline")
 })
 
-test("the expanded dock follows the floating card at its end edge and the collapsed handle is a raised floating pill in flow", () => {
+test("the expanded dock sits above the card at its end edge so the status footer stays last, and the collapsed handle is a raised floating pill in flow", () => {
   expect(base(".composer")).toMatchObject({ display: "flex", "flex-direction": "column" })
   expect(base(".composer__dock")).toMatchObject({ position: "static", order: "1", "align-self": "end" })
+  expect(base(".composer:not(.composer--collapsed) .composer__dock")).toMatchObject({ order: "-1", margin: "0" })
   expect(base(".composer__dock").position).not.toBe("absolute")
   expect(base(".composer--collapsed .composer__dock")).toMatchObject({
     position: "relative",
@@ -42,26 +44,22 @@ test("the expanded dock follows the floating card at its end edge and the collap
     "min-block-size": "var(--yc-hit-min)",
     border: "1px solid var(--yc-line-field)",
     "border-radius": "var(--yc-radius-composer)",
-    background: "var(--yc-plane-raised)",
+    background: "var(--yc-plane-sheet)",
     "box-shadow": "var(--yc-elevation-float)",
   })
   expect(base(".composer__dock-toggle")).toMatchObject({ "min-inline-size": "var(--yc-hit-min)", "min-block-size": "var(--yc-hit-min)" })
 })
 
-test("the composer is one flat rounded card whose borderless draft sits above a chip bar and whose border carries focus", () => {
-  expect(base(".composer .composer__row")).toMatchObject({
-    padding: "var(--yc-space-2) var(--yc-space-3)",
-    border: "1px solid var(--yc-line-field)",
-    "border-radius": "var(--yc-radius-composer)",
-    background: "var(--yc-plane-raised)",
-    "box-shadow": "none",
-  })
+test("the composer card is one raised text-only sheet with a cobalt leading bar whose border carries focus", () => {
+  const row = base(".composer .composer__row, .composer .composer__row:has(.composer__input:focus)")
+  expect(row).toMatchObject({ padding: "0", border: "0", background: "transparent", "box-shadow": "none" })
+  expect(base(".composer .composer__body")).toMatchObject({ border: "var(--yc-border-width) solid var(--yc-line-field)", "border-radius": "var(--yc-radius-composer)", "box-shadow": "var(--yc-elevation-raised)" })
+  expect(base(".composer .composer__body::before")).toMatchObject({ "inline-size": "3px", background: "var(--yc-accent-graphic)" })
+  expect(base(".composer .composer__row:has(.composer__input:focus-visible) .composer__body")["border-color"]).toBe("var(--yc-accent-line)")
   expect(composer.rules.some((rule) => rule.header.includes('[data-theme="dark"] .composer .composer__row'))).toBe(false)
-  expect(base(".composer .composer__row:has(.composer__input:focus)")["border-color"]).toBe("var(--yc-focus)")
   expect(base(".mini-composer__input-wrap")).toMatchObject({ border: "0", "border-radius": "0", background: "transparent", padding: "0" })
   expect(composer.rules.some((rule) => rule.header.includes(".mini-composer__input-wrap:focus-within"))).toBe(false)
   expect(base(".composer__input, .composer__input:focus-visible")).toMatchObject({ border: "0", background: "transparent", "box-shadow": "none" })
-  expect(wide(".composer .composer__row")).toMatchObject({ gap: "10px", padding: "var(--yc-space-3) 14px" })
   expect(wide(".composer .composer__controls")["padding-block-start"]).toBe("0")
 })
 
@@ -69,24 +67,16 @@ test("the attachment disclosure stays available to assistive technology without 
   expect(source).toContain('class="composer__attachment-disclosure visually-hidden"')
   expect(composer.rules.some((rule) => rule.header.includes("composer__attachment-disclosure"))).toBe(false)
   expect(source).toContain('aria-description="Attaches files chosen in this browser')
-  expect(source).toContain('<Icon name="paperclip" size={16} />')
+  expect(source).toContain(">attach</button>")
   expect(source).not.toMatch(/\stitle=/)
 })
 
-test("wide chip bar reads attach, agent and model as six-pixel mono chips beside a brand send circle", () => {
-  const chips = (condition: string) => declarationsWhere(composer, (rule) => rule.header.startsWith(".composer .composer__controls :is(") && rule.header.includes(".model-control__trigger") && rule.header.includes(".mini-picker__trigger") && rule.conditions.includes(condition))
-  const wideChips = chips("@media (min-width: 768px)")
-  expect(wideChips).toMatchObject({ "border-radius": "var(--yc-radius-control)", border: "1px solid var(--yc-line-subtle)", background: "var(--yc-plane-hover)", font: "var(--yc-weight-regular) var(--yc-size-2xs)/var(--yc-leading-2xs) var(--yc-font-mono)" })
-  expect(chips("@media (min-width: 768px) and (pointer: fine)")).toMatchObject({ "block-size": "28px", "min-block-size": "28px" })
-  expect(fine(".composer .composer__controls :is(.mini-composer__send, .mini-composer__interrupt)")).toMatchObject({ "inline-size": "28px", "block-size": "28px" })
-  expect(fine(".composer .composer__controls :is(.composer__attach, .composer__delivery-toggle, .composer__context-trigger)")).toMatchObject({ "inline-size": "24px", "block-size": "24px" })
-  expect(wide(".composer .composer__controls").gap).toBe("6px")
-  expect(wideChips["padding-inline"]).toBe("6px")
-  expect(wide(".composer .composer__controls .mini-picker__trigger > svg:first-child:not(:last-child)").display).toBe("none")
-  expect(composer.rules.some((rule) => rule.header === ".composer .composer__row" && Object.keys(rule.declarations).some((property) => property.startsWith("transition")))).toBe(false)
-  expect(base(".composer__attach")).toMatchObject({ background: "transparent", color: "var(--yc-green-ink)" })
-  expect(base(".mini-composer__send")).toMatchObject({ background: "var(--yc-green-solid)", color: "var(--yc-on-green)" })
-  expect(base(".mini-composer__send:disabled").opacity).toBe(".45")
+test("attach, steer or queue and send or interrupt are plain mono text actions inside the card, before the footer pickers", () => {
+  expect(base(".composer .composer__actions > button")).toMatchObject({ padding: "0", border: "0", "border-radius": "0", background: "transparent", font: "var(--yc-weight-regular) var(--yc-size-2xs)/var(--yc-leading-2xs) var(--yc-font-mono)" })
+  expect(base(".composer .composer__actions > .mini-composer__interrupt").color).toBe("var(--yc-danger-ink)")
+  expect(base('.composer .composer__actions > :is(button[aria-pressed="true"], .mini-composer__send:not(:disabled)), .composer .composer__actions > .mini-composer__send:not(:disabled) kbd').color).toBe("var(--yc-accent-ink)")
+  expect(composer.rules.some((rule) => rule.header.includes(".mini-composer__send") && rule.declarations.background === "var(--yc-accent-solid)")).toBe(false)
+  expect(source).toContain("<kbd>esc</kbd> interrupt")
   const controls = source.slice(source.indexOf('class="composer__attach"'))
   const order = ['label="Agent"', "<ModelControl", 'class="composer__context"'].map((marker) => controls.indexOf(marker))
   expect(order.every((index) => index >= 0)).toBe(true)
@@ -109,10 +99,9 @@ test("content-level light-mode pickers keep their strong outline while attach st
   expect(composer.rules.some((rule) => rule.header.includes(':root[data-theme="light"] .composer__attach'))).toBe(false)
 })
 
-test("pickers, summary trigger and action buttons are pills", () => {
-  for (const header of [".mini-picker__trigger,.model-control__trigger", ".composer__mobile-trigger", ".composer__attach,.composer__delivery-toggle,.mini-composer__send,.mini-composer__interrupt"]) {
-    expect({ header, radius: base(header)["border-radius"] }).toEqual({ header, radius: "var(--yc-radius-pill)" })
-  }
+test("footer pickers and status triggers read as plain text with no chip", () => {
+  const items = declarationsWhere(composer, (rule) => rule.header.startsWith(".composer .composer-toolbar__items :is(.mini-picker__trigger, .model-control__trigger") && rule.conditions.length === 0 && "background" in rule.declarations)
+  expect(items).toMatchObject({ border: "0", background: "transparent" })
 })
 
 test("below 768px the floating card keeps an 8px inset from the scroller edges and the safe area", () => {
@@ -125,7 +114,7 @@ test("in a selected conversation the composer floats over the transcript, which 
   expect(base(floating)).toMatchObject({ "z-index": "2", "pointer-events": "none" })
   expect(base(".composer-resident .composer > *")["pointer-events"]).toBe("auto")
   expect(base(`${floating} .composer`).background).toBeUndefined()
-  expect(base(`${floating} .composer:not(.composer--collapsed) .composer__dock-toggle`)).toMatchObject({ "border-radius": "var(--yc-radius-pill)", background: "var(--yc-plane-raised)" })
+  expect(base(`${floating} .composer:not(.composer--collapsed) .composer__dock-toggle`)).toMatchObject({ "border-radius": "var(--yc-radius-pill)", background: "var(--yc-plane-recess)" })
   expect(source).toContain("--yc-composer-reserve")
   expect(base(".composer.composer--metadata-in-transcript")["padding-block"]).toBe("var(--yc-space-1) max(var(--yc-space-4), env(safe-area-inset-bottom))")
 })
@@ -169,7 +158,7 @@ test("the desktop companion does not change composer layout rules", () => {
 })
 
 test("below 768px the overflow popover uses the combined agent and model picker", () => {
-  expect(phoneRule(".composer--phone-summary .composer__control-set")).toMatchObject({ display: "none" })
+  expect(phoneRule(".composer.composer--phone-summary .composer-toolbar__items .composer__control-set > :not(.composer__context)")).toMatchObject({ display: "none" })
   expect(composer.rules.some((rule) => rule.conditions.some((condition) => condition.includes("479px")) && rule.header.includes(".mini-composer__mount"))).toBe(false)
 })
 

@@ -28,9 +28,9 @@ test("new chat retains its draft across navigation and preserves it when choosin
         describedByMatches: repo.getAttribute('aria-describedby') === helper.id && helper.id.length > 0,
         badge: repo.querySelector('.mini-picker__badge')?.textContent?.trim() ?? null,
         compact: repo.getBoundingClientRect().width < card.getBoundingClientRect().width / 2,
-        neutralFill: repoStyle.backgroundColor !== sendStyle.backgroundColor && repoStyle.borderColor !== sendStyle.backgroundColor,
+        plainText: repoStyle.backgroundColor === 'rgba(0, 0, 0, 0)' && sendStyle.backgroundColor === 'rgba(0, 0, 0, 0)',
       };
-    })()`)).toEqual({ ariaRequired: "true", describedByMatches: true, badge: "Required", compact: true, neutralFill: true })
+    })()`)).toEqual({ ariaRequired: "true", describedByMatches: true, badge: "Required", compact: true, plainText: true })
     expect(await page.evaluate(`document.querySelector('.new-session-composer button[aria-label="New chat"]').disabled`)).toBe(true)
     await type(page, ".new-session-composer textarea", "Separate draft")
     await pickLandingRepository(page, "YCoding")
@@ -145,22 +145,24 @@ beforeAll(async () => {
   for (let index = 0; index < 60 && !(await ready()); index++) await Bun.sleep(100)
   if (!(await ready())) throw new Error("Vite did not start")
   browser = await launchBrowser(browserPath, 1440, 900)
-})
-afterAll(async () => { await browser?.close(); server?.kill(); if (server) await server.exited })
+}, 60_000)
+afterAll(async () => { await browser?.close(); server?.kill(); if (server) await server.exited }, 30_000)
 
 test("New session stays reachable separately from the selected Session and the URL retains its identity", async () => {
   const page = await browser!.openPage()
   try {
     await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?view=chat`)
-    await wait(page, `document.querySelector('.conversation-breadcrumb strong') !== null`)
-    expect(await page.evaluate(`document.querySelector('.conversation-breadcrumb [aria-label="New conversation"]') === null`)).toBe(true)
-    await page.evaluate(`document.querySelector('.workspace__new-chat').click()`)
+    await wait(page, `document.querySelector('.top-bar:not([inert]) .top-bar__title') !== null`)
+    expect(await page.evaluate(`document.querySelector('.top-bar [aria-label="New conversation"]') === null`)).toBe(true)
+    await openSheet(page)
+    await page.evaluate(`document.querySelector('.overlay--sessions-sheet .new-session__trigger').click()`)
     await wait(page, `document.querySelector('.route-panel:not([inert]) .new-session-composer textarea') !== null`)
     expect(await page.evaluate(`new URL(location.href).pathname`)).toBe("/remote")
     expect(await page.evaluate(`new URL(location.href).searchParams.get('workspace_id')`)).toBeNull()
     expect(await page.evaluate(`new URL(location.href).searchParams.get('device_id')`)).toBe("dev_studio")
-    await page.evaluate(`document.querySelector('.workspace-resume[href^="/remote/session?"]').click()`)
-    await wait(page, `document.querySelector('.workspace__topbar:not([inert]) .conversation-breadcrumb strong') !== null`)
+    await openSheet(page)
+    await page.evaluate(`document.querySelector('.overlay--sessions-sheet .destinations a[data-destination="chat"][href^="/remote/session?"]').click()`)
+    await wait(page, `document.querySelector('.top-bar:not([inert]) .top-bar__title') !== null && location.pathname === '/remote/session'`)
     expect(await page.evaluate(`new URL(location.href).pathname`)).toBe("/remote/session")
     expect(await page.evaluate(`new URL(location.href).searchParams.get('session_id')`)).toBe("ses_fixture")
     expect(await page.evaluate(`new URL(location.href).searchParams.get('device_id')`)).toBe("dev_studio")
@@ -185,8 +187,8 @@ test("choosing a Session from Sessions hands focus to its selected workspace hea
     await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?view=sessions`)
     await wait(page, `document.querySelector('.sessions-table__select') !== null`)
     await page.evaluate(`[...document.querySelectorAll('.sessions-table__select')].find(item => item.textContent.includes('Archived: release notes')).click()`)
-    await wait(page, `document.querySelector('.workspace__topbar:not([inert]) .conversation-breadcrumb strong')?.textContent?.includes('Archived: release notes') === true`)
-    expect(await page.evaluate(`document.activeElement === document.querySelector('.workspace__topbar:not([inert]) .conversation-breadcrumb')`)).toBe(true)
+    await wait(page, `document.querySelector('.top-bar:not([inert]) .top-bar__title')?.textContent?.includes('Archived: release notes') === true`)
+    expect(await page.evaluate(`document.activeElement === document.querySelector('.top-bar:not([inert]) .top-bar__switcher')`)).toBe(true)
   } finally { await page.close() }
 }, 30_000)
 
@@ -223,7 +225,7 @@ for (const notice of [false, true]) test(`notification selects its owning machin
   const page = await browser!.openPage()
   try {
     await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?view=chat`)
-    await wait(page, `document.querySelector('.conversation-breadcrumb strong') !== null`)
+    await wait(page, `document.querySelector('.top-bar:not([inert]) .top-bar__title') !== null`)
     await page.evaluate(`window.remoteDeviceRequests.length = 0; window.dispatchEvent(new CustomEvent('ycoding:open-session', { detail: { sessionID: 'ses_fixture', deviceID: 'dev_laptop'${notice ? ", noticeID: 'ntc_3'" : ""} } }))`)
     await wait(page, `window.remoteDeviceRequests.some(item => item.operation === 'session.snapshot' && item.deviceID === 'dev_laptop')`)
     expect(await page.evaluate(`[...new Set(window.remoteDeviceRequests.filter(item => item.operation === 'session.snapshot').map(item => item.deviceID + '/' + item.sessionID))]`)).toEqual(["dev_laptop/ses_fixture"])
@@ -240,7 +242,7 @@ test("an unavailable notification machine never opens its Session on the selecte
   const page = await browser!.openPage()
   try {
     await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?view=chat`)
-    await wait(page, `document.querySelector('.conversation-breadcrumb strong') !== null`)
+    await wait(page, `document.querySelector('.top-bar:not([inert]) .top-bar__title') !== null`)
     await page.evaluate(`window.remoteDeviceRequests.length = 0; window.dispatchEvent(new CustomEvent('ycoding:open-session', { detail: { sessionID: 'ses_fixture', deviceID: 'dev_unknown' } }))`)
     await wait(page, `document.body.innerText.includes('unavailable to this account')`)
     expect(await page.evaluate(`window.remoteDeviceRequests.filter(item => item.operation === 'session.snapshot')`)).toEqual([])
@@ -285,7 +287,7 @@ test("rejecting an older snapshot preserves the displayed live reply without a w
   const page = await browser!.openPage()
   try {
     await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?view=chat`)
-    await wait(page, `document.querySelector('.conversation-breadcrumb strong') !== null`)
+    await wait(page, `document.querySelector('.top-bar:not([inert]) .top-bar__title') !== null`)
     await page.evaluate(`[...document.querySelectorAll('.fixture__controls button')].find(item => item.textContent.includes('Simulate streaming step')).click()`)
     await wait(page, `document.body.innerText.includes('Streaming through the relay with bounded tool output.')`)
     await page.evaluate(`window.remoteReloadMessages()`)
@@ -314,7 +316,7 @@ test("new session opens in the main area with repository names, selected model a
     await wait(page, `window.remoteMutationReport().some(item => item.operation === 'session.create')`)
     expect(await page.evaluate(`window.remoteMutationReport().find(item => item.operation === 'session.create')?.input`)).toMatchObject({ workspace: "workspace_other", model: { providerID: "anthropic", id: "claude-opus-5-5", variant: "high" } })
     await wait(page, `window.remoteMutationReport().some(item => item.operation === 'session.prompt' && item.input?.text === 'Start a new task')`)
-    await wait(page, `document.querySelector('.conversation-breadcrumb strong')?.textContent?.trim() === 'New session'`)
+    await wait(page, `document.querySelector('.top-bar:not([inert]) .top-bar__title')?.textContent?.trim() === 'New session'`)
   } finally { await page.close() }
 }, 30_000)
 
@@ -329,7 +331,7 @@ test("unknown creation retries the same admission without a second create", asyn
     await wait(page, `document.querySelector('.new-session__outcome--unknown') !== null`)
     expect(await page.evaluate(`document.querySelector('.new-session__outcome--unknown')?.textContent`)).toContain("Check Sessions before dismissing")
     await page.evaluate(`document.querySelector('.new-session__outcome--unknown button')?.click()`)
-    await wait(page, `document.querySelector('.conversation-breadcrumb strong')?.textContent?.trim() === 'New session'`)
+    await wait(page, `document.querySelector('.top-bar:not([inert]) .top-bar__title')?.textContent?.trim() === 'New session'`)
     expect(await page.evaluate(`window.remoteMutationReport().filter(item => item.operation === 'session.create').length`)).toBe(1)
   } finally { await page.close() }
 }, 30_000)
@@ -345,7 +347,7 @@ for (const command of [false, true]) test(`first ${command ? "command" : "prompt
     await page.evaluate(`(() => { const transfer = new DataTransfer(); transfer.items.add(new File([new Uint8Array(30_000)], 'capture.png', { type: 'image/png' })); document.querySelector('.new-session-composer .composer__row').dispatchEvent(new DragEvent('drop', { bubbles: true, cancelable: true, dataTransfer: transfer })); })()`)
     await wait(page, `document.querySelector('.new-session-composer .composer__attachment') !== null`)
     await page.evaluate(`document.querySelector('.new-session-composer button[aria-label="New chat"]').click()`)
-    await wait(page, `document.querySelector('.workspace__topbar:not([inert]) .conversation-breadcrumb strong')?.textContent?.trim() === 'New session'`)
+    await wait(page, `document.querySelector('.top-bar:not([inert]) .top-bar__title')?.textContent?.trim() === 'New session'`)
     expect(await page.evaluate(`window.remoteDeviceRequests.some(item => item.operation === 'session.snapshot' && item.sessionID === new URL(location.href).searchParams.get('session_id'))`)).toBe(true)
     expect(await page.evaluate(`document.querySelector('.composer-resident:not([inert]) .composer__upload')?.textContent ?? ''`)).toContain("capture.png · 0%")
     await page.evaluate(`window.remoteReleaseAttachments()`)
@@ -365,18 +367,13 @@ test("new-session landing centers on desktop, stays compact on phone, and remain
       await page.setViewport(width!, height!)
       await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?view=chat&theme=${theme}${noSelection ? "&noSelection=1" : ""}`)
       if (!noSelection) {
-        if (width! < 768) {
-          await page.evaluate(`document.querySelector('[aria-label="Open sessions"]')?.click()`)
-          await wait(page, `document.querySelector('.overlay--sessions-sheet .new-session__trigger:not([disabled])') !== null`)
-          await page.evaluate(`document.querySelector('.overlay--sessions-sheet .new-session__trigger')?.click()`)
-        } else {
-          await wait(page, `document.querySelector('.workspace__rail .workspace__new-chat:not([disabled])') !== null`)
-          await page.evaluate(`document.querySelector('.workspace__rail .workspace__new-chat')?.click()`)
-        }
+        await openSheet(page)
+        await wait(page, `document.querySelector('.overlay--sessions-sheet .new-session__trigger:not([disabled])') !== null`)
+        await page.evaluate(`document.querySelector('.overlay--sessions-sheet .new-session__trigger')?.click()`)
       }
       await wait(page, `document.querySelector('.workspace__scroll .new-session-composer textarea') !== null`)
       if (width === 390 || width === 1440) expect(await page.evaluate(`document.querySelector('.new-session-composer__close, .new-session-composer [aria-label="Close new session"], .new-session-composer__brand') === null`)).toBe(true)
-      const measure = () => page.evaluate(`(() => { const scroll=document.querySelector('.workspace__scroll'), block=scroll.querySelector('.new-session-composer'), header=block.querySelector('.new-session-composer__header'), repository=block.querySelector('.new-session-composer__repository'), card=block.querySelector('.composer__row'), helper=block.querySelector('.new-session-composer__helper'), s=scroll.getBoundingClientRect(), b=block.getBoundingClientRect(), h=header.getBoundingClientRect(), c=card.getBoundingClientRect(), r=repository.getBoundingClientRect(), hp=helper.getBoundingClientRect(); return { centerX:Math.abs((b.left+b.right-s.left-s.right)/2), centerY:Math.abs((h.top+hp.bottom-s.top-s.bottom)/2), repositoryEdge:Math.abs(r.left-c.left), ordered:h.bottom<=r.top && r.bottom<=c.top && c.bottom<=hp.top, overflow:document.documentElement.scrollWidth>innerWidth || scroll.scrollWidth>scroll.clientWidth+1 } })()`, (value: unknown) => { const record = decodeRecord(value); return { ...record, centerX: (decodeNumber)(record["centerX"]), centerY: (decodeNumber)(record["centerY"]), repositoryEdge: (decodeNumber)(record["repositoryEdge"]), ordered: (decodeBoolean)(record["ordered"]), overflow: (decodeBoolean)(record["overflow"]) } })
+      const measure = () => page.evaluate(`(() => { const scroll=document.querySelector('.workspace__scroll'), block=scroll.querySelector('.new-session-composer'), header=block.querySelector('.new-session-composer__header'), repository=block.querySelector('.new-session-composer__repository'), card=block.querySelector('.composer__row'), helper=block.querySelector('.new-session-composer__helper'), s=scroll.getBoundingClientRect(), b=block.getBoundingClientRect(), h=header.getBoundingClientRect(), c=card.getBoundingClientRect(), r=repository.getBoundingClientRect(), hp=helper.getBoundingClientRect(), end=Math.max(...[...block.children].filter(child=>child.getClientRects().length && child.getAttribute('aria-hidden')!=='true').map(child=>child.getBoundingClientRect().bottom)); return { centerX:Math.abs((b.left+b.right-s.left-s.right)/2), centerY:Math.abs((h.top+end-s.top-s.bottom)/2), repositoryEdge:Math.abs(r.left-c.left), ordered:h.bottom<=r.top && r.bottom<=c.top && c.bottom<=hp.top, overflow:document.documentElement.scrollWidth>innerWidth || scroll.scrollWidth>scroll.clientWidth+1 } })()`, (value: unknown) => { const record = decodeRecord(value); return { ...record, centerX: (decodeNumber)(record["centerX"]), centerY: (decodeNumber)(record["centerY"]), repositoryEdge: (decodeNumber)(record["repositoryEdge"]), ordered: (decodeBoolean)(record["ordered"]), overflow: (decodeBoolean)(record["overflow"]) } })
       const layout = await measure()
       expect(layout.centerX).toBeLessThanOrEqual(8)
       if (width! >= 768) expect(layout.centerY).toBeLessThanOrEqual(8)
@@ -421,7 +418,7 @@ test("repository loading holds the picker's box and keeps Refresh in place", asy
   }
 }, 30_000)
 
-test("phone Sessions drawer stays full-height at the left with search, selection and five navigation destinations", async () => {
+test("phone Sessions drawer stays full-height at the left with search, selection and six navigation destinations", async () => {
   const page = await browser!.openPage()
   try {
     await page.setViewport(390, 844)
@@ -429,14 +426,14 @@ test("phone Sessions drawer stays full-height at the left with search, selection
     await page.setReducedMotion(true)
     await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?view=chat&theme=dark&paletteAcceptance=1`)
     await wait(page, `document.querySelector('.composer__input') !== null`)
-    await page.evaluate(`(()=>{window.sessionsOpener=document.querySelector('.app-header__menu[aria-label="Open sessions"]');window.sessionsOpener.focus();window.sessionsOpener.click()})()`)
+    await page.evaluate(`(()=>{window.sessionsOpener=document.querySelector('.top-bar__switcher');window.sessionsOpener.focus();window.sessionsOpener.click()})()`)
     await wait(page, `document.querySelector('.overlay--sessions-sheet[open] .session-row') !== null`)
-    const drawer = await page.evaluate(`(()=>{const d=document.querySelector('.overlay--sessions-sheet'),s=d.querySelector('.overlay__surface'),b=s.getBoundingClientRect(),nav=d.querySelector('.bottom-nav'),links=[...d.querySelectorAll('.bottom-nav__item')],n=nav?.getBoundingClientRect();return{x:b.x,y:b.y,width:b.width,height:b.height,radius:getComputedStyle(s).borderRadius,focus:d.contains(document.activeElement),destinations:links.map(e=>e.textContent.trim()),targets:links.every(e=>{const r=e.getBoundingClientRect();return r.width>=44&&r.height>=44}),contained:!!n&&n.top>=b.top&&n.bottom<=b.bottom}})()`)
-    expect(drawer).toEqual({ x: 0, y: 0, width: 320, height: 844, radius: "0px", focus: true, destinations: ["Projects", "Sessions", "Workspaces", "Usage", "Settings"], targets: true, contained: true })
+    const drawer = await page.evaluate(`(()=>{const d=document.querySelector('.overlay--sessions-sheet'),s=d.querySelector('.overlay__surface'),b=s.getBoundingClientRect(),nav=d.querySelector('.destinations'),links=[...d.querySelectorAll('.destinations a')],n=nav?.getBoundingClientRect();return{x:b.x,y:b.y,width:b.width,height:b.height,radius:getComputedStyle(s).borderRadius,focus:d.contains(document.activeElement),destinations:links.map(e=>e.querySelector('.destinations__label').textContent.trim()),targets:links.every(e=>{const r=e.getBoundingClientRect();return r.width>=44&&r.height>=44}),contained:!!n&&n.top>=b.top&&n.bottom<=b.bottom}})()`)
+    expect(drawer).toEqual({ x: 0, y: 0, width: 320, height: 844, radius: "0px", focus: true, destinations: ["Chat", "Sessions", "Projects", "Workspaces", "Usage", "Settings"], targets: true, contained: true })
     await type(page, '.overlay--sessions-sheet [aria-label="Search sessions"]', "Archived")
     await wait(page, `document.querySelectorAll('.overlay--sessions-sheet .session-row').length===1 && document.querySelector('.overlay--sessions-sheet .session-row').textContent.includes('Archived: release notes')`)
     await page.evaluate(`document.querySelector('.overlay--sessions-sheet .session-row').click()`)
-    await wait(page, `document.querySelector('.conversation-breadcrumb strong')?.textContent?.includes('Archived: release notes')===true && document.querySelector('.overlay--sessions-sheet')===null`)
+    await wait(page, `document.querySelector('.top-bar:not([inert]) .top-bar__title')?.textContent?.includes('Archived: release notes')===true && document.querySelector('.overlay--sessions-sheet')===null`)
     expect(await page.evaluate(`document.activeElement===window.sessionsOpener`)).toBe(true)
     await page.evaluate(`window.sessionsOpener.click()`)
     await wait(page, `document.querySelector('.overlay--sessions-sheet[open]')!==null`)
@@ -455,10 +452,9 @@ test("phone Sessions drawer stays full-height at the left with search, selection
     expect(await page.evaluate(`document.activeElement===window.sessionsOpener`)).toBe(true)
     await page.evaluate(`window.sessionsOpener.click()`)
     await wait(page, `document.querySelector('.overlay--sessions-sheet[open]')!==null`)
-    await page.evaluate(`document.querySelector('.overlay--sessions-sheet a[href="/remote/usage"]').click()`)
+    await page.evaluate(`document.querySelector('.overlay--sessions-sheet .destinations a[data-destination="usage"]').click()`)
     await wait(page, `document.querySelector('.usage-page')!==null&&document.querySelector('.overlay--sessions-sheet')===null`)
-    expect(await page.evaluate(`[...document.querySelectorAll('.app > .bottom-nav .bottom-nav__item')].every(e=>e.getBoundingClientRect().height>=44)`)).toBe(true)
-    await page.evaluate(`document.querySelector('.app-header__menu[aria-label="Open sessions"]').click()`)
+    await page.evaluate(`document.querySelector('.top-bar__switcher').click()`)
     await wait(page, `document.querySelector('.overlay--sessions-sheet[open]')!==null`)
     await page.evaluate(`document.querySelector('.overlay--sessions-sheet .new-session__trigger').click()`)
     await wait(page, `document.querySelector('.new-session-composer')!==null&&document.querySelector('.overlay--sessions-sheet')===null`)
@@ -474,7 +470,7 @@ test("phone Sessions drawer enters from the left and keeps its closing surface i
     await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?view=chat&theme=dark`)
     await wait(page, `document.querySelector('.composer__input')!==null`)
     await page.setAnimationPlaybackRate(0)
-    await page.evaluate(`(()=>{window.sessionsOpener=document.querySelector('.app-header__menu[aria-label="Open sessions"]');window.sessionsOpener.focus();window.sessionsOpener.click()})()`)
+    await page.evaluate(`(()=>{window.sessionsOpener=document.querySelector('.top-bar__switcher');window.sessionsOpener.focus();window.sessionsOpener.click()})()`)
     await wait(page, `document.querySelector('.overlay--sessions-sheet[open]')!==null`)
     expect(await page.evaluate(`(()=>{const s=document.querySelector('.overlay--sessions-sheet .overlay__surface'),css=getComputedStyle(s);return parseFloat(css.translate)<0&&s.getBoundingClientRect().y===0})()`)).toBe(true)
     await page.setAnimationPlaybackRate(1)
@@ -492,15 +488,15 @@ test("phone Sessions sheet returns focus to its opener and opens Conversation fr
       await page.setViewport(390, 844)
       await page.setReducedMotion(reduced)
       await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?view=chat&theme=${theme}`)
-      await wait(page, `document.querySelector('.app-header__menu[aria-label="Open sessions"]') !== null`)
-      await page.evaluate(`(() => { const trigger=document.querySelector('.app-header__menu'); window.sessionsOpener=trigger; trigger.focus() })()`)
+      await wait(page, `document.querySelector('.top-bar__switcher') !== null`)
+      await page.evaluate(`(() => { const trigger=document.querySelector('.top-bar__switcher'); window.sessionsOpener=trigger; trigger.focus() })()`)
       await page.pressKey(" ", "Space", 32)
       await wait(page, `document.querySelector('dialog.overlay--sessions-sheet[open] .session-row') !== null`)
       if (method === "close") await page.evaluate(`document.querySelector('.overlay--sessions-sheet .overlay__close').click()`)
       if (method === "select") await page.evaluate(`[...document.querySelectorAll('.overlay--sessions-sheet .session-row')].find((row) => row.textContent.includes('Archived: release notes'))?.click()`)
       if (method === "new-session") await page.evaluate(`document.querySelector('.overlay--sessions-sheet .new-session__trigger').click()`)
       if (method === "new-session") {
-        await wait(page, `document.activeElement === document.querySelector('.app-header__menu[aria-expanded="false"]')`)
+        await wait(page, `document.activeElement === document.querySelector('.top-bar__switcher[aria-expanded="false"]')`)
         await page.evaluate(`window.sessionsOpener = document.activeElement`)
       } else {
         expect(await page.evaluate(`document.activeElement === window.sessionsOpener && window.sessionsOpener.getAttribute('aria-expanded') === 'false'`)).toBe(true)
@@ -512,7 +508,7 @@ test("phone Sessions sheet returns focus to its opener and opens Conversation fr
         expect(await page.evaluate(`document.querySelector('dialog.overlay--sessions-sheet') === null`)).toBe(true)
       }
       if (method === "select") {
-        await wait(page, `document.querySelector('.conversation-breadcrumb strong')?.textContent?.includes('Archived: release notes') === true`)
+        await wait(page, `document.querySelector('.top-bar:not([inert]) .top-bar__title')?.textContent?.includes('Archived: release notes') === true`)
         expect(await page.evaluate(`document.activeElement === window.sessionsOpener`)).toBe(true)
       }
       if (method === "new-session") {
@@ -521,8 +517,8 @@ test("phone Sessions sheet returns focus to its opener and opens Conversation fr
         await page.pressKey(" ", "Space", 32)
         await wait(page, `document.querySelector('dialog.overlay--sessions-sheet[open] .session-row') !== null`)
         await page.evaluate(`[...document.querySelectorAll('.overlay--sessions-sheet .session-row')].find((row) => row.textContent.includes('Archived: release notes'))?.click()`)
-        await wait(page, `document.querySelector('.conversation-breadcrumb strong')?.textContent?.includes('Archived: release notes') === true`)
-        await wait(page, `document.activeElement === document.querySelector('.workspace__topbar:not([inert]) .conversation-breadcrumb')`)
+        await wait(page, `document.querySelector('.top-bar:not([inert]) .top-bar__title')?.textContent?.includes('Archived: release notes') === true`)
+        await wait(page, `document.activeElement === document.querySelector('.top-bar:not([inert]) .top-bar__switcher')`)
       }
     } finally { await page.close() }
   }
@@ -606,8 +602,8 @@ test("repository picker keeps a compact neutral layout and green focus-visible r
       expect(contrast(report.outlineColor, report.pageBg)).toBeGreaterThanOrEqual(3)
       expect(contrast(report.outlineColor, report.repoBg)).toBeGreaterThanOrEqual(3)
       expect(report.outlineColor).not.toBe(report.repoBorder)
-      expect(report.repoBg).not.toBe(report.sendBg)
-      expect(report.repoBorder).not.toBe(report.sendBg)
+      expect(report.repoBg).toBe("rgba(0, 0, 0, 0)")
+      expect(report.sendBg).toBe("rgba(0, 0, 0, 0)")
       expect(report.alignedLeft).toBe(true)
       expect(report.refreshBeside).toBe(true)
       expect(report.overflow).toBe(false)
@@ -626,11 +622,15 @@ async function pickLandingRepository(page: Awaited<ReturnType<Awaited<ReturnType
 async function type(page: Awaited<ReturnType<Awaited<ReturnType<typeof launchBrowser>>["openPage"]>>, selector: string, text: string) {
   await page.evaluate(`(() => { const field = document.querySelector(${JSON.stringify(selector)}); field.focus(); field.value = ${JSON.stringify(text)}; field.dispatchEvent(new InputEvent('input', { bubbles: true })); })()`)
 }
+async function openSheet(page: Awaited<ReturnType<Awaited<ReturnType<typeof launchBrowser>>["openPage"]>>) {
+  await page.evaluate(`document.querySelector('.top-bar:not([inert]) .top-bar__switcher').click()`)
+  await wait(page, `document.querySelector('.overlay--sessions-sheet[open]') !== null`)
+}
 async function wait(page: Awaited<ReturnType<Awaited<ReturnType<typeof launchBrowser>>["openPage"]>>, expression: string) {
   for (let index = 0; index < 50; index++) {
     if (await page.evaluate(expression)) return
     await Bun.sleep(100)
   }
-  throw new Error(`Timed out: ${expression}; ${await page.evaluate(`JSON.stringify({ url: location.href, breadcrumb: document.querySelector('.conversation-breadcrumb')?.textContent, composer: document.querySelector('.new-session-composer')?.outerHTML?.slice(0, 800), body: document.body.innerText.slice(-500), requests: window.remoteMutationReport?.().slice(-3) })`, decodeString)} `)
+  throw new Error(`Timed out: ${expression}; ${await page.evaluate(`JSON.stringify({ url: location.href, breadcrumb: document.querySelector('.top-bar')?.textContent, composer: document.querySelector('.new-session-composer')?.outerHTML?.slice(0, 800), body: document.body.innerText.slice(-500), requests: window.remoteMutationReport?.().slice(-3) })`, decodeString)} `)
 }
 async function ready() { return fetch(`http://127.0.0.1:${port}/verify/remote.html`).then((response) => response.ok, () => false) }

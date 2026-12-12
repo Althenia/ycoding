@@ -8,6 +8,9 @@ import { join } from "node:path"
 const executable = process.env.YCODING_WEB_CHROME
 if (!executable) throw new Error("Set YCODING_WEB_CHROME to the pinned Chrome executable.")
 
+const dist = process.env.YCODING_WEB_VERIFY_DIST ?? new URL("../dist", import.meta.url).pathname
+if (!dist.startsWith("/")) throw new Error("YCODING_WEB_VERIFY_DIST must be an absolute build directory.")
+
 const participant = (sessionID: string) => ({ sessionID, title: sessionID, location: { directory: "/work" }, state: "idle", lastActivity: 5, pending: [] })
 const summary = { id: "cgrp_1", name: "Atlas", revision: 1, active: true, masterSessionID: "ses_a", memberCount: 1, settings: { concurrency: 2 }, time: { created: 1, updated: 9 } }
 const detail = { ...summary, master: participant("ses_a"), members: [participant("ses_b")] }
@@ -87,7 +90,7 @@ async function harness(width: number, height: number, project = false, surfaces 
     fallback: async (request) => {
       const pathname = new URL(request.url).pathname
       const path = pathname.startsWith("/remote") || pathname === "/" ? "/index.html" : pathname
-      const file = Bun.file(new URL(`../dist${path}`, import.meta.url))
+      const file = Bun.file(`${dist}${path}`)
       return await file.exists() ? new Response(file) : new Response("Not found", { status: 404 })
     },
   })
@@ -100,6 +103,7 @@ async function harness(width: number, height: number, project = false, surfaces 
     }
     throw new Error(`Timed out: ${expression}`)
   }
+  await page.injectOnNewDocument(`localStorage.setItem('ycoding.remote.view', 'focus')`)
   await page.navigate(`${relay.httpURL}/remote/session?session_id=ses_a&device_id=dev_1`)
   await wait(`document.querySelector('.composer-resident:not([inert]) .composer__input')`)
   const input = async (value: string) => page.evaluate(`(() => { const field=document.querySelector('.composer-resident:not([inert]) .composer__input'); field.value=${JSON.stringify(value)}; field.setSelectionRange(field.value.length,field.value.length); field.dispatchEvent(new InputEvent('input',{bubbles:true})); })()`)
@@ -108,6 +112,19 @@ async function harness(width: number, height: number, project = false, surfaces 
     throw new Error(`Timed out waiting for ${operation}`)
   }
   return { relay, browser, page, wait, waitRequest, input, release: emptySearch.resolve, close: async () => { await page.close(); await browser.close(); await relay.stop() } }
+}
+
+type Harness = Awaited<ReturnType<typeof harness>>
+
+async function openSheet(h: Harness) {
+  await h.wait(`!document.querySelector('.overlay--sessions-sheet')`)
+  await h.page.evaluate(`document.querySelector('.top-bar__switcher').click()`)
+  await h.wait(`document.querySelector('.overlay--sessions-sheet[open]')`)
+}
+
+async function goTo(h: Harness, destination: string) {
+  await openSheet(h)
+  await h.page.evaluate(`document.querySelector('.overlay--sessions-sheet .destinations a[data-destination="${destination}"]').click()`)
 }
 
 test("the built chat keeps its transcript and never replays a prompt interrupted by reconnect", async () => {
@@ -158,14 +175,14 @@ for (const [width, height] of [[1440, 900], [390, 844]] as const) {
       await h.page.evaluate(`(() => { const input=document.querySelector('.composer-resident:not([inert]) input[type=file]'); const dt=new DataTransfer(); dt.items.add(new File(['hello'],'test.txt',{type:'text/plain'})); input.files=dt.files; input.dispatchEvent(new Event('change',{bubbles:true})); })()`)
       await h.wait(`document.querySelector('.composer-resident:not([inert]) .composer__attachments-summary')`)
       expect(await h.page.evaluate(`document.querySelector('.composer-resident:not([inert]) .composer__attachments-summary').textContent`)).toBe("1/64 files · 5 B / 40 MiB · 20 MiB per-file limit")
-      if (width < 768) await h.page.evaluate(`document.querySelector('[aria-label="Open sessions"]').click()`)
-      await h.wait(`document.querySelector('.session-row[data-session-id="ses_b"]')`)
-      await h.page.evaluate(`document.querySelector('.session-row[data-session-id="ses_b"]').click()`)
+      await openSheet(h)
+      await h.wait(`document.querySelector('.overlay--sessions-sheet .session-row[data-session-id="ses_b"]')`)
+      await h.page.evaluate(`document.querySelector('.overlay--sessions-sheet .session-row[data-session-id="ses_b"]').click()`)
       await h.wait(`document.querySelector('.composer-resident:not([inert]) .composer__input')?.value === ''`)
       expect(await h.page.evaluate(`!document.querySelector('.composer-resident:not([inert]) .composer__attachments-summary')`)).toBe(true)
-      if (width < 768) await h.page.evaluate(`document.querySelector('[aria-label="Open sessions"]').click()`)
-      await h.wait(`document.querySelector('.session-row[data-session-id="ses_a"]')`)
-      await h.page.evaluate(`document.querySelector('.session-row[data-session-id="ses_a"]').click()`)
+      await openSheet(h)
+      await h.wait(`document.querySelector('.overlay--sessions-sheet .session-row[data-session-id="ses_a"]')`)
+      await h.page.evaluate(`document.querySelector('.overlay--sessions-sheet .session-row[data-session-id="ses_a"]').click()`)
       await h.wait(`document.querySelector('.composer-resident:not([inert]) .composer__attachments-summary')`)
       expect(await h.page.evaluate(`document.querySelector('.composer-resident:not([inert]) button[aria-label="Agent"]').textContent`)).toContain("Builder")
       await h.page.evaluate(`document.querySelector('.composer-resident:not([inert]) [aria-label="Send prompt"]').click()`)
@@ -188,21 +205,18 @@ for (const [width, height] of [[1440, 900], [390, 844]] as const) {
     const h = await harness(width, height, true)
     try {
       await h.wait(`document.body.textContent.includes('Atlas')`)
-      const nav = width < 768 ? ".bottom-nav" : ".activity-bar"
-      expect(await h.page.evaluate(`[...document.querySelectorAll('${nav} a[href]')].filter(item => item.getBoundingClientRect().width > 0).map(item => item.getAttribute('href'))`)).toEqual(expect.arrayContaining(["/remote/sessions", "/remote/usage", "/remote/settings"]))
+      await openSheet(h)
+      expect(await h.page.evaluate(`[...document.querySelectorAll('.overlay--sessions-sheet .destinations a[href]')].filter(item => item.getBoundingClientRect().width > 0).map(item => new URL(item.href).pathname)`, decodeArray(decodeString))).toEqual(expect.arrayContaining(["/remote/sessions", "/remote/usage", "/remote/settings"]))
+      await h.page.evaluate(`document.querySelector('.overlay--sessions-sheet .overlay__close').click()`)
+      await h.wait(`document.querySelector('.overlay--sessions-sheet') === null`)
       await h.wait(`document.querySelector('[aria-label="Open Team"]:not([inert])')?.getBoundingClientRect().width > 0`)
       await h.waitRequest("session.review.list")
       await h.waitRequest("coordination.board")
       expect(h.relay.requests.find((request) => request.operation === "coordination.board")?.input).toMatchObject({ groupID: summary.id })
       expect(await h.page.evaluate(`document.body.textContent.includes('Review items could not be loaded')`)).toBe(false)
-      if (width < 768) {
-        await h.page.evaluate(`document.querySelector('[aria-label="Open sessions"]').click()`)
-        await h.wait(`document.querySelector('.overlay--sessions-sheet[open] .overlay__close') !== null`)
-        await h.page.evaluate(`document.querySelector('.overlay--sessions-sheet .overlay__close').click()`)
-        await h.wait(`document.querySelector('.overlay--sessions-sheet') === null`)
-        await h.page.evaluate(`document.querySelector('.bottom-nav a[href="/remote/sessions"]').click()`)
-      }
-      const newSession = width < 768 ? ".sessions-page > .page-head .new-session__trigger" : ".workspace__rail .workspace__new-chat"
+      await goTo(h, "sessions")
+      await h.wait(`location.pathname === '/remote/sessions'`)
+      const newSession = ".sessions-page > .page-head .new-session__trigger"
       await h.wait(`document.querySelector(${JSON.stringify(newSession)})?.getBoundingClientRect().width > 0`)
       if (width < 768) {
         const hit = await h.page.evaluate(`(() => { const button=document.querySelector(${JSON.stringify(newSession)}), rect=button.getBoundingClientRect(), x=rect.left+rect.width/2, y=rect.top+rect.height/2; return { x, y, reachable: rect.width > 0 && rect.height > 0 && !button.disabled && !button.closest('[inert], [aria-hidden="true"]') && x >= 0 && x < innerWidth && y >= 0 && y < innerHeight && button.contains(document.elementFromPoint(x,y)) } })()`, (value: unknown) => { const record = decodeRecord(value); return { ...record, x: (decodeNumber)(record["x"]), y: (decodeNumber)(record["y"]), reachable: (decodeBoolean)(record["reachable"]) } })
@@ -211,7 +225,7 @@ for (const [width, height] of [[1440, 900], [390, 844]] as const) {
         await h.page.mouse("mouseReleased", hit.x, hit.y)
       } else await h.page.evaluate(`document.querySelector(${JSON.stringify(newSession)}).click()`)
       await h.wait(`location.pathname === '/remote' && document.querySelector('.new-session-composer__repository button')?.getBoundingClientRect().width > 0`)
-      await h.page.evaluate(`document.querySelector('${nav} a[href="/remote/sessions"]').click()`)
+      await goTo(h, "sessions")
       await h.wait(`location.pathname === '/remote/sessions'`)
       await h.wait(`document.querySelector('.sessions-table__row[data-session-id="ses_a"]')?.textContent.includes('Master · Atlas')`)
       await h.wait(`document.querySelector('.sessions-table__row[data-session-id="ses_b"]')?.textContent.includes('Member · Atlas')`)
@@ -283,11 +297,10 @@ for (const [width, height] of [[1440, 900], [390, 844]] as const) {
       expect(await h.page.evaluate(`[...document.querySelectorAll('.team-view__usage dt')].map(item => item.textContent)`)).toEqual(["Tokens (inclusive)", "Cost (inclusive)", "Context", "Step cache"])
       if (width < 768) await h.page.pressEscape()
       else await h.page.evaluate(`document.querySelector('[aria-label="Close Session companion"]').click()`)
-      const nav = width < 768 ? ".bottom-nav" : ".activity-bar"
-      await h.page.evaluate(`document.querySelector('${nav} a[href="/remote/usage"]').click()`)
+      await goTo(h, "usage")
       await h.wait(`location.pathname === '/remote/usage' && document.body.textContent.includes('Model incidents')`)
       for (const label of ["Today", "Yesterday", "Last 30 days", "Codex", "Model incidents"]) await h.wait(`document.querySelector('.usage-page')?.textContent.includes(${JSON.stringify(label)})`)
-      await h.page.evaluate(`document.querySelector('${nav} a[href="/remote/settings"]').click()`)
+      await goTo(h, "settings")
       await h.wait(`location.pathname === '/remote/settings' && document.body.textContent.includes('Keep machine awake')`)
       for (const label of ["Machine", "Studio Mac", "Keep machine awake", "Appearance", "Notifications"]) await h.wait(`document.querySelector('.settings')?.textContent.includes(${JSON.stringify(label)})`)
     } finally { await h.close() }

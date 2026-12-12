@@ -139,9 +139,9 @@ describe("remote activity bar destinations", () => {
 
   test("counts pending requests on Chat and waiting Sessions on Sessions with spoken names", () => {
     const items = remoteActivityDestinations({ view: "/remote/session", sessionID: "ses_a", requests: 2, waiting: 0 })
-    expect(items[0]).toMatchObject({ ariaLabel: "Chat, waiting for your decision", badge: { count: 2, hue: "amber", label: "2 requests waiting" } })
+    expect(items[0]).toMatchObject({ ariaLabel: "Chat, waiting for your decision", badge: { count: 2, tone: "warning", label: "2 requests waiting" } })
     expect(items[1]).toMatchObject({ ariaLabel: "Sessions, waiting for your decision", badge: { count: 1, label: "1 Session waiting" } })
-    expect(remoteActivityDestinations({ view: "/remote", requests: 0, waiting: 3 })[1]?.badge).toEqual({ count: 3, hue: "amber", label: "3 Sessions waiting" })
+    expect(remoteActivityDestinations({ view: "/remote", requests: 0, waiting: 3 })[1]?.badge).toEqual({ count: 3, tone: "warning", label: "3 Sessions waiting" })
   })
 })
 

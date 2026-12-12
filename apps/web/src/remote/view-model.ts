@@ -125,14 +125,6 @@ export function acceptNextMessagePrediction(view: SessionView | undefined, draft
   return nextMessagePrediction(view, draft, dismissedSource)?.text ?? draft
 }
 
-export function workspaceDestination(path: string) {
-  if (path === "/remote/projects") return "/remote/projects"
-  if (path === "/remote/workspaces") return "/remote/workspaces"
-  if (path === "/remote/usage") return "/remote/usage"
-  if (path === "/remote/settings") return "/remote/settings"
-  return "/remote/sessions"
-}
-
 export function telemetryConsentNoticeView(consent: { readonly status: string; readonly error?: string }, connected: boolean) {
   return consent.status === "undecided" && connected
 }

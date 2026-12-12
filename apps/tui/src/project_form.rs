@@ -1,6 +1,6 @@
 use crate::style::Color;
 use crate::{
-    projects::{BORDER, Canvas, FOCUSED, FOCUSED_TEXT, QUIET, TEXT, truncate},
+    projects::{BORDER, Canvas, QUIET, SELECTED, SELECTED_TEXT, TEXT, truncate},
     terminal::{Editor, Key},
 };
 use std::cell::Cell;
@@ -276,14 +276,14 @@ impl Form {
             }
             let unavailable = row.disabled || row.shortcut.is_some_and(|(_, available)| !available);
             let foreground = if selected && style.active {
-                FOCUSED_TEXT
+                SELECTED_TEXT
             } else if unavailable {
                 QUIET
             } else {
                 TEXT
             };
             if selected {
-                let fill = if style.active { FOCUSED } else { BORDER };
+                let fill = if style.active { SELECTED } else { BORDER };
                 for offset in 0..height {
                     if let Some(at) = draw(offset) {
                         canvas.band(x, at, viewport, fill);

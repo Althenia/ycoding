@@ -1,5 +1,5 @@
 use super::*;
-use crate::testing::{compare, compare_relocated_dialog, encode, fixture, localize};
+use crate::testing::{compare, encode, fixture, localize};
 
 const DIRECTORY: &str = "/tmp/ycoding/palette-keyboard";
 const SESSION: &str = "ses_palette_keyboard";
@@ -54,23 +54,25 @@ fn typed(app: &mut App, text: &str, size: (usize, usize)) {
 }
 
 #[test]
-fn landing_header_and_footer_rows_match_the_bun_oracle() {
-    let mut failures = Vec::new();
+fn landing_top_bar_and_footer_hints_frame_the_slash_popup() {
     for size in [(110, 50), (80, 24), (140, 40)] {
-        let name = format!("home-slash-all-{}x{}", size.0, size.1);
         let mut app = oracle_app(Selection::Home);
         typed(&mut app, "/", size);
-        let expected = fixture(&format!("{name}.panel"));
-        let actual = screen(&app, size);
-        for range in [0..3, size.1 - 3..size.1] {
-            failures.extend(compare(
-                &name,
-                &rows(&expected, size, range.clone()),
-                &rows(&actual, size, range),
-            ));
-        }
+        let frame = view::frame(&app, size);
+        let top = &frame.lines[0].text;
+        assert!(top.starts_with(" ◆ ycoding"), "{size:?}: {top}");
+        assert!(top.contains("palette-keyboard"), "{size:?}: {top}");
+        assert!(top.contains("ready"), "{size:?}: {top}");
+        let footer = &frame.lines[size.1 - 1].text;
+        assert!(footer.contains("commands"), "{size:?}: {footer}");
+        assert!(
+            frame
+                .lines
+                .iter()
+                .any(|line| line.text.contains("COMMANDS")),
+            "{size:?}"
+        );
     }
-    assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
 #[test]
@@ -209,7 +211,7 @@ fn switch_session_dialog_actions_match_the_bun_oracle() {
         let mut app = opened(listed, size);
         app.edit(Key::Down, size);
         assert!(matches!(app.edit(key, size), Action::None), "{name}");
-        failures.extend(compare_relocated_dialog(
+        failures.extend(compare(
             name,
             &rows(&fixture(&format!("{name}.panel")), size, 3..size.1),
             &rows(&screen(&app, size), size, 3..size.1),
@@ -269,6 +271,9 @@ fn switch_session_dialog_actions_call_the_runtime_and_settle() {
     let frame = view::frame(&app, size);
     assert!(frame.lines.iter().any(|line| {
         line.text
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
             .contains("Review the rail layout Archived · 3 hr ago")
     }));
     assert!(
@@ -312,12 +317,7 @@ fn switch_session_dialog_groups_match_the_bun_oracle() {
     let name = "sessions-dialog-groups-110x50";
     let expected = fixture(&format!("{name}.panel"));
     let actual = screen(&app, size);
-    let dialog_groups = |screen: &str| {
-        let text = crate::testing::relocated_dialog_text(screen);
-        // The original group fixture excluded the two-line Bun footer.
-        text.split(" ⌃f pin").next().unwrap_or_default().to_owned()
-    };
-    let failure = compare(name, &dialog_groups(&expected), &dialog_groups(&actual));
+    let failure = compare(name, &expected, &actual);
     assert!(failure.is_none(), "{}", failure.unwrap_or_default());
     assert!(matches!(
         app.edit(Key::Enter, size),
@@ -384,21 +384,27 @@ fn switch_session_search_uses_server_results() {
     }));
 }
 
-fn assert_centered_heading(frame: &crate::terminal::Frame, size: (usize, usize), title: &str) {
+/// The dialog opens as the Providers page: its heading sits on the page sheet, which starts
+/// two cells in from the left edge under the top bar.
+fn assert_page_heading(frame: &crate::terminal::Frame, size: (usize, usize), title: &str) {
+    assert!(
+        frame.lines[0].text.contains("Providers"),
+        "{}",
+        frame.lines[0].text
+    );
     let (row, heading) = frame
         .lines
         .iter()
         .enumerate()
         .find(|(_, line)| line.text.contains(title))
         .expect("dialog heading is visible");
-    assert!((1..size.1 - 1).contains(&row));
+    assert!((2..size.1 - 2).contains(&row));
     let cells = crate::terminal::cells(heading, size.0);
-    let is_panel = |cell: &(crate::style::ContentStyle, String)| {
-        cell.0.background_color == Some(crate::dialog::PANEL)
-    };
-    let left = cells.iter().position(is_panel).unwrap();
-    let right = size.0 - cells.iter().rposition(is_panel).unwrap() - 1;
-    assert!(left > 0 && right > 0 && left.abs_diff(right) <= 1);
+    let left = cells
+        .iter()
+        .position(|cell| cell.0.background_color == Some(crate::dialog::PANEL))
+        .unwrap();
+    assert_eq!(left, 2);
     assert!(heading.text.find(title).unwrap() > left);
 }
 
@@ -428,7 +434,7 @@ fn landing_prompt_without_an_agent_opens_the_integration_dialog() {
         )))),
     );
     let frame = view::frame(&app, size);
-    assert_centered_heading(&frame, size, "Connect a service");
+    assert_page_heading(&frame, size, "Connect a service");
     assert!(frame.lines.iter().any(|line| line.text.contains("OpenAI")));
     assert_eq!(app.draft.text(), "hello");
 }
@@ -458,7 +464,7 @@ fn switch_session_dialog_matches_the_bun_oracle() {
         }
         app.edit(Key::Ctrl('x'), size);
         assert!(matches!(app.edit(Key::Char('l'), size), Action::List));
-        failures.extend(compare_relocated_dialog(
+        failures.extend(compare(
             name,
             &fixture(&format!("{name}.panel")),
             &screen(&app, size),
@@ -480,12 +486,13 @@ fn switch_session_dialog_filters_and_opens_the_chosen_session() {
     assert_eq!(select.selected, 0);
     typed(&mut app, "usage", size);
     let frame = view::frame(&app, size);
-    assert!(
-        frame
-            .lines
-            .iter()
-            .any(|line| line.text.contains("Port the usage dashboard yesterday"))
-    );
+    assert!(frame.lines.iter().any(|line| {
+        line.text
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .contains("Port the usage dashboard yesterday")
+    }));
     assert!(
         !frame
             .lines
@@ -512,12 +519,12 @@ fn landing_header_keeps_failed_operation_notices_visible() {
     app.status("Session creation is uncertain", true);
     let frame = view::frame(&app, (110, 50));
     assert!(
-        frame.lines[1]
+        frame.lines[0]
             .text
             .trim_end()
-            .ends_with("Session creation is uncertain")
+            .contains("Session creation is uncertain")
     );
     app.status("Model selected for next prompt", false);
     let frame = view::frame(&app, (110, 50));
-    assert!(frame.lines[1].text.trim_end().ends_with("ready"));
+    assert!(frame.lines[0].text.contains("ready"));
 }

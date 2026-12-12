@@ -55,6 +55,16 @@ async function openProject(page: Page, width = 1440) {
   await until(page, `document.querySelectorAll('${panel(width)} .project-member').length===5`)
 }
 
+async function openSheet(page: Page) {
+  await until(page, `document.querySelector('.top-bar__switcher') !== null`)
+  await page.evaluate(`document.querySelector('.top-bar__switcher').click()`)
+  await until(page, `document.querySelector('.overlay--sessions-sheet') !== null`)
+}
+async function closeSheet(page: Page) {
+  await page.pressEscape()
+  await until(page, `document.querySelector('.overlay--sessions-sheet') === null`)
+}
+
 const identity = "Project identity details"
 const overview = "Project overview details"
 const controlled = (name: string) => `document.getElementById(${button(name)}?.getAttribute('aria-controls'))`
@@ -88,7 +98,7 @@ describe("Projects", () => {
       expect(await page.evaluate(`document.querySelector('h1').textContent`)).toBe("Release train")
       expect(await page.evaluate(`document.querySelector('.project-badge').textContent`)).toBe("Master")
       expect(await page.evaluate(`${mark}.textContent`)).toBe("●")
-      expect(await page.evaluate(`(() => { const probe = document.createElement('span'); probe.style.color = 'var(--yc-amber-ink)'; document.body.append(probe); const matches = getComputedStyle(${mark}).color === getComputedStyle(probe).color; probe.remove(); return matches })()`)).toBe(true)
+      expect(await page.evaluate(`(() => { const probe = document.createElement('span'); probe.style.color = 'var(--yc-warning-ink)'; document.body.append(probe); const matches = getComputedStyle(${mark}).color === getComputedStyle(probe).color; probe.remove(); return matches })()`)).toBe(true)
       const rect = await page.evaluate(`(() => { const rect = ${mark}.getBoundingClientRect(); return { x: rect.x + rect.width / 2, y: rect.y + rect.height / 2 } })()`, (value: unknown) => { const record = decodeRecord(value); return { x: decodeNumber(record.x), y: decodeNumber(record.y) } })
       await page.mouse("mouseMoved", rect.x, rect.y)
       expect(await page.evaluate(`getComputedStyle(document.querySelector('.project-status__explanation')).display`)).toBe("block")
@@ -134,10 +144,13 @@ describe("Projects", () => {
     const page = await open()
     try {
       await openProject(page)
-      await until(page, `document.querySelector('.session-list__group')?.textContent.includes('Release train (cgrp_release)') && document.querySelector('[data-session-id="ses_lead"][aria-pressed="true"]')`)
+      await openSheet(page)
+      await until(page, `document.querySelector('.overlay--sessions-sheet .session-list__group')?.textContent.includes('Release train (cgrp_release)') && document.querySelector('.overlay--sessions-sheet [data-session-id="ses_lead"][aria-pressed="true"]')`)
+      await closeSheet(page)
       await page.evaluate(`document.querySelector('.project-heading__refresh').click()`)
-      await until(page, `document.querySelector('[data-session-id="ses_lead"][aria-pressed="true"]') && document.querySelector('.project-context')?.textContent.includes('Master of Release train')`)
-      expect(await page.evaluate(`!!document.querySelector('[data-session-id="ses_lead"][aria-pressed="true"]') && [...document.querySelectorAll('.session-list__group')].some(group => group.textContent.includes('Release train (cgrp_release)'))`, decodeBoolean)).toBe(true)
+      await until(page, `document.querySelector('.project-context')?.textContent.includes('Master of Release train')`)
+      await openSheet(page)
+      expect(await page.evaluate(`!!document.querySelector('.overlay--sessions-sheet [data-session-id="ses_lead"][aria-pressed="true"]') && [...document.querySelectorAll('.overlay--sessions-sheet .session-list__group')].some(group => group.textContent.includes('Release train (cgrp_release)'))`, decodeBoolean)).toBe(true)
     } finally { await page.close() }
   })
 
@@ -347,7 +360,8 @@ describe("Projects", () => {
       expect(await page.evaluate(`window.projectDraft===document.querySelector('.project-desktop .project-settings input')`)).toBe(true)
       expect(await page.evaluate(`window.projectDraft.value`)).toBe("Unsaved project title")
       expect(await page.evaluate(`window.remoteMutationReport().length`)).toBe(0)
-      await page.evaluate(`document.querySelector('.activity-bar a[href="/remote/projects"]').click()`)
+      await openSheet(page)
+      await page.evaluate(`document.querySelector('.overlay--sessions-sheet a[href="/remote/projects"]').click()`)
       await until(page, `${button("Open project Docs sweep")} !== undefined`)
       await click(page, "Open project Docs sweep")
       await until(page, `document.querySelector('.project-context')?.textContent.includes('Master of Docs sweep')`)
@@ -418,7 +432,9 @@ describe("Projects", () => {
       const card = await page.evaluate(`[...document.querySelectorAll('.project-card')].find(e=>e.textContent.includes('Release train')).querySelector('.project-meta').textContent`)
       expect(card).toBe("2 running · 1 waiting · 1 failed · 5 Sessions")
       await openProject(page)
-      expect(await page.evaluate(`!!document.querySelector('.workspace__rail [aria-label="Search sessions"]') && !document.querySelector('.project-rail')`)).toBe(true)
+      await openSheet(page)
+      expect(await page.evaluate(`!!document.querySelector('.overlay--sessions-sheet [aria-label="Search sessions"]') && !document.querySelector('.project-rail')`)).toBe(true)
+      await closeSheet(page)
       expect(await sessionCounts(page)).toEqual({ tab: 5, rows: 5, live: { running: 2, waiting: 1, idle: 1, failed: 1 } })
       expect(await page.evaluate(`document.querySelector('${panel(1440)} [role=meter]').getAttribute('aria-valuetext')`)).toBe("1 of 2 running")
       expect(await page.evaluate(`document.querySelector('${panel(1440)} .project-meter__label').textContent`)).toContain("Member concurrency limit")

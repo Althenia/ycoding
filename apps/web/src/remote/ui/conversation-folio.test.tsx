@@ -27,11 +27,12 @@ const user: RemoteMessageView = { kind: "user", id: "msg_user", text: "Review th
 const assistant: RemoteMessageView = { kind: "assistant", id: "msg_agent", created: 2, completed: 5, agent: "build", parts: [{ kind: "text", ordinal: 0, text: "Done" }] }
 const labels = (html: string) => [...html.matchAll(/aria-label="([^"]*)"/g)].map((match) => match[1])
 
-test("transient activity renders a polite three-dot live state and no markup at idle", () => {
+test("transient activity renders a polite Working live state and no markup at idle", () => {
   const active = render(() => <TranscriptActivityRow />, true)
   expect(active).toContain('class="transcript-activity" role="status" aria-live="polite" aria-atomic="true"')
   expect(active).toContain("Thinking")
-  expect(active).toContain('class="transcript-activity__typing" aria-hidden="true"><span></span><span></span><span></span>')
+  expect(active).toContain('class="transcript-activity__typing" aria-hidden="true"><span></span></span>')
+  expect(active).toContain('class="transcript-activity__word working-shimmer" data-label="Working" aria-hidden="true"></span>')
   expect(render(() => <TranscriptActivityRow />)).not.toContain("transcript-activity")
 })
 

@@ -17,7 +17,7 @@ const fn command(
     }
 }
 
-pub const BUILT_IN_SLASH_COMMANDS: [SlashCommand; 65] = [
+pub const BUILT_IN_SLASH_COMMANDS: [SlashCommand; 69] = [
     command("new", &["clear"], "Start a new chat"),
     command("docs", &[], "Open documentation"),
     command("exit", &["quit", "q"], "Quit YCoding Desktop"),
@@ -63,7 +63,7 @@ pub const BUILT_IN_SLASH_COMMANDS: [SlashCommand; 65] = [
     command("parent", &[], "Open the parent Session"),
     command("next-child", &[], "Open the next subagent"),
     command("previous-child", &[], "Open the previous subagent"),
-    command("sidebar", &[], "Toggle navigation rail"),
+    command("sidebar", &[], "Toggle Session switcher"),
     command("companion", &[], "Toggle Session companion"),
     command("move", &[], "Move the session to another workspace"),
     command("undo", &[], "Undo the last turn"),
@@ -88,7 +88,11 @@ pub const BUILT_IN_SLASH_COMMANDS: [SlashCommand; 65] = [
     command("dots", &[], "Show activity dots"),
     command("keep-awake", &[], "Keep the computer awake"),
     command("stash", &[], "Stash or restore the prompt"),
-    command("timeline", &[], "Show the session timeline"),
+    command("canvas", &[], "Show the Board view"),
+    command("focus-sheet", &[], "Show the Focus view"),
+    command("timeline", &[], "Show the Timeline view"),
+    command("previous-view", &[], "Show the previous Session view"),
+    command("next-view", &[], "Show the next Session view"),
     command("find", &[], "Search the transcript"),
     command("copy", &[], "Copy the full transcript"),
     command("export", &[], "Export the transcript"),

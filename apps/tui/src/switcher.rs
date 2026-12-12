@@ -1,10 +1,9 @@
 use crate::style::{Attribute, Color, ContentStyle};
 use crate::{
     actions::{self, Form, Variant, failure, toast},
-    chrome::{DESTRUCTIVE_TEXT, ERROR, WARNING},
+    chrome::{ERROR, WARNING},
     dialog::{
-        self, FOCUSED, FOCUSED_TEXT, Layout, PANEL, Panel, SUBDUED, Select, SelectOption, TEXT,
-        View, style,
+        self, Layout, PANEL, Panel, SELECTED, SUBDUED, Select, SelectOption, TEXT, View, style,
     },
     session::{App, Modal},
     terminal::{self, Key, Line},
@@ -22,9 +21,9 @@ use ycoding_client::{Client, Error, Location, Scope};
 const TITLE: &str = "Switch session";
 const CHANGE_TIMEOUT: Duration = Duration::from_secs(10);
 const SLOT: Color = Color::Rgb {
-    r: 103,
-    g: 215,
-    b: 164,
+    r: 110,
+    g: 224,
+    b: 168,
 };
 const PLAIN: Color = Color::Rgb {
     r: 255,
@@ -370,7 +369,6 @@ pub(crate) fn options(app: &App, filter: &str, now: u64) -> Vec<SelectOption> {
                         dialog::truncate(&name, 20)
                     })
                     .unwrap_or_default(),
-                status: false,
                 current: app.dot_thread.is_none() && id == app.id.as_deref(),
             }
         })
@@ -515,7 +513,7 @@ fn running(app: &App, session: &Value) -> bool {
 }
 
 pub(crate) fn view(options: &[SelectOption]) -> View {
-    View::new(options, "", &[])
+    View::new(options, "")
 }
 
 pub(crate) fn key(app: &mut App, key: Key, size: (usize, usize)) -> Next {
@@ -1038,6 +1036,7 @@ pub(crate) fn panel(app: &App, select: &Select, size: (usize, usize)) -> Panel {
             blank(),
         ]);
     } else {
+        panel.lines.pop();
         decorate(app, select, &options, &view, &mut panel, size, now);
     }
     panel
@@ -1131,22 +1130,24 @@ fn decorate(
         let Some((session, _)) = listed.get(index) else {
             continue;
         };
-        let active = index == select.selected;
         let width = panel.width;
         let id = field(session, "id").unwrap_or_default();
         if app.switcher.deleting.as_deref() == Some(id) {
-            paint(target, width, |_, cell| {
-                cell.0.background_color = Some(ERROR);
+            paint(target, width, |column, cell| {
+                cell.0.background_color = Some(SELECTED);
+                if column == 1 {
+                    cell.1 = "▌".into();
+                }
                 if cell.1.trim().is_empty() {
                     return;
                 }
-                cell.0.foreground_color = Some(DESTRUCTIVE_TEXT);
+                cell.0.foreground_color = Some(ERROR);
                 cell.0.attributes.set(Attribute::Bold);
             });
             continue;
         }
         let gutter = if waiting(app, session) {
-            Some(("?", if active { FOCUSED_TEXT } else { WARNING }))
+            Some(("?", WARNING))
         } else if running(app, session) {
             let frames = &crate::projects::SPINNER;
             let glyph = if app.settings.animations() {
@@ -1154,7 +1155,7 @@ fn decorate(
             } else {
                 frames[0]
             };
-            Some((glyph, if active { FOCUSED_TEXT } else { SUBDUED }))
+            Some((glyph, SUBDUED))
         } else {
             slots
                 .iter()
@@ -1223,14 +1224,14 @@ fn archive_panel(title: &str, archive: bool, size: (usize, usize)) -> Panel {
     lines.truncate(capacity.saturating_sub(2));
     for (label, focused) in [("Cancel", !archive), ("Archive", archive)] {
         let (fg, bg) = if focused {
-            (FOCUSED_TEXT, FOCUSED)
+            (dialog::INFO, SELECTED)
         } else {
             (SUBDUED, PANEL)
         };
         let mut line = dialog::row(width, vec![(6, label.into(), style(fg, bg, false))]);
         if focused {
             for (span, _) in &mut line.spans {
-                span.background_color = Some(FOCUSED);
+                span.background_color = Some(SELECTED);
             }
         }
         lines.push(line);
@@ -1264,6 +1265,16 @@ pub(crate) fn hit(
         row - y,
         dialog::viewport(Layout::Dialog, size, &view),
     )
+}
+
+pub(crate) fn state(app: &App, id: &str) -> &'static str {
+    if app.switcher.waiting.contains(id) {
+        "waiting"
+    } else if app.switcher.running.contains(id) || app.switcher.live_running.contains(id) {
+        "running"
+    } else {
+        "idle"
+    }
 }
 
 fn title(session: &Value) -> &str {
@@ -1508,7 +1519,10 @@ mod tests {
             .map(|line| line.text.as_str())
             .collect::<Vec<_>>()
             .join("\n");
-        assert!(lines.contains("Running"), "{lines}");
+        assert!(
+            lines.contains(&crate::chrome::small_caps("Running")),
+            "{lines}"
+        );
         assert!(lines.contains("Other"), "{lines}");
         let other_row = rendered
             .lines
@@ -1588,14 +1602,18 @@ mod tests {
         let next = render(&mut app, 80);
         assert_ne!(first[0].1, next[0].1);
         assert_ne!(first[1].1, next[1].1);
-        assert_eq!(first[0].0.foreground_color, Some(FOCUSED_TEXT));
+        assert_eq!(
+            first[0].0.foreground_color,
+            Some(SUBDUED),
+            "a selected row keeps its inks"
+        );
         assert_eq!(first[1].0.foreground_color, Some(SUBDUED));
         app.apply_settings(crate::settings::Settings::with(json!({"animations":false})));
         let still = render(&mut app, 0);
         assert_eq!(still, render(&mut app, 80));
         assert!(!still[0].1.trim().is_empty());
         assert!(!still[1].1.trim().is_empty());
-        assert_eq!(still[0].0.foreground_color, Some(FOCUSED_TEXT));
+        assert_eq!(still[0].0.foreground_color, Some(SUBDUED));
         assert_eq!(still[1].0.foreground_color, Some(SUBDUED));
     }
 
@@ -1937,11 +1955,13 @@ mod tests {
             .collect::<Vec<_>>()
             .join("\n");
         assert!(
-            rendered.contains("Waiting for action") && rendered.contains("Preserved waiting"),
+            rendered.contains(&crate::chrome::small_caps("Waiting for action"))
+                && rendered.contains("Preserved waiting"),
             "{rendered}"
         );
         assert!(
-            rendered.contains("Running") && rendered.contains("New running"),
+            rendered.contains(&crate::chrome::small_caps("Running"))
+                && rendered.contains("New running"),
             "{rendered}"
         );
     }

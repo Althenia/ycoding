@@ -1,4 +1,4 @@
-import { For, Show, createEffect, createMemo, createSignal, createUniqueId, onCleanup, useContext, type JSX } from "solid-js"
+import { For, Show, createEffect, createMemo, createSignal, createUniqueId, onCleanup, onMount, useContext, type JSX } from "solid-js"
 import { Portal } from "solid-js/web"
 import { Icon } from "../../ui/icon"
 import { Collapsible } from "../../ui/collapsible"
@@ -7,6 +7,7 @@ import { catalogKey, modelDisplayLabel } from "../catalog"
 import { useRemote } from "../context"
 import {
   formatPartDuration,
+  toolElapsed,
   guardrailContextAvailable,
   isDotSteerSynthetic,
   dotSteerDisplay,
@@ -48,6 +49,8 @@ import {
 import { parentAnswer, questionAnswerState, questionHistory } from "../question-history"
 import { FormAssessment } from "./form-request"
 import { DecisionActions } from "./decision-actions"
+import { promptUnits } from "./prompt-units"
+import { liveStatusLine } from "./output-first"
 import { FormRequest } from "./form-request"
 import { guardrailCommand, guardrailHeader, permissionHeader, uniqueStrings, withQueuePosition } from "../decision-dock"
 import { humanReviewText, readGradedAnswers } from "../decision-grades"
@@ -67,6 +70,7 @@ import { AttachmentDownload } from "./attachment-download"
 import { LoadingPlaceholder } from "./loading"
 import { McpAppResult } from "./mcp-app-result"
 import "./transcript.css"
+import "./processing-glow.css"
 
 type ToolPartView = Extract<AssistantPart, { kind: "tool" }>
 type AssistantMessageView = Extract<RemoteMessageView, { kind: "assistant" }>
@@ -224,7 +228,7 @@ function ShellOutputSection(props: {
   )
 }
 
-function ToolPart(props: { readonly part: () => ToolPartView; readonly messageID: string }): JSX.Element {
+function ToolPart(props: { readonly part: () => ToolPartView; readonly messageID: string; readonly longest: () => number | undefined }): JSX.Element {
   const remote = useRemote()
   const appScope = () => JSON.stringify([remote.state().activeDeviceID, remote.state().generation, remote.state().activeSessionID])
   const [touched, setTouched] = createSignal(false)
@@ -256,6 +260,11 @@ function ToolPart(props: { readonly part: () => ToolPartView; readonly messageID
   const inputDisplay = () => toolInputDisplay(props.part())
   const statusLabel = () => toolStatusLabel(props.part())
   const duration = () => props.part().completed === undefined ? undefined : formatPartDuration(props.part().completed! - (props.part().ran ?? props.part().started ?? props.part().completed!))
+  const share = () => {
+    const elapsed = toolElapsed(props.part())
+    const longest = props.longest()
+    return elapsed === undefined || longest === undefined || longest <= 0 ? undefined : Math.max(elapsed / longest, 0.02)
+  }
   return (
     <article class={`transcript-tool transcript-tool--${tone()}`}>
       <header class="transcript-tool__header">
@@ -277,6 +286,7 @@ function ToolPart(props: { readonly part: () => ToolPartView; readonly messageID
           <Icon name={expanded() ? "chevron-down" : "chevron-right"} size={16} />
         </button>
       </header>
+      <Show when={share()}>{(value) => <span class="transcript-tool__duration" style={{ "--tool-share": value().toFixed(3) }} aria-hidden="true" />}</Show>
       <Collapsible open={expanded()} id={bodyID} class="transcript-tool__body">
         <div class="transcript-tool__content">
         <Show when={expanded() && props.part().status === "completed" && remote.state().activeDeviceID !== undefined && remote.state().activeSessionID !== undefined}>
@@ -340,7 +350,7 @@ function ToolPart(props: { readonly part: () => ToolPartView; readonly messageID
  * holds, so a part that is replaced keeps its row — and with it an open tool body, an
  * open reasoning block, and the focus of the control that was used to open it.
  */
-function AssistantParts(props: { readonly parts: () => readonly AssistantPart[]; readonly messageID: string }): JSX.Element {
+function AssistantParts(props: { readonly parts: () => readonly AssistantPart[]; readonly messageID: string; readonly streaming: () => boolean }): JSX.Element {
   const groups = createMemo(() => props.parts().reduce<{ readonly key: string; readonly parts: readonly AssistantPart[] }[]>((result, part) => {
     if (!transcriptPartVisible(part)) return result
     const previous = result.at(-1)
@@ -353,16 +363,23 @@ function AssistantParts(props: { readonly parts: () => readonly AssistantPart[];
   }, []))
   const keys = createMemo(() => groups().map((group) => group.key))
   const group = (key: string) => groups().find((entry) => entry.key === key)!
+  const longest = createMemo(() => {
+    const times = props.parts().flatMap((part) => {
+      const elapsed = part.kind === "tool" ? toolElapsed(part) : undefined
+      return elapsed === undefined ? [] : [elapsed]
+    })
+    return times.length === 0 ? undefined : Math.max(...times)
+  })
   return (
     <div class="transcript-message__parts">
       <For each={keys()}>
-        {(key) => <PartView parts={() => group(key).parts} messageID={props.messageID} />}
+        {(key) => <PartView parts={() => group(key).parts} messageID={props.messageID} longest={longest} streaming={() => props.streaming() && keys().at(-1) === key} />}
       </For>
     </div>
   )
 }
 
-function PartView(props: { readonly parts: () => readonly AssistantPart[]; readonly messageID: string }): JSX.Element {
+function PartView(props: { readonly parts: () => readonly AssistantPart[]; readonly messageID: string; readonly longest: () => number | undefined; readonly streaming: () => boolean }): JSX.Element {
   const part = () => props.parts()[0]!
   const reasoning = () => props.parts().map((item) => partText(item)).join("\n\n")
   const kind = () => part().kind
@@ -373,7 +390,7 @@ function PartView(props: { readonly parts: () => readonly AssistantPart[]; reado
   return (
     <>
       <Show when={kind() === "text"}>
-        <div class="transcript-message__text"><Markdown text={partText(part())} /></div>
+        <div class="transcript-message__text" data-streaming={props.streaming() ? "" : undefined}><Markdown text={partText(part())} /></div>
       </Show>
       <Show when={kind() === "reasoning"}>
         <ReasoningPart text={reasoning} parts={props.parts} />
@@ -398,7 +415,7 @@ function PartView(props: { readonly parts: () => readonly AssistantPart[]; reado
             <Show when={!answered()}><FormAssessment value={toolOf(part())?.structured?.assessment} fieldKey={`q${index}`} grades multiple={multiple()} /></Show>
           </section>
         }}</For>
-        <ToolPart part={() => toolOf(part())!} messageID={props.messageID} />
+        <ToolPart part={() => toolOf(part())!} messageID={props.messageID} longest={props.longest} />
       </Show>
     </>
   )
@@ -760,7 +777,7 @@ export function MessageRow(props: { readonly message: () => RemoteMessageView; r
               const file = () => display().files[Number(key.slice(0, key.indexOf(":")))]!
               return <AttachmentDownload file={file()} />
             }}</For>
-          </> : undefined} receiptLabel={receipt()?.label} receiptTitle={receiptTitle()} receipt={receipt() === undefined ? undefined : <SharedDeliveryStatus state={receipt()!.state} label={receipt()!.label} />} head={<Show when={props.head !== false}><TurnHead><span class="transcript-message__speaker">{agent()}</span><span class="transcript-message__footer">{turnDetail()}</span></TurnHead></Show>} agent={assistantOf(props.message())?.parts.some((part) => part.kind === "text" && part.text.trim() !== "") ? agent() : undefined} body={<AssistantParts messageID={props.message().id} parts={() => assistantOf(props.message())?.parts ?? []} />} error={<Show when={!props.continued && assistantOf(props.message())?.error}><p class="transcript-message__error" role="status">{assistantOf(props.message())?.error}</p></Show>} fileChanges={<Show when={!props.continued && showFileChanges()}><FileChangeCard files={fileChanges} /></Show>} shellHeader={<><Icon name="terminal" size={16} /><code>{shellOf(props.message())?.command ?? ""}</code><span class="shell__status">{shellStatus(props.message())}</span></>} shellOutput={<ShellOutputSection shellID={shellOf(props.message())?.shellID ?? ""} output={shellOf(props.message())?.output} fetch={shellOf(props.message())?.outputFetch} status={shellStatus(props.message())} />} content={<>
+          </> : undefined} receiptLabel={receipt()?.label} receiptTitle={receiptTitle()} receipt={receipt() === undefined ? undefined : <SharedDeliveryStatus state={receipt()!.state} label={receipt()!.label} />} head={<Show when={props.head !== false}><TurnHead><span class="transcript-message__speaker">{agent()}</span><span class="transcript-message__footer">{turnDetail()}</span></TurnHead></Show>} agent={assistantOf(props.message())?.parts.some((part) => part.kind === "text" && part.text.trim() !== "") ? agent() : undefined} body={<AssistantParts messageID={props.message().id} parts={() => assistantOf(props.message())?.parts ?? []} streaming={() => remote.state().view?.status === "running" && assistantOf(props.message())?.completed === undefined} />} error={<Show when={!props.continued && assistantOf(props.message())?.error}><p class="transcript-message__error" role="status">{assistantOf(props.message())?.error}</p></Show>} fileChanges={<Show when={!props.continued && showFileChanges()}><FileChangeCard files={fileChanges} /></Show>} shellHeader={<><Icon name="terminal" size={16} /><code>{shellOf(props.message())?.command ?? ""}</code><span class="shell__status">{shellStatus(props.message())}</span></>} shellOutput={<ShellOutputSection shellID={shellOf(props.message())?.shellID ?? ""} output={shellOf(props.message())?.output} fetch={shellOf(props.message())?.outputFetch} status={shellStatus(props.message())} />} content={<>
         <Show when={(kind() === "system" || kind() === "synthetic") && !peer()}>
           <Show when={guardrail()} fallback={
           <Show when={parentAnswer(props.message())} fallback={<Show when={syntheticNotice()} fallback={<Show when={observation()} fallback={<div class="transcript-message__system"><Markdown text={fallbackText()} /></div>}>{(summary) => <details class="transcript-message__observation"><summary>{summary()}</summary><pre tabindex="0">{systemText(props.message())}</pre></details>}</Show>}>
@@ -813,6 +830,22 @@ export function MessageRow(props: { readonly message: () => RemoteMessageView; r
  * One pending request. The reply draft and the selected answers live in this component,
  * so the card survives a projection update that replaces its request object.
  */
+function ResourceList(props: { readonly items: readonly string[] }): JSX.Element {
+  const [open, setOpen] = createSignal(false)
+  const [overflow, setOverflow] = createSignal(false)
+  let list: HTMLDivElement | undefined
+  onMount(() => {
+    if (!list) return
+    const observer = new ResizeObserver(() => { if (list && !open()) setOverflow(list.scrollHeight > list.clientHeight + 1) })
+    observer.observe(list)
+    onCleanup(() => observer.disconnect())
+  })
+  return <dd>
+    <div ref={list} class="request__clamp" data-open={open() ? "" : undefined}><For each={props.items}>{(resource) => <code>{resource}</code>}</For></div>
+    <Show when={overflow() || open()}><button type="button" class="request__more" aria-expanded={open()} onClick={() => setOpen(!open())}>{open() ? "Show less" : "Show more"}</button></Show>
+  </dd>
+}
+
 export function RequestCard(props: {
   readonly request: () => PendingRequestView
   readonly activeSessionID?: string
@@ -847,7 +880,7 @@ export function RequestCard(props: {
         </header>
         <dl class="request__fields">
           <dt>Action</dt><dd>{permissionView()?.action}</dd>
-          <Show when={permissionView()?.resources.length}><dt>Resources</dt><dd><For each={permissionView()?.resources}>{(resource) => <code>{resource}</code>}</For></dd></Show>
+          <Show when={permissionView()?.resources.length}><dt>Resources</dt><ResourceList items={permissionView()?.resources ?? []} /></Show>
           <Show when={permissionView()?.always}>{(scope) => <><dt>Always</dt><dd><code>{scope()}</code></dd></>}</Show>
           <For each={permissionView()?.details}>{(line) => {
             const colon = line.indexOf(":")
@@ -872,12 +905,12 @@ export function RequestCard(props: {
         <dl class="request__fields">
           <dt>Reason</dt><dd>{guardrailReason(props.request())}</dd>
           <Show when={rules().length > 0}><dt>Rule</dt><dd><For each={rules()}>{(rule) => <code>{rule}</code>}</For></dd></Show>
-          <dt>Operation</dt><dd>{guardrailAction(props.request())}</dd>
-          <Show when={command()} fallback={<Show when={resources().length > 0}><dt>Resources</dt><dd><For each={resources()}>{(resource) => <code>{resource}</code>}</For></dd></Show>}>
+          <dt data-detail>Operation</dt><dd data-detail>{guardrailAction(props.request())}</dd>
+          <Show when={command()} fallback={<Show when={resources().length > 0}><dt>Resources</dt><ResourceList items={resources()} /></Show>}>
             {(value) => <><dt>Command</dt><dd><code class="request__code">{value()}</code></dd></>}
           </Show>
-          <dt>Session</dt><dd><code>{review()?.sessionID}</code></dd>
-          <dt>Request</dt><dd><code>{review()?.id}</code></dd>
+          <dt data-detail>Session</dt><dd data-detail><code>{review()?.sessionID}</code></dd>
+          <dt data-detail>Request</dt><dd data-detail><code>{review()?.id}</code></dd>
           <Show when={waiting()}>{(age) => <><dt>Waiting</dt><dd class="request__waiting"><span data-guardrail-age>{age().label}</span><Show when={age().stale}><span class="request__badge request__badge--stale" data-guardrail-stale>Stale</span></Show></dd></>}</Show>
         </dl>
         <Show when={review()?.escalation}>{(escalation) => <><p class="request__note" role="status">{humanReviewText(escalation())}</p><Show when={escalation().grades?.length}><DecisionGrades grades={escalation().grades ?? []} selected={escalation().choice} /></Show></>}</Show>
@@ -979,9 +1012,23 @@ export function TranscriptActivityRow(): JSX.Element {
       lastError: view.lastError?.message,
     })
   }, undefined, { equals: (previous, next) => previous?.kind === next?.kind && previous?.label === next?.label && (previous?.kind !== "status" || next?.kind === "status" && previous.tone === next.tone) })
+  const running = createMemo(() => {
+    const view = remote.state().view
+    return view?.status === "running" ? promptUnits(view.messages, view.status).at(-1) : undefined
+  })
+  const [now, setNow] = createSignal(Date.now())
+  createEffect(() => {
+    if (running() === undefined) return
+    const timer = setInterval(() => setNow(Date.now()), 1_000)
+    onCleanup(() => clearInterval(timer))
+  })
+  const typing = (label: string) => {
+    const unit = running()
+    return unit === undefined || label === "Sending" ? label : liveStatusLine({ ...unit, activity: unit.activity ?? label }, now())
+  }
   return <Show when={activity()} keyed>{(current) => <div class="transcript-activity" role="status" aria-live="polite" aria-atomic="true">
     {current.kind === "typing"
-      ? <span class="transcript-activity__live"><span class="transcript-activity__typing" aria-hidden="true"><span /><span /><span /></span><span>{current.label}</span></span>
+      ? <span class="transcript-activity__live"><span class="transcript-activity__typing" aria-hidden="true"><span /></span><Show when={current.label === "Sending"} fallback={<><span class="transcript-activity__word working-shimmer" data-label="Working" aria-hidden="true" /><span class="transcript-activity__line">{typing(current.label)}</span></>}><span class="transcript-activity__word">Sending</span></Show></span>
       : <p class={`transcript-activity__status transcript-activity__status--${current.tone}`}><Icon name={current.label.startsWith("Reconnecting") ? "refresh" : "alert"} size={16} /><span>{current.label}</span></p>}
   </div>}</Show>
 }

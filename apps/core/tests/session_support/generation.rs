@@ -440,7 +440,15 @@ impl Fixture {
         let Some(JsonValue::Object(first)) = messages.first() else {
             panic!("request has a system message")
         };
-        ycoding_schema::stringify_json(first.get(&"content".into()).unwrap())
+        match first.get(&"content".into()).unwrap() {
+            JsonValue::String(value) => value.to_utf8().unwrap(),
+            JsonValue::Array(parts) => parts
+                .iter()
+                .map(|part| text(&field(part, "text")))
+                .collect::<Vec<_>>()
+                .join("\n"),
+            _ => panic!("system message must contain text"),
+        }
     }
 }
 

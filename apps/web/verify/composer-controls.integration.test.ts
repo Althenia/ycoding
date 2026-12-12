@@ -54,24 +54,24 @@ test("opening the companion overlays the workspace without changing composer geo
     await page.setViewport(780, 900)
     await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?ledger=1&view=chat&theme=light`)
     await wait(page, `document.querySelector('.companion-context-trigger') && document.querySelector('.composer__controls .session-status__goal-trigger')`)
-    const geometry = () => page.evaluate(`(() => { const box=selector=>{const r=document.querySelector(selector).getBoundingClientRect();return [r.left,r.top,r.width,r.height]}; const send=document.querySelector('.mini-composer__send'); return {workspace:box('.workspace__main'),composer:box('.composer__row'),send:box('.mini-composer__send'),sendVisible:send.checkVisibility({checkVisibilityCSS:true}),overflow:document.documentElement.scrollWidth>innerWidth} })()`)
+    const geometry = () => page.evaluate(`(() => { const box=selector=>{const r=document.querySelector(selector).getBoundingClientRect();return [r.left,r.top,r.width,r.height]}; const send=document.querySelector(':is(.mini-composer__send, .mini-composer__interrupt)'); return {workspace:box('.workspace__main'),composer:box('.composer__row'),send:box(':is(.mini-composer__send, .mini-composer__interrupt)'),sendVisible:send.checkVisibility({checkVisibilityCSS:true}),overflow:document.documentElement.scrollWidth>innerWidth} })()`)
     const before = await geometry()
     await page.evaluate(`document.querySelector('.companion-context-trigger').click()`)
     await wait(page, `document.querySelector('#companion-context:not([hidden])') && document.querySelector('#session-companion-panel:not(.team-control--entering)')?.getAnimations().length === 0`)
     expect(await geometry()).toEqual(before)
     expect(before).toMatchObject({ sendVisible: true, overflow: false })
-    expect(await page.evaluate(`(() => { const panel=document.querySelector('#session-companion-panel').getBoundingClientRect(), header=document.querySelector('.workspace__topbar').getBoundingClientRect(); return Math.abs(panel.top-header.bottom)<=1 && panel.right<=innerWidth+1 })()`, decodeBoolean)).toBe(true)
+    expect(await page.evaluate(`(() => { const panel=document.querySelector('#session-companion-panel').getBoundingClientRect(), header=document.querySelector('.app > .app__head').getBoundingClientRect(); return Math.abs(panel.top-header.bottom)<=1 && panel.right<=innerWidth+1 })()`, decodeBoolean)).toBe(true)
   } finally { await page.close() }
 }, 60_000)
 
-test("composer is one 20px card whose draft field has no inner outline and whose border shows draft focus", async () => {
+test("composer is one radius-composer card whose draft field has no inner outline and whose border shows draft focus", async () => {
   const page = await browser!.openPage()
   try {
     await page.navigate(`http://127.0.0.1:${port}/verify/composer-fixture.html`)
     await wait(page, `document.querySelector('.mini-composer__mount .mini-composer__input-wrap') !== null`)
-    const read = () => page.evaluate(`(() => { const mount=document.querySelector('.mini-composer__mount'), row=getComputedStyle(mount.querySelector('.composer__row')), wrap=getComputedStyle(mount.querySelector('.mini-composer__input-wrap')), disclosure=mount.querySelector('.composer__attachment-disclosure').getBoundingClientRect(); return { card:row.borderTopLeftRadius, field:wrap.borderTopLeftRadius, fieldBorder:wrap.borderTopWidth, border:row.borderTopColor, visibleDisclosure:disclosure.width>1 && disclosure.height>1 } })()`, (value: unknown) => { const record = decodeRecord(value); return { ...record, card: (decodeString)(record["card"]), field: (decodeString)(record["field"]), fieldBorder: (decodeString)(record["fieldBorder"]), border: (decodeString)(record["border"]), visibleDisclosure: (decodeBoolean)(record["visibleDisclosure"]) } })
+    const read = () => page.evaluate(`(() => { const mount=document.querySelector('.mini-composer__mount'), row=getComputedStyle(mount.querySelector('.composer__body')), wrap=getComputedStyle(mount.querySelector('.mini-composer__input-wrap')), disclosure=mount.querySelector('.composer__attachment-disclosure').getBoundingClientRect(); return { card:row.borderTopLeftRadius, field:wrap.borderTopLeftRadius, fieldBorder:wrap.borderTopWidth, border:row.borderTopColor, visibleDisclosure:disclosure.width>1 && disclosure.height>1 } })()`, (value: unknown) => { const record = decodeRecord(value); return { ...record, card: (decodeString)(record["card"]), field: (decodeString)(record["field"]), fieldBorder: (decodeString)(record["fieldBorder"]), border: (decodeString)(record["border"]), visibleDisclosure: (decodeBoolean)(record["visibleDisclosure"]) } })
     const rest = await read()
-    expect(rest).toMatchObject({ card: "20px", field: "0px", fieldBorder: "0px", visibleDisclosure: false })
+    expect(rest).toMatchObject({ card: "12px", field: "0px", fieldBorder: "0px", visibleDisclosure: false })
     await page.evaluate(`document.querySelector('.mini-composer__mount .composer__input').focus()`)
     const focused = await read()
     expect(focused.border).not.toBe(rest.border)
@@ -129,14 +129,12 @@ for (const [width, height] of [[390, 844], [1440, 900]]) for (const theme of ["l
       const baseline = await page.evaluate(`(() => { const mount=document.querySelector('.mini-composer__mount'); return { row:mount.querySelector('.composer__row').getBoundingClientRect().height, controls:mount.querySelector('.composer__controls').getBoundingClientRect().height, mobile:mount.querySelector('.composer__mobile-trigger')?.getBoundingClientRect().height ?? 0 }; })()`, (value: unknown) => { const record = decodeRecord(value); return { ...record, row: (decodeNumber)(record["row"]), controls: (decodeNumber)(record["controls"]), mobile: (decodeNumber)(record["mobile"]) } })
       await page.evaluate(`window.composerSetDiagnostics('known')`)
       await wait(page, `document.querySelector('.mini-composer__mount .composer__speed')?.textContent?.includes('6,000 tok/s') === true`)
-      const layout = await page.evaluate(`(() => { const mount=document.querySelector('.mini-composer__mount'), ring=mount.querySelector('.composer__context-trigger'), mobile=mount.querySelector('.composer__mobile-trigger'), model=mount.querySelector('.model-control__trigger'), speed=mount.querySelector('.composer__speed'), controls=mount.querySelector('.composer__controls'); return { row:mount.querySelector('.composer__row').getBoundingClientRect().height, controls:controls.getBoundingClientRect().height, mobile:mount.querySelector('.composer__mobile-trigger')?.getBoundingClientRect().height ?? 0, speed:speed?.textContent ?? '', ring:!!ring, ringAfterModel:!!ring && !!model && ring.getBoundingClientRect().left>=model.getBoundingClientRect().right-1, inFooter:!!speed && controls.contains(speed) && speed.getBoundingClientRect().right<=controls.getBoundingClientRect().right+1, mobileRing:!!mobile?.querySelector('.composer__mobile-context-ring'), tapHeight:mobile?.getBoundingClientRect().height ?? 0, overflow:document.documentElement.scrollWidth>innerWidth }; })()`, (value: unknown) => { const record = decodeRecord(value); return { ...record, row: (decodeNumber)(record["row"]), controls: (decodeNumber)(record["controls"]), mobile: (decodeNumber)(record["mobile"]), speed: (decodeString)(record["speed"]), ring: (decodeBoolean)(record["ring"]), ringAfterModel: (decodeBoolean)(record["ringAfterModel"]), inFooter: (decodeBoolean)(record["inFooter"]), mobileRing: (decodeBoolean)(record["mobileRing"]), tapHeight: (decodeNumber)(record["tapHeight"]), overflow: (decodeBoolean)(record["overflow"]) } })
+      const layout = await page.evaluate(`(() => { const mount=document.querySelector('.mini-composer__mount'), ring=mount.querySelector('.composer__context-trigger'), mobile=mount.querySelector('.composer__mobile-trigger'), model=mount.querySelector('.model-control__trigger'), speed=mount.querySelector('.composer__speed'), controls=mount.querySelector('.composer__controls'); return { row:mount.querySelector('.composer__row').getBoundingClientRect().height, controls:controls.getBoundingClientRect().height, mobile:mount.querySelector('.composer__mobile-trigger')?.getBoundingClientRect().height ?? 0, speed:speed?.textContent ?? '', ring:!!ring, ringAfterModel:!!ring && !!model && ring.getBoundingClientRect().left>=model.getBoundingClientRect().right-1, inFooter:!!speed && controls.contains(speed) && speed.getBoundingClientRect().right<=controls.getBoundingClientRect().right+1, mobileRing:!!ring?.checkVisibility({ checkVisibilityCSS: true }), tapHeight:mobile?.getBoundingClientRect().height ?? 0, overflow:document.documentElement.scrollWidth>innerWidth }; })()`, (value: unknown) => { const record = decodeRecord(value); return { ...record, row: (decodeNumber)(record["row"]), controls: (decodeNumber)(record["controls"]), mobile: (decodeNumber)(record["mobile"]), speed: (decodeString)(record["speed"]), ring: (decodeBoolean)(record["ring"]), ringAfterModel: (decodeBoolean)(record["ringAfterModel"]), inFooter: (decodeBoolean)(record["inFooter"]), mobileRing: (decodeBoolean)(record["mobileRing"]), tapHeight: (decodeNumber)(record["tapHeight"]), overflow: (decodeBoolean)(record["overflow"]) } })
       expect(layout.speed).toContain("6,000 tok/s")
       expect(layout.row).toBe(baseline.row)
       expect(layout.controls).toBe(baseline.controls)
       expect(layout.overflow).toBe(false)
-      const arc = await page.evaluate(`Number(document.querySelector('.mini-composer__mount .composer__context-ring-progress')?.getAttribute('stroke-dasharray')?.split(' ')[0])`)
-      expect(arc).toBeGreaterThan(28)
-      expect(arc).toBeLessThan(30)
+      expect(await page.evaluate(`document.querySelector('.mini-composer__mount .composer__context-trigger')?.textContent ?? ''`)).toBe("ctx 29%")
       if (width === 390) {
         expect(layout.mobile).toBe(baseline.mobile)
         expect(layout.mobileRing).toBe(true)
@@ -191,7 +189,7 @@ for (const [width, height] of [[390, 844], [1440, 900]]) for (const theme of ["l
       if (width === 390) await page.pressEscape()
       await page.evaluate(`window.composerSetDiagnostics('estimated')`)
       await wait(page, `document.querySelector('.mini-composer__mount .composer__speed')?.textContent?.includes('≈ 6,000 tok/s') === true`)
-      expect(await page.evaluate(`document.querySelector('.mini-composer__mount .composer__mobile-speed')?.textContent ?? null`)).toBe(width === 390 ? "≈ 6,000 tok/s" : null)
+      expect(await page.evaluate(`document.querySelector('.mini-composer__mount .composer__mobile-trigger')?.getAttribute('aria-label') ?? null`)).toEqual(width === 390 ? expect.stringContaining("generation speed ≈ 6,000 tok/s") : null)
       expect(await page.evaluate(`document.querySelector('.mini-composer__mount .composer__speed')?.getAttribute('aria-label') ?? ''`)).toContain("Estimated")
       expect(await page.evaluate(`document.querySelector('.mini-composer__mount .composer__speed-trend') === null`)).toBe(true)
       await page.evaluate(`window.composerSetDiagnostics('unreported')`)
@@ -313,9 +311,9 @@ for (const [width, height] of [[390, 844], [1440, 900]]) for (const theme of ["l
         expect(await page.evaluate(`document.querySelector('.mutation-toast')?.getAttribute('role')`)).toBe("alert")
         expect(await page.evaluate(`getComputedStyle(document.querySelector('.mutation-toast')).animationDuration`)).toBe("0s")
         expect(await page.evaluate(`document.documentElement.scrollWidth <= innerWidth`)).toBe(true)
-        await page.evaluate(`document.querySelector('.transcript-message__send-error button')?.click()`)
+        expect(await page.evaluate(`document.querySelector('.mutation-toast .yc-toast__open')?.textContent.trim()`)).toBe("Retry")
+        await page.evaluate(`document.querySelector('.mutation-toast .yc-toast__open').click()`)
         expect(await page.evaluate(`window.composerRequests().at(-1)?.operation`)).toBe("retry")
-        await page.evaluate(`document.querySelector('.mutation-toast button')?.click()`)
         await wait(page, `document.querySelector('.mutation-toast') === null`)
       }
     } finally { await page.close() }
@@ -323,6 +321,7 @@ for (const [width, height] of [[390, 844], [1440, 900]]) for (const theme of ["l
 }
 
 const activityState = `(() => document.querySelector('.transcript-activity')?.textContent.trim() ?? '')()`
+const liveLine = (label: string) => label === "" ? `${activityState} === ''` : `(() => { const parts = ${activityState}.split(' · '); return parts.at(-1) === ${JSON.stringify(label)} && (parts.length === 1 || /^\\d+ steps?$/.test(parts.at(-2))) })()`
 
 test("transcript activity names progress and disappears at idle without entering the composer", async () => {
   for (const [width, height] of [[390, 844], [1440, 900]]) for (const theme of ["light", "dark"]) {
@@ -331,9 +330,9 @@ test("transcript activity names progress and disappears at idle without entering
       await page.setViewport(width!, height!)
       await page.navigate(`http://127.0.0.1:${port}/verify/composer-fixture.html`)
       await page.evaluate(`document.documentElement.dataset.theme = ${JSON.stringify(theme)}; window.composerSetRetryPhase('countdown')`)
-      for (const [phase, expected] of [["countdown", "Thinking"], ["retrying", "Thinking"], ["progress", "Writing"], ["next", "Thinking"], ["idle", ""], ["failed", "Provider error"]] as const) {
+      for (const [phase, expected] of [["countdown", "Thinking"], ["retrying", "Thinking"], ["progress", "Writing the answer"], ["next", "Thinking"], ["idle", ""], ["failed", "Provider error"]] as const) {
         await page.evaluate(`window.composerSetRetryPhase(${JSON.stringify(phase)})`)
-        const matches = phase === "failed" ? `${activityState}.startsWith(${JSON.stringify(expected)})` : `${activityState} === ${JSON.stringify(expected)}`
+        const matches = phase === "failed" ? `${activityState}.startsWith(${JSON.stringify(expected)})` : liveLine(expected)
         await wait(page, matches)
         expect(await page.evaluate(matches)).toBe(true)
         expect(await page.evaluate(`document.querySelectorAll('.mini-composer__mount .session-status__slot, .mini-composer__mount .composer [role="status"]:not(.session-status__announce)').length`)).toBe(0)
@@ -344,7 +343,7 @@ test("transcript activity names progress and disappears at idle without entering
 }, 30_000)
 
 test("phone tool-running and waiting states keep the composer summary in Controls and omit waiting banners", async () => {
-  for (const theme of ["light", "dark"]) for (const [status, expected] of [["tool", "Running Shell"], ["waiting", ""]] as const) {
+  for (const theme of ["light", "dark"]) for (const [status, expected] of [["tool", "Running a command"], ["waiting", ""]] as const) {
     const page = await browser!.openPage()
     try {
       await page.setViewport(390, 844)
@@ -354,16 +353,16 @@ test("phone tool-running and waiting states keep the composer summary in Control
       await page.evaluate(`document.documentElement.dataset.theme = ${JSON.stringify(theme)}; window.composerSetStatus(${JSON.stringify(status)})`)
       await settled(page)
       await page.evaluate(`document.querySelector('.composer-toolbar__more').click()`)
-      const bounds = await page.evaluate(`(() => { const mount=document.querySelector('.mini-composer__mount'), panel=mount.querySelector('[aria-label="Composer controls"]'), activity=document.querySelector('.transcript .transcript-activity'); return { slots:mount.querySelectorAll('.session-status__slot').length, composerStatuses:mount.querySelectorAll('.composer [role="status"]:not(.session-status__announce)').length, controls:['.composer__mobile-trigger','.session-status__autonomous-trigger','.session-status__goal-trigger'].every(selector=>panel.querySelector(selector)?.checkVisibility({checkVisibilityCSS:true})), activityOutside:activity === null ? false : !mount.contains(activity) }})()`)
+      const bounds = await page.evaluate(`(() => { const mount=document.querySelector('.mini-composer__mount'), panel=mount.querySelector('[aria-label="Composer controls"]'), activity=document.querySelector('.transcript .transcript-activity'); return { slots:mount.querySelectorAll('.session-status__slot').length, composerStatuses:mount.querySelectorAll('.composer [role="status"]:not(.session-status__announce)').length, controls:!!mount.querySelector('.composer__mobile-trigger')?.checkVisibility({checkVisibilityCSS:true}) && ['.session-status__autonomous-trigger','.session-status__goal-trigger'].every(selector=>panel.querySelector(selector)?.checkVisibility({checkVisibilityCSS:true})), activityOutside:activity === null ? false : !mount.contains(activity) }})()`)
       expect(bounds).toEqual({ slots: 0, composerStatuses: 0, controls: true, activityOutside: status === "tool" })
-      expect(await page.evaluate(activityState)).toBe(expected)
+      expect(await page.evaluate(liveLine(expected))).toBe(true)
       await Bun.write(join(captures, `composer-tool-390-${theme}.png`), Buffer.from(await page.screenshot(), "base64"))
     } finally { await page.close() }
   }
 }, 30_000)
 
 test("phone activity shows the Session state in the transcript, never the autonomy level shown beside it", async () => {
-  for (const [status, expected] of [["tool-auto", "Running Shell"], ["family-auto", "Thinking"]] as const) {
+  for (const [status, expected] of [["tool-auto", "Running a command"], ["family-auto", "Thinking"]] as const) {
     const page = await browser!.openPage()
     try {
       await page.setViewport(390, 844)
@@ -371,7 +370,7 @@ test("phone activity shows the Session state in the transcript, never the autono
       await page.navigate(`http://127.0.0.1:${port}/verify/composer-fixture.html`)
       await wait(page, `document.querySelector('.mini-composer__mount .session-status__autonomous-trigger') !== null`)
       await page.evaluate(`window.composerSetStatus(${JSON.stringify(status)})`)
-      await wait(page, `${activityState} === ${JSON.stringify(expected)}`)
+      await wait(page, liveLine(expected))
       const shown = await page.evaluate(`(() => ({ composerText: document.querySelector('.mini-composer__mount .composer__summary')?.textContent ?? '', trigger: document.querySelector('.mini-composer__mount .session-status__autonomous-trigger .session-status__autonomous-label')?.textContent ?? '' }))()`, (value: unknown) => { const record = decodeRecord(value); return { ...record, composerText: (decodeString)(record["composerText"]), trigger: (decodeString)(record["trigger"]) } })
       expect(shown.trigger).toBe("Mixed")
       expect(shown.composerText).not.toMatch(/tool running|Running|working/i)
@@ -390,7 +389,7 @@ for (const [width, height] of [[360, 780], [390, 844], [430, 932], [820, 1180]])
       await page.evaluate(`document.documentElement.dataset.theme = ${JSON.stringify(theme)}; window.composerSetStatus('tool')`)
       await Bun.sleep(600)
       await page.evaluate(`const t = document.querySelector('.composer-toolbar__more:not([hidden])'); t?.focus(); t?.click()`)
-      const layout = await page.evaluate(`(() => { const mount=document.querySelector('.mini-composer__mount'), button=mount.querySelector('.composer__mobile-trigger'), auto=mount.querySelector('.session-status__autonomous-trigger'), goal=mount.querySelector('.session-status__goal-trigger'), input=mount.querySelector('textarea').getBoundingClientRect(), bar=mount.querySelector('.composer-toolbar').getBoundingClientRect(), send=mount.querySelector('.mini-composer__send').getBoundingClientRect(), panel=mount.querySelector('[aria-label="Composer controls"]'), r=panel?.getBoundingClientRect(), visible=e=>e?.checkVisibility({checkVisibilityCSS:true}); return { phone:!!button, label:button?.textContent ?? '', separatePickers:[...mount.querySelectorAll('.composer__control-set .mini-picker,.composer__control-set .model-control')].some(visible), popover:!!r && r.bottom <= bar.top && r.left >= 0 && r.right <= innerWidth && [button,auto,goal].every(visible), actionsBelowDraft:bar.top >= input.bottom-1 && Math.abs(send.right-bar.right)<1, overflow:document.documentElement.scrollWidth>innerWidth }; })()`, decodeRecord)
+      const layout = await page.evaluate(`(() => { const mount=document.querySelector('.mini-composer__mount'), button=mount.querySelector('.composer__mobile-trigger'), auto=mount.querySelector('.session-status__autonomous-trigger'), goal=mount.querySelector('.session-status__goal-trigger'), input=mount.querySelector('textarea').getBoundingClientRect(), bar=mount.querySelector('.composer-toolbar').getBoundingClientRect(), send=mount.querySelector('.mini-composer__send').getBoundingClientRect(), panel=mount.querySelector('[aria-label="Composer controls"]'), r=panel?.getBoundingClientRect(), visible=e=>e?.checkVisibility({checkVisibilityCSS:true}); return { phone:!!button, label:button?.getAttribute('aria-label') ?? '', separatePickers:[...mount.querySelectorAll('.composer__control-set .mini-picker,.composer__control-set .model-control')].some(visible), popover:!!r && r.bottom <= bar.top && r.left >= 0 && r.right <= innerWidth && [button,auto,goal].every(visible), actionsBelowDraft:(card => bar.top >= card.bottom-1 && send.top >= input.top-1 && send.right <= card.right && send.left >= card.left)(mount.querySelector('.composer__body').getBoundingClientRect()), overflow:document.documentElement.scrollWidth>innerWidth }; })()`, decodeRecord)
       if (width! <= 430) {
         expect(layout["phone"]).toBe(true)
         expect(layout["label"]).toContain("GSD · GPT-6 Sol · High")
@@ -622,7 +621,12 @@ for (const [width, height] of [[390, 844], [1440, 900]]) for (const theme of ["l
       await page.evaluate(`document.documentElement.dataset.theme = ${JSON.stringify(theme)}; window.composerSetGoalStatus('active')`)
       await Bun.sleep(600)
       const settle = () => page.evaluate(`Promise.all(document.querySelector('.mini-composer__mount .session-status__goal-trigger').getAnimations().map(animation => animation.finished.catch(() => {})))`)
-      const measure = async () => { await settle(); return page.evaluate(`(() => { const button=document.querySelector('.mini-composer__mount .session-status__goal-trigger'), autonomous=document.querySelector('.mini-composer__mount .session-status__autonomous-trigger'), style=getComputedStyle(button), rect=button.getBoundingClientRect(), walker=document.createTreeWalker(button, NodeFilter.SHOW_TEXT), glyphs=[]; for (let node=walker.nextNode(); node; node=walker.nextNode()) { if (!node.textContent.trim() || getComputedStyle(node.parentElement).visibility === 'hidden') continue; const range=document.createRange(); range.selectNodeContents(node); glyphs.push(range.getBoundingClientRect()) } const left=Math.min(...glyphs.map(box => box.left)), right=Math.max(...glyphs.map(box => box.right)); return { name:button.getAttribute('aria-label'), color:style.color, background:style.backgroundColor, autonomousBackground:getComputedStyle(autonomous).backgroundColor, count:button.querySelector('.session-status__goal-count') !== null, asymmetry:Math.abs((left - rect.left) - (rect.right - right)), height:rect.height, left:rect.left } })()`, (value: unknown) => { const record = decodeRecord(value); return { ...record, name: (decodeNullable(decodeString))(record["name"]), color: (decodeString)(record["color"]), background: (decodeString)(record["background"]), autonomousBackground: (decodeString)(record["autonomousBackground"]), count: (decodeBoolean)(record["count"]), asymmetry: (decodeNumber)(record["asymmetry"]), height: (decodeNumber)(record["height"]), left: (decodeNumber)(record["left"]) } }) }
+      const reveal = async () => {
+        if (await page.evaluate(`document.querySelector('.mini-composer__mount .session-status__goal-trigger').checkVisibility({ checkVisibilityCSS: true })`)) return
+        await page.evaluate(`document.querySelector('.mini-composer__mount .composer-toolbar__more').click()`)
+        await wait(page, `document.querySelector('.mini-composer__mount .session-status__goal-trigger').checkVisibility({ checkVisibilityCSS: true })`)
+      }
+      const measure = async () => { await reveal(); await settle(); return page.evaluate(`(() => { const button=document.querySelector('.mini-composer__mount .session-status__goal-trigger'), autonomous=document.querySelector('.mini-composer__mount .session-status__autonomous-trigger'), style=getComputedStyle(button), rect=button.getBoundingClientRect(), walker=document.createTreeWalker(button, NodeFilter.SHOW_TEXT), glyphs=[]; for (let node=walker.nextNode(); node; node=walker.nextNode()) { if (!node.textContent.trim() || getComputedStyle(node.parentElement).visibility === 'hidden') continue; const range=document.createRange(); range.selectNodeContents(node); glyphs.push(range.getBoundingClientRect()) } const left=Math.min(...glyphs.map(box => box.left)), right=Math.max(...glyphs.map(box => box.right)); return { name:button.getAttribute('aria-label'), color:style.color, background:style.backgroundColor, autonomousBackground:getComputedStyle(autonomous).backgroundColor, count:button.querySelector('.session-status__goal-count') !== null, asymmetry:Math.abs((left - rect.left) - (rect.right - right)), height:rect.height, left:rect.left } })()`, (value: unknown) => { const record = decodeRecord(value); return { ...record, name: (decodeNullable(decodeString))(record["name"]), color: (decodeString)(record["color"]), background: (decodeString)(record["background"]), autonomousBackground: (decodeString)(record["autonomousBackground"]), count: (decodeBoolean)(record["count"]), asymmetry: (decodeNumber)(record["asymmetry"]), height: (decodeNumber)(record["height"]), left: (decodeNumber)(record["left"]) } }) }
       const active = await measure()
       expect(active.name).toBe("Goal active")
       expect(await page.evaluate(`document.querySelector('#session-companion-panel .session-status__active-goal')?.textContent?.trim()`)).toBe("Goal active · Finish task")
@@ -781,16 +785,21 @@ test("Conversation autonomy controls issue Session-scoped relay operations", asy
       await page.evaluate(`document.querySelector('.workspace__main .session-status__goal-trigger')?.click()`)
       await wait(page, `document.querySelector('${goalPanel(width)} input[aria-label="Goal"]') !== null`)
       await type(page, `${goalPanel(width)} input[aria-label='Goal']`, "Ship a reliable Session")
+      const before = await page.evaluate(`window.remoteOperationReport().operations['session.autonomy.set'] ?? 0`, decodeNumber)
+      expect(before).toBe(3)
       await page.evaluate(`document.querySelector('${goalPanel(width)} button')?.click()`)
-      await wait(page, `(window.remoteOperationReport().operations['session.autonomy.set'] ?? 0) === 1`)
+      await wait(page, `(window.remoteOperationReport().operations['session.autonomy.set'] ?? 0) === ${before + 1}`)
+      expect(await page.evaluate(`JSON.stringify(${settings}.at(-1)).includes('Ship a reliable Session')`)).toBe(true)
     } finally { await page.close() }
 
     const active = await browser!.openPage()
     try {
       await active.setViewport(width, 844)
       await active.navigate(`http://127.0.0.1:${port}/verify/remote.html?scenario=autonomy-goal-notification-settings-${width === 390 ? 390 : 1440}`)
-      await wait(active, `document.querySelector('a[href^="/remote/session?"]') !== null`)
-      await active.evaluate(`document.querySelector('a[href^="/remote/session?"]')?.click()`)
+      await wait(active, `document.querySelector('.top-bar__switcher') !== null`)
+      await active.evaluate(`document.querySelector('.top-bar__switcher').click()`)
+      await wait(active, `document.querySelector('.overlay--sessions-sheet a[data-destination="chat"][href^="/remote/session"]') !== null`)
+      await active.evaluate(`document.querySelector('.overlay--sessions-sheet a[data-destination="chat"][href^="/remote/session"]').click()`)
       await wait(active, `document.querySelector('.workspace__main .session-status__goal-trigger')?.textContent?.includes('Goal') === true`)
       await active.evaluate(`document.querySelector('.workspace__main .session-status__goal-trigger')?.click()`)
       await wait(active, `document.querySelector('${goalPanel(width)} button')?.textContent === 'Stop goal'`)
@@ -806,7 +815,8 @@ test("new-session heading, repository picker and refresh action remain visible",
     await page.navigate(`http://127.0.0.1:${port}/verify/composer-fixture.html`)
     await wait(page, `document.querySelector('.new-session-composer h2') !== null`)
     expect(await page.evaluate(`document.querySelector('.new-session-composer__brand')`)).toBeNull()
-    expect(await page.evaluate(`document.querySelector('.new-session-composer h2').innerText`)).toBe("Start with a conversation.")
+    expect(await page.evaluate(`document.querySelector('.new-session-composer h2 .landing__ask').innerText`)).toBe("What shall we build?")
+    expect(await page.evaluate(`document.querySelector('.new-session-composer h2 .landing__greeting').innerText`)).toMatch(/^Good (morning|afternoon|evening)\.$/)
     expect(await page.evaluate(`document.querySelector('.new-session-composer h2').getBoundingClientRect().height > 0`)).toBe(true)
     expect(await page.evaluate(`document.querySelector('.new-session-composer button[aria-label="Repository"]') !== null`)).toBe(true)
     expect(await page.evaluate(`document.querySelector('.new-session-composer button[aria-label="Refresh repositories"] svg') !== null`)).toBe(true)
@@ -935,7 +945,8 @@ test("a Session already using a paired fast model displays its base and an activ
     await page.navigate(`http://127.0.0.1:${port}/verify/composer-fixture.html?model=fast`)
     await page.evaluate(`document.documentElement.dataset.theme = 'dark'`)
     await wait(page, `document.querySelector('.composer-toolbar__more')?.hidden === false && document.querySelector('.composer__mobile-trigger')?.disabled === false`)
-    expect(await page.evaluate(`document.querySelector('.composer__mobile-trigger')?.textContent`)).toBe("GSD · GPT-6 Sol · High")
+    expect(await page.evaluate(`document.querySelector('.composer__mobile-trigger')?.getAttribute('aria-label')`)).toStartWith("Agent and model: GSD · GPT-6 Sol · High")
+    expect(await page.evaluate(`document.querySelector('.composer__mobile-trigger .status-footer__bolt')?.dataset.tier`)).toBe("fast")
     await page.evaluate(`document.querySelector('.composer-toolbar__more').click()`)
     await page.evaluate(`document.querySelector('.composer__mobile-trigger')?.click()`)
     await wait(page, `document.querySelector('.composer__selection-sheet button[aria-label="Model"]') !== null`)
@@ -1159,7 +1170,7 @@ test("coarse pointer restores 44px composer and repository targets", async () =>
     await page.setCoarsePointer(true)
     await page.navigate(`http://127.0.0.1:${port}/verify/composer-fixture.html`)
     await wait(page, `document.querySelector('.mini-composer__mount button[aria-label="Agent"]') !== null`)
-    expect(await page.evaluate(`[...document.querySelectorAll('.composer__controls button, .new-session-composer__repository button')].every(button => button.getBoundingClientRect().height >= 44)`)).toBe(true)
+    expect(await page.evaluate(`[...document.querySelectorAll('.composer__controls button, .new-session-composer__repository button')].filter(button => button.getClientRects().length > 0 && button.getBoundingClientRect().height < 44).map(button => (button.getAttribute('aria-label') ?? button.className) + ':' + button.getBoundingClientRect().height)`, decodeArray(decodeString))).toEqual([])
   } finally { await page.close() }
 }, 30_000)
 
@@ -1322,7 +1333,7 @@ test("keyboard and mouse autocomplete, pending identity, and creation work acros
         await page.pressEscape()
         await wait(page, `document.querySelector('.model-control__surface') === null`)
         if (width! < 768) {
-          expect(await page.evaluate(`document.querySelector('.composer__mobile-trigger')?.textContent`)).toContain("architect · Claude Opus 5.5 · Max")
+          expect(await page.evaluate(`document.querySelector('.composer__mobile-trigger')?.getAttribute('aria-label')`)).toContain("architect · Claude Opus 5.5 · Max")
           expect(await page.evaluate(`document.querySelector('.composer__mobile-trigger')?.classList.contains('composer__mobile-trigger--pending')`)).toBe(true)
           expect(await page.evaluate(`document.querySelector('.composer__mobile-trigger')?.getAttribute('aria-description')`)).toBe("applies with your next send")
           await page.pressEscape()
@@ -1449,7 +1460,7 @@ test("selected slash, dollar, at and hash suggestions dispatch their TUI-equival
 for (const [width, height] of [[390, 844], [1440, 900]]) for (const reduced of [false, true]) {
   test(`setting a goal keeps one stable announced indicator at ${width} reduced ${reduced}`, async () => {
   const mount = ".workspace__main .mini-composer__mount"
-  const stable = [".composer", ".composer__input", ".mini-composer__send", ".composer__attach", ".composer__delivery-toggle", ".session-status__autonomous-trigger", ".session-status__goal-trigger"]
+  const stable = [".composer", ".composer__input", ":is(.mini-composer__send, .mini-composer__interrupt)", ".composer__attach", ".composer__delivery-toggle", ".session-status__autonomous-trigger", ".session-status__goal-trigger"]
     const page = await browser!.openPage()
     try {
       await page.setViewport(width!, height!)
@@ -1460,16 +1471,7 @@ for (const [width, height] of [[390, 844], [1440, 900]]) for (const reduced of [
       await page.evaluate(`(() => { document.querySelector('.fixture__banner')?.remove(); document.querySelector('.fixture__controls')?.remove(); const fixture = document.querySelector('.fixture'); fixture.style.height = '100dvh'; fixture.style.minHeight = '0'; fixture.style.overflow = 'hidden'; })()`)
       const geometry = () => page.evaluate(`${JSON.stringify(stable)}.map(selector => { const element = document.querySelector('${mount} ' + selector); if (!element) return null; const box = element.getBoundingClientRect(); return [box.x, box.y, box.width, box.height].map(value => Math.round(value * 10) / 10) })`, decodeArray(decodeNullable(decodeArray(decodeNumber))))
       const chipSelector = `${mount} .session-status__goal-trigger .session-status__goal-progress`
-      const modeBoxes = `[...document.querySelectorAll('#session-companion-panel .session-status__mode')].map(chip => { const box = chip.getBoundingClientRect(), span = chip.querySelector('.session-status__mode-full'), range = document.createRange(); range.selectNodeContents(span); const text = range.getBoundingClientRect(); return { mode: chip.dataset.mode, readable: text.width > 0 && box.width >= 20 && text.left >= box.left - 0.5 && text.right <= box.right + 0.5 } })`
-      const inspectModes = async () => {
-        await page.evaluate(`document.querySelector('.companion-context-trigger').click()`)
-        await wait(page, `document.querySelectorAll('#session-companion-panel .session-status__mode').length === 2`)
-        const result = await page.evaluate(modeBoxes)
-        await page.evaluate(`document.querySelector(${JSON.stringify(width === 390 ? ".companion__back" : '[aria-label="Close Session companion"]')}).click()`)
-        await wait(page, `document.querySelector('#session-companion-panel') === null || document.querySelector('#session-companion-panel').getAttribute('aria-hidden') === 'true'`)
-        await wait(page, `document.querySelector('.app--team-open') === null`)
-        return result
-      }
+      const inspectModes = () => page.evaluate(`(() => { const name = document.querySelector('${mount} .session-status__autonomous-trigger').getAttribute('aria-label') ?? ''; return [{ mode: 'permissions', readable: /Permissions (Manual|Approve for me|Auto)/.test(name) }, { mode: 'guardrails', readable: /Guardrails (Manual|Approve for me|Auto)/.test(name) }] })()`)
       const idle = await geometry()
       expect(idle.every((box) => box !== null)).toBe(true)
       expect(await inspectModes()).toEqual([{ mode: "permissions", readable: true }, { mode: "guardrails", readable: true }])
@@ -1480,13 +1482,21 @@ for (const [width, height] of [[390, 844], [1440, 900]]) for (const reduced of [
       await wait(page, `document.querySelector('${mount} .session-status__goal-trigger .session-status__goal-progress') !== null`)
 
       expect(await inspectModes()).toEqual([{ mode: "permissions", readable: true }, { mode: "guardrails", readable: true }])
-      const indicatorBounds = await page.evaluate(`(() => { const chip = document.querySelector('${chipSelector}'), composer = document.querySelector('${mount} .composer'), goal = document.querySelector('${mount} .session-status__goal-trigger'), chipBox = chip.getBoundingClientRect(), composerBox = composer.getBoundingClientRect(), goalBox = goal.getBoundingClientRect(), controls = ['.composer__attach', '.composer__delivery-toggle', '.mini-composer__send', '.session-status__autonomous-trigger', '.session-status__goal-trigger']; return { insideComposer: chipBox.left >= composerBox.left && chipBox.right <= composerBox.right && chipBox.top >= composerBox.top && chipBox.bottom <= composerBox.bottom, insideGoalTrigger: goal.contains(chip) && chipBox.left >= goalBox.left && chipBox.right <= goalBox.right && chipBox.top >= goalBox.top && chipBox.bottom <= goalBox.bottom, overlaps: controls.filter(selector => { const control = document.querySelector('${mount} ' + selector); if (control.contains(chip)) return false; const box = control.getBoundingClientRect(); return chipBox.left < box.right && chipBox.right > box.left && chipBox.top < box.bottom && chipBox.bottom > box.top }) } })()`)
+      const goalVisible = `document.querySelector('${mount} .session-status__goal-trigger').checkVisibility({ checkVisibilityCSS: true })`
+      const toggleControls = async (open: boolean) => {
+        if (width !== 390) return
+        await page.evaluate(`document.querySelector('${mount} .composer-toolbar__more').click()`)
+        await wait(page, open ? goalVisible : `!${goalVisible}`)
+      }
+      await toggleControls(true)
+      const indicatorBounds = await page.evaluate(`(() => { const chip = document.querySelector('${chipSelector}'), composer = document.querySelector('${mount} ${width === 390 ? '[aria-label="Composer controls"]' : ".composer"}'), goal = document.querySelector('${mount} .session-status__goal-trigger'), chipBox = chip.getBoundingClientRect(), composerBox = composer.getBoundingClientRect(), goalBox = goal.getBoundingClientRect(), controls = ['.composer__attach', '.composer__delivery-toggle', ':is(.mini-composer__send, .mini-composer__interrupt)', '.session-status__autonomous-trigger', '.session-status__goal-trigger']; return { insideComposer: chipBox.left >= composerBox.left && chipBox.right <= composerBox.right && chipBox.top >= composerBox.top && chipBox.bottom <= composerBox.bottom, insideGoalTrigger: goal.contains(chip) && chipBox.left >= goalBox.left && chipBox.right <= goalBox.right && chipBox.top >= goalBox.top && chipBox.bottom <= goalBox.bottom, overlaps: controls.filter(selector => { const control = document.querySelector('${mount} ' + selector); if (control.contains(chip)) return false; const box = control.getBoundingClientRect(); return chipBox.left < box.right && chipBox.right > box.left && chipBox.top < box.bottom && chipBox.bottom > box.top }) } })()`)
       expect(indicatorBounds).toEqual({ insideComposer: true, insideGoalTrigger: true, overlaps: [] })
 
       const pending = await page.evaluate(`(() => { const chip = document.querySelector('${chipSelector}'), trigger = document.querySelector('${mount} .session-status__goal-trigger'), field = document.querySelector('${mount} textarea'); return { enabled: !field.disabled, draft: field.value, busy: trigger.getAttribute('aria-busy'), name: trigger.getAttribute('aria-label'), chip: chip.innerText.trim(), chipHidden: chip.getAttribute('aria-hidden'), dots: chip.querySelectorAll('.transcript-dot-trail').length, announced: document.querySelector('${mount} .session-status__announce[role="status"]')?.textContent?.trim() ?? '', dotAnimation: chip.querySelector('.transcript-dot-trail span') ? getComputedStyle(chip.querySelector('.transcript-dot-trail span')).animationName : 'missing', chipAnimation: getComputedStyle(chip).animationName } })()`, (value: unknown) => { const record = decodeRecord(value); return { ...record, enabled: (decodeBoolean)(record["enabled"]), draft: (decodeString)(record["draft"]), busy: (decodeNullable(decodeString))(record["busy"]), name: (decodeNullable(decodeString))(record["name"]), chip: (decodeString)(record["chip"]), chipHidden: (decodeNullable(decodeString))(record["chipHidden"]), dots: (decodeNumber)(record["dots"]), announced: (decodeString)(record["announced"]), dotAnimation: (decodeString)(record["dotAnimation"]), chipAnimation: (decodeString)(record["chipAnimation"]) } })
       expect(pending).toMatchObject({ enabled: true, draft: "", busy: "true", name: "Setting goal", chip: "Goal…", chipHidden: "true", dots: 1, announced: "Setting goal…" })
       expect(pending.dotAnimation === "none").toBe(reduced)
       expect(pending.chipAnimation === "none").toBe(reduced)
+      await toggleControls(false)
       expect(await geometry()).toEqual(idle)
       expect(await inspectModes()).toEqual([{ mode: "permissions", readable: true }, { mode: "guardrails", readable: true }])
       expect(await page.evaluate(`document.documentElement.scrollWidth <= innerWidth`)).toBe(true)
@@ -1703,7 +1713,7 @@ test("phone agent and model sheets fit the viewport, contain focus, and Escape c
     await page.setCoarsePointer(true)
     await page.navigate(`http://127.0.0.1:${port}/verify/composer-fixture.html`)
     await wait(page, `document.querySelector('.composer-toolbar__more')?.hidden === false && document.querySelector('.composer__mobile-trigger')?.disabled === false`)
-    await page.evaluate(`document.querySelector('.composer-toolbar__more').click(); document.querySelector('.composer__mobile-trigger').focus()`)
+    await page.evaluate(`document.querySelector('.composer__mobile-trigger').focus()`)
     await wait(page, `document.activeElement === document.querySelector('.composer__mobile-trigger')`)
     await page.pressKey("Enter", "Enter", 13, "\r")
     await wait(page, `document.querySelector('.composer__selection-sheet') !== null`)
@@ -1854,7 +1864,7 @@ test("phone suggestions grow past 40% of a keyboard-sized visual viewport yet st
     await wait(page, `document.querySelectorAll('.mini-composer__mount [role="option"]').length === 66`)
     const read = async () => {
       await wait(page, `document.querySelector('.mini-composer__suggestions').getAnimations().every(animation => animation.playState === 'finished' || animation.playState === 'idle')`)
-      return page.evaluate(`(() => { const panel = document.querySelector('.mini-composer__suggestions').getBoundingClientRect(); return { top: panel.top, bottom: panel.bottom, height: panel.height, fieldTop: document.querySelector('.mini-composer__mount textarea').getBoundingClientRect().top, rowBottom: document.querySelector('.mini-composer__mount .composer__row').getBoundingClientRect().bottom } })()`, (value: unknown) => { const record = decodeRecord(value); return { ...record, top: (decodeNumber)(record["top"]), bottom: (decodeNumber)(record["bottom"]), height: (decodeNumber)(record["height"]), fieldTop: (decodeNumber)(record["fieldTop"]), rowBottom: (decodeNumber)(record["rowBottom"]) } })
+      return page.evaluate(`(() => { const panel = document.querySelector('.mini-composer__suggestions').getBoundingClientRect(); return { top: panel.top, bottom: panel.bottom, height: panel.height, fieldTop: document.querySelector('.mini-composer__mount .mini-composer__input-wrap').getBoundingClientRect().top, rowBottom: document.querySelector('.mini-composer__mount .composer__row').getBoundingClientRect().bottom } })()`, (value: unknown) => { const record = decodeRecord(value); return { ...record, top: (decodeNumber)(record["top"]), bottom: (decodeNumber)(record["bottom"]), height: (decodeNumber)(record["height"]), fieldTop: (decodeNumber)(record["fieldTop"]), rowBottom: (decodeNumber)(record["rowBottom"]) } })
     }
     const open = await read()
     const expected = Math.floor(Math.max(54, Math.min(height * 0.75, open.fieldTop - offsetTop - 8)))

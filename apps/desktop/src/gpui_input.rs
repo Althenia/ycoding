@@ -1,4 +1,11 @@
-use std::{cell::RefCell, collections::HashMap, ffi::c_void, ptr::NonNull, rc::Rc, sync::OnceLock};
+use std::{
+    cell::{Cell, RefCell},
+    collections::HashMap,
+    ffi::c_void,
+    ptr::NonNull,
+    rc::Rc,
+    sync::OnceLock,
+};
 
 use gpui::{App, FocusHandle, Focusable, NativeView, Window, prelude::*};
 use objc2::{
@@ -33,7 +40,22 @@ pub enum InputCommand {
 }
 
 type Handler = Rc<dyn Fn(InputEvent) -> bool>;
-thread_local! { static HANDLERS: RefCell<HashMap<usize, Handler>> = RefCell::new(HashMap::new()); }
+thread_local! {
+    static HANDLERS: RefCell<HashMap<usize, Handler>> = RefCell::new(HashMap::new());
+    static INK: Cell<Option<Ink>> = const { Cell::new(None) };
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Ink {
+    pub(crate) text: u32,
+    pub(crate) placeholder: u32,
+    pub(crate) field: u32,
+    pub(crate) composer: u32,
+}
+
+pub(crate) fn set_ink(ink: Ink) {
+    INK.set(Some(ink));
+}
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -442,8 +464,19 @@ fn string(value: *mut AnyObject) -> String {
 
 pub struct Input {
     native: NativeView,
+    scroll: Retained<AnyObject>,
     editor: Retained<AnyObject>,
     _delegate: Retained<AnyObject>,
+    placeholder: RefCell<String>,
+    composer: bool,
+    inked: Cell<Option<Ink>>,
+}
+
+fn native_color(rgb: u32) -> Retained<AnyObject> {
+    let [red, green, blue] = [16, 8, 0].map(|shift| f64::from((rgb >> shift) & 0xff) / 255.);
+    unsafe {
+        msg_send![class!(NSColor), colorWithSRGBRed: red, green: green, blue: blue, alpha: 1.0_f64]
+    }
 }
 
 impl Input {
@@ -528,14 +561,88 @@ impl Input {
         unsafe {
             let _: () = msg_send![&*editor, setDelegate: &*delegate];
         }
-        Ok(Self {
+        let input = Self {
             native,
+            scroll,
             editor,
             _delegate: delegate,
-        })
+            placeholder: RefCell::new(String::new()),
+            composer: image_paste,
+            inked: Cell::new(None),
+        };
+        Ok(input)
+    }
+
+    pub(crate) fn with_placeholder(self, text: &str) -> Self {
+        *self.placeholder.borrow_mut() = text.to_owned();
+        self
+    }
+
+    pub(crate) fn placeholder_text(&self) -> String {
+        self.placeholder.borrow().clone()
+    }
+
+    fn apply_ink(&self) {
+        let Some(ink) = INK.get() else {
+            return;
+        };
+        if self.inked.replace(Some(ink)) == Some(ink) {
+            return;
+        }
+        let (text, placeholder) = (ink.text, ink.placeholder);
+        let fill = native_color(if self.composer {
+            ink.composer
+        } else {
+            ink.field
+        });
+        unsafe {
+            let clip: *mut AnyObject = msg_send![&*self.scroll, contentView];
+            for view in [&*self.scroll as *const AnyObject, clip, &*self.editor] {
+                let view = view.cast_mut();
+                let _: () = msg_send![view, setDrawsBackground: Bool::YES];
+                let _: () = msg_send![view, setBackgroundColor: &*fill];
+            }
+        }
+        let ink = native_color(text);
+        unsafe {
+            let _: () = msg_send![&*self.editor, setTextColor: &*ink];
+            let _: () = msg_send![&*self.editor, setInsertionPointColor: &*ink];
+            let supported: Bool = msg_send![
+                &*self.editor,
+                respondsToSelector: sel!(setPlaceholderAttributedString:)
+            ];
+            let hint = self.placeholder.borrow();
+            if !supported.as_bool() || hint.is_empty() {
+                return;
+            }
+            let font: *mut AnyObject = msg_send![&*self.editor, font];
+            let keys = [native_string("NSColor"), native_string("NSFont")];
+            let key_pointers = keys
+                .each_ref()
+                .map(|key| (&**key as *const AnyObject).cast_mut());
+            let color = native_color(placeholder);
+            let value_pointers = [(&*color as *const AnyObject).cast_mut(), font];
+            let key_array: *mut AnyObject = msg_send![
+                class!(NSArray),
+                arrayWithObjects: key_pointers.as_ptr(),
+                count: key_pointers.len()
+            ];
+            let value_array: *mut AnyObject = msg_send![
+                class!(NSArray),
+                arrayWithObjects: value_pointers.as_ptr(),
+                count: value_pointers.len()
+            ];
+            let attributes: *mut AnyObject = msg_send![class!(NSDictionary), dictionaryWithObjects: value_array, forKeys: key_array];
+            let text = native_string(&hint);
+            let attributed: Allocated<AnyObject> = msg_send![class!(NSAttributedString), alloc];
+            let attributed: Retained<AnyObject> =
+                msg_send![attributed, initWithString: &*text, attributes: attributes];
+            let _: () = msg_send![&*self.editor, setPlaceholderAttributedString: &*attributed];
+        }
     }
 
     pub fn view(&self) -> impl IntoElement {
+        self.apply_ink();
         self.native.clone().into_element().tab_stop(true)
     }
     pub fn focus_handle(&self, cx: &App) -> FocusHandle {

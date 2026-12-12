@@ -2,35 +2,41 @@ use std::{cell::RefCell, collections::HashMap, path::PathBuf, rc::Rc, sync::Arc,
 
 use async_channel::Sender;
 use gpui::{
-    AnyElement, App, AppContext, Bounds, Context, Div, FocusHandle, PathPromptOptions,
-    PromptButton, PromptLevel, QuitMode, Role, ScrollHandle, TitlebarOptions, Window,
-    WindowAppearance, WindowBounds, WindowOptions, div, prelude::*, px, rgb, size,
+    AnimationExt as _, AnyElement, App, AppContext, Bounds, Context, Div, FocusHandle,
+    PathPromptOptions, PromptButton, PromptLevel, QuitMode, Role, ScrollHandle, TitlebarOptions,
+    Window, WindowAppearance, WindowBounds, WindowOptions, div, prelude::*, px, rgb, size,
 };
 
 use crate::{
     appkit::{self, AttentionOutput, MenuAction, WindowServices},
     attention, commands,
-    gpui_input::{Input, InputCommand, InputEvent},
-    gpui_view, keyboard, management, palette,
-    preferences::{self, Layout},
+    gpui_input::{self, Input, InputCommand, InputEvent},
+    gpui_view, keyboard, management, palette, preferences,
     presentation::{self, PresentationChange},
     settings,
     shortcuts::ShortcutEditor,
     slash, stash,
     ui::{self, Application, Intent, Mode, Page, Read, State},
-    view::{
-        self, ComposerAction, ConnectionEditor, DraftEditor, PageLabel, RailFilter, RequestKey,
-    },
+    view::{self, ComposerAction, ConnectionEditor, DraftEditor, RailFilter, RequestKey},
 };
 
 use crate::gpui_view::SceneProbe as _;
 
+mod atelier;
+mod atelier_image;
+mod command_sheet;
 mod companion;
+mod companion_window;
+mod footer;
+mod glow;
+mod icons;
 mod interaction;
+pub(crate) mod motion;
 mod panels;
 mod requests;
 mod services;
 mod session_tools;
+pub(crate) mod shell;
 #[cfg(feature = "visual-fixture")]
 pub mod visual_fixture;
 
@@ -106,16 +112,26 @@ enum Pane {
     Workspaces,
 }
 
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-enum RailMode {
-    #[default]
-    Sessions,
-    DotThreads,
-}
-
 #[derive(Clone)]
 enum Action {
+    AtelierView(crate::atelier::View),
+    AtelierUnit(Option<String>),
+    AtelierSheet(String, String),
+    AtelierBack,
+    AtelierGate(RequestKey),
+    AtelierDetails,
+    AtelierZoom(u8),
+    AtelierCycle(bool),
+    AtelierTab(usize),
+    Mention,
+    Prefill(&'static str),
+    Picker,
+    Waiting,
     Companion(companion::Action),
+    CompanionFollowUp {
+        session: String,
+        text: String,
+    },
     Intent(Intent),
     Interaction(interaction::Action),
     Pane(Pane),
@@ -153,13 +169,9 @@ enum Action {
     SelectShortcut(&'static str),
     ShortcutChange(keyboard::Change),
     ResetShortcuts,
-    ToggleRail,
-    RailMode(RailMode),
+    ToggleSwitcher,
+    CloseSwitcher,
     SearchDotThreads,
-    ResizeRail(u16),
-    StartRailDrag(gpui::Pixels),
-    DragRail(gpui::Pixels),
-    EndRailDrag,
     SessionFilter(usize),
     PinMode,
     Presentation(PresentationChange),
@@ -185,7 +197,6 @@ enum Action {
     CloseSystem,
     SystemChange(u64, ui::ModelSource, ui::SystemChange),
     Pairing(u64, ui::ModelSource, ui::Pairing, bool),
-    Stash,
     Tool(session_tools::Event),
     DotThreadQuestionOption {
         request_id: String,
@@ -239,9 +250,7 @@ struct Desktop {
     connection: ConnectionEditor,
     searched: bool,
     pane: Pane,
-    rail_mode: RailMode,
     rail_filter: RailFilter,
-    rail_drag: Option<(gpui::Pixels, u16)>,
     session_filter: usize,
     pin_mode: bool,
     model: Option<ui::ModelIdentity>,
@@ -249,6 +258,7 @@ struct Desktop {
     model_profile_pending: bool,
     model_stage_focus: FocusHandle,
     model_scroll: ScrollHandle,
+    palette_scroll: ScrollHandle,
     model_return_focus: Option<FocusHandle>,
     profile: Option<String>,
     variant: Option<String>,
@@ -272,13 +282,29 @@ struct Desktop {
     suspended_answer: Option<requests::RequestEditor>,
     suspended_answer_field: Option<Input>,
     find: bool,
+    atelier_view: crate::atelier::View,
+    atelier_unit: Option<String>,
+    atelier_return: Option<(crate::atelier::View, String)>,
+    atelier_sheets: HashMap<String, FocusHandle>,
+    atelier_tabs: [FocusHandle; 3],
+    atelier_switcher: bool,
+    picker_open: bool,
+    tab_slide: (usize, usize, usize),
+    glow: glow::Glow,
+    glow_ease: Option<(u64, std::time::Instant)>,
+    glow_generation: u64,
+    switcher_return: Option<FocusHandle>,
+    atelier_details: bool,
+    atelier_zoom: u8,
+    atelier_floating: Rc<std::cell::Cell<f32>>,
+    atelier_scroll: ScrollHandle,
+    atelier_timeline_scroll: ScrollHandle,
     scroll: ScrollHandle,
     transcript_ui: gpui_view::TranscriptUi,
     retained_transcript: Option<Arc<State>>,
     palette: palette::PaletteState,
     return_focus: Option<FocusHandle>,
     shortcuts: ShortcutEditor,
-    layout: Layout,
     layout_path: PathBuf,
     appearance: presentation::Presentation,
     appearance_dialog: Option<panels::AppearanceDialog>,
@@ -289,6 +315,7 @@ struct Desktop {
     updates_focus: FocusHandle,
     focus_updates_on_settings_entry: bool,
     companion: companion::Panel,
+    companion_window: Option<gpui::WindowHandle<companion_window::CompanionWindow>>,
     attention: attention::Attention,
     attention_output: AttentionOutput,
     attention_scope: (u64, Option<u64>),
@@ -387,7 +414,8 @@ impl Desktop {
                 }
                 dispatch.try_send(Action::Input(event)).is_ok()
             }),
-        )?;
+        )?
+        .with_placeholder("Ask YCoding…");
         let keyboard = Rc::new(RefCell::new(KeyboardState::default()));
         let key_state = keyboard.clone();
         let keys = sender.clone();
@@ -479,10 +507,6 @@ impl Desktop {
                 }
             }
         });
-        let (layout, layout_notice) = match Layout::load(&layout_path) {
-            Ok(layout) => (layout, None),
-            Err(error) => (Layout::default(), Some(error.to_string())),
-        };
         let (attention, attention_notice) =
             match preferences::Attention::load(&layout_path.with_file_name("attention.json")) {
                 Ok(value) => (value, None),
@@ -528,9 +552,7 @@ impl Desktop {
             connection: Default::default(),
             searched: false,
             pane: Pane::Transcript,
-            rail_mode: RailMode::Sessions,
             rail_filter: RailFilter::All,
-            rail_drag: None,
             session_filter: 0,
             pin_mode: false,
             model: None,
@@ -538,6 +560,7 @@ impl Desktop {
             model_profile_pending: false,
             model_stage_focus: cx.focus_handle().tab_stop(true),
             model_scroll: ScrollHandle::new(),
+            palette_scroll: ScrollHandle::new(),
             model_return_focus: None,
             profile: None,
             variant: None,
@@ -561,13 +584,37 @@ impl Desktop {
             suspended_answer: None,
             suspended_answer_field: None,
             find: false,
+            atelier_view: if f32::from(window.viewport_size().width) >= crate::atelier::WIDE_MIN {
+                crate::atelier::View::Canvas
+            } else {
+                crate::atelier::View::Focus
+            },
+            atelier_unit: None,
+            atelier_return: None,
+            atelier_sheets: HashMap::new(),
+            atelier_tabs: [
+                cx.focus_handle().tab_stop(true),
+                cx.focus_handle().tab_stop(true),
+                cx.focus_handle().tab_stop(true),
+            ],
+            atelier_switcher: false,
+            picker_open: false,
+            tab_slide: (0, 0, 0),
+            glow: glow::Glow::Off,
+            glow_ease: None,
+            glow_generation: 0,
+            switcher_return: None,
+            atelier_details: false,
+            atelier_zoom: 100,
+            atelier_floating: Rc::new(std::cell::Cell::new(168.)),
+            atelier_scroll: ScrollHandle::new(),
+            atelier_timeline_scroll: ScrollHandle::new(),
             scroll: transcript_scroll.clone(),
             transcript_ui: gpui_view::TranscriptUi::new(transcript_scroll),
             retained_transcript: None,
             palette: Default::default(),
             return_focus: None,
             shortcuts: ShortcutEditor::load(settings_path.clone()),
-            layout,
             layout_path,
             appearance,
             appearance_dialog: None,
@@ -578,10 +625,11 @@ impl Desktop {
             updates_focus: cx.focus_handle().tab_stop(true),
             focus_updates_on_settings_entry: false,
             companion,
+            companion_window: None,
             attention_output: AttentionOutput::new(attention),
             attention: Default::default(),
             attention_scope: (0, None),
-            notice: layout_notice.or(attention_notice),
+            notice: attention_notice,
             announced: String::new(),
             dialog: false,
             tools: None,
@@ -757,6 +805,13 @@ impl Desktop {
             self.find = false;
             self.inputs.remove("find");
             self.retained_transcript = None;
+            self.atelier_unit = None;
+            self.atelier_return = None;
+            self.atelier_sheets.clear();
+            self.atelier_details = false;
+            self.atelier_scroll.set_offset(gpui::point(px(0.), px(0.)));
+            self.atelier_timeline_scroll
+                .set_offset(gpui::point(px(0.), px(0.)));
         } else if matches!(snapshot.chat.transcript, Read::Loading) {
             if view::displayable(&self.state.chat.transcript, &self.state.connection).is_some() {
                 self.retained_transcript = Some(self.state.clone());
@@ -1427,7 +1482,16 @@ impl Desktop {
             match input {
                 Ok(input) => {
                     input.set_text(initial);
-                    self.inputs.insert(id, input);
+                    let hint = match id.as_str() {
+                        "sessions-search" => "Search Sessions…",
+                        "dot-threads-search" => "Search Dot threads…",
+                        "model-search" => "Search models…",
+                        "service-provider-search" => "Search providers…",
+                        "palette" => "Search commands…",
+                        "find" => "Find in conversation…",
+                        _ => "",
+                    };
+                    self.inputs.insert(id, input.with_placeholder(hint));
                 }
                 Err(error) => {
                     return div()
@@ -1449,6 +1513,26 @@ impl Desktop {
                 },
             ))
             .when(self.appearance_dialog.is_none(), |field| {
+                if self.mirror_inputs() {
+                    let dark = matches!(
+                        window.appearance(),
+                        WindowAppearance::Dark | WindowAppearance::VibrantDark
+                    );
+                    let palette = presentation::shell_palette(self.appearance.theme, dark);
+                    let text = self.inputs[id].text();
+                    let hint = self.inputs[id].placeholder_text();
+                    return field.child(
+                        div()
+                            .truncate()
+                            .text_size(px(13.))
+                            .text_color(rgb(if text.is_empty() {
+                                palette.tertiary_ink
+                            } else {
+                                palette.ink
+                            }))
+                            .child(if text.is_empty() { hint } else { text }),
+                    );
+                }
                 field.child(self.inputs[id].view())
             })
             .into_any_element()
@@ -1503,18 +1587,156 @@ impl Desktop {
         }
         if !matches!(
             action,
-            Action::Input(_)
-                | Action::Changed(_)
-                | Action::Traverse(_)
-                | Action::StartRailDrag(_)
-                | Action::DragRail(_)
-                | Action::EndRailDrag
+            Action::Input(_) | Action::Changed(_) | Action::Traverse(_)
         ) {
             self.notice = None;
         }
         match action {
+            Action::AtelierView(view) => {
+                self.set_atelier_view(view);
+                self.atelier_return = None;
+                self.pane = Pane::Transcript;
+            }
+            Action::AtelierTab(index) => {
+                self.set_atelier_view(crate::atelier::View::ALL[index]);
+                self.atelier_return = None;
+                self.pane = Pane::Transcript;
+                window.focus(&self.atelier_tabs[index], cx);
+            }
+            Action::Picker => self.picker_open = !self.picker_open,
+            Action::Waiting => {
+                self.rail_filter = RailFilter::Waiting;
+                if !self.atelier_switcher {
+                    self.handle(Action::ToggleSwitcher, window, cx);
+                }
+            }
+            Action::Prefill(text) => {
+                if !self.draft.locked() {
+                    self.caret = text.encode_utf16().count();
+                    self.draft.edit(text.into());
+                    self.draft_sync = true;
+                    window.focus(&self.composer.focus_handle(cx), cx);
+                }
+            }
+            Action::AtelierUnit(unit) => {
+                self.atelier_unit = unit;
+                self.atelier_return = None;
+                self.atelier_details = false;
+                self.atelier_scroll.set_offset(gpui::point(px(0.), px(0.)));
+                self.atelier_timeline_scroll
+                    .set_offset(gpui::point(px(0.), px(0.)));
+                self.scroll.set_offset(gpui::point(px(0.), px(0.)));
+            }
+            Action::AtelierSheet(unit, sheet) => {
+                self.atelier_unit = Some(unit);
+                self.atelier_return = Some((self.atelier_view, sheet));
+                self.set_atelier_view(crate::atelier::View::Focus);
+                self.atelier_details = false;
+                self.scroll.set_offset(gpui::point(px(0.), px(0.)));
+                window.focus(self.atelier_tab(), cx);
+            }
+            Action::AtelierBack => {
+                let (view, sheet) = self
+                    .atelier_return
+                    .take()
+                    .unwrap_or((crate::atelier::View::Canvas, String::new()));
+                self.set_atelier_view(view);
+                let focus = self
+                    .atelier_sheets
+                    .get(&sheet)
+                    .unwrap_or(self.atelier_tab())
+                    .clone();
+                window.focus(&focus, cx);
+            }
+            Action::AtelierGate(key) => {
+                self.atelier_unit = None;
+                self.atelier_return = None;
+                let sheet = format!("gate:{}", key.id);
+                self.open_request(key, window, cx);
+                if let Some(handle) = self.atelier_sheets.get(&sheet) {
+                    window.focus(handle, cx);
+                }
+                if self.atelier_view == crate::atelier::View::Timeline {
+                    self.atelier_timeline_scroll.scroll_to_bottom();
+                } else {
+                    self.atelier_scroll.scroll_to_bottom();
+                }
+            }
+            Action::AtelierDetails => self.atelier_details = !self.atelier_details,
+            Action::AtelierCycle(forward) => {
+                let views = crate::atelier::View::ALL;
+                let index = views
+                    .iter()
+                    .position(|view| *view == self.atelier_view)
+                    .unwrap_or_default();
+                let next = if forward {
+                    (index + 1) % views.len()
+                } else {
+                    (index + views.len() - 1) % views.len()
+                };
+                self.handle(Action::AtelierView(views[next]), window, cx);
+            }
+            Action::Mention => {
+                let mut text = self.draft.text().to_owned();
+                if !text.is_empty() && !text.ends_with(char::is_whitespace) {
+                    text.push(' ');
+                }
+                text.push('@');
+                self.caret = text.encode_utf16().count();
+                self.draft.edit(text);
+                self.draft_sync = true;
+                window.focus(&self.composer.focus_handle(cx), cx);
+            }
+            Action::ToggleSwitcher if self.atelier_switcher => self.close_switcher(window, cx),
+            Action::ToggleSwitcher => {
+                self.switcher_return = window.focused(cx);
+                self.atelier_switcher = true;
+                self.focus_field("sessions-search", window, cx);
+            }
+            Action::CloseSwitcher => self.close_switcher(window, cx),
+            Action::AtelierZoom(zoom) => {
+                self.atelier_zoom = zoom.clamp(85, 130);
+                if zoom <= 100 {
+                    let mut offset = self.atelier_scroll.offset();
+                    offset.x = px(0.);
+                    self.atelier_scroll.set_offset(offset);
+                }
+            }
             Action::Companion(action) => self.handle_companion(action, window, cx),
+            Action::CompanionFollowUp { session, text } => {
+                let outcome = self.follow_up(&session, &text, window, cx);
+                if let Some(handle) = self.companion_window {
+                    let _ = handle.update(cx, |companion, _, cx| {
+                        companion.settle(outcome);
+                        cx.notify();
+                    });
+                }
+            }
             Action::Interaction(action) => self.handle_interaction(action, window, cx),
+            Action::Intent(Intent::DeleteProject {
+                revision,
+                project,
+                name,
+            }) => {
+                let name = view::safe_text(&name);
+                let intent = Intent::DeleteProject {
+                    revision,
+                    project,
+                    name: name.clone(),
+                };
+                self.prompt(
+                    &format!("Delete the Project {name}?"),
+                    "Only the Project grouping is removed. Its Sessions, histories and files are kept.",
+                    &["Cancel", "Delete Project"],
+                    window,
+                    cx,
+                    move |root, _, _| {
+                        if root.state.connection.revision() == Some(revision) {
+                            root.dispatch(intent);
+                        }
+                    },
+                );
+            }
             Action::Intent(intent) => {
                 if matches!(&intent, Intent::InstallDesktopUpdate(_)) {
                     self.read_composer();
@@ -1546,13 +1768,16 @@ impl Desktop {
                 if intent == Intent::Show(Page::Team) && self.companion.state.open {
                     self.handle_companion(companion::Action::Close, window, cx);
                 }
-                if matches!(
-                    intent,
-                    Intent::OpenDotThread(_) | Intent::Show(Page::DotThreads)
-                ) {
-                    self.rail_mode = RailMode::DotThreads;
-                } else if matches!(intent, Intent::SelectSession { .. } | Intent::NewChat) {
-                    self.rail_mode = RailMode::Sessions;
+                if self.atelier_switcher
+                    && matches!(
+                        intent,
+                        Intent::OpenDotThread(_)
+                            | Intent::Show(_)
+                            | Intent::SelectSession { .. }
+                            | Intent::NewChat
+                    )
+                {
+                    self.close_switcher(window, cx);
                 }
                 self.dispatch(intent);
                 if new_chat {
@@ -1579,7 +1804,6 @@ impl Desktop {
                 self.find = false;
             }
             Action::Filter(filter) => self.rail_filter = filter,
-            Action::RailMode(mode) => self.rail_mode = mode,
             Action::SearchDotThreads if self.state.connection.revision().is_some() => {
                 match view::search_term(&self.field_text("dot-threads-search")) {
                     Ok(search) => self.dispatch(Intent::SearchDotThreads(search)),
@@ -1788,7 +2012,10 @@ impl Desktop {
                 }
                 match field.as_str() {
                     "endpoint" => self.edit_endpoint(),
-                    "palette" => self.palette.set_query(self.field_text(&field)),
+                    "palette" => {
+                        self.palette.set_query(self.field_text(&field));
+                        self.palette_scroll.scroll_to_top_of_item(0);
+                    }
                     "model-search" => {
                         self.model_cursor = None;
                         self.model_scroll.scroll_to_top_of_item(0);
@@ -1870,40 +2097,8 @@ impl Desktop {
                 self.shortcuts.reset_all();
                 self.shortcut_notice();
             }
-            Action::ToggleRail => {
-                let collapsed = !self.layout.list_collapsed;
-                self.layout.list_collapsed = collapsed;
-                if let Err(error) = Layout::save_collapsed(&self.layout_path, collapsed) {
-                    self.notice = Some(error.to_string());
-                }
-            }
             Action::SessionFilter(filter) => self.session_filter = filter,
             Action::PinMode => self.pin_mode = !self.pin_mode,
-            Action::StartRailDrag(x) => {
-                let width = self.layout.width(window.viewport_size().width.into());
-                self.rail_drag = Some((x, width));
-            }
-            Action::DragRail(x) => {
-                if let Some((start, width)) = self.rail_drag {
-                    self.layout.list_width = Some(preferences::clamp_list_width(
-                        f64::from(width) + f64::from(x - start),
-                    ));
-                }
-            }
-            Action::EndRailDrag => {
-                if self.rail_drag.take().is_some()
-                    && let Some(width) = self.layout.list_width
-                    && let Err(error) = Layout::save_width(&self.layout_path, width)
-                {
-                    self.notice = Some(error.to_string());
-                }
-            }
-            Action::ResizeRail(width) => {
-                self.layout.list_width = Some(width);
-                if let Err(error) = Layout::save_width(&self.layout_path, width) {
-                    self.notice = Some(error.to_string());
-                }
-            }
             Action::Presentation(change) => {
                 if self
                     .appearance_dialog
@@ -2093,7 +2288,6 @@ impl Desktop {
                     self.revealed_pairing = reveal.then(|| (revision, source, pairing.clone()));
                 }
             }
-            Action::Stash => self.stash(window, cx),
             Action::Tool(event) => self.handle_tool(event, window, cx),
             Action::DotThreadQuestionOption {
                 request_id,
@@ -2329,6 +2523,92 @@ impl Desktop {
         }
     }
 
+    fn open_companion_window(&mut self, window: &mut Window, cx: &mut Context<Root>) {
+        if let Some(handle) = self.companion_window
+            && handle
+                .update(cx, |_, window, _| window.activate_window())
+                .is_ok()
+        {
+            return;
+        }
+        let root = cx.entity();
+        let main = window.window_handle();
+        let sender = self.sender.clone();
+        let bounds = Bounds::centered(None, size(px(560.), px(460.)), cx);
+        // Opening a window builds and draws its root view; defer so the companion's first
+        // render can read this Root after the current update releases it.
+        cx.defer(move |cx| {
+            let owner = root.clone();
+            let opened = cx.open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(bounds)),
+                    window_min_size: Some(size(px(420.), px(360.))),
+                    titlebar: Some(TitlebarOptions {
+                        title: Some("YCoding Companion".into()),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+                move |window, cx| {
+                    cx.new(|cx| {
+                        companion_window::CompanionWindow::new(owner, main, sender, window, cx)
+                    })
+                },
+            );
+            let (handle, notice) = match opened {
+                Ok(handle) => match handle.update(cx, |companion, _, _| companion.ready()) {
+                    Ok(Ok(())) => (Some(handle), None),
+                    Ok(Err(error)) => {
+                        let _ = handle.update(cx, |_, window, _| window.remove_window());
+                        (None, Some(error))
+                    }
+                    Err(error) => (None, Some(error.to_string())),
+                },
+                Err(error) => (None, Some(error.to_string())),
+            };
+            root.update(cx, |root, cx| {
+                if let Some(desktop) = root.0.as_mut() {
+                    desktop.companion_window = handle;
+                    if let Some(error) = notice {
+                        desktop.notice =
+                            Some(format!("Could not open the companion window: {error}"));
+                    }
+                    cx.notify();
+                }
+            });
+        });
+    }
+
+    /// Sends a companion follow-up through the main composer when its draft is free, so the
+    /// prompt takes the same outbox, slash and revert paths as a typed one.
+    fn follow_up(
+        &mut self,
+        session: &str,
+        text: &str,
+        window: &mut Window,
+        cx: &mut Context<Root>,
+    ) -> Result<(), &'static str> {
+        self.read_composer();
+        if self.state.chat.session.as_ref().map(|row| row.id.as_str()) != Some(session) {
+            return Err("The main window now shows another Session.");
+        }
+        if !self.draft.text().trim().is_empty() {
+            return Err("Send or clear the draft in the main window first.");
+        }
+        self.draft.edit(text.to_owned());
+        self.caret = text.encode_utf16().count();
+        self.selection = 0;
+        self.draft_sync = true;
+        self.send(window, cx);
+        if self.dialog || self.draft.text() != text {
+            return Ok(());
+        }
+        self.draft.clear();
+        self.caret = 0;
+        self.draft_sync = true;
+        Err("The main window could not send this follow-up.")
+    }
+
     fn has_tool_command(&self) -> bool {
         matches!(
             commands::composer(self.draft.text(), self.draft.locked(), &self.state),
@@ -2549,13 +2829,18 @@ impl Desktop {
                 .as_ref()
                 .is_some_and(|owner| owner.btw && owner.parent_id.is_some()),
             interactions: self.interaction_actions(),
+            gates: self.palette_gates(),
         });
-        let new_chords = keyboard::bindings(self.shortcuts.overrides())
-            .iter()
-            .filter(|entry| entry.action == "new")
-            .map(|entry| keyboard::shortcut_label(&entry.binding, true))
-            .collect::<Vec<_>>()
-            .join(", ");
+        let bindings = keyboard::bindings(self.shortcuts.overrides());
+        let chords = |name: &str| {
+            let chords = bindings
+                .iter()
+                .filter(|entry| entry.action == name)
+                .map(|entry| keyboard::shortcut_label(&entry.binding, true))
+                .collect::<Vec<_>>()
+                .join(", ");
+            (!chords.is_empty()).then_some(chords)
+        };
         let mut actions = palette::native_actions(
             palette::actions(&palette::Context {
                 page: self.state.page,
@@ -2564,8 +2849,8 @@ impl Desktop {
                 owner: owner.as_ref(),
                 theme: self.appearance.theme,
                 animations: self.appearance.animations,
-                rail_collapsed: self.layout.list_collapsed,
-                new_shortcut: (!new_chords.is_empty()).then_some(new_chords),
+                switcher_open: self.atelier_switcher,
+                chords: &chords,
             }),
             &scope,
         );
@@ -2608,6 +2893,10 @@ impl Desktop {
                 _ => return,
             };
             self.palette.key(key, flat.len());
+            self.palette_scroll.scroll_to_item(palette::child_index(
+                &palette::sections(&actions, &self.palette.query),
+                self.palette.active,
+            ));
         }
     }
 
@@ -2668,15 +2957,23 @@ impl Desktop {
             }
             palette::Effect::SessionTool(tool) => self.open_tools(tool, false, window, cx),
             palette::Effect::Interaction(run) => self.interaction_palette(run, window, cx),
+            palette::Effect::Gate { key, answer } => self.decide_gate(key, answer, window, cx),
             palette::Effect::Models => {
                 if self.state.page == Page::Chat {
                     self.handle(Action::Pane(Pane::Models), window, cx);
                 }
             }
-            palette::Effect::ToggleRail => self.handle(Action::ToggleRail, window, cx),
+            palette::Effect::ToggleSwitcher => self.handle(Action::ToggleSwitcher, window, cx),
+            palette::Effect::AtelierView(view) => {
+                self.handle(Action::AtelierView(view), window, cx)
+            }
+            palette::Effect::AtelierCycle(forward) => {
+                self.handle(Action::AtelierCycle(forward), window, cx)
+            }
             palette::Effect::ToggleCompanion => {
                 self.handle_companion(companion::Action::Toggle, window, cx)
             }
+            palette::Effect::CompanionWindow => self.open_companion_window(window, cx),
             palette::Effect::ManageSession(change) => {
                 self.manage_session(change, false, window, cx)
             }
@@ -2991,79 +3288,22 @@ fn scroll_panel(id: &'static str, body: impl IntoElement) -> impl IntoElement {
         .child(body)
 }
 
-fn session_rail_frame(
-    rail: Div,
-    width: u16,
-    palette: presentation::ShellPalette,
-    tx: Sender<Action>,
-) -> impl IntoElement {
-    rail.id("session-list-frame")
-        .scene_probe("session-list")
-        .debug_selector(|| "session-list-frame".into())
-        .relative()
-        .w(px(f32::from(width)))
-        .flex_none()
-        .min_h_0()
-        .p_2()
-        .border_l_1()
-        .border_color(rgb(palette.chrome))
-        .child(
-            div()
-                .id("resize-session-list")
-                .scene_probe("resize-session-list")
-                .debug_selector(|| "resize-session-list".into())
-                .absolute()
-                .top_0()
-                .right_0()
-                .bottom_0()
-                .w_2()
-                .border_r_1()
-                .border_color(rgb(palette.subtle))
-                .role(Role::Splitter)
-                .aria_orientation(gpui::Orientation::Vertical)
-                .aria_label("Session list width")
-                .aria_value(format!("{width} points"))
-                .aria_numeric_value(f64::from(width))
-                .aria_min_numeric_value(f64::from(preferences::LIST_MIN_WIDTH))
-                .aria_max_numeric_value(f64::from(preferences::LIST_MAX_WIDTH))
-                .aria_numeric_value_step(f64::from(preferences::LIST_WIDTH_STEP))
-                .focusable()
-                .tab_stop(true)
-                .hover(move |style| style.bg(rgb(palette.divider)))
-                .focus_visible(move |style| style.border_r_2().border_color(rgb(palette.ink)))
-                .cursor_ew_resize()
-                .on_mouse_down(gpui::MouseButton::Left, {
-                    let tx = tx.clone();
-                    move |event, _, _| {
-                        let _ = tx.try_send(Action::StartRailDrag(event.position.x));
-                    }
-                })
-                .on_key_down(move |event, _, cx| {
-                    let key = match event.keystroke.key.as_str() {
-                        "left" => "ArrowLeft",
-                        "right" => "ArrowRight",
-                        "home" => "Home",
-                        "end" => "End",
-                        _ => return,
-                    };
-                    if let Some(width) = preferences::list_width_for_key(width, key) {
-                        let _ = tx.try_send(Action::ResizeRail(width));
-                        cx.stop_propagation();
-                    }
-                }),
-        )
-}
-
 impl Desktop {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Root>) -> impl IntoElement {
         self.sync_companion(window, cx);
+        motion::begin_frame();
         let dark = matches!(
             window.appearance(),
             WindowAppearance::Dark | WindowAppearance::VibrantDark
         );
         let palette = presentation::shell_palette(self.appearance.theme, dark);
+        gpui_input::set_ink(gpui_input::Ink {
+            text: palette.ink,
+            placeholder: palette.tertiary_ink,
+            field: palette.recess,
+            composer: palette.sheet,
+        });
         let presentation::ShellPalette {
-            chrome,
             canvas: background,
             ink: foreground,
             ..
@@ -3077,414 +3317,31 @@ impl Desktop {
                 .into_any_element();
         }
         let state = self.state.clone();
+        let atelier = self.atelier_workspace();
+        let width = f32::from(window.viewport_size().width);
+        let margin = shell::margin(width);
+        let animate = self.appearance.animations && !cx.reduce_motion();
+        let glow = glow::mode(
+            composer_on_page(&state) && state.chat.session.as_ref().is_some_and(|row| row.running),
+            state.chat.session.as_ref().is_some_and(|row| row.waiting)
+                || !view::dockable_requests(&state).is_empty(),
+            animate,
+        );
+        if glow == glow::Glow::Off && self.glow != glow::Glow::Off && animate {
+            self.glow_generation += 1;
+            self.glow_ease = Some((self.glow_generation, std::time::Instant::now()));
+        }
+        if glow != glow::Glow::Off || self.glow_ease().is_none() {
+            self.glow_ease = None;
+        }
+        self.glow = glow;
         let tx = self.sender.clone();
         let submit: Rc<dyn Fn(Intent)> = Rc::new(move |intent| {
             let _ = tx.try_send(Action::Intent(intent));
         });
-        let tx = self.sender.clone();
-        let filter: Rc<dyn Fn(RailFilter)> = Rc::new(move |filter| {
-            let _ = tx.try_send(Action::Filter(filter));
-        });
-        let width = self.layout.width(window.viewport_size().width.into());
-        let rail = if self.layout.list_collapsed {
-            div().into_any_element()
-        } else {
-            let mut rail = column().gap_2();
-            let sessions_active = self.rail_mode == RailMode::Sessions;
-            let dot_threads_active = self.rail_mode == RailMode::DotThreads;
-            let groups = view::displayable_grouped_dot_threads(&state);
-            let dot_count = groups.pinned.len() + groups.active.len();
-            let dot_tab_label = if dot_count > 0 {
-                format!("Dot threads ({dot_count})")
-            } else {
-                "Dot threads".to_owned()
-            };
-            rail = rail.child(
-                div()
-                    .id("rail-mode-switch")
-                    .scene_probe("rail-mode-switch")
-                    .debug_selector(|| "rail-mode-switch".into())
-                    .role(Role::Group)
-                    .aria_label("Sidebar view")
-                    .flex()
-                    .items_center()
-                    .gap_1()
-                    .p(px(2.))
-                    .rounded(px(6.))
-                    .bg(rgb(palette.raised))
-                    .border_1()
-                    .border_color(rgb(palette.subtle))
-                    .child(
-                        self.button(
-                            "rail-tab-sessions",
-                            "Sessions",
-                            Some(sessions_active),
-                            Action::RailMode(RailMode::Sessions),
-                        )
-                        .flex_1()
-                        .rounded(px(4.))
-                        .text_size(px(12.))
-                        .when(sessions_active, |button| {
-                            button
-                                .bg(rgb(palette.current))
-                                .text_color(rgb(palette.current_ink))
-                        })
-                        .when(!sessions_active, |button| {
-                            button.text_color(rgb(palette.secondary_ink))
-                        }),
-                    )
-                    .child(
-                        self.button(
-                            "rail-tab-dot-threads",
-                            dot_tab_label,
-                            Some(dot_threads_active),
-                            Action::RailMode(RailMode::DotThreads),
-                        )
-                        .flex_1()
-                        .rounded(px(4.))
-                        .text_size(px(12.))
-                        .when(dot_threads_active, |button| {
-                            button
-                                .bg(rgb(palette.current))
-                                .text_color(rgb(palette.current_ink))
-                        })
-                        .when(!dot_threads_active, |button| {
-                            button.text_color(rgb(palette.secondary_ink))
-                        }),
-                    ),
-            );
-            let connected = state.connection.revision().is_some();
-            let reconnecting = matches!(state.connection.phase, ui::ConnectionPhase::Reconnecting);
-            match self.rail_mode {
-                RailMode::Sessions => {
-                    if connected || reconnecting {
-                        let search_btn = if connected {
-                            self.button("search-sessions", "Search Sessions", None, Action::Search)
-                        } else {
-                            gpui_view::disabled_button(
-                                "search-sessions".into(),
-                                "Search Sessions",
-                                "Search Sessions".into(),
-                            )
-                        };
-                        rail = rail
-                            .child(self.field(
-                                "sessions-search",
-                                "Search Sessions",
-                                "",
-                                Some(Action::Search),
-                                window,
-                                cx,
-                            ))
-                            .child(search_btn);
-                    }
-                    rail = rail
-                        .child(gpui_view::session_rail(
-                            &state,
-                            self.searched,
-                            self.rail_filter,
-                            submit.clone(),
-                            filter.clone(),
-                            palette,
-                        ))
-                        .when_some(state.pin_note.as_ref(), |panel, note| {
-                            panel.child(view::safe_text(&note.text))
-                        });
-                }
-                RailMode::DotThreads => {
-                    if connected || reconnecting {
-                        let search_btn = if connected {
-                            self.button(
-                                "search-dot-threads",
-                                "Search",
-                                None,
-                                Action::SearchDotThreads,
-                            )
-                        } else {
-                            gpui_view::disabled_button(
-                                "search-dot-threads".into(),
-                                "Search",
-                                "Search".into(),
-                            )
-                        };
-                        let refresh_btn = if connected {
-                            self.button(
-                                "dot-threads-refresh",
-                                "Refresh",
-                                None,
-                                Action::Intent(Intent::RefreshDotThreads),
-                            )
-                            .aria_label("Refresh Dot threads")
-                        } else {
-                            gpui_view::disabled_button(
-                                "dot-threads-refresh".into(),
-                                "Refresh",
-                                "Refresh Dot threads".into(),
-                            )
-                        };
-                        rail = rail
-                            .child(self.field(
-                                "dot-threads-search",
-                                "Search Dot threads",
-                                "",
-                                Some(Action::SearchDotThreads),
-                                window,
-                                cx,
-                            ))
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap_1()
-                                    .child(search_btn)
-                                    .child(refresh_btn),
-                            );
-                    }
-                    rail = rail.child(gpui_view::dot_threads_rail(&state, submit.clone(), palette));
-                }
-            }
-            session_rail_frame(rail.bg(rgb(chrome)), width, palette, self.sender.clone())
-                .into_any_element()
-        };
-        let backend_status = view::connection_status(&state.connection);
-        let header = div()
-            .id("main-header")
-            .scene_probe("main-header")
-            .flex()
-            .flex_none()
-            .h(px(40.))
-            .items_center()
-            .gap_1()
-            .child(
-                self.button("toggle-rail", "▤", None, Action::ToggleRail)
-                    .flex_none()
-                    .aria_label(view::rail_toggle_label(self.layout.list_collapsed))
-                    .aria_expanded(!self.layout.list_collapsed),
-            )
-            .child(
-                title(&view::safe_text(if state.page == Page::Chat {
-                    if let Some(dot) = &state.dot_thread {
-                        dot.title()
-                    } else {
-                        state
-                            .chat
-                            .session
-                            .as_ref()
-                            .map_or("New chat", |session| session.title.as_str())
-                    }
-                } else {
-                    state.page.label()
-                }))
-                .flex_1()
-                .min_w_0()
-                .when(state.page == Page::Chat, |title| title.text_size(px(16.)))
-                .truncate(),
-            )
-            .when_some(
-                (state.page == Page::Chat)
-                    .then(|| state.dot_thread.as_ref())
-                    .flatten(),
-                |header, dot| {
-                    let status = dot
-                        .thread
-                        .as_ref()
-                        .and_then(|summary| summary.status_label());
-                    let active_turn = dot.active_turn_id().map(str::to_owned);
-                    let thread_id = dot.thread_id.clone();
-                    let title = dot.title();
-                    let is_pinned = state.pinned_dot_threads.iter().any(|id| id == &thread_id);
-                    let is_archived = state.archived_dot_threads.iter().any(|id| id == &thread_id);
-                    header
-                        .child(gpui_view::dot_thread_badge(
-                            "header-dot-thread-badge",
-                            palette,
-                        ))
-                        .when_some(status, |header, status| {
-                            header.child(gpui_view::dot_status_badge(
-                                "header-dot-thread-status",
-                                status,
-                                palette,
-                            ))
-                        })
-                        .child(
-                            self.button(
-                                "dot-thread-pin",
-                                if is_pinned { "Unpin" } else { "Pin" },
-                                Some(is_pinned),
-                                Action::Intent(Intent::PinDotThread {
-                                    thread_id: thread_id.clone(),
-                                    pinned: !is_pinned,
-                                }),
-                            )
-                            .flex_none()
-                            .aria_label(view::dot_thread_pin_label(title, is_pinned)),
-                        )
-                        .child(
-                            self.button(
-                                "dot-thread-archive",
-                                if is_archived { "Unarchive" } else { "Archive" },
-                                Some(is_archived),
-                                Action::Intent(Intent::ArchiveDotThread {
-                                    thread_id: thread_id.clone(),
-                                    archived: !is_archived,
-                                }),
-                            )
-                            .flex_none()
-                            .aria_label(view::dot_thread_archive_label(title, is_archived)),
-                        )
-                        .child(
-                            self.button(
-                                "dot-thread-refresh",
-                                if dot.loading {
-                                    "Refreshing…"
-                                } else {
-                                    "Refresh"
-                                },
-                                None,
-                                Action::Intent(Intent::RefreshDotThread),
-                            )
-                            .flex_none(),
-                        )
-                        .when_some(active_turn, |header, turn_id| {
-                            header.child(if dot.interrupting {
-                                disabled("Interrupting…").into_any_element()
-                            } else {
-                                self.button(
-                                    "dot-thread-interrupt",
-                                    "Interrupt",
-                                    None,
-                                    Action::Intent(Intent::InterruptDotThread {
-                                        thread_id: thread_id.clone(),
-                                        turn_id,
-                                    }),
-                                )
-                                .flex_none()
-                                .text_color(rgb(palette.coral_graphic))
-                                .into_any_element()
-                            })
-                        })
-                },
-            )
-            .when_some(
-                (state.page == Page::Chat && self.opening_session.is_none())
-                    .then(|| {
-                        let session = state.chat.session.as_ref()?;
-                        let parent_id = session.parent_id.clone()?;
-                        (state.chat.selected_session.as_ref() == Some(&session.id)).then(|| {
-                            let owner = crate::companion::Owner::current(&state);
-                            (owner, parent_id)
-                        })
-                    })
-                    .flatten()
-                    .filter(|(owner, _)| {
-                        owner.is_some()
-                            || matches!(state.connection.phase, ui::ConnectionPhase::Reconnecting)
-                    }),
-                |header, (owner, parent_id)| {
-                    let button = if let Some(owner) = owner {
-                        self.button(
-                            "chat-parent-session",
-                            "Parent Session",
-                            None,
-                            Action::Companion(companion::Action::Navigate(
-                                owner,
-                                crate::companion::SessionNavigation::Parent(parent_id),
-                            )),
-                        )
-                        .flex_none()
-                        .aria_label("Open parent Session")
-                    } else {
-                        gpui_view::disabled_button(
-                            "chat-parent-session".into(),
-                            "Parent Session",
-                            "Open parent Session".into(),
-                        )
-                        .flex_none()
-                    };
-                    header.child(button)
-                },
-            )
-            .child(
-                div()
-                    .id("header-backend-status")
-                    .role(Role::Status)
-                    .max_w(px(80.))
-                    .flex_none()
-                    .truncate()
-                    .aria_label(backend_status.clone())
-                    .child(backend_status),
-            )
-            .when(
-                state.page == Page::Chat
-                    && state.dot_thread.is_none()
-                    && !self.companion_full_changes(),
-                |header| {
-                    header
-                        .child(
-                            self.context_control(palette)
-                                .max_w(px(100.))
-                                .flex_none()
-                                .truncate(),
-                        )
-                        .child(
-                            self.companion_toggle()
-                                .max_w(px(110.))
-                                .flex_none()
-                                .truncate(),
-                        )
-                },
-            )
-            .child(
-                self.button(
-                    "commands",
-                    "⌘K",
-                    Some(self.palette.is_open()),
-                    Action::Palette,
-                )
-                .flex_none()
-                .aria_label("Commands"),
-            )
-            .when(
-                state.connection.revision().is_some()
-                    || matches!(state.connection.phase, ui::ConnectionPhase::Reconnecting),
-                |header| {
-                    if state.connection.revision().is_some() {
-                        header
-                            .child(
-                                self.button(
-                                    "dots-access",
-                                    "Dots access",
-                                    None,
-                                    Action::System(management::Tab::Dots),
-                                )
-                                .flex_none(),
-                            )
-                            .child(
-                                self.button("refresh", "↻", None, Action::Intent(Intent::Refresh))
-                                    .flex_none()
-                                    .aria_label("Refresh"),
-                            )
-                    } else {
-                        header
-                            .child(
-                                gpui_view::disabled_button(
-                                    "dots-access".into(),
-                                    "Dots access",
-                                    "Dots access".into(),
-                                )
-                                .flex_none(),
-                            )
-                            .child(
-                                gpui_view::disabled_button("refresh".into(), "↻", "Refresh".into())
-                                    .flex_none(),
-                            )
-                    }
-                },
-            );
+        let top_bar = self.top_bar(&state, palette, width, animate);
         let body = if self.chrome_proposal.is_some() {
             self.chrome_panel(window, cx)
-        } else if self.palette.is_open() {
-            self.palette_panel(window, cx).into_any_element()
         } else if let Some(tab) = self.system {
             scroll_panel("system-panel", self.system_panel(tab, window, cx)).into_any_element()
         } else {
@@ -3500,35 +3357,33 @@ impl Desktop {
                     .track_scroll(&self.settings_scroll)
                     .child(self.settings_panel(window, cx, palette))
                     .into_any_element(),
-                Page::Sessions => {
-                    scroll_panel("sessions-overview", self.sessions_panel(&state, palette))
-                        .into_any_element()
-                }
+                Page::Sessions => scroll_panel(
+                    "sessions-overview",
+                    self.sessions_panel(&state, window, cx, palette),
+                )
+                .into_any_element(),
                 Page::DotThreads => scroll_panel(
                     "dot-threads-overview",
                     self.dot_threads_panel(&state, window, cx, palette),
                 )
                 .into_any_element(),
                 _ => {
-                    let workspace_width = (window.viewport_size().width
-                        - px(gpui_view::ACTIVITY_RAIL_WIDTH + 32.)
-                        - px(if self.layout.list_collapsed {
-                            0.
-                        } else {
-                            f32::from(width)
-                        }))
-                    .min(px(992.));
                     let composer =
                         (state.page == Page::Team && composer_on_page(&state)).then(|| {
+                            let focused = self.composer_focused(window, cx);
                             column()
                                 .flex_none()
+                                .w_full()
+                                .max_w(px(840.))
+                                .mx_auto()
+                                .pb_4()
                                 .child(gpui_view::pending_inputs(
                                     &state,
                                     submit.clone(),
                                     &self.transcript_ui,
                                 ))
                                 .children(self.inline_child_answer(window, cx))
-                                .child(self.composer(palette))
+                                .child(self.composer(palette, focused))
                                 .into_any_element()
                         });
                     let tx = self.sender.clone();
@@ -3538,57 +3393,39 @@ impl Desktop {
                     gpui_view::workspace_rows(
                         &state,
                         submit.clone(),
-                        workspace_width,
+                        px((width - 2. * margin).max(1.)),
                         composer,
                         Some(open_request),
                         palette,
+                        self.appearance.animations && !cx.reduce_motion(),
                     )
                 }
             }
         };
-        let (outer_header, inner_header) = if matches!(state.page, Page::Chat | Page::Settings) {
-            (
-                Some(
-                    header.relative().w_full().px_6().child(
-                        div()
-                            .absolute()
-                            .left_0()
-                            .right_0()
-                            .bottom_0()
-                            .h(px(1.))
-                            .bg(rgb(palette.subtle)),
-                    ),
-                ),
-                None,
-            )
-        } else {
-            (None, Some(header))
-        };
-        let inner = column()
+        let strip = self.session_strip(&state, palette);
+        let page = column()
             .scene_probe("reading-track")
             .w_full()
-            .max_w(px(
-                if state.page == Page::Chat
-                    && (state.dot_thread.is_some()
-                        || (state.chat.session.is_some() && self.pane == Pane::Transcript))
-                {
-                    gpui_view::CONVERSATION_OUTER_MAX
-                } else {
-                    1024.
-                },
-            ))
-            .mx_auto()
-            .px_4()
-            .py_2()
             .min_w_0()
             .min_h_0()
             .flex_1()
-            .children(inner_header)
+            .when(!atelier, |page| page.px(px(margin)).pt_3())
+            .children(strip)
             .when_some(self.notice(), |view, notice| {
                 view.child(
                     div()
                         .id("desktop-notice")
                         .role(Role::Alert)
+                        .mx(px(if atelier { margin } else { 0. }))
+                        .mt_2()
+                        .px_3()
+                        .py_2()
+                        .rounded(px(8.))
+                        .bg(rgb(palette.sheet))
+                        .border_1()
+                        .border_color(rgb(palette.divider))
+                        .shadow(shell::raised(palette))
+                        .text_size(px(13.))
                         .child(crate::view::safe_text(notice)),
                 )
             })
@@ -3599,23 +3436,20 @@ impl Desktop {
             .flex_1()
             .min_w_0()
             .min_h_0()
-            .children(outer_header)
-            .child(inner);
+            .child(top_bar)
+            .child(
+                div()
+                    .mx(px(margin))
+                    .child(gpui_view::connection_banner(&state, submit.clone())),
+            )
+            .child(page);
         let show_companion = state.page == Page::Chat
             && self.companion.state.open
             && self.chrome_proposal.is_none()
-            && !self.palette.is_open()
             && self.system.is_none();
         let content = if show_companion {
             let full = self.companion_full_changes();
-            let rail_width = if self.layout.list_collapsed {
-                0.
-            } else {
-                f32::from(width)
-            };
-            let available = f32::from(window.viewport_size().width)
-                - gpui_view::ACTIVITY_RAIL_WIDTH
-                - rail_width;
+            let available = width;
             companion::layout(
                 content,
                 self.companion_panel(palette, available, window, cx),
@@ -3627,12 +3461,13 @@ impl Desktop {
             content.into_any_element()
         };
         let tx = self.sender.clone();
-        let release = tx.clone();
         let escape_target = tx.clone();
         let escape = if self.chrome_proposal.is_some() {
             Some(Action::Interaction(interaction::Action::Cancel))
         } else if self.palette.is_open() {
             Some(Action::PaletteKey(InputCommand::Escape))
+        } else if self.atelier_switcher {
+            Some(Action::CloseSwitcher)
         } else if self.request.is_some() {
             Some(Action::CloseRequest)
         } else if self.find {
@@ -3645,6 +3480,13 @@ impl Desktop {
             Some(Action::Companion(companion::Action::Close))
         } else if state.page == Page::Chat && self.pane == Pane::Models {
             Some(Action::CloseModels)
+        } else if state.page == Page::Chat && self.picker_open {
+            Some(Action::Picker)
+        } else if atelier
+            && self.atelier_return.is_some()
+            && !self.composer.focus_handle(cx).contains_focused(window, cx)
+        {
+            Some(Action::AtelierBack)
         } else {
             None
         };
@@ -3654,63 +3496,80 @@ impl Desktop {
             .filter(|key| self.request.is_none() && key.current(&self.state).is_some())
             .cloned();
         let reopen_target = tx.clone();
+        let switcher = self
+            .atelier_switcher
+            .then(|| self.switcher_sheet(&state, palette, dark, animate, window, cx));
+        let commands = self
+            .palette
+            .is_open()
+            .then(|| self.palette_overlay(palette, animate, window, cx));
+        let models = (state.page == Page::Chat && self.pane == Pane::Models)
+            .then(|| self.models_overlay(palette, animate, window, cx));
         div()
             .size_full()
             .relative()
             .bg(rgb(background))
+            .child(atelier::dotted_desk(palette))
             .text_color(rgb(foreground))
-            .when(self.rail_drag.is_some(), |root| {
-                root.on_mouse_move(move |event, _, _| {
-                    if event.dragging() {
-                        let _ = tx.try_send(Action::DragRail(event.position.x));
+            .text_size(px(13.))
+            .line_height(px(20.))
+            .track_focus(&self.focus)
+            .on_key_down(
+                cx.listener(move |root, event: &gpui::KeyDownEvent, window, cx| {
+                    let Some(desktop) = &root.0 else {
+                        return;
+                    };
+                    let modifiers = event.keystroke.modifiers;
+                    if event.keystroke.key == "tab" {
+                        if modifiers.shift {
+                            window.focus_prev(cx);
+                        } else {
+                            window.focus_next(cx);
+                        }
+                        cx.stop_propagation();
+                        return;
                     }
-                })
-            })
-            .on_mouse_up(gpui::MouseButton::Left, move |_, _, _| {
-                let _ = release.try_send(Action::EndRailDrag);
-            })
-            .on_key_down(cx.listener(move |root, event: &gpui::KeyDownEvent, _, cx| {
-                let Some(desktop) = &root.0 else {
-                    return;
-                };
-                let modifiers = event.keystroke.modifiers;
-                if event.keystroke.key == "enter"
-                    && !modifiers.alt
-                    && !modifiers.control
-                    && !modifiers.platform
-                    && !modifiers.shift
-                    && let Some(key) = reopen_key.clone()
-                {
-                    let _ = reopen_target.try_send(Action::OpenRequest(key));
-                    cx.stop_propagation();
-                    return;
-                }
-                if event.keystroke.key == "escape"
-                    && let Some(action) = escape.clone()
-                    && (!matches!(action, Action::CloseSystem)
-                        || desktop.system != Some(management::Tab::Providers)
-                        || keyboard::provider_dialog_escape(
-                            desktop.inputs.values().any(Input::is_composing),
-                            [
-                                modifiers.alt,
-                                modifiers.control,
-                                modifiers.platform,
-                                modifiers.shift,
-                            ],
-                        ))
-                {
-                    let _ = escape_target.try_send(action);
-                    cx.stop_propagation();
-                }
-            }))
-            .child(gpui_view::workspace_shell(
-                &state,
-                &self.focus,
-                submit,
-                rail,
-                content,
-                palette,
-            ))
+                    if event.keystroke.key == "enter"
+                        && !modifiers.alt
+                        && !modifiers.control
+                        && !modifiers.platform
+                        && !modifiers.shift
+                        && let Some(key) = reopen_key.clone()
+                    {
+                        let _ = reopen_target.try_send(Action::OpenRequest(key));
+                        cx.stop_propagation();
+                        return;
+                    }
+                    if event.keystroke.key == "escape"
+                        && let Some(action) = escape.clone()
+                        && (!matches!(action, Action::CloseSystem)
+                            || desktop.system != Some(management::Tab::Providers)
+                            || keyboard::provider_dialog_escape(
+                                desktop.inputs.values().any(Input::is_composing),
+                                [
+                                    modifiers.alt,
+                                    modifiers.control,
+                                    modifiers.platform,
+                                    modifiers.shift,
+                                ],
+                            ))
+                    {
+                        let _ = escape_target.try_send(action);
+                        cx.stop_propagation();
+                    }
+                }),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .size_full()
+                    .child(div().flex().flex_col().flex_1().min_h_0().child(content))
+                    .child(self.status_footer(palette, width)),
+            )
+            .children(switcher)
+            .children(models)
+            .children(commands)
             .when_some(self.appearance_dialog.as_ref(), |root, dialog| {
                 root.child(div().absolute().inset_0().child(panels::appearance_panel(
                     dialog,
@@ -3743,88 +3602,62 @@ impl Desktop {
             return self.dot_thread_chat(&dot, window, cx, palette);
         }
         let mut body = column().flex_1().min_h_0();
-        let revision = state.connection.revision();
-        let reconnecting = matches!(state.connection.phase, ui::ConnectionPhase::Reconnecting);
-        let mut tools = div().flex().gap_1().flex_wrap();
-        if revision.is_some() || reconnecting {
-            for (label, pane) in [
-                ("Conversation", Pane::Transcript),
-                ("Requests", Pane::Requests),
-                ("Models", Pane::Models),
-                ("Workspace folder", Pane::Workspaces),
-            ] {
-                if (state.chat.session.is_none() && pane == Pane::Requests)
-                    || (state.chat.session.is_some() && pane == Pane::Workspaces)
-                {
-                    continue;
-                }
-                if revision.is_some() {
-                    tools = tools.child(self.button(
-                        label,
-                        label,
-                        Some(self.pane == pane),
-                        Action::Pane(pane),
-                    ));
-                } else {
-                    tools = tools.child(gpui_view::disabled_button(
-                        label.into(),
-                        label,
-                        label.into(),
-                    ));
-                }
-            }
-            if let Some(session) = &state.chat.session {
-                if let Some(revision) = revision {
-                    tools = tools
-                        .child(self.button(
-                            "captured-changes",
-                            "Captured changes",
+        let animate = self.appearance.animations && !cx.reduce_motion();
+        let focused = self.composer_focused(window, cx);
+        // The model picker floats over the page it was opened from.
+        let base = match self.pane {
+            Pane::Models => Pane::Transcript,
+            pane => pane,
+        };
+        if base != Pane::Transcript {
+            body = body.child(
+                div()
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .gap_2()
+                    .h(px(36.))
+                    .child(
+                        self.button(
+                            "conversation-back",
+                            "← Conversation",
                             None,
-                            Action::Companion(companion::Action::Show(
-                                crate::companion::Tab::Changes,
-                            )),
-                        ))
-                        .child(self.button(
-                            "pin-session",
-                            view::pin_label(session),
-                            Some(session.pinned),
-                            Action::Intent(view::pin_intent(revision, session)),
-                        ))
-                        .child(self.button(
-                            "find-transcript",
-                            "Find in conversation",
-                            Some(self.find),
-                            Action::Find(None),
-                        ));
-                } else {
-                    let pin_label = view::pin_label(session);
-                    tools = tools
-                        .child(gpui_view::disabled_button(
-                            "captured-changes".into(),
-                            "Captured changes",
-                            "Captured changes".into(),
-                        ))
-                        .child(gpui_view::disabled_button(
-                            "pin-session".into(),
-                            &pin_label,
-                            pin_label.clone(),
-                        ))
-                        .child(gpui_view::disabled_button(
-                            "find-transcript".into(),
-                            "Find in conversation",
-                            "Find in conversation".into(),
-                        ));
-                }
-            }
+                            Action::Pane(Pane::Transcript),
+                        )
+                        .aria_label("Back to the conversation"),
+                    )
+                    .child(
+                        title(match self.pane {
+                            Pane::Requests => "Requests",
+                            Pane::Workspaces => "Workspace folder",
+                            Pane::Transcript | Pane::Models => "",
+                        })
+                        .id("pane-title"),
+                    ),
+            );
         }
         body = body
-            .child(tools)
             .when_some(self.interaction_panel(), |body, panel| body.child(panel))
             .when(!self.companion.docked, |body| {
                 body.when_some(self.interaction_preview(), |body, preview| {
                     body.child(preview)
                 })
             });
+        if base == Pane::Transcript
+            && state.chat.session.is_none()
+            && state.chat.outbox.is_empty()
+            && self.opening_session.is_none()
+        {
+            return body
+                .child(self.landing(
+                    &state,
+                    palette,
+                    focused,
+                    animate,
+                    f32::from(window.viewport_size().width),
+                ))
+                .into_any_element();
+        }
         let mut visible = self.retained_transcript.as_ref().map(|retained| {
             let mut display = (*state).clone();
             display.chat.transcript = retained.chat.transcript.clone();
@@ -3874,7 +3707,7 @@ impl Desktop {
         let open = Rc::new(move |key| {
             let _ = tx.try_send(Action::OpenRequest(key));
         });
-        let composer = self.composer(palette);
+        let composer = self.composer(palette, focused);
         if self
             .request
             .as_ref()
@@ -3890,28 +3723,31 @@ impl Desktop {
                 .child(composer)
                 .into_any_element();
         }
+        if self.atelier_workspace() && !self.find && self.opening_session.is_none() {
+            return body
+                .child(self.atelier_group(
+                    visible.as_ref().unwrap_or(&state),
+                    window,
+                    cx,
+                    palette,
+                    submit,
+                    composer.into_any_element(),
+                ))
+                .into_any_element();
+        }
         let dock = self.decision_dock(palette, window, cx);
         let composer = column().flex_none().children(dock).child(composer);
-        let pane = match self.pane {
-            Pane::Transcript if self.opening_session.is_some() && state.chat.outbox.is_empty() => {
+        let pane = match base {
+            Pane::Transcript | Pane::Models
+                if self.opening_session.is_some() && state.chat.outbox.is_empty() =>
+            {
                 div().flex_1().child("Opening Session…").into_any_element()
             }
-            Pane::Transcript if state.chat.session.is_none() && state.chat.outbox.is_empty() => {
-                div()
-                    .flex_1()
-                    .child(if revision.is_some() {
-                        "Start a chat or choose a Session from the list."
-                    } else {
-                        "Connect to a backend in Settings to open a Session."
-                    })
-                    .into_any_element()
-            }
-            Pane::Transcript => {
+            Pane::Transcript | Pane::Models => {
                 let tx = self.sender.clone();
                 let save = Rc::new(move |revision, session, message, digest| {
                     let _ = tx.try_send(Action::Save(revision, session, message, digest));
                 });
-                let animate = self.appearance.animations && !cx.reduce_motion();
                 let content = gpui_view::chat(
                     visible.as_ref().unwrap_or(&state),
                     self.appearance,
@@ -3928,9 +3764,6 @@ impl Desktop {
                     .into_any_element();
             }
             Pane::Requests => gpui_view::requests(&state, open).into_any_element(),
-            Pane::Models => {
-                scroll_panel("model-panel", self.models_panel(window, cx)).into_any_element()
-            }
             Pane::Workspaces => {
                 scroll_panel("draft-dirs", self.directories_panel(&state)).into_any_element()
             }
@@ -3968,9 +3801,9 @@ impl Desktop {
                         .px_3()
                         .py_2()
                         .rounded(px(6.))
-                        .bg(rgb(palette.raised))
+                        .bg(rgb(palette.sheet))
                         .border_1()
-                        .border_color(rgb(palette.coral_graphic))
+                        .border_color(rgb(palette.danger_graphic))
                         .text_size(px(13.))
                         .text_color(rgb(palette.ink))
                         .child(view::safe_text(error)),
@@ -3986,7 +3819,7 @@ impl Desktop {
                         .px_3()
                         .py_2()
                         .rounded(px(6.))
-                        .bg(rgb(palette.raised))
+                        .bg(rgb(palette.sheet))
                         .border_1()
                         .border_color(rgb(palette.subtle))
                         .text_size(px(13.))
@@ -4034,9 +3867,9 @@ impl Desktop {
                     .gap_2()
                     .p_3()
                     .rounded(px(8.))
-                    .bg(rgb(palette.raised))
+                    .bg(rgb(palette.sheet))
                     .border_1()
-                    .border_color(rgb(palette.amber_graphic))
+                    .border_color(rgb(palette.warning_graphic))
                     .child(
                         div()
                             .flex()
@@ -4051,14 +3884,11 @@ impl Desktop {
                             )
                             .child(
                                 div()
-                                    .px_2()
-                                    .py(px(1.))
-                                    .rounded_full()
-                                    .border_1()
-                                    .border_color(rgb(palette.amber_graphic))
+                                    .font_family("Menlo")
                                     .text_size(px(12.))
-                                    .text_color(rgb(palette.ink))
-                                    .child("Action required"),
+                                    .font_weight(gpui::FontWeight::BOLD)
+                                    .text_color(rgb(palette.danger_ink))
+                                    .child("▲ Action required"),
                             ),
                     );
                 if let Some(reason) = &request.reason {
@@ -4119,7 +3949,7 @@ impl Desktop {
                                     "accept" => button
                                         .bg(rgb(palette.current))
                                         .text_color(rgb(palette.current_ink)),
-                                    "decline" => button.text_color(rgb(palette.coral_graphic)),
+                                    "decline" => button.text_color(rgb(palette.danger_graphic)),
                                     _ => button,
                                 };
                                 actions = actions.child(button);
@@ -4232,7 +4062,7 @@ impl Desktop {
         let composer = column()
             .scene_probe("composer-dock")
             .flex_none()
-            .bg(rgb(palette.raised))
+            .bg(rgb(palette.sheet))
             .border_t_1()
             .border_color(rgb(palette.divider))
             .pt_2()
@@ -4264,44 +4094,58 @@ impl Desktop {
             .into_any_element()
     }
 
-    fn composer(&self, palette: presentation::ShellPalette) -> Div {
+    fn composer(&self, palette: presentation::ShellPalette, focused: bool) -> AnyElement {
+        let glowing = self.glow != glow::Glow::Off;
+        let card = self.composer_in(palette, focused && !glowing);
+        glow::around(card, 12., self.glow, self.glow_ease(), palette)
+    }
+
+    fn glow_ease(&self) -> Option<u64> {
+        self.glow_ease
+            .filter(|(_, at)| at.elapsed() < glow::EASE)
+            .map(|(generation, _)| generation)
+    }
+
+    fn composer_in(&self, palette: presentation::ShellPalette, focused: bool) -> Div {
         let state = &self.state;
         let revision = state.connection.revision();
+        let radius = 12.;
+        let edge = self.glow == glow::Glow::Off && self.glow_ease().is_none();
         let mut composer = column()
             .scene_probe("composer-dock")
+            .relative()
             .flex_none()
-            .when(state.chat.session.is_some(), |dock| {
-                dock.bg(rgb(palette.raised))
+            .w_full()
+            .pl(px(18.))
+            .pr(px(10.))
+            .py(px(6.))
+            .gap_2()
+            .rounded(px(radius))
+            .bg(rgb(palette.sheet))
+            .occlude()
+            .border_1()
+            .border_color(rgb(if focused {
+                palette.focus
+            } else {
+                palette.divider
+            }))
+            .shadow(if focused {
+                shell::glow(palette)
+            } else {
+                shell::soft(palette)
             })
-            .border_t_1()
-            .border_color(rgb(palette.divider))
-            .pt_2();
-        if state.chat.session.is_none() && revision.is_some() && !self.draft.locked() {
-            let selected = self
-                .draft
-                .directory
-                .as_deref()
-                .map_or("Server default workspace".into(), view::safe_text);
-            let mut options = div()
-                .flex()
-                .flex_wrap()
-                .gap_1()
-                .child(format!("Workspace: {selected}"));
-            for (mode, label) in [
-                (None, "Backend autonomy"),
-                (Some(ui::Autonomy::Manual), "Manual"),
-                (Some(ui::Autonomy::ApproveForMe), "Approve for me"),
-                (Some(ui::Autonomy::Auto), "Auto"),
-            ] {
-                options = options.child(self.button(
-                    format!("autonomy-{label}"),
-                    label,
-                    Some(self.draft.autonomy == mode),
-                    Action::Autonomy(mode),
-                ));
-            }
-            composer = composer.child(options);
-        }
+            .when(edge, |card| {
+                card.child(
+                    div()
+                        .absolute()
+                        .left(px(-1.))
+                        .top(px(radius / 2.))
+                        .bottom(px(radius / 2.))
+                        .w(px(3.))
+                        .rounded_full()
+                        .bg(rgb(palette.accent_graphic)),
+                )
+            });
         if let Some(report) = &state.editor_context
             && crate::editor_context::Owner::current(state, self.draft.directory.as_deref())
                 .as_ref()
@@ -4363,51 +4207,120 @@ impl Desktop {
             }
             composer = composer.child(menu);
         }
-        let input = if self.appearance_dialog.is_some() {
+        let input = if self.mirror_inputs() {
             div()
                 .truncate()
-                .child(view::safe_text(self.draft.text()))
+                .p_2()
+                .text_color(rgb(if self.draft.text().is_empty() {
+                    palette.tertiary_ink
+                } else {
+                    palette.ink
+                }))
+                .child(if self.draft.text().is_empty() {
+                    "Ask YCoding…".into()
+                } else {
+                    view::safe_text(self.draft.text())
+                })
                 .into_any_element()
         } else {
             self.composer.view().into_any_element()
         };
-        composer = composer.child(composer_frame(input, palette.divider));
         let directory_invalid = self.draft.directory.as_ref().is_some_and(|path| {
             state.chat.session.is_none()
                 && view::visible(&state.chat.directories, revision)
                     .is_some_and(|dirs| !dirs.iter().any(|dir| &dir.path == path))
         });
-        let (label, enabled) = if self.has_tool_command() {
-            ("Open Session tool", self.opening_session.is_none())
+        let (label, hint, enabled) = if self.has_tool_command() {
+            (
+                "Open Session tool",
+                "enter open",
+                self.opening_session.is_none(),
+            )
         } else {
             match self.draft.action(state) {
                 ComposerAction::Send => (
                     "Send",
+                    "enter send",
                     !self.draft.text().trim().is_empty() && !directory_invalid,
                 ),
-                ComposerAction::Stop => ("Stop", true),
+                ComposerAction::Stop => ("Stop", "stop", true),
             }
         };
+        let stop = label == "Stop";
+        let send = if enabled && !self.inline_child_answer_open() {
+            self.button("compose", hint, None, Action::Compose)
+                .aria_label(label)
+                .text_color(rgb(if stop {
+                    palette.danger_ink
+                } else {
+                    palette.secondary_ink
+                }))
+                .hover(move |style| style.text_color(rgb(palette.ink)))
+        } else {
+            gpui_view::disabled_button("compose".into(), hint, label.into())
+                .text_color(rgb(palette.tertiary_ink))
+        }
+        .flex_none()
+        .h(px(28.))
+        .px_2()
+        .py_0()
+        .flex()
+        .items_center()
+        .rounded(px(6.))
+        .font_family("Menlo")
+        .text_size(px(12.))
+        .when(stop, |button| button.font_weight(gpui::FontWeight::BOLD))
+        .focus_visible(move |style| style.shadow(shell::glow(palette)));
         composer.child(
             div()
                 .flex()
                 .items_center()
-                .justify_end()
-                .gap_1()
-                .child(self.button(
-                    "focus-composer",
-                    "Message draft",
-                    None,
-                    Action::FocusComposer,
+                .gap_2()
+                .child(
+                    div()
+                        .scene_probe("composer-input")
+                        .flex_1()
+                        .min_w_0()
+                        .h(px(44.))
+                        .child(input),
+                )
+                .child(self.icon_chip(
+                    "composer-attach",
+                    "Attach a file or agent mention",
+                    icons::Icon::Clip,
+                    palette,
+                    Action::Mention,
                 ))
-                .child(self.button("stash-draft", "Stash draft", None, Action::Stash))
-                .child(if enabled && !self.inline_child_answer_open() {
-                    self.button("compose", label, None, Action::Compose)
-                        .into_any_element()
-                } else {
-                    disabled(label).into_any_element()
-                }),
+                .child(send),
         )
+    }
+
+    fn icon_chip(
+        &self,
+        id: &str,
+        label: &str,
+        glyph: icons::Icon,
+        palette: presentation::ShellPalette,
+        action: Action,
+    ) -> gpui::Stateful<Div> {
+        let sender = self.sender.clone();
+        gpui_view::action_button_with_body(
+            id.into(),
+            icons::icon(glyph, 16., palette.secondary_ink),
+            label.into(),
+            None,
+            Rc::new(move || {
+                let _ = sender.try_send(action.clone());
+            }),
+        )
+        .flex()
+        .items_center()
+        .justify_center()
+        .size(px(26.))
+        .p_0()
+        .rounded(px(6.))
+        .hover(move |style| style.bg(rgb(palette.hover)))
+        .focus_visible(move |style| style.shadow(shell::glow(palette)))
     }
 }
 
@@ -4542,48 +4455,6 @@ mod tests {
             assert_eq!(field.size.height, px(44.));
             assert_eq!(field.size.width, viewport.width);
         }
-    }
-
-    #[gpui::test]
-    fn session_list_resizes_from_its_shared_edge_and_keyboard(cx: &mut gpui::TestAppContext) {
-        struct Shell(Sender<Action>);
-
-        impl Render for Shell {
-            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-                div().flex().size_full().child(session_rail_frame(
-                    column().child("Sessions"),
-                    280,
-                    presentation::shell_palette("system", false),
-                    self.0.clone(),
-                ))
-            }
-        }
-
-        let (tx, actions) = async_channel::unbounded();
-        let (_, cx) = cx.add_window_view(move |_, _| Shell(tx));
-        cx.simulate_resize(size(px(1440.), px(900.)));
-        let rail = cx.debug_bounds("session-list-frame").unwrap();
-        let handle = cx.debug_bounds("resize-session-list").unwrap();
-        assert_eq!(rail.size.width, px(280.));
-        assert_eq!((handle.top(), handle.bottom()), (rail.top(), rail.bottom()));
-        assert_eq!(handle.right(), rail.right());
-        assert!(handle.size.width <= px(12.));
-
-        let divider = gpui::point(handle.center().x, rail.center().y);
-        cx.simulate_click(divider, Default::default());
-        assert!(matches!(actions.try_recv(), Ok(Action::StartRailDrag(x)) if x == divider.x));
-
-        cx.update(|window, cx| window.focus_next(cx));
-        cx.simulate_keystrokes("right left home end");
-        for target in [
-            288,
-            272,
-            preferences::LIST_MIN_WIDTH,
-            preferences::LIST_MAX_WIDTH,
-        ] {
-            assert!(matches!(actions.try_recv(), Ok(Action::ResizeRail(width)) if width == target));
-        }
-        assert!(actions.try_recv().is_err());
     }
 
     #[gpui::test]

@@ -2477,7 +2477,7 @@ mod tests {
             .iter()
             .position(|line| line.text.contains("▸ worker"))
             .unwrap();
-        assert_eq!(row_index, 4);
+        assert_eq!(row_index, view::HEADER_ROWS + 1);
         assert!(rendered.lines[row_index - 1].text.trim().is_empty());
         assert!(rendered.lines[row_index + 1].text.trim().is_empty());
         let buffer = &crate::testing::draw(&rendered, true);
@@ -2905,8 +2905,7 @@ mod tests {
     }
 
     fn render(app: &App, size: (usize, usize)) -> String {
-        let hints = [("⌃x ⇧u", "usage"), ("⌃p", "commands")];
-        let frame = view::session_frame(app, size, "local", None, &hints, 0);
+        let frame = view::session_frame(app, size, "local", None, 0);
         encode(&frame, (0, 0, size.0, size.1))
     }
 
@@ -3347,7 +3346,7 @@ mod tests {
             .nth(2 * (running + 1) + 2)
             .unwrap()
             .to_owned();
-        assert!(styles.contains("0f1115/79b8ff"), "{styles}");
+        assert!(styles.contains("0d1320/82b4ff"), "{styles}");
         app.react(Key::Down, SIZE);
         assert_eq!(
             app.react(Key::Enter, SIZE),
@@ -3422,7 +3421,7 @@ mod tests {
                 .split_whitespace()
                 .next()
                 .and_then(|run| run.rsplit_once('/'))
-                .is_some_and(|(_, bg)| bg.starts_with("1d2128") || bg.starts_with("79b8ff"));
+                .is_some_and(|(_, bg)| bg.starts_with("182032") || bg.starts_with("82b4ff"));
             if panel {
                 let line = line.trim_start_matches('|');
                 dock.push(line.split('│').next().unwrap_or(line).trim_end().to_owned());

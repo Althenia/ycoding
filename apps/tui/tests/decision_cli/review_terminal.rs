@@ -180,7 +180,10 @@ impl Pty {
     }
 }
 
-fn label_style(screen: &vt100::Screen, label: &str) -> Option<(bool, vt100::Color)> {
+fn label_style(
+    screen: &vt100::Screen,
+    label: &str,
+) -> Option<(bool, vt100::Color, vt100::Color, bool)> {
     let (rows, cols) = screen.size();
     let width = label.chars().count();
     for row in 0..rows {
@@ -195,31 +198,37 @@ fn label_style(screen: &vt100::Screen, label: &str) -> Option<(bool, vt100::Colo
         };
         let start = line[..byte_col].chars().count();
         let first = screen.cell(row, start as u16)?;
-        let bold = first.bold();
-        let bg = first.bgcolor();
+        let (bold, fg, bg) = (first.bold(), first.fgcolor(), first.bgcolor());
         let uniform = (0..width).all(|offset| {
             screen
                 .cell(row, (start + offset) as u16)
-                .is_some_and(|cell| cell.bold() == bold && cell.bgcolor() == bg)
+                .is_some_and(|cell| {
+                    cell.bold() == bold && cell.fgcolor() == fg && cell.bgcolor() == bg
+                })
         });
         if uniform {
-            return Some((bold, bg));
+            return Some((bold, fg, bg, line.contains('▸')));
         }
     }
     None
 }
 
+/// The selected action reads as bold coloured text on the same ground as its siblings, with no
+/// `▸` marker on the action row: actions are never filled buttons.
 fn action_selected(screen: &vt100::Screen, selected: &str, unselected: &str) -> bool {
-    if screen.contents().contains('▸') {
-        return false;
-    }
-    let Some((sel_bold, sel_bg)) = label_style(screen, selected) else {
+    let Some((sel_bold, sel_fg, sel_bg, sel_marker)) = label_style(screen, selected) else {
         return false;
     };
-    let Some((unsel_bold, unsel_bg)) = label_style(screen, unselected) else {
+    let Some((unsel_bold, unsel_fg, unsel_bg, unsel_marker)) = label_style(screen, unselected)
+    else {
         return false;
     };
-    sel_bold && !unsel_bold && sel_bg != unsel_bg
+    !sel_marker
+        && !unsel_marker
+        && sel_bold
+        && !unsel_bold
+        && sel_fg != unsel_fg
+        && sel_bg == unsel_bg
 }
 
 pub(super) async fn interact(
@@ -252,7 +261,7 @@ pub(super) async fn interact(
     pty.key(b"\r\x1b[13;1:2u");
     pty.until("Submitting decision").await;
     pending_seen.wake();
-    pty.until("What should we build?").await;
+    pty.until("What shall we build?").await;
     assert!(!pty.screen.screen().contents().contains("Choose a label"));
     pty.shutdown(child).await
 }
@@ -283,6 +292,10 @@ pub(super) async fn saved_session(
         pty.until("Loading session…").await;
         snapshot_ready.wake();
     }
+    // From 120 columns a Session opens on the Board, whose prompt card wraps the title; `2`
+    // opens Focus, where the composer takes typing, and the rail opens on demand.
+    pty.until("Recover this saved").await;
+    pty.key(b"2");
     pty.until("Recover this saved transcript").await;
     pty.until("Approval: Auto").await;
     pty.until("defer off").await;
@@ -290,6 +303,7 @@ pub(super) async fn saved_session(
         pty.until("session.active failed: The runtime rejected the operation")
             .await;
     } else {
+        pty.key(b"\x18b");
         pty.until("Last reported").await;
         pty.until("Synchronizing session…").await;
     }
@@ -302,7 +316,7 @@ pub(super) async fn saved_session(
     assert!(!screen.contains("Send not confirmed"), "{screen}");
     if fail {
         pty.key(b"\x12");
-        pty.until("  ready").await;
+        pty.until("● ready").await;
         pty.until_matching("two admitted receipts", |screen| {
             screen.contents().matches('✓').count() >= 2
         })
@@ -341,7 +355,7 @@ pub(super) async fn live_session_form(
     );
     pty.until("Loading session…").await;
     snapshot_ready.wake();
-    pty.until("Recover this saved transcript").await;
+    pty.until("Recover this saved").await;
     pty.key(b"keep this draft\x1b[D");
     pty.until("keep this draft").await;
     transition.wake();
@@ -482,7 +496,9 @@ async fn saved_antigravity_session_opens_in_its_recorded_directory() {
 
 pub(super) async fn in_place_switch(address: SocketAddr) -> std::process::Output {
     let (mut pty, slave) = Pty::open();
-    pty.resize(140, 40);
+    // Below 120 columns a Session opens in Focus, where Up reaches the parent; the Board keeps
+    // the arrows for its own units.
+    pty.resize(110, 40);
     let child = pty.spawn(
         slave,
         &[
@@ -491,19 +507,19 @@ pub(super) async fn in_place_switch(address: SocketAddr) -> std::process::Output
         ],
     );
     pty.until("Child subagent message").await;
-    pty.until("  ready").await;
+    pty.until("● ready").await;
     assert!(!pty.screen.screen().contents().contains("Reconnecting"));
 
     pty.key(b"\x1b[A");
     pty.until("Root parent message").await;
-    pty.until("  ready").await;
+    pty.until("● ready").await;
     assert!(!pty.screen.screen().contents().contains("Reconnecting"));
 
     pty.key(b"\x18l");
     pty.until("Other Session").await;
     pty.key(b"\x1b[B\r");
     pty.until("Other session message").await;
-    pty.until("  ready").await;
+    pty.until("● ready").await;
     assert!(!pty.screen.screen().contents().contains("Reconnecting"));
 
     pty.key(b"\x18n");

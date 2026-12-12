@@ -175,7 +175,7 @@ test("Office-selected managed child opens read-only Conversation instead of a pr
     await page.evaluate(`document.querySelector('.office-roster__row[data-session-id="ses_child"]').click()`)
     for (let attempt = 0; attempt < 40 && !await page.evaluate(`document.querySelector('.office-roster__row[data-session-id="ses_child"]')?.getAttribute('aria-current') === 'true'`); attempt += 1) await Bun.sleep(50)
     await page.evaluate(`document.querySelector('.presentation-switch [role="radio"]:first-child').click()`)
-    for (let attempt = 0; attempt < 40 && !await page.evaluate(`document.querySelector('.conversation-breadcrumb strong')?.textContent.includes('Child: fix flaky suite') ?? false`); attempt += 1) await Bun.sleep(50)
+    for (let attempt = 0; attempt < 40 && !await page.evaluate(`document.querySelector('.top-bar__title')?.textContent.includes('Child: fix flaky suite') ?? false`); attempt += 1) await Bun.sleep(50)
     expect(await page.evaluate(`[...document.querySelectorAll('.composer, .mini-composer__mount')].every((element) => element.getClientRects().length === 0 || element.closest('[inert]') !== null)`)).toBe(true)
     expect(await page.evaluate(`document.querySelector('.subagent-bar [aria-label="Main session"]') !== null`)).toBe(true)
   } finally { await page.close() }
@@ -187,7 +187,7 @@ test("Conversation Team reads do not start Office-only family activity polling",
   try {
     await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?view=chat&presentation=conversation&team=two`)
     for (let attempt = 0; attempt < 80 && await page.evaluate(`window.remoteOperationReport?.().operations['session.subagent.list'] ?? 0`) === 0; attempt += 1) await Bun.sleep(50)
-    const report = await page.evaluate(`({ taskReads: window.remoteOperationReport?.().operations['session.subagent.list'] ?? 0, activityReads: window.remoteOperationReport?.().operations['session.family.activity'] ?? 0, office: document.querySelector('.office-workspace') !== null, operations: window.remoteOperationReport?.().operations ?? {}, selected: document.querySelector('.conversation-breadcrumb strong')?.textContent ?? null })`)
+    const report = await page.evaluate(`({ taskReads: window.remoteOperationReport?.().operations['session.subagent.list'] ?? 0, activityReads: window.remoteOperationReport?.().operations['session.family.activity'] ?? 0, office: document.querySelector('.office-workspace') !== null, operations: window.remoteOperationReport?.().operations ?? {}, selected: document.querySelector('.top-bar__title')?.textContent ?? null })`)
     expect(report).toMatchObject({ taskReads: 1, activityReads: 0, office: false, selected: "Stream remote output safely" })
   } finally { await page.close() }
 })
@@ -707,9 +707,10 @@ test("phone companion closes through its inert exit and returns focus for each a
       if (method === "back") await page.evaluate(`document.querySelector('.companion__back').click()`)
       if (method === "escape") await page.pressEscape()
       if (method === "open-child") await page.evaluate(`document.querySelector('.team-view__task[data-session-id="ses_child"] [data-action="open"]').click()`)
-      expect(await page.evaluate(`document.activeElement === window.teamOpener && window.teamOpener.getAttribute('aria-expanded') === 'false'`)).toBe(true)
+      if (method === "open-child") expect(await page.evaluate(`(() => { const active = document.activeElement; return active?.getAttribute('aria-label') === 'Open Team' && active.getAttribute('aria-expanded') === 'false' && !active.closest('[inert]') && active.getClientRects().length > 0 })()`)).toBe(true)
+      else expect(await page.evaluate(`document.activeElement === window.teamOpener && window.teamOpener.getAttribute('aria-expanded') === 'false'`)).toBe(true)
       expect(await page.evaluate(`(() => { const panel = document.querySelector('#session-companion-panel'); return !panel || (panel.inert && panel.getAttribute('aria-hidden') === 'true'); })()`, decodeBoolean)).toBe(true)
-      if (method === "open-child") expect(await page.evaluate(`document.querySelector('.conversation-breadcrumb strong')?.textContent?.includes('Child: fix flaky suite') === true`)).toBe(true)
+      if (method === "open-child") expect(await page.evaluate(`document.querySelector('.top-bar__title')?.textContent?.includes('Child: fix flaky suite') === true`)).toBe(true)
     } finally { await page.close() }
   }
 }, 90_000)

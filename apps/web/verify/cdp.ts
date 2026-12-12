@@ -285,9 +285,9 @@ export async function launchBrowser(executable: string, width: number, height: n
           await call("Emulation.setTouchEmulationEnabled", { enabled, ...(enabled ? { maxTouchPoints: 1 } : {}) })
           await setMedia("pointer", enabled ? "coarse" : "fine")
         },
-        async pressKey(key: string, code: string, windowsVirtualKeyCode: number, text?: string) {
-          await call("Input.dispatchKeyEvent", { type: "keyDown", key, code, windowsVirtualKeyCode, nativeVirtualKeyCode: windowsVirtualKeyCode, ...(text === undefined ? {} : { text }) })
-          await call("Input.dispatchKeyEvent", { type: "keyUp", key, code, windowsVirtualKeyCode, nativeVirtualKeyCode: windowsVirtualKeyCode })
+        async pressKey(key: string, code: string, windowsVirtualKeyCode: number, text?: string, modifiers = 0) {
+          await call("Input.dispatchKeyEvent", { type: "keyDown", key, code, windowsVirtualKeyCode, nativeVirtualKeyCode: windowsVirtualKeyCode, modifiers, ...(text === undefined ? {} : { text }) })
+          await call("Input.dispatchKeyEvent", { type: "keyUp", key, code, windowsVirtualKeyCode, nativeVirtualKeyCode: windowsVirtualKeyCode, modifiers })
         },
         async copySelection() {
           await call("Input.dispatchKeyEvent", { type: "rawKeyDown", key: "c", code: "KeyC", windowsVirtualKeyCode: 67, nativeVirtualKeyCode: 67, modifiers: 4, commands: ["copy"] })

@@ -1,7 +1,7 @@
 use crate::{
     dialog::{self, PANEL, Panel},
     project_form::titlecase,
-    projects::{Canvas, ERROR, FOCUSED, FOCUSED_TEXT, QUIET, TEXT, truncate, wrap},
+    projects::{Canvas, ERROR, QUIET, SELECTED, SELECTED_TEXT, TEXT, truncate, wrap},
     terminal::{Frame, Key},
 };
 
@@ -162,14 +162,14 @@ impl Confirm {
         {
             let row = content + detail + offset;
             if active {
-                canvas.band(0, row, panel, FOCUSED);
+                canvas.band(0, row, panel, SELECTED);
             }
             canvas.text(
                 6,
                 row,
                 right,
                 &text,
-                if active { FOCUSED_TEXT } else { QUIET },
+                if active { SELECTED_TEXT } else { QUIET },
                 false,
             );
         }

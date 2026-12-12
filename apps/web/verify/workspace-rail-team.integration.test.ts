@@ -27,11 +27,16 @@ beforeAll(async () => {
 
 afterAll(async () => { await browser?.close(); server?.kill(); if (server) await server.exited })
 
+async function openSheet(page: Awaited<ReturnType<typeof browser.openPage>>) {
+  await page.evaluate(`document.querySelector('.top-bar__switcher').click()`)
+  for (let attempt = 0; attempt < 80 && !await page.evaluate(`document.querySelector('.overlay--sessions-sheet .session-row, .overlay--sessions-sheet .session-list') !== null`); attempt++) await Bun.sleep(25)
+}
+
 async function fixture(query: string) {
   const page = await browser.openPage()
   await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?${query}`)
   for (let attempt = 0; attempt < 100; attempt++) {
-    if (await page.evaluate(`!!document.querySelector('.session-row')`)) break
+    if (await page.evaluate(`!!document.querySelector('.top-bar__switcher')`)) break
     await Bun.sleep(50)
   }
   await page.evaluate("document.fonts.ready")
@@ -134,43 +139,70 @@ for (const [name, query, ready] of [
   ["Workspaces", "view=workspaces", ".workspaces-page"],
   ["Usage", "scenario=usage-quotas-1440", ".usage-page"],
   ["Settings", "scenario=autonomy-goal-notification-settings-1440", ".settings"],
-] as const) test(`shared Session rail remains searchable on ${name}`, async () => {
+] as const) test(`Sessions sheet remains searchable and marks the current destination on ${name}`, async () => {
   const page = await browser.openPage()
   try {
     await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?${query}`)
     await page.evaluate(`new Promise((resolve,reject)=>{const end=performance.now()+8000;const check=()=>{if(document.querySelector(${JSON.stringify(ready)}))return resolve(true);if(performance.now()>end)return reject(new Error('Route did not settle'));requestAnimationFrame(check)};check()})`)
-    const rail = await page.evaluate(`(()=>{const rail=document.querySelector('.workspace__rail');return{search:rail.querySelectorAll('input[aria-label="Search sessions"]').length,list:rail.querySelectorAll('.session-list').length,destinations:[...document.querySelectorAll('.activity-bar__label')].map(e=>e.textContent),current:[...document.querySelectorAll('.activity-bar [aria-current="page"]')].map(e=>e.textContent.trim()),replacements:rail.querySelectorAll('.project-rail,.workspace-nav').length}})()`)
-    expect(rail).toEqual({ search: 1, list: 1, destinations: ["Chat", "Sessions", "Projects", "Workspaces", "Usage", "Settings"], current: [name], replacements: 0 })
+    await page.setViewport(1440, 900)
+    await openSheet(page)
+    const sheet = await page.evaluate(`(()=>{const sheet=document.querySelector('.overlay--sessions-sheet');return{search:sheet.querySelectorAll('input[aria-label="Search sessions"]').length,list:sheet.querySelectorAll('.session-list').length,destinations:[...sheet.querySelectorAll('.destinations__label')].map(e=>e.textContent.trim()),current:[...sheet.querySelectorAll('.destinations [aria-current="page"]')].map(e=>e.dataset.destination),replacements:document.querySelectorAll('.workspace__rail,.activity-bar,.project-rail,.workspace-nav').length}})()`)
+    expect(sheet).toEqual({ search: 1, list: 1, destinations: ["Chat", "Sessions", "Projects", "Workspaces", "Usage", "Settings"], current: [name.toLowerCase()], replacements: 0 })
   } finally { await page.close() }
 }, 15000)
 
-for (const query of ["scenario=conversation-workspace-390", "scenario=session-list-390"]) test(`phone navigation exposes five reachable destinations on ${query}`, async () => {
+for (const query of ["scenario=conversation-workspace-390", "scenario=session-list-390"]) test(`phone Sessions sheet exposes six reachable destinations on ${query}`, async () => {
   const page = await browser.openPage()
   try {
     await page.setViewport(390, 844)
     await page.setCoarsePointer(true)
     await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?${query}`)
-    for (let attempt = 0; attempt < 80 && !await page.evaluate(`!!document.querySelector('.bottom-nav__item')`); attempt++) await Bun.sleep(25)
-    const navigation = await page.evaluate(`(()=>{const links=[...document.querySelectorAll('.bottom-nav__item')];return{labels:links.map(e=>e.textContent.trim()),targets:links.every(e=>{const b=e.getBoundingClientRect();return b.width>=44&&b.height>=44}),current:links.filter(e=>e.getAttribute('aria-current')==='page').map(e=>e.textContent.trim()),overflow:document.documentElement.scrollWidth>innerWidth}})()`)
-    expect(navigation).toEqual({ labels: ["Projects", "Sessions", "Workspaces", "Usage", "Settings"], targets: true, current: ["Sessions"], overflow: false })
+    for (let attempt = 0; attempt < 80 && !await page.evaluate(`!!document.querySelector('.top-bar__switcher')`); attempt++) await Bun.sleep(25)
+    await openSheet(page)
+    const navigation = await page.evaluate(`(()=>{const links=[...document.querySelectorAll('.overlay--sessions-sheet .destinations a')];return{labels:links.map(e=>e.querySelector('.destinations__label').textContent.trim()),targets:links.every(e=>{const b=e.getBoundingClientRect();return b.width>=44&&b.height>=44}),current:links.filter(e=>e.getAttribute('aria-current')==='page').map(e=>e.dataset.destination),shell:document.querySelectorAll('.bottom-nav,.activity-bar,.workspace__rail').length,overflow:document.documentElement.scrollWidth>innerWidth}})()`)
+    expect(navigation).toEqual({ labels: ["Chat", "Sessions", "Projects", "Workspaces", "Usage", "Settings"], targets: true, current: [query.includes("session-list") ? "sessions" : "chat"], shell: 0, overflow: false })
   } finally { await page.close() }
 }, 15000)
 
-test("project context keeps the shared Session rail and its search draft through route changes", async () => {
+test("project context keeps the shared Session search and its draft through route changes", async () => {
   const page = await browser.openPage()
   try {
+    await page.setViewport(1440, 900)
     await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?scenario=coordination-projects-1440`)
     for (let attempt = 0; attempt < 80 && !await page.evaluate(`!!document.querySelector('[aria-label="Open project Release train"]')`); attempt++) await Bun.sleep(25)
     await page.evaluate(`document.querySelector('[aria-label="Open project Release train"]').click()`)
     for (let attempt = 0; attempt < 80 && !await page.evaluate(`!!document.querySelector('.project-context')`); attempt++) await Bun.sleep(25)
-    expect(await page.evaluate(`document.querySelector('.activity-bar [aria-current="page"]').textContent.trim()`)).toBe("Chat")
-    expect(await page.evaluate(`document.querySelectorAll('.workspace__rail .session-list').length`)).toBe(1)
-    await page.evaluate(`(()=>{const input=document.querySelector('.workspace__rail [aria-label="Search sessions"]');input.value='Stream';input.dispatchEvent(new InputEvent('input',{bubbles:true}));document.querySelector('.activity-bar [href="/remote/sessions"]').click()})()`)
-    for (let attempt = 0; attempt < 80 && !await page.evaluate(`!!document.querySelector('.sessions-page')`); attempt++) await Bun.sleep(25)
-    expect(await page.evaluate(`document.querySelector('.workspace__rail [aria-label="Search sessions"]').value`)).toBe("Stream")
-    expect(await page.evaluate(`document.querySelectorAll('.workspace__rail .session-list').length`)).toBe(1)
+    await openSheet(page)
+    expect(await page.evaluate(`document.querySelector('.overlay--sessions-sheet .destinations [aria-current="page"]').dataset.destination`)).toBe("chat")
+    expect(await page.evaluate(`document.querySelectorAll('.overlay--sessions-sheet .session-list').length`)).toBe(1)
+    await page.evaluate(`(()=>{const input=document.querySelector('.overlay--sessions-sheet [aria-label="Search sessions"]');input.value='Stream';input.dispatchEvent(new InputEvent('input',{bubbles:true}));document.querySelector('.overlay--sessions-sheet [href="/remote/sessions"]').click()})()`)
+    for (let attempt = 0; attempt < 80 && !await page.evaluate(`!!document.querySelector('.sessions-page') && !document.querySelector('.overlay--sessions-sheet')`); attempt++) await Bun.sleep(25)
+    await openSheet(page)
+    expect(await page.evaluate(`document.querySelector('.overlay--sessions-sheet [aria-label="Search sessions"]').value`)).toBe("Stream")
+    expect(await page.evaluate(`document.querySelectorAll('.overlay--sessions-sheet .session-list').length`)).toBe(1)
   } finally { await page.close() }
 }, 15000)
+
+test("Sessions sheet preserves complete long session names in non-overlapping rows", async () => {
+  const page = await fixture("view=chat&paletteAcceptance=1&acceptanceLongTitles=1")
+  try {
+    await openSheet(page)
+    await page.evaluate("document.fonts.ready")
+    const layout = await page.evaluate(`(() => {
+      const sheet=document.querySelector('.overlay--sessions-sheet'), rows=[...sheet.querySelectorAll('.session-row')], labels=rows.map(row=>row.querySelector('.session-row__name'));
+      const boxes=rows.map(row=>row.getBoundingClientRect()).sort((a,b)=>a.top-b.top), edge=sheet.getBoundingClientRect();
+      return {rows:rows.length,inside:edge.left>=0&&edge.right<=innerWidth,wraps:labels.every(label=>getComputedStyle(label).whiteSpace==='normal'),
+        clipped:labels.some(label=>label.scrollWidth>label.clientWidth+1||label.scrollHeight>label.clientHeight+1),
+        overlaps:boxes.some((box,i)=>i>0&&box.top<boxes[i-1].bottom-1),
+        overflow:document.documentElement.scrollWidth>innerWidth}; })()`, (value: unknown) => { const record = decodeRecord(value); return { ...record, rows: (decodeNumber)(record["rows"]), inside: (decodeBoolean)(record["inside"]), wraps: (decodeBoolean)(record["wraps"]), clipped: (decodeBoolean)(record["clipped"]), overlaps: (decodeBoolean)(record["overlaps"]), overflow: (decodeBoolean)(record["overflow"]) } })
+    expect(layout.rows).toBeGreaterThan(0)
+    expect(layout.inside).toBe(true)
+    expect(layout.wraps).toBe(true)
+    expect(layout.clipped).toBe(false)
+    expect(layout.overlaps).toBe(false)
+    expect(layout.overflow).toBe(false)
+  } finally { await page.close() }
+}, 20000)
 
 for (const query of ["account=signedout", "invite"]) test(`auth composition centers its native content without submission for ${query}`, async () => {
   const page = await browser.openPage()
@@ -185,7 +217,7 @@ for (const query of ["account=signedout", "invite"]) test(`auth composition cent
   } finally { await page.close() }
 }, 15000)
 
-test("Team overlays the workspace below the full header and preserves the same companion across tabs", async () => {
+test("Team floats over the workspace inset below the full header and preserves the same companion across tabs", async () => {
   const page = await fixture("ledger=1&view=chat&presentation=conversation&team=five&childQuestion=1")
   try {
     await page.evaluate(`document.querySelector('.fixture__banner')?.remove();document.querySelector('.fixture__controls')?.remove()`)
@@ -194,11 +226,11 @@ test("Team overlays the workspace below the full header and preserves the same c
     const before = await geometry()
     await page.evaluate(`document.querySelector('[aria-label="Open Team"]').click()`)
     for (let attempt = 0; attempt < 80 && !await page.evaluate(`!!document.querySelector('.team-view__task')`); attempt++) await Bun.sleep(25)
-    const bounds = () => page.evaluate(`(()=>{const panel=document.querySelector('#session-companion-panel'),box=panel.getBoundingClientRect(),header=panel.querySelector('.companion__header').getBoundingClientRect(),title=panel.querySelector('.rl-pane-kicker'),range=document.createRange();range.selectNodeContents(title);return{width:box.width,top:box.top,headerRight:document.querySelector('.workspace__topbar').getBoundingClientRect().right,headerBottom:document.querySelector('.workspace__topbar').getBoundingClientRect().bottom,actionsFit:[...panel.querySelectorAll('.companion__header button')].every(button=>{const b=button.getBoundingClientRect();return b.left>=header.left&&b.right<=header.right&&b.top>=header.top&&b.bottom<=header.bottom}),titleFits:range.getBoundingClientRect().width<=title.getBoundingClientRect().width,overflow:document.documentElement.scrollWidth>innerWidth}})()`, (value: unknown) => { const record = decodeRecord(value); return { ...record, width: (decodeNumber)(record["width"]), top: (decodeNumber)(record["top"]), headerRight: (decodeNumber)(record["headerRight"]), headerBottom: (decodeNumber)(record["headerBottom"]), actionsFit: (decodeBoolean)(record["actionsFit"]), titleFits: (decodeBoolean)(record["titleFits"]), overflow: (decodeBoolean)(record["overflow"]) } })
+    const bounds = () => page.evaluate(`(()=>{const panel=document.querySelector('#session-companion-panel'),box=panel.getBoundingClientRect(),header=panel.querySelector('.companion__header').getBoundingClientRect(),title=panel.querySelector('.rl-pane-kicker'),range=document.createRange();range.selectNodeContents(title);return{width:box.width,top:box.top,headerRight:document.querySelector('.app__head').getBoundingClientRect().right,headerBottom:document.querySelector('.app__head').getBoundingClientRect().bottom,actionsFit:[...panel.querySelectorAll('.companion__header button')].every(button=>{const b=button.getBoundingClientRect();return b.left>=header.left&&b.right<=header.right&&b.top>=header.top&&b.bottom<=header.bottom}),titleFits:range.getBoundingClientRect().width<=title.getBoundingClientRect().width,overflow:document.documentElement.scrollWidth>innerWidth}})()`, (value: unknown) => { const record = decodeRecord(value); return { ...record, width: (decodeNumber)(record["width"]), top: (decodeNumber)(record["top"]), headerRight: (decodeNumber)(record["headerRight"]), headerBottom: (decodeNumber)(record["headerBottom"]), actionsFit: (decodeBoolean)(record["actionsFit"]), titleFits: (decodeBoolean)(record["titleFits"]), overflow: (decodeBoolean)(record["overflow"]) } })
     const initial = await bounds()
     expect(initial).toMatchObject({ actionsFit: true, titleFits: true, overflow: false })
     expect(initial.width).toBeGreaterThanOrEqual(320)
-    expect(initial.top).toBeCloseTo(initial.headerBottom, 0)
+    expect(initial.top).toBeCloseTo(initial.headerBottom + parseFloat(await page.evaluate(`getComputedStyle(document.documentElement).getPropertyValue('--yc-space-6')`, decodeString)), 0)
     expect(initial.headerRight).toBeCloseTo(1440, 0)
     expect(await geometry()).toEqual(before)
     expect(await page.evaluate(`document.querySelectorAll('.team-view__task').length`)).toBe(6)
@@ -245,7 +277,7 @@ test("Activity keeps its companion header reachable while scrolling real task co
     await page.evaluate(`document.querySelector('.fixture__banner')?.remove();document.querySelector('.fixture__controls')?.remove();document.querySelector('[aria-label="Open Team"]').click()`)
     for (let attempt = 0; attempt < 80 && !await page.evaluate(`document.querySelectorAll('.team-view__task').length===6`); attempt++) await Bun.sleep(25)
     await page.evaluate(`const panel=document.querySelector('#session-companion-panel');panel.scrollTop=panel.scrollHeight;new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)))`)
-    const position = await page.evaluate(`(()=>{const panel=document.querySelector('#session-companion-panel'),header=panel.querySelector('.companion__header'),close=header.querySelector('[aria-label="Close Session companion"]'),box=close.getBoundingClientRect();return{scrolled:panel.scrollTop>0,top:panel.getBoundingClientRect().top,headerTop:header.getBoundingClientRect().top,closeVisible:document.elementsFromPoint(box.x+box.width/2,box.y+box.height/2).includes(close)}})()`, (value: unknown) => { const record = decodeRecord(value); return { ...record, scrolled: (decodeBoolean)(record["scrolled"]), top: (decodeNumber)(record["top"]), headerTop: (decodeNumber)(record["headerTop"]), closeVisible: (decodeBoolean)(record["closeVisible"]) } })
+    const position = await page.evaluate(`(()=>{const panel=document.querySelector('#session-companion-panel'),header=panel.querySelector('.companion__header'),close=header.querySelector('[aria-label="Close Session companion"]'),box=close.getBoundingClientRect();return{scrolled:panel.scrollTop>0,top:panel.getBoundingClientRect().top+panel.clientTop,headerTop:header.getBoundingClientRect().top,closeVisible:document.elementsFromPoint(box.x+box.width/2,box.y+box.height/2).includes(close)}})()`, (value: unknown) => { const record = decodeRecord(value); return { ...record, scrolled: (decodeBoolean)(record["scrolled"]), top: (decodeNumber)(record["top"]), headerTop: (decodeNumber)(record["headerTop"]), closeVisible: (decodeBoolean)(record["closeVisible"]) } })
     expect(position.scrolled).toBe(true)
     expect(position.headerTop).toBeCloseTo(position.top, 0)
     expect(position.closeVisible).toBe(true)
@@ -281,24 +313,6 @@ for (const [state, text, absent] of [
   } finally { await page.close() }
 }, 20000)
 
-test("desktop rail preserves complete long session names in non-overlapping rows", async () => {
-  const page = await fixture("view=chat&paletteAcceptance=1&acceptanceLongTitles=1")
-  try {
-    const layout = await page.evaluate(`(() => {
-      const rail=document.querySelector('.workspace__rail'), rows=[...rail.querySelectorAll('.session-row')], labels=rows.map(row=>row.querySelector('.session-row__name'));
-      const boxes=rows.map(row=>row.getBoundingClientRect()).sort((a,b)=>a.top-b.top);
-      return {rail:rail.getBoundingClientRect().width,wraps:labels.every(label=>getComputedStyle(label).whiteSpace==='normal'),
-        clipped:labels.some(label=>label.scrollWidth>label.clientWidth+1||label.scrollHeight>label.clientHeight+1),
-        overlaps:boxes.some((box,i)=>i>0&&box.top<boxes[i-1].bottom-1),border:getComputedStyle(rail).borderInlineEndWidth,
-        overflow:document.documentElement.scrollWidth>innerWidth}; })()`, (value: unknown) => { const record = decodeRecord(value); return { ...record, rail: (decodeNumber)(record["rail"]), wraps: (decodeBoolean)(record["wraps"]), clipped: (decodeBoolean)(record["clipped"]), overlaps: (decodeBoolean)(record["overlaps"]), border: (decodeString)(record["border"]), overflow: (decodeBoolean)(record["overflow"]) } })
-    expect(layout.rail).toBe(256)
-    expect(layout.wraps).toBe(true)
-    expect(layout.clipped).toBe(false)
-    expect(layout.overlaps).toBe(false)
-    expect(layout.border).toBe("0px")
-    expect(layout.overflow).toBe(false)
-  } finally { await page.close() }
-}, 20000)
 
 test("Team overview inspects reported direct children without leaving the master conversation", async () => {
   const page = await fixture("view=chat&presentation=conversation&team=two&childTranscript=images&images=1&childQuestion=1")

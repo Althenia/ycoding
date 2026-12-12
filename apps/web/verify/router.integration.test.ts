@@ -414,13 +414,21 @@ test("workspace links stay canonical when followed from a legacy bookmark", asyn
     } });`)
     const usage = 'a[data-destination="usage"]'
     const sessions = 'a[data-destination="sessions"]'
+    const openSwitcher = async () => {
+      await waitFor(tab, `!!document.querySelector('.top-bar__switcher:not([disabled])')`)
+      await tab.evaluate(`document.querySelector(${JSON.stringify(usage)}) || document.querySelector('.top-bar__switcher').click()`)
+      await waitFor(tab, `!!document.querySelector(${JSON.stringify(usage)})`)
+    }
     await tab.navigate(`${origin}/remote/rust`)
-    await waitFor(tab, `!!document.querySelector(${JSON.stringify(usage)})`)
+    await openSwitcher()
     expect(await tab.evaluate(`document.querySelector(${JSON.stringify(usage)}).getAttribute('href')`)).toBe("/remote/usage")
     await tab.evaluate(`window.inWorkspace = true; document.querySelector(${JSON.stringify(usage)}).click()`)
-    await waitFor(tab, `location.pathname === '/remote/usage' && document.querySelector(${JSON.stringify(usage)}).getAttribute('aria-current') === 'page'`)
+    await waitFor(tab, `location.pathname === '/remote/usage' && document.querySelector(${JSON.stringify(usage)}) === null`)
+    await openSwitcher()
+    expect(await tab.evaluate(`document.querySelector(${JSON.stringify(usage)}).getAttribute('aria-current')`)).toBe("page")
     expect(await tab.evaluate(`window.inWorkspace`)).toBe(true)
     await tab.navigate(`${origin}/remote/rust/usage?device_id=dev_fixture`)
+    await openSwitcher()
     await waitFor(tab, `document.querySelector(${JSON.stringify(usage)})?.getAttribute('aria-current') === 'page'`)
     expect(await tab.evaluate(`({ device: new URLSearchParams(location.search).get('device_id'), sessions: document.querySelector(${JSON.stringify(sessions)}).getAttribute('href') })`)).toEqual({ device: "dev_fixture", sessions: "/remote/sessions" })
   } finally {

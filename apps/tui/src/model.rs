@@ -264,12 +264,11 @@ fn dialog_state(app: &crate::session::App, size: (usize, usize)) -> Option<Picke
                 },
                 keywords: String::new(),
                 footer,
-                status: false,
                 current: false,
             }
         })
         .collect::<Vec<_>>();
-    let mut view = crate::dialog::View::new(&options, "", &[]);
+    let mut view = crate::dialog::View::new(&options, "");
     if !compact
         && query.trim().is_empty()
         && let Some(first) = first_catalog
@@ -1314,7 +1313,10 @@ mod tests {
         let size = (120, 48);
         let mut app = routed_picker();
         let rows = rendered_picker(&app, size);
-        let recent = rows.iter().position(|row| row.trim() == "Recent").unwrap();
+        let recent = rows
+            .iter()
+            .position(|row| row.trim() == crate::chrome::small_caps("Recent"))
+            .unwrap();
         let all = rows
             .iter()
             .position(|row| row.trim() == "All Models")
@@ -1377,8 +1379,15 @@ mod tests {
 
         app.models[0]["profiles"][0]["variants"] = json!(["high"]);
         let rows = rendered_picker(&app, size);
-        assert!(rows.iter().any(|row| row.trim() == "high"));
-        assert!(!rows.iter().any(|row| row.trim() == "low"));
+        assert!(
+            rows.iter()
+                .any(|row| row.trim_start_matches([' ', '▌']).trim() == "high")
+        );
+        assert!(
+            !rows
+                .iter()
+                .any(|row| row.trim_start_matches([' ', '▌']).trim() == "low")
+        );
         app.models.remove(0);
         app.press(Key::Enter, size);
         assert!(matches!(app.modal, Modal::Models { .. }));
@@ -1585,7 +1594,7 @@ mod tests {
             rows.iter()
                 .enumerate()
                 .find_map(|(row, text)| {
-                    (text.trim().trim_start_matches('✓').trim_start() == name)
+                    (text.trim().trim_start_matches(['▌', ' ', '✓']) == name)
                         .then(|| (row, text.find(name).unwrap()))
                 })
                 .unwrap()
@@ -1598,9 +1607,9 @@ mod tests {
         assert_eq!(
             buffer.cell((check_col as u16, low_row as u16)).unwrap().fg,
             iocraft::Color::Rgb {
-                r: 103,
-                g: 215,
-                b: 164
+                r: 110,
+                g: 224,
+                b: 168
             }
         );
         assert!(!rows[medium_row].contains('✓'));
@@ -1735,7 +1744,12 @@ mod tests {
             crate::view::frame(&app, (100, 30))
                 .lines
                 .iter()
-                .any(|line| line.text.contains("model p"))
+                .any(|line| line
+                    .text
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .windows(2)
+                    .any(|pair| pair == ["model", "p"]))
         );
         let _ = app.press(Key::Enter, (100, 30));
         assert!(
@@ -1997,8 +2011,14 @@ mod tests {
             .collect::<Vec<_>>()
             .join("\n");
         assert_eq!(list_text.matches("Sol").count(), 1, "{list_text}");
-        assert!(list_text.contains("Recent"), "{list_text}");
-        assert!(list_text.contains("Favorites"), "{list_text}");
+        assert!(
+            list_text.contains(&crate::chrome::small_caps("Recent")),
+            "{list_text}"
+        );
+        assert!(
+            list_text.contains(&crate::chrome::small_caps("Favorites")),
+            "{list_text}"
+        );
         assert_eq!(list_text.matches("Claude Opus").count(), 1, "{list_text}");
         assert!(!list_text.contains("Sol Fast"), "{list_text}");
         assert!(!list_text.contains("Sol Ultrafast"), "{list_text}");
@@ -2018,9 +2038,13 @@ mod tests {
 
         app.modal = crate::session::Modal::None;
         app.transcript.info = json!({"id":"ses_speed","model":{"providerID":"openai","id":"sol-fast","variant":"low"}});
-        let frame = crate::view::session_frame(&app, size, "test", None, &[], 0);
-        let header = &frame.lines[1].text;
-        assert!(header.contains("OpenAI/Sol"), "{header}");
+        let frame = crate::view::session_frame(&app, size, "test", None, 0);
+        let header = frame
+            .lines
+            .iter()
+            .map(|line| line.text.as_str())
+            .find(|text| text.contains("OpenAI/Sol"))
+            .expect("the composer chip names the route");
         assert!(!header.contains("Sol Fast"), "{header}");
 
         app.modal = crate::session::Modal::Models {

@@ -93,6 +93,17 @@ impl Tab {
         }
     }
 
+    /// The management page this tab belongs to, as the top bar names it.
+    pub fn page(self) -> &'static str {
+        match self {
+            Self::AgentsSkills => "Skills",
+            Self::Dots => "Dots",
+            Self::Providers => "Providers",
+            Self::Mcp => "MCP",
+            Self::Status | Self::Browser | Self::RemotePairing | Self::Plugins => "System",
+        }
+    }
+
     pub fn for_command(name: &str) -> Option<Self> {
         Some(match name {
             "status" | "debug" => Self::Status,
@@ -815,6 +826,24 @@ mod tests {
             dots_attachment: None,
             dots_consent_binding: None,
         }
+    }
+
+    #[test]
+    fn every_tab_names_the_management_page_the_top_bar_shows() {
+        let pages = Tab::ALL.map(Tab::page);
+        assert_eq!(
+            pages,
+            [
+                "System",
+                "Skills",
+                "System",
+                "System",
+                "System",
+                "Dots",
+                "Providers",
+                "MCP"
+            ]
+        );
     }
 
     #[test]

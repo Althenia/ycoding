@@ -341,10 +341,7 @@ async fn the_title_request_sends_the_shared_line_once_in_its_effective_system() 
     let mut world = world_with(text("Build fix"), builtin).await;
     let (_, body) = world.generate_capturing().await;
     let system = system_text(&body);
-    assert!(
-        system.contains("Label the task for later discovery"),
-        "{system}"
-    );
+    assert!(system.contains(agent::prompts::TITLE.trim()), "{system}");
     assert_eq!(
         system.matches("Make no mistakes. :)").count(),
         1,

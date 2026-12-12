@@ -61,11 +61,11 @@ function SeriesChart(props: {
   </div>
 }
 
-const green = "var(--yc-green-ink)"
-const yellow = "var(--yc-amber-ink)"
+const green = "var(--yc-accent-ink)"
+const yellow = "var(--yc-warning-ink)"
 const muted = "var(--yc-ink-secondary)"
-const danger = "var(--yc-coral-ink)"
-const soft = "var(--yc-mint-graphic)"
+const danger = "var(--yc-danger-ink)"
+const soft = "var(--yc-success-graphic)"
 const border = "var(--yc-line-field)"
 
 export function GenerationOverview(props: { readonly live: UsageLive | undefined; readonly monthly: UsageReport | undefined; readonly feedback: JSX.Element }) {

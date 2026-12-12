@@ -114,7 +114,7 @@ describe("open Settings surfaces", () => {
       expect(option["border-block-end"]).toBeUndefined()
     }
     const active = declared(await readStylesheet("docs.css"), ".filters__option--active")
-    expect(active.background).toBe("var(--yc-green-tonal)")
+    expect(active.background).toBe("var(--yc-accent-tonal)")
     expect(declared(css, ".appearance-segments .filters__option--active")).toEqual({})
   })
 })

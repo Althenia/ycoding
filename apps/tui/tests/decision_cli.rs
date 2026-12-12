@@ -217,7 +217,7 @@ impl Fixture {
                 "session.snapshot" => {
                     assert_eq!(
                         *request,
-                        json!({"params":{"sessionID":ROOT},"query":{"limit":100}})
+                        json!({"params":{"sessionID":ROOT},"query":{"knownHead":"","limit":100}})
                     );
                     Some(Ok(json!({"data":{"session":session,"sourceEpoch":SOURCE,
                         "messages":[{"id":"msg_saved","type":"user","text":"Recover this saved transcript","time":{"created":0}}],

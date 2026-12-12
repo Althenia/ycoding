@@ -1,7 +1,7 @@
 use crate::keymap::{Keymap, WorkspaceAction};
 use crate::{
     projects::{
-        BACKGROUND, BORDER, Canvas, ERROR, FOCUSED, FOCUSED_TEXT, INFO, PLAIN, QUIET, SPINNER,
+        BACKGROUND, BORDER, Canvas, ERROR, INFO, PLAIN, QUIET, SELECTED, SELECTED_TEXT, SPINNER,
         TEXT, Track, read, truncate, wrap,
     },
     terminal::{Frame, Key},
@@ -557,10 +557,16 @@ impl Workspaces {
                     let destructive = self.armed.as_ref().is_some_and(|(project, directory)| {
                         project == &entry.project && directory == &entry.directory
                     });
-                    if destructive {
-                        canvas.band(3, row, row_width.min(clip - 3), ERROR);
-                    } else if active {
-                        canvas.band(3, row, row_width.min(clip - 3), FOCUSED);
+                    if destructive || active {
+                        canvas.band(3, row, row_width.min(clip - 3), SELECTED);
+                        canvas.text(
+                            3,
+                            row,
+                            clip,
+                            "▌",
+                            if destructive { ERROR } else { INFO },
+                            false,
+                        );
                     }
                     let glyph = if entry.directory == current {
                         "●"
@@ -581,8 +587,10 @@ impl Workspaces {
                             truncate_left(&directory, path),
                         )
                     };
-                    let fg = if active {
-                        FOCUSED_TEXT
+                    let fg = if destructive {
+                        ERROR
+                    } else if active {
+                        SELECTED_TEXT
                     } else if entry.available {
                         TEXT
                     } else {

@@ -22,6 +22,7 @@ pub(crate) struct Selection {
     end: (usize, usize),
     pub(crate) dragging: bool,
     pub(crate) dialog: bool,
+    pub(crate) bounded: bool,
     pub(crate) chrome: bool,
     pub(crate) columns: Range<usize>,
     pub(crate) transcript: Option<Anchors>,
@@ -46,6 +47,7 @@ impl Selection {
             end: (row, col),
             dragging: false,
             dialog,
+            bounded: false,
             chrome: false,
             columns,
             transcript: None,
@@ -111,7 +113,7 @@ impl Selection {
             self.frame.width,
             (start, end),
             &self.columns,
-            self.dialog,
+            self.dialog && !self.bounded,
             self.chrome,
         )
     }
@@ -144,8 +146,8 @@ impl Selection {
             let range = row_bounds(
                 (start, end),
                 &self.columns,
-                self.dialog || self.chrome,
-                self.dialog,
+                (self.dialog && !self.bounded) || self.chrome,
+                self.dialog && !self.bounded,
                 row,
                 line,
                 &cells,

@@ -2,12 +2,9 @@ use crate::style::{Color, ContentStyle};
 use crate::{
     actions::{Variant, toast},
     chrome::{
-        self, BAND, CHROME, DESTRUCTIVE_TEXT, DRAFT, ERROR, INFO, LABEL, PLACEHOLDER, SUBDUED,
-        SUCCESS, TEXT, WARNING,
+        self, BAND, CHROME, DRAFT, ERROR, INFO, LABEL, PLACEHOLDER, SUBDUED, SUCCESS, TEXT, WARNING,
     },
-    dialog::{
-        self, FOCUSED, FOCUSED_TEXT, Layout, PANEL, Panel, Select, SelectOption, View, style,
-    },
+    dialog::{self, Layout, PANEL, Panel, SELECTED, Select, SelectOption, View, style},
     launch::VERSION,
     message::{self, Receipt},
     rail::{self, DotRailInfo},
@@ -432,7 +429,6 @@ pub(crate) fn list_options(app: &App, filter: &str, now: u64) -> Vec<SelectOptio
                 category: category.into(),
                 keywords: String::new(),
                 footer: String::new(),
-                status: false,
                 current: app
                     .dot_thread
                     .as_ref()
@@ -449,7 +445,7 @@ pub(crate) fn list_panel(app: &App, select: &Select, size: (usize, usize)) -> Pa
         .unwrap_or_else(|| app.presentation_time());
     let filter = select.filter.text();
     let options = list_options(app, &filter, now);
-    let view = View::new(&options, "", &[]);
+    let view = View::new(&options, "");
     let mut panel = dialog::select_panel(LIST_TITLE, select, &options, &view, size, Layout::Dialog);
     let width = panel.width;
     let blank = || dialog::row(width, Vec::new());
@@ -505,7 +501,6 @@ pub(crate) fn list_panel(app: &App, select: &Select, size: (usize, usize)) -> Pa
             let Some((thread, category)) = listed.get(index) else {
                 continue;
             };
-            let active = index == select.selected;
             let gutter = if thread.status.as_deref() == Some("active") {
                 let frames = &crate::projects::SPINNER;
                 let glyph = if app.settings.animations() {
@@ -513,11 +508,11 @@ pub(crate) fn list_panel(app: &App, select: &Select, size: (usize, usize)) -> Pa
                 } else {
                     frames[0]
                 };
-                Some((glyph, if active { FOCUSED_TEXT } else { INFO }))
+                Some((glyph, INFO))
             } else if *category == "Pinned" {
-                Some(("★", if active { FOCUSED_TEXT } else { SUCCESS }))
+                Some(("★", SUCCESS))
             } else if *category == "Archived" {
-                Some(("○", if active { FOCUSED_TEXT } else { LABEL }))
+                Some(("○", LABEL))
             } else {
                 None
             };
@@ -649,7 +644,7 @@ pub(crate) fn list_key(app: &mut App, key: Key, size: (usize, usize)) -> ListNex
         .clock
         .unwrap_or_else(|| app.presentation_time());
     let options = list_options(app, &filter, now);
-    let view = View::new(&options, "", &[]);
+    let view = View::new(&options, "");
     let viewport = dialog::viewport(Layout::Dialog, size, &view);
     let Modal::DotThreads(select) = &mut app.modal else {
         return ListNext::None;
@@ -703,7 +698,7 @@ pub(crate) fn list_click(
         .clock
         .unwrap_or_else(|| app.presentation_time());
     let options = list_options(app, &select.filter.text(), now);
-    let view = View::new(&options, "", &[]);
+    let view = View::new(&options, "");
     let panel = list_panel(app, select, size);
     if !(panel.x..panel.x + panel.width).contains(&col)
         || !(panel.y..panel.y + panel.lines.len()).contains(&row)
@@ -1864,11 +1859,11 @@ fn render_footer(state: &State, width: usize, pinned: bool, archived: bool) -> V
     ];
     if pinned {
         left_spans.push((chrome_style(SUBDUED, false), "  ".into()));
-        left_spans.push((style(DESTRUCTIVE_TEXT, SUCCESS, false), " pinned ".into()));
+        left_spans.push((style(SUCCESS, CHROME, true), " pinned".into()));
     }
     if archived {
         left_spans.push((chrome_style(SUBDUED, false), "  ".into()));
-        left_spans.push((style(DESTRUCTIVE_TEXT, WARNING, false), " archived ".into()));
+        left_spans.push((style(WARNING, CHROME, true), " archived".into()));
     }
     let left_width: usize = left_spans
         .iter()
@@ -2130,7 +2125,6 @@ fn render_transcript(
                         &[],
                         &[],
                         &user_receipt,
-                        true,
                         msg_width,
                         theme,
                         now,
@@ -2217,7 +2211,6 @@ fn render_transcript(
             &[],
             &[],
             &sending_receipt,
-            true,
             msg_width,
             theme,
             now,
@@ -2458,9 +2451,9 @@ fn panel_actions_row(width: usize, inset: usize, selected: usize) -> Line {
         let focused = index == selected;
         let (fg, bg) = if focused {
             if *destructive {
-                (DESTRUCTIVE_TEXT, ERROR)
+                (ERROR, SELECTED)
             } else {
-                (FOCUSED_TEXT, FOCUSED)
+                (INFO, SELECTED)
             }
         } else if *destructive {
             (ERROR, PANEL)
@@ -2712,7 +2705,10 @@ mod tests {
             .collect::<Vec<_>>()
             .join("\n");
         assert!(panel_text.contains("Dot threads"), "{panel_text}");
-        assert!(panel_text.contains("Pinned"), "{panel_text}");
+        assert!(
+            panel_text.contains(&crate::chrome::small_caps("Pinned")),
+            "{panel_text}"
+        );
         assert!(panel_text.contains("ctrl+f"), "{panel_text}");
         assert!(panel_text.contains("ctrl+a"), "{panel_text}");
 
