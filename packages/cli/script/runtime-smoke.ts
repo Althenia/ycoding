@@ -13,6 +13,9 @@ const PROVIDER_ID = "openrouter"
 const OPENAI_MODEL_ID = "gpt-5.6"
 const OPENAI_PROVIDER_ID = "openai"
 const MCP_SERVER = "runtime-catalog"
+const GOAL_SYNTHESIS_TEXT = "Ship the safest database default decision"
+const GOAL_STEER_START = "User-proxy steer: begin with the safest database default"
+const GOAL_STEER_CONTINUED = "User-proxy steer: finish the task on the user's behalf"
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms))
 
@@ -362,9 +365,18 @@ createInterface({ input: process.stdin }).on("line", async (line) => {
         )
       }
 
-      const continuation = text.includes("Continue autonomously toward the active user goal.")
-      const proxy = text.includes("The assistant is waiting for user input.")
-      if (continuation && proxy && !text.includes("Goal completed:"))
+      if (text.includes("Goal synthesis request:"))
+        return new Response(streamResponse({ index, content: GOAL_SYNTHESIS_TEXT }), {
+          headers: { "content-type": "text/event-stream" },
+        })
+      if (text.includes("User-proxy steer request:")) {
+        const activeGoal = text.match(/Active goal: ([^\\"]+)/)?.[1]
+        const steer = text.includes("Phase: continue") ? GOAL_STEER_CONTINUED : GOAL_STEER_START
+        return new Response(streamResponse({ index, content: `${steer}. Goal: ${activeGoal ?? ""}` }), {
+          headers: { "content-type": "text/event-stream" },
+        })
+      }
+      if (text.includes(GOAL_STEER_CONTINUED) && !text.includes("Goal completed:"))
         return new Response(
           toolCallResponse({
             index,
@@ -378,13 +390,8 @@ createInterface({ input: process.stdin }).on("line", async (line) => {
           { headers: { "content-type": "text/event-stream" } },
         )
       if (text.includes("runtime-smoke-subagent-block")) await sleep(5_000)
-      const content = continuation ? (proxy ? "Goal verified and complete." : "Which database should I use?") : index === 1 ? "First" : "Second"
       return new Response(
-        streamResponse({
-          index,
-          content,
-          ...(continuation ? { cached: 0, cacheWrite: 0, prompt: 200 } : {}),
-        }),
+        streamResponse({ index, content: index === 1 ? "First" : "Second" }),
         { headers: { "content-type": "text/event-stream" } },
       )
     },
@@ -475,7 +482,7 @@ createInterface({ input: process.stdin }).on("line", async (line) => {
   const server = Bun.spawn([binary, "serve", "--stdio", "--port", "0"], {
     stdin: "pipe",
     stdout: "pipe",
-    stderr: "pipe",
+    stderr: "inherit",
     env,
     cwd: project,
   })
@@ -486,6 +493,7 @@ createInterface({ input: process.stdin }).on("line", async (line) => {
     if (next.done) break
     readiness += new TextDecoder().decode(next.value)
   }
+  reader.releaseLock()
   const line = readiness.split("\n").map((value) => value.trim()).find(Boolean)
   if (!line) throw new Error("Runtime smoke server produced no readiness line")
   const ready = JSON.parse(line) as { url?: unknown }
@@ -498,6 +506,7 @@ createInterface({ input: process.stdin }).on("line", async (line) => {
   const client = YCoding.make({ baseUrl: ready.url, headers: clientHeaders })
 
   let phase = "integration readiness"
+  let summary: string | undefined
   try {
     await eventually(async () => {
       const result = await client.integration.list({ location: { directory: project } })
@@ -753,15 +762,20 @@ createInterface({ input: process.stdin }).on("line", async (line) => {
     if (completedGoal.mode !== "normal") throw new Error(`Completed Goal did not return to normal mode: ${completedGoal.mode}`)
     if (completedGoal.goal?.iteration !== 1)
       throw new Error(`Expected one Goal continuation, got ${completedGoal.goal?.iteration ?? "missing"}`)
-    const continuation = requests.find((request) =>
-      request.text.includes("Continue autonomously toward the active user goal.") &&
-      request.text.includes("The assistant is waiting for user input."),
+    const steerRequest = requests.find(
+      (request) =>
+        request.text.includes("User-proxy steer request:") &&
+        request.text.includes("Phase: continue") &&
+        request.text.includes(`Active goal: ${canonicalGoal}`),
     )
-    if (!continuation) throw new Error("Goal mode did not issue a user-proxy continuation request")
-    if (!continuation.text.includes(`Goal: ${canonicalGoal}`))
-      throw new Error("Goal continuation omitted the canonical durable goal text")
-    if (!continuation.text.includes("Answer it on the user's behalf"))
-      throw new Error("Goal continuation did not include user-proxy instructions")
+    if (!steerRequest)
+      throw new Error("Goal mode did not generate a continuation user-proxy steer for the canonical goal")
+    const continuation = requests.find(
+      (request) =>
+        request.text.includes(`${GOAL_STEER_CONTINUED}. Goal: ${canonicalGoal}`) &&
+        !request.text.includes("User-proxy steer request:"),
+    )
+    if (!continuation) throw new Error("Goal mode did not issue a user-proxy steer continuation request")
 
     phase = "durable subagent orchestration"
     const subagentParent = await client.session.create({
@@ -818,17 +832,27 @@ createInterface({ input: process.stdin }).on("line", async (line) => {
         throw new Error(`Provider request ${request.pathname} did not contain the stored bearer credential`)
     }
 
-    console.log(
-      `Runtime smoke passed: auth, archive=round-trip, yolo=round-trip, goal=${completedGoal.goal?.status}, subagent=${persistedSubagent.state}, cache-hit=${diagnostics.cache.hitRatio}, tool-requests=${toolSummary.logical}/${toolSummary.physical}, namespace=${stableNamespace}, openai-fallback=${openAISummary.fallback}`,
-    )
+    summary = `Runtime smoke passed: auth, archive=round-trip, yolo=round-trip, goal=${completedGoal.goal?.status}, subagent=${persistedSubagent.state}, cache-hit=${diagnostics.cache.hitRatio}, tool-requests=${toolSummary.logical}/${toolSummary.physical}, namespace=${stableNamespace}, openai-fallback=${openAISummary.fallback}`
   } catch (error) {
     throw new Error(`Runtime smoke failed during ${phase}`, { cause: error })
   } finally {
-    provider.stop(true)
-    server.kill()
-    await server.exited.catch(() => undefined)
-    await rm(root, { recursive: true, force: true })
+    await cleanupRuntimeSmoke(provider, server, root)
   }
+  console.log(summary)
 }
 
-await main()
+export async function cleanupRuntimeSmoke(
+  provider: { stop(closeActiveConnections: boolean): void | Promise<void> },
+  server: { stdin: { end(): void }; kill(): void; exited: Promise<number> },
+  root: string,
+) {
+  await provider.stop(true)
+  server.stdin.end()
+  if (!(await Promise.race([server.exited.then(() => true, () => true), Bun.sleep(5_000).then(() => false)]))) {
+    server.kill()
+  }
+  await server.exited.catch(() => undefined)
+  await rm(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 })
+}
+
+if (import.meta.main) await main()

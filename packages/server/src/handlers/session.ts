@@ -188,6 +188,16 @@ export const SessionHandler = HttpApiBuilder.group(Api, "server.session", (handl
         }),
       )
       .handle(
+        "session.usageReport",
+        Effect.fn(function* (ctx) {
+          return {
+            data: yield* session
+              .usageReport({ sessionID: ctx.params.sessionID, ...ctx.query })
+              .pipe(Effect.catchTag("Session.NotFoundError", (error) => Effect.fail(mapSessionNotFound(error)))),
+          }
+        }),
+      )
+      .handle(
         "session.autonomy.get",
         Effect.fn(function* (ctx) {
           return {
@@ -479,6 +489,23 @@ export const SessionHandler = HttpApiBuilder.group(Api, "server.session", (handl
             ),
           )
           return HttpApiSchema.NoContent.make()
+        }),
+      )
+      .handle(
+        "session.daybreak.set",
+        Effect.fn(function* (ctx) {
+          return {
+            data: yield* session.daybreak.set({ sessionID: ctx.params.sessionID, daybreak: ctx.payload.daybreak }).pipe(
+              Effect.catchTag("Session.NotFoundError", (error) =>
+                Effect.fail(
+                  new SessionNotFoundError({
+                    sessionID: error.sessionID,
+                    message: `Session not found: ${error.sessionID}`,
+                  }),
+                ),
+              ),
+            ),
+          }
         }),
       )
       .handle(

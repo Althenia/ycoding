@@ -26,6 +26,8 @@ interface ModelOptions {
   readonly headers?: ModelV2.Info["headers"];
   readonly body?: ModelV2.Info["body"];
   readonly variants?: ModelV2.Info["variants"];
+  readonly daybreak?: ModelV2.Info["daybreak"];
+  readonly api?: ModelV2.Info["api"];
 }
 
 const model = (packageName: string | undefined, options: ModelOptions = {}) =>
@@ -40,11 +42,65 @@ const model = (packageName: string | undefined, options: ModelOptions = {}) =>
     body: options.body ?? { custom_extension: { enabled: true } },
     capabilities: { tools: true, input: ["text"], output: ["text"] },
     variants: options.variants ?? [],
+    ...(options.daybreak === undefined ? {} : { daybreak: options.daybreak }),
+    ...(options.api === undefined ? {} : { api: options.api }),
     time: { released: 0 },
     cost: [],
     status: "active",
     enabled: true,
     limit: { context: 100, output: 20 },
+  });
+
+describe("Runpod package resolution", () => {
+  it.effect("selects the native runsync route without using OpenAI-compatible chat", () =>
+    Effect.gen(function* () {
+      const selected = yield* SessionRunnerModel.fromCatalogModel(model("@ycoding-ai/ai/providers/runpod", {
+        settings: { worker: "ollama", baseURL: "https://api.runpod.ai/v2/fixture", apiKey: "fixture-key" },
+        body: {},
+      }))
+      expect(selected.route.id).toBe("runpod-ollama")
+      const prepared = yield* LLMClient.prepare(LLM.request({ model: selected, prompt: "Hello" }))
+      expect(prepared.body).toMatchObject({ input: { messages: [{ role: "user", content: "Hello" }], stream: false } })
+    }),
+  )
+
+  it.effect("selects native vLLM from the same package with an explicit worker setting", () =>
+    Effect.gen(function* () {
+      const selected = yield* SessionRunnerModel.fromCatalogModel(model("@ycoding-ai/ai/providers/runpod", {
+        settings: { worker: "vllm", baseURL: "https://api.runpod.ai/v2/fixture", apiKey: "fixture-key" }, body: {},
+      }))
+      expect(selected.route.id).toBe("runpod-vllm")
+      const prepared = yield* LLMClient.prepare(LLM.request({ model: selected, prompt: "Hello", tools: [
+        { name: "lookup", description: "Lookup", inputSchema: { type: "object" } },
+      ] }))
+      expect(prepared.body).toMatchObject({ input: { route: "/v1/chat/completions", method: "POST", body: {
+        model: "api-test-model", messages: [{ role: "user", content: "Hello" }], stream: false,
+        tools: [{ type: "function", function: { name: "lookup" } }],
+      } } })
+    }),
+  )
+})
+
+const sessionInfo = (id: string, daybreak?: SessionV2.Info["daybreak"]) =>
+  SessionV2.Info.make({
+    id: SessionV2.ID.make(id),
+    projectID: ProjectV2.ID.global,
+    title: "test",
+    cost: Money.USD.zero,
+    tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
+    time: { created: DateTime.makeUnsafe(0), updated: DateTime.makeUnsafe(0) },
+    location: { directory: AbsolutePath.make("/project") },
+    ...(daybreak === undefined ? {} : { daybreak }),
+  });
+
+const chatgptCredential = () =>
+  Credential.OAuth.make({
+    type: "oauth",
+    methodID: Integration.MethodID.make("chatgpt-browser"),
+    access: "fixture-access",
+    refresh: "fixture-refresh",
+    expires: Date.now() + 600_000,
+    metadata: { accountID: "fixture-account" },
   });
 
 const cacheSystem = [SystemPart.make("Stable cache system")];
@@ -198,6 +254,64 @@ describe("SessionRunnerModel", () => {
       }),
   );
 
+  it.effect("defaults OpenAI-compatible endpoints to the chat route", () =>
+    Effect.gen(function* () {
+      const resolved = yield* SessionRunnerModel.fromCatalogModel(
+        model(ProviderV2.aisdk("@ai-sdk/openai-compatible"), {
+          settings: { baseURL: "https://compatible.example/v1" },
+          headers: {},
+          body: {},
+        }),
+      );
+
+      expect(resolved.route.id).toBe("openai-compatible-chat");
+    }),
+  );
+
+  it.effect("selects the responses route when settings.api is responses", () =>
+    Effect.gen(function* () {
+      const resolved = yield* SessionRunnerModel.fromCatalogModel(
+        model(ProviderV2.aisdk("@ai-sdk/openai-compatible"), {
+          settings: { baseURL: "https://compatible.example/v1", api: "responses" },
+          headers: {},
+          body: {},
+        }),
+      );
+
+      expect(resolved.route.id).toBe("openai-compatible-responses");
+    }),
+  );
+
+  it.effect("selects the responses route when the model api field is responses", () =>
+    Effect.gen(function* () {
+      const resolved = yield* SessionRunnerModel.fromCatalogModel(
+        model(ProviderV2.aisdk("@ai-sdk/openai-compatible"), {
+          api: "responses",
+          settings: { baseURL: "https://compatible.example/v1" },
+          headers: {},
+          body: {},
+        }),
+      );
+
+      expect(resolved.route.id).toBe("openai-compatible-responses");
+    }),
+  );
+
+  it.effect("lets a model-level api field override a provider settings api", () =>
+    Effect.gen(function* () {
+      const resolved = yield* SessionRunnerModel.fromCatalogModel(
+        model(ProviderV2.aisdk("@ai-sdk/openai-compatible"), {
+          api: "chat",
+          settings: { baseURL: "https://compatible.example/v1", api: "responses" },
+          headers: {},
+          body: {},
+        }),
+      );
+
+      expect(resolved.route.id).toBe("openai-compatible-chat");
+    }),
+  );
+
   it.effect(
     "overlays selected OpenAI Session variant settings and bodies",
     () =>
@@ -300,6 +414,44 @@ describe("SessionRunnerModel", () => {
         custom_extension: { enabled: true },
         store: false,
         reasoning_effort: "high",
+      });
+    }),
+  );
+
+  it.effect("treats none Session variant as the base model", () =>
+    Effect.gen(function* () {
+      const catalog = model(ProviderV2.aisdk("@ai-sdk/openai"), {
+        settings: { baseURL: "https://openai.example/v1" },
+      });
+      const session = SessionV2.Info.make({
+        id: SessionV2.ID.make("ses_model_variant_none"),
+        projectID: ProjectV2.ID.global,
+        title: "test",
+        model: {
+          id: catalog.id,
+          providerID: catalog.providerID,
+          variant: ModelV2.VariantID.make("none"),
+        },
+        cost: Money.USD.zero,
+        tokens: {
+          input: 0,
+          output: 0,
+          reasoning: 0,
+          cache: { read: 0, write: 0 },
+        },
+        time: {
+          created: DateTime.makeUnsafe(0),
+          updated: DateTime.makeUnsafe(0),
+        },
+        location: { directory: AbsolutePath.make("/project") },
+      });
+
+      const resolved = yield* SessionRunnerModel.resolve(session, catalog);
+      // "none" normalizes to the base model: no variant is selected and the
+      // request uses the provider's default route, not an unavailable variant.
+      expect(resolved).toMatchObject({
+        id: "api-test-model",
+        route: { id: "openai-responses" },
       });
     }),
   );
@@ -628,22 +780,102 @@ describe("SessionRunnerModel", () => {
       }),
   );
 
+  it.effect("merges access_programs on the codex route for an advertised ChatGPT Daybreak selection", () =>
+    Effect.gen(function* () {
+      const resolved = yield* SessionRunnerModel.resolve(
+        sessionInfo("ses_daybreak_blue", "daybreak_blue"),
+        model(ProviderV2.aisdk("@ai-sdk/openai"), {
+          providerID: "openai",
+          modelID: "gpt-5.6-luna",
+          daybreak: ["daybreak_blue", "daybreak_red"],
+        }),
+        chatgptCredential(),
+      );
+
+      expect(resolved.route.defaults.http?.body).toMatchObject({
+        access_programs: { cyber: "daybreak_blue" },
+      });
+    }),
+  );
+
+  it.effect("merges the red advertised program for a daybreak_red selection", () =>
+    Effect.gen(function* () {
+      const resolved = yield* SessionRunnerModel.resolve(
+        sessionInfo("ses_daybreak_red", "daybreak_red"),
+        model(ProviderV2.aisdk("@ai-sdk/openai"), {
+          providerID: "openai",
+          modelID: "gpt-5.6-luna",
+          daybreak: ["daybreak_blue", "daybreak_red"],
+        }),
+        chatgptCredential(),
+      );
+
+      expect(resolved.route.defaults.http?.body).toMatchObject({
+        access_programs: { cyber: "daybreak_red" },
+      });
+    }),
+  );
+
+  it.effect("omits access_programs for API-key credentials", () =>
+    Effect.gen(function* () {
+      const resolved = yield* SessionRunnerModel.resolve(
+        sessionInfo("ses_daybreak_key", "daybreak_blue"),
+        model(ProviderV2.aisdk("@ai-sdk/openai"), {
+          providerID: "openai",
+          modelID: "gpt-5.6-luna",
+          daybreak: ["daybreak_blue"],
+        }),
+        Credential.Key.make({ type: "key", key: "sk-test" }),
+      );
+
+      expect(resolved.route.defaults.http?.body).not.toHaveProperty("access_programs");
+    }),
+  );
+
+  it.effect("omits access_programs when the model advertises no Daybreak programs", () =>
+    Effect.gen(function* () {
+      const resolved = yield* SessionRunnerModel.resolve(
+        sessionInfo("ses_daybreak_unadvertised", "daybreak_blue"),
+        model(ProviderV2.aisdk("@ai-sdk/openai"), {
+          providerID: "openai",
+          modelID: "gpt-5.6-luna",
+        }),
+        chatgptCredential(),
+      );
+
+      expect(resolved.route.defaults.http?.body).not.toHaveProperty("access_programs");
+    }),
+  );
+
+  it.effect("omits access_programs when the Session Daybreak selection is unset", () =>
+    Effect.gen(function* () {
+      const resolved = yield* SessionRunnerModel.resolve(
+        sessionInfo("ses_daybreak_unset"),
+        model(ProviderV2.aisdk("@ai-sdk/openai"), {
+          providerID: "openai",
+          modelID: "gpt-5.6-luna",
+          daybreak: ["daybreak_blue", "daybreak_red"],
+        }),
+        chatgptCredential(),
+      );
+
+      expect(resolved.route.defaults.http?.body).not.toHaveProperty("access_programs");
+    }),
+  );
+
   for (const program of ["daybreak_blue", "daybreak_red"] as const) for (const transport of ["http", "websocket"] as const) {
-    it.effect(`routes a ${program} catalog entry over ${transport} with explicit access selection`, () =>
+    it.effect(`routes a ${program} selection over ${transport} with explicit access selection`, () =>
       Effect.gen(function* () {
-        const resolved = yield* SessionRunnerModel.fromCatalogModel(
+        const resolved = yield* SessionRunnerModel.resolve(
+          sessionInfo(`ses_daybreak_${program}`, program),
           model(ProviderV2.aisdk("@ai-sdk/openai"), {
             providerID: "openai",
-            id: `gpt-5.6-luna-${program.replaceAll("_", "-")}`,
+            id: "gpt-5.6-luna",
             modelID: "gpt-5.6-luna",
             settings: { transport },
-            body: { access_programs: { cyber: program } },
+            daybreak: ["daybreak_blue", "daybreak_red"],
           }),
-          Credential.OAuth.make({
-            type: "oauth", methodID: Integration.MethodID.make("chatgpt-browser"),
-            access: "fixture-access", refresh: "fixture-refresh", expires: Date.now() + 600_000,
-            metadata: { accountID: "fixture-account" },
-          }),
+          chatgptCredential(),
         );
         expect(resolved.route.id).toBe(transport === "http" ? "openai-codex-responses" : "openai-codex-websocket-responses");
         const requests: unknown[] = [];

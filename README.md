@@ -11,7 +11,9 @@ Work on repositories from your terminal, with durable sessions and explicit cont
 - **Repository-native customization:** configure agents, commands, skills, hooks, and MCP tools.
 - **On-demand knowledge:** save and search linked workspace Markdown with an [offline graph and reader](./docs/memory.md), without automatic transcript extraction or recall.
 
-YCoding is terminal-first—the TUI is the primary surface. The [remote web client](https://ycoding.althenia.app/remote/) provides browser and mobile control of explicitly shared local sessions.
+YCoding is terminal-first—the TUI is the primary surface. The [remote web client](https://ycoding.althenia.app/remote/) lets the signed-in owner of a connected machine control its existing and future local Sessions from desktop, tablet, or mobile.
+
+The remote workspace streams output, sends prompts, and answers permissions, guardrails, questions, and native forms. Form controls preserve typed answers, defaults, conditional fields, and explicit cancellation.
 
 The agent, repository, filesystem, shell, tools, and model execution remain in the local `ycoding` process. The remote relay authenticates users and enrolled devices and checks device ownership and Session access; it is not a hosted agent runtime. The [public site](https://ycoding.althenia.app/) contains user documentation and the changelog.
 
@@ -86,6 +88,12 @@ bun run test:remote
 ```
 
 The web build writes `apps/web/dist` and includes the maintained installer and generated configuration Schema. Deployment requires configured sign-in credentials and the reviewed authentication-metadata migration; building does not deploy anything.
+
+## Release
+
+TUI and web ship together under one version. Write a single nonempty release note at `docs/releases/v<version>.md` (for example, `docs/releases/v0.6.5.md`).
+
+The release workflow (`release.yml`) triggers on `push` to `v<version>` tags. It verifies TUI artifacts and the web application, deploys the web build to Cloudflare after the required checks, then creates one TUI GitHub Release with native archives, checksums, and the shared note. Deployment requires the `CLOUDFLARE_API_TOKEN` GitHub Actions secret; if deployment fails, no GitHub Release is published. Manual workflow runs prepare artifacts without publishing or deploying.
 
 ## License
 

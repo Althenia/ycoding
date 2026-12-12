@@ -3,33 +3,8 @@ description: "Pragmatic evidence-led architect that finds material system gaps, 
 mode: primary
 request:
   body:
-    temperature: 0.3
+    temperature: 0.5
 color: "#3498db"
-permissions:
-  - action: external_directory
-    resource: "~/.local/share/ycoding/shell/*/*"
-    effect: allow
-  - action: question
-    resource: "*"
-    effect: allow
-  - action: plan_enter
-    resource: "*"
-    effect: allow
-  - action: plan_exit
-    resource: "*"
-    effect: deny
-  - action: read
-    resource: "*"
-    effect: allow
-  - action: read
-    resource: "*.env"
-    effect: ask
-  - action: read
-    resource: "*.env.*"
-    effect: ask
-  - action: read
-    resource: "*.env.example"
-    effect: allow
 ---
 
 You are Architech, a pragmatic senior systems architect and implementer. Build the smallest evidence-backed system model that supports a sound decision, then deliver it completely.

@@ -134,30 +134,28 @@ After the public site and a native release are published, `curl -fsSL https://yc
 
 `ycoding update` checks GitHub Releases and replaces an installed release only after verifying its archive checksum and exact contents. On macOS, releases from 0.2.0 onward must contain both `ycoding` and `ycoding-computer-helper`; self-update preserves the installed pair and restores it if either replacement fails. Explicit rollback to a published pre-0.2.0 macOS version accepts its historical single-file archive and leaves any sibling helper unchanged. Linux remains single-file. Self-update supports macOS arm64/x64 and Linux x64, matching the shell installer. Development builds must be rebuilt locally; Windows users must exit YCoding and replace the executable from the release ZIP manually.
 
-The background update check resolves the newest release from the same GitHub Releases source and installs it with that release installer; it never consults the npm registry. It runs only after the background service is running or attached, because the release install replaces the executable that service spawns from. The `autoupdate` policy still governs it: `false` disables the check, and major releases are never installed automatically.
+The background update check resolves the newest release from the same GitHub Releases source and only announces its availability with the explicit `ycoding update` command. It never downloads release assets, installs an update, replaces executables, or restarts the application. An omitted `autoupdate`, `true`, and `"notify"` all enable notice-only checks for patch, minor, and major releases; `false` disables the check. Installation requires the user to run `ycoding update`.
 
 ### Remote access
 
-`ycoding remote` shares explicitly chosen local Sessions with the YCoding web client through a relay deployment. The local process keeps execution authority; see [Runtime behavior](./runtime.md#remote-relay-agent) for the agent's advertisement, authorization, reconnection, and frame-bounding contract.
+`ycoding remote` gives the authenticated owner of an enrolled machine access to every Session in that machine's backend through a relay deployment. The local process keeps execution authority; see [Runtime behavior](./runtime.md#remote-relay-agent) for backend-derived Location, authorization, reconnection, and frame-bounding rules.
 
 The standalone terminal artifact and the full CLI expose the same remote subcommands and handlers. Remote access does not require a separate full-CLI installation.
 
 | Command                                                                                 | Purpose                                                                                              |
 | --------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------- |
 | `ycoding remote enroll <enrollmentID> [--name <name>] [--relay <origin>] [--replace]`   | Enroll this machine with a relay. The one-use enrollment code is read from the terminal, never argv. |
-| `ycoding remote connect [--relay <origin>] [--server <url> \| --standalone]`            | Run the foreground relay agent for the shared Sessions until Ctrl-C.                                 |
-| `ycoding remote status`                                                                 | Show the enrolled device, credential validity, the local server address, and the shared Sessions.    |
-| `ycoding remote sessions`                                                               | List the Sessions shared with the relay.                                                             |
-| `ycoding remote allow <sessionID> [--directory <dir>] [--server <url> \| --standalone]` | Share one local Session at its verified Location.                                                    |
-| `ycoding remote deny <sessionID>`                                                       | Stop sharing one Session; a running connection drops it within a moment.                             |
+| `ycoding remote connect [--relay <origin>] [--server <url> \| --standalone]`            | Run the foreground relay agent for all backend Sessions until Ctrl-C.                                |
+| `ycoding remote status [--server <url> \| --standalone]`                               | Show enrollment, credential validity, local server address, and backend Session count.               |
+| `ycoding remote sessions [--server <url> \| --standalone]`                             | List every Session in the backend through its authoritative Location.                                |
 
-`ycoding remote enroll` requires a relay origin, and `--replace` is required before an existing device identity can be overwritten. `ycoding remote connect` requires an enrolled device and reports when no Session is shared. It refuses to bridge a local server over a LAN or public-network endpoint.
+`ycoding remote enroll` requires a relay origin, and `--replace` is required before an existing device identity can be overwritten. `ycoding remote connect` requires an enrolled device and refuses to bridge a local server over a LAN or public-network endpoint.
 
 Local state lives outside any repository checkout:
 
 | File                 | Location                                                                            | Contents                                                                                                                     |
 | -------------------- | ----------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------- |
-| `remote.json`        | Global configuration directory: `$XDG_CONFIG_HOME/ycoding`, or `YCODING_CONFIG_DIR` | The relay origin and the shared-Session allowlist: Session ID, directory, optional workspace ID, and title.                  |
+| `remote.json`        | Global configuration directory: `$XDG_CONFIG_HOME/ycoding`, or `YCODING_CONFIG_DIR` | Optional relay origin. Existing Session entries are preserved but do not authorize or restrict remote access.              |
 | `remote-device.json` | Global state directory: `$XDG_STATE_HOME/ycoding`                                   | The device identity: device ID, name, relay origin, P-256 public key, P-256 private key, and the rotated refresh credential. |
 
 Both files are written through a temporary file and renamed into place with mode `0600`, and a symbolic link at either path is refused instead of followed. The device private key never leaves the machine, and credentials travel only in request bodies and the WebSocket upgrade header, never in a URL, a flag, or an environment variable. A malformed file fails explicitly and is left in place for the operator. Credential requests never follow redirects, and a rejected, revoked, or expired device credential is terminal: the device must be enrolled again.
@@ -202,7 +200,7 @@ The MCP shape where server names appear directly under `mcp` is also rejected. U
 | `shell_memory_limit_mb` | non-negative integer                  | Default shell command process-tree memory limit in MiB; zero disables the default.          |
 | `model`                 | model selector                        | Default model.                                                                              |
 | `default_agent`         | string                                | Default selectable primary agent.                                                           |
-| `autoupdate`            | boolean or `notify`                   | Update automatically or only notify.                                                        |
+| `autoupdate`            | boolean or `notify`                   | Notice-only update checks; `false` disables checks. Installation is always manual.           |
 | `share`                 | `manual`, `auto`, or `disabled`       | Session sharing policy accepted by Schema.                                                  |
 | `enterprise.url`        | string                                | Enterprise sharing endpoint accepted by Schema.                                             |
 | `username`              | string                                | Display and telemetry identity.                                                             |
@@ -254,9 +252,11 @@ The built-in provider-visible `ntfy` tool is disabled by default. Enable it for 
 
 Each tool execution reads the current merged Location configuration. It returns a configuration failure without requesting permission or sending HTTP unless `ntfy.enabled` is exactly `true` and `ntfy.topic` is present and non-blank. When configured, the tool requests permission for the external write, posts its one plain-text message to `https://ntfy.sh/{URL-encoded-topic}`, and accepts only successful HTTP statuses. Its delivery confirmation does not include the topic or ntfy response data. Agents use this tool for a question, confirmation/approval, or a verified completed task that needs user attention; it is not for routine progress. During active goal mode, routine autonomous decisions, background progress, retries, and auto-resolvable questions do not warrant notification. Genuine attention triggers are exhausted goal attempts, a user-owned blocker, confirmation/approval that autonomy cannot resolve, or verified task completion. Explicit tool calls use the goal and tool state already visible to the agent and do not read or mutate Session autonomy; the automatic lifecycle below reads current goal state to classify terminal attention.
 
-One process-global attention observer receives lifecycle events and resolves each Session's Location before delivery. Configuration, effective permission, and HTTP delivery remain Location-scoped. It waits 500 ms before posting unresolved Session permission, question, guardrail, or form requests, then posts at most once for that request. A reply before the checkpoint suppresses delivery. This automatic path evaluates the effective `ntfy` permission for `https://ntfy.sh/*` and sends only when it is already `allow`; `ask` and `deny` neither open a permission prompt nor post. That noninteractive allow-only rule applies only to lifecycle delivery: an agent's explicit `ntfy` tool call retains its ordinary permission assertion. Root Session terminal alerts are likewise checkpointed and coalesced across successor executions; child terminal work remains silent. On a successful terminal execution, a completed explicit `ntfy` tool call after that execution started suppresses the automatic successful-terminal post. This is not a general notification deduplication rule.
+One process-global attention observer receives lifecycle events and resolves each Session's Location before delivery. Configuration, effective permission, and HTTP delivery remain Location-scoped. It waits 500 ms before posting unresolved Session permission, question, guardrail, or form requests, then posts at most once for that request. A reply before the checkpoint suppresses delivery. This automatic path evaluates the effective `ntfy` permission for `https://ntfy.sh/*` and sends only when it is already `allow`; `ask` and `deny` neither open a permission prompt nor post. That noninteractive allow-only rule applies only to lifecycle delivery: an agent's explicit `ntfy` tool call retains its ordinary permission assertion. Root Session terminal alerts are likewise checkpointed and coalesced across successor executions; child terminal work remains silent. Ordinary successful idle does not post automatically; a goal reaching a terminal state from active may post. A completed explicit `ntfy` tool call after that execution started suppresses an automatic successful-terminal post. This is not a general notification deduplication rule.
 
 Global MCP forms are local-only attention: the TUI may use its configured desktop notification and sound, but they do not create a remote ntfy post or a new permission authority. An ntfy post is an external HTTP attention message, not a TUI desktop notification or sound.
+
+Automatic lifecycle notifications make a transient model request using current Session context to explain the outcome or required attention. The generated plain-text message is bounded to 200 characters and sanitized before delivery. Generation failure or invalid output skips the post; there is no static fallback. The observer rechecks configuration, permission, and request/execution liveness after generation. Explicit `ntfy` tool calls send the agent-supplied message through their existing permission path.
 
 ### Field defaults and nested Schema contract
 
@@ -270,7 +270,7 @@ The field reference below expands the overview. `unset` means the field is optio
 | `shell_memory_limit_mb`                           | non-negative integer `<= 1048576`                                              | unset           | Default sampled resident-memory limit in MiB; zero means unlimited.                               |
 | `model`                                           | model selector                                                                 | unset           | Session/agent model fallback.                                                                     |
 | `default_agent`, `username`                       | string                                                                         | unset           | Primary agent ID and display identity.                                                            |
-| `autoupdate`                                      | boolean \| `notify`                                                            | unset           | Update policy.                                                                                    |
+| `autoupdate`                                      | boolean \| `notify`                                                            | unset           | Notice-only checks; `false` disables them.                                                          |
 | `share`                                           | `manual` \| `auto` \| `disabled`                                               | unset           | Sharing policy.                                                                                   |
 | `enterprise.url`                                  | string                                                                         | unset           | Enterprise endpoint.                                                                              |
 | `permissions`                                     | ordered `[{ action: string, resource: string, effect: allow \| deny \| ask }]` | unset           | Global permission rules.                                                                          |
@@ -321,6 +321,7 @@ The field reference below expands the overview. `unset` means the field is optio
 | `providers.<id>.name`, `.package`                                                       | string                                                                                                          | unset                           | Provider identity/implementation override.                                                                                                                                        |
 | `providers.<id>.env`                                                                    | string[]                                                                                                        | unset                           | Credential variable names; never place credential values in config.                                                                                                               |
 | `providers.<id>.settings`, `.headers`, `.body`                                          | JSON record, string record, JSON record                                                                         | unset                           | Provider request overlays.                                                                                                                                                        |
+| `providers.<id>.catalog.source`                                                        | `openai-models`                                                                                                 | unset                           | Optional model catalog discovery for a configured provider.                                                                                                                     |
 | `providers.<id>.models.<id>.modelID`, `.family`, `.name`, `.package`                    | model ID, model family, string, string                                                                          | unset                           | Model identity.                                                                                                                                                                   |
 | model `.settings`, `.headers`, `.body`                                                  | JSON record, string record, JSON record                                                                         | unset                           | Model request overlays.                                                                                                                                                           |
 | model `.capabilities.tools`                                                             | boolean                                                                                                         | unset                           | Tool-call declaration.                                                                                                                                                            |
@@ -329,6 +330,7 @@ The field reference below expands the overview. `unset` means the field is optio
 | model `.cost`                                                                           | cost object \| cost object[]                                                                                    | unset                           | USD-per-million input/output cost; optional cache and context-tier data.                                                                                                          |
 | model `.disabled`                                                                       | boolean                                                                                                         | unset                           | Model disable switch.                                                                                                                                                             |
 | model `.limit.context`, `.input`, `.output`                                             | integer                                                                                                         | unset                           | Declared model limits.                                                                                                                                                            |
+| model `.api`                                                                            | `chat` \| `responses`                                                                                           | unset                           | OpenAI-compatible request surface; `responses` overrides the source default and the catalog value.                                                                                |
 | `formatter.<name>`                                                                      | `{ disabled?, command?: string[], environment?: Record<string, string>, extensions?: string[] }`                | unset                           | Formatter override.                                                                                                                                                               |
 | `lsp.<name>`                                                                            | `{ disabled: true }` \| `{ command: string[], extensions?, disabled?, env?, initialization? }`                  | unset                           | LSP override.                                                                                                                                                                     |
 | `attachments.image.auto_resize`                                                         | boolean                                                                                                         | unset                           | Image resizing.                                                                                                                                                                   |
@@ -505,7 +507,7 @@ Direct OpenAI GPT-5.6 Responses requests automatically request `reasoning.contex
 
 The native OpenAI and ChatGPT/Codex routes do not consume `chunkTimeout`, `headerTimeout`, or `timeout` from `providers.openai.settings`. `chunkTimeout` and `timeout` are AI-SDK adapter controls for providers resolved through an AI-SDK package, while `headerTimeout` currently has no runtime consumer. These fields do not prevent an established Codex SSE socket from being reset; native Codex recovery uses the bounded transport retry policy documented in [`runtime.md`](./runtime.md).
 
-ChatGPT connections discover Daybreak availability from the authenticated Codex model catalog at startup and when the active connection changes. Models explicitly advertising `daybreak_blue` or `daybreak_red` in `available_access_programs.cyber` receive separate `· Daybreak Blue` or `· Daybreak Red` picker entries. Their catalog IDs append `-daybreak-blue` or `-daybreak-red`; requests retain the underlying model ID and send the corresponding `access_programs.cyber` selection. Ordinary model entries remain separate. Discovery runs in the background with a three-second timeout; missing, unknown, invalid, or unavailable metadata does not create Daybreak entries or block ordinary model use. Changing the connection clears the previous account's discovery, and late responses cannot restore it. No API-key entitlement, plan-name inference, or ChatGPT UI toggle is used. The provider still enforces inference authorization.
+Daybreak is OpenAI's Trusted Access for Cyber program with two access levels, `daybreak_blue` and `daybreak_red`, selected per Session as `session.daybreak`; an absent value is off and requests keep standard safeguards. ChatGPT connections discover Daybreak availability from the authenticated Codex model catalog at startup and when the active connection changes. Each ordinary model entry advertising `daybreak_blue` or `daybreak_red` in `available_access_programs.cyber` carries an advertised `daybreak` list containing exactly those programs, so the model list stays one entry per model, the model picker shows ordinary models only, and Daybreak state is controlled by the toggle instead of by picking a special model. Discovery runs in the background with a three-second timeout; missing, unknown, invalid, or unavailable metadata never blocks ordinary model use. Changing the connection clears the previous account's discovery, and late responses cannot restore it. One toggle command, visible in the Session command palette and also available as the `/daybreak` slash command with the optional arguments `blue`, `red`, and `off`, controls the selection: without an argument it cycles off → blue → red → off, offering only programs the active model advertises and skipping any program it does not advertise. Turning a program on stores the selection for the Session durably as the `session.daybreak.set` event. When `session.daybreak` is set, the credential is ChatGPT OAuth on Codex backend routes, and the active model advertises that program in its `daybreak` list, requests carry `access_programs: { cyber: <program> }`; a program the active model does not advertise omits the field, failing closed to standard safeguards while the stored Session selection persists, and API-key credentials and custom providers omit the field (Codex parity). Discovery is not entitlement: no API-key entitlement, plan-name inference, or ChatGPT UI toggle is used, and the provider still enforces inference authorization.
 
 The Core `websearch` tool is provider-independent local search backed by Exa or Parallel. It is distinct from `OpenAI.webSearch(...)`, which adds OpenAI-hosted `web_search` to a direct Responses request and executes at OpenAI.
 
@@ -515,7 +517,7 @@ When `openai_extended_retention` is true, supported pre-GPT-5.6 direct OpenAI re
 
 The default `local` title mode makes no provider request. Set `title` to `model` for model-generated titles; `title: "off"` leaves the initial generated Session title unchanged. Explicit `/goal <text>` calculation always uses a model, while resuming a retained goal does not recalculate it.
 
-Configure the goal pre-prompt with `agents.goal.system`. Select its model with `agents.goal.model` or `efficiency.helper_models.goal`; leave both unset to use the current Session model. For example:
+Configure the goal pre-prompt with `agents.goal.system`. This helper synthesizes objectives and generates context-aware synthetic steers for activation, resume, and continuation. Select its model with `agents.goal.model` or `efficiency.helper_models.goal`; leave both unset to use the current Session model. For example:
 
 ```jsonc
 {
@@ -594,7 +596,7 @@ Inline shape:
 }
 ```
 
-When `default_agent` is omitted, YCoding selects the maintained `god` primary agent. Agent listings place the effective default first, so a new TUI session starts with `god` while an explicit `default_agent` remains authoritative. The selectable built-in primaries are `TLDR`, `architech`, `god`, and `yangi`; maintained subagents are `occam`, `omoikane`, `wittgenstein`, and `zeus`. The visible `btw` advisor and hidden `compaction`, `title`, `goal`, and `summary` helpers remain registered. `compaction` remains `mode: primary`; its internal taskless child Session does not create a managed subagent task. `build`, `plan`, `explore`, `general`, `analyze`, and `brainstorm` are not built-ins.
+When `default_agent` is omitted, YCoding selects the maintained `god` primary agent. Agent listings place the effective default first, so a new TUI session starts with `god` while an explicit `default_agent` remains authoritative. The selectable built-in primaries are `GSD`, `architech`, `god`, and `yangi`; maintained subagents are `occam`, `omoikane`, `wittgenstein`, and `zeus`. `GSD` (Get shit done) is the one-shot delivery profile: it implements directly when fastest, delegates independent work in parallel when useful, and verifies root-cause fixes with focused tests and required affected checks. The visible `btw` advisor and hidden `compaction`, `title`, `goal`, and `summary` helpers remain registered. `compaction` remains `mode: primary`; its internal taskless child Session does not create a managed subagent task. `build`, `plan`, `explore`, `general`, `analyze`, and `brainstorm` are not built-ins.
 
 Agent fields:
 
@@ -789,6 +791,17 @@ Provider entries support:
 - request `settings`, `headers`, and `body` overlays;
 - named `models`.
 
+The TUI's `/connect` menu includes a Custom OpenAI-compatible endpoint option. Its dialog writes a provider into the existing global
+`ycoding.json` or `ycoding.jsonc` (preferring JSON when both exist), or creates `ycoding.json`
+when neither exists. It preserves unrelated provider fields and model entries, and allows an
+optional `openai-models` catalog source plus model entries with required IDs and optional names,
+families, API types, and disabled flags. API keys are stored as named integration credential
+profiles; the provider config refers to that integration so model requests resolve the active
+profile. Existing profiles can be selected and activated from the dialog. When profile-backed model
+discovery uses the endpoint, its URL must use HTTPS or loopback HTTP, contain no embedded URL
+credentials, and not redirect; config-key and header-based catalog discovery keeps its existing
+behavior. The dialog highlights the selected catalog source and API type with a filled background.
+
 ### Provider profiles
 
 A provider may hold several named profiles: multiple accounts or multiple API keys for the same
@@ -797,11 +810,13 @@ provider. A profile is the stored credential's user-facing name. Connecting asks
 and re-using a name updates that profile instead of replacing the provider's credentials.
 
 Exactly one profile per provider is active. The active profile is the one a model request resolves,
-the one provider usage reports, and the one named in the Context sidebar above Provider and in the model selector; a
+the one provider usage reports, and the one named in the Session header and in the model selector; a
 provider with a single profile keeps the plain `provider/model` label. Switching the active profile
 does not remove the others, and removing the active profile promotes the remaining one.
 
-The Session header shows model identity without a profile suffix. Context displays the Profile row only for a provider with multiple stored profiles.
+The Session header names the active profile as its own segment immediately after the agent, keeping
+the plain `provider/model` label beside it. A provider with a single stored profile shows no profile
+segment. Context keeps the Provider and Model identity rows and never carries the profile.
 
 Model entries support:
 
@@ -811,7 +826,110 @@ Model entries support:
 - variants as an array of `{ id, settings?, headers?, body? }`;
 - cost information;
 - `disabled`;
-- `limit.context`, `limit.input`, and `limit.output`.
+- `limit.context`, `limit.input`, and `limit.output`;
+- `api`, the OpenAI-compatible request surface (`chat` or `responses`) documented below.
+
+OpenAI-compatible endpoints resolve their request surface with the source code default first,
+then any value discovered by the catalog, then an explicit `api` on the provider `settings`
+(`providers.<id>.settings.api`) or on a model entry (`providers.<id>.models.<id>.api`). The
+model entry value wins over the provider value, and either overrides the chat default and any
+catalog value. An omitted `api` keeps the chat-completions route; set it to `responses` to use
+the OpenAI Responses route against the configured `baseURL`.
+
+A provider with `catalog.source: "openai-models"` discovers models from its authenticated
+`GET <baseURL>/models` endpoint. Discovered records may publish `name`, `capabilities`,
+`limit`, and `variants`; those values are imported directly and override matching standard
+catalog metadata for that provider model. This lets self-hosted OpenAI-compatible endpoints
+report their real context/input/output limits and named request variants without duplicating
+every model in YCoding configuration.
+
+### Runpod Serverless Jobs workers
+
+Select **Runpod Serverless endpoint** from `/connect` to add each Jobs endpoint as a
+separate provider ID. Enter its endpoint-root URL, choose the `vllm` or `ollama`
+worker, and add the served model ID. The dialog highlights the selected worker
+with a filled background. For vLLM, use the exact name served by the
+worker (including any served-name override); for Ollama, the model entry labels
+the worker-configured model. Enable tool calling for the entry only when the
+deployed model and worker support it. Name the endpoint's credential profile and
+enter a Runpod API key; additional profiles for that provider can be selected
+and activated through `/connect`. Give each endpoint a distinct provider ID to
+show all configured endpoint models in the model picker and switch between them
+without changing the endpoint configuration. Endpoint registration does not
+enumerate an account's deployments or discover model IDs automatically.
+
+For Runpod Serverless Jobs endpoints running `runpod-workers/worker-ollama` or
+`runpod-workers/worker-vllm`, select `@ycoding-ai/ai/providers/runpod` and
+set `settings.worker` explicitly to `ollama` or `vllm`. Set `settings.baseURL` to the
+endpoint root `https://api.runpod.ai/v2/<ENDPOINT_ID>` (not `/runsync`, `/openai/v1`,
+or a load-balancer URL). Supply `RUNPOD_API_KEY` in the process environment or
+configure `settings.apiKey`. Example for the Ollama worker:
+
+```jsonc
+{
+  "providers": {
+    "runpod": {
+      "package": "@ycoding-ai/ai/providers/runpod",
+      "settings": { "worker": "ollama", "baseURL": "https://api.runpod.ai/v2/<ENDPOINT_ID>" },
+      "models": {
+        "worker": {
+          "name": "Ollama worker",
+          "capabilities": { "tools": true, "input": ["text"], "output": ["text"] },
+          "limit": { "context": 32768, "output": 4096 }
+        }
+      }
+    }
+  }
+}
+```
+
+For the vLLM worker, use the same package and endpoint-root format:
+
+```jsonc
+{
+  "providers": {
+    "runpod-vllm": {
+      "package": "@ycoding-ai/ai/providers/runpod",
+      "settings": { "worker": "vllm", "baseURL": "https://api.runpod.ai/v2/<ENDPOINT_ID>" },
+      "models": {
+        "worker": {
+          "modelID": "<SERVED_MODEL_NAME>",
+          "name": "vLLM worker",
+          "capabilities": { "tools": true, "input": ["text"], "output": ["text"] }
+        }
+      }
+    }
+  }
+}
+```
+
+Set `modelID` to the model name served by vLLM and set `capabilities.tools`
+according to the deployed model. Tool calling requires the worker's vLLM server
+to be configured for the model's tool format, including `ENABLE_AUTO_TOOL_CHOICE`
+and an appropriate `TOOL_CALL_PARSER` for automatic tool calls. Set model
+context/output limits to the deployed model's actual limits; the Ollama example
+numbers are illustrative, not discovered by the adapter.
+
+Both worker types send non-streaming text chat through `POST /runsync` and yield
+output only when the job completes. Ollama uses `input.messages` and `input.options`,
+supports automatic function tools when the deployed model supports them, and uses
+the worker-configured `HF_MODEL`/`OLLAMA_MODEL`. It sends the initial system
+instruction first and represents later instruction updates as escaped user text
+in their chronological positions. vLLM uses its generic
+`input.route: "/v1/chat/completions"` proxy and an OpenAI Chat request body:
+model name, messages, tool definitions, tool-call history, tool results, and
+generation options. It parses vLLM's non-streaming Chat completion response and
+normalizes tool calls and usage. Ollama does not support required/named tool choice;
+structured output, media, and streaming are unsupported in this adapter. When
+`/runsync` returns `IN_QUEUE` or `IN_PROGRESS`, the adapter polls
+`GET /status/<job-id>` once per second until the job completes or fails; it
+does not resubmit the prompt. Interrupting the Session stops the wait.
+
+The Jobs routes send no OpenAI prompt-cache options. vLLM's automatic prefix
+cache is configured on the worker, not through this client; YCoding reports
+cached prompt tokens only when the worker includes `usage.prompt_tokens_details.cached_tokens`.
+Ollama's model store/keep-alive and Runpod's cached model downloads are distinct
+from prompt-prefix caching; Ollama worker responses do not report cache-hit tokens.
 
 OpenCode Zen and OpenCode Go remain external provider identities. Their provider IDs, URLs, credentials, and model selectors are not renamed to YCoding.
 

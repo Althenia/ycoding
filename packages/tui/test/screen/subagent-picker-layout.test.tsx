@@ -65,7 +65,16 @@ async function waitForFrameText(screen: { frame(): string }, text: string) {
   expect(screen.frame()).toContain(text)
 }
 
-test("keeps every picker task on one row, orders Subagents before Shell, and never resizes the composer", async () => {
+async function waitForRowChange(screen: { lines(): string[] }, text: string, previous: string) {
+  for (let attempt = 0; attempt < 200; attempt++) {
+    const row = screen.lines().find((line) => line.includes(text))
+    if (row && row !== previous) return row
+    await Bun.sleep(20)
+  }
+  throw new Error(`Timed out waiting for ${text} row to change`)
+}
+
+test("shows active and terminal tasks in separate sections in Subagents without resizing the composer", async () => {
   const width = 220
   const screen = await renderScreen({ width, height: 69, args: { sessionID }, route, settle: "Message YCoding…" })
   try {
@@ -85,18 +94,22 @@ test("keeps every picker task on one row, orders Subagents before Shell, and nev
     const frame = lines.join("\n")
     expect(frame).toContain("ACTIVE")
     expect(frame).toContain("INACTIVE")
+    expect(frame).toContain("keymap-audit")
     const hints = lines.findIndex((line) => line.includes("Enter attach"))
     expect(hints).toBeGreaterThan(-1)
     expect(hints).toBeLessThan(open.rule)
     expect(lines[hints]).toContain("↑↓ move")
     expect(lines[hints]).toContain("⌃x k cancel")
-    expect(lines[hints]).toContain("r answer")
+    expect(lines[hints]).not.toContain("r answer")
     expect(lines[hints]).toContain("Esc close")
 
-    // Defect 2: Subagents leads the tab strip.
+    // Subagents shows live and terminal work without a separate Idle tab.
     const tabs = lines.findIndex((line) => line.includes("Subagents"))
     expect(tabs).toBeGreaterThan(-1)
-    expect(lines[tabs]?.indexOf("Subagents")).toBeLessThan(lines[tabs]!.indexOf("Shell"))
+    const tabLine = lines[tabs] ?? ""
+    expect(tabLine.indexOf("Subagents")).toBeLessThan(tabLine.indexOf("Shell"))
+    expect(tabLine.indexOf("Shell")).toBeLessThan(tabLine.indexOf("Side chats"))
+    expect(tabLine).not.toContain("Idle")
     expect(lines[tabs]?.indexOf("Subagents")).toBe(3)
 
     // Defect 1: one row per task carrying state, agent, description and metadata together.
@@ -107,16 +120,146 @@ test("keeps every picker task on one row, orders Subagents before Shell, and nev
     expect(lines[running]).toContain("anthropic/claude-opus-5#high")
     expect(lines[running]).toContain("attached")
     expect(lines[running + 1]).not.toContain("anthropic/")
-    const completed = lines.findIndex((line) => line.includes("keymap-audit"))
-    expect(lines[completed]).toContain("completed")
-    expect(lines[completed]).toContain("anthropic/claude-haiku-4-5")
-    expect(lines[completed + 1]).not.toContain("anthropic/")
+    expect(lines[running]).not.toContain("completed")
+
+    const terminalRow = screen.lines().find((line) => line.includes("keymap-audit"))
+    expect(terminalRow).toContain("1ms")
+    await Bun.sleep(1_100)
+    expect(screen.lines().find((line) => line.includes("keymap-audit"))).toBe(terminalRow)
     for (const line of lines) expect(line.length).toBeLessThanOrEqual(width)
 
     screen.input.pressKey("ESCAPE")
     await waitForFrameText(screen, "Message YCoding…")
     await Bun.sleep(100)
     expect(composerBand(screen.lines()).height).toBe(closed.height)
+  } finally {
+    await screen.dispose()
+  }
+}, 120_000)
+
+test("pages past a full active top page to make terminal tasks reachable in INACTIVE", async () => {
+  const activeTasks = Array.from({ length: 10 }, (_, index) => ({
+    sessionID: `ses_picker_active_${index}`,
+    parentID: sessionID,
+    description: `Active task ${index}`,
+    agent: "zeus",
+    background: true,
+    state: "running",
+    revision: 1,
+    time: { created: index + 1, updated: index + 2 },
+  }))
+  const terminalTask = {
+    sessionID: "ses_picker_terminal_after_top",
+    parentID: sessionID,
+    description: "Terminal task after active page",
+    agent: "reviewer",
+    background: true,
+    state: "completed",
+    revision: 1,
+    time: { created: 20, updated: 30 },
+  }
+  const screen = await renderScreen({
+    width: 100,
+    height: 40,
+    args: { sessionID },
+    route: (url) => {
+      if (url.pathname === `/api/session/${sessionID}/subagent`) {
+        if (url.searchParams.get("cursor") === "older-terminal")
+          return json({ data: [terminalTask], summary: { total: 11, active: 10, running: 10, waiting: 0 }, cursor: { previous: "top" } })
+        return json({ data: activeTasks, summary: { total: 11, active: 10, running: 10, waiting: 0 }, cursor: { next: "older-terminal" } })
+      }
+      if (url.pathname === `/api/session/${terminalTask.sessionID}/message`) return json({ data: [], cursor: {} })
+      return route(url)
+    },
+    settle: "Message YCoding…",
+  })
+
+  try {
+    const prompt = screen.lines().findIndex((line) => line.includes("Message YCoding…"))
+    await screen.mouse.click(3, prompt)
+    screen.input.pressKey("ARROW_DOWN")
+    await waitForFrameText(screen, "Active task 0")
+    expect(screen.frame()).toContain("ACTIVE")
+    expect(screen.frame()).not.toContain("INACTIVE")
+    expect(screen.frame()).not.toContain("Terminal task after top page")
+    const olderRow = screen.lines().findIndex((line) => line.includes("+1 more"))
+    expect(olderRow).toBeGreaterThan(-1)
+    expect(screen.lines().find((line) => line.includes("⌃n older"))).toBeDefined()
+    await screen.mouse.click((screen.lines()[olderRow] ?? "").indexOf("+1 more"), olderRow)
+    await waitForFrameText(screen, "Terminal task after active page")
+    expect(screen.frame()).toContain("completed")
+    expect(screen.frame()).toContain("INACTIVE")
+  } finally {
+    await screen.dispose()
+  }
+}, 120_000)
+
+test("freezes a completed task timer while other active task timers keep advancing", async () => {
+  const created = Date.now() - 5_000
+  const finishingTask = {
+    sessionID: "ses_picker_finishing",
+    parentID: sessionID,
+    description: "Finish timer test",
+    agent: "reviewer",
+    background: true,
+    state: "running",
+    revision: 1,
+    time: { created, updated: created },
+  }
+  const ongoingTask = {
+    sessionID: "ses_picker_ongoing",
+    parentID: sessionID,
+    description: "Keep timer running",
+    agent: "explore",
+    background: true,
+    state: "running",
+    revision: 1,
+    time: { created, updated: created },
+  }
+  const currentTasks = [finishingTask, ongoingTask]
+  const screen = await renderScreen({
+    width: 220,
+    height: 55,
+    args: { sessionID },
+    route: (url) => {
+      if (url.pathname === `/api/session/${sessionID}/subagent`) {
+        const active = currentTasks.filter((task) => task.state === "running").length
+        return json({
+          data: currentTasks,
+          summary: { total: 2, active, running: active, waiting: 0 },
+          cursor: {},
+        })
+      }
+      return route(url)
+    },
+    settle: "Message YCoding…",
+  })
+
+  try {
+    await screen.waitForEventStream()
+    screen.input.pressKey("ARROW_DOWN")
+    await waitForFrameText(screen, "Finish timer test")
+    const initial = screen.lines()
+    const initialOngoing = initial.find((line) => line.includes("Keep timer running"))
+    expect(initialOngoing).toBeDefined()
+
+    finishingTask.state = "completed"
+    finishingTask.revision = 2
+    finishingTask.time.updated = Date.now()
+    screen.events.emit({
+      id: "evt_picker_task_completed",
+      created: finishingTask.time.updated,
+      type: "session.task.updated",
+      durable: { aggregateID: finishingTask.sessionID, seq: 1, version: 1 },
+      data: { sessionID: finishingTask.sessionID, change: { type: "completed" } },
+    })
+    await waitForFrameText(screen, "completed       reviewer")
+    const completedRow = screen.lines().find((line) => line.includes("completed       reviewer"))
+    expect(completedRow).toContain("Finish timer test")
+
+    expect(initialOngoing).toBeDefined()
+    await waitForRowChange(screen, "Keep timer running", initialOngoing ?? "")
+    expect(screen.lines().find((line) => line.includes("completed       reviewer"))).toBe(completedRow)
   } finally {
     await screen.dispose()
   }

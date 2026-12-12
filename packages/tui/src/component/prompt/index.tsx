@@ -63,6 +63,7 @@ import {
   yoloLevel,
   type SessionSubmissionRetry,
 } from "../../util/session-autonomy"
+import { daybreakPlan, daybreakSuccessLabel, daybreakTitle } from "../../util/session-daybreak"
 import { openBtwSession, steerBtwConclusion } from "../../util/session"
 import type { SessionAutonomyState } from "@ycoding-ai/client"
 
@@ -319,7 +320,6 @@ export function Prompt(props: PromptProps) {
   })
   const [auto, setAuto] = createSignal<AutocompleteRef>()
   const [retry, setRetry] = createSignal<SessionSubmissionRetry<PromptSubmissionPayload>>()
-  const [retryMode, setRetryMode] = createSignal<"exact" | "replaceable">()
   const [operation, setOperation] = createSignal<PromptOperation>()
   const [feedback, setFeedback] = createSignal<PromptFeedback>()
   const [missingTemporaryAttachments, setMissingTemporaryAttachments] = createSignal<string[]>([])
@@ -899,6 +899,38 @@ export function Prompt(props: PromptProps) {
         },
       },
       {
+        title: daybreakTitle(props.sessionID ? data.session.get(props.sessionID)?.daybreak : undefined),
+        name: "session.daybreak.toggle",
+        category: "Session",
+        palette: true,
+        slash: { name: "daybreak", arguments: true as const },
+        run: async (input?: string) => {
+          const sessionID = props.sessionID
+          if (!sessionID) return
+          const selected = local.model.pendingTarget(sessionID) ?? local.model.current()
+          const advertised = selected
+            ? (data.location.model.list(currentLocation.current)?.find(
+                (item) => item.providerID === selected.providerID && item.id === selected.modelID,
+              )?.daybreak ?? [])
+            : []
+          const plan = daybreakPlan({
+            current: data.session.get(sessionID)?.daybreak,
+            advertised,
+            argument: input,
+          })
+          if (plan.type === "reject") {
+            toast.show({ message: plan.message, variant: "error", duration: 3000 })
+            return
+          }
+          try {
+            await client.api.session.daybreak.set({ sessionID, daybreak: plan.daybreak })
+            toast.show({ message: daybreakSuccessLabel(plan.daybreak), variant: "success", duration: 3000 })
+          } catch (error) {
+            toast.show({ title: "Failed to change Daybreak", message: errorMessage(error), variant: "error" })
+          }
+        },
+      },
+      {
         title: "Move session",
         desc: "Move to another project dir",
         name: "session.move",
@@ -1261,7 +1293,6 @@ export function Prompt(props: PromptProps) {
               enabled: true,
               run: () => {
                 setRetry(undefined)
-                setRetryMode(undefined)
                 setFeedback({ message: "Previous submission recovery discarded" })
                 dialog.clear()
               },
@@ -1637,19 +1668,6 @@ export function Prompt(props: PromptProps) {
         agentID = "default"
       }
     }
-    // A pending explicit selection owns the next target. Await it before capturing this
-    // submission, or the draft would be admitted on the stale preference and then switch back. A
-    // failed selection admits nothing and keeps the draft and attachments.
-    const pendingError = await awaitPendingSelection()
-    if (pendingError) {
-      toast.show({
-        title: "Model switch needs attention",
-        message: errorMessage(pendingError),
-        variant: "warning",
-      })
-      finishOperation(currentOperation.id, { message: "Model switch failed · draft retained", error: true })
-      return false
-    }
     const fixedModel = btwSession()?.model
     let selectedModel = fixedModel
       ? { providerID: fixedModel.providerID, modelID: fixedModel.id }
@@ -1712,18 +1730,6 @@ export function Prompt(props: PromptProps) {
     const key = submissionKey(props.sessionID, payload)
     let retained = retry()
     if (retained && retained.key !== key) {
-      if (retryMode() !== "replaceable") {
-        setFeedback({
-          message: "Previous send is unresolved · Retry or discard it before sending this draft",
-          error: true,
-        })
-        toast.show({
-          message: "Retry the previous submission with its stable ID, or explicitly discard its recovery state.",
-          variant: "error",
-          duration: 5000,
-        })
-        return false
-      }
       const old = retained.payload.history
       if (
         old.text.trim() ||
@@ -1734,12 +1740,10 @@ export function Prompt(props: PromptProps) {
       )
         stash.push({ prompt: old })
       setRetry(undefined)
-      setRetryMode(undefined)
       retained = undefined
     }
     const submission = retainSessionSubmission(retained, key, metadata?.skills.length ?? 0, payload, props.sessionID)
     setRetry(submission)
-    setRetryMode("exact")
     const submittedRevision = draftRevision
     const sessionID = submission.sessionID
     let session = data.session.get(sessionID)
@@ -1948,6 +1952,7 @@ export function Prompt(props: PromptProps) {
         }
       }
       let phase: "skill" | "admission" | "wake" = "admission"
+      let admittedReceipt = false
       const result = await submitPromptWithSkills({
         prompt: async (resume) => {
           if (resume && options?.steerNow && status() === "running") {
@@ -2001,6 +2006,7 @@ export function Prompt(props: PromptProps) {
           )
         },
         onAdmitted: async (admitted) => {
+          admittedReceipt = true
           await retainManagedAttachments(submission, projectedPromptInput(admitted.data).files)
         },
       }).then(
@@ -2008,26 +2014,43 @@ export function Prompt(props: PromptProps) {
         (error) => ({ error, phase }) as const,
       )
       if ("error" in result) {
-        setRetryMode(result.phase === "skill" ? "replaceable" : "exact")
-        const hasAttachments = (submission.payload.files?.length ?? 0) > 0
+        const rejected =
+          result.phase === "admission" &&
+          !admittedReceipt &&
+          typeof result.error === "object" &&
+          result.error !== null &&
+          "_tag" in result.error
+            ? result.error
+            : undefined
+        const attachmentRejected =
+          rejected?._tag === "InvalidRequestError" && "field" in rejected && rejected.field === "files"
         const message =
           result.phase === "skill"
             ? "Skill activation failed · draft retained"
-            : result.phase === "admission"
-              ? "Checking whether sent · retry keeps the same prompt ID"
-              : "Prompt admitted but the wake failed · retry keeps the same prompt ID"
+            : admittedReceipt && result.phase === "admission"
+              ? "Prompt admitted but attachment retention failed · draft retained"
+              : result.phase === "wake"
+                ? "Prompt admitted but the wake failed · retry keeps the same prompt ID"
+                : rejected?._tag === "ConflictError"
+                  ? "Prompt ID conflict · draft retained"
+                  : rejected?._tag === "InvalidRequestError"
+                    ? attachmentRejected
+                      ? "Attachment rejected · draft retained"
+                      : "Prompt rejected · draft retained"
+                    : "Checking whether sent · retry keeps the same prompt ID"
         finishOperation(currentOperation.id, { message, error: true })
         toast.show({
-          title: "Failed to send prompt or activate skill",
-          message: hasAttachments
-            ? "An attachment could not be prepared or admitted. Remove it or re-paste, then retry."
-            : errorMessage(result.error),
+          title: result.phase === "skill" ? "Failed to activate skill" : "Prompt needs attention",
+          message: attachmentRejected
+            ? `${errorMessage(result.error)}. Remove or re-paste the attachment before sending this draft again.`
+            : result.phase === "admission" && !rejected && !admittedReceipt
+              ? "Admission is unresolved. Retry this draft with the same prompt ID and attachments."
+              : errorMessage(result.error),
           variant: "error",
         })
         return false
       }
       if (result.result.wakeError !== undefined) {
-        setRetryMode("exact")
         finishOperation(currentOperation.id, {
           message: "Prompt admitted but the wake failed · retry keeps the same prompt ID",
           error: true,
@@ -2040,13 +2063,13 @@ export function Prompt(props: PromptProps) {
         return false
       }
       if (pendingEditorSelection) editor.markSelectionSent()
+      local.model.commitPending(sessionID, submission.payload.model)
     }
     history.append({
       ...submission.payload.history,
       mode: currentMode,
     })
     setRetry(undefined)
-    setRetryMode(undefined)
     setFeedback(undefined)
     if (draftRevision === submittedRevision) {
       input.extmarks.clear()
@@ -2232,20 +2255,6 @@ export function Prompt(props: PromptProps) {
   }
 
   /**
-   * Waits for any in-flight explicit selection for this Session and reports its failure. A caller
-   * that captures a model target must not proceed on the stale preference, and a failed selection
-   * must not silently continue into admission or paid goal synthesis.
-   */
-  async function awaitPendingSelection(): Promise<unknown | undefined> {
-    const pending = props.sessionID ? local.model.pending(props.sessionID)?.promise : undefined
-    if (!pending) return undefined
-    return pending.then(
-      () => undefined,
-      (error: unknown) => error,
-    )
-  }
-
-  /**
    * One `/goal` contract for both the composer and the palette command. Explicit text always
    * replaces the objective, even while one is active; the bare form stops, resumes the retained
    * objective without recalculation, or asks for one. A failed calculation keeps the draft and
@@ -2301,20 +2310,6 @@ export function Prompt(props: PromptProps) {
       clearPrompt()
       DialogSessionGoal.show(dialog, sessionID, undefined, (state) => props.onAutonomyUpdated?.(sessionID, state))
       return true
-    }
-    // Explicit replacement synthesizes through the model, so it must run on the model the user
-    // selected. Bare stop/resume performs no calculation and needs no wait. A failed pending
-    // selection keeps the draft and starts no request.
-    if (action.type === "replace") {
-      const pendingError = await awaitPendingSelection()
-      if (pendingError) {
-        toast.show({
-          title: "Model switch needs attention",
-          message: errorMessage(pendingError),
-          variant: "warning",
-        })
-        return false
-      }
     }
     try {
       const payload =

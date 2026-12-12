@@ -1,4 +1,4 @@
-import type { SessionCacheDiagnostics, SessionInfo, SessionOrchestrationTask } from "@ycoding-ai/client"
+import type { SessionCacheDiagnostics, SessionOrchestrationTask } from "@ycoding-ai/client"
 import { createMemo, For, Show, createEffect, createSignal, onMount, onCleanup } from "solid-js"
 import { createStore } from "solid-js/store"
 import { TextAttributes, ScrollBoxRenderable } from "@opentui/core"
@@ -26,6 +26,7 @@ interface SubagentEntry {
   status: SessionOrchestrationTask["state"]
   model?: string
   startedAt?: number
+  endedAt?: number
   current: boolean
 }
 
@@ -63,6 +64,10 @@ export function formatSubagentElapsed(startedAt: number | undefined, now: number
   return Locale.duration(Math.max(0, now - startedAt))
 }
 
+export function formatSubagentEntryElapsed(entry: SubagentEntry, now: number) {
+  return formatSubagentElapsed(entry.startedAt, entry.endedAt ?? now)
+}
+
 export function entriesFromTasks(
   tasks: ReadonlyArray<SessionOrchestrationTask>,
   currentSessionID: string,
@@ -84,27 +89,8 @@ export function entriesFromTasks(
       status: task.state,
       model: formatSubagentModel(task.model),
       startedAt: task.time.created,
+      endedAt: isActiveSubagent(task.state) ? undefined : task.time.updated,
       current: task.sessionID === currentSessionID,
-    }))
-}
-
-export function entriesFromBtwSessions(sessions: ReadonlyArray<SessionInfo>, currentSessionID: string): SubagentEntry[] {
-  return sessions
-    .filter((session) => session.agent === "btw")
-    .toSorted((left, right) => {
-      const created = left.time.created - right.time.created
-      if (created !== 0) return created
-      return left.id.localeCompare(right.id)
-    })
-    .map((session) => ({
-      sessionID: session.id,
-      agent: "BTW",
-      title: session.title,
-      status: "completed",
-      model: formatSubagentModel(session.model),
-      startedAt: session.time.created,
-      current: session.id === currentSessionID,
-      awaitingInput: false,
     }))
 }
 
@@ -221,7 +207,8 @@ export function SubagentsTab(props: { sessionID: string }) {
   const parentID = createMemo(() => session()?.parentID ?? props.sessionID)
   const page = createMemo(() => data.session.subagent.page(parentID()))
   const pager = createMemo(() => data.session.subagent.navigation(parentID()))
-  const entries = createMemo(() => entriesFromTasks(page()?.data ?? [], route.sessionID))
+  const allEntries = createMemo(() => entriesFromTasks(page()?.data ?? [], route.sessionID))
+  const entries = createMemo(() => allEntries())
   const sections = createMemo(() => subagentSections(entries()))
   const [now, setNow] = createSignal(Date.now())
 
@@ -232,7 +219,7 @@ export function SubagentsTab(props: { sessionID: string }) {
   })
   createEffect(() => {
     if (!composer.active("subagents")) return
-    entries().forEach((entry) => void data.session.diagnostics.sync(entry.sessionID).catch(() => undefined))
+    allEntries().forEach((entry) => void data.session.diagnostics.sync(entry.sessionID).catch(() => undefined))
   })
   createEffect(() => {
     if (dimensions().width < 100 || !composer.active("subagents") || !entries().some((entry) => entry.status === "running")) return
@@ -269,7 +256,7 @@ export function SubagentsTab(props: { sessionID: string }) {
     if (selectedIdx < 0 && list.length > 0) {
       const currentIdx = list.findIndex((entry) => entry.current)
       const next = currentIdx >= 0 ? currentIdx : 0
-      selectedEntryID = list[next]!.sessionID
+      selectedEntryID = list[next].sessionID
       setStore("selected", next)
       const scrollCurrentIntoView = () => scrollToIndex(next, true)
       scrollCurrentIntoView()
@@ -303,12 +290,17 @@ export function SubagentsTab(props: { sessionID: string }) {
       label: "Subagents",
       hints: () => {
         const entry = selectedEntry()
-        if (!entry) return []
+        if (!entry)
+          return [
+            ...(pager().older ? [{ label: "⌃n", shortcut: "older", gapAfter: 3 }] : []),
+            ...(pager().newer ? [{ label: "⌃p", shortcut: "newer", gapAfter: 3 }] : []),
+            ...(pager().older || pager().newer ? [{ label: "Esc", shortcut: "close" }] : []),
+          ]
         return [
           { label: "Enter", shortcut: "attach", gapAfter: 3 },
           { label: "↑↓", shortcut: "move", gapAfter: 3 },
-          { label: "⌃x k", shortcut: "cancel", gapAfter: 4 },
-          { label: "r", shortcut: "answer", gapAfter: 3 },
+          ...(canCancelSubagent(entry.status) ? [{ label: "⌃x k", shortcut: "cancel", gapAfter: 4 }] : []),
+          ...(entry.status === "waiting" && entry.awaitingInput ? [{ label: "r", shortcut: "answer", gapAfter: 3 }] : []),
           ...(pager().older ? [{ label: "⌃n", shortcut: "older", gapAfter: 3 }] : []),
           ...(pager().newer ? [{ label: "⌃p", shortcut: "newer", gapAfter: 3 }] : []),
           { label: "Esc", shortcut: "close" },
@@ -421,7 +413,14 @@ export function SubagentsTab(props: { sessionID: string }) {
         paddingTop={2}
         ref={(value: ScrollBoxRenderable) => (scroll = value)}
       >
-        <Show when={entries().length > 0} fallback={<text fg={themeV2.text.subdued}> No subagents</text>}>
+        <Show
+          when={entries().length > 0}
+          fallback={
+            <text fg={themeV2.text.subdued}>
+              {pager().older || pager().newer ? "No subagents on this page" : "No subagents"}
+            </text>
+          }
+        >
           <For each={sections()}>
             {(section) => (
               <box flexDirection="column">
@@ -482,7 +481,7 @@ export function SubagentsTab(props: { sessionID: string }) {
                           <SubagentMetadata
                             model={entry.model}
                             cacheHit={formatSubagentCacheHit(data.session.diagnostics.get(entry.sessionID))}
-                            elapsed={formatSubagentElapsed(entry.startedAt, now())}
+                            elapsed={formatSubagentEntryElapsed(entry, now())}
                             status={entry.status === "running" ? "attached" : undefined}
                           />
                         </box>
@@ -500,20 +499,22 @@ export function SubagentsTab(props: { sessionID: string }) {
               </box>
             )}
           </For>
-          <Show when={pager().older || pager().newer}>
-            <box flexDirection="row" gap={3} paddingTop={1}>
-              <Show when={pager().newer}>
-                <text fg={themeV2.text.action.primary.default} onMouseUp={() => void data.session.subagent.loadNewer(parentID())}>
-                  newer
-                </text>
-              </Show>
-              <Show when={pager().older}>
-                <text fg={themeV2.text.action.primary.default} onMouseUp={() => void data.session.subagent.loadOlder(parentID())}>
-                  {page()?.position === "top" ? `+${Math.max(0, (page()?.summary.total ?? 0) - entries().length)} more` : "older"}
-                </text>
-              </Show>
-            </box>
-          </Show>
+        </Show>
+        <Show when={pager().older || pager().newer}>
+          <box flexDirection="row" gap={3} paddingTop={1}>
+            <Show when={pager().newer}>
+              <text fg={themeV2.text.action.primary.default} onMouseUp={() => void data.session.subagent.loadNewer(parentID())}>
+                newer
+              </text>
+            </Show>
+            <Show when={pager().older}>
+              <text fg={themeV2.text.action.primary.default} onMouseUp={() => void data.session.subagent.loadOlder(parentID())}>
+                {page()?.position === "top"
+                  ? `+${Math.max(0, (page()?.summary.total ?? 0) - (page()?.data.length ?? 0))} more`
+                  : "older"}
+              </text>
+            </Show>
+          </box>
         </Show>
       </scrollbox>
     </Show>

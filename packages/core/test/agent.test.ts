@@ -1,4 +1,5 @@
 import { describe, expect } from "bun:test"
+import matter from "gray-matter"
 import { Effect, Exit, Fiber, Layer, Scope, Stream } from "effect"
 import { TestClock } from "effect/testing"
 import { AgentV2 } from "@ycoding-ai/core/agent"
@@ -161,7 +162,7 @@ describe("AgentV2", () => {
       const agents = yield* agent.list()
       expect(agents[0]?.id).toBe(AgentV2.ID.make("god"))
       expect(agents.map((item) => String(item.id)).sort()).toEqual([
-        "TLDR",
+        "GSD",
         "architech",
         "btw",
         "compaction",
@@ -183,13 +184,13 @@ describe("AgentV2", () => {
       expect(yield* agent.get(AgentV2.ID.make("general"))).toBeUndefined()
       expect(yield* agent.get(AgentV2.ID.make("analyze"))).toBeUndefined()
       expect(yield* agent.get(AgentV2.ID.make("brainstorm"))).toBeUndefined()
-      for (const id of ["TLDR", "architech", "god", "yangi", "occam", "omoikane", "wittgenstein", "zeus"]) {
+      for (const id of ["GSD", "architech", "god", "yangi", "occam", "omoikane", "wittgenstein", "zeus"]) {
         const item = agents.find((agent) => String(agent.id) === id)
         if (!item) throw new Error(`expected built-in agent ${id}`)
         expect(item.permissions.some((rule) => rule.action === "bash" && rule.effect !== "deny")).toBe(false)
         expect(PermissionV2.evaluate("shell", "git status", item.permissions).effect).toBe("allow")
       }
-      for (const id of ["TLDR", "architech", "god", "yangi"]) {
+      for (const id of ["GSD", "architech", "god", "yangi"]) {
         const item = agents.find((agent) => String(agent.id) === id)
         if (!item) throw new Error(`expected build-equivalent agent ${id}`)
         expect(PermissionV2.evaluate("edit", "README.md", item.permissions).effect).toBe("allow")
@@ -204,6 +205,107 @@ describe("AgentV2", () => {
         expect(PermissionV2.evaluate("plan_enter", "*", item.permissions).effect).toBe("deny")
         expect(PermissionV2.evaluate("subagent", "*", item.permissions).effect).toBe("deny")
       }
+    }),
+  )
+
+  it.effect("registers GSD as a one-shot delivery agent with focused verification", () =>
+    Effect.gen(function* () {
+      const agent = yield* AgentV2.Service
+      yield* AgentPlugin.Plugin.effect(host({ agent: agentHost(agent) })).pipe(
+        Effect.provideService(Location.Service, Location.Service.of(testLocation)),
+      )
+
+      expect(yield* agent.get(AgentV2.ID.make("TLDR"))).toBeUndefined()
+      const gsd = yield* agent.resolve(AgentV2.ID.make("GSD"))
+      expect(gsd).toMatchObject({ id: "GSD", name: "GSD", mode: "primary", hidden: false })
+      if (!gsd) throw new Error("expected the GSD primary agent")
+      expect(gsd.system).toContain("You are GSD (Get shit done), a one-shot delivery agent.")
+      expect(gsd.system).toContain("root cause")
+      expect(gsd.system).toContain("highest-impact complete solution")
+      expect(gsd.system).toContain("Implement directly when that is fastest")
+      expect(gsd.system).toContain("Run independent subagent tasks in parallel")
+      expect(gsd.system).toContain("assign one writer per file or mutable resource")
+      expect(gsd.system).toContain("Use TDD when it exposes a meaningful behavioral mismatch")
+      expect(gsd.system).toContain("Never run the full test suite")
+      expect(gsd.system).toContain("focused tests")
+      expect(gsd.system).toContain("Ask the user only when truly blocked")
+      expect(gsd.system).toContain("Never overengineer")
+      expect(gsd.system).toContain("repository standards and guidelines")
+      expect(gsd.system).toContain("Verify subagent evidence")
+      expect(gsd.color).toBe("#e67e22")
+      const source = yield* Effect.promise(() =>
+        Bun.file(new URL("../src/plugin/agent/GSD.md", import.meta.url)).text(),
+      )
+      expect(source.match(/^color:\s*"(#[0-9a-fA-F]{6})"/m)?.[1]).toBe(gsd.color)
+      expect(PermissionV2.evaluate("subagent", "occam", gsd.permissions).effect).toBe("allow")
+      expect(yield* agent.resolve()).toMatchObject({ id: "god" })
+    }),
+  )
+
+  it.effect("loads each built-in's static metadata and prompt from its Markdown", () =>
+    Effect.gen(function* () {
+      const agent = yield* AgentV2.Service
+      yield* AgentPlugin.Plugin.effect(host({ agent: agentHost(agent) })).pipe(
+        Effect.provideService(Location.Service, Location.Service.of(testLocation)),
+      )
+
+      const catalog = [
+        ["GSD", "primary", 0.6, "#e67e22"],
+        ["architech", "primary", 0.5, "#3498db"],
+        ["god", "primary", 0.6, "#f1c40f"],
+        ["yangi", "primary", 0.5, "#2ecc71"],
+        ["occam", "subagent", 0.4, "#2ecc71"],
+        ["omoikane", "subagent", 0.5, "#3498db"],
+        ["wittgenstein", "subagent", 0.4, "#95a5a6"],
+        ["zeus", "subagent", 0.6, "#f1c40f"],
+      ] as const
+      for (const [id, mode, temperature, color] of catalog) {
+        const item = yield* agent.get(AgentV2.ID.make(id))
+        if (!item?.system) throw new Error(`expected ${id} with a system prompt`)
+        const source = yield* Effect.promise(() =>
+          Bun.file(new URL(`../src/plugin/agent/${id}.md`, import.meta.url)).text(),
+        )
+        const markdown = matter(source)
+        expect(item).toMatchObject({ id, mode, color, request: { body: { temperature } } })
+        expect(markdown.data).toMatchObject({
+          description: item.description,
+          mode,
+          color,
+          request: { body: { temperature } },
+        })
+        expect(markdown.data.permissions).toBeUndefined()
+        expect(item.system.startsWith("YCoding is the terminal-first V2 runtime")).toBe(true)
+        expect(item.system.split(markdown.content.trim())).toHaveLength(2)
+        expect(PermissionV2.evaluate("read", ".env", item.permissions).effect).toBe("ask")
+        expect(PermissionV2.evaluate("read", ".env.example", item.permissions).effect).toBe("allow")
+        expect(PermissionV2.evaluate("external_directory", "/outside", item.permissions).effect).toBe("ask")
+        expect(PermissionV2.evaluate("plan_exit", "*", item.permissions).effect).toBe("deny")
+        expect(PermissionV2.evaluate("subagent", "zeus", item.permissions).effect).toBe(
+          mode === "primary" ? "allow" : "deny",
+        )
+      }
+    }),
+  )
+
+  it.effect("shares bounded-search guidance without duplicating GSD's instruction", () =>
+    Effect.gen(function* () {
+      const agent = yield* AgentV2.Service
+      yield* AgentPlugin.Plugin.effect(host({ agent: agentHost(agent) })).pipe(
+        Effect.provideService(Location.Service, Location.Service.of(testLocation)),
+      )
+
+      const guidance =
+        "Bound repository searches by scope and output; reuse settled results, pivot a missing broad search to a likely file, symbol, caller, or directory, and repeat reads only for changed inputs or new evidence."
+      for (const id of ["zeus", "GSD", "architech", "god", "yangi", "occam", "omoikane", "wittgenstein"]) {
+        const item = yield* agent.get(AgentV2.ID.make(id))
+        if (!item?.system) throw new Error(`expected ${id} with a system prompt`)
+        expect(item.system.split(guidance)).toHaveLength(2)
+        expect(item.system.indexOf(guidance)).toBeLessThan(item.system.indexOf("You are "))
+      }
+      const source = yield* Effect.promise(() =>
+        Bun.file(new URL("../src/plugin/agent/GSD.md", import.meta.url)).text(),
+      )
+      expect(source).not.toContain("Never repeat a settled search or tool call without changed input")
     }),
   )
 
@@ -236,7 +338,7 @@ describe("AgentV2", () => {
         description:
           "Calm, sovereign, evidence-led builder that identifies the real need, corrects false premises, and delivers exceptional work.",
         mode: "primary",
-        request: { body: { temperature: 0.2 } },
+        request: { body: { temperature: 0.6 } },
         color: "#f1c40f",
       })
       expect(god.permissions).toEqual([
@@ -261,7 +363,7 @@ describe("AgentV2", () => {
         description:
           "Evidence-led autonomous implementer that corrects false premises and completes one bounded task with exceptional quality.",
         mode: "subagent",
-        request: { body: { temperature: 0.2 } },
+        request: { body: { temperature: 0.6 } },
         color: "#f1c40f",
       })
       expect(PermissionV2.evaluate("shell", "git status", zeus.permissions).effect).toBe("allow")
@@ -282,7 +384,7 @@ describe("AgentV2", () => {
         ),
       )
 
-      for (const id of ["TLDR", "architech", "god", "yangi", "occam", "omoikane", "wittgenstein", "zeus"]) {
+      for (const id of ["GSD", "architech", "god", "yangi", "occam", "omoikane", "wittgenstein", "zeus"]) {
         const item = yield* agent.get(AgentV2.ID.make(id))
         if (!item?.system) throw new Error(`expected built-in agent ${id} with a system prompt`)
         expect(item.system).toContain(
@@ -347,6 +449,8 @@ describe("AgentV2", () => {
       expect(compaction.system).toContain("skill")
       expect(compaction.system).toContain("Do not answer the conversation")
       expect(goal.system).toContain("observable completion condition")
+      expect(goal.system).toContain("user-proxy steer")
+      expect(goal.system).toContain("Never grant or imply human approval")
       expect(goal.system).toContain("Output exactly one concise imperative sentence")
       expect(summary.system).toContain("two or three first-person sentences")
       expect(summary.system).toContain("preserve it verbatim")

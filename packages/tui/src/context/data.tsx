@@ -1003,6 +1003,10 @@ export const { use: useData, provider: DataProvider } = createSimpleContext({
             })
           })
           break
+        case "session.daybreak.set":
+          if (store.session.info[event.data.sessionID])
+            setStore("session", "info", event.data.sessionID, "daybreak", event.data.daybreak)
+          break
         case "todo.updated":
           setStore("session", "todo", event.data.sessionID, reconcile(event.data.todos))
           break
@@ -1599,7 +1603,7 @@ export const { use: useData, provider: DataProvider } = createSimpleContext({
     }
 
     const result = {
-      on: client.event.on,
+      on: client.event.on ?? (() => () => {}),
       listen: client.event.listen,
       session: {
         list() {
@@ -2180,6 +2184,14 @@ export const { use: useData, provider: DataProvider } = createSimpleContext({
         if (details.type === "server.connected") {
           const mutations = new Map<string, DataSessionStatus>()
           activeSnapshot = mutations
+          // Durable task state is broader than execution activity: waiting and cancelling children
+          // remain active while absent from the execution snapshot. Refresh every resident parent
+          // after reconnect instead of leaving its cached summary dependent on a running child.
+          void Promise.all(
+            Object.keys(store.session.subagent).map((parentID) =>
+              result.session.subagent.sync(parentID).catch(() => undefined),
+            ),
+          )
           void client.api.session
             .active()
             .then(async (active) => {

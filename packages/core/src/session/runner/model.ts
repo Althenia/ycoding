@@ -5,7 +5,9 @@ import { Model } from "@ycoding-ai/ai";
 // ast-grep-ignore: no-star-import
 import * as AnthropicMessages from "@ycoding-ai/ai/protocols/anthropic-messages";
 // ast-grep-ignore: no-star-import
-import * as OpenAICompatibleChat from "@ycoding-ai/ai/protocols/openai-compatible-chat";
+import * as OpenAICompatibleChat from "@ycoding-ai/ai/protocols/openai-compatible-chat"
+// ast-grep-ignore: no-star-import
+import * as OpenAICompatibleResponses from "@ycoding-ai/ai/protocols/openai-compatible-responses";
 // ast-grep-ignore: no-star-import
 import * as OpenAIResponses from "@ycoding-ai/ai/protocols/openai-responses";
 import { Auth, type AnyRoute } from "@ycoding-ai/ai/route";
@@ -188,18 +190,21 @@ const providerOptions = (
   return undefined;
 };
 
+const normalizeVariant = (variantID: ModelV2.VariantID | undefined) =>
+  variantID === "default" || variantID === "none" ? undefined : variantID;
+
 export const withVariant = (
   model: ModelV2.Info,
   variantID: ModelV2.VariantID | undefined,
 ): Effect.Effect<ModelV2.Info, VariantUnavailableError> => {
-  const id = variantID === "default" ? undefined : variantID;
+  const id = normalizeVariant(variantID);
   const variant = model.variants?.find((item) => item.id === id);
-  if (!variant && variantID !== undefined && variantID !== "default")
+  if (!variant && id !== undefined)
     return Effect.fail(
       new VariantUnavailableError({
         providerID: model.providerID,
         modelID: model.id,
-        variant: variantID,
+        variant: id,
       }),
     );
   return Effect.succeed(
@@ -322,8 +327,13 @@ export const fromCatalogModel = (
     packageName === "@ai-sdk/openai-compatible" &&
     typeof resolved.settings?.baseURL === "string"
   ) {
+    const api = resolved.api ?? resolved.settings?.api
+    const route =
+      api === "responses"
+        ? OpenAICompatibleResponses.route
+        : OpenAICompatibleChat.route
     return Effect.succeed(
-      withDefaults(resolved, OpenAICompatibleChat.route)
+      withDefaults(resolved, route)
         .with({ auth: key === undefined ? Auth.none : Auth.bearer(key) })
         .model({ id: resolved.modelID ?? resolved.id }),
     );
@@ -463,9 +473,21 @@ export const resolve = (
 ) =>
   withVariant(model, session.model?.variant).pipe(
     Effect.flatMap((model) =>
-      fromCatalogModel(model, credential, dependencies, connection),
+      fromCatalogModel(withDaybreak(model, session.daybreak, credential), credential, dependencies, connection),
     ),
   );
+
+const withDaybreak = (
+  model: ModelV2.Info,
+  daybreak: SessionSchema.Info["daybreak"],
+  credential: Credential.Value | undefined,
+) => {
+  if (daybreak === undefined || !OpenAICodex.isChatGPT(credential)) return model;
+  if (!model.daybreak?.includes(daybreak)) return model;
+  return produce(model, (draft) => {
+    draft.body = ProviderV2.mergeOverlay(draft.body, { access_programs: { cyber: daybreak } });
+  });
+};
 
 export const supported = (model: ModelV2.Info) => Boolean(model.package);
 
@@ -518,21 +540,20 @@ const layer = Layer.effect(
           },
           connection,
         );
+        const variant = normalizeVariant(session.model?.variant);
         return {
           model,
           ref: ModelV2.Ref.make({
             id: selected.id,
             providerID: selected.providerID,
-            ...(session.model?.variant === undefined
-              ? {}
-              : { variant: session.model.variant }),
+            ...(variant === undefined ? {} : { variant }),
           }),
           cost: selected.cost,
           connectionIdentityDigest: digest({
             provider: selected.providerID,
             model: selected.id,
             apiModel: selected.modelID ?? selected.id,
-            variant: session.model?.variant,
+            variant,
             route: model.route.id,
             endpoint: normalizeEndpoint(model.route.endpoint.baseURL),
             organization:

@@ -45,6 +45,8 @@ Supported project resource domains are:
 - terminal themes.
 - custom guardrail rule files.
 
+Maintained built-in agent Markdown frontmatter is the source for each built-in's description, mode, color, and request temperature. Visible primary and subagent built-ins use role-specific temperatures from 0.4 to 0.6. Effective permissions remain runtime defaults and policies, not agent-file frontmatter. Configured Markdown agents continue to use the normal configuration merge.
+
 There is no generic `.ycoding/tool` loader. Custom tools must be provided by a plugin or MCP server.
 
 ## Built-in workspace memory
@@ -52,6 +54,8 @@ There is no generic `.ycoding/tool` loader. Custom tools must be provided by a p
 The built-in `memory` tool stores explicit folder-scoped knowledge outside repository resource discovery. Configure it through the runtime `memory` object; it does not scan `.ycoding` for concepts or automatically load knowledge as instructions. Its actions are `status`, `list`, `search`, `read`, `write`, and offline `graph` export. See [Workspace knowledge memory](./memory.md) for storage, format, permissions, and update semantics.
 
 ## Built-in ntfy attention notifications
+
+The provider-visible `task_complete` tool records an explicit local completion signal after the agent verifies its work. It has no input, remote configuration, HTTP request, or external permission; its successful durable tool call can trigger the TUI completion alert after root settlement if no child task or root-owned background shell remains active. Do not call it for idle, partial results, or routine progress. The remote `ntfy` tool is a separate optional delivery path.
 
 The built-in provider-visible `ntfy` tool is configured in the Location's runtime configuration; it is not a repository resource file. Configure it as:
 
@@ -194,6 +198,8 @@ The body is stored as `system`.
 - `all`: available in both contexts.
 
 An omitted mode preserves a built-in mode or uses the runtime default for a new agent.
+
+The maintained primary catalog includes `GSD`, `architech`, `god`, and `yangi`; `god` is the default. `GSD` (Get shit done) implements the smallest complete root-cause fix directly when fastest, delegates independent work in parallel when useful, and verifies it with focused tests and required affected checks. See [Built-in agents](./runtime.md#built-in-agents) for roles and permission boundaries. Configure `{"default_agent": "GSD"}` in JSON to select it by default.
 
 ## Commands
 
