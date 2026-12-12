@@ -75,6 +75,113 @@ const BANNED: [&str; 7] = [
 ];
 
 #[compio::test]
+async fn directly_watched_task_has_one_result_for_work_and_task_settlement() {
+    fixture!(sessions, messenger, router, _host, _feed, "ses_parent" => "ses_watched");
+    let connection = Connection::new("watched", Some("thr_task_1"));
+    subscribe(&router, &connection.context, "watched", "ses_watched", &[]).await;
+    for (id, kind, fields) in [
+        (
+            "evt_receipt",
+            "session.work.completed.1",
+            r#"{"sessionID":"ses_watched","inputID":"msg_child","assistantMessageID":"msg_final"}"#,
+        ),
+        (
+            "evt_terminal",
+            "session.task.updated.1",
+            r#"{"sessionID":"ses_watched","change":{"type":"completed"}}"#,
+        ),
+    ] {
+        sessions
+            .publish(NewEvent {
+                id: id.into(),
+                aggregate_id: "ses_watched".into(),
+                created: crate::ids::now_millis(),
+                type_: kind.into(),
+                data: parse_json(fields).unwrap(),
+            })
+            .await
+            .unwrap();
+    }
+    wait_for("both terminal frames", || async {
+        connection.frames() == 2
+    })
+    .await;
+    wait_for_sent(&messenger, 1).await;
+    let messages = sent_texts(&messenger);
+    assert_eq!(messages.len(), 1);
+    assert!(messages[0].contains("verified complete"));
+    assert!(!messages[0].contains("subagent completed"));
+    router.shutdown().await;
+}
+
+#[compio::test]
+async fn direct_watch_wakes_for_an_ordinary_reply_without_certifying_work() {
+    let fixture = crate::production::tests::fixture("{}", "{}");
+    let sessions = fixture.sessions();
+    let client = fixture.client();
+    let messenger = MockMessenger::new();
+    let host = HostFixture::new().await;
+    let router = DotEventRouter::with_messenger(
+        Feed::attach(&client),
+        sessions.clone(),
+        Some(messenger.clone()),
+        Some(host.host.clone()),
+    );
+    assert!(router.0.store_client.set(client).is_ok());
+    let connection = Connection::new("reply", Some("thr_task_1"));
+    subscribe(&router, &connection.context, "reply", "ses_one", &[]).await;
+    super::super::reply::tests::reply(
+        &sessions,
+        r#"{"assistantMessageID":"msg_out","ordinal":0,"text":"Hello!"}"#,
+    )
+    .await;
+    wait_for_sent(&messenger, 1).await;
+    let messages = sent_texts(&messenger);
+    assert_eq!(messages.len(), 1);
+    assert!(messages[0].contains("reply available"));
+    assert!(messages[0].contains("session_messages"));
+    assert!(!messages[0].contains("complete"));
+    router.shutdown().await;
+}
+
+#[compio::test]
+async fn profiles_are_advertised_validated_and_part_of_route_identity() {
+    fixture!(_sessions, _messenger, router, _host, _feed, "ses_profiles");
+    let definition = definitions_for(true)
+        .into_iter()
+        .find(|d| d.name.as_str() == Some("events_subscribe"))
+        .unwrap();
+    let properties = get(&definition.input_schema, "properties").unwrap();
+    let profile = get(properties, "profile").unwrap();
+    assert_eq!(
+        get(profile, "enum"),
+        Some(&parse_json(r#"["supervisor","decisions","milestones","verbose"]"#).unwrap())
+    );
+    let conn = Connection::new("profiles", Some("thr_task_1"));
+    let request = |name: &str| ("profile", JsonValue::String(name.into()));
+    let first = structured(subscribe(&router, &conn.context, "one", "ses_profiles", &[]).await);
+    assert_eq!(text(get(&first, "profile")), Some("supervisor"));
+    let same = structured(
+        subscribe(
+            &router,
+            &conn.context,
+            "two",
+            "ses_profiles",
+            &[request("supervisor")],
+        )
+        .await,
+    );
+    assert_eq!(get(&first, "subscriptionID"), get(&same, "subscriptionID"));
+    for (id, name) in [("one", "verbose"), ("three", "unknown")] {
+        let rejected =
+            subscribe(&router, &conn.context, id, "ses_profiles", &[request(name)]).await;
+        assert!(super::delivery::is_error(&rejected));
+    }
+    assert_eq!(subscriptions(&router, &conn.context).await.len(), 1);
+    router.shutdown().await;
+}
+
+#[compio::test]
 async fn completion_wake_is_a_short_label_with_one_next_action_and_a_reference_line() {
     fixture!(sessions, messenger, router, _host, _feed, "ses_present");
     let ctx = StdioContext {
@@ -87,7 +194,10 @@ async fn completion_wake_is_a_short_label_with_one_next_action_and_a_reference_l
         &ctx,
         "req-present",
         "ses_present",
-        &[target("current")],
+        &[
+            target("current"),
+            ("profile", JsonValue::String("verbose".into())),
+        ],
     )
     .await;
     super::delivery::complete(&sessions, "evt_present_done", "ses_present").await;
@@ -106,6 +216,77 @@ async fn completion_wake_is_a_short_label_with_one_next_action_and_a_reference_l
     for banned in BANNED {
         assert!(!body.contains(banned), "{banned} leaked into {body}");
     }
+    router.shutdown().await;
+}
+
+#[compio::test]
+async fn supervisor_does_not_wake_for_an_already_settled_request() {
+    fixture!(_sessions, messenger, router, _host, feed, "ses_settled");
+    let pending = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let seen = pending.clone();
+    let router = router.with_pending_reader(Arc::new(move |_, _, _| {
+        if !seen.load(Ordering::Acquire) {
+            return vec![];
+        }
+        vec![PendingDecision {
+            session_id: "ses_settled".into(),
+            request_id: "per_open".into(),
+            parent_session_id: None,
+            kind: "permission",
+            summary: "Permission".into(),
+            follow_up_tools: vec![],
+            is_question_form: false,
+        }]
+    }));
+    let connection = Connection::new("settled", Some("thr_task_1"));
+    subscribe(&router, &connection.context, "settled", "ses_settled", &[]).await;
+    permission_asked(&feed, "evt_closed", "ses_settled", "per_closed");
+    pending.store(true, Ordering::Release);
+    permission_asked(&feed, "evt_open", "ses_settled", "per_open");
+    wait_for("both requests mirrored", || async {
+        connection.frames() == 2
+    })
+    .await;
+    wait_for_sent(&messenger, 1).await;
+    let bodies = sent_texts(&messenger);
+    assert_eq!(bodies.len(), 1);
+    assert!(!bodies[0].contains("per_closed"));
+    assert!(bodies[0].contains("per_open"));
+    router.shutdown().await;
+}
+
+#[compio::test]
+async fn busy_thread_batches_open_decisions_and_discards_cancelled_requests() {
+    fixture!(_sessions, messenger, router, _host, feed, "ses_busy");
+    let connection = Connection::new("busy", Some("thr_task_1"));
+    subscribe(&router, &connection.context, "busy", "ses_busy", &[]).await;
+    messenger.send_outcomes.lock().unwrap().push_back((
+        Duration::from_millis(100),
+        Err(MessengerError::busy("turn already active")),
+    ));
+    permission_asked(&feed, "evt_b1", "ses_busy", "per_old");
+    wait_for("first send", || async { !messenger.attempts().is_empty() }).await;
+    feed.publish(Ephemeral {
+        id: "evt_cancel".into(),
+        created: crate::ids::now_millis(),
+        session: Some(session::Id::new("ses_busy").unwrap()),
+        location: None,
+        metadata: None,
+        data: Data::PermissionCancelled(Box::new(
+            permission::CancelledData::decode(
+                &parse_json(r#"{"sessionID":"ses_busy","requestID":"per_old"}"#).unwrap(),
+            )
+            .unwrap(),
+        )),
+    });
+    permission_asked(&feed, "evt_b2", "ses_busy", "per_new");
+    permission_asked(&feed, "evt_b3", "ses_busy", "per_other");
+    wait_for("raw frames", || async { connection.frames() == 4 }).await;
+    wait_for_sent(&messenger, 1).await;
+    let bodies = sent_texts(&messenger);
+    assert_eq!(bodies.len(), 1);
+    assert!(!bodies[0].contains("per_old"));
+    assert!(bodies[0].contains("per_new") && bodies[0].contains("per_other"));
     router.shutdown().await;
 }
 
@@ -286,6 +467,7 @@ async fn unchanged_board_updates_are_suppressed_and_real_changes_stay_concise() 
             "events_subscribe",
             ObjectEncoder::new()
                 .field("requestID", "req-board-wide")
+                .field("profile", "verbose")
                 .field("target", "current")
                 .field(
                     "events",
@@ -340,6 +522,7 @@ async fn board_updates_are_never_suppressed_when_the_board_cannot_be_read() {
             "events_subscribe",
             ObjectEncoder::new()
                 .field("requestID", "req-blind")
+                .field("profile", "verbose")
                 .field("target", "current")
                 .field(
                     "events",
@@ -371,6 +554,7 @@ async fn a_replayed_feed_event_wakes_once() {
         "events_subscribe",
         ObjectEncoder::new()
             .field("requestID", "req-replay")
+            .field("profile", "verbose")
             .field("target", "current")
             .field(
                 "events",

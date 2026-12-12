@@ -3,6 +3,9 @@ use super::{
     native_events,
 };
 mod present;
+mod reply;
+mod wake;
+use wake::{Profile, ThreadQueue};
 
 use crate::connector::mcp::direct_outcome;
 use maitake_sync::WaitQueue;
@@ -424,6 +427,7 @@ enum SubscriptionDelivery {
     DotThread {
         target: String,
         resolved_thread_id: String,
+        profile: Profile,
     },
     Mcp {
         connection_id: String,
@@ -449,13 +453,15 @@ impl SubscriptionFingerprint {
                 (
                     SubscriptionDelivery::DotThread {
                         resolved_thread_id: left,
+                        profile: left_profile,
                         ..
                     },
                     SubscriptionDelivery::DotThread {
                         resolved_thread_id: right,
+                        profile: right_profile,
                         ..
                     },
-                ) => left == right,
+                ) => left == right && left_profile == right_profile,
                 (
                     SubscriptionDelivery::Mcp {
                         connection_id: left,
@@ -481,20 +487,10 @@ fn wake_required_failure(reason: Option<&str>) -> external::Outcome {
     failed(WAKE_UNSUPPORTED_CODE, &message)
 }
 
-struct CancelOnDrop(watch::Sender<bool>);
-
-impl Drop for CancelOnDrop {
-    fn drop(&mut self) {
-        let _ = self.0.send_replace(true);
-    }
-}
-
-struct QueuedWake {
-    payload: JsonValue,
-}
-
 #[derive(Default)]
 struct DeliveryStats {
+    suppressed: u64,
+    coalesced: u64,
     transport_sent: u64,
     host_received: u64,
     recipient_woke: u64,
@@ -536,8 +532,7 @@ struct SubscriptionEntry {
     recent_keys: BTreeSet<DedupKey>,
     recent_order: VecDeque<DedupKey>,
     mcp_push: Option<StdioPush>,
-    sender: Option<async_channel::Sender<QueuedWake>>,
-    _cancel: Option<CancelOnDrop>,
+    reply_check: Option<ycoding_core::exec::TaskHandle<()>>,
 }
 
 impl SubscriptionEntry {
@@ -593,6 +588,7 @@ impl SubscriptionEntry {
             SubscriptionDelivery::DotThread {
                 target,
                 resolved_thread_id,
+                profile,
             } => {
                 let instructions = if has_pending {
                     PENDING_SUBSCRIPTION_INSTRUCTIONS
@@ -600,6 +596,9 @@ impl SubscriptionEntry {
                     SUBSCRIPTION_INSTRUCTIONS
                 };
                 encoder = encoder
+                    .field("profile", profile.name())
+                    .field("suppressedCount", &(self.stats.suppressed as f64))
+                    .field("coalescedCount", &(self.stats.coalesced as f64))
                     .field("target", target.as_str())
                     .field("resolvedThreadID", resolved_thread_id.as_str())
                     .field(
@@ -744,6 +743,7 @@ pub(crate) fn board_reader(runtime: ycoding_core::coordination::runtime::Runtime
 
 #[derive(Default)]
 struct RouterState {
+    threads: BTreeMap<String, ThreadQueue>,
     subscriptions: BTreeMap<String, SubscriptionEntry>,
     by_request: BTreeMap<String, String>,
     unsubscribed_requests: BTreeMap<String, (String, bool)>,
@@ -793,9 +793,28 @@ impl RouterState {
     }
 
     fn remove_subscription(&mut self, id: &str) -> bool {
-        let removed = self.subscriptions.remove(id).is_some();
+        let Some(removed) = self.subscriptions.remove(id) else {
+            return false;
+        };
+        if let SubscriptionDelivery::DotThread {
+            resolved_thread_id, ..
+        } = removed.fingerprint.delivery
+        {
+            let shared = self.subscriptions.values().any(|entry| {
+                matches!(&entry.fingerprint.delivery,
+                    SubscriptionDelivery::DotThread { resolved_thread_id: other, .. }
+                    if other == &resolved_thread_id)
+            });
+            if shared {
+                if let Some(queue) = self.threads.get_mut(&resolved_thread_id) {
+                    queue.unsubscribe(id);
+                }
+            } else {
+                self.threads.remove(&resolved_thread_id);
+            }
+        }
         self.by_request.retain(|_, subscription| subscription != id);
-        removed
+        true
     }
 
     fn track_question_form(&mut self, form_id: String) {
@@ -1050,6 +1069,7 @@ impl DotEventRouter {
             .state
             .lock()
             .unwrap_or_else(|error| error.into_inner());
+        state.threads.clear();
         state.subscriptions.clear();
         state.by_request.clear();
         state.unsubscribed_requests.clear();
@@ -1128,6 +1148,9 @@ impl DotEventRouter {
                 .lock()
                 .unwrap_or_else(|error| error.into_inner());
             state.retire_closed_connections();
+            for queue in state.threads.values_mut() {
+                queue.observe(&mapped);
+            }
             state.subscriptions.values().any(|sub| {
                 matches_filter(
                     &mapped,
@@ -1151,7 +1174,12 @@ impl DotEventRouter {
                 .state
                 .lock()
                 .unwrap_or_else(|error| error.into_inner());
-            for sub in state.subscriptions.values_mut() {
+            let RouterState {
+                subscriptions,
+                threads,
+                ..
+            } = &mut *state;
+            for sub in subscriptions.values_mut() {
                 if !matches_filter(
                     &mapped,
                     &chain,
@@ -1184,7 +1212,9 @@ impl DotEventRouter {
                         }
                     }
                     SubscriptionDelivery::DotThread {
-                        resolved_thread_id, ..
+                        resolved_thread_id,
+                        profile,
+                        ..
                     } => {
                         if let Some(push) = sub.mcp_push.clone()
                             && push.is_open()
@@ -1193,33 +1223,8 @@ impl DotEventRouter {
                                 format_mcp_notification(&sub.id, &mapped, sub_seq, &presentation);
                             mcp_deliveries.push((sub.id.clone(), push, frame, false));
                         }
-                        let Some(sender) = sub.sender.as_ref() else {
-                            continue;
-                        };
-                        let client_message_id = format!("evw-{}-{sub_seq}", sub.id);
-                        let payload = ObjectEncoder::new()
-                            .field(
-                                "params",
-                                &ObjectEncoder::new()
-                                    .field("threadID", resolved_thread_id.as_str())
-                                    .finish(),
-                            )
-                            .field(
-                                "payload",
-                                &ObjectEncoder::new()
-                                    .field(
-                                        "text",
-                                        presentation.with_references(&mapped, sub_seq).as_str(),
-                                    )
-                                    .field("clientMessageID", client_message_id.as_str())
-                                    .field("mode", "queue")
-                                    .finish(),
-                            )
-                            .finish();
-                        if let Err(async_channel::TrySendError::Full(_)) =
-                            sender.try_send(QueuedWake { payload })
-                        {
-                            sub.last_error = Some("delivery queue full".to_owned());
+                        if let Some(queue) = threads.get_mut(resolved_thread_id) {
+                            queue.route(&self.0, sub, *profile, &mapped, &presentation);
                         }
                     }
                 }
@@ -1477,6 +1482,7 @@ impl DotEventRouter {
                 "includeDescendants",
                 "events",
                 "target",
+                "profile",
                 "delivery",
                 "requireWake",
             ],
@@ -1502,7 +1508,14 @@ impl DotEventRouter {
             Ok(events) => events,
             Err(message) => return invalid(message),
         };
+        let profile = match Profile::parse(get(arguments, "profile")) {
+            Some(profile) => profile,
+            None => return invalid("profile must be supervisor, decisions, milestones or verbose"),
+        };
         if let Some(delivery) = get(arguments, "delivery") {
+            if get(arguments, "profile").is_some() {
+                return invalid("profile is only for Dot thread delivery");
+            }
             return match text(get(delivery, "mode")) {
                 Some("mcp") => {
                     if let Err(message) = check_object_keys(delivery, &["mode"]) {
@@ -1577,6 +1590,16 @@ impl DotEventRouter {
         };
         match self.resolve_target(&target, context).await {
             Ok(resolved_thread_id) => {
+                let events = if profile == Profile::Verbose
+                    && !matches!(get(arguments, "events"), Some(JsonValue::Array(list)) if !list.is_empty())
+                {
+                    SUPPORTED_EVENTS
+                        .iter()
+                        .map(|(name, _)| (*name).to_owned())
+                        .collect()
+                } else {
+                    events
+                };
                 self.register_subscription(
                     request_id,
                     SubscriptionFingerprint {
@@ -1586,6 +1609,7 @@ impl DotEventRouter {
                         delivery: SubscriptionDelivery::DotThread {
                             target,
                             resolved_thread_id,
+                            profile,
                         },
                     },
                     context.push.clone().filter(StdioPush::is_open),
@@ -1679,30 +1703,20 @@ impl DotEventRouter {
             return completed(existing.encode_with_pending(Some(&pending)));
         }
         let id = format!("evsub_{}", self.0.next_id.fetch_add(1, Ordering::Relaxed));
-        let (sender, cancel) = match (&fingerprint.delivery, self.0.messenger.clone()) {
-            (
-                SubscriptionDelivery::DotThread {
-                    resolved_thread_id, ..
-                },
-                Some(messenger),
-            ) => {
-                let (tx, rx) = async_channel::bounded(SUBSCRIPTION_QUEUE_CAPACITY);
-                let (cancel_tx, cancel_rx) = watch::channel(false);
-                ycoding_core::exec::spawn(run_subscription_worker(SubscriptionWorker {
-                    weak: Arc::downgrade(&self.0),
-                    subscription_id: id.clone(),
-                    resolved_thread_id: resolved_thread_id.clone(),
-                    messenger,
-                    retry_delays: self.0.retry_delays.clone(),
-                    stopped: self.0.stop.subscribe(),
-                    cancel: cancel_rx,
-                    rx,
-                }))
-                .detach();
-                (Some(tx), Some(CancelOnDrop(cancel_tx)))
-            }
-            _ => (None, None),
-        };
+        if let (
+            SubscriptionDelivery::DotThread {
+                resolved_thread_id, ..
+            },
+            Some(messenger),
+        ) = (&fingerprint.delivery, &self.0.messenger)
+        {
+            state
+                .threads
+                .entry(resolved_thread_id.clone())
+                .or_insert_with(|| {
+                    ThreadQueue::new(&self.0, resolved_thread_id.clone(), messenger.clone())
+                });
+        }
         let entry = SubscriptionEntry {
             id: id.clone(),
             fingerprint,
@@ -1713,8 +1727,7 @@ impl DotEventRouter {
             recent_keys: BTreeSet::new(),
             recent_order: VecDeque::new(),
             mcp_push,
-            sender,
-            _cancel: cancel,
+            reply_check: None,
         };
         let encoded = entry.encode_with_pending(Some(&pending));
         state.subscriptions.insert(id.clone(), entry);
@@ -2314,6 +2327,7 @@ pub fn definitions_for(has_dot_delivery: bool) -> Vec<ToolDefinition> {
                     ("sessionID", session_schema()),
                     ("includeDescendants", bool_schema()),
                     ("events", events_array_schema.clone()),
+                    ("profile", Profile::schema()),
                     ("target", text_schema(256)),
                     ("delivery", delivery_schema),
                     ("requireWake", bool_schema()),
@@ -2401,170 +2415,6 @@ async fn wait_for_thread_idle(
             Err(async_broadcast::RecvError::Closed) => {
                 std::future::pending::<()>().await;
                 return;
-            }
-        }
-    }
-}
-
-struct SubscriptionWorker {
-    weak: std::sync::Weak<RouterInner>,
-    subscription_id: String,
-    resolved_thread_id: String,
-    messenger: Arc<dyn DotMessenger>,
-    retry_delays: Vec<Duration>,
-    stopped: watch::Receiver<bool>,
-    cancel: watch::Receiver<bool>,
-    rx: async_channel::Receiver<QueuedWake>,
-}
-
-async fn run_subscription_worker(worker: SubscriptionWorker) {
-    let SubscriptionWorker {
-        weak,
-        subscription_id,
-        resolved_thread_id,
-        messenger,
-        retry_delays,
-        stopped,
-        cancel,
-        rx,
-    } = worker;
-    let mut turn_idle = messenger.subscribe_turn_idle();
-    loop {
-        if *stopped.borrow() || *cancel.borrow() {
-            break;
-        }
-        let wake = {
-            use futures_util::FutureExt;
-            let mut stop = std::pin::pin!(stopped.changed().fuse());
-            let mut cancel_fut = std::pin::pin!(cancel.changed().fuse());
-            let mut recv = std::pin::pin!(rx.recv().fuse());
-            futures_util::select_biased! {
-                _ = stop => break,
-                _ = cancel_fut => break,
-                next = recv => match next {
-                    Ok(wake) => wake,
-                    Err(_) => break,
-                },
-            }
-        };
-        let mut transient_attempt = 0usize;
-        let mut busy_attempt = 0usize;
-        loop {
-            if *stopped.borrow() || *cancel.borrow() {
-                return;
-            }
-            let Some(inner) = weak.upgrade() else {
-                return;
-            };
-            let active = inner
-                .state
-                .lock()
-                .unwrap_or_else(|error| error.into_inner())
-                .subscriptions
-                .contains_key(&subscription_id);
-            if !active {
-                return;
-            }
-            if let Some(receiver) = turn_idle.as_mut() {
-                while receiver.try_recv().is_ok() {}
-            }
-            let outcome = classify_send_result(
-                messenger
-                    .call(conversation::Operation::Send, wake.payload.clone())
-                    .await,
-            );
-            let now = crate::ids::now_millis();
-            enum NextAction {
-                Done,
-                RetryTransient,
-                WaitBusy,
-            }
-            let action = {
-                let mut state = inner
-                    .state
-                    .lock()
-                    .unwrap_or_else(|error| error.into_inner());
-                match outcome {
-                    DeliveryOutcome::Delivered(admission) => {
-                        if let Some(sub) = state.subscriptions.get_mut(&subscription_id) {
-                            sub.stats.admitted(admission, now);
-                            sub.last_error = None;
-                        }
-                        NextAction::Done
-                    }
-                    DeliveryOutcome::Unknown => {
-                        if let Some(sub) = state.subscriptions.get_mut(&subscription_id) {
-                            sub.stats.admission_unknown(now);
-                            sub.last_error = Some("delivery admission unknown".to_owned());
-                        }
-                        NextAction::Done
-                    }
-                    DeliveryOutcome::Busy(error) => {
-                        if let Some(sub) = state.subscriptions.get_mut(&subscription_id) {
-                            sub.last_error = Some(error);
-                            NextAction::WaitBusy
-                        } else {
-                            NextAction::Done
-                        }
-                    }
-                    DeliveryOutcome::Rejected(error) => {
-                        if let Some(sub) = state.subscriptions.get_mut(&subscription_id) {
-                            sub.last_error = Some(error);
-                        }
-                        NextAction::Done
-                    }
-                    DeliveryOutcome::Failed(error) => {
-                        if let Some(sub) = state.subscriptions.get_mut(&subscription_id) {
-                            sub.last_error = Some(error);
-                            NextAction::RetryTransient
-                        } else {
-                            NextAction::Done
-                        }
-                    }
-                }
-            };
-            match action {
-                NextAction::Done => break,
-                NextAction::RetryTransient => {
-                    let Some(&delay) = retry_delays.get(transient_attempt) else {
-                        break;
-                    };
-                    transient_attempt += 1;
-                    {
-                        use futures_util::FutureExt;
-                        let mut stop = std::pin::pin!(stopped.changed().fuse());
-                        let mut cancel_fut = std::pin::pin!(cancel.changed().fuse());
-                        let mut timer = std::pin::pin!(ycoding_core::exec::sleep(delay).fuse());
-                        futures_util::select_biased! {
-                            _ = stop => return,
-                            _ = cancel_fut => return,
-                            _ = timer => {}
-                        }
-                    }
-                }
-                NextAction::WaitBusy => {
-                    let delay = retry_delays
-                        .get(busy_attempt)
-                        .or_else(|| retry_delays.last())
-                        .copied()
-                        .unwrap_or(Duration::from_secs(5));
-                    busy_attempt = busy_attempt.saturating_add(1);
-                    {
-                        use futures_util::FutureExt;
-                        let mut stop = std::pin::pin!(stopped.changed().fuse());
-                        let mut cancel_fut = std::pin::pin!(cancel.changed().fuse());
-                        let mut idle = std::pin::pin!(
-                            wait_for_thread_idle(&mut turn_idle, &resolved_thread_id).fuse()
-                        );
-                        let mut timer = std::pin::pin!(ycoding_core::exec::sleep(delay).fuse());
-                        futures_util::select_biased! {
-                            _ = stop => return,
-                            _ = cancel_fut => return,
-                            _ = idle => {}
-                            _ = timer => {}
-                        }
-                    }
-                }
             }
         }
     }
@@ -3992,6 +3842,7 @@ mod tests {
                     "events_subscribe",
                     &ObjectEncoder::new()
                         .field("requestID", "req-sub-session")
+                        .field("profile", "verbose")
                         .field("sessionID", "ses_root_1")
                         .field("includeDescendants", &true)
                         .finish(),
@@ -4278,6 +4129,7 @@ mod tests {
                     "events_subscribe",
                     &ObjectEncoder::new()
                         .field("requestID", "req-sub-global")
+                        .field("profile", "verbose")
                         .field("target", "dot")
                         .finish(),
                     &ctx,
@@ -4466,6 +4318,7 @@ mod tests {
                 "events_subscribe",
                 &ObjectEncoder::new()
                     .field("requestID", "req-subagent-current")
+                    .field("profile", "verbose")
                     .field("sessionID", "ses_sub_1")
                     .field("target", "current")
                     .finish(),
@@ -4727,9 +4580,11 @@ mod tests {
                 id: "evt_retry_done".into(),
                 aggregate_id: "ses_retry_1".into(),
                 created: now,
-                type_: "session.execution.succeeded.1".into(),
+                type_: "session.work.completed.1".into(),
                 data: ObjectEncoder::new()
                     .field("sessionID", "ses_retry_1")
+                    .field("inputID", "msg_retry_input")
+                    .field("assistantMessageID", "msg_retry_reply")
                     .finish(),
             })
             .await
@@ -4749,7 +4604,7 @@ mod tests {
         let delivered = messenger.sent().pop().unwrap();
         let wake_text =
             text(get(&delivered, "payload").and_then(|payload| get(payload, "text"))).unwrap();
-        assert!(wake_text.contains(": completed"), "{wake_text}");
+        assert!(wake_text.contains(": verified complete"), "{wake_text}");
         assert!(!wake_text.contains("without polling"));
 
         let subs = structured(
@@ -4815,6 +4670,7 @@ mod tests {
                 "events_subscribe",
                 &ObjectEncoder::new()
                     .field("requestID", "req-sub-unknown")
+                    .field("profile", "verbose")
                     .field("sessionID", "ses_unknown_1")
                     .finish(),
                 &ctx,
@@ -4911,6 +4767,7 @@ mod tests {
                 "events_subscribe",
                 &ObjectEncoder::new()
                     .field("requestID", "req-sub-fifo")
+                    .field("profile", "verbose")
                     .field("sessionID", "ses_fifo_1")
                     .finish(),
                 &ctx,
@@ -5062,6 +4919,7 @@ mod tests {
                 "events_subscribe",
                 &ObjectEncoder::new()
                     .field("requestID", "req-sub-meta")
+                    .field("profile", "verbose")
                     .field("sessionID", "ses_meta_root")
                     .field("includeDescendants", &true)
                     .finish(),
@@ -5384,6 +5242,7 @@ mod tests {
                 "events_subscribe",
                 &ObjectEncoder::new()
                     .field("requestID", "req-sub-qform")
+                    .field("profile", "verbose")
                     .field("sessionID", "ses_qform_1")
                     .field(
                         "events",
@@ -5617,6 +5476,7 @@ mod tests {
                 "events_subscribe",
                 &ObjectEncoder::new()
                     .field("requestID", "req-sub-overflow")
+                    .field("profile", "verbose")
                     .field("sessionID", "ses_overflow_1")
                     .finish(),
                 &ctx,
@@ -5990,6 +5850,7 @@ mod tests {
                 "events_subscribe",
                 &ObjectEncoder::new()
                     .field("requestID", "req-sub-question-only-live")
+                    .field("profile", "verbose")
                     .field("sessionID", "ses_q_root")
                     .field("includeDescendants", &true)
                     .field(
@@ -6145,6 +6006,7 @@ mod tests {
                     "events_subscribe",
                     &ObjectEncoder::new()
                         .field("requestID", "req-sub-question-only-pending")
+                        .field("profile", "verbose")
                         .field("sessionID", "ses_q_root")
                         .field("includeDescendants", &true)
                         .field(
@@ -6401,8 +6263,7 @@ mod tests {
     }
 
     #[compio::test]
-    async fn session_status_idle_and_blocking_canonical_events_wake_without_conflating_idle_with_completion()
-     {
+    async fn verbose_status_and_blocking_events_wake_without_conflating_idle_with_completion() {
         use ycoding_core::{
             session::autonomy::{
                 Goal, GoalFailure, GoalPhase, GoalStatus, GoalWait, State as AutonomyState,
@@ -6513,6 +6374,7 @@ mod tests {
                     "events_subscribe",
                     &ObjectEncoder::new()
                         .field("requestID", "req-sub-blocking-default")
+                        .field("profile", "verbose")
                         .field("sessionID", "ses_blk_root")
                         .field("includeDescendants", &true)
                         .finish(),
@@ -6528,7 +6390,7 @@ mod tests {
         };
         assert!(default_events.contains(&JsonValue::String("session.status".into())));
         assert!(default_events.contains(&JsonValue::String("session.autonomy.updated".into())));
-        assert!(!default_events.contains(&JsonValue::String("session.progress".into())));
+        assert!(default_events.contains(&JsonValue::String("session.progress".into())));
 
         feed.publish(Ephemeral {
             id: "evt_blk_busy".into(),
@@ -7229,6 +7091,7 @@ mod tests {
                     "events_subscribe",
                     &ObjectEncoder::new()
                         .field("requestID", "req-route-root")
+                        .field("profile", "verbose")
                         .field("sessionID", "ses_route_root")
                         .field("includeDescendants", &true)
                         .field("target", "dot")
@@ -7253,6 +7116,7 @@ mod tests {
                     "events_subscribe",
                     &ObjectEncoder::new()
                         .field("requestID", "req-route-sub")
+                        .field("profile", "verbose")
                         .field("sessionID", "ses_route_sub")
                         .field("includeDescendants", &false)
                         .field("target", "current")
@@ -7685,6 +7549,7 @@ mod tests {
                     "events_subscribe",
                     &ObjectEncoder::new()
                         .field("requestID", "req-route-dead")
+                        .field("profile", "verbose")
                         .field("sessionID", "ses_route_dead")
                         .field("target", "thr_sub_dead")
                         .finish(),
@@ -7775,6 +7640,7 @@ mod tests {
                     "events_subscribe",
                     &ObjectEncoder::new()
                         .field("requestID", "req-route-uncertain")
+                        .field("profile", "verbose")
                         .field("sessionID", "ses_route_uncertain")
                         .field("target", "thr_sub_uncertain")
                         .finish(),
@@ -8302,6 +8168,7 @@ mod tests {
                     "events_subscribe",
                     &ObjectEncoder::new()
                         .field("requestID", "req-work-coord")
+                        .field("profile", "verbose")
                         .field("sessionID", "ses_coord_1")
                         .field("target", "current")
                         .finish(),

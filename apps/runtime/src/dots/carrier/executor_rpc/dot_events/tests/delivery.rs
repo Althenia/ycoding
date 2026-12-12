@@ -1,6 +1,6 @@
 use super::*;
 use std::sync::atomic::AtomicBool;
-use ycoding_core::ycoding_schema::parse_json;
+use ycoding_core::ycoding_schema::{parse_json, session_orchestration, session_status_event};
 
 pub(super) struct Connection {
     pub(super) context: StdioContext,
@@ -92,6 +92,10 @@ pub(super) fn target(value: &str) -> (&'static str, JsonValue) {
     ("target", JsonValue::String(value.into()))
 }
 
+fn profile(value: &str) -> (&'static str, JsonValue) {
+    ("profile", JsonValue::String(value.into()))
+}
+
 pub(super) async fn subscriptions(
     router: &DotEventRouter,
     context: &StdioContext,
@@ -150,13 +154,141 @@ pub(super) fn admission(value: &str) -> Result<JsonValue, String> {
     Ok(ObjectEncoder::new().field("admission", value).finish())
 }
 
+async fn task_update(
+    sessions: &store::Service,
+    child: &str,
+    event_id: &str,
+    change: session_orchestration::Change,
+) {
+    sessions
+        .publish(NewEvent {
+            id: event_id.into(),
+            aggregate_id: child.into(),
+            created: crate::ids::now_millis(),
+            type_: "session.task.updated.1".into(),
+            data: ObjectEncoder::new()
+                .field("sessionID", child)
+                .field("change", &change)
+                .finish(),
+        })
+        .await
+        .unwrap();
+}
+
+pub(super) async fn start_task(sessions: &store::Service, parent: &str, child: &str) {
+    use ycoding_core::ycoding_schema::{
+        agent, model, provider, session_delivery, session_message, tool_invocation,
+    };
+
+    let launch = session_orchestration::Change::Launched {
+        parent_id: session::Id::new(parent).unwrap(),
+        source: tool_invocation::Source::External(tool_invocation::ExternalSource {
+            invocation_id: "inv_child".into(),
+        }),
+        invocation_id: "inv_child".into(),
+        input_id: session_message::Id::decode(&JsonValue::String("msg_child".into())).unwrap(),
+        description: "Check repository state".into(),
+        agent: agent::Id::decode(&JsonValue::String("general".into())).unwrap(),
+        model: Box::new(model::Ref {
+            provider_id: provider::Id("openai".into()),
+            id: "gpt-5".into(),
+            variant: None,
+            profile: None,
+        }),
+        prompt_digest: "c".repeat(64).into(),
+        background: true,
+        delivery: session_delivery::Delivery::Queue,
+        usage_anchor: Box::new(None),
+    };
+    task_update(sessions, child, "evt_launch", launch).await;
+    task_update(
+        sessions,
+        child,
+        "evt_start",
+        session_orchestration::Change::Started,
+    )
+    .await;
+}
+
+async fn task_progress(sessions: &store::Service, child: &str) {
+    task_update(
+        sessions,
+        child,
+        "evt_progress",
+        session_orchestration::Change::Progressed {
+            progress: session_orchestration::Progress {
+                text: "Checking repository state".into(),
+                time: NonNegativeInt::new(crate::ids::now_millis()).unwrap(),
+            },
+        },
+    )
+    .await;
+}
+
+async fn verified_work(sessions: &store::Service, session_id: &str) {
+    sessions
+        .publish(NewEvent {
+            id: format!("evt_verified_{session_id}").into(),
+            aggregate_id: session_id.into(),
+            created: crate::ids::now_millis(),
+            type_: "session.work.completed.1".into(),
+            data: ObjectEncoder::new()
+                .field("sessionID", session_id)
+                .field("inputID", format!("msg_input_{session_id}").as_str())
+                .field(
+                    "assistantMessageID",
+                    format!("msg_output_{session_id}").as_str(),
+                )
+                .finish(),
+        })
+        .await
+        .unwrap();
+}
+
+async fn mirrored(connection: &Connection, expected: &[&str]) {
+    wait_for("raw event frames", || async {
+        connection.frames() >= expected.len()
+    })
+    .await;
+    let frames = connection.frames.lock().unwrap();
+    let sources = frames
+        .iter()
+        .map(|frame| {
+            let data = get(get(frame, "params").unwrap(), "data").unwrap();
+            text(get(get(data, "event").unwrap(), "sourceID")).unwrap()
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(sources, expected);
+}
+
+async fn single_wake(messenger: &MockMessenger) -> String {
+    wait_for_sent(messenger, 1).await;
+    let sent = messenger.sent();
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    assert_eq!(messenger.attempts().len(), 1);
+    assert_eq!(
+        text(get(get(&sent[0], "params").unwrap(), "threadID")),
+        Some("thr_task_1")
+    );
+    text(get(get(&sent[0], "payload").unwrap(), "text"))
+        .unwrap()
+        .to_owned()
+}
+
 macro_rules! fixture {
-    ($sessions:ident, $messenger:ident, $router:ident, $host:ident, $feed:ident, $session:literal) => {
+    ($sessions:ident, $messenger:ident, $router:ident, $host:ident, $feed:ident $(, $session:literal $(=> $child:literal)?)+) => {
         let production = crate::production::tests::fixture("{}", "{}");
         let client = production.client();
         let $sessions = production.sessions();
         let locations = production.locations();
         let (root, _) = production.root_location(&locations);
+        $(
+            create_session(&$sessions, &root.project_id, &root.location, $session, None).await;
+            $(
+                create_session(&$sessions, &root.project_id, &root.location, $child, Some($session)).await;
+                super::delivery::start_task(&$sessions, $session, $child).await;
+            )?
+        )+
         let $feed = Feed::attach(&client);
         let $messenger = MockMessenger::new();
         let $host = HostFixture::new().await;
@@ -167,8 +299,268 @@ macro_rules! fixture {
             Some($host.host.clone()),
             vec![Duration::from_millis(10), Duration::from_millis(10)],
         );
-        create_session(&$sessions, &root.project_id, &root.location, $session, None).await;
     };
+}
+
+#[compio::test]
+async fn supervisor_wakes_once_for_verified_work_and_preserves_raw_frames() {
+    fixture!(sessions, messenger, router, _host, _feed, "ses_work");
+    let connection = Connection::new("work", Some("thr_task_1"));
+    let result = subscribe(&router, &connection.context, "watch", "ses_work", &[]).await;
+    assert!(!is_error(&result));
+    complete(&sessions, "evt_success", "ses_work").await;
+    sessions
+        .publish(NewEvent {
+            id: "evt_verified".into(),
+            aggregate_id: "ses_work".into(),
+            created: crate::ids::now_millis(),
+            type_: "session.work.completed.1".into(),
+            data: ObjectEncoder::new()
+                .field("sessionID", "ses_work")
+                .field("inputID", "msg_input")
+                .field("assistantMessageID", "msg_output")
+                .finish(),
+        })
+        .await
+        .unwrap();
+    wait_for("both raw frames", || async { connection.frames() == 2 }).await;
+    wait_for_sent(&messenger, 1).await;
+    let sent = messenger.sent();
+    assert_eq!(sent.len(), 1);
+    assert!(stringify_json(&sent[0]).contains("verified complete"));
+    router.shutdown().await;
+}
+
+#[compio::test]
+async fn supervisor_mirrors_descendant_progress_results_and_idle_without_waking() {
+    fixture!(sessions, messenger, router, _host, feed, "ses_parent" => "ses_child");
+    let connection = Connection::new("family", Some("thr_task_1"));
+    let subscribed =
+        structured(subscribe(&router, &connection.context, "watch", "ses_parent", &[]).await);
+    assert_eq!(text(get(&subscribed, "deliveryMode")), Some("dot_thread"));
+    assert_eq!(text(get(&subscribed, "profile")), Some("supervisor"));
+    assert_eq!(number(&subscribed, "suppressedCount"), 0.0);
+    assert_eq!(number(&subscribed, "coalescedCount"), 0.0);
+
+    task_progress(&sessions, "ses_child").await;
+    complete(&sessions, "evt_success", "ses_child").await;
+    verified_work(&sessions, "ses_child").await;
+    task_update(
+        &sessions,
+        "ses_child",
+        "evt_done",
+        session_orchestration::Change::Completed { excerpt: None },
+    )
+    .await;
+    let child = session::Id::new("ses_child").unwrap();
+    feed.publish(Ephemeral {
+        id: "evt_idle".into(),
+        created: crate::ids::now_millis(),
+        session: Some(child.clone()),
+        location: None,
+        metadata: None,
+        data: Data::SessionStatus(Box::new(session_status_event::StatusData {
+            session_id: child,
+            status: session_status_event::Info::Idle,
+        })),
+    });
+    mirrored(
+        &connection,
+        &[
+            "evt_progress",
+            "evt_success",
+            "evt_verified_ses_child",
+            "evt_done",
+            "evt_idle",
+        ],
+    )
+    .await;
+    let entry = subscriptions(&router, &connection.context).await.remove(0);
+    assert_eq!(number(&entry, "suppressedCount"), 5.0);
+    assert_eq!(number(&entry, "transportSentCount"), 0.0);
+    assert!(messenger.attempts().is_empty());
+    router.shutdown().await;
+}
+
+#[compio::test]
+async fn supervisor_wakes_for_a_descendant_question_after_quiet_progress() {
+    fixture!(sessions, messenger, router, _host, _feed, "ses_parent" => "ses_child");
+    let connection = Connection::new("questions", Some("thr_task_1"));
+    let result = subscribe(
+        &router,
+        &connection.context,
+        "watch",
+        "ses_parent",
+        &[profile("supervisor")],
+    )
+    .await;
+    assert!(!is_error(&result), "{result:?}");
+    task_progress(&sessions, "ses_child").await;
+    mirrored(&connection, &["evt_progress"]).await;
+    assert!(messenger.attempts().is_empty());
+    task_update(
+        &sessions,
+        "ses_child",
+        "evt_question",
+        session_orchestration::Change::QuestionAsked {
+            question: session_orchestration::Question {
+                id: session_orchestration::QuestionId("qst_child".into()),
+                text: "Which branch should I check?".into(),
+                data: None,
+                time: NonNegativeInt::new(crate::ids::now_millis()).unwrap(),
+                deferred: None,
+            },
+        },
+    )
+    .await;
+    mirrored(&connection, &["evt_progress", "evt_question"]).await;
+    let wake = single_wake(&messenger).await;
+    assert!(
+        wake.contains("ses_child") && wake.contains("qst_child"),
+        "{wake}"
+    );
+    assert!(wake.contains("session_subagent_answer"), "{wake}");
+    assert!(!wake.contains("progressed"), "{wake}");
+    router.shutdown().await;
+}
+
+#[compio::test]
+async fn decisions_mirrors_verified_results_without_waking() {
+    fixture!(sessions, messenger, router, _host, _feed, "ses_results");
+    let connection = Connection::new("decisions", Some("thr_task_1"));
+    let subscribed = structured(
+        subscribe(
+            &router,
+            &connection.context,
+            "watch",
+            "ses_results",
+            &[profile("decisions")],
+        )
+        .await,
+    );
+    assert_eq!(text(get(&subscribed, "deliveryMode")), Some("dot_thread"));
+    assert_eq!(text(get(&subscribed, "profile")), Some("decisions"));
+    verified_work(&sessions, "ses_results").await;
+    mirrored(&connection, &["evt_verified_ses_results"]).await;
+    let entry = subscriptions(&router, &connection.context).await.remove(0);
+    assert_eq!(number(&entry, "suppressedCount"), 1.0);
+    assert_eq!(number(&entry, "transportSentCount"), 0.0);
+    assert!(messenger.attempts().is_empty());
+    router.shutdown().await;
+}
+
+#[compio::test]
+async fn milestones_wakes_for_explicit_task_completion_but_not_progress() {
+    fixture!(sessions, messenger, router, _host, _feed, "ses_parent" => "ses_child");
+    let connection = Connection::new("milestones", Some("thr_task_1"));
+    let events = JsonValue::Array(vec![JsonValue::String("session.task.updated".into())]);
+    let subscribed = structured(
+        subscribe(
+            &router,
+            &connection.context,
+            "watch",
+            "ses_parent",
+            &[profile("milestones"), ("events", events)],
+        )
+        .await,
+    );
+    assert_eq!(text(get(&subscribed, "profile")), Some("milestones"));
+    task_progress(&sessions, "ses_child").await;
+    mirrored(&connection, &["evt_progress"]).await;
+    let entry = subscriptions(&router, &connection.context).await.remove(0);
+    assert_eq!(number(&entry, "suppressedCount"), 1.0);
+    assert!(messenger.attempts().is_empty());
+
+    task_update(
+        &sessions,
+        "ses_child",
+        "evt_done",
+        session_orchestration::Change::Completed { excerpt: None },
+    )
+    .await;
+    mirrored(&connection, &["evt_progress", "evt_done"]).await;
+    let wake = single_wake(&messenger).await;
+    assert!(wake.contains("subagent completed"), "{wake}");
+    assert!(!wake.contains("progressed"), "{wake}");
+    router.shutdown().await;
+}
+
+#[compio::test]
+async fn overlapping_subscriptions_mirror_each_match_but_wake_the_recipient_once() {
+    fixture!(sessions, messenger, router, _host, _feed, "ses_overlap");
+    let broad = Connection::new("all", Some("thr_task_1"));
+    let narrow = Connection::new("results", Some("thr_task_1"));
+    let all = structured(subscribe(&router, &broad.context, "all", "ses_overlap", &[]).await);
+    let events = JsonValue::Array(vec![JsonValue::String("session.completed".into())]);
+    let results = structured(
+        subscribe(
+            &router,
+            &narrow.context,
+            "results",
+            "ses_overlap",
+            &[("events", events)],
+        )
+        .await,
+    );
+    assert_ne!(
+        text(get(&all, "subscriptionID")).unwrap(),
+        text(get(&results, "subscriptionID")).unwrap()
+    );
+    verified_work(&sessions, "ses_overlap").await;
+    mirrored(&broad, &["evt_verified_ses_overlap"]).await;
+    mirrored(&narrow, &["evt_verified_ses_overlap"]).await;
+    let wake = single_wake(&messenger).await;
+    assert_eq!(wake.matches("verified complete").count(), 1, "{wake}");
+    assert_eq!(wake.matches("ses_overlap").count(), 1, "{wake}");
+    let entries = subscriptions(&router, &broad.context).await;
+    assert_eq!(entries.len(), 2);
+    assert!(
+        entries.iter().any(|entry| {
+            number(entry, "coalescedCount") + number(entry, "suppressedCount") > 0.0
+        }),
+        "duplicate wake not accounted for: {entries:?}"
+    );
+    router.shutdown().await;
+}
+
+#[compio::test]
+async fn supervisor_batches_distinct_verified_outcomes_for_one_recipient() {
+    fixture!(
+        sessions,
+        messenger,
+        router,
+        _host,
+        _feed,
+        "ses_alpha",
+        "ses_beta"
+    );
+    let alpha = Connection::new("alpha", Some("thr_task_1"));
+    let beta = Connection::new("beta", Some("thr_task_1"));
+    for (connection, session_id) in [(&alpha, "ses_alpha"), (&beta, "ses_beta")] {
+        let result = subscribe(&router, &connection.context, session_id, session_id, &[]).await;
+        assert!(!is_error(&result), "{result:?}");
+    }
+    futures_util::future::join(
+        verified_work(&sessions, "ses_alpha"),
+        verified_work(&sessions, "ses_beta"),
+    )
+    .await;
+    mirrored(&alpha, &["evt_verified_ses_alpha"]).await;
+    mirrored(&beta, &["evt_verified_ses_beta"]).await;
+    let wake = single_wake(&messenger).await;
+    assert!(wake.contains("verified complete"), "{wake}");
+    for id in ["ses_alpha", "ses_beta"] {
+        assert_eq!(wake.matches(id).count(), 1, "{wake}");
+    }
+    let entries = subscriptions(&router, &alpha.context).await;
+    assert_eq!(entries.len(), 2);
+    assert!(
+        entries
+            .iter()
+            .any(|entry| number(entry, "coalescedCount") > 0.0),
+        "{entries:?}"
+    );
+    router.shutdown().await;
 }
 
 #[compio::test]
@@ -185,7 +577,7 @@ async fn ordinary_thread_route_tracks_transport_send_host_receipt_and_wake_separ
             &ctx,
             "req-ordinary",
             "ses_ordinary",
-            &[target("current")],
+            &[target("current"), profile("verbose")],
         )
         .await,
     );
@@ -591,7 +983,7 @@ async fn repeated_thread_subscription_sends_each_event_once() {
             &ctx,
             "req-once-a",
             "ses_once",
-            &[target("current")],
+            &[target("current"), profile("verbose")],
         )
         .await,
     );
@@ -601,7 +993,7 @@ async fn repeated_thread_subscription_sends_each_event_once() {
             &ctx,
             "req-once-b",
             "ses_once",
-            &[target("current")],
+            &[target("current"), profile("verbose")],
         )
         .await,
     );
@@ -1034,7 +1426,7 @@ async fn durable_coordinator_socket_disconnect_reconnects_and_delivers_with_stab
             &coord_ctx,
             "req-coord-reconnect",
             "ses_ws_reconnect",
-            &[target("current")],
+            &[target("current"), profile("verbose")],
         )
         .await,
     );

@@ -25,6 +25,7 @@ pub type BoardReader =
 pub(super) struct BoardChange {
     pub phrases: Vec<String>,
     pub decision: bool,
+    milestone: bool,
 }
 
 impl BoardChange {
@@ -33,11 +34,13 @@ impl BoardChange {
     }
 }
 
+#[derive(Clone)]
 pub(super) struct Presentation {
     pub label: String,
     pub change: String,
     pub next: Option<String>,
     pub actionable: bool,
+    pub milestone: bool,
 }
 
 impl Presentation {
@@ -273,6 +276,7 @@ pub(super) fn describe(event: &MappedEvent, label: String) -> Presentation {
         change,
         next,
         actionable,
+        milestone: false,
     }
 }
 
@@ -323,7 +327,17 @@ pub(super) fn board_change(previous: Option<&BoardSummary>, next: &BoardSummary)
         }
     }
     phrases.truncate(MAX_PHRASES);
-    BoardChange { phrases, decision }
+    let milestone = previous.is_some_and(|p| {
+        next.completed > p.completed
+            || next.failed > p.failed
+            || next.blocked > p.blocked
+            || (p.paused && !next.paused)
+    });
+    BoardChange {
+        phrases,
+        decision,
+        milestone,
+    }
 }
 
 pub(super) fn board_presentation(label: String, change: &BoardChange) -> Presentation {
@@ -335,5 +349,6 @@ pub(super) fn board_presentation(label: String, change: &BoardChange) -> Present
             .then(|| decide("open the board", "coordination_board"))
             .flatten(),
         actionable: change.decision,
+        milestone: change.milestone,
     }
 }
