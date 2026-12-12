@@ -25,11 +25,16 @@ export const RELEASES: readonly ReleaseEntry[] = [
     version: "0.1.2",
     date: "2026-12-12",
     title: "One release for Desktop and the terminal",
-    tags: ["Changed", "Fixed"],
+    tags: ["Added", "Changed", "Fixed"],
     changes: [
+      { tag: "Added", text: "A Dot can delegate work to a separate YCoding Session. The calling thread gets notified when a decision is needed or the work finishes." },
       { tag: "Changed", text: "On Apple Silicon, the installer puts YCoding Desktop in ~/Applications and installs the terminal app and runtime from the same release. Use --cli-only to skip Desktop." },
       { tag: "Changed", text: "In Desktop, choose Settings → Updates → Install update to update Desktop, the terminal app and the runtime together." },
+      { tag: "Changed", text: "Board, Focus and Timeline have a new look across the terminal, Desktop and the web. Running tasks are easier to spot, and the web layout adapts to phone screens." },
+      { tag: "Changed", text: "In the terminal, the dotted Board background shows through below shorter stacks of cards." },
+      { tag: "Changed", text: "Session lists and status updates no longer wait for unrelated background work to finish." },
       { tag: "Fixed", text: "Desktop loads your login shell’s environment when starting a runtime, so local MCP servers can find tools you added to PATH in your shell profile." },
+      { tag: "Fixed", text: "Desktop autocomplete opens below the draft when space above is tight, keeping the selected suggestion and keyboard shortcuts in view." },
     ],
   },
   {

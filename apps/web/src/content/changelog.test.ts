@@ -27,6 +27,6 @@ describe("release entries", () => {
   })
 
   test("counts the changes by category", () => {
-    expect(changeTagCounts(RELEASES)).toEqual({ Added: 5, Changed: 4, Fixed: 3 })
+    expect(changeTagCounts(RELEASES)).toEqual({ Added: 6, Changed: 7, Fixed: 4 })
   })
 })
