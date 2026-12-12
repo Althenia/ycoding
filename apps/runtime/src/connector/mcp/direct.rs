@@ -94,6 +94,7 @@ fn tool_annotations(name: &str) -> JsonValue {
         }
         "events_subscribe"
         | "events_unsubscribe"
+        | "task_delegate"
         | "dot_session_ensure"
         | "project_promote_master"
         | "project_member_create"

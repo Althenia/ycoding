@@ -106,6 +106,7 @@ struct Key {
 
 #[derive(Clone)]
 struct Wake {
+    delegation: Option<delegation::Route>,
     key: Key,
     kind: Kind,
     owners: Vec<String>,
@@ -155,12 +156,32 @@ impl Wake {
             Kind::Urgent if event.name == "session.error" => key.kind = "error",
             _ => {}
         }
+        let mut body = presentation.with_references(event, sub.next_seq);
+        let client_id = if let Some(route) = &sub.delegation {
+            body.push_str(&format!(
+                "\nDelegation: {} · Session {}",
+                route.task(),
+                route.session()
+            ));
+            format!(
+                "evw-{}",
+                ycoding_core::session::prompt_cache::sha256(&format!(
+                    "{}:{}:{}",
+                    route.task(),
+                    key.kind,
+                    key.identity
+                ))
+            )
+        } else {
+            format!("evw-{}-{}", sub.id, sub.next_seq)
+        };
         Self {
+            delegation: sub.delegation.clone(),
             key,
             kind,
             owners: vec![sub.id.clone()],
-            client_id: format!("evw-{}-{}", sub.id, sub.next_seq),
-            body: presentation.with_references(event, sub.next_seq),
+            client_id,
+            body,
             ready: Instant::now()
                 + if kind == Kind::Result {
                     RESULT_WINDOW
@@ -378,6 +399,8 @@ impl ThreadQueue {
             .take_while(|wake| {
                 if bytes > 0
                     && (wake.kind == Kind::Verbose
+                        || wake.delegation.is_some()
+                        || self.pending[0].delegation.is_some()
                         || self.pending[0].kind == Kind::Verbose
                         || bytes + wake.body.len() + 2 > MAX_BATCH_BYTES)
                 {
@@ -543,6 +566,26 @@ async fn run(
         let input = payload(&thread, &batch);
         let mut delays = inner.retry_delays.iter();
         loop {
+            let delegated = batch[0].delegation.as_ref();
+            let kind = batch[0].key.kind;
+            if let Some(route) = delegated {
+                match route.checkpoint(&inner, kind, "sending").await {
+                    Ok(true) if route.current(&inner) => {}
+                    Err(_) => {
+                        exec::sleep(Duration::from_secs(2)).await;
+                        break;
+                    }
+                    _ => {
+                        finish(
+                            &inner,
+                            &thread,
+                            &batch,
+                            DeliveryOutcome::Rejected("Delegation retired".into()),
+                        );
+                        break;
+                    }
+                }
+            }
             if let Some(receiver) = idle.as_mut() {
                 while receiver.try_recv().is_ok() {}
             }
@@ -551,6 +594,28 @@ async fn run(
                     .call(conversation::Operation::Send, input.clone())
                     .await,
             );
+            if let Some(route) = delegated
+                && matches!(kind, "work" | "reply" | "error")
+            {
+                let state = match &outcome {
+                    DeliveryOutcome::Busy(_) | DeliveryOutcome::Failed(_) => "watching",
+                    DeliveryOutcome::Unknown => "unknown",
+                    DeliveryOutcome::Rejected(_) => "rejected",
+                    DeliveryOutcome::Delivered(_) => "delivered",
+                };
+                if route.checkpoint(&inner, kind, state).await.is_err() {
+                    tracing::warn!("Dots delegation delivery checkpoint unavailable");
+                }
+                if state != "watching" {
+                    finish(&inner, &thread, &batch, outcome);
+                    inner
+                        .state
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .remove_subscription(route.task());
+                    break;
+                }
+            }
             match outcome {
                 DeliveryOutcome::Busy(error) => {
                     if let Some(sub) = inner

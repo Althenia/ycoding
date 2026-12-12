@@ -182,6 +182,8 @@ A connector connection also sends `InventoryInvalidated` once it is established.
 
 ## Dots conversations
 
+The private executor's [`task_delegate`](../../docs/executor-bridge.md#delegate-work-from-a-dot) tool binds a new Session to its calling Dot for decision and outcome delivery. The runtime restores outstanding watches from the store when the executor reconnects. This tool is not a relay or local HTTP operation.
+
 The Dots handlers expose thread inventory, task updates, transcript reads,
 messages, interrupts, pending requests, answers, and runtime resume through the
 existing v5 operations. Core owns REST reads, projection, and the durable

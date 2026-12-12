@@ -120,6 +120,22 @@ The endpoint advertises MCP Events and supports protocol-level `events/list`, `e
 
 The same `ycoding_app` catalog exposes Dot-thread Session and Project Master tools (`dot_session_ensure`, `project_promote_master`, `project_member_create`, `project_member_delete`), operational CLI/Dots/config/credential/integration tools (excluding local-only Dots consent operations), and standard MCP tool annotations (`readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint: false`). Outside the CCA executor, `ycoding-runtime` serves the same catalog at authenticated local `POST /mcp` (`LocalAuth` Basic Auth), `ycoding mcp` bridges stdio clients to that endpoint, and the provisioned `ycoding-dots-mcp` launcher falls back to `exec ycoding mcp`. YCoding's own Sessions also register the same `ycoding_app` catalog in-process under the `ycoding_app` code-mode namespace (excluded from external `session_tools_list` to avoid recursion) so Sessions invoke native controls directly without shelling out to the CLI.[^cca]
 
+### Delegate work from a Dot
+
+On a connected computer, a Dot with a host-supplied thread can call `mcp__ycoding_app__task_delegate` over the private stdio connection. This creates a separate YCoding Session, not a Codex cloud thread. The Dot remains the coordinator. YCoding runs the task with the Session's model and ordinary tool policies.
+
+| Argument | Meaning |
+| --- | --- |
+| `requestID` | Stable ID for this task in the calling thread. Reuse it with unchanged arguments to retrieve the admission receipt. |
+| `directory` | Existing absolute workspace directory on the connected computer. |
+| `title`, `prompt` | Session title and initial instruction. |
+| `model` | Optional `providerID/modelID`; omission uses normal Session selection. |
+| `notify` | Optional; only `supervisor` is supported. |
+
+The tool verifies that the caller can receive a thread wake before creating a Session. It registers the watch before admitting the prompt. A successful receipt contains `taskID`, `sessionID`, `inputID`, `status: "admitted"` and the delivery capability. The Dot can end its turn. A decision wake identifies the request; the normal typed decision tools still apply. On a result wake, read `session_messages` for that Session, or inspect `session_snapshot` on failure. A reply is not proof of verified completion. Follow-up work on the same Session uses `events_subscribe` and `session_prompt`.
+
+The return route survives the launcher closing. On executor reconnection, YCoding checks outstanding routes against the original computer, account and access revision and reads stored Session outcomes. It does not repeat the prompt, resume interrupted work, redirect to a different Dot, or repeat a result send whose admission is unknown. A successful host admission does not prove the Dot read the result.
+
 ### Dot thread wake profiles
 
 `events_subscribe` accepts a `profile` for Dot thread delivery. The `events` filter and Session scope select candidate events. The profile determines which candidates start a turn. It does not filter the mirrored MCP frames, `events_wait` results or webhook deliveries.

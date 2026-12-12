@@ -344,7 +344,7 @@ impl Endpoint {
             Ok(grant) => grant,
             Err(error) => return failure(error),
         };
-        let id = if name == "session_tool_call" {
+        let id = if matches!(name, "session_tool_call" | "task_delegate") {
             match field(arguments, "requestID").and_then(text) {
                 Some(id) if !id.is_empty() => LosslessString::from(id),
                 _ => return invalid("requestID must be nonempty text"),
@@ -377,6 +377,29 @@ impl Endpoint {
         ) else {
             return invalid("JSON-RPC request ID is already active");
         };
+        if name == "task_delegate" {
+            let Some(router) = &self.dot_events else {
+                return invalid("Delegation requires a connected Dot");
+            };
+            let Ok(authority) = self.authority().await else {
+                return failure(Failure::Cancelled);
+            };
+            let caller = dot_events::delegation::Caller {
+                environment: &self.environment,
+                environment_id: &self.environment_id,
+                context,
+                authority,
+                grant,
+                cancellation,
+            };
+            return direct_outcome(match router.delegate(arguments, caller).await {
+                Ok(structured) => external::Outcome::Completed(ToolOutput {
+                    structured,
+                    content: Vec::new(),
+                }),
+                Err(error) => error,
+            });
+        }
         if dot_events::matches_tool(name) {
             let Some(router) = self.dot_events.as_ref() else {
                 return failure(Failure::Cancelled);
@@ -570,6 +593,7 @@ impl Drop for Endpoint {
 struct ScopedEndpoint<'a> {
     endpoint: &'a Endpoint,
     context: StdioContext,
+    origin: Option<String>,
 }
 
 impl DirectTools for ScopedEndpoint<'_> {
@@ -607,7 +631,10 @@ impl DirectTools for ScopedEndpoint<'_> {
                 .dot_events
                 .as_ref()
                 .is_some_and(DotEventRouter::has_dot_delivery);
-            let extra = extra_definitions(has_dot_delivery);
+            let mut extra = extra_definitions(has_dot_delivery);
+            if has_dot_delivery && self.origin.is_some() {
+                extra.push(dot_events::delegation::definition());
+            }
             if extra.iter().any(|tool| !names.insert(tool.name.clone())) {
                 return Err(());
             }
@@ -624,6 +651,11 @@ impl DirectTools for ScopedEndpoint<'_> {
         arguments: &'a JsonValue,
     ) -> DirectFuture<'a, (JsonValue, bool)> {
         Box::pin(async move {
+            if name == "task_delegate"
+                && (self.origin.is_none() || self.context.thread_id != self.origin)
+            {
+                return invalid("Delegation requires the original executor thread");
+            }
             self.endpoint
                 .invoke(request_id, name, arguments, &self.context)
                 .await
@@ -1453,6 +1485,7 @@ impl DirectMcpEndpoint for Endpoint {
                 .map(str::to_owned);
             let scoped = ScopedEndpoint {
                 endpoint: self,
+                origin: None,
                 context: StdioContext {
                     thread_id: header_thread.or_else(|| jsonrpc_meta_thread_id(&body)),
                     cwd: None,
@@ -1488,11 +1521,13 @@ impl DirectMcpEndpoint for Endpoint {
         mut context: StdioContext,
     ) -> Boxed<'a, Option<String>> {
         Box::pin(async move {
+            let origin = context.thread_id.clone();
             if let Some(meta_thread) = jsonrpc_meta_thread_id(&line) {
                 context.thread_id = Some(meta_thread);
             }
             let scoped = ScopedEndpoint {
                 endpoint: self,
+                origin,
                 context,
             };
             mcp::handle_direct_stdio(&scoped, &line).await
@@ -1767,6 +1802,9 @@ mod tests {
         }
 
         struct Harness {
+            endpoint: Arc<dyn DirectMcpEndpoint>,
+            router: Option<DotEventRouter>,
+            orchestration: ycoding_core::session::orchestration::Service,
             host: HostFixture,
             locations: Locations,
             held: Arc<crate::LocationServices>,
@@ -1781,6 +1819,10 @@ mod tests {
 
         impl Harness {
             async fn new() -> Self {
+                Self::with_delivery(None).await
+            }
+
+            async fn with_delivery(messenger: Option<Arc<dyn dot_events::DotMessenger>>) -> Self {
                 let directory = TempDir::new();
                 let production = production_fixture(
                     r#"{"permissions":[{"action":"webfetch","resource":"*","effect":"deny"}]}"#,
@@ -1871,13 +1913,25 @@ mod tests {
                     subscriptions: Default::default(),
                     uploads: Default::default(),
                 });
-                let runtime = Arc::new(Runtime::new(
+                let host = HostFixture::with_location(&locations, root.id, held.clone()).await;
+                let mut runtime = Runtime::new(
                     sessions.clone(),
                     locations.clone(),
                     dispatcher,
-                    environment,
-                ));
-                let host = HostFixture::with_location(&locations, root.id, held.clone()).await;
+                    environment.clone(),
+                );
+                if let Some(messenger) = messenger {
+                    let core = environment.services.core.as_ref().unwrap();
+                    runtime = runtime.with_dot_events(
+                        DotEventRouter::with_messenger(
+                            core.events.clone(),
+                            sessions.clone(),
+                            Some(messenger),
+                            Some(host.host.clone()),
+                        )
+                        .with_locations(locations.clone(), core.orchestration.clone()),
+                    );
+                }
                 let services = Arc::new(RuntimeScopeServices::new(
                     locations.clone(),
                     sessions.clone(),
@@ -1915,10 +1969,19 @@ mod tests {
                 };
                 let native_executor = Executor::new_prepared(make_options(), &prepared).unwrap();
                 let endpoint = runtime.endpoint(native_executor.clone());
-                let handler = CoreHandler::new(native_executor, Some(endpoint));
+                let handler = CoreHandler::new(native_executor, Some(endpoint.clone()));
                 let ordinary_executor = Executor::new_prepared(make_options(), &prepared).unwrap();
                 let ordinary_handler = CoreHandler::new(ordinary_executor, None);
                 Self {
+                    endpoint,
+                    router: runtime.dot_events.clone(),
+                    orchestration: environment
+                        .services
+                        .core
+                        .as_ref()
+                        .unwrap()
+                        .orchestration
+                        .clone(),
                     host,
                     locations,
                     held,
@@ -2076,6 +2139,232 @@ mod tests {
 
         fn at<'a>(value: &'a JsonValue, path: &[&str]) -> Option<&'a JsonValue> {
             path.iter().try_fold(value, |value, key| field(value, key))
+        }
+
+        #[compio::test]
+        async fn task_delegate_binds_the_caller_and_admits_once() {
+            const CHILD: &str = "YCODING_DELEGATION_TEST_PROCESS";
+            if std::env::var_os(CHILD).is_none() {
+                let thread = std::thread::current();
+                let name = thread
+                    .name()
+                    .unwrap()
+                    .trim_start_matches("ycoding_runtime::");
+                let result = std::process::Command::new(std::env::current_exe().unwrap())
+                    .args(["--exact", name, "--nocapture"])
+                    .env(CHILD, "1")
+                    .output()
+                    .unwrap();
+                assert!(
+                    result.status.success()
+                        && String::from_utf8_lossy(&result.stdout).contains("1 passed"),
+                    "{}\n{}",
+                    String::from_utf8_lossy(&result.stdout),
+                    String::from_utf8_lossy(&result.stderr)
+                );
+                return;
+            }
+            struct Messenger(async_channel::Sender<JsonValue>);
+            impl dot_events::DotMessenger for Messenger {
+                fn call<'a>(
+                    &'a self,
+                    op: ycoding_core::dots::conversation::Operation,
+                    input: JsonValue,
+                ) -> dot_events::MessengerFuture<'a, Result<JsonValue, dot_events::MessengerError>>
+                {
+                    Box::pin(async move {
+                        if matches!(op, ycoding_core::dots::conversation::Operation::Send) {
+                            self.0.try_send(input).unwrap();
+                            return Ok(parse_json(r#"{"admission":"started"}"#).unwrap());
+                        }
+                        if matches!(op, ycoding_core::dots::conversation::Operation::Verify) {
+                            assert_eq!(
+                                at(&input, &["params", "threadID"]).and_then(text),
+                                Some("thr_unreachable")
+                            );
+                            return Err("Thread not found".into());
+                        }
+                        assert!(matches!(
+                            op,
+                            ycoding_core::dots::conversation::Operation::Threads
+                        ));
+                        Ok(parse_json(r#"{"rootThreadID":"thr_origin","threads":[]}"#).unwrap())
+                    })
+                }
+            }
+            let (send, received) = async_channel::bounded(2);
+            let messenger = Arc::new(Messenger(send));
+            let harness = Harness::with_delivery(Some(messenger.clone())).await;
+            let origin = Some("thr_origin");
+            for thread in [origin, None] {
+                let listed = harness
+                    .endpoint
+                    .stdio_message(
+                        r#"{"jsonrpc":"2.0","id":0,"method":"tools/list","params":{}}"#.into(),
+                        StdioContext {
+                            thread_id: thread.map(str::to_owned),
+                            ..Default::default()
+                        },
+                    )
+                    .await
+                    .unwrap();
+                let listed = parse_json(&listed).unwrap();
+                let Some(JsonValue::Array(tools)) = at(&listed, &["result", "tools"]) else {
+                    panic!("missing tool list")
+                };
+                assert_eq!(
+                    tools
+                        .iter()
+                        .any(|t| field(t, "name").and_then(text) == Some("task_delegate")),
+                    thread.is_some()
+                );
+            }
+            let call = |id: u32, thread: Option<&str>, prompt: &str| {
+                let args = ObjectEncoder::new()
+                    .field("requestID", if id == 5 { "second" } else { "delegate-1" })
+                    .field("directory", harness.project.to_str().unwrap())
+                    .field("title", "Task one")
+                    .field("prompt", prompt)
+                    .finish();
+                let wire = ObjectEncoder::new()
+                    .field("jsonrpc", "2.0")
+                    .field("id", &f64::from(id))
+                    .field("method", "tools/call")
+                    .field(
+                        "params",
+                        &ObjectEncoder::new()
+                            .field("name", "task_delegate")
+                            .field("arguments", &args)
+                            .finish(),
+                    )
+                    .finish();
+                harness.endpoint.stdio_message(
+                    stringify_json(&wire),
+                    StdioContext {
+                        thread_id: thread.map(str::to_owned),
+                        ..Default::default()
+                    },
+                )
+            };
+            let (first, second) =
+                futures_util::join!(call(1, origin, "test"), call(2, origin, "test"));
+            let first = parse_json(&first.unwrap()).unwrap();
+            let receipt = at(&first, &["result", "structuredContent"]).unwrap_or(&first);
+            assert_eq!(
+                field(receipt, "status").and_then(text),
+                Some("admitted"),
+                "{}",
+                stringify_json(&first)
+            );
+            let second = parse_json(&second.unwrap()).unwrap();
+            assert_eq!(at(&second, &["result", "structuredContent"]), Some(receipt));
+            for reply in [
+                call(3, Some("thr_origin"), "changed").await,
+                call(4, None, "test").await,
+                call(6, Some("thr_unreachable"), "test").await,
+            ] {
+                assert_eq!(
+                    at(
+                        &parse_json(&reply.unwrap()).unwrap(),
+                        &["result", "isError"]
+                    ),
+                    Some(&JsonValue::Bool(true))
+                );
+            }
+            let session_id = field(receipt, "sessionID").and_then(text).unwrap();
+            let sessions = store::Service::new(harness.client.clone());
+            let input_id = field(receipt, "inputID").unwrap();
+            assert!(
+                sessions
+                    .admission(
+                        &session::Id::new(session_id).unwrap(),
+                        &ycoding_core::ycoding_schema::session_message::Id::decode(input_id)
+                            .unwrap(),
+                        "user"
+                    )
+                    .unwrap()
+                    .is_some()
+            );
+            let live = parse_json(&call(5, origin, "independent").await.unwrap()).unwrap();
+            let live = at(&live, &["result", "structuredContent"]).unwrap();
+            let live_id = field(live, "sessionID").and_then(text).unwrap();
+            assert_ne!(live_id, session_id);
+            sessions
+                .publish(ycoding_core::ycoding_store::session::NewEvent {
+                    id: "evt_live_complete".into(),
+                    aggregate_id: live_id.into(),
+                    created: crate::ids::now_millis(),
+                    type_: "session.work.completed.1".into(),
+                    data: ObjectEncoder::new()
+                        .field("sessionID", live_id)
+                        .field("inputID", field(live, "inputID").unwrap())
+                        .field("assistantMessageID", "msg_result")
+                        .finish(),
+                })
+                .await
+                .unwrap();
+            let completed =
+                ycoding_core::exec::timeout(std::time::Duration::from_secs(6), received.recv())
+                    .await
+                    .unwrap()
+                    .unwrap();
+            let body = at(&completed, &["payload", "text"]).and_then(text).unwrap();
+            assert!(
+                body.contains("verified complete") && body.contains(live_id),
+                "{body}"
+            );
+            assert_eq!(
+                at(&completed, &["params", "threadID"]).and_then(text),
+                origin
+            );
+            harness.router.as_ref().unwrap().shutdown().await;
+            sessions
+                .publish(ycoding_core::ycoding_store::session::NewEvent {
+                    id: "evt_offline_failure".into(),
+                    aggregate_id: session_id.into(),
+                    created: crate::ids::now_millis(),
+                    type_: "session.execution.failed.1".into(),
+                    data: ObjectEncoder::new()
+                        .field("sessionID", session_id)
+                        .field(
+                            "error",
+                            &parse_json(r#"{"type":"provider.timeout","message":"Timeout"}"#)
+                                .unwrap(),
+                        )
+                        .finish(),
+                })
+                .await
+                .unwrap();
+            let restarted = DotEventRouter::with_messenger(
+                ycoding_core::event_feed::Feed::attach(&harness.client),
+                sessions,
+                Some(messenger),
+                Some(harness.host.host.clone()),
+            )
+            .with_locations(harness.locations.clone(), harness.orchestration.clone());
+            restarted
+                .recover_delegations("other-computer")
+                .await
+                .unwrap();
+            assert!(received.is_empty());
+            restarted.recover_delegations("local").await.unwrap();
+            let wake =
+                ycoding_core::exec::timeout(std::time::Duration::from_secs(5), received.recv())
+                    .await
+                    .unwrap()
+                    .unwrap();
+            assert_eq!(
+                at(&wake, &["params", "threadID"]).and_then(text),
+                Some("thr_origin")
+            );
+            assert!(
+                at(&wake, &["payload", "text"])
+                    .and_then(text)
+                    .unwrap()
+                    .contains(session_id)
+            );
+            restarted.shutdown().await;
+            harness.close().await;
         }
 
         #[compio::test]
@@ -2546,8 +2835,6 @@ mod tests {
                 "memory",
                 "worktree",
                 "websearch",
-                "browser",
-                "computer",
                 "interaction",
                 "todowrite",
                 "subagent",
@@ -2559,10 +2846,12 @@ mod tests {
                     "session_tools_list missing built-in tool `{expected}`: {session_tool_names:?}"
                 );
             }
-            assert!(
-                !session_tool_names.contains("webfetch"),
-                "denied webfetch tool must stay omitted from session_tools_list"
-            );
+            for excluded in ["browser", "computer", "webfetch"] {
+                assert!(
+                    !session_tool_names.contains(excluded),
+                    "unavailable or denied tool `{excluded}` must stay omitted from session_tools_list"
+                );
+            }
 
             let tool_call = harness
                 .call_ok(

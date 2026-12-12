@@ -2,6 +2,7 @@ use super::{
     core_adapter::{StdioContext, StdioPush},
     native_events,
 };
+pub(super) mod delegation;
 mod present;
 mod reply;
 mod wake;
@@ -523,6 +524,7 @@ impl DeliveryStats {
 type DedupKey = (&'static str, String, String);
 
 struct SubscriptionEntry {
+    delegation: Option<delegation::Route>,
     id: String,
     fingerprint: SubscriptionFingerprint,
     created_at: i64,
@@ -555,6 +557,9 @@ impl SubscriptionEntry {
     }
 
     fn is_visible_to(&self, context: &StdioContext) -> bool {
+        if self.delegation.is_some() {
+            return false;
+        }
         match &self.fingerprint.delivery {
             SubscriptionDelivery::DotThread { .. } => true,
             SubscriptionDelivery::Mcp { connection_id, .. } => context
@@ -860,6 +865,7 @@ impl RouterState {
 }
 
 struct RouterInner {
+    delegating: async_lock::Mutex<()>,
     feed: Feed,
     sessions: store::Service,
     messenger: Option<Arc<dyn DotMessenger>>,
@@ -925,6 +931,7 @@ impl DotEventRouter {
     ) -> Self {
         let (stop, stopped) = watch::channel(false);
         let router = Self(Arc::new(RouterInner {
+            delegating: async_lock::Mutex::new(()),
             feed: feed.clone(),
             sessions,
             messenger,
@@ -1137,8 +1144,12 @@ impl DotEventRouter {
     }
 
     async fn handle_item(&self, item: Arc<Item>) {
+        self.route_item(item, None).await;
+    }
+
+    async fn route_item(&self, item: Arc<Item>, only: Option<&str>) {
         let seq = self.0.next_seq.fetch_add(1, Ordering::Relaxed);
-        let Some((mapped, chain)) = self.map_item_tracked(item, seq).await else {
+        let Some((mapped, chain)) = self.map_item_tracked(item.clone(), seq).await else {
             return;
         };
         let wanted = {
@@ -1148,8 +1159,10 @@ impl DotEventRouter {
                 .lock()
                 .unwrap_or_else(|error| error.into_inner());
             state.retire_closed_connections();
-            for queue in state.threads.values_mut() {
-                queue.observe(&mapped);
+            if only.is_none() {
+                for queue in state.threads.values_mut() {
+                    queue.observe(&mapped);
+                }
             }
             state.subscriptions.values().any(|sub| {
                 matches_filter(
@@ -1180,6 +1193,16 @@ impl DotEventRouter {
                 ..
             } = &mut *state;
             for sub in subscriptions.values_mut() {
+                if only.is_some_and(|task| task != sub.id) {
+                    continue;
+                }
+                if let Some(route) = &sub.delegation
+                    && mapped.reason.as_deref() == Some("work_completed")
+                    && let event_feed::Payload::Durable(event) = &item.payload
+                    && !route.matches_work(event)
+                {
+                    continue;
+                }
                 if !matches_filter(
                     &mapped,
                     &chain,
@@ -1194,7 +1217,8 @@ impl DotEventRouter {
                     None => (!mapped.source_id.is_empty())
                         .then(|| format!("source:{}", mapped.source_id)),
                 };
-                if let Some(identity) = identity
+                if only.is_none()
+                    && let Some(identity) = identity
                     && !sub.record_dedup(mapped.name, &identity, &mapped.state)
                 {
                     continue;
@@ -1682,7 +1706,9 @@ impl DotEventRouter {
         if let Some(existing_id) = state
             .subscriptions
             .iter()
-            .find(|(_, entry)| entry.fingerprint.same_route(&fingerprint))
+            .find(|(_, entry)| {
+                entry.delegation.is_none() && entry.fingerprint.same_route(&fingerprint)
+            })
             .map(|(id, _)| id.clone())
         {
             state.by_request.insert(request_id, existing_id.clone());
@@ -1703,6 +1729,20 @@ impl DotEventRouter {
             return completed(existing.encode_with_pending(Some(&pending)));
         }
         let id = format!("evsub_{}", self.0.next_id.fetch_add(1, Ordering::Relaxed));
+        let entry = self.insert_subscription(&mut state, id.clone(), fingerprint, mcp_push, None);
+        let encoded = entry.encode_with_pending(Some(&pending));
+        state.by_request.insert(request_id, id);
+        completed(encoded)
+    }
+
+    fn insert_subscription<'a>(
+        &self,
+        state: &'a mut RouterState,
+        id: String,
+        fingerprint: SubscriptionFingerprint,
+        mcp_push: Option<StdioPush>,
+        delegation: Option<delegation::Route>,
+    ) -> &'a SubscriptionEntry {
         if let (
             SubscriptionDelivery::DotThread {
                 resolved_thread_id, ..
@@ -1718,6 +1758,7 @@ impl DotEventRouter {
                 });
         }
         let entry = SubscriptionEntry {
+            delegation,
             id: id.clone(),
             fingerprint,
             created_at: crate::ids::now_millis(),
@@ -1729,10 +1770,7 @@ impl DotEventRouter {
             mcp_push,
             reply_check: None,
         };
-        let encoded = entry.encode_with_pending(Some(&pending));
-        state.subscriptions.insert(id.clone(), entry);
-        state.by_request.insert(request_id, id);
-        completed(encoded)
+        state.subscriptions.entry(id).or_insert(entry)
     }
 
     async fn subscribe_webhook(

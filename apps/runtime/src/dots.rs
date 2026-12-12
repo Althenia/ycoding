@@ -693,6 +693,13 @@ impl Services {
                             host.clone(),
                         )
                         .with_locations(settings.locations.clone(), settings.orchestration.clone());
+                        if let NativeExecutor::Running { supervisor } = transport.executor.as_ref()
+                        {
+                            backend.watch_delegations(
+                                supervisor.placement.clone(),
+                                dot_events.clone(),
+                            );
+                        }
                         let dot_events = match settings.coordination_runtime.clone() {
                             Some(runtime) => dot_events.with_board_reader(
                                 carrier::executor_rpc::dot_events::board_reader(runtime),
@@ -837,6 +844,41 @@ impl Backend {
         Ok(native::Subscription::new(move || {
             let _ = stop.send_replace(true);
         }))
+    }
+
+    fn watch_delegations(
+        &self,
+        mut placements: see::sync::Receiver<Option<conversation::Placement>>,
+        router: carrier::executor_rpc::dot_events::DotEventRouter,
+    ) {
+        let (stop, stopped) = see::sync::channel(false);
+        let mut tasks = self.tasks.lock().unwrap_or_else(|error| error.into_inner());
+        let Some(tasks) = tasks.as_mut() else { return };
+        let task = ycoding_core::exec::spawn(async move {
+            use futures_util::FutureExt;
+            loop {
+                if *stopped.borrow() {
+                    break;
+                }
+                let environment = placements
+                    .borrow_and_update()
+                    .as_ref()
+                    .as_ref()
+                    .map(|p| p.environment_id.clone());
+                if let Some(environment) = environment
+                    && router.recover_delegations(&environment).await.is_err()
+                {
+                    tracing::warn!("Dots delegation recovery unavailable");
+                }
+                let mut stop = std::pin::pin!(stopped.changed().fuse());
+                let mut change = std::pin::pin!(placements.changed().fuse());
+                futures_util::select_biased! {
+                    _ = stop => break,
+                    changed = change => if changed.is_err() { break; },
+                }
+            }
+        });
+        tasks.push((stop, task));
     }
 
     fn watch_access(&self, mut changes: see::sync::Receiver<u64>, observe: native::Retirement) {

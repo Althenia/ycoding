@@ -966,7 +966,7 @@ pub fn definitions() -> Vec<ToolDefinition> {
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn create_root_session(
+pub(super) async fn create_root_session(
     environment: &Arc<Environment>,
     request_id: &str,
     requested_id: Option<&session::Id>,
@@ -1051,7 +1051,8 @@ async fn create_root_session(
             .map_err(|_| failed("tool.unavailable", "Session store is unavailable"))?;
     }
     core.sessions
-        .get(&id)
+        .get_async(&id)
+        .await
         .map_err(|_| failed("tool.unavailable", "Session store is unavailable"))?
         .ok_or_else(|| failed("tool.unavailable", "Created Session could not be loaded"))
 }
@@ -1225,7 +1226,9 @@ fn optional_agent(value: Option<&JsonValue>) -> Result<Option<String>, external:
     }
 }
 
-fn optional_model(value: Option<&JsonValue>) -> Result<Option<v5::ModelRef>, external::Outcome> {
+pub(super) fn optional_model(
+    value: Option<&JsonValue>,
+) -> Result<Option<v5::ModelRef>, external::Outcome> {
     let Some(value) = value.filter(|value| !matches!(value, JsonValue::Null)) else {
         return Ok(None);
     };
